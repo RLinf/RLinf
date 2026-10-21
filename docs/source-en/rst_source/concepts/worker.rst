@@ -96,6 +96,17 @@ WorkerGroup
 - **Group Creation**: ``MyWorker.create_group(...).launch(cluster, placement_strategy=placement)`` resolves how many workers to spawn and where each runs (see :doc:`placement`), injects distributed environment variables, and delegates actor creation to ``Cluster``.
 - **Collective Method Calls**: ``WorkerGroup`` mirrors every public method of the underlying ``Worker`` class. Calling a method on the group invokes it in parallel across all ranks and returns a handle whose ``.wait()`` gathers results. Use ``execute_on(ranks)`` when only a subset of ranks should run the next call.
 
+Stopping Workers
+~~~~~~~~~~~~~~~~
+
+Call ``group.shutdown()`` to stop the group. It waits for the shutdown hooks
+to finish or time out. To interrupt work on selected ranks, call
+``group.scale_down(ranks, force=True)`` to skip those hooks.
+
+The scheduler unregisters the selected workers as a batch before notifying
+surviving peers. It checks the instance ID and slot generation so a late
+request cannot unregister a replacement at the same rank.
+
 Next Steps
 ----------
 

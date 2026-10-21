@@ -15,6 +15,7 @@
 import bisect
 import threading
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 import ray
@@ -733,11 +734,15 @@ class WorkerManager(Manager):
 
         """
         with self._liveness_lock:
-            for root in self._root_workers:
-                node = WorkerNode.find_node(root, worker_address)
-                if node is not None:
-                    return node._worker_info
-            return None
+            node = self._find_worker_node_locked(worker_address)
+            return node._worker_info if node is not None else None
+
+    def _find_worker_node_locked(self, address: WorkerAddress) -> WorkerNode | None:
+        for root in self._root_workers:
+            node = WorkerNode.find_node(root, address)
+            if node is not None:
+                return node
+        return None
 
     def update_worker_info(
         self, worker_address: WorkerAddress, worker_info: WorkerInfo
@@ -860,126 +865,135 @@ class WorkerManager(Manager):
                 ``WorkerInfo.auto_recovery`` so peers fail fast instead of
                 waiting for a recovery that will not happen.
         """
-        should_notify = False
-        should_cleanup_commands = False
-        dead_unique_id: str | None = unique_id
-        dead_generation: int | None = generation
-        live_descendants: list[tuple[WorkerAddress, str | None]] = []
-        lifecycle_lock = self._get_worker_lifecycle_lock(worker_address)
-        with lifecycle_lock:
-            found_node = False
+        return self.unregister_workers(
+            [(worker_address, unique_id, generation)],
+            return_notify_request=return_notify_request,
+            clear_auto_recovery=clear_auto_recovery,
+        ).get(worker_address)
+
+    def unregister_workers(
+        self,
+        workers: list[tuple[WorkerAddress, str | None, int | None]],
+        return_notify_request: bool = False,
+        clear_auto_recovery: bool = False,
+    ) -> dict[WorkerAddress, tuple[str, int] | None]:
+        """Retire a batch before notifying surviving watchers.
+
+        Args:
+            workers: Addresses, instance IDs and slot generations to retire.
+            return_notify_request: Return request IDs for callers to await.
+            clear_auto_recovery: Clear recovery eligibility on permanent removal.
+
+        Returns:
+            Retired addresses mapped to notification requests, or None when no
+            reply is expected. Missing or mismatched instances are omitted so
+            the caller can retry registration races after termination.
+        """
+        retired: list[tuple[WorkerAddress, str | None, int | None]] = []
+        responses: dict[WorkerAddress, tuple[str, int] | None] = {}
+        live_descendants: list[tuple[WorkerAddress, str | None, int | None]] = []
+
+        def collect_live_descendants(parent: WorkerNode) -> None:
+            for child in parent._nodes:
+                info = child._worker_info
+                if info is not None and info.alive:
+                    live_descendants.append(
+                        (child._worker_address, info.unique_id, info.generation or None)
+                    )
+                collect_live_descendants(child)
+
+        # Lock in a stable order across overlapping shutdowns and fence replacements
+        # until the old instances' commands have been removed.
+        with ExitStack() as locks:
+            for address in sorted(
+                {addr for addr, _, _ in workers}, key=WorkerAddress.get_name
+            ):
+                locks.enter_context(self._get_worker_lifecycle_lock(address))
+
             with self._liveness_lock:
-                for root in self._root_workers:
-                    node = WorkerNode.find_node(root, worker_address)
-                    if node is not None and node._worker_info is not None:
-                        found_node = True
-                        # Skip if a newer incarnation already occupies this address.
-                        if (
-                            unique_id is not None
-                            and node._worker_info.unique_id != unique_id
-                        ):
-                            return
+                for address, unique_id, generation in workers:
+                    node = self._find_worker_node_locked(address)
+                    if node is None or node._worker_info is None:
+                        if unique_id is not None:
+                            continue
+                    else:
+                        info = node._worker_info
+                        if unique_id is not None and info.unique_id != unique_id:
+                            continue
                         if (
                             generation is not None
-                            and node._worker_info.generation > 0
-                            and node._worker_info.generation != generation
+                            and info.generation > 0
+                            and info.generation != generation
                         ):
-                            return
-                        # Already marked dead for this incarnation.
-                        if not node._worker_info.alive:
+                            continue
+                        if not info.alive:
                             if clear_auto_recovery:
                                 self._clear_dead_subtree_auto_recovery(node)
-                            return
+                            responses[address] = None
+                            continue
                         if clear_auto_recovery:
-                            node._worker_info.auto_recovery = False
-                        dead_unique_id = node._worker_info.unique_id
-                        if node._worker_info.generation > 0:
-                            dead_generation = node._worker_info.generation
-                            self._fenced_generations[worker_address] = max(
-                                self._fenced_generations.get(worker_address, 0),
-                                dead_generation,
+                            info.auto_recovery = False
+                        unique_id = info.unique_id
+                        if info.generation > 0:
+                            generation = info.generation
+                            self._fenced_generations[address] = max(
+                                self._fenced_generations.get(address, 0), generation
                             )
-                        node._worker_info.alive = False
+                        info.alive = False
+                        collect_live_descendants(node)
+                    self._known_dead_workers.add(address)
+                    self.unregister_concerned_worker(address)
+                    retired.append((address, unique_id, generation))
 
-                        def _collect_live_descendants(parent: WorkerNode) -> None:
-                            for child in parent._nodes:
-                                if (
-                                    child._worker_info is not None
-                                    and child._worker_info.alive
-                                ):
-                                    live_descendants.append(
-                                        (
-                                            child._worker_address,
-                                            child._worker_info.unique_id,
-                                        )
-                                    )
-                                _collect_live_descendants(child)
+            if not retired:
+                return responses
 
-                        _collect_live_descendants(node)
-                        break
-                if not found_node and unique_id is not None:
-                    return
-                self._known_dead_workers.add(worker_address)
-                should_notify = worker_address in self._concerned_worker_map
-                should_cleanup_commands = True
-                self.unregister_concerned_worker(worker_address)
-            emit_scheduler_trace(
-                "worker_unregister",
-                addr=worker_address.get_name(),
-                group_name=worker_address.root_group_name,
-                rank=worker_address.rank,
-                unique_id=dead_unique_id,
-                generation=dead_generation,
-            )
-            if should_cleanup_commands:
-                import ray
+            for address, unique_id, generation in retired:
+                emit_scheduler_trace(
+                    "worker_unregister",
+                    addr=address.get_name(),
+                    group_name=address.root_group_name,
+                    rank=address.rank,
+                    unique_id=unique_id,
+                    generation=generation,
+                )
 
-                if ray.is_initialized():
-                    from .command_manager import CommandManager
-                    from .connection_manager import ConnectionManager
+            if ray.is_initialized():
+                from .command_manager import CommandManager
+                from .connection_manager import ConnectionManager
 
+                for address, unique_id, _ in retired:
                     try:
                         ConnectionManager.get_proxy(
                             no_wait=True
                         ).unregister_connections_for_dead_worker(
-                            worker_address, dead_unique_id=dead_unique_id
+                            address, dead_unique_id=unique_id
                         )
                     except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
                         self._logger.debug(
                             f"Failed to unregister connections for dead worker "
-                            f"{worker_address.get_name()}: {exc}"
+                            f"{address.get_name()}: {exc}"
                         )
-                    try:
-                        # Sync so CommandManager fails any pending requests for the
-                        # dead incarnation before lifecycle_lock releases and a
-                        # replacement generation can register. CommandManager
-                        # never calls back into WorkerManager, so this cannot deadlock.
-                        CommandManager.get_proxy(no_wait=True).unregister_worker(
-                            worker_address,
-                            unique_id=dead_unique_id,
-                            generation=dead_generation,
-                        )
-                    except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
-                        self._logger.debug(
-                            f"Failed to unregister worker {worker_address.get_name()} "
-                            f"from CommandManager: {exc}"
-                        )
-            notify_request: tuple[str, int] | None = None
-            if should_notify:
-                notify_request = self._notify_concerned_workers(
-                    worker_address,
-                    dead_unique_id=dead_unique_id,
-                    dead_generation=dead_generation,
+                try:
+                    CommandManager.get_proxy(no_wait=True).unregister_workers(retired)
+                except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                    self._logger.debug(
+                        f"Failed to unregister the worker batch from CommandManager: {exc}"
+                    )
+
+            for address, unique_id, generation in retired:
+                responses[address] = self._notify_concerned_workers(
+                    address,
+                    dead_unique_id=unique_id,
+                    dead_generation=generation,
                     return_request_info=return_notify_request,
                 )
 
-        for child_address, child_unique_id in live_descendants:
-            self.unregister_worker(
-                child_address,
-                unique_id=child_unique_id,
-                clear_auto_recovery=clear_auto_recovery,
+        if live_descendants:
+            self.unregister_workers(
+                live_descendants, clear_auto_recovery=clear_auto_recovery
             )
-        return notify_request
+        return responses
 
     def register_concerned_workers(
         self, watcher_worker: WorkerAddress, concerned_workers: list[WorkerAddress]

@@ -69,12 +69,14 @@ class CommandManager(Manager):
             )
         return notifications
 
-    def _cleanup_owned_requests_locked(self, worker_address: WorkerAddress) -> None:
-        """Drop response queues and pending-target entries owned by a removed or superseded worker."""
+    def _cleanup_owned_requests_locked(
+        self, worker_addresses: set[WorkerAddress]
+    ) -> None:
+        """Drop response queues and pending-target entries owned by retiring workers."""
         request_ids_to_clear = {
             request_id
             for request_id, owner in self._request_owner_map.items()
-            if owner == worker_address
+            if owner in worker_addresses
         }
         if not request_ids_to_clear:
             return
@@ -146,7 +148,7 @@ class CommandManager(Manager):
                     worker_address,
                     "Worker {addr} was superseded by a newer incarnation before responding to '{fn_name}'.",
                 )
-                self._cleanup_owned_requests_locked(worker_address)
+                self._cleanup_owned_requests_locked({worker_address})
                 if failure_notifications:
                     emit_scheduler_trace(
                         "cmd_failed_on_unregister",
@@ -357,52 +359,66 @@ class CommandManager(Manager):
         generation: Optional[int] = None,
     ):
         """Drop command state owned by or targeted at the removed worker."""
+        await self.unregister_workers([(worker_address, unique_id, generation)])
+
+    async def unregister_workers(
+        self, workers: list[tuple[WorkerAddress, str | None, int | None]]
+    ) -> None:
+        """Clear command state for a batch of worker incarnations.
+
+        Args:
+            workers: Worker addresses, instance IDs and slot generations to retire.
+        """
         failure_notifications: list[tuple[asyncio.Queue[Any], Any]] = []
+        retired: set[WorkerAddress] = set()
         async with self._lock:
-            if unique_id is not None:
-                current_uid = self._active_unique_ids.get(worker_address)
-                if current_uid is not None and current_uid != unique_id:
-                    return
-            if generation is not None:
-                current_gen = self._active_generations.get(worker_address)
-                if current_gen is not None and generation < current_gen:
-                    return
-                self._min_valid_generations[worker_address] = max(
-                    self._min_valid_generations.get(worker_address, 0),
-                    generation + 1,
-                )
-            else:
-                current_gen = self._active_generations.get(worker_address)
-                if current_gen is not None:
+            for worker_address, unique_id, generation in workers:
+                if unique_id is not None:
+                    current_uid = self._active_unique_ids.get(worker_address)
+                    if current_uid is not None and current_uid != unique_id:
+                        continue
+                if generation is not None:
+                    current_gen = self._active_generations.get(worker_address)
+                    if current_gen is not None and generation < current_gen:
+                        continue
                     self._min_valid_generations[worker_address] = max(
                         self._min_valid_generations.get(worker_address, 0),
-                        current_gen + 1,
+                        generation + 1,
                     )
-            self._active_unique_ids.pop(worker_address, None)
-            self._active_generations.pop(worker_address, None)
-            self._unregistered_addresses.add(worker_address)
-            self._request_queue_map.pop(worker_address, None)
+                else:
+                    current_gen = self._active_generations.get(worker_address)
+                    if current_gen is not None:
+                        self._min_valid_generations[worker_address] = max(
+                            self._min_valid_generations.get(worker_address, 0),
+                            current_gen + 1,
+                        )
+                self._active_unique_ids.pop(worker_address, None)
+                self._active_generations.pop(worker_address, None)
+                self._unregistered_addresses.add(worker_address)
+                self._request_queue_map.pop(worker_address, None)
 
-            failure_notifications = self._collect_pending_failures_locked(
-                worker_address,
-                "Worker {addr} died or was unregistered before responding to '{fn_name}'.",
-            )
+                failures = self._collect_pending_failures_locked(
+                    worker_address,
+                    "Worker {addr} died or was unregistered before responding to '{fn_name}'.",
+                )
 
-            self._cleanup_owned_requests_locked(worker_address)
+                retired.add(worker_address)
 
-            if failure_notifications:
+                if failures:
+                    emit_scheduler_trace(
+                        "cmd_failed_on_unregister",
+                        addr=worker_address.get_name(),
+                        unique_id=unique_id,
+                        failed_req_ids=[resp.id for _, resp in failures],
+                    )
                 emit_scheduler_trace(
-                    "cmd_failed_on_unregister",
+                    "cmd_unregister_worker",
                     addr=worker_address.get_name(),
                     unique_id=unique_id,
-                    failed_req_ids=[resp.id for _, resp in failure_notifications],
+                    generation=generation,
+                    failed_req_ids=[resp.id for _, resp in failures],
                 )
-            emit_scheduler_trace(
-                "cmd_unregister_worker",
-                addr=worker_address.get_name(),
-                unique_id=unique_id,
-                generation=generation,
-                failed_req_ids=[resp.id for _, resp in failure_notifications],
-            )
+                failure_notifications.extend(failures)
+            self._cleanup_owned_requests_locked(retired)
         for resp_queue, response in failure_notifications:
             await resp_queue.put(response)

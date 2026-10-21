@@ -96,6 +96,13 @@ WorkerGroup
 - **组创建**：``MyWorker.create_group(...).launch(cluster, placement_strategy=placement)`` 根据 placement 策略确定 worker 数量与物理位置（见 :doc:`placement`），自动注入环境变量并交由 ``Cluster`` 创建各 Ray actor。
 - **并行方法调用**：``WorkerGroup`` 会暴露底层 ``Worker`` 类的全部公有方法。调用该组方法时会在全部 rank 上并行执行，并返回句柄，调用 ``.wait()`` 收集结果；只需在部分 rank 执行时，可配合 ``execute_on(ranks)``。
 
+停止 Worker
+~~~~~~~~~~~
+
+停止整组 worker 时，调用 ``group.shutdown()`` 等待关闭钩子执行完毕，超时后继续停止 worker。要中断指定 rank 上的任务，可调用 ``group.scale_down(ranks, force=True)`` 跳过关闭钩子。
+
+调度器批量注销选中的 worker，随后通知仍存活的通信对端。注销时检查实例 ID 和槽位代数，防止迟到的请求误删同一 rank 上的替代 worker。
+
 延伸阅读
 --------
 

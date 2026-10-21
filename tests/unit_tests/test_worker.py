@@ -2655,7 +2655,8 @@ def test_patcher_apply_skips_non_module_sys_modules_entries(monkeypatch):
     assert sys.modules["_rlinf_test_special_form_entry"] is Optional
 
 
-def test_shutdown_workers_parallel_uses_batched_liveness_check():
+@pytest.mark.parametrize("force", [False, True])
+def test_shutdown_workers_parallel_uses_batched_liveness_check(force):
     """_shutdown_workers shuts down multiple ranks concurrently with batched checks."""
     worker_group = object.__new__(WorkerGroup)
     worker_group._worker_group_name = "parallel_shutdown_group"
@@ -2669,15 +2670,24 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
         WorkerGroup.WorkerRank(worker=w1, rank=1, unique_id="uid-1", generation=1),
     ]
 
+    kill_barrier = threading.Barrier(2)
+
+    def kill(worker):
+        if force:
+            kill_barrier.wait(timeout=5)
+        if worker is w0:
+            raise RuntimeError("already dead")
+
     mock_wm = mock.Mock()
-    mock_wm.unregister_worker.return_value = ("req-id", 0)
+    mock_wm.unregister_workers.return_value = {
+        WorkerAddress("parallel_shutdown_group", 0): ("req-id", 1),
+        WorkerAddress("parallel_shutdown_group", 1): None,
+    }
 
     with (
         mock.patch("ray.wait", return_value=(["ref-0", "ref-1"], [])) as wait_mock,
         mock.patch("ray.get", return_value=None),
-        mock.patch(
-            "ray.kill", side_effect=[RuntimeError("already dead"), None]
-        ) as kill_mock,
+        mock.patch("ray.kill", side_effect=kill) as kill_mock,
         mock.patch("ray.is_initialized", return_value=True),
         mock.patch(
             "ray.get_actor", side_effect=ValueError("released")
@@ -2698,10 +2708,12 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
             return_value=mock_wm,
         ),
     ):
-        worker_group._shutdown_workers(workers)
+        worker_group._shutdown_workers(workers, force=force)
 
-    wait_mock.assert_called_once()
-    assert kill_mock.call_args_list == [mock.call(w0), mock.call(w1)]
+    assert wait_mock.call_count == (0 if force else 1)
+    kill_mock.assert_has_calls([mock.call(w0), mock.call(w1)], any_order=True)
+    assert kill_mock.call_count == 2
+    assert not kill_barrier.broken
     assert list_alive_mock.call_count == 3
     assert get_actor_mock.call_args_list == [
         mock.call(name="parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
@@ -2709,23 +2721,15 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
         mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
     ]
-    assert mock_wm.unregister_worker.call_args_list == [
-        mock.call(
-            WorkerAddress("parallel_shutdown_group", 0),
-            unique_id="uid-0",
-            generation=1,
-            return_notify_request=True,
-            clear_auto_recovery=True,
-        ),
-        mock.call(
-            WorkerAddress("parallel_shutdown_group", 1),
-            unique_id="uid-1",
-            generation=1,
-            return_notify_request=True,
-            clear_auto_recovery=True,
-        ),
-    ]
-    assert wait_cmd_mock.call_count == 2
+    mock_wm.unregister_workers.assert_called_once_with(
+        [
+            (WorkerAddress("parallel_shutdown_group", 0), "uid-0", 1),
+            (WorkerAddress("parallel_shutdown_group", 1), "uid-1", 1),
+        ],
+        return_notify_request=True,
+        clear_auto_recovery=True,
+    )
+    wait_cmd_mock.assert_called_once_with("req-id", 1, timeout_s=5.0)
 
 
 def test_worker_list_alive_worker_names_filters_namespace_and_state():
@@ -3561,3 +3565,90 @@ def test_check_worker_alive_uses_gcs_without_dashboard_list_actors(cluster):
         while Worker.check_worker_alive(actor_name) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert Worker.check_worker_alive(actor_name) is False
+
+
+def test_command_manager_batch_retirement_settles_only_matching_requests():
+    """Fail requests to retired targets and drop those owned by retired callers."""
+
+    async def exercise():
+        manager = CommandManager()
+        first, second, survivor = [WorkerAddress("batch", rank) for rank in range(3)]
+        await manager.register_worker(first, "first", 1)
+        await manager.register_worker(second, "second", 2)
+        await manager.register_worker(survivor, "current", 3)
+        for addr in (first, second, survivor):
+            await manager.put_command(
+                addr, WorkerCMD(id="pending", function_name="echo"), survivor
+            )
+        await manager.put_command(
+            second, WorkerCMD(id="abandoned", function_name="echo"), first
+        )
+
+        await manager.unregister_workers(
+            [(first, "first", 1), (second, "second", 2), (survivor, "current", 2)]
+        )
+        failures = [
+            await manager.get_response("pending", nowait=True) for _ in range(2)
+        ]
+        assert all(not response.success for response in failures)
+        assert {response.rank for response in failures} == {0, 1}
+        for addr in (first, second):
+            with pytest.raises(asyncio.QueueEmpty):
+                await manager.get_command(addr, nowait=True)
+        assert (await manager.get_command(survivor, nowait=True)).id == "pending"
+        with pytest.raises(asyncio.QueueEmpty):
+            await manager.get_response("abandoned", nowait=True)
+
+    asyncio.run(exercise())
+
+
+def test_worker_manager_batch_retirement_preserves_replacements(monkeypatch):
+    """Retiring a batch notifies survivors and ignores obsolete worker identities."""
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
+    manager = WorkerManager(start_liveness_thread=False)
+    addresses = [WorkerAddress("batch-retirement", rank) for rank in range(4)]
+    generations = []
+    for rank, address in enumerate(addresses):
+        info = WorkerInfo(
+            address=address,
+            actor_name="",
+            rank=rank,
+            group_world_size=4,
+            cluster_node_rank=0,
+            accelerator_type=AcceleratorType.NO_ACCEL,
+            accelerator_model="cpu",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=0,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id=f"current-{rank}",
+        )
+        manager.register_worker(address, info)
+        generations.append(manager.register_worker(address, info))
+    for address in addresses:
+        manager.register_concerned_workers(address, addresses[:2])
+    delivered = []
+    monkeypatch.setattr(
+        Worker, "dispatch_worker_cmd", lambda **kwargs: delivered.append(kwargs)
+    )
+
+    removals = [
+        (addresses[0], "current-0", generations[0]),
+        (addresses[1], "current-1", generations[1]),
+        (addresses[2], "current-2", generations[2] - 1),
+        (addresses[3], "obsolete-3", generations[3]),
+        (WorkerAddress("batch-retirement", 4), "not-yet-registered", None),
+    ]
+    assert manager.unregister_workers(removals) == dict.fromkeys(addresses[:2])
+    assert manager.get_group_ranks("batch-retirement") == [2, 3]
+    assert len(delivered) == 2
+    assert all(
+        set(call["worker_addresses"]) == set(addresses[2:]) for call in delivered
+    )
+    assert {call["kwargs"]["dead_unique_id"] for call in delivered} == {
+        "current-0",
+        "current-1",
+    }
+    manager.unregister_workers(removals)
+    assert len(delivered) == 2

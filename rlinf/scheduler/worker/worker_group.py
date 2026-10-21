@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -1533,25 +1534,36 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         # Unregister BEFORE ray.kill() so the background liveness loop cannot
         # race ahead with a fire-and-forget notification and bypass watcher wait.
-        notify_requests: list[Any] = []
-        for _, worker_address, _, unique_id, generation in entries:
-            notify_requests.append(
-                wm.unregister_worker(
-                    worker_address,
-                    unique_id=unique_id,
-                    generation=generation,
-                    return_notify_request=True,
-                    clear_auto_recovery=clear_auto_recovery,
-                )
-            )
+        retirements = [
+            (address, unique_id, generation)
+            for _, address, _, unique_id, generation in entries
+        ]
+        notify_requests = wm.unregister_workers(
+            retirements,
+            return_notify_request=True,
+            clear_auto_recovery=clear_auto_recovery,
+        )
 
-        for worker_info, _, actor_name, _, _ in entries:
-            try:
-                ray.kill(worker_info.worker)
-            except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
-                Worker.logger.debug(
-                    f"Ignoring ray.kill error for worker {actor_name}: {exc}"
-                )
+        kill_errors: dict[str, Exception] = {}
+        if force:
+            with ThreadPoolExecutor(max_workers=min(32, len(entries))) as executor:
+                kills = {
+                    name: executor.submit(ray.kill, worker_info.worker)
+                    for worker_info, _, name, _, _ in entries
+                }
+                for name, future in kills.items():
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        kill_errors[name] = exc
+        else:
+            for worker_info, _, actor_name, _, _ in entries:
+                try:
+                    ray.kill(worker_info.worker)
+                except (ray.exceptions.RayError, ValueError, RuntimeError) as exc:
+                    Worker.logger.debug(
+                        f"Ignoring ray.kill error for worker {actor_name}: {exc}"
+                    )
 
         start_time = time.monotonic()
         pending_alive = [actor_name for _, _, actor_name, _, _ in entries]
@@ -1594,19 +1606,28 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._wait_for_gcs_actor_release(
             [actor_name for _, _, actor_name, _, _ in entries], start_time=start_time
         )
-        for idx, (_, worker_address, _, unique_id, generation) in enumerate(entries):
-            notify_request = notify_requests[idx]
-            if unique_id is not None and notify_request is None:
-                notify_request = wm.unregister_worker(
-                    worker_address,
-                    unique_id=unique_id,
-                    generation=generation,
+        # A worker may finish registering between the first unregister and kill.
+        retry = [
+            (address, uid, generation)
+            for address, uid, generation in retirements
+            if uid is not None and address not in notify_requests
+        ]
+        if retry:
+            notify_requests.update(
+                wm.unregister_workers(
+                    retry,
                     return_notify_request=True,
                     clear_auto_recovery=clear_auto_recovery,
                 )
-            if isinstance(notify_request, tuple):
-                request_id, count = notify_request
-                Worker.wait_for_cmd_responses(request_id, count, timeout_s=5.0)
+            )
+        for request in notify_requests.values():
+            if request is not None:
+                Worker.wait_for_cmd_responses(*request, timeout_s=5.0)
+
+        # A concurrent death can make ray.kill fail even though the actor is gone.
+        for name in pending_alive:
+            if name in kill_errors:
+                raise kill_errors[name]
 
     def update_state(self, ranks: Optional[list[int]] = None):
         """Refresh worker-group state after membership changes.
