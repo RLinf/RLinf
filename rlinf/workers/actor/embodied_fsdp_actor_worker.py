@@ -53,6 +53,7 @@ from rlinf.utils.metric_utils import (
 from rlinf.utils.nested_dict_process import (
     cat_list_of_dict_tensor,
     flatten_nested_tensor_time_batch,
+    prefetch_to_device,
     process_nested_dict_for_adv,
     process_nested_dict_for_train,
     put_tensor_device,
@@ -136,6 +137,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             // self._world_size
         )
         self.update_epoch = self.cfg.algorithm.get("update_epoch", 1)
+        self.prefetch_micro_batches = self.cfg.actor.get("prefetch_micro_batches", True)
 
         self._sync_weight_comm_options = self.weight_syncer.comm_options
 
@@ -636,6 +638,26 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 )
             yield entries
 
+    def _iter_training_micro_batches(
+        self,
+    ) -> Iterator[tuple[bool, bool, int, str | None, dict[str, Any]]]:
+        """Flatten planned global batches into ``(is_first, is_last, rows, env_name, batch)``."""
+        for micro_batch_entries in self._global_batch_entries():
+            global_batch_rows = sum(
+                batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
+            )
+            num_entries = len(micro_batch_entries)
+            for idx, (env_name, batch) in enumerate(micro_batch_entries):
+                # Avoid retaining references in the global-batch list once yielded.
+                micro_batch_entries[idx] = None
+                yield (
+                    idx == 0,
+                    idx + 1 == num_entries,
+                    global_batch_rows,
+                    env_name,
+                    batch,
+                )
+
     def _build_env_replay_buffer(
         self,
         auto_save_path: str,
@@ -964,33 +986,34 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
         for _ in range(update_epoch):
             # See PPO paper for details. https://arxiv.org/abs/1707.06347
-            for micro_batch_entries in self._global_batch_entries():
-                global_batch_rows = sum(
-                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
+            micro_batches = self._iter_training_micro_batches()
+            if self.prefetch_micro_batches:
+                micro_batches = prefetch_to_device(
+                    micro_batches, self.device, self.torch_platform
                 )
-                self.optimizer.zero_grad()
-                for idx, (env_name, batch) in enumerate(micro_batch_entries):
-                    self.train_micro_batch(
-                        micro_batch=batch,
-                        metrics=metrics,
-                        is_last=(idx + 1) == len(micro_batch_entries),
-                        global_batch_rows=global_batch_rows,
-                        env_name=env_name,
-                    )
-                    # avoid gpu memory leak
-                    micro_batch_entries[idx] = None
-                    del batch
+            for is_first, is_last, global_batch_rows, env_name, batch in micro_batches:
+                if is_first:
+                    self.optimizer.zero_grad()
+                self.train_micro_batch(
+                    micro_batch=batch,
+                    metrics=metrics,
+                    is_last=is_last,
+                    global_batch_rows=global_batch_rows,
+                    env_name=env_name,
+                )
+                # Release the device copy before the optimizer step.
+                del batch
+                if is_last:
+                    self.torch_platform.empty_cache()
 
-                self.torch_platform.empty_cache()
-
-                grad_norm, lr_list = self.optimizer_step()
-                data = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    data["critic/lr"] = lr_list[1]
-                append_to_dict(metrics, data)
+                    grad_norm, lr_list = self.optimizer_step()
+                    data = {
+                        "actor/grad_norm": grad_norm,
+                        "actor/lr": lr_list[0],
+                    }
+                    if len(lr_list) > 1:
+                        data["critic/lr"] = lr_list[1]
+                    append_to_dict(metrics, data)
         # put LR scheduler step here
         self.lr_scheduler.step()
         self.optimizer.zero_grad()
