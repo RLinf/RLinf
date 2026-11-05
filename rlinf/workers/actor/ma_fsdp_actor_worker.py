@@ -65,11 +65,39 @@ from rlinf.workers.actor.fsdp_actor_worker import (
 
 
 class MAFSDPActor(FSDPActor):
-    """FSDP actor for Search-R1 multi-agent dynamic rollouts.
+    """FSDP actor for collocated or disaggregated Search-R1 rollouts."""
 
-    The actor requires collocated placement because dynamic rollout batches are
-    consumed and trained within the same actor group.
-    """
+    @staticmethod
+    def validate_placement(
+        cfg: DictConfig,
+        placement: ModelParallelComponentPlacement,
+    ) -> None:
+        """Validate deployment requirements before launching workers."""
+        if not (placement.is_collocated or placement.is_disaggregated):
+            raise ValueError(
+                "MAFSDPActor requires collocated or disaggregated placement"
+            )
+        batch_size = cfg.data.rollout_batch_size
+        if (
+            batch_size < placement.actor_world_size
+            or batch_size % placement.actor_world_size
+        ):
+            raise ValueError(
+                f"rollout_batch_size ({batch_size}) must be a positive multiple "
+                f"of actor DP world size ({placement.actor_world_size})"
+            )
+        if placement.is_disaggregated:
+            if placement.has_dedicated_actor_inference:
+                raise ValueError(
+                    "Disaggregated MAFSDPActor computes logprobs on the actor; "
+                    "remove inference from cluster.component_placement"
+                )
+            if cfg.actor.fsdp_config.strategy != "fsdp2":
+                raise ValueError("Disaggregated MAFSDPActor requires FSDP2")
+            if not cfg.algorithm.recompute_logprobs:
+                raise ValueError(
+                    "Disaggregated MAFSDPActor requires algorithm.recompute_logprobs=True"
+                )
 
     def __init__(
         self,
@@ -77,15 +105,13 @@ class MAFSDPActor(FSDPActor):
         placement: ModelParallelComponentPlacement,
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
+        self.validate_placement(cfg, placement)
         super().__init__(cfg, placement, cfg_fsdp)
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
         )
         self.placement = placement
-        assert self.placement.is_collocated, (
-            "Only collocated placement is supported for multi-agent actor"
-        )
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             raise ValueError(
                 "importance_sampling_fix is not supported for dynamic rollout batch"
@@ -369,7 +395,8 @@ class MAFSDPActor(FSDPActor):
             loss_mask=loss_mask,
             clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
             clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
+            # Padding can precede valid rows and must retain a backward graph.
+            fast_path_zero_loss_mask=False,
         )
 
         entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
@@ -442,7 +469,7 @@ class MAFSDPActor(FSDPActor):
             "do_offload argument of run_inference/run_training is not supported in FSDP for now"
         )
         assert not self.is_pipeline, (
-            "MAFSDPActor currently only supports collocated training"
+            "MAFSDPActor requires full-batch training without a pipeline"
         )
 
         global_batch, _ = self.get_step_batch(input_channel)
