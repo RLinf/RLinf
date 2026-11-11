@@ -413,6 +413,18 @@ def test_group_scale_normalizes_mean_or_summed_contributions(scale_loss):
     )
 
 
+@pytest.mark.parametrize("valid_rows", [0, 1, 2])
+def test_sequence_mean_padding_has_zero_finite_gradients(valid_rows):
+    values = torch.arange(1.0, 7.0).reshape(2, 3).requires_grad_()
+    mask = torch.zeros_like(values, dtype=torch.bool)
+    mask[:valid_rows] = True
+    loss = seq_mean_token_mean(values, mask)
+    expected = values[:valid_rows].mean(dim=-1).sum() / 2
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    torch.testing.assert_close(values.grad, mask.float() / 6)
+
+
 def test_compute_evaluate_metrics_reports_interact_delay_wait_time_stats():
     metrics = compute_evaluate_metrics(
         [
