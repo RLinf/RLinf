@@ -32,14 +32,15 @@ def group_scale(context: dict, batch: DynamicActorBatch) -> DynamicActorBatch:
 
     Concretely, it rescales the current advantages so that the effective batch
     contribution matches the configured actor global batch size after dynamic
-    batches are merged across data-parallel workers.
+    batches are merged across data-parallel workers. With `group_scale_in_loss`,
+    normalize summed row contributions for both policy and KL terms.
 
     Args:
         context (dict): Shared scaling context built in `run_training`.
         batch (dict): Dynamic rollout batch containing `idx_to_traj` and `advantages`.
 
     Returns:
-        dict: The input batch with group-normalized advantages.
+        dict: The input batch with group-normalized advantages or loss weights.
     """
     folding_scale = context["folding_scale"]
     assert "group_level" not in folding_scale, (
