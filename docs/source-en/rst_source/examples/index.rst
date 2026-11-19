@@ -18,6 +18,12 @@ Choose an entry point by benchmark, model family, or training paradigm:
 
       Fine-tune VLA and WAM families — OpenPI, OpenVLA-OFT, GR00T, StarVLA, LingBot-VLA, ABot-M0, and more.
 
+   .. grid-item-card:: VLM-as-Policy
+      :link: embodied/vlm_as_policy
+      :link-type: doc
+
+      Train a reasoning VLM directly as a multi-turn robot policy with online RL.
+
    .. grid-item-card:: SFT & Imitation
       :link: sft_index
       :link-type: doc

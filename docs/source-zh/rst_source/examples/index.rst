@@ -18,6 +18,12 @@
 
       微调 VLA / WAM 模型——OpenPI、OpenVLA-OFT、GR00T、StarVLA、LingBot-VLA、ABot-M0 等。
 
+   .. grid-item-card:: VLM-as-Policy
+      :link: embodied/vlm_as_policy
+      :link-type: doc
+
+      用在线强化学习把推理 VLM 直接训练为多轮机器人 policy。
+
    .. grid-item-card:: SFT 与模仿学习
       :link: sft_index
       :link-type: doc
