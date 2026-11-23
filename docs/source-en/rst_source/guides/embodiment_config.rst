@@ -545,3 +545,123 @@ using LIBERO-10 as an example.
      - Camera image height in pixels.
    * - ``init_params.camera_widths``
      - Camera image width in pixels.
+
+Tune GPU Sharing Before Training
+--------------------------------
+
+When environment simulation and policy inference share a GPU, their kernels
+normally take turns. NVIDIA MPS (Multi-Process Service) lets them run at the
+same time, and a quota caps the share of the GPU's compute units each worker
+group can use.
+
+RLinf can pick quotas for the env and rollout workers before training by running
+short calibration trials and validating the best candidates on full rollout
+epochs. Each trial launches fresh workers; with default settings, calibration
+runs up to about 30 trials before the first training step and can stop earlier.
+If MPS at 100/100 is slower than a trial without MPS, training runs without MPS.
+
+Enable automatic tuning with colocated env/rollout workers and at least two
+rollout pipeline stages. Both ``maniskill_ppo_openpi_pi05`` and
+``maniskill_ppo_openvlaoft`` default to one stage, and
+``maniskill_ppo_openvlaoft`` also defaults to disaggregated placement
+(``env: 0-3``, ``rollout: 4-7``), so colocate them when enabling automatic
+tuning:
+
+.. code-block:: yaml
+
+   cluster:
+     component_placement:
+       actor,env,rollout: all
+
+   rollout:
+     pipeline_stage_num: 2
+
+   mps:
+     enabled: true
+
+Run ``bash examples/embodiment/run_embodiment.sh <config-name>`` to calibrate
+and train. Setting ``mps.enabled`` to false, or omitting it, uses normal
+training. To reuse quotas on the same hardware and workload, specify them under
+``mps``. Each percentage is an independent 1-100 cap for that worker group (the
+two values do not need to sum to 100):
+
+.. code-block:: yaml
+
+   mps:
+     enabled: true
+     env_percentage: 100
+     rollout_percentage: 89
+
+Supplying either percentage selects fixed mode and skips calibration; the
+omitted side defaults to 100. Omitting both percentages, or setting both to
+``null``, selects automatic tuning.
+
+Override fields under ``mps.auto_tuning`` to adjust the measurement budget:
+
+.. list-table:: Automatic Tuning Parameters
+   :header-rows: 1
+   :widths: 28 12 60
+
+   * - Parameter
+     - Default
+     - Description
+   * - ``warmup_windows``
+     - 1
+     - Warmup windows before each short trial; excluded from reported times.
+   * - ``measure_windows``
+     - 2
+     - Measured windows per short trial; compared by median duration.
+   * - ``window_chunks``
+     - 4
+     - Action chunks per short epoch, capped at the original epoch length; ``null`` uses full epochs.
+   * - ``validation_warmup_windows``
+     - 1
+     - Full-epoch warmup windows before validation.
+   * - ``validation_windows``
+     - 1
+     - Measured full epochs per validation trial; compared by median duration.
+   * - ``min_percentage``
+     - 10
+     - Lower bound of the quota search, in percent.
+   * - ``max_trials``
+     - 24
+     - Maximum MPS short trials, including 100/100; the no-MPS baseline and full-window validation are additional.
+   * - ``trial_timeout_s``
+     - 3600
+     - Timeout per trial in seconds, including initialization and measurement; cleanup has a separate timeout.
+
+MPS management requires a single node, Volta-or-newer NVIDIA GPUs,
+``nvidia-cuda-mps-control`` on ``PATH``, and an in-process CUDA simulator (such
+as ManiSkill). MIG devices are unsupported, and subprocess or CPU simulators
+(such as LIBERO, CALVIN, or Habitat) do not create a CUDA context inside the
+env worker process and time out during MPS attachment verification.
+
+Automatic tuning additionally requires homogeneous visible GPUs, matching
+env/rollout placement, at least two rollout pipeline stages, and standard
+synchronous embodied rollouts with the HuggingFace backend. Use fixed quotas
+for ``runner.use_training_pipeline``, reward-model runs, ReFL, SuperMimic,
+RLT, or prefix off-policy training, or other in-process CUDA rollout backends
+(such as PhyAI engine; subprocess rollout backends such as SGLang are
+unsupported). Calibration uses frozen weights; assess overall training
+performance with end-to-end timings.
+
+Calibration and training write outputs under ``runner.logger.log_path``:
+
+.. list-table:: MPS Output Paths
+   :header-rows: 1
+   :widths: 42 58
+
+   * - Path (relative to ``runner.logger.log_path``)
+     - Description
+   * - ``run_embodiment.log``
+     - Main log recording trial results, fallback decisions, selected quotas, timings, and gain.
+   * - ``training.yaml``
+     - Final resolved configuration used to launch training.
+   * - ``mps_tuning/resource_probe/resources.json``
+     - Measured mapping from MPS percentages to GPU SM limits.
+   * - ``mps_tuning/<trial>/run.log``
+     - Worker output for a single calibration trial.
+   * - ``mps_tuning/<trial>/measurement.json``
+     - Median window and service timings recorded by a trial.
+   * - ``mps_tuning/<trial>/input.yaml``
+     - Resolved configuration used by a trial.

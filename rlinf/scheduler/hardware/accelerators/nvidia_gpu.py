@@ -462,15 +462,33 @@ class NvidiaGPUManager(AcceleratorManager):
 
         if visible_devices is None or visible_devices == "":
             return []
-        else:
-            try:
-                visible_devices = [int(v.strip()) for v in visible_devices.split(",")]
-            except ValueError:
-                raise ValueError(
-                    f"Invalid visible device IDs: {visible_devices}. "
-                    "Please ensure they are integers separated by commas."
-                )
-            return visible_devices
+        try:
+            return [int(v.strip()) for v in visible_devices.split(",")]
+        except ValueError:
+            from .mps import SESSION_ENV, visible_device_indices
+
+            if os.environ.get(SESSION_ENV):
+                return visible_device_indices(visible_devices)
+            raise ValueError(
+                f"Invalid visible device IDs: {visible_devices}. "
+                "Please ensure they are integers separated by commas."
+            )
+
+    @staticmethod
+    def get_mps_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
+        """Return pre-CUDA MPS environment overrides when an MPS session is active."""
+        from .mps import SESSION_ENV, worker_environment
+
+        if not env_vars.get(SESSION_ENV):
+            return {}
+        return worker_environment(env_vars)
+
+    @staticmethod
+    def verify_mps_client() -> None:
+        """Verify this NVIDIA worker attached to an active MPS session if selected."""
+        from .mps import verify_current_process
+
+        verify_current_process()
 
     @staticmethod
     def get_ccl_backend():

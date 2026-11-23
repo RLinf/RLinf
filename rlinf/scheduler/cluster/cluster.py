@@ -32,7 +32,7 @@ from packaging import version as vs
 from ray._private import ray_logging
 from ray.actor import ActorHandle
 
-from ..hardware.accelerators.accelerator import ProfileConfig
+from ..hardware.accelerators.accelerator import AcceleratorUtil, ProfileConfig
 from .config import ClusterConfig, CollectiveConfig
 from .node import NodeGroupInfo, NodeInfo, NodeProbe
 from .utils import DistributedRayLogCollector
@@ -114,6 +114,8 @@ class ClusterEnvVar(str, Enum):
     workers append atomic state-transition records to this path. On multi-node
     clusters, the path must reside on a filesystem shared across all nodes.
     """
+    MPS_SESSION = "MPS_SESSION"
+    """Internal runtime state for a launcher-owned single-node NVIDIA MPS session."""
 
 
 class PathEnvMergeMode(str, Enum):
@@ -149,6 +151,7 @@ class Cluster:
         ClusterEnvVar.PATH_ENV_MERGE_MODE: PathEnvMergeMode.APPEND.value,
         ClusterEnvVar.CODE_WORKING_DIR: "0",
         ClusterEnvVar.SCHEDULER_TRACE_PATH: None,
+        ClusterEnvVar.MPS_SESSION: None,
     }
     PATH_LIKE_ENV_VARS = {
         "PYTHONPATH",
@@ -492,8 +495,7 @@ class Cluster:
             # Exit the main process if SIGUSR1 is received, which is sent by the worker group when an exception occurs.
             sys.stdout.flush()
             sys.stderr.flush()
-            if self._distributed_log_collector is not None:
-                self._distributed_log_collector.stop()
+            self.stop_distributed_log_collector()
 
             if ray.is_initialized():
                 # Mimic ray's sleep before shutdown to ensure log messages are flushed
@@ -503,6 +505,11 @@ class Cluster:
             exit(-1)
 
         signal.signal(signal.SIGUSR1, signal_handler)
+
+    def stop_distributed_log_collector(self) -> None:
+        """Stop and drain the distributed Ray log collector if running."""
+        if self._distributed_log_collector is not None:
+            self._distributed_log_collector.stop()
 
     def _start_local_ray(self, ray_init_kwargs: dict[str, Any]):
         """Start a local Ray instance, retrying once if the node fails to come up.
@@ -946,7 +953,18 @@ class Cluster:
                 merged_env_vars,
                 self._runtime_code_sync_strip_roots,
             )
-        explicit_env_keys = set(env_vars.keys()) | set(cfg_node_env_vars.keys())
+        mps_env_vars = {}
+        if len(nodes) == 1:
+            mps_env_vars = AcceleratorUtil.get_mps_worker_env_vars(
+                node.accelerator_type, merged_env_vars
+            )
+            if mps_env_vars:
+                merged_env_vars.update(mps_env_vars)
+        explicit_env_keys = (
+            set(env_vars.keys())
+            | set(cfg_node_env_vars.keys())
+            | set(mps_env_vars.keys())
+        )
         runtime_env_vars = {
             key: value
             for key, value in merged_env_vars.items()
