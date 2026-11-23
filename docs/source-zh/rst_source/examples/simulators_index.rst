@@ -108,6 +108,12 @@
 
       在 MT50 和 ML45 任务上用 PPO 或 GRPO 微调 π₀、π₀.₅ 和 OpenVLA-OFT。
 
+   .. grid-item-card:: mjlab（Microduck）
+      :link: embodied/mjlab_microduck
+      :link-type: doc
+
+      在 mjlab 中用非对称 MLP + PPO 训练 Microduck 双足行走与动作任务。
+
    .. grid-item-card:: MuJoCo Warp
       :img-top: https://raw.githubusercontent.com/google-deepmind/mujoco_warp/main/benchmarks/humanoid/rollout_three_humanoids.webp
       :img-alt: MuJoCo Warp 运动控制
@@ -195,6 +201,7 @@
    LIBERO <embodied/libero>
    ManiSkill <embodied/maniskill>
    MetaWorld <embodied/metaworld>
+   mjlab（Microduck） <embodied/mjlab_microduck>
    MuJoCo Warp <embodied/mujoco_warp>
    PolaRiS <embodied/polaris>
    真机仿真器 <embodied/real_simulator>
