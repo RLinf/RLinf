@@ -4942,6 +4942,97 @@ def test_steam_gate_maps_processor_cameras_to_env_observations():
         SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg(main_image_key="image"))
 
 
+class _FakeGR00TActionServer:
+    """Answer ``/v1/actions/generations`` with one env action chunk per input."""
+
+    def __init__(self):
+        self.requests = []
+
+    def post(self, path, payload, **options):
+        self.requests.append((path, payload, options))
+        params = payload["parameters"]
+        n = len(payload["input"]["task"])
+        data = []
+        # Reverse order: the client must restore env order from input_index.
+        for i in reversed(range(n)):
+            values = np.full((params["action_chunk"], 7), float(i), dtype=np.float32)
+            data.append({"input_index": i, "action": {"values": values}})
+        return {"object": "action.generation", "data": data}
+
+
+def _gr00t_sglang_adapter():
+    from rlinf.models.embodiment.sglang_adapter import get_sglang_adapter_cls
+
+    cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "model": {
+                    "model_type": "gr00t",
+                    "num_action_chunks": 5,
+                    "action_dim": 7,
+                    "denoising_steps": 4,
+                }
+            }
+        }
+    )
+    return get_sglang_adapter_cls("gr00t")(cfg, rank=0)
+
+
+def test_gr00t_sglang_sends_one_step_of_raw_observations_in_one_request():
+    # The server runs a request as one batch, and splitting a step's envs
+    # changes the padded batch and so the actions.
+    adapter = _gr00t_sglang_adapter()
+    server = _FakeGR00TActionServer()
+    n = 3
+    env_obs = {
+        "main_images": torch.randint(0, 256, (n, 8, 8, 3), dtype=torch.uint8),
+        "wrist_images": torch.randint(0, 256, (n, 8, 8, 3), dtype=torch.uint8),
+        "states": torch.randn(n, 8, dtype=torch.float64),
+        "task_descriptions": ["pick a", "pick b", "pick c"],
+        "_rlinf_stage_id": 0,
+    }
+
+    actions, _ = adapter.request_actions(server, env_obs, mode="eval")
+
+    assert len(server.requests) == 1
+    path, payload, options = server.requests[0]
+    assert path == "/v1/actions/generations" and options["msgpack"]
+    observation = payload["input"]["observation"]
+    assert payload["input"]["task"] == env_obs["task_descriptions"]
+    assert np.array_equal(observation["images"]["image"], env_obs["main_images"])
+    assert np.array_equal(observation["images"]["wrist_image"], env_obs["wrist_images"])
+    assert observation["state"].dtype == np.float32
+    assert np.allclose(observation["state"], env_obs["states"].numpy())
+    # The server returns LIBERO env actions; the env applies no gripper change
+    # for model_type=gr00t, so the adapter must not convert them again.
+    assert payload["parameters"] == {
+        "action_space": "env",
+        "action_chunk": 5,
+        "num_inference_steps": 4,
+    }
+    assert actions.shape == (n, 5, 7) and actions.dtype == torch.float32
+    assert [actions[i, 0, 0].item() for i in range(n)] == [0.0, 1.0, 2.0]
+
+
+def test_gr00t_sglang_rejects_training_and_short_responses():
+    adapter = _gr00t_sglang_adapter()
+    env_obs = {
+        "main_images": torch.zeros(2, 8, 8, 3, dtype=torch.uint8),
+        "wrist_images": torch.zeros(2, 8, 8, 3, dtype=torch.uint8),
+        "states": torch.zeros(2, 8),
+        "task_descriptions": ["a", "b"],
+    }
+    with pytest.raises(ValueError, match="evaluation only"):
+        adapter.validate_training(None)
+    with pytest.raises(ValueError, match="does not support training"):
+        adapter.request_actions(_FakeGR00TActionServer(), env_obs, mode="train")
+
+    _, state = adapter.build_request(env_obs)
+    one_env = {"data": [{"input_index": 0, "action": {"values": np.zeros((5, 7))}}]}
+    with pytest.raises(RuntimeError, match="Expected 2 GR00T actions, got 1"):
+        adapter.parse_response(one_env, state)
+
+
 def _gr00t_npu_patch_modules():
     from rlinf.models.embodiment.gr00t.gr00t_n1d5 import npu_patches as n1d5
     from rlinf.models.embodiment.gr00t.gr00t_n1d6 import npu_patches as n1d6

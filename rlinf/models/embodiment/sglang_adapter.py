@@ -250,6 +250,17 @@ def _register_builtin_sglang_adapters():
         force=True,
     )
 
+    def _build_gr00t_sglang_adapter():
+        from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
+
+        return GR00TSGLangAdapter
+
+    register_sglang_adapter(
+        SupportedModel.GR00T.value,
+        _build_gr00t_sglang_adapter,
+        force=True,
+    )
+
 
 _register_builtin_sglang_adapters()
 
