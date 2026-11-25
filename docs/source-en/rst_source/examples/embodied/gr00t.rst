@@ -547,6 +547,49 @@ Update the SFT model path:
 
 --------------
 
+Run PPO With SGLang Rollout
+----------------------------------------
+
+For GR00T N1.5, you can run the rollout on an SGLang server. The actor still trains with FSDP and sends its weights to the server after each update. The config ``examples/embodiment/config/libero_spatial_ppo_gr00t_sglang.yaml`` uses the same PPO settings as ``libero_spatial_ppo_gr00t``.
+
+The rollout worker and its server run in an SGLang serving environment. Prepare it as described in :doc:`GR00T N1.5 SGLang Evaluation <../../evaluations/guides/gr00t_sglang>`. The actor and env stay in the GR00T environment.
+
+.. warning::
+
+   Both environments must have the same Ray version and the same NCCL library. If the NCCL versions differ, GPU tensor transfers between the rollout and the other workers hang.
+
+In the config, set the serving interpreter, the GPUs, and the checkpoint:
+
+.. code:: yaml
+
+   cluster:
+     node_groups:
+       - label: sglang
+         node_ranks: 0
+         env_configs:
+           - node_ranks: 0
+             python_interpreter_path: /path/to/sglang_venv/bin/python
+     component_placement:
+       actor: 0-3
+       env: 4-7
+       rollout:
+         node_group: sglang
+         placement: 4-7
+
+   actor:
+     model:
+       model_path: /path/to/RLinf-Gr00t-SFT-Spatial
+
+Then run:
+
+.. code:: bash
+
+   bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_gr00t_sglang
+
+On LIBERO-Spatial, the first update from the SFT weights shows ``actor/clip_fraction`` at about 0.002 and ``actor/ratio_abs`` at about 0.035. The Hugging Face rollout gives 0 for both. The gap comes from the serving environment, which uses a different PyTorch build and different attention kernels from the actor.
+
+--------------
+
 .. _gr00t-hardware:
 
 Run on Different Hardware Backends

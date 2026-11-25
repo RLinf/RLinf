@@ -540,6 +540,49 @@ GR00T-N1.5的动作头包含dropout层，这会干扰对数概率的计算，因
 
 --------------
 
+用 SGLang rollout 运行 PPO
+----------------------------------------
+
+GR00T N1.5 的 rollout 可以在 SGLang server 上运行。actor 仍用 FSDP 训练，每次更新后把权重同步给 server。示例配置 ``examples/embodiment/config/libero_spatial_ppo_gr00t_sglang.yaml`` 的 PPO 设置与 ``libero_spatial_ppo_gr00t`` 相同。
+
+rollout worker 和它的 server 运行在 SGLang 服务环境里，准备方法见 :doc:`GR00T N1.5 SGLang 评测 <../../evaluations/guides/gr00t_sglang>`。actor 和 env 仍在 GR00T 环境里运行。
+
+.. warning::
+
+   两个环境的 Ray 版本和 NCCL 库必须一致。NCCL 版本不同时，rollout 与其他 worker 之间传输 GPU 张量会卡住。
+
+在配置里填写服务环境的解释器、GPU 和 checkpoint：
+
+.. code:: yaml
+
+   cluster:
+     node_groups:
+       - label: sglang
+         node_ranks: 0
+         env_configs:
+           - node_ranks: 0
+             python_interpreter_path: /path/to/sglang_venv/bin/python
+     component_placement:
+       actor: 0-3
+       env: 4-7
+       rollout:
+         node_group: sglang
+         placement: 4-7
+
+   actor:
+     model:
+       model_path: /path/to/RLinf-Gr00t-SFT-Spatial
+
+然后运行：
+
+.. code:: bash
+
+   bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_gr00t_sglang
+
+在 LIBERO-Spatial 上，从 SFT 权重开始的第一次更新中，``actor/clip_fraction`` 约为 0.002，\ ``actor/ratio_abs`` 约为 0.035；Hugging Face rollout 这两项都是 0。差异来自服务环境：它的 PyTorch 版本和 attention kernel 与 actor 不同。
+
+--------------
+
 .. _gr00t-hardware:
 
 在不同硬件后端上运行
