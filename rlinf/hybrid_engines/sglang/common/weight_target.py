@@ -65,7 +65,9 @@ class SGLangWeightTarget(torch.nn.Module):
     """Apply actor buckets to a serving module using a model-provided name map.
 
     ``name_mapper`` returns a module-local serving key, or None for actor state
-    that is not served. ``checkpoint_dir`` contains that module's safetensors.
+    that is not served. The served keys and shapes come from ``checkpoint_dir``,
+    which contains exactly that module's safetensors, or from ``shapes`` when
+    the module's checkpoint holds more or fewer tensors than it serves.
     Validation is shared; model adapters own the mapping.
     """
 
@@ -73,23 +75,30 @@ class SGLangWeightTarget(torch.nn.Module):
         self,
         load_weights: Callable[[str, list[tuple[str, torch.Tensor]]], None],
         *,
-        checkpoint_dir: str | Path,
+        checkpoint_dir: str | Path | None = None,
+        shapes: Mapping[str, tuple[int, ...]] | None = None,
         target_module: str,
         name_mapper: Callable[[str], str | None],
     ) -> None:
         super().__init__()
         from safetensors import safe_open
 
+        if (checkpoint_dir is None) == (shapes is None):
+            raise ValueError("Pass exactly one of checkpoint_dir and shapes")
         self.load_weights = load_weights
         self.target_module = target_module
         self.name_mapper = name_mapper
-        self.shapes: dict[str, tuple[int, ...]] = {}
+        self.shapes: dict[str, tuple[int, ...]] = dict(shapes or {})
         self._full_sync = False
         self._received_names: set[str] = set()
         self._patch_module: torch.nn.Module | None = None
         self._patch_specs: (
             list[tuple[str, str, tuple[int, int, int] | None, tuple[int, ...]]] | None
         ) = None
+        if shapes is not None:
+            if not self.shapes:
+                raise ValueError(f"No serving weights declared for {target_module}")
+            return
         for path in sorted(Path(checkpoint_dir).glob("*.safetensors")):
             with safe_open(path, framework="pt", device="cpu") as reader:
                 for name in reader.keys():

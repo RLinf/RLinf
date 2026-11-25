@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GR00T N1.5 evaluation over SGLang's ``/v1/actions/generations`` endpoint.
+"""GR00T N1.5 evaluation and PPO rollout over SGLang's ``/v1/actions/generations``.
 
 The server owns preprocessing and action decoding. A request carries raw env
 observations (uint8 main and wrist images, raw state, task strings), and the
@@ -21,16 +21,34 @@ un-normalizes with the checkpoint's statistics and maps the gripper with
 ``sign(1 - 2g)``, the same conversion as
 :func:`rlinf.models.embodiment.gr00t.simulation_io.convert_to_libero_action_n1d5`.
 The env side applies no further gripper change for ``model_type=gr00t``.
+
+Training rollouts use the same endpoint with the RL options: one SDE step drawn
+per request (as the HF rollout draws one per batch), the denoising chain,
+per-element log-probs, the value and the preprocessed model inputs. The parsed
+result has the layout and dtypes of the HF rollout's ``predict_action_batch``,
+so the HF/FSDP actor replays it unchanged.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import torch
 
 from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
+
+# Actor tensors the server does not hold: SigLIP pooling head and lm_head.
+_UNSERVED_PREFIXES = (
+    "backbone.eagle_model.vision_model.vision_model.head.",
+    "backbone.eagle_model.language_model.lm_head.",
+)
+_SERVED_PREFIXES = ("backbone.eagle_model.", "action_head.")
+_WRAPPER_NAMES = ("_fsdp_wrapped_module.", "_checkpoint_wrapped_module.", "_orig_mod.")
+_VALUE_HEAD_PREFIX = "action_head.value_head."
+_SERVER_MAX_SEQ_LEN = 570
+_PRECISIONS = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
 class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
@@ -40,7 +58,8 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
     batch, and splitting the envs changes the padded batch and the actions.
     """
 
-    supports_training = False
+    supports_training = True
+    target_module = "policy_model"
 
     def __init__(self, cfg: Any, rank: int):
         model_cfg = cfg.rollout.model
@@ -48,6 +67,97 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
         self.num_action_chunks = int(model_cfg.num_action_chunks)
         self.action_dim = int(model_cfg.action_dim)
         self.num_inference_steps = int(model_cfg.denoising_steps)
+        self.model_dtype = _PRECISIONS[str(model_cfg.get("precision", "bf16"))]
+        rl_cfg = model_cfg.get("rl_head_config", None) or {}
+        self.noise_method = str(rl_cfg.get("noise_method", "flow_sde"))
+        self.noise_level = float(rl_cfg.get("noise_level", 0.5))
+        self.ignore_last = bool(rl_cfg.get("ignore_last", False))
+        self.add_value_head = bool(model_cfg.get("add_value_head", False))
+
+    def validate_training(self, cfg) -> None:
+        """Reject RL head settings the server's rollout does not reproduce."""
+        actor_model, rollout_model = cfg.actor.model, cfg.rollout.model
+        for key in (
+            "model_type",
+            "model_path",
+            "precision",
+            "num_action_chunks",
+            "action_dim",
+            "denoising_steps",
+            "embodiment_tag",
+            "obs_converter_type",
+            "add_value_head",
+            "rl_head_config",
+        ):
+            if actor_model.get(key) != rollout_model.get(key):
+                raise ValueError(
+                    f"GR00T SGLang training requires the same model.{key} "
+                    "for actor and rollout"
+                )
+        rl_cfg = rollout_model.rl_head_config
+        if self.noise_method not in ("flow_sde", "flow_cps"):
+            raise ValueError(
+                "GR00T SGLang rollout supports noise_method flow_sde or flow_cps, "
+                f"got {self.noise_method!r}"
+            )
+        unsupported = {
+            "joint_logprob": False,
+            "noise_anneal": False,
+            "safe_get_logprob": False,
+            "use_vlm_value": False,
+            "value_vlm_mode": "mean_token",
+            "padding_value": _SERVER_MAX_SEQ_LEN,
+        }
+        for key, expected in unsupported.items():
+            if rl_cfg.get(key, expected) != expected:
+                raise ValueError(
+                    f"GR00T SGLang rollout requires rl_head_config.{key}={expected!r}"
+                )
+        if rollout_model.get("embodiment_tag") != "libero_franka":
+            raise ValueError("GR00T SGLang env actions support libero_franka only")
+        server = cfg.rollout.sglang.server
+        pipeline_config = server.get("pipeline_config", None) or {}
+        if self.add_value_head and not (
+            pipeline_config.get("with_value_head")
+            or pipeline_config.get("value_head_path")
+        ):
+            raise ValueError(
+                "add_value_head needs rollout.sglang.server.pipeline_config."
+                "with_value_head=true so the server holds the synchronized critic"
+            )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15 import (
+            GR00TN15DenoiseStage,
+        )
+
+        if not getattr(GR00TN15DenoiseStage, "supports_action_rollout", False):
+            raise RuntimeError(
+                "GR00T training requires a SGLang checkout with GR00T N1.5 "
+                "action-rollout support in the serving environment"
+            )
+
+    @staticmethod
+    def map_weight_name(name: str) -> str | None:
+        """Map an actor key to its GR00T checkpoint key, or None if not served."""
+        for wrapper in _WRAPPER_NAMES:
+            name = name.replace(wrapper, "")
+        if not name.startswith(_SERVED_PREFIXES) or name.startswith(_UNSERVED_PREFIXES):
+            return None
+        return name
+
+    def create_weight_target(self, load_weights, model_path: str):
+        """Target the server's ``policy_model`` by checkpoint keys plus the critic."""
+        from rlinf.hybrid_engines.sglang.common.weight_target import (
+            SGLangWeightTarget,
+        )
+
+        return SGLangWeightTarget(
+            load_weights,
+            shapes=serving_weight_shapes(
+                _local_checkpoint_dir(model_path), value_head=self.add_value_head
+            ),
+            target_module=self.target_module,
+            name_mapper=self.map_weight_name,
+        )
 
     def build_request(
         self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "eval"
@@ -58,14 +168,38 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             env_obs: LIBERO observations with ``main_images`` and
                 ``wrist_images`` (uint8 ``[N, H, W, 3]``), ``states``
                 (``[N, 8]``) and ``task_descriptions`` (``N`` strings).
-            mode: Only ``"eval"`` is supported.
+            mode: ``"eval"`` returns actions only; ``"train"`` also asks for
+                the RL rollout outputs.
 
         Returns:
-            The request payload and the state :meth:`parse_response` checks.
+            The request payload and the state the response parser checks.
         """
-        if mode != "eval":
-            raise ValueError(f"GR00T SGLang supports eval only, got mode={mode!r}")
+        if mode not in ("train", "eval"):
+            raise ValueError(f"Unsupported GR00T SGLang mode: {mode!r}")
         tasks = [str(task) for task in env_obs["task_descriptions"]]
+        parameters: dict[str, Any] = {
+            "action_space": "env",
+            "action_chunk": self.num_action_chunks,
+            "num_inference_steps": self.num_inference_steps,
+        }
+        state: dict[str, Any] = {"batch_size": len(tasks)}
+        if mode == "train":
+            # HF draws one SDE step per batch; ignore_last only applies to flow_sde.
+            last = self.num_inference_steps - 1
+            if self.noise_method == "flow_sde" and self.ignore_last:
+                last -= 1
+            sde_step = int(torch.randint(0, last + 1, (1,)).item())
+            parameters.update(
+                noise_method=self.noise_method,
+                noise_level=self.noise_level,
+                sde_steps=[sde_step],
+                noise_seed=int(torch.randint(2**31 - 1, (1,)).item()),
+                return_chains=True,
+                return_log_probs=True,
+                return_value=self.add_value_head,
+                return_model_inputs=True,
+            )
+            state["sde_step"] = sde_step
         payload = {
             "input": {
                 "task": tasks,
@@ -77,34 +211,152 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
                     "state": torch.as_tensor(env_obs["states"]).float().cpu().numpy(),
                 },
             },
-            "parameters": {
-                "action_space": "env",
-                "action_chunk": self.num_action_chunks,
-                "num_inference_steps": self.num_inference_steps,
-            },
+            "parameters": parameters,
             "runtime": {"response_format": "envelope", "output_format": "numpy"},
         }
-        return payload, {"batch_size": len(tasks)}
+        return payload, state
+
+    def send_request(self, client, payload, state, mode="eval", **http_options):
+        """POST msgpack to the action endpoint in both modes and parse the reply."""
+        response = client.post(self.action_path, payload, msgpack=True, **http_options)
+        if mode == "train":
+            return self.parse_rollout_response(response, state)
+        return self.parse_response(response, state)
 
     def parse_response(
         self, resp: dict[str, Any], state: dict[str, Any]
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Return env actions ``[N, num_action_chunks, action_dim]`` in env order."""
+        data = self._records(resp, state)
+        return self._actions(data), {}
+
+    def parse_rollout_response(
+        self, resp: dict[str, Any], state: dict[str, Any]
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Return env actions and the HF rollout's ``prev_*`` and ``forward_inputs``."""
+        data = self._records(resp, state)
+        batch = len(data)
+        steps = self.num_inference_steps
+        chains = _stack(data, "chains").to(self.model_dtype)
+        log_probs = _stack(data, "log_probs")
+        if tuple(chains.shape[1:2]) != (steps + 1,) or log_probs.shape[1] != steps:
+            raise RuntimeError(
+                f"GR00T rollout returned {tuple(chains.shape)} chains and "
+                f"{tuple(log_probs.shape)} log-probs for {steps} denoising steps"
+            )
+        log_probs = log_probs[:, :, : self.num_action_chunks, : self.action_dim]
+        if self.add_value_head:
+            values = _stack(data, "value").reshape(batch, 1).to(self.model_dtype)
+        else:
+            values = torch.zeros((batch, 1), dtype=self.model_dtype)
+        inputs = {
+            name: torch.from_numpy(
+                np.stack([np.asarray(item["model_inputs"][name]) for item in data])
+            )
+            for name in data[0]["model_inputs"]
+        }
+        pixels = inputs["pixel_values"]
+        forward_inputs = {
+            "chains": chains,
+            "denoise_inds": torch.full((batch, steps), state["sde_step"]),
+            # The HF rollout casts every float32 model input to bf16.
+            "state": inputs["state"].to(torch.bfloat16),
+            "state_mask": inputs["state_mask"].bool(),
+            "eagle_input_ids": inputs["input_ids"].long(),
+            "eagle_attention_mask": inputs["attention_mask"].long(),
+            "eagle_pixel_values": pixels.to(torch.bfloat16),
+            "eagle_image_sizes": torch.tensor(pixels.shape[-2:]).expand(
+                batch, pixels.shape[1], 2
+            ),
+            "embodiment_id": inputs["embodiment_id"].long().reshape(batch),
+        }
+        return self._actions(data), {
+            "prev_logprobs": log_probs.to(self.model_dtype),
+            "prev_values": values,
+            "forward_inputs": forward_inputs,
+        }
+
+    def _records(self, resp: dict[str, Any], state: dict[str, Any]) -> list[dict]:
         data = sorted(resp.get("data") or [], key=lambda item: item["input_index"])
-        expected = (self.num_action_chunks, self.action_dim)
         if len(data) != state["batch_size"]:
             raise RuntimeError(
                 f"Expected {state['batch_size']} GR00T actions, got {len(data)}"
             )
+        return data
+
+    def _actions(self, data: list[dict]) -> torch.Tensor:
         actions = np.stack(
             [np.asarray(item["action"]["values"], dtype=np.float32) for item in data]
         )
+        expected = (self.num_action_chunks, self.action_dim)
         if actions.shape[1:] != expected:
             raise RuntimeError(
                 f"Expected GR00T action chunks of shape {expected}, "
                 f"got {actions.shape[1:]}"
             )
-        return torch.from_numpy(actions), {}
+        return torch.from_numpy(actions)
+
+
+def serving_weight_shapes(
+    checkpoint_dir: str | Path, *, value_head: bool
+) -> dict[str, tuple[int, ...]]:
+    """Checkpoint keys the server holds, with shapes, plus RLinf's critic head.
+
+    Args:
+        checkpoint_dir: Local GR00T N1.5 checkpoint directory (``*.safetensors``).
+        value_head: Whether the actor trains (and syncs) a value head.
+
+    Returns:
+        ``{checkpoint key: shape}`` covering every served parameter.
+    """
+    from safetensors import safe_open
+
+    shapes: dict[str, tuple[int, ...]] = {}
+    for path in sorted(Path(checkpoint_dir).glob("*.safetensors")):
+        with safe_open(str(path), framework="pt", device="cpu") as reader:
+            for name in reader.keys():
+                if GR00TSGLangAdapter.map_weight_name(name) == name:
+                    shapes[name] = tuple(reader.get_slice(name).get_shape())
+    if not shapes:
+        raise ValueError(f"No GR00T N1.5 safetensors found in {checkpoint_dir}")
+    if value_head and not any(k.startswith(_VALUE_HEAD_PREFIX) for k in shapes):
+        from rlinf.models.embodiment.modules.value_head import ValueHead
+
+        # Same construction as FlowMatchingActionHeadForRLActionPrediction.
+        with torch.device("meta"):
+            head = ValueHead(
+                input_dim=3584,
+                hidden_sizes=(1024, 512, 256),
+                output_dim=1,
+                activation="relu",
+                bias_last=True,
+            )
+        for name, param in head.named_parameters():
+            shapes[_VALUE_HEAD_PREFIX + name] = tuple(param.shape)
+    return shapes
+
+
+def _local_checkpoint_dir(model_path: str) -> Path:
+    path = Path(model_path)
+    if path.is_dir():
+        return path
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            model_path,
+            allow_patterns=["*.json", "*.safetensors"],
+            local_files_only=True,
+        )
+    )
+
+
+def _stack(data: list[dict], key: str) -> torch.Tensor:
+    if any(key not in item for item in data):
+        raise RuntimeError(f"GR00T rollout response is missing {key!r}")
+    return torch.from_numpy(
+        np.stack([np.asarray(item[key], dtype=np.float32) for item in data])
+    )
 
 
 def _uint8_images(images: Any) -> np.ndarray:

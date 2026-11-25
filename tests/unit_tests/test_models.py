@@ -4943,39 +4943,89 @@ def test_steam_gate_maps_processor_cameras_to_env_observations():
 
 
 class _FakeGR00TActionServer:
-    """Answer ``/v1/actions/generations`` with one env action chunk per input."""
+    """Answer ``/v1/actions/generations`` with one env action chunk per input.
 
-    def __init__(self):
+    Train requests also get chains, log-probs, a value and the model inputs,
+    each filled with the input index.
+    """
+
+    def __init__(self, steps=4, horizon=16, dim=32):
         self.requests = []
+        self.shape = (steps, horizon, dim)
 
     def post(self, path, payload, **options):
         self.requests.append((path, payload, options))
         params = payload["parameters"]
         n = len(payload["input"]["task"])
+        steps, horizon, dim = self.shape
         data = []
         # Reverse order: the client must restore env order from input_index.
         for i in reversed(range(n)):
             values = np.full((params["action_chunk"], 7), float(i), dtype=np.float32)
-            data.append({"input_index": i, "action": {"values": values}})
+            record = {"input_index": i, "action": {"values": values}}
+            if params.get("return_chains"):
+                fill = lambda *shape, dtype=np.float32: np.full(shape, i, dtype)  # noqa: E731
+                record.update(
+                    chains=fill(steps + 1, horizon, dim),
+                    log_probs=np.arange(steps * horizon * dim, dtype=np.float32)
+                    .reshape(steps, horizon, dim)
+                    .__add__(i),
+                    value=np.float32(i),
+                    model_inputs={
+                        "pixel_values": fill(2, 3, 4, 4),
+                        "input_ids": fill(6, dtype=np.int64),
+                        "attention_mask": np.ones(6, np.int64),
+                        "state": fill(1, 64) + 0.25,
+                        "state_mask": np.ones((1, 64), bool),
+                        "embodiment_id": np.int64(31),
+                    },
+                )
+            data.append(record)
         return {"object": "action.generation", "data": data}
 
 
-def _gr00t_sglang_adapter():
-    from rlinf.models.embodiment.sglang_adapter import get_sglang_adapter_cls
-
-    cfg = OmegaConf.create(
+def _gr00t_sglang_cfg(**rl_head_config):
+    model = {
+        "model_type": "gr00t",
+        "model_path": "/ckpt",
+        "precision": "bf16",
+        "num_action_chunks": 5,
+        "action_dim": 7,
+        "denoising_steps": 4,
+        "embodiment_tag": "libero_franka",
+        "add_value_head": True,
+        "rl_head_config": {
+            "noise_method": "flow_sde",
+            "noise_level": 0.5,
+            "padding_value": 570,
+            **rl_head_config,
+        },
+    }
+    return OmegaConf.create(
         {
+            "actor": {"model": model},
             "rollout": {
-                "model": {
-                    "model_type": "gr00t",
-                    "num_action_chunks": 5,
-                    "action_dim": 7,
-                    "denoising_steps": 4,
-                }
-            }
+                "model": model,
+                "sglang": {"server": {"pipeline_config": {"with_value_head": True}}},
+            },
         }
     )
-    return get_sglang_adapter_cls("gr00t")(cfg, rank=0)
+
+
+def _gr00t_sglang_adapter(**rl_head_config):
+    from rlinf.models.embodiment.sglang_adapter import get_sglang_adapter_cls
+
+    return get_sglang_adapter_cls("gr00t")(_gr00t_sglang_cfg(**rl_head_config), rank=0)
+
+
+def _gr00t_env_obs(n):
+    return {
+        "main_images": torch.randint(0, 256, (n, 8, 8, 3), dtype=torch.uint8),
+        "wrist_images": torch.randint(0, 256, (n, 8, 8, 3), dtype=torch.uint8),
+        "states": torch.randn(n, 8, dtype=torch.float64),
+        "task_descriptions": [f"pick {i}" for i in range(n)],
+        "_rlinf_stage_id": 0,
+    }
 
 
 def test_gr00t_sglang_sends_one_step_of_raw_observations_in_one_request():
@@ -4984,13 +5034,7 @@ def test_gr00t_sglang_sends_one_step_of_raw_observations_in_one_request():
     adapter = _gr00t_sglang_adapter()
     server = _FakeGR00TActionServer()
     n = 3
-    env_obs = {
-        "main_images": torch.randint(0, 256, (n, 8, 8, 3), dtype=torch.uint8),
-        "wrist_images": torch.randint(0, 256, (n, 8, 8, 3), dtype=torch.uint8),
-        "states": torch.randn(n, 8, dtype=torch.float64),
-        "task_descriptions": ["pick a", "pick b", "pick c"],
-        "_rlinf_stage_id": 0,
-    }
+    env_obs = _gr00t_env_obs(n)
 
     actions, _ = adapter.request_actions(server, env_obs, mode="eval")
 
@@ -5014,23 +5058,112 @@ def test_gr00t_sglang_sends_one_step_of_raw_observations_in_one_request():
     assert [actions[i, 0, 0].item() for i in range(n)] == [0.0, 1.0, 2.0]
 
 
-def test_gr00t_sglang_rejects_training_and_short_responses():
+def test_gr00t_sglang_train_rollout_matches_the_hf_rollout_layout():
+    # The FSDP actor replays forward_inputs with GR00T's default_forward, so the
+    # keys, shapes and dtypes must be those of the HF predict_action_batch.
     adapter = _gr00t_sglang_adapter()
-    env_obs = {
-        "main_images": torch.zeros(2, 8, 8, 3, dtype=torch.uint8),
-        "wrist_images": torch.zeros(2, 8, 8, 3, dtype=torch.uint8),
-        "states": torch.zeros(2, 8),
-        "task_descriptions": ["a", "b"],
-    }
-    with pytest.raises(ValueError, match="evaluation only"):
-        adapter.validate_training(None)
-    with pytest.raises(ValueError, match="does not support training"):
-        adapter.request_actions(_FakeGR00TActionServer(), env_obs, mode="train")
+    server = _FakeGR00TActionServer()
+    n = 3
+    torch.manual_seed(0)
+    actions, result = adapter.request_actions(server, _gr00t_env_obs(n), mode="train")
 
-    _, state = adapter.build_request(env_obs)
+    path, payload, options = server.requests[0]
+    params = payload["parameters"]
+    assert path == "/v1/actions/generations" and options["msgpack"]
+    assert params["noise_method"] == "flow_sde" and params["noise_level"] == 0.5
+    assert len(params["sde_steps"]) == 1 and 0 <= params["sde_steps"][0] < 4
+    assert isinstance(params["noise_seed"], int)
+    assert all(
+        params[key]
+        for key in (
+            "return_chains",
+            "return_log_probs",
+            "return_value",
+            "return_model_inputs",
+        )
+    )
+    assert [actions[i, 0, 0].item() for i in range(n)] == [0.0, 1.0, 2.0]
+    logprobs = result["prev_logprobs"]
+    assert logprobs.shape == (n, 4, 5, 7) and logprobs.dtype == torch.bfloat16
+    full = torch.arange(4 * 16 * 32, dtype=torch.float32).reshape(4, 16, 32)
+    assert torch.equal(logprobs[1], (full[:, :5, :7] + 1).to(torch.bfloat16))
+    assert result["prev_values"].tolist() == [[0.0], [1.0], [2.0]]
+    assert result["prev_values"].dtype == torch.bfloat16
+    fwd = result["forward_inputs"]
+    expected = {
+        "chains": ((n, 5, 16, 32), torch.bfloat16),
+        "denoise_inds": ((n, 4), torch.int64),
+        "state": ((n, 1, 64), torch.bfloat16),
+        "state_mask": ((n, 1, 64), torch.bool),
+        "eagle_input_ids": ((n, 6), torch.int64),
+        "eagle_attention_mask": ((n, 6), torch.int64),
+        "eagle_pixel_values": ((n, 2, 3, 4, 4), torch.bfloat16),
+        "eagle_image_sizes": ((n, 2, 2), torch.int64),
+        "embodiment_id": ((n,), torch.int64),
+    }
+    assert {k: (tuple(v.shape), v.dtype) for k, v in fwd.items()} == expected
+    assert torch.all(fwd["denoise_inds"] == params["sde_steps"][0])
+    assert fwd["chains"][2].eq(2).all() and fwd["state"][1, 0, 0].item() == 1.25
+    assert torch.all(fwd["eagle_image_sizes"] == 4)
+
+
+def test_gr00t_sglang_validates_rl_head_and_short_responses():
+    adapter = _gr00t_sglang_adapter(joint_logprob=True)
+    with pytest.raises(ValueError, match="joint_logprob"):
+        adapter.validate_training(_gr00t_sglang_cfg(joint_logprob=True))
+    cfg = _gr00t_sglang_cfg()
+    cfg.rollout.sglang.server.pipeline_config.with_value_head = False
+    with pytest.raises(ValueError, match="with_value_head"):
+        _gr00t_sglang_adapter().validate_training(cfg)
+
+    _, state = adapter.build_request(_gr00t_env_obs(2))
     one_env = {"data": [{"input_index": 0, "action": {"values": np.zeros((5, 7))}}]}
     with pytest.raises(RuntimeError, match="Expected 2 GR00T actions, got 1"):
         adapter.parse_response(one_env, state)
+
+
+def test_gr00t_sglang_weight_target_covers_served_checkpoint_keys(tmp_path):
+    from safetensors.torch import save_file
+
+    from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
+
+    served = {
+        "backbone.eagle_model.mlp1.0.weight": torch.ones(2, 3),
+        "backbone.eagle_model.language_model.model.norm.weight": torch.ones(3),
+        "action_head.vlln.weight": torch.ones(4),
+    }
+    unserved = {
+        "backbone.eagle_model.language_model.lm_head.weight": torch.ones(5, 3),
+        "backbone.eagle_model.vision_model.vision_model.head.probe": torch.ones(1),
+    }
+    save_file({**served, **unserved}, str(tmp_path / "model.safetensors"))
+    assert (
+        GR00TSGLangAdapter.map_weight_name(
+            "_fsdp_wrapped_module.action_head._checkpoint_wrapped_module.vlln.weight"
+        )
+        == "action_head.vlln.weight"
+    )
+    assert all(GR00TSGLangAdapter.map_weight_name(k) is None for k in unserved)
+
+    loaded = []
+    target = _gr00t_sglang_adapter().create_weight_target(
+        lambda module, named: loaded.append((module, named)), str(tmp_path)
+    )
+    value_head = {
+        k: v for k, v in target.shapes.items() if k.startswith("action_head.value_")
+    }
+    assert value_head["action_head.value_head.mlp.0.weight"] == (1024, 3584)
+    assert value_head["action_head.value_head.mlp.6.weight"] == (1, 256)
+    actor_state = {k: torch.zeros(s) for k, s in target.shapes.items()}
+    target.begin_sync(full=True)
+    target.load_state_dict({**actor_state})
+    target.finish_sync()
+    assert loaded[0][0] == "policy_model"
+    assert {name for name, _ in loaded[0][1]} == set(served) | set(value_head)
+    target.begin_sync(full=True)
+    target.load_state_dict({"action_head.vlln.weight": torch.ones(4)})
+    with pytest.raises(ValueError, match="missing"):
+        target.finish_sync()
 
 
 def _gr00t_npu_patch_modules():
