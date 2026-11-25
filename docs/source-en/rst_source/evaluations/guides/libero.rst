@@ -41,6 +41,12 @@ Available under ``evaluations/libero/``:
    * - ``libero_spatial_dreamzero_eval_sglang.yaml``
      - Spatial
      - DreamZero (SGLang backend)
+   * - ``libero_spatial_gr00t_eval_hf.yaml``
+     - Spatial
+     - GR00T N1.5
+   * - ``libero_spatial_gr00t_eval_sglang.yaml``
+     - Spatial
+     - GR00T N1.5 (SGLang backend)
    * - ``libero_spatial_fastwam_eval.yaml``
      - Spatial
      - FastWAM
@@ -90,7 +96,7 @@ Available under ``evaluations/libero/``:
      - Long (libero_10)
      - π₀-FAST
 
-For the DreamZero SGLang backend, see :doc:`dreamzero_sglang`. For the Cosmos3 SGLang backend, see :doc:`cosmos3_sglang`.
+For the DreamZero SGLang backend, see :doc:`dreamzero_sglang`. For the Cosmos3 SGLang backend, see :doc:`cosmos3_sglang`. For the GR00T N1.5 SGLang backend, see :doc:`gr00t_sglang`.
 
 To hide inference latency by overlapping it with action-chunk execution, see :doc:`RTC <../../guides/rtc>`.
 
@@ -307,3 +313,4 @@ FAQ
 
    dreamzero_sglang
    cosmos3_sglang
+   gr00t_sglang
