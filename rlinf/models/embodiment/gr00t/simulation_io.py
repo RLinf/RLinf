@@ -261,6 +261,60 @@ def cut_and_resize_images(
     return resized_nhwc
 
 
+def eagle_frames(
+    images: torch.Tensor, *, crop_scale: float = 0.95, size: int = 224
+) -> torch.Tensor:
+    """Run GR00T N1.5's eval video transforms on the CPU.
+
+    The same ops as gr00t's ``VideoToTensor``, ``VideoCrop`` (eval),
+    ``VideoResize`` and ``VideoToNumpy`` in ``LiberoFrankaDataConfig``, the
+    host path the HF rollout runs. The final cast truncates, so the result
+    depends on how this host's torch CPU build rounds the antialiased resize.
+
+    Args:
+        images: uint8 camera frames ``[N, H, W, 3]``.
+        crop_scale: Center-crop scale of ``VideoCrop``.
+        size: Square output size of ``VideoResize``.
+
+    Returns:
+        uint8 frames ``[N, 3, size, size]``, the Eagle processor's input.
+    """
+    import torchvision.transforms.v2.functional as TVF
+
+    if images.dtype != torch.uint8:
+        raise ValueError(f"Expected uint8 camera frames, got {images.dtype}")
+    height, width = images.shape[1:3]
+    frames = (images.cpu().to(torch.float32) / 255.0).permute(0, 3, 1, 2)
+    frames = TVF.center_crop(
+        frames, [int(height * crop_scale), int(width * crop_scale)]
+    )
+    frames = TVF.resize(
+        frames,
+        [size, size],
+        interpolation=TVF.InterpolationMode.BILINEAR,
+        antialias=True,
+    )
+    return (frames * 255).to(torch.uint8).contiguous()
+
+
+def eagle_pixel_table(dtype: torch.dtype) -> torch.Tensor:
+    """Eagle pixel value of each uint8 level: ``(x - 127.5) / 127.5`` in fp32, cast to ``dtype``.
+
+    Computed on the CPU, as the Eagle processor does; a CUDA division by a
+    Python scalar multiplies by the reciprocal and differs by one ulp.
+    """
+    levels = torch.arange(256, dtype=torch.uint8).to(torch.float32)
+    return ((levels - 127.5) / 127.5).to(dtype)
+
+
+def eagle_pixel_values_from_frames(
+    frames: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """Map uint8 Eagle frames to pixel values on their device, bitwise as on the CPU."""
+    table = eagle_pixel_table(dtype).to(frames.device)
+    return table[frames.to(torch.int32)]
+
+
 def normalize_gripper_action(action, binarize=True):
     """
     Changes gripper action (last dimension of action vector) from [0,1] to [+1,-1].

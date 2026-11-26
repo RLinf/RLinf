@@ -24,19 +24,29 @@ The env side applies no further gripper change for ``model_type=gr00t``.
 
 Training rollouts use the same endpoint with the RL options: one SDE step drawn
 per request (as the HF rollout draws one per batch), the denoising chain,
-per-element log-probs, the value and the preprocessed model inputs. The parsed
-result has the layout and dtypes of the HF rollout's ``predict_action_batch``,
-so the HF/FSDP actor replays it unchanged.
+per-element log-probs, the value and the preprocessed model inputs. The server
+does not send the pixels back. The adapter rebuilds the Eagle frames from the
+camera images with the HF rollout's host image path while the server runs, and
+checks them against the server's fingerprint of the pixels its model consumed.
+``forward_inputs`` carries them as uint8 ``eagle_frames``, which the GR00T actor
+maps to the same bf16 pixel values the HF rollout stores; every other field has
+the layout and dtype of the HF rollout's ``predict_action_batch``.
 """
 
 from __future__ import annotations
 
+import functools
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import torch
 
+from rlinf.models.embodiment.gr00t.simulation_io import (
+    eagle_frames,
+    eagle_pixel_table,
+)
 from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
 
 # Actor tensors the server does not hold: SigLIP pooling head and lm_head.
@@ -49,6 +59,8 @@ _WRAPPER_NAMES = ("_fsdp_wrapped_module.", "_checkpoint_wrapped_module.", "_orig
 _VALUE_HEAD_PREFIX = "action_head.value_head."
 _SERVER_MAX_SEQ_LEN = 570
 _PRECISIONS = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+# Same weights as SGLang's GR00T N1.5 `pixel_fingerprint`.
+_FINGERPRINT_PERIOD = 4093
 
 
 class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
@@ -73,6 +85,10 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
         self.noise_level = float(rl_cfg.get("noise_level", 0.5))
         self.ignore_last = bool(rl_cfg.get("ignore_last", False))
         self.add_value_head = bool(model_cfg.get("add_value_head", False))
+        # Rebuilds a train request's Eagle frames while the server runs it.
+        self._rebuild_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="gr00t-eagle-frames"
+        )
 
     def validate_training(self, cfg) -> None:
         """Reject RL head settings the server's rollout does not reproduce."""
@@ -198,6 +214,7 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
                 return_log_probs=True,
                 return_value=self.add_value_head,
                 return_model_inputs=True,
+                return_pixel_values=False,
             )
             state["sde_step"] = sde_step
         payload = {
@@ -217,11 +234,25 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
         return payload, state
 
     def send_request(self, client, payload, state, mode="eval", **http_options):
-        """POST msgpack to the action endpoint in both modes and parse the reply."""
+        """POST msgpack to the action endpoint in both modes and parse the reply.
+
+        A train request rebuilds its Eagle frames on a worker thread meanwhile.
+        """
+        if mode != "train":
+            response = client.post(
+                self.action_path, payload, msgpack=True, **http_options
+            )
+            return self.parse_response(response, state)
+        images = payload["input"]["observation"]["images"]
+        rebuild = self._rebuild_pool.submit(
+            rebuild_eagle_frames, images["image"], images["wrist_image"]
+        )
         response = client.post(self.action_path, payload, msgpack=True, **http_options)
-        if mode == "train":
-            return self.parse_rollout_response(response, state)
-        return self.parse_response(response, state)
+        frames, fingerprint = rebuild.result()
+        return self.parse_rollout_response(
+            response,
+            {**state, "eagle_frames": frames, "pixel_fingerprint": fingerprint},
+        )
 
     def parse_response(
         self, resp: dict[str, Any], state: dict[str, Any]
@@ -233,7 +264,11 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
     def parse_rollout_response(
         self, resp: dict[str, Any], state: dict[str, Any]
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Return env actions and the HF rollout's ``prev_*`` and ``forward_inputs``."""
+        """Return env actions and the HF rollout's ``prev_*`` and ``forward_inputs``.
+
+        ``state`` holds the request's rebuilt ``eagle_frames`` and their
+        ``pixel_fingerprint`` (see :func:`rebuild_eagle_frames`).
+        """
         data = self._records(resp, state)
         batch = len(data)
         steps = self.num_inference_steps
@@ -255,7 +290,10 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             )
             for name in data[0]["model_inputs"]
         }
-        pixels = inputs["pixel_values"]
+        frames = state["eagle_frames"]
+        _check_pixel_fingerprint(
+            inputs.get("pixel_fingerprint"), state["pixel_fingerprint"]
+        )
         forward_inputs = {
             "chains": chains,
             "denoise_inds": torch.full((batch, steps), state["sde_step"]),
@@ -264,9 +302,9 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             "state_mask": inputs["state_mask"].bool(),
             "eagle_input_ids": inputs["input_ids"].long(),
             "eagle_attention_mask": inputs["attention_mask"].long(),
-            "eagle_pixel_values": pixels.to(torch.bfloat16),
-            "eagle_image_sizes": torch.tensor(pixels.shape[-2:]).expand(
-                batch, pixels.shape[1], 2
+            "eagle_frames": frames,
+            "eagle_image_sizes": torch.tensor(frames.shape[-2:]).expand(
+                batch, frames.shape[1], 2
             ),
             "embodiment_id": inputs["embodiment_id"].long().reshape(batch),
         }
@@ -295,6 +333,77 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
                 f"got {actions.shape[1:]}"
             )
         return torch.from_numpy(actions)
+
+
+def rebuild_eagle_frames(
+    main_images: np.ndarray, wrist_images: np.ndarray
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rebuild the Eagle frames of one request and fingerprint their pixel values.
+
+    Args:
+        main_images: uint8 ``[N, H, W, 3]`` main camera frames as sent.
+        wrist_images: uint8 ``[N, H, W, 3]`` wrist camera frames as sent.
+
+    Returns:
+        uint8 frames ``[N, 2, 3, 224, 224]`` and the int64 ``[N, 2]``
+        fingerprint SGLang's GR00T N1.5 ``pixel_fingerprint`` gives for their
+        fp32 pixel values.
+    """
+    images = torch.stack(
+        [torch.from_numpy(main_images), torch.from_numpy(wrist_images)], dim=1
+    )
+    batch, cameras = images.shape[:2]
+    frames = eagle_frames(images.flatten(0, 1))
+    frames = frames.reshape(batch, cameras, *frames.shape[1:])
+    return frames, pixel_fingerprint(frames)
+
+
+def pixel_fingerprint(frames: torch.Tensor) -> torch.Tensor:
+    """Per sample ``[sum(bits), sum(bits * w)]`` of the frames' fp32 pixel values.
+
+    ``bits`` is the int32 view of each pixel value and ``w_i = i % 4093 + 1``
+    over the sample's flattened values; per-level counts give both sums
+    exactly without materializing the pixels.
+    """
+    bits = eagle_pixel_table(torch.float32).view(torch.int32).to(torch.int64)
+    flat = frames.reshape(frames.shape[0], -1)
+    weights = _fingerprint_weights(flat.shape[1])
+    out = torch.empty(flat.shape[0], 2, dtype=torch.int64)
+    for row, levels in enumerate(flat):
+        counts = torch.bincount(levels, minlength=256)
+        # Per-level weight sums stay below 2**53, so float64 adds them exactly.
+        weighted = torch.bincount(levels, weights=weights, minlength=256)
+        out[row, 0] = (counts * bits).sum()
+        out[row, 1] = (weighted.to(torch.int64) * bits).sum()
+    return out
+
+
+@functools.cache
+def _fingerprint_weights(count: int) -> torch.Tensor:
+    return (torch.arange(count) % _FINGERPRINT_PERIOD + 1).double()
+
+
+def _check_pixel_fingerprint(
+    returned: torch.Tensor | None, rebuilt: torch.Tensor
+) -> None:
+    if returned is None:
+        raise RuntimeError(
+            "The GR00T rollout response has no model_inputs.pixel_fingerprint; "
+            "the SGLang server must support return_pixel_values=False"
+        )
+    mismatch = (returned.reshape(-1, 2) != rebuilt).any(dim=1)
+    if mismatch.any():
+        rows = mismatch.nonzero().flatten().tolist()
+        raise RuntimeError(
+            f"GR00T pixel fingerprint mismatch on {len(rows)} of {len(mismatch)} "
+            f"samples (first {rows[:8]}): the Eagle frames RLinf rebuilt on this "
+            "host's CPU differ from the pixels the SGLang server's model consumed. "
+            "The image path truncates to uint8, so its result depends on how the "
+            "torch CPU build rounds the antialiased resize (AVX512/AVX2 or "
+            "non-vectorized), and the server's GPU preprocessing reproduces the "
+            "rounding of the host it runs on. Run the rollout worker on the same "
+            "kind of host and torch build as its server."
+        )
 
 
 def serving_weight_shapes(

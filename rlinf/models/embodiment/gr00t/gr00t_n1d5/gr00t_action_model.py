@@ -35,6 +35,7 @@ from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.gr00t.simulation_io import (
     ACTION_CONVERSION_N1D5,
     OBS_CONVERSION,
+    eagle_pixel_values_from_frames,
 )
 from rlinf.models.embodiment.gr00t.utils import (
     backbone_graph_call,
@@ -524,14 +525,20 @@ class GR00T_N1_5_ForRLActionPrediction(GR00T_N1_5, BasePolicy):
         use_cache: bool = False,
         **kwargs,
     ) -> dict[str, Any]:
+        if "eagle_frames" in forward_inputs:
+            # SGLang rollouts store uint8 Eagle frames; these are the bf16 pixel
+            # values the HF rollout stores for the same frames.
+            pixel_values = eagle_pixel_values_from_frames(
+                forward_inputs["eagle_frames"], torch.bfloat16
+            )
+        else:
+            pixel_values = forward_inputs["eagle_pixel_values"]
         normalized_input = {
             "state": forward_inputs["state"],
             "state_mask": forward_inputs["state_mask"],
             "eagle_input_ids": forward_inputs["eagle_input_ids"],
             "eagle_attention_mask": forward_inputs["eagle_attention_mask"],
-            "eagle_pixel_values": forward_inputs["eagle_pixel_values"].reshape(
-                -1, *forward_inputs["eagle_pixel_values"].shape[2:]
-            ),
+            "eagle_pixel_values": pixel_values.reshape(-1, *pixel_values.shape[2:]),
             "eagle_image_sizes": forward_inputs["eagle_image_sizes"].reshape(
                 -1, *forward_inputs["eagle_image_sizes"].shape[2:]
             ),

@@ -4942,22 +4942,55 @@ def test_steam_gate_maps_processor_cameras_to_env_observations():
         SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg(main_image_key="image"))
 
 
+def _gr00t_server_fingerprint(pixel_values: torch.Tensor) -> torch.Tensor:
+    """SGLang's GR00T N1.5 ``pixel_fingerprint`` of fp32 ``[N, ...]`` pixel values."""
+    bits = pixel_values.reshape(len(pixel_values), -1).view(torch.int32).long()
+    weights = torch.arange(bits.shape[1]) % 4093 + 1
+    return torch.stack([bits.sum(1), (bits * weights).sum(1)], dim=1)
+
+
 class _FakeGR00TActionServer:
     """Answer ``/v1/actions/generations`` with one env action chunk per input.
 
     Train requests also get chains, log-probs, a value and the model inputs,
-    each filled with the input index.
+    each filled with the input index, and the fingerprint of the pixel values
+    the server would compute from the request's images (``bump_pixel`` moves
+    one of them by one ulp first).
     """
 
-    def __init__(self, steps=4, horizon=16, dim=32):
+    def __init__(self, steps=4, horizon=16, dim=32, bump_pixel=None):
         self.requests = []
         self.shape = (steps, horizon, dim)
+        self.bump_pixel = bump_pixel
+
+    def _fingerprints(self, images):
+        from rlinf.models.embodiment.gr00t.simulation_io import eagle_frames
+
+        frames = eagle_frames(
+            torch.stack(
+                [
+                    torch.from_numpy(images["image"]),
+                    torch.from_numpy(images["wrist_image"]),
+                ],
+                dim=1,
+            ).flatten(0, 1)
+        )
+        pixels = ((frames.float() - 127.5) / 127.5).reshape(len(images["image"]), -1)
+        if self.bump_pixel is not None:
+            sample, index = self.bump_pixel
+            pixels[sample, index] = torch.nextafter(
+                pixels[sample, index], torch.tensor(2.0)
+            )
+        return _gr00t_server_fingerprint(pixels).numpy()
 
     def post(self, path, payload, **options):
         self.requests.append((path, payload, options))
         params = payload["parameters"]
         n = len(payload["input"]["task"])
         steps, horizon, dim = self.shape
+        if params.get("return_model_inputs"):
+            assert params["return_pixel_values"] is False
+            fingerprints = self._fingerprints(payload["input"]["observation"]["images"])
         data = []
         # Reverse order: the client must restore env order from input_index.
         for i in reversed(range(n)):
@@ -4972,7 +5005,7 @@ class _FakeGR00TActionServer:
                     .__add__(i),
                     value=np.float32(i),
                     model_inputs={
-                        "pixel_values": fill(2, 3, 4, 4),
+                        "pixel_fingerprint": fingerprints[i],
                         "input_ids": fill(6, dtype=np.int64),
                         "attention_mask": np.ones(6, np.int64),
                         "state": fill(1, 64) + 0.25,
@@ -5097,14 +5130,68 @@ def test_gr00t_sglang_train_rollout_matches_the_hf_rollout_layout():
         "state_mask": ((n, 1, 64), torch.bool),
         "eagle_input_ids": ((n, 6), torch.int64),
         "eagle_attention_mask": ((n, 6), torch.int64),
-        "eagle_pixel_values": ((n, 2, 3, 4, 4), torch.bfloat16),
+        "eagle_frames": ((n, 2, 3, 224, 224), torch.uint8),
         "eagle_image_sizes": ((n, 2, 2), torch.int64),
         "embodiment_id": ((n,), torch.int64),
     }
     assert {k: (tuple(v.shape), v.dtype) for k, v in fwd.items()} == expected
     assert torch.all(fwd["denoise_inds"] == params["sde_steps"][0])
     assert fwd["chains"][2].eq(2).all() and fwd["state"][1, 0, 0].item() == 1.25
-    assert torch.all(fwd["eagle_image_sizes"] == 4)
+    assert torch.all(fwd["eagle_image_sizes"] == 224)
+
+
+def test_gr00t_sglang_eagle_frames_map_to_the_hf_rollout_pixels():
+    # The HF rollout stores the Eagle processor's fp32 (x - 127.5) / 127.5
+    # pixels cast to bf16; the actor rebuilds exactly those from the frames.
+    from rlinf.models.embodiment.gr00t.simulation_io import (
+        eagle_pixel_values_from_frames,
+    )
+
+    frames = torch.arange(256, dtype=torch.uint8).repeat(3).reshape(1, 3, 16, 16)
+    expected = ((frames.float() - 127.5) / 127.5).to(torch.bfloat16)
+    pixels = eagle_pixel_values_from_frames(frames, torch.bfloat16)
+    assert pixels.dtype == torch.bfloat16 and torch.equal(pixels, expected)
+
+
+def test_gr00t_sglang_pixel_fingerprint_matches_the_server():
+    # The same frames and values as SGLang's GR00T N1.5 fingerprint test.
+    from rlinf.models.embodiment.gr00t.sglang_adapter import pixel_fingerprint
+
+    count = 2 * 2 * 3 * 224 * 224
+    frames = (
+        ((torch.arange(count) * 7) % 251).to(torch.uint8).reshape(2, 2, 3, 224, 224)
+    )
+    fingerprint = pixel_fingerprint(frames)
+    assert fingerprint.tolist() == [
+        [-12804788565650, -26141431530674901],
+        [-12800459780748, -26136164565561758],
+    ]
+    pixels = (frames.float() - 127.5) / 127.5
+    assert torch.equal(fingerprint, _gr00t_server_fingerprint(pixels))
+
+
+@pytest.mark.parametrize("sample, index", [(0, 0), (1, 150_000), (2, 301_055)])
+def test_gr00t_sglang_rejects_pixels_one_ulp_off(sample, index):
+    adapter = _gr00t_sglang_adapter()
+    server = _FakeGR00TActionServer(bump_pixel=(sample, index))
+    with pytest.raises(RuntimeError, match="fingerprint mismatch on 1 of 3 samples"):
+        adapter.request_actions(server, _gr00t_env_obs(3), mode="train")
+
+
+def test_gr00t_sglang_requires_the_server_pixel_fingerprint():
+    adapter = _gr00t_sglang_adapter()
+    payload, state = adapter.build_request(_gr00t_env_obs(1), mode="train")
+    images = payload["input"]["observation"]["images"]
+    from rlinf.models.embodiment.gr00t.sglang_adapter import rebuild_eagle_frames
+
+    frames, fingerprint = rebuild_eagle_frames(images["image"], images["wrist_image"])
+    response = _FakeGR00TActionServer().post(adapter.action_path, payload)
+    del response["data"][0]["model_inputs"]["pixel_fingerprint"]
+    with pytest.raises(RuntimeError, match="return_pixel_values=False"):
+        adapter.parse_rollout_response(
+            response,
+            {**state, "eagle_frames": frames, "pixel_fingerprint": fingerprint},
+        )
 
 
 def test_gr00t_sglang_validates_rl_head_and_short_responses():
