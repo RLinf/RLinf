@@ -2507,8 +2507,13 @@ class TestMegatronModelConfig:
         "checkpoint_type,mbridge,mtp_options,error",
         [
             ("qwen3_5", True, {}, None),
-            ("qwen3_5", True, {"load_mtp": False}, None),
-            ("qwen3_5", True, {"load_mtp": True, "mtp_loss_scaling_factor": 0.2}, None),
+            (
+                "qwen3_5",
+                True,
+                {"load_mtp": False, "mtp_loss_scaling_factor": 0.2},
+                None,
+            ),
+            ("qwen3_5", True, {"load_mtp": True}, "Dedicated critic models.*load_mtp"),
             ("qwen3_5", False, {}, "mbridge=True"),
             ("qwen3_5", True, {"load_mtp": "false"}, "load_mtp"),
             (
@@ -2733,3 +2738,213 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+    def test_build_transformer_config_converts_string_attention_backend(
+        self, monkeypatch
+    ):
+        from megatron.core.model_parallel_config import ModelParallelConfig
+        from megatron.core.transformer.enums import AttnBackend
+        from omegaconf import OmegaConf
+
+        import rlinf.config as cfg_mod
+
+        monkeypatch.setattr(
+            cfg_mod, "_build_model_parallel_config", lambda cfg: ModelParallelConfig()
+        )
+
+        def make_cfg(backend):
+            return OmegaConf.create(
+                {
+                    "num_layers": 2,
+                    "hidden_size": 16,
+                    "num_attention_heads": 2,
+                    "ffn_hidden_size": 32,
+                    "activation": "swiglu",
+                    "attention_backend": backend,
+                }
+            )
+
+        tf_cfg = cfg_mod.build_transformer_config(make_cfg("flash"))
+        assert tf_cfg.attention_backend is AttnBackend.flash
+        with pytest.raises(ValueError, match="Unknown Megatron attention backend"):
+            cfg_mod.build_transformer_config(make_cfg("not_a_backend"))
+
+
+def test_materialize_multimodal_inputs_and_dense_token_inputs():
+    from rlinf.utils.multimodal import (
+        build_mm_token_type_ids,
+        dense_token_inputs,
+        materialize_multimodal_inputs,
+    )
+
+    img_a = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    img_b = torch.arange(8, 16, dtype=torch.float32).reshape(4, 2)
+    grid = torch.tensor([[1, 2, 2]])
+    mm_a = {
+        "pixel_values": img_a,
+        "image_grid_thw": grid,
+        "mm_token_type_ids": torch.tensor([0, 1, 0], dtype=torch.uint8),
+    }
+    mm_ab = {
+        "pixel_values": [img_a, img_b],
+        "image_grid_thw": torch.cat([grid, grid]),
+        "mm_token_type_ids": torch.tensor([0, 1, 0, 1], dtype=torch.uint8),
+    }
+
+    for rows, mm_rows, exp_px, exp_types in [
+        (
+            [torch.tensor([1, 2]), torch.tensor([10, 11, 12, 13])],
+            [None, mm_a],
+            img_a,
+            [[0, 0, 0, 0], [0, 1, 0, 0]],
+        ),
+        (
+            [torch.tensor([20, 21, 22, 23]), torch.tensor([5, 6])],
+            [mm_ab, None],
+            torch.cat([img_a, img_b]),
+            [[0, 1, 0, 1], [0, 0, 0, 0]],
+        ),
+        ([torch.tensor([7, 8, 9])], [None], None, [[0, 0, 0]]),
+    ]:
+        dense = dense_token_inputs({"input_ids": rows, "multi_modal_inputs": mm_rows})
+        res = materialize_multimodal_inputs(
+            dense["multi_modal_inputs"],
+            "cpu",
+            input_ids=dense["input_ids"],
+            attention_mask=dense["attention_mask"],
+            aligned_mode=True,
+        )
+        assert res["mm_token_type_ids"].tolist() == exp_types
+        if exp_px is None:
+            assert "pixel_values" not in res
+        else:
+            assert torch.equal(res["pixel_values"], exp_px)
+
+    with pytest.raises(ValueError, match="requires both input_ids and attention_mask"):
+        materialize_multimodal_inputs([], "cpu", aligned_mode=True)
+    with pytest.raises(ValueError, match="align_multimodal_inputs=True"):
+        materialize_multimodal_inputs([mm_a], "cpu", aligned_mode=False)
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        materialize_multimodal_inputs(
+            [{"pixel_values": torch.ones(1), "image_grid_thw": torch.ones(1, 3)}],
+            "cpu",
+            input_ids=torch.tensor([[1, 2]]),
+            attention_mask=torch.ones(1, 2),
+            aligned_mode=True,
+        )
+    with pytest.raises(ValueError, match="must be 1D"):
+        materialize_multimodal_inputs(
+            [
+                {
+                    "pixel_values": img_a,
+                    "image_grid_thw": grid,
+                    "mm_token_type_ids": torch.zeros((1, 2), dtype=torch.uint8),
+                }
+            ],
+            "cpu",
+            input_ids=torch.tensor([[1, 2]]),
+            attention_mask=torch.ones(1, 2),
+            aligned_mode=True,
+        )
+    with pytest.raises(ValueError, match="strictly inside sequence length"):
+        build_mm_token_type_ids(4, [[0, 2]])
+
+
+def test_validate_multimodal_learner_cfg():
+    from rlinf.config import (
+        rollout_aligns_multimodal_inputs,
+        validate_multimodal_learner_cfg,
+        validate_rollout_cfg,
+    )
+
+    assert rollout_aligns_multimodal_inputs(OmegaConf.create({})) is False
+    base = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {"actor,critic,rollout": "0-1"}},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "session_server": {"enable": False},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"align_multimodal_inputs": True},
+            },
+            "actor": {
+                "training_backend": "megatron",
+                "model": {
+                    "pipeline_model_parallel_size": 2,
+                    "context_parallel_size": 2,
+                },
+                "megatron": {"mbridge": True},
+            },
+            "critic": {"use_critic_model": False, "training_backend": "fsdp"},
+        }
+    )
+    critic_ok = {
+        "critic.use_critic_model": True,
+        "critic.training_backend": "megatron",
+        "critic.model.pipeline_model_parallel_size": 2,
+        "critic.megatron.mbridge": True,
+    }
+    for updates, error in [
+        ({"rollout.sglang.align_multimodal_inputs": False}, None),
+        (critic_ok, None),
+        (
+            {"runner.task_type": "embodied", "actor.training_backend": "fsdp"},
+            "requires actor to use Megatron",
+        ),
+        ({"actor.megatron.mbridge": False}, "megatron.mbridge=True"),
+        (
+            {"agentloop.is_dynamic_rollout_batch": False},
+            "is_dynamic_rollout_batch=True",
+        ),
+        ({"session_server.enable": True}, "session_server.enable=True"),
+        ({"critic.use_critic_model": True}, "requires critic to use Megatron"),
+        (
+            {
+                "cluster.component_placement": {
+                    "actor,rollout": "0-1",
+                    "inference": "2-3",
+                }
+            },
+            "dedicated inference placement",
+        ),
+    ]:
+        cfg = base.copy()
+        for key, val in updates.items():
+            OmegaConf.update(cfg, key, val, force_add=True)
+        if error:
+            with pytest.raises(ValueError, match=error):
+                validate_multimodal_learner_cfg(cfg)
+        else:
+            validate_multimodal_learner_cfg(cfg)
+
+    rollout_cfg = OmegaConf.create(
+        {
+            "rollout_backend": "sglang",
+            "return_logprobs": False,
+            "model": {"model_type": "qwen3_5", "model_path": "/m"},
+            "sglang": {"serving_mode": "worker_http", "align_multimodal_inputs": True},
+        }
+    )
+    with pytest.raises(ValueError, match="default SGLang rollout worker"):
+        validate_rollout_cfg(
+            rollout_cfg, OmegaConf.create({"recompute_logprobs": False})
+        )
+
+
+def test_http_client_generate_body_encodes_bytes_and_nested_lists():
+    import base64
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    raw_a, raw_b = b"\x89PNG-a", bytearray(b"\xff\xd8-b")
+    body = InferenceHTTPClient._generate_body(
+        prompt=None,
+        input_ids=[1, 2],
+        sampling_params={"temperature": 0},
+        return_logprob=True,
+        image_data=(raw_a, (raw_b, "already-encoded")),
+    )
+    assert body["image_data"] == [
+        base64.b64encode(raw_a).decode("ascii"),
+        [base64.b64encode(raw_b).decode("ascii"), "already-encoded"],
+    ]
