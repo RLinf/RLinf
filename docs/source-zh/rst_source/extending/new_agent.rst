@@ -362,8 +362,117 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 解析器位于外部仓库时，启动前导出 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 即可在所有 Ray Worker 中自动注册（见 :ref:`out-of-tree-extensions`）。
 
+.. _multi-turn-visual-agents:
+
+多轮视觉 Agent（Qwen3.5）
+-------------------------
+
+编写接收图像观测的多轮 Qwen3.5 Agent 时，用 ``MultiAgentLoopWorker`` 替代第 3 步中的 ``AgentLoopWorker`` 并直接重写 ``run_one_query()``，借助 ``self.create_multimodal_turn_state(prompt_ids)`` 自动展开图像占位 token、记录图像区间并缓存图像张量；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - 接口
+     - 作用
+   * - ``self.create_multimodal_turn_state(prompt_ids)``
+     - 初始化单条轨迹状态，复用当前 Worker 的 Hugging Face processor、``actor.model.precision`` 精度与图像缓存。
+   * - ``state.append_text(text)`` / ``state.append_tokens(ids)``
+     - 向 ``state.prompt_ids`` 追加文本或 token ID（如对话模板标记与用户消息）。
+   * - ``state.append_image(raw_bytes)``
+     - 读取 PNG 或 JPEG 格式的 ``bytes`` 图像数据，按预处理结果向 ``state.prompt_ids`` 写入 ``<|vision_start|>``、对应数量的 ``<|image_pad|>`` 与 ``<|vision_end|>``，并记录该图像区间。
+   * - ``state.generate_kwargs()``
+     - 返回传给 ``self.generate`` 的图像参数；尚未出现图像时返回空字典。
+   * - ``state.record_turn(result)``
+     - 为当前轮生成带 ``multi_modal_inputs`` 的 ``AgentLoopOutput``\ （默认 ``is_end=False``），并将采样生成的 token 追加到 ``state.prompt_ids``。
+
+下面的最小实现演示多轮交互循环、图像接入与整条轨迹打分：
+
+.. code-block:: python
+
+   from rlinf.workers.agent.agent_loop import (
+       MultiAgentLoopOutput,
+       MultiAgentLoopWorker,
+   )
+
+
+   class VisionAgentLoop(MultiAgentLoopWorker):
+       async def run_one_query(
+           self, prompt_ids: list[int], answer: str
+       ) -> MultiAgentLoopOutput:
+           max_turns = int(self.cfg.agentloop.get("max_turns", 3))
+           max_seq_len = int(self.cfg.runner.seq_length)
+           state = self.create_multimodal_turn_state(prompt_ids)
+           rows = []
+           for turn in range(max_turns):
+               remaining = max_seq_len - len(state.prompt_ids)
+               if remaining <= 0:
+                   break
+               result = await self.generate(
+                   state.prompt_ids,
+                   sampling_params={"max_new_tokens": remaining},
+                   **state.generate_kwargs(),
+               )
+               row = state.record_turn(result)
+               rows.append(row)
+               if turn + 1 == max_turns:
+                   break
+
+               next_text, next_image_bytes = await step_env(row)  # 自定义工具或环境交互
+               if next_text is None and next_image_bytes is None:
+                   break
+               # 按 Qwen 对话模板闭合上一条 assistant 消息（含触及长度上限未输出结束标记的情况）。
+               im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+               if not row.response_ids or row.response_ids[-1] != im_end_id:
+                   state.append_text("<|im_end|>")
+               state.append_text("\n<|im_start|>user\n")
+               if next_image_bytes is not None:
+                   state.append_image(next_image_bytes)
+               if next_text:
+                   state.append_text(next_text)
+               state.append_text("<|im_end|>\n<|im_start|>assistant\n")
+
+           episode_reward = score_episode(rows, answer)  # 自定义轨迹打分函数
+           for row in rows:
+               row.reward_score = episode_reward
+           if rows:
+               rows[-1].is_end = True
+           return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+.. dropdown:: 首轮输入已包含图像
+
+   若第 1 轮调用 ``self.generate()`` 前就需要输入图像，先将图像前的文本 token 传给 ``self.create_multimodal_turn_state()``，再依次调用 ``state.append_image()`` 和 ``state.append_text()``，随后直接进入循环；此时 ``len(state.prompt_ids)`` 已包含展开后的真实长度。
+
+.. dropdown:: 进阶：底层 generate() 参数与轨迹数据格式
+
+   如果手动管理提示词（不使用 ``self.create_multimodal_turn_state()`` 返回的 ``MultiModalTurnState``），出现图像后的每一轮须满足以下三项要求：
+
+   - 向 ``self.generate`` 传入下表中的 ``image_data`` 与 ``image_spans`` 参数。
+   - 推进 ``prompt_ids`` 时拼接当前轮生成结果，并在新图像位置按与 SGLang 相同的规则展开 ``<|image_pad|>``。
+   - 在每轮返回的输出对象中写入如下格式的 ``multi_modal_inputs``：
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 28 72
+
+      * - 参数 / 字段
+        - 要求与格式
+      * - ``image_data``
+        - 截至当前轮的原始 PNG/JPEG 字节列表，与 ``image_spans`` 一一对应。
+      * - ``image_spans``
+        - 每张图已展开的 ``<|image_pad|>`` 左闭右开区间 ``[start, end)``，须位于 ``<|vision_start|>`` 与 ``<|vision_end|>`` 之间。
+      * - ``multi_modal_inputs["pixel_values"]``
+        - 图像特征张量或缓存复用的单图张量列表（出现图像前的纯文本轮次，``multi_modal_inputs`` 为 ``None``）。
+      * - ``multi_modal_inputs["image_grid_thw"]``
+        - 形状 ``(N, 3)`` 的长整型网格尺寸张量（``N`` 为本轮累计图像数）。
+      * - ``multi_modal_inputs["mm_token_type_ids"]``
+        - 长度等于 ``prompt_ids + response_ids`` 的 ``uint8`` 张量：真实图像区间为 ``1``，文本与模型以普通文本输出的图像占位 token 为 ``0``。
+
+   包含 ``multi_modal_inputs`` 的批次在训练组批时会自动跳过轨迹打包，避免不同样本的图像混入同一序列。
+
 下一步
 ------
 
+- **训练 Qwen3.5 视觉 Agent？** 参见 :doc:`Qwen3.5 多轮视觉 Agent 训练 <../guides/qwen35_multi_turn_images>` 完成训练配置与环境验证。
 - **已有 OpenAI API 或外部黑盒 Agent？** 参见 :doc:`黑盒 Agent <openai_agent>`，无需重写解析器与 ``ToolWorker``。
 - **扩展到多机异步训练：** 开启 ``runner.async_mode: True``\ （见 :doc:`异步 Agent RL <../guides/async_agentic>`），并按需通过 :doc:`Session Server <../guides/session_server>` 将轨迹存储下沉到 rollout 节点。

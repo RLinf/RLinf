@@ -2457,3 +2457,88 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+def test_fsdp_forward_batch_filters_none_and_empty_multimodal_inputs(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from rlinf.scheduler import Worker
+    from rlinf.utils.multimodal import collate_fsdp_multimodal_inputs
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    seen = {}
+
+    class CaptureModel(torch.nn.Module):
+        def forward(self, input_ids, attention_mask=None, position_ids=None, **kwargs):
+            seen["kwargs"] = kwargs
+            return SimpleNamespace(logits=torch.zeros((*input_ids.shape, 4)))
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    mixed = [
+        None,
+        {},
+        {"pixel_values": torch.tensor([[1.0, 2.0]])},
+        {"pixel_values": torch.tensor([[3.0, 4.0]])},
+        None,
+    ]
+    for kind, payloads, expected in [
+        ("fsdp", mixed, torch.tensor([[1.0, 2.0], [3.0, 4.0]])),
+        ("fsdp", [None, {}], None),
+        ("ma_fsdp", mixed, torch.tensor([[1.0, 2.0], [3.0, 4.0]])),
+        ("ma_fsdp", [None, {}], None),
+    ]:
+        nrows = len(payloads)
+        if kind == "fsdp":
+            actor = FSDPActor.__new__(FSDPActor)
+            actor.enable_dynamic_batch_size, actor.variable_seq_lengths = False, False
+            actor.response_len = 2
+            actor.cfg = OmegaConf.create(
+                {
+                    "actor": {"model": {"encoder_seq_length": 4}},
+                    "data": {"max_prompt_length": 2},
+                    "algorithm": {"sampling_params": {"temperature": 1.0}},
+                }
+            )
+            batch = {
+                "input_ids": torch.ones((nrows, 4), dtype=torch.long),
+                "attention_mask": torch.ones((nrows, 4), dtype=torch.bool),
+                "position_ids": torch.arange(4).unsqueeze(0).expand(nrows, -1),
+                "multi_modal_inputs": payloads,
+            }
+        else:
+            actor = MAFSDPActor.__new__(MAFSDPActor)
+            actor.enable_dynamic_batch_size = False
+            actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+            actor.tokenizer = SimpleNamespace(eos_token_id=0)
+            actor.cfg = OmegaConf.create(
+                {"algorithm": {"sampling_params": {"temperature": 1.0}}}
+            )
+            batch = {
+                "input_ids": [torch.tensor([1, 2, 3]) for _ in range(nrows)],
+                "position_ids": [torch.tensor([0, 1, 2]) for _ in range(nrows)],
+                "multi_modal_inputs": payloads,
+            }
+        actor.model, actor.amp_context, actor.entropy_op_type = (
+            CaptureModel(),
+            nullcontext(),
+            "torch",
+        )
+        actor.forward_batch(batch)
+        if expected is None:
+            assert "pixel_values" not in seen["kwargs"]
+        else:
+            torch.testing.assert_close(seen["kwargs"]["pixel_values"], expected)
+
+    with pytest.raises(ValueError, match="Megatron-Bridge, not FSDP"):
+        collate_fsdp_multimodal_inputs(
+            [
+                None,
+                {
+                    "mm_token_type_ids": torch.tensor([0, 1]),
+                    "pixel_values": torch.ones(2, 2),
+                },
+            ],
+            "cpu",
+        )

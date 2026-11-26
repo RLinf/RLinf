@@ -6708,3 +6708,92 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert len(seen_models) == 1
     assert seen_models[0].discrete_state_input is False
     assert seen_models[0].max_token_len == 128
+
+
+def test_static_and_dynamic_image_rows(monkeypatch):
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    def make_static(mm):
+        return RolloutResult(
+            num_sequence=2,
+            group_size=1,
+            prompt_ids=[[1], [2]],
+            prompt_lengths=[1, 1],
+            response_ids=[[3], [4]],
+            response_lengths=[1, 1],
+            is_end=[True, True],
+            multi_modal_inputs=mm,
+        )
+
+    rows = make_static([None, {"image": "second"}])
+    groups = RolloutResult.split_result_list_by_group([rows])
+    assert [g.multi_modal_inputs for g in groups] == [[None], [{"image": "second"}]]
+    assert (
+        RolloutResult.merge_result_list(groups).multi_modal_inputs
+        == rows.multi_modal_inputs
+    )
+    assert rows.to_actor_batch(data_seq_length=2, training_seq_length=4, pad_token=0)[
+        "multi_modal_inputs"
+    ] == [None, {"image": "second"}]
+    for empty in ([None, None], [{}, {}]):
+        assert "multi_modal_inputs" not in make_static(empty).to_actor_batch(
+            data_seq_length=2, training_seq_length=4, pad_token=0
+        )
+
+    def make_batch(payloads):
+        data = {
+            "input_ids": [torch.arange(n) for n in (3, 5, 6)],
+            "idx_to_traj": [0, 1, 2],
+            "prompt_lengths": torch.ones(3, dtype=torch.int32),
+            "response_lengths": torch.ones(3, dtype=torch.int32),
+            "is_end": torch.zeros(3, dtype=torch.bool),
+        }
+        return (
+            {**data, "multi_modal_inputs": payloads} if payloads is not None else data
+        )
+
+    with_images = make_batch([None, {"tag": torch.tensor([1.0])}, None])
+    for order in ([make_batch(None), with_images], [with_images, make_batch(None)]):
+        merged = DynamicRolloutResult.merge_batches(
+            [dict(item) for item in order], group_size=3, adjust_traj_indices=True
+        )
+        image_row = 4 if "multi_modal_inputs" not in order[0] else 1
+        assert [
+            i for i, e in enumerate(merged["multi_modal_inputs"]) if e is not None
+        ] == [image_row]
+        assert DynamicRolloutResult.pack_traj_batch({}, merged) is merged
+    assert "multi_modal_inputs" not in DynamicRolloutResult.merge_batches(
+        [make_batch([{}, {}, {}]), make_batch(None)],
+        group_size=3,
+        adjust_traj_indices=True,
+    )
+
+    def make_dyn(payloads):
+        return DynamicRolloutResult(
+            num_sequence=2,
+            group_size=2,
+            idx_to_traj=[0, 1],
+            input_ids=[[1, 2], [1, 2, 3]],
+            prompt_lengths=[1, 1],
+            response_lengths=[1, 2],
+            is_end=[True, True],
+            rewards=[1.0, 1.0],
+            multi_modal_inputs=payloads,
+        )
+
+    assert "multi_modal_inputs" not in make_dyn([{}, {}]).to_actor_batch()
+    sample_mm = {"mm_token_type_ids": torch.tensor([0, 1, 0])}
+    merged_dyn = DynamicRolloutResult.merge_result_list(
+        [make_dyn(None), make_dyn([None, sample_mm])]
+    )
+    assert merged_dyn.multi_modal_inputs == [None, None, None, sample_mm]
+    text_part, image_part = DynamicRolloutResult.split_results(merged_dyn, [2, 2])
+    assert (
+        "multi_modal_inputs" not in text_part.to_actor_batch()
+        and image_part.multi_modal_inputs == [None, sample_mm]
+    )
+    with pytest.raises(ValueError, match="one entry per sequence"):
+        make_dyn([sample_mm]).to_actor_batch()
