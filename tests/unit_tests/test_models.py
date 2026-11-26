@@ -5140,6 +5140,26 @@ def test_gr00t_sglang_train_rollout_matches_the_hf_rollout_layout():
     assert torch.all(fwd["eagle_image_sizes"] == 224)
 
 
+def test_gr00t_sglang_eagle_frames_follow_the_gr00t_video_transforms():
+    # gr00t's VideoToTensor / VideoCrop / VideoResize / VideoToNumpy, as written
+    # there: the resize runs on a channels-last view of the frames.
+    import torchvision.transforms.v2 as T
+
+    from rlinf.models.embodiment.gr00t.simulation_io import eagle_frames
+
+    gen = torch.Generator().manual_seed(0)
+    noise = torch.randint(0, 256, (3, 256, 256, 3), dtype=torch.uint8, generator=gen)
+    flat = (torch.arange(9, dtype=torch.uint8) * 29).reshape(3, 1, 1, 3)
+    for images in (noise, flat.expand(3, 256, 256, 3).contiguous()):
+        frames = (images.to(torch.float32) / 255.0).permute(0, 3, 1, 2)
+        frames = T.CenterCrop((243, 243))(frames)
+        frames = T.Resize(
+            (224, 224), interpolation=T.InterpolationMode.BILINEAR, antialias=True
+        )(frames)
+        expected = (frames.permute(0, 2, 3, 1) * 255).to(torch.uint8)
+        assert torch.equal(eagle_frames(images), expected.permute(0, 3, 1, 2))
+
+
 def test_gr00t_sglang_eagle_frames_map_to_the_hf_rollout_pixels():
     # The HF rollout stores the Eagle processor's fp32 (x - 127.5) / 127.5
     # pixels cast to bf16; the actor rebuilds exactly those from the frames.

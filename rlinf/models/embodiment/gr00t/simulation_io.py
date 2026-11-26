@@ -268,7 +268,9 @@ def eagle_frames(
 
     The same ops as gr00t's ``VideoToTensor``, ``VideoCrop`` (eval),
     ``VideoResize`` and ``VideoToNumpy`` in ``LiberoFrankaDataConfig``, the
-    host path the HF rollout runs. The final cast truncates, so the result
+    host path the HF rollout runs, on contiguous NCHW frames (gr00t resizes a
+    channels-last view; the per-pixel arithmetic is the same and NCHW is about
+    twice as fast on one thread). The final cast truncates, so the result
     depends on how this host's torch CPU build rounds the antialiased resize.
 
     Args:
@@ -284,7 +286,7 @@ def eagle_frames(
     if images.dtype != torch.uint8:
         raise ValueError(f"Expected uint8 camera frames, got {images.dtype}")
     height, width = images.shape[1:3]
-    frames = (images.cpu().to(torch.float32) / 255.0).permute(0, 3, 1, 2)
+    frames = images.cpu().permute(0, 3, 1, 2).contiguous().to(torch.float32) / 255.0
     frames = TVF.center_crop(
         frames, [int(height * crop_scale), int(width * crop_scale)]
     )
@@ -294,7 +296,7 @@ def eagle_frames(
         interpolation=TVF.InterpolationMode.BILINEAR,
         antialias=True,
     )
-    return (frames * 255).to(torch.uint8).contiguous()
+    return (frames * 255).to(torch.uint8)
 
 
 def eagle_pixel_table(dtype: torch.dtype) -> torch.Tensor:

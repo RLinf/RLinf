@@ -61,6 +61,11 @@ _SERVER_MAX_SEQ_LEN = 570
 _PRECISIONS = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 # Same weights as SGLang's GR00T N1.5 `pixel_fingerprint`.
 _FINGERPRINT_PERIOD = 4093
+# A Ray actor runs torch ops on one thread, so a train request's envs are rebuilt
+# in jobs of _REBUILD_ENVS_PER_JOB on _REBUILD_THREADS threads; small jobs also stay
+# in cache (measured: B=64 in about 50 ms, under the server's time for the request).
+_REBUILD_THREADS = 4
+_REBUILD_ENVS_PER_JOB = 2
 
 
 class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
@@ -87,7 +92,7 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
         self.add_value_head = bool(model_cfg.get("add_value_head", False))
         # Rebuilds a train request's Eagle frames while the server runs it.
         self._rebuild_pool = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="gr00t-eagle-frames"
+            max_workers=_REBUILD_THREADS, thread_name_prefix="gr00t-eagle-frames"
         )
 
     def validate_training(self, cfg) -> None:
@@ -236,7 +241,7 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
     def send_request(self, client, payload, state, mode="eval", **http_options):
         """POST msgpack to the action endpoint in both modes and parse the reply.
 
-        A train request rebuilds its Eagle frames on a worker thread meanwhile.
+        A train request rebuilds its Eagle frames on worker threads meanwhile.
         """
         if mode != "train":
             response = client.post(
@@ -244,14 +249,23 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             )
             return self.parse_response(response, state)
         images = payload["input"]["observation"]["images"]
-        rebuild = self._rebuild_pool.submit(
-            rebuild_eagle_frames, images["image"], images["wrist_image"]
-        )
+        parts = [
+            self._rebuild_pool.submit(
+                rebuild_eagle_frames,
+                images["image"][start : start + _REBUILD_ENVS_PER_JOB],
+                images["wrist_image"][start : start + _REBUILD_ENVS_PER_JOB],
+            )
+            for start in range(0, state["batch_size"], _REBUILD_ENVS_PER_JOB)
+        ]
         response = client.post(self.action_path, payload, msgpack=True, **http_options)
-        frames, fingerprint = rebuild.result()
+        frames, fingerprint = zip(*(part.result() for part in parts))
         return self.parse_rollout_response(
             response,
-            {**state, "eagle_frames": frames, "pixel_fingerprint": fingerprint},
+            {
+                **state,
+                "eagle_frames": torch.cat(frames),
+                "pixel_fingerprint": torch.cat(fingerprint),
+            },
         )
 
     def parse_response(
