@@ -480,3 +480,97 @@ def test_sglang_worker_generate_and_send_multimodal():
         assert calls[-1][0] == [b"raw"]
 
     asyncio.run(scenario())
+
+
+def test_sglang_server_args_forwards_parsers(monkeypatch):
+    import dataclasses
+
+    from omegaconf import OmegaConf
+
+    pytest.importorskip("sglang.srt.server_args")
+    from rlinf.workers.rollout.sglang import sglang_worker
+
+    @dataclasses.dataclass
+    class _FakeServerArgs:
+        reasoning_parser: str | None = None
+        tool_call_parser: str | None = None
+        skip_server_warmup: bool = False
+
+        def __init__(self, **kwargs):
+            self.reasoning_parser = kwargs.get("reasoning_parser")
+            self.tool_call_parser = kwargs.get("tool_call_parser")
+            self.skip_server_warmup = kwargs.get("skip_server_warmup", False)
+
+    def _worker(sglang_overrides=None):
+        return SimpleNamespace(
+            _cfg=SimpleNamespace(runner=SimpleNamespace(resume_dir=None)),
+            _cfg_rollout=OmegaConf.create(
+                {
+                    "enforce_eager": False,
+                    "validate_weight": False,
+                    "validate_weight_first_sync": True,
+                    "sync_mtp": False,
+                    "model": {
+                        "model_path": "/model",
+                        "model_type": "qwen2.5",
+                        "precision": "bf16",
+                        "trust_remote_code": True,
+                    },
+                    "sglang": {
+                        "use_torch_compile": False,
+                        "torch_compile_max_bs": 4,
+                        "decode_log_interval": 100,
+                        "attention_backend": "triton",
+                        **(sglang_overrides or {}),
+                    },
+                    "cuda_graph_max_bs": 4,
+                    "max_running_requests": 2,
+                    "tensor_parallel_size": 1,
+                    "gpu_memory_utilization": 0.7,
+                    "detokenize": False,
+                }
+            ),
+            _rank=0,
+            weight_reload="sync",
+            acquire_free_port=lambda: 12345,
+            log_on_first_rank=lambda message: None,
+            log_warning=lambda message: None,
+        )
+
+    monkeypatch.setattr(sglang_worker, "ServerArgs", _FakeServerArgs)
+    configured = _worker(
+        {"tool_call_parser": "qwen3_coder", "reasoning_parser": "qwen3"}
+    )
+    args = sglang_worker.SGLangWorker._build_server_args(configured)
+    assert args["tool_call_parser"] == "qwen3_coder"
+    assert args["reasoning_parser"] == "qwen3"
+
+    defaults = sglang_worker.SGLangWorker._build_server_args(_worker())
+    assert defaults["tool_call_parser"] is None
+    assert defaults["reasoning_parser"] is None
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("sglang") is None, reason="requires SGLang"
+)
+def test_tokenizer_manager_handles_aborted_none_versions_in_mixed_batch(monkeypatch):
+    from rlinf.hybrid_engines.sglang.common.tokenizer_manager import TokenizerManager
+
+    seen = []
+    monkeypatch.setattr(
+        TokenizerManager.__mro__[1],
+        "_handle_batch_output",
+        lambda self, obj: seen.append(obj),
+    )
+    tm = object.__new__(TokenizerManager)
+    tm.patch_return_output_ids = False
+    active_state = SimpleNamespace(rlinf_token_versions=[1])
+    tm.rid_to_state = {"ok": active_state, "aborted": None}
+    recv_obj = SimpleNamespace(
+        rids=["aborted", "ok"],
+        customized_info={"rollout_weight_versions": [None, [2, 3]]},
+    )
+    tm._handle_batch_output(recv_obj)
+    assert active_state.rlinf_token_versions == [1, 2, 3]
+    assert recv_obj.customized_info["rollout_weight_versions"] == [None, [1, 2, 3]]
+    assert seen == [recv_obj]
