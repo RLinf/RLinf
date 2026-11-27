@@ -35,6 +35,7 @@ the layout and dtype of the HF rollout's ``predict_action_batch``.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -180,8 +181,35 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
             name_mapper=self.map_weight_name,
         )
 
+    def prepare_request_context(
+        self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "eval"
+    ) -> dict[str, Any]:
+        """Draw a train request's SDE step and noise seed from the torch RNG."""
+        del env_obs
+        if mode != "train":
+            return {}
+        # HF draws one SDE step per batch; ignore_last only applies to flow_sde.
+        last = self.num_inference_steps - 1
+        if self.noise_method == "flow_sde" and self.ignore_last:
+            last -= 1
+        return {
+            "sde_step": int(torch.randint(0, last + 1, (1,)).item()),
+            "noise_seed": int(torch.randint(2**31 - 1, (1,)).item()),
+        }
+
     def build_request(
         self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "eval"
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build the request for ``env_obs`` with freshly drawn train randomness."""
+        return self.build_request_with_context(
+            env_obs, mode, self.prepare_request_context(env_obs, mode)
+        )
+
+    def build_request_with_context(
+        self,
+        env_obs: dict[str, Any],
+        mode: Literal["train", "eval"] = "eval",
+        request_context: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build the action request for every env in ``env_obs``.
 
@@ -191,6 +219,8 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
                 (``[N, 8]``) and ``task_descriptions`` (``N`` strings).
             mode: ``"eval"`` returns actions only; ``"train"`` also asks for
                 the RL rollout outputs.
+            request_context: For ``"train"``, the ``sde_step`` and
+                ``noise_seed`` from :meth:`prepare_request_context`.
 
         Returns:
             The request payload and the state the response parser checks.
@@ -205,16 +235,12 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
         }
         state: dict[str, Any] = {"batch_size": len(tasks)}
         if mode == "train":
-            # HF draws one SDE step per batch; ignore_last only applies to flow_sde.
-            last = self.num_inference_steps - 1
-            if self.noise_method == "flow_sde" and self.ignore_last:
-                last -= 1
-            sde_step = int(torch.randint(0, last + 1, (1,)).item())
+            sde_step = request_context["sde_step"]
             parameters.update(
                 noise_method=self.noise_method,
                 noise_level=self.noise_level,
                 sde_steps=[sde_step],
-                noise_seed=int(torch.randint(2**31 - 1, (1,)).item()),
+                noise_seed=request_context["noise_seed"],
                 return_chains=True,
                 return_log_probs=True,
                 return_value=self.add_value_head,
@@ -238,27 +264,32 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
         }
         return payload, state
 
-    def send_request(self, client, payload, state, mode="eval", **http_options):
+    async def async_send_request(
+        self, client, payload, state, mode="eval", **http_options
+    ):
         """POST msgpack to the action endpoint in both modes and parse the reply.
 
         A train request rebuilds its Eagle frames on worker threads meanwhile.
         """
         if mode != "train":
-            response = client.post(
-                self.action_path, payload, msgpack=True, **http_options
+            return await super().async_send_request(
+                client, payload, state, mode=mode, **http_options
             )
-            return self.parse_response(response, state)
         images = payload["input"]["observation"]["images"]
         parts = [
-            self._rebuild_pool.submit(
-                rebuild_eagle_frames,
-                images["image"][start : start + _REBUILD_ENVS_PER_JOB],
-                images["wrist_image"][start : start + _REBUILD_ENVS_PER_JOB],
+            asyncio.wrap_future(
+                self._rebuild_pool.submit(
+                    rebuild_eagle_frames,
+                    images["image"][start : start + _REBUILD_ENVS_PER_JOB],
+                    images["wrist_image"][start : start + _REBUILD_ENVS_PER_JOB],
+                )
             )
             for start in range(0, state["batch_size"], _REBUILD_ENVS_PER_JOB)
         ]
-        response = client.post(self.action_path, payload, msgpack=True, **http_options)
-        frames, fingerprint = zip(*(part.result() for part in parts))
+        response = await client.async_post(
+            self.action_path, payload, msgpack=True, **http_options
+        )
+        frames, fingerprint = zip(*await asyncio.gather(*parts))
         return self.parse_rollout_response(
             response,
             {

@@ -5016,6 +5016,9 @@ class _FakeGR00TActionServer:
             data.append(record)
         return {"object": "action.generation", "data": data}
 
+    async def async_post(self, path, payload, **options):
+        return self.post(path, payload, **options)
+
 
 def _gr00t_sglang_cfg(**rl_head_config):
     model = {
@@ -5069,7 +5072,9 @@ def test_gr00t_sglang_sends_one_step_of_raw_observations_in_one_request():
     n = 3
     env_obs = _gr00t_env_obs(n)
 
-    actions, _ = adapter.request_actions(server, env_obs, mode="eval")
+    actions, _ = asyncio.run(
+        adapter.async_request_actions(server, env_obs, mode="eval")
+    )
 
     assert len(server.requests) == 1
     path, payload, options = server.requests[0]
@@ -5098,7 +5103,9 @@ def test_gr00t_sglang_train_rollout_matches_the_hf_rollout_layout():
     server = _FakeGR00TActionServer()
     n = 3
     torch.manual_seed(0)
-    actions, result = adapter.request_actions(server, _gr00t_env_obs(n), mode="train")
+    actions, result = asyncio.run(
+        adapter.async_request_actions(server, _gr00t_env_obs(n), mode="train")
+    )
 
     path, payload, options = server.requests[0]
     params = payload["parameters"]
@@ -5195,7 +5202,9 @@ def test_gr00t_sglang_rejects_pixels_one_ulp_off(sample, index):
     adapter = _gr00t_sglang_adapter()
     server = _FakeGR00TActionServer(bump_pixel=(sample, index))
     with pytest.raises(RuntimeError, match="fingerprint mismatch on 1 of 3 samples"):
-        adapter.request_actions(server, _gr00t_env_obs(3), mode="train")
+        asyncio.run(
+            adapter.async_request_actions(server, _gr00t_env_obs(3), mode="train")
+        )
 
 
 def test_gr00t_sglang_requires_the_server_pixel_fingerprint():
