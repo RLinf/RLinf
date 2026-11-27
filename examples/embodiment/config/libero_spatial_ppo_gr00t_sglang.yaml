@@ -76,6 +76,9 @@ algorithm:
   filter_rewards: False
   rewards_lower_bound: 0.1
   rewards_upper_bound: 0.9
+  # Score the old logprobs with the actor so the server's numerics stay out of
+  # the PPO ratio; actor/rollout_train_* metrics log the rollout-actor gap.
+  recompute_logprobs: True
 
 env:
   group_name: "EnvGroup"

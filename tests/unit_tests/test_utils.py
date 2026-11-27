@@ -757,6 +757,68 @@ def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
     assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(8.0e-4)
 
 
+class _StepwiseReplayModel(_ReplayModel):
+    """Selects the sampled denoise step's rollout logprobs, as GR00T does."""
+
+    def __call__(self, *, forward_inputs, prev_logprobs, **kwargs):
+        output = super().__call__(forward_inputs=forward_inputs, **kwargs)
+        rows = torch.arange(prev_logprobs.shape[0])
+        output["prev_logprobs"] = prev_logprobs[
+            rows, forward_inputs["denoise_inds"][:, 0]
+        ].float()
+        return output
+
+
+def test_gr00t_recompute_replaces_the_sampled_step_logprobs(monkeypatch):
+    monkeypatch.setattr(
+        "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
+    )
+    worker = object.__new__(EmbodiedFSDPActor)
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {"micro_batch_size": 2, "model": {"model_type": "gr00t"}},
+            "algorithm": {"importance_sampling_fix": True},
+            "rollout": {},
+        }
+    )
+    worker.device = torch.device("cpu")
+    worker.amp_context = nullcontext()
+    worker.is_weight_offloaded = False
+    worker.model = _StepwiseReplayModel(offset=0.0)
+
+    # Four samples, four denoise steps, a [2, 2] chunk; sample i sampled step i,
+    # the other steps hold -7, and sample 3 is masked out.
+    stepwise = torch.full((4, 4, 2, 2), -7.0, dtype=torch.bfloat16)
+    stepwise[torch.arange(4), torch.arange(4)] = 0.0
+    stepwise[2, 2, 1, 1] = 1.0
+    actor = torch.zeros(4, 2, 2)
+    actor[1, 0, 0] = 0.5
+    actor[3] = 2.0
+    batch = {
+        "prev_logprobs": stepwise,
+        "forward_inputs": {
+            "expected_logprobs": actor,
+            "denoise_inds": torch.arange(4).unsqueeze(-1).expand(4, 4),
+        },
+        "loss_mask": torch.tensor([[True], [True], [True], [False]]),
+    }
+
+    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+
+    sampled = torch.zeros(4, 2, 2)
+    sampled[2, 1, 1] = 1.0
+    assert worker.model.batch_sizes == [2, 2]
+    assert batch["prev_logprobs"].dtype == torch.float32
+    assert torch.equal(batch["prev_logprobs"], actor)
+    assert torch.equal(batch["rollout_logprobs"], sampled)
+    assert metrics["actor/rollout_train_logprob_gap"] == pytest.approx(1.5 / 12)
+    assert metrics["actor/rollout_train_logprob_gap_max"] == pytest.approx(1.0)
+    assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(1.0)
+    assert metrics["actor/rollout_train_joint_ratio_gap"] == pytest.approx(
+        (math.exp(0.5) - 1 + 1 - math.exp(-1.0)) / 3
+    )
+
+
 @pytest.mark.parametrize(
     (
         "logprob_type",

@@ -564,27 +564,33 @@ class GR00T_N1_5_ForRLActionPrediction(GR00T_N1_5, BasePolicy):
             : self.valid_action_dim,
         ]
         # post process
+        # Optional rollout logprobs of every denoise step; given them, the output
+        # also holds the entries ``logprobs`` compares against, in its layout.
+        prev_logprobs = kwargs.get("prev_logprobs")
         if self.action_head.rl_config.joint_logprob:
             log_probs = log_probs.mean(dim=1)
-            prev_logprobs = kwargs["prev_logprobs"].mean(dim=1)
+            if prev_logprobs is not None:
+                prev_logprobs = prev_logprobs.mean(dim=1)
         else:
             bsize = log_probs.shape[0]
             log_probs = log_probs[:, 0]
-            prev_logprobs = kwargs["prev_logprobs"]
-            prev_logprobs = prev_logprobs[
-                torch.arange(bsize),
-                denoise_inds[:, 0],
-                : self.action_head.action_chunk,
-                : self.valid_action_dim,
-            ]
+            if prev_logprobs is not None:
+                prev_logprobs = prev_logprobs[
+                    torch.arange(bsize),
+                    denoise_inds[:, 0],
+                    : self.action_head.action_chunk,
+                    : self.valid_action_dim,
+                ]
         value_t = value_t.mean(dim=-1, keepdim=False)
 
-        return {
+        output = {
             "logprobs": log_probs.float(),
-            "prev_logprobs": prev_logprobs.float(),
             "values": value_t,
             "entropy": None,
         }
+        if prev_logprobs is not None:
+            output["prev_logprobs"] = prev_logprobs.float()
+        return output
 
     @torch.no_grad()
     def predict_action_batch(

@@ -68,6 +68,16 @@ from rlinf.utils.utils import (
     masked_mean,
 )
 
+# These policies keep the rollout logprobs of every denoise step and, given
+# ``prev_logprobs``, return the sampled step's entries in the layout of their
+# ``logprobs``.
+_STEPWISE_ROLLOUT_LOGPROB_MODELS = (
+    SupportedModel.GR00T,
+    SupportedModel.GR00T_N1D6,
+    SupportedModel.GR00T_N1D7,
+    SupportedModel.ABOT_M0,
+)
+
 
 def _reshape_recompute_logprob_gap(
     logprob_gap: torch.Tensor, cfg: DictConfig
@@ -856,14 +866,23 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         the same micro-batches the update loop trains on when a global batch's
         share of the pool is a multiple of that size.
 
+        For policies that keep the rollout logprobs of every denoise step, the
+        replaced ``prev_logprobs`` (and ``rollout_logprobs``) hold the sampled
+        step's entries, in the layout of the policy's ``logprobs``.
+
         Args:
             batch: One ordered pool of training transitions; its
                 ``prev_logprobs`` are replaced.
 
         Returns:
-            Dict with ``actor/rollout_train_logprob_gap`` (mean absolute logprob
-            difference) and ``actor/rollout_train_joint_logprob_gap_max`` (largest
-            absolute difference of a sample's summed log-probability).
+            Dict with ``actor/rollout_train_logprob_gap`` and
+            ``actor/rollout_train_logprob_gap_max`` (mean and largest absolute
+            logprob difference per element),
+            ``actor/rollout_train_joint_logprob_gap_max`` (largest absolute
+            difference of a sample's summed log-probability), and
+            ``actor/rollout_train_joint_ratio_gap`` (mean of
+            ``|exp(recomputed - rollout) - 1|`` over the samples' summed
+            log-probabilities). Values are over the valid steps of the pool.
 
         Raises:
             ValueError: If ``algorithm.max_recompute_logprob_gap`` is set and the
@@ -875,6 +894,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         rollout_logprobs = batch["prev_logprobs"]
         rollout_size = rollout_logprobs.shape[0]
+        stepwise = (
+            SupportedModel(self.cfg.actor.model.model_type)
+            in _STEPWISE_ROLLOUT_LOGPROB_MODELS
+        )
         kwargs = {}
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.OPENVLA,
@@ -886,11 +909,14 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             }
 
         recomputed_logprobs = []
+        sampled_rollout_logprobs = []
         with torch.no_grad():
             for micro_batch in split_dict_to_chunk(
                 batch, math.ceil(rollout_size / self.cfg.actor.micro_batch_size)
             ):
                 micro_batch = put_tensor_device(micro_batch, self.device)
+                if stepwise:
+                    kwargs["prev_logprobs"] = micro_batch["prev_logprobs"]
                 with self.amp_context:
                     output = self.model(
                         forward_inputs=micro_batch["forward_inputs"],
@@ -901,7 +927,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         **kwargs,
                     )
                 recomputed_logprobs.append(output["logprobs"].detach().cpu())
+                if stepwise:
+                    sampled_rollout_logprobs.append(output["prev_logprobs"].cpu())
 
+        if stepwise:
+            rollout_logprobs = torch.cat(sampled_rollout_logprobs, dim=0)
         recomputed_logprobs = torch.cat(recomputed_logprobs, dim=0).to(
             rollout_logprobs.dtype
         )
@@ -925,11 +955,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             log_ratio if mask is None else log_ratio.masked_fill(~mask, 0)
         ).sum(dim=(-2, -1))
         joint_gap = joint_log_ratio.abs().max().item()
+        abs_log_ratio = log_ratio.abs()
+        valid_abs_log_ratio = (
+            abs_log_ratio if mask is None else abs_log_ratio.masked_fill(~mask, 0)
+        )
+        sample_mask = None if mask is None else mask.flatten(-2).any(dim=-1)
         metrics = {
             "actor/rollout_train_logprob_gap": masked_mean(
-                log_ratio.abs(), mask=mask
+                abs_log_ratio, mask=mask
             ).item(),
+            "actor/rollout_train_logprob_gap_max": valid_abs_log_ratio.max().item(),
             "actor/rollout_train_joint_logprob_gap_max": joint_gap,
+            "actor/rollout_train_joint_ratio_gap": masked_mean(
+                (joint_log_ratio.exp() - 1).abs(), mask=sample_mask
+            ).item(),
         }
         max_gap = self.cfg.algorithm.get("max_recompute_logprob_gap", None)
         # Written so that a NaN gap also fails.
@@ -1055,9 +1094,17 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self._order_training_batch()
 
         metrics = {}
+        # Gap maxima are reduced with max over pools and ranks, the rest averaged.
+        recompute_gap_maxima = {}
         if self.cfg.algorithm.get("recompute_logprobs", False):
             for pool in self.rollout_batches:
-                append_to_dict(metrics, self.recompute_prev_logprobs(pool))
+                for key, value in self.recompute_prev_logprobs(pool).items():
+                    if key.endswith("_max"):
+                        recompute_gap_maxima[key] = max(
+                            value, recompute_gap_maxima.get(key, value)
+                        )
+                    else:
+                        append_to_dict(metrics, {key: value})
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
         for _ in range(update_epoch):
             # See PPO paper for details. https://arxiv.org/abs/1707.06347
@@ -1096,6 +1143,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        if recompute_gap_maxima:
+            mean_metric_dict.update(
+                all_reduce_dict(recompute_gap_maxima, op=torch.distributed.ReduceOp.MAX)
+            )
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -1151,12 +1202,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 temperature = 1.0
             kwargs["temperature"] = temperature
             kwargs["top_k"] = self.cfg.rollout.sampling_params.top_k
-        elif SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        ]:
+        elif SupportedModel(
+            self.cfg.actor.model.model_type
+        ) in _STEPWISE_ROLLOUT_LOGPROB_MODELS and not self.cfg.algorithm.get(
+            "recompute_logprobs", False
+        ):
+            # Recomputed prev_logprobs already hold the sampled step's entries.
             kwargs["prev_logprobs"] = prev_logprobs
 
         compute_values = self.cfg.algorithm.adv_type == "gae"
@@ -1174,12 +1225,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 **kwargs,
             )
 
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
-            SupportedModel.GR00T_N1D7,
-            SupportedModel.ABOT_M0,
-        ]:
+        if "prev_logprobs" in kwargs:
             prev_logprobs = output_dict["prev_logprobs"]
 
         loss_kwargs = {
