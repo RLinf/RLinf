@@ -550,7 +550,7 @@ Update the SFT model path:
 Run PPO With SGLang Rollout
 ----------------------------------------
 
-For GR00T N1.5, you can run the rollout on an SGLang server. The actor still trains with FSDP and sends its weights to the server after each update. The config ``examples/embodiment/config/libero_spatial_ppo_gr00t_sglang.yaml`` uses the same PPO settings as ``libero_spatial_ppo_gr00t``.
+For GR00T N1.5, you can run the rollout on an SGLang server. The actor still trains with FSDP and sends its weights to the server after each update. The config ``examples/embodiment/config/libero_spatial_ppo_gr00t_sglang.yaml`` uses the same PPO settings as ``libero_spatial_ppo_gr00t``, and also sets ``algorithm.recompute_logprobs: True``: before each update, the actor recomputes the old log-probabilities, so the PPO ratio compares the actor with itself.
 
 The rollout worker and its server run in an SGLang serving environment. Prepare it as described in :doc:`GR00T N1.5 SGLang Evaluation <../../evaluations/guides/gr00t_sglang>`. The actor and env stay in the GR00T environment.
 
@@ -586,7 +586,7 @@ Then run:
 
    bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_gr00t_sglang
 
-On LIBERO-Spatial, the first update from the SFT weights shows ``actor/clip_fraction`` at about 0.002 and ``actor/ratio_abs`` at about 0.035. The Hugging Face rollout gives 0 for both. The gap comes from the serving environment, which uses a different PyTorch build and different attention kernels from the actor.
+The server and the actor score the same actions slightly differently, because the serving environment uses a different PyTorch build and different attention kernels. The ``actor/rollout_train_*`` metrics log this gap at every step. On LIBERO-Spatial, from the SFT weights, ``actor/rollout_train_joint_ratio_gap`` (the mean of ``|ratio - 1|`` that the gap alone would cause) is about 0.034. The Hugging Face rollout gives 0.
 
 --------------
 
