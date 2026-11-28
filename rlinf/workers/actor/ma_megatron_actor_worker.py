@@ -34,9 +34,15 @@ from rlinf.algorithms.utils import kl_penalty
 from rlinf.data.schema.actor_batch import (
     DynamicActorBatch,
 )
-from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+from rlinf.data.schema.reasoning_results import (
+    DynamicRolloutResult,
+    GroupDelivery,
+    RolloutResult,
+)
 from rlinf.hybrid_engines.megatron.utils import (
+    align_next_token_scores,
     postprocess_ragged_seqs,
+    prepare_ragged_model_inputs,
     preprocess_ragged_seqs,
 )
 from rlinf.scheduler import Channel
@@ -68,6 +74,11 @@ from rlinf.workers.actor.megatron_actor_worker import (
     MegatronActor,
 )
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
+from rlinf.workers.rollout.session_server.assembly import (
+    assemble_group_payload,
+    verify_group_assembly,
+)
+from rlinf.workers.rollout.session_server.payload import payload_channel_for
 
 
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
@@ -78,6 +89,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     ):
         super().__init__(cfg, placement)
         self._init_auto_scheduler(role)
+        # Set by run_training for the duration of a training call and read
+        # by _assemble_delivery.
+        self._payload_channels: Optional[list[Channel]] = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch
         self.placement = placement
@@ -92,6 +106,61 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         loss_scales = self.cfg.algorithm.get("loss_scales", [])
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
+
+    def _receive_rollout_result(
+        self, channel: Channel
+    ) -> RolloutResult | DynamicRolloutResult:
+        """Fetch one rollout result, assembling delivered groups.
+
+        Overrides DynamicMegatronBatchMixin._receive_rollout_result, which
+        is a plain channel.get(). When the session server is enabled, the
+        rollout buffer puts a GroupDelivery on the channel instead of the
+        group's data; it is assembled here, before get_step_batch balances
+        the groups across data-parallel ranks and broadcasts them to the
+        model-parallel ranks.
+        """
+        result = channel.get()
+        if isinstance(result, GroupDelivery):
+            result = self._assemble_delivery(result)
+        return result
+
+    def _assemble_delivery(self, delivery: GroupDelivery) -> DynamicRolloutResult:
+        """Fetch and assemble the data of one delivered group.
+
+        Args:
+            delivery: The GroupDelivery the rollout buffer put on the
+                channel. The group's data is in the payload channel named
+                by its payload ref.
+
+        Returns:
+            The assembled result, with the group id and task name of the
+            delivery. With ``session_server.verify_assembly`` on, it is
+            checked against the reference data in the last payload part.
+        """
+        assert self._payload_channels is not None, (
+            "a group arrived as a GroupDelivery but this actor has no "
+            "payload channels: run_training must receive them when the "
+            "session server is enabled."
+        )
+        channel = payload_channel_for(
+            delivery.payload_ref.locator, self._payload_channels
+        )
+        payload = channel.get(key=delivery.payload_ref.key)
+        # A keyed get leaves an empty queue under the key; without this
+        # removal the payload channel keeps one empty queue per trained
+        # group. The get above has already returned the data, so the removal
+        # cannot overtake it, and a group is delivered once, so no other get
+        # waits on this key.
+        channel.remove_key(key=delivery.payload_ref.key, async_op=True)
+        result = assemble_group_payload(
+            payload, not self.cfg.algorithm.recompute_logprobs
+        )
+        result.group_id = delivery.group_id
+        result.task_name = delivery.task_name
+        verify = next(part.verify for part in payload.parts if part.last)
+        if verify is not None:
+            verify_group_assembly(result, verify, self.cfg)
+        return result
 
     def _restore_source_normalization(
         self, batch: DynamicActorBatch, scale_context: dict
@@ -115,14 +184,13 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 for row in batch["input_ids"]
             ]
             lengths = [len(row) for row in rows]
-            input_ids, packed_params = preprocess_ragged_seqs(rows)
-            position_ids, _ = preprocess_ragged_seqs(
-                [torch.arange(n, device=input_ids.device) for n in lengths]
-            )
             labels = [torch.cat((row[1:], row.new_zeros(1))) for row in rows]
             label, _ = preprocess_ragged_seqs(labels)
             label_mask, _ = preprocess_ragged_seqs(
-                [torch.arange(n, device=input_ids.device) < n - 1 for n in lengths]
+                [torch.arange(n, device=rows[0].device) < n - 1 for n in lengths]
+            )
+            input_ids, attention_mask, position_ids, packed_params = (
+                prepare_ragged_model_inputs(rows, model)
             )
 
             def logits_processor(logits, label, label_mask):
@@ -146,14 +214,26 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
             logits_processor_args = {"label": label, "label_mask": label_mask}
 
+            train_mtp = self.return_loss and self.trains_mtp
+            mtp_mask = None
+            if train_mtp:
+                response_rows = [
+                    mask.to(device=rows[0].device, dtype=torch.float32)
+                    for mask in batch["response_mask"]
+                ]
+                mtp_mask, _ = preprocess_ragged_seqs(
+                    [torch.cat((mask[1:], mask.new_zeros(1))) for mask in response_rows]
+                )
             output = self.custom_forward(
                 model,
                 input_ids,
-                None,
+                attention_mask,
                 position_ids,
                 sequence_parallel=self.transformer_config.sequence_parallel,
                 logits_processor=logits_processor,
                 logits_processor_args=logits_processor_args,
+                mtp_labels=label if train_mtp else None,
+                mtp_loss_mask=mtp_mask,
                 temperature=self.cfg.algorithm.sampling_params.temperature,
                 packed_seq_params=packed_params,
             )
@@ -165,7 +245,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 }
                 if not self.return_loss:
                     logprob_rows = [
-                        torch.cat((row.new_zeros(1), row[:-1])).detach().cpu()
+                        align_next_token_scores(row).detach().cpu()
                         for row in output_rows["log_probs"]
                     ]
                     # Megatron inspects the tensor device before collecting non-loss data.
@@ -203,10 +283,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 return output, id_func
 
             def loss_func(output):
-                curr_logprobs_ori = output["log_probs"]
-                curr_logprobs = curr_logprobs_ori.clone()
-                curr_logprobs[:, 1:] = curr_logprobs_ori[:, :-1].clone()
-                curr_logprobs[:, 0] = 0.0  # first token has no previous token
+                curr_logprobs = align_next_token_scores(output["log_probs"])
 
                 advantages = batch["advantages"]
                 advantages *= batch["loss_scales"]
@@ -253,7 +330,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
                 entropy_loss = torch.zeros(1, device=loss.device)
                 if self.calculate_entropy:
-                    entropy = output["entropy"]
+                    entropy = align_next_token_scores(output["entropy"])
                     entropy_loss = self.loss_agg_func(entropy, mask=mask)
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
@@ -342,7 +419,12 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self.global_valid_token = global_valid_token
             return batch
 
-    def run_training(self, input_channel: Channel, version: Optional[int] = None):
+    def run_training(
+        self,
+        input_channel: Channel,
+        version: Optional[int] = None,
+        payload_channels: Optional[list[Channel]] = None,
+    ):
         """Run the training loop for the actor.
 
         Args:
@@ -350,9 +432,13 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             version: Weight version the actor had loaded at step start, used
                 for staleness statistics; None skips them (synchronous
                 training passes no version).
+            payload_channels: The payload channels for groups delivered as
+                payload refs instead of inline results; held for the
+                duration of this call, where _assemble_delivery reads them.
         """
+        self._payload_channels = payload_channels
 
-        batch, rollout_results = self.get_batch(input_channel)
+        batch, rollout_results = self.get_step_batch(input_channel)
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
@@ -613,7 +699,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             output_channel: The output channel to send results to.
             compute_ref_logprobs: Whether to compute reference logprobs.
         """
-        batch, results = self.get_batch(input_channel)
+        batch, results = self.get_step_batch(input_channel)
         self._load_weight_and_optimizer()
         with self.worker_timer():
             probabilities = self.inference_step(batch)
