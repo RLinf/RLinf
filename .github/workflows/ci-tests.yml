@@ -57,7 +57,7 @@ jobs:
             install_filter: &install
               - 'pyproject.toml'
               - 'requirements/*.sh'
-              - 'requirements/*.txt'
+              - 'requirements/**/*.txt'
               - '.github/workflows/install.yml'
             docker_filter: &docker
               - *install
@@ -76,7 +76,14 @@ jobs:
               - 'rlinf/hybrid_engines/**'
               - 'rlinf/config.py'
               - 'rlinf/__init__.py'
-              - 'rlinf/*/__init__.py'
+              - 'rlinf/algorithms/__init__.py'
+              - 'rlinf/data/__init__.py'
+              - 'rlinf/hybrid_engines/__init__.py'
+              - 'rlinf/models/__init__.py'
+              - 'rlinf/runners/__init__.py'
+              - 'rlinf/scheduler/__init__.py'
+              - 'rlinf/utils/__init__.py'
+              - 'rlinf/workers/__init__.py'
               - 'toolkits/auto_placement/**'
             embodied_filter: &embodied
               - *shared
@@ -89,21 +96,29 @@ jobs:
               - 'rlinf/envs/**'
               - 'rlinf/workers/actor/async_fsdp_sac_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_dagger_policy_worker.py'
+              - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
+              - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
+              - 'rlinf/workers/actor/fsdp_refl_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_rlt_ac_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_rlt_td3_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_sac_policy_worker.py'
               - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
               - 'rlinf/workers/env/**'
               - 'rlinf/workers/rollout/hf/**'
               - 'rlinf/models/embodiment/**'
               - 'rlinf/models/diffusion/**'
               - 'rlinf/models/worldmodel/**'
               - 'rlinf/runners/*embodied*.py'
+              - 'rlinf/runners/supermimic*.py'
+              - 'rlinf/runners/refl_runner.py'
               - 'rlinf/runners/async_weight_sync_mixin.py'
               - 'rlinf/runners/*reward*.py'
               - 'examples/embodiment/*'
               - 'examples/embodiment/config/*/**'
+              # The SuperMimic CI configs build on this recipe.
+              - 'examples/embodiment/config/supermimic*.yaml'
               - 'examples/diffusion/**'
               - 'examples/reward/**'
               - 'tests/e2e_tests/embodied/**'
@@ -113,6 +128,7 @@ jobs:
               - 'tests/robot_mocks/**'
               - 'evaluations/**'
               - '.github/workflows/embodied-e2e-tests.yml'
+              - '.github/scripts/ascend_ci_workspace.sh'
             toolkits_no_ci_filter: &toolkits_no_ci
               - 'toolkits/standalone_eval_scripts/**'
               - 'toolkits/realworld_check/**'
@@ -120,6 +136,8 @@ jobs:
               - 'toolkits/lerobot/**'
               - 'toolkits/dual_franka/**'
               - 'toolkits/cosmos3/**'
+              - 'toolkits/supermimic/**'
+              - 'toolkits/rlt/**'
               - 'toolkits/__init__.py'
             agent_reason_filter: &agent
               - *shared
@@ -135,7 +153,10 @@ jobs:
               - 'rlinf/workers/rollout/server/**'
               - 'rlinf/workers/rollout/sglang/**'
               - 'rlinf/workers/rollout/vllm/**'
+              - 'rlinf/workers/rollout_buffer/**'
               - 'rlinf/runners/agent_runner.py'
+              - 'rlinf/runners/agent_ppo_runner.py'
+              - 'rlinf/runners/async_agent_runner.py'
               - 'rlinf/runners/agentlightning_runner.py'
               - 'rlinf/runners/reasoning_runner.py'
               - 'rlinf/runners/coding_online_rl_runner.py'
@@ -146,6 +167,13 @@ jobs:
               - 'tests/e2e_tests/agent/**'
               - 'tests/e2e_tests/agentlightning/**'
               - 'tests/e2e_tests/reasoning/**'
+              - 'tests/unit_tests/test_ma_megatron_actor.py'
+              - 'tests/unit_tests/test_utils.py'
+              - 'tests/unit_tests/test_weight_syncer.py'
+              - 'tests/unit_tests/test_ckpt_convertor.py'
+              - 'tests/unit_tests/test_session_server.py'
+              - 'tests/unit_tests/test_agentic_tokenizer.py'
+              - 'tests/unit_tests/mock_sglang_server.py'
               - '.github/workflows/agent-e2e-tests.yml'
             sft_filter: &sft
               - *shared
@@ -154,6 +182,7 @@ jobs:
               - 'examples/sft/**'
               - 'tests/e2e_tests/sft/**'
               - '.github/workflows/sft-e2e-tests.yml'
+              - '.github/scripts/ascend_ci_workspace.sh'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/fastwam/**'
               - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
@@ -177,20 +206,53 @@ jobs:
               - '.github/workflows/offline_rl-e2e-tests.yml'
             unit_test_filter: &unit
               - *shared
+              - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
+              - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
+              - 'rlinf/models/embodiment/mlp_policy/**'
+              - 'rlinf/models/embodiment/prefix_features.py'
+              - 'toolkits/rlt/**'
               - 'rlinf/robotics/**'
+              - 'rlinf/models/embodiment/openpi/**'
               # Unit tests import env modules directly (robot task envs, the
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
               - 'rlinf/envs/**'
+              # test_supermimic.py imports SuperMimic models, workers, runners,
+              # toolkit prep, and configs directly.
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/supermimic/**'
+              - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
+              - 'rlinf/workers/env/supermimic_env_worker.py'
+              - 'rlinf/runners/supermimic_runner.py'
+              - 'rlinf/runners/embodied_eval_runner.py'
+              - 'rlinf/runners/embodied_runner.py'
+              - 'toolkits/supermimic/**'
+              - 'examples/embodiment/config/env/g1_mimic.yaml'
+              - 'examples/embodiment/config/model/supermimic.yaml'
+              - 'examples/embodiment/config/supermimic*.yaml'
+              - 'evaluations/supermimic/*.yaml'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
+              - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
+              # The agent loop, rollout buffer, agentic tokenizer, Megatron MA actor
+              # and async agent runner have unit tests that import them.
+              - 'rlinf/agents/**'
+              - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
+              - 'rlinf/workers/megatron_worker.py'
+              - 'rlinf/workers/agent/**'
+              - 'rlinf/workers/rollout_buffer/**'
+              - 'rlinf/runners/async_agent_runner.py'
               # test_data.py loads this script to test reward split preprocessing.
               - 'examples/reward/preprocess_reward_dataset.py'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
+              - '.github/scripts/ascend_ci_workspace.sh'
+              # ROCm, MUSA, and Ascend unit jobs load these checkpoints.
+              - 'rlinf/models/embodiment/openvla/**'
+              - 'rlinf/models/embodiment/openvla_oft/**'
+              - 'rlinf/models/embodiment/prismatic/**'
             scheduler_test_filter: &scheduler
               - *shared
-              - *embodied
               - *agent
               - 'tests/e2e_tests/auto_placement/**'
               - 'tests/e2e_tests/dynamic_scheduler/**'

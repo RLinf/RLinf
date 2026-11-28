@@ -37,7 +37,9 @@ from rlinf.utils.profiler import PyTorchProfiler, PyTorchProfilerFunc
 from rlinf.utils.utils import clear_memory
 
 from .utils import (
+    model_packs_inputs,
     postprocess_packed_seqs,
+    prepare_full_model_inputs,
     preprocess_packed_seqs,
     recover_left_padding,
     remove_left_padding,
@@ -56,6 +58,7 @@ try:
         get_gpt_layer_with_transformer_engine_spec,
     )
     from megatron.core.optimizer import ChainedOptimizer
+    from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.transformer.module import Float16Module as MCoreFloat16Module
 
     HAVE_MEGATRON_CORE = True
@@ -143,11 +146,24 @@ class LinearForLastLayer(torch.nn.Linear):
         *,
         sequence_parallel,
         bias=False,  # TODO changed bias to False for temporary convenience
+        weight_init: str = "normal",
+        init_std: float = 0.02,
     ):
+        """Initialize a critic projection with normal or zero weights."""
+        if weight_init not in ("normal", "zero"):
+            raise ValueError(
+                f"Expected value head initialization to be 'normal' or 'zero', got {weight_init!r}."
+            )
         super().__init__(in_features=input_size, out_features=output_size, bias=bias)
         self.sequence_parallel = sequence_parallel
         if self.sequence_parallel:
             self.weight.sequence_parallel = True
+        if weight_init == "normal":
+            torch.nn.init.normal_(self.weight, mean=0.0, std=init_std)
+        else:
+            torch.nn.init.zeros_(self.weight)
+        if self.bias is not None:
+            torch.nn.init.zeros_(self.bias)
 
     def forward(
         self,
@@ -179,6 +195,80 @@ def patch_load_checkpoint_to_be_non_strict(enable: bool):
         return nullcontext()
 
 
+@torch.no_grad()
+def _broadcast_shared_embeddings(bridge, model):
+    """Populate all local copies of tied embeddings across virtual stages."""
+    from megatron.bridge.models.conversion.model_bridge import _get_embedding_group
+    from megatron.bridge.models.conversion.utils import unwrap_model as unwrap_bridge
+
+    chunks = unwrap_bridge(model)
+    language = [getattr(chunk, "language_model", chunk) for chunk in chunks]
+    config = chunks[0].config
+    if not bridge._share_embeddings_and_output_weights(config):
+        return
+    if config.pipeline_model_parallel_size == 1:
+        return
+    group = _get_embedding_group(model)
+    if group is None:
+        return
+    ranks = torch.distributed.get_process_group_ranks(group)
+    if torch.distributed.get_rank() not in ranks:
+        return
+
+    weights = []
+    for chunk in language:
+        embedding = getattr(chunk, "embedding", None)
+        if embedding is not None and hasattr(embedding, "word_embeddings"):
+            weights.append(embedding.word_embeddings.weight)
+        output = getattr(chunk, "output_layer", None)
+        if output is not None and output.weight is not None:
+            weights.append(output.weight)
+    # The embedding group consists of the input, output and MTP weight owners.
+    assert weights, "Expected an embedding or output weight on an embedding-group rank."
+    torch.distributed.broadcast(weights[0].data, src=ranks[0], group=group)
+    for weight in weights[1:]:
+        weight.copy_(weights[0])
+
+
+@contextmanager
+def _bridge_shared_embeddings():
+    """Use VP-aware tied-weight loading while Bridge constructs the model."""
+    from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+
+    original = MegatronModelBridge._broadcast_shared_embeddings
+    MegatronModelBridge._broadcast_shared_embeddings = _broadcast_shared_embeddings
+    try:
+        yield
+    finally:
+        MegatronModelBridge._broadcast_shared_embeddings = original
+
+
+def _mtp_logits_output_processor(
+    hidden_states, output_layer, output_weight, runtime_gather_output, scale_logits, **_
+):
+    """Return logits with Megatron's MTP auxiliary loss attached."""
+    logits, _ = output_layer(
+        hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output
+    )
+    return scale_logits(logits).transpose(0, 1).contiguous()
+
+
+def _install_mtp_logits_processor(model):
+    """Keep language model outputs as logits when MTP training supplies labels."""
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    for chunk in model:
+        language_model = unwrap_model(chunk)
+        if model_packs_inputs(chunk):
+            language_model = language_model.language_model
+        if isinstance(language_model, GPTModel) and language_model.mtp_process:
+            # Bridge forward does not forward output_processor to _postprocess.
+            language_model._postprocess = partial(
+                language_model._postprocess,
+                output_processor=_mtp_logits_output_processor,
+            )
+
+
 class MegatronModelManager:
     """
     Megatron Model Manager for RL training
@@ -198,6 +288,7 @@ class MegatronModelManager:
 
         self._cfg = cfg
         self.mbridge = cfg.megatron.get("mbridge", False)
+        self.trains_mtp = False
 
         self.mcore_gpt = cfg.mcore_gpt
         self.spec_name = cfg.spec_name
@@ -292,7 +383,10 @@ class MegatronModelManager:
         # Only override user-controllable runtime fields
         # e.g. multi_latent_attention=True -> False
         _model_type = getattr(self._cfg.model, "model_type", None)
-        if _model_type in ("deepseek_v3", "glm4_moe_lite"):
+        self.trains_mtp = _model_type == "qwen3_5" and bool(
+            self._cfg.model.get("load_mtp", False)
+        )
+        if _model_type in ("deepseek_v3", "glm4_moe_lite", "qwen3_5"):
             _mbridge_user_override_fields = {
                 "fp16",
                 "bf16",
@@ -303,6 +397,7 @@ class MegatronModelManager:
                 "sequence_parallel",
                 "tensor_model_parallel_size",
                 "pipeline_model_parallel_size",
+                "virtual_pipeline_model_parallel_size",
                 "expert_model_parallel_size",
                 "context_parallel_size",
                 "gradient_accumulation_fusion",
@@ -325,6 +420,21 @@ class MegatronModelManager:
         provider.position_embedding_type = position_embedding_type
         if hasattr(provider, "vision_config"):
             provider.vision_config._attn_implementation = resolve_attn_implementation()
+        if _model_type == "qwen3_5":
+            text_config = provider.hf_text_config
+            if self.trains_mtp:
+                mtp_layers = text_config.mtp_num_hidden_layers
+                assert (
+                    mtp_layers == 1 and not text_config.mtp_use_dedicated_embeddings
+                ), "Qwen3.5 weight sync requires one MTP layer with shared embeddings."
+                provider.mtp_num_layers = mtp_layers
+                provider.mtp_loss_scaling_factor = self._cfg.model.get(
+                    "mtp_loss_scaling_factor", 0.1
+                )
+            else:
+                provider.mtp_num_layers = 0
+                # Bridge exports the HF config alongside the loaded parameters.
+                text_config.mtp_num_hidden_layers = 0
 
         # the Mbridge run the qwen3-vl-moe model will freeze the language model and vision model by default.
         provider.freeze_language_model = getattr(
@@ -367,7 +477,10 @@ class MegatronModelManager:
         ddp_config.finalize()
 
         # Get Megatron Model
-        model = self.provider.provide_distributed_model(ddp_config=ddp_config)
+        with _bridge_shared_embeddings():
+            model = self.provider.provide_distributed_model(ddp_config=ddp_config)
+        if self.trains_mtp:
+            _install_mtp_logits_processor(model)
 
         args = get_args()
         from megatron.training.training import get_megatron_optimizer_config
@@ -449,6 +562,8 @@ class MegatronModelManager:
                 input_size=self._cfg.model.hidden_size,
                 output_size=1,
                 sequence_parallel=self._cfg.model.sequence_parallel,
+                weight_init=self._cfg.get("value_head_init", "normal"),
+                init_std=self._cfg.model.get("init_method_std", 0.02),
             )
 
         return model
@@ -662,28 +777,73 @@ class MegatronModelManager:
         max_batch_seqlen: int = 4096,
         padding_seqlen: Optional[int] = None,
         keep_left_padding: bool = False,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        mtp_labels: Optional[torch.Tensor] = None,
+        mtp_loss_mask: Optional[torch.Tensor] = None,
         **model_forward_kwargs,
     ):
         """Default forward pass for GPT models with optional sequence packing."""
         pre_process = unwrap_model(model).pre_process
+        # Earlier pipeline stages return hidden states for the next stage.
         post_process = unwrap_model(model).post_process
-        if pack_seqs:
-            batch_size, seq_len = attention_mask.shape[:2]
-            input_ids_rmpad, packed_seq_params = preprocess_packed_seqs(
-                input_ids,
-                attention_mask,
-                pre_process=pre_process,
-                padding_seqlen=padding_seqlen,
-            )
-            input_ids_rmpad = input_ids_rmpad.contiguous()
-            output_orig = model(
-                input_ids=input_ids_rmpad,
-                attention_mask=None,
+        if packed_seq_params is not None:
+            if post_process and mtp_labels is not None:
+                model_forward_kwargs["labels"] = mtp_labels
+                if mtp_loss_mask is not None:
+                    model_forward_kwargs["loss_mask"] = mtp_loss_mask.float()
+            output = model(
+                input_ids=input_ids.contiguous(),
+                attention_mask=attention_mask,
                 position_ids=position_ids,
                 packed_seq_params=packed_seq_params,
                 **model_forward_kwargs,
             )
-            output_orig /= temperature
+            if post_process:
+                output /= temperature
+            if post_process and logits_processor is not None:
+                return logits_processor(output, **logits_processor_args)
+            return output
+        if pack_seqs:
+            batch_size, seq_len = attention_mask.shape[:2]
+            if post_process and mtp_labels is not None:
+                model_forward_kwargs["labels"] = preprocess_packed_seqs(
+                    mtp_labels,
+                    attention_mask,
+                    pre_process=True,
+                    padding_seqlen=padding_seqlen,
+                )[0]
+                if mtp_loss_mask is not None:
+                    model_forward_kwargs["loss_mask"] = preprocess_packed_seqs(
+                        mtp_loss_mask,
+                        attention_mask,
+                        pre_process=True,
+                        padding_seqlen=padding_seqlen,
+                    )[0].float()
+            if model_packs_inputs(model):
+                input_ids_rmpad, model_attention_mask, packed_seq_params = (
+                    prepare_full_model_inputs(
+                        input_ids, attention_mask, padding_seqlen=padding_seqlen
+                    )
+                )
+                position_ids = None
+            else:
+                input_ids_rmpad, packed_seq_params = preprocess_packed_seqs(
+                    input_ids,
+                    attention_mask,
+                    pre_process=pre_process,
+                    padding_seqlen=padding_seqlen,
+                )
+                model_attention_mask = None
+            input_ids_rmpad = input_ids_rmpad.contiguous()
+            output_orig = model(
+                input_ids=input_ids_rmpad,
+                attention_mask=model_attention_mask,
+                position_ids=position_ids,
+                packed_seq_params=packed_seq_params,
+                **model_forward_kwargs,
+            )
+            if post_process:
+                output_orig /= temperature
             if post_process and logits_processor is not None:
                 args = {
                     k: preprocess_packed_seqs(
@@ -725,13 +885,22 @@ class MegatronModelManager:
                 sequence_parallel,
                 pre_process=pre_process or keep_left_padding,
             )
+            if post_process and mtp_labels is not None:
+                model_forward_kwargs["labels"] = tensor_rm_left_padding(
+                    mtp_labels, attention_mask, sequence_parallel
+                )
+                if mtp_loss_mask is not None:
+                    model_forward_kwargs["loss_mask"] = tensor_rm_left_padding(
+                        mtp_loss_mask, attention_mask, sequence_parallel
+                    ).float()
             output_orig = model(
                 input_ids=new_input_ids,
                 attention_mask=new_attention_mask,
                 position_ids=new_position_ids,
                 **model_forward_kwargs,
             )
-            output_orig /= temperature
+            if post_process:
+                output_orig /= temperature
             if post_process and logits_processor is not None:
                 args = {
                     k: tensor_rm_left_padding(v, attention_mask, sequence_parallel)
