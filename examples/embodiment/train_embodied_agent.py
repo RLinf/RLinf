@@ -161,6 +161,10 @@ def main(cfg) -> None:
         from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
 
         rollout_worker_cls = PhyAIRolloutWorker
+    elif rollout_backend == "vllm_omni":
+        from rlinf.workers.rollout.vllm_omni import VllmOmniRolloutWorker
+
+        rollout_worker_cls = VllmOmniRolloutWorker
     elif rollout_backend == "huggingface" and cfg.algorithm.loss_type == "supermimic":
         from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
             SuperMimicRolloutWorker,
