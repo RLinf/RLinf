@@ -108,7 +108,18 @@ class FSDPModelManager:
         if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
 
-        self._device_mesh = create_device_mesh(world_size)
+        fsdp_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
+        mesh_sharding = (
+            str(self._cfg.fsdp_config.get("sharding_strategy", "full_shard"))
+            .strip()
+            .lower()
+            .replace("-", "_")
+            if fsdp_strategy == "fsdp2"
+            else "full_shard"
+        )
+        self._device_mesh = create_device_mesh(
+            world_size, sharding_strategy=mesh_sharding
+        )
         self._dp_group = gradient_reduction_group(self._device_mesh)
 
         self._strategy = FSDPStrategyBase.create(
@@ -652,6 +663,47 @@ class FSDPModelManager:
         warmup_optimizer_state(optimizer)
         return optimizer
 
+    def _build_single_optimizer(
+        self, params: list[torch.nn.Parameter], config: DictConfig
+    ) -> torch.optim.Optimizer:
+        if config.get("optimizer", "adam") == "muon":
+            return torch.optim.Muon(
+                params,
+                lr=config.lr,
+                weight_decay=config.get("weight_decay", 0.1),
+                momentum=config.get("momentum", 0.95),
+                nesterov=config.get("nesterov", True),
+                adjust_lr_fn=config.get("adjust_lr_fn", None),
+            )
+        param_groups = [
+            {
+                "params": params,
+                "lr": config.lr,
+                "betas": (
+                    config.get("adam_beta1", 0.9),
+                    config.get("adam_beta2", 0.999),
+                ),
+                "eps": config.get("adam_eps", 1e-8),
+            },
+        ]
+        fused = config.get("fused", None)
+        capturable = bool(config.get("capturable", False))
+        if fused is None:
+            fused = self._can_use_fused_adam(params)
+        elif fused is True and not (
+            Worker.torch_device_type == "cuda"
+            and Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+        ):
+            fused = None
+        if capturable:
+            return torch.optim.Adam(
+                param_groups,
+                fused=fused,
+                capturable=True,
+            )
+        return build_adam(param_groups, fused=bool(fused))
+
     def build_optimizers(
         self,
         model: Union[nn.Module, FSDPModule, FSDP],
@@ -659,30 +711,18 @@ class FSDPModelManager:
         param_filters: dict[str, list[str]],
         filtered_optim_config: dict[str, DictConfig],
     ):
-        validate_adam_mixed_precision(model, optimizer_name="Adam")
-        main_betas = (
-            main_optim_config.get("adam_beta1", 0.9),
-            main_optim_config.get("adam_beta2", 0.999),
-        )
-        main_adam_eps = main_optim_config.get("adam_eps", 1e-8)
-        main_lr = main_optim_config.lr
+        """Build the main optimizer and one optimizer per entry of ``param_filters``.
 
-        filtered_optim_batas_map = {}
-        filtered_optim_adam_eps_map = {}
-        filtered_optim_lr_map = {}
-        for key, config in filtered_optim_config.items():
-            filtered_optim_batas_map[key] = (
-                config.get("adam_beta1", 0.9),
-                config.get("adam_beta2", 0.999),
-            )
-            filtered_optim_adam_eps_map[key] = config.get("adam_eps", 1e-8)
-            filtered_optim_lr_map[key] = config.lr
+        A config with ``optimizer: muon`` builds ``torch.optim.Muon`` for its
+        parameters, which must all be matrices; any other config builds Adam.
+        An Adam config may set ``fused`` on CUDA devices (defaulting to fused
+        when safe on CUDA); ``capturable: True`` keeps Adam's step count on the
+        device, so a CUDA graph can record the step.
+        """
+        validate_adam_mixed_precision(model, optimizer_name="Adam")
 
         main_optim_params = []
-
-        filtered_params_dict = {}
-        for key in param_filters.keys():
-            filtered_params_dict[key] = []
+        filtered_params_dict = {key: [] for key in param_filters.keys()}
 
         # ISSUE: currently the net weight still bind with the actor.
         for name, param in model.named_parameters():
@@ -705,18 +745,9 @@ class FSDPModelManager:
             main_optim_params.append(param)
 
         assert len(main_optim_params) > 0
-        main_optimizer = build_adam(
-            [
-                {
-                    "params": main_optim_params,
-                    "lr": main_lr,
-                    "betas": main_betas,
-                    "eps": main_adam_eps,
-                },
-            ],
-            fused=self._can_use_fused_adam(main_optim_params),
-        )
-        optimizers = [main_optimizer]
+        optimizers = [
+            self._build_single_optimizer(main_optim_params, main_optim_config)
+        ]
 
         for key, params in filtered_params_dict.items():
             assert len(params) > 0, (
@@ -724,17 +755,7 @@ class FSDPModelManager:
             )
         for key, params in filtered_params_dict.items():
             optimizers.append(
-                build_adam(
-                    [
-                        {
-                            "params": params,
-                            "lr": filtered_optim_lr_map[key],
-                            "betas": filtered_optim_batas_map[key],
-                            "eps": filtered_optim_adam_eps_map[key],
-                        },
-                    ],
-                    fused=self._can_use_fused_adam(params),
-                )
+                self._build_single_optimizer(params, filtered_optim_config[key])
             )
         return optimizers
 
