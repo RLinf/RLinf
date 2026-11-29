@@ -163,6 +163,7 @@ def _check_ray() -> CheckResult:
 
     ray_bin = shutil.which("ray")
     cluster_note = "no active cluster"
+    status = CheckStatus.OK
     if ray_bin is not None:
         try:
             proc = subprocess.run(
@@ -174,6 +175,14 @@ def _check_ray() -> CheckResult:
             )
             if proc.returncode == 0:
                 cluster_note = "active cluster detected"
+            else:
+                combined = f"{proc.stderr}\n{proc.stdout}"
+                if "version mismatch" in combined.lower():
+                    status = CheckStatus.WARN
+                    cluster_note = (
+                        "version mismatch with active cluster "
+                        "(check 'ray status' before stopping or align Ray versions)"
+                    )
         except subprocess.TimeoutExpired:
             cluster_note = "status timed out"
 
@@ -187,7 +196,7 @@ def _check_ray() -> CheckResult:
 
     return CheckResult(
         name="Ray",
-        status=CheckStatus.OK,
+        status=status,
         detail=f"{ray.__version__} ({', '.join(extra_parts)})",
     )
 

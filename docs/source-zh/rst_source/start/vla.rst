@@ -71,7 +71,7 @@
 
       # 限定到 0 号 GPU 运行
       rlinf train maniskill_ppo_mlp \
-        cluster.component_placement.actor,rollout,env=0
+        ~cluster.component_placement '+cluster.component_placement={env\,rollout\,actor: 0}'
 
       # 清理残留的本地 Ray 会话（共享机器上先用 ray status 确认无他人任务）
       ray stop

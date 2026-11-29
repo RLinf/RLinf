@@ -915,6 +915,25 @@ def test_doctor_runs_cleanly_and_surfaces_resource_env(monkeypatch):
     assert [entry["name"] for entry in parsed] == names
 
 
+def test_doctor_warns_on_ray_cluster_version_mismatch(monkeypatch):
+    from rlinf.cli import doctor as doctor_mod
+
+    monkeypatch.setattr(doctor_mod.shutil, "which", lambda cmd: "/fake/ray")
+    monkeypatch.setattr(
+        doctor_mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=["/fake/ray", "status"],
+            returncode=1,
+            stdout="",
+            stderr="RuntimeError: Ray version mismatch: cluster has Ray version 2.56.1",
+        ),
+    )
+    res = doctor_mod._check_ray()
+    assert res.status == CheckStatus.WARN
+    assert "version mismatch" in res.detail
+
+
 def test_cli_no_args_and_version(capsys):
     out = io.StringIO()
     assert main([], repo_root=REPO_ROOT, stream=out) == 0
