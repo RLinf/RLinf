@@ -144,14 +144,14 @@ Setup and Run
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          export LIBFRANKA_VERSION=0.19.0
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       **Training / rollout node** (GPU host for online DAgger):
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         rlinf install embodied --model openpi --env franka
 
       **Start the PICO publisher** (on the publisher PC) and verify reception on the env node before touching the arms:
 
@@ -176,7 +176,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_dual_franka_collect_data_pico
+         rlinf collect realworld_dual_franka_collect_data_pico
 
       **Controls during collection:**
 
@@ -206,7 +206,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_dual_franka_dagger_openpi
+         rlinf train --async realworld_dual_franka_dagger_openpi
 
       **Runtime controls:**
 

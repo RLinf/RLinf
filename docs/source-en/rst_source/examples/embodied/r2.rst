@@ -115,7 +115,7 @@ Setup and Run
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          ROS_PY=$(/usr/bin/python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-         bash requirements/install.sh --no-flash-attn embodied --env dummy --python "$ROS_PY"
+         rlinf install --no-flash-attn embodied --env dummy --python "$ROS_PY"
          source /opt/ros/humble/setup.bash
          source .venv/bin/activate
          uv pip install pyzmq  # Required only for PICO VR teleoperation
@@ -189,7 +189,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. Configure hardware and R2ReachEnv-v1**
 
@@ -271,7 +271,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh <your_config>
+         rlinf train --async <your_config>
 
 Results and Troubleshooting
 ---------------------------

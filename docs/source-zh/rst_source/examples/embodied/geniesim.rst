@@ -108,7 +108,7 @@ GenieSim 训练横跨两个节点：在 **RLinf 训练节点** 安装依赖、�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env geniesim && source .venv/bin/activate
+         rlinf install embodied --model openpi --env geniesim
 
       **2. 下载模型**
 
@@ -156,7 +156,7 @@ GenieSim 训练横跨两个节点：在 **RLinf 训练节点** 安装依赖、�
       .. code-block:: bash
 
          export GENIESIM_HOST_0=sim-host
-         bash examples/embodiment/run_embodiment.sh geniesim_pick_block_color_ppo_openpi_pi05
+         rlinf train geniesim_pick_block_color_ppo_openpi_pi05
 
       每个配方的 ``env.train.override_cfg.addresses`` 写着所需的 server 地址，换地址或端口时修改该列表。训练默认不开启验证；将 ``runner.val_check_interval`` 设为正数时，还需设置 ``GENIESIM_EVAL_HOST`` 并按 ``env.eval.override_cfg.addresses`` 启动同数量的验证 server。
 
@@ -165,7 +165,7 @@ GenieSim 训练横跨两个节点：在 **RLinf 训练节点** 安装依赖、�
       .. code-block:: bash
 
          export GENIESIM_EVAL_SERVER_ADDR=tcp://sim-host:5601
-         bash evaluations/run_eval.sh geniesim geniesim_pick_block_color_eval
+         rlinf eval geniesim_pick_block_color_eval
 
    .. tab-item:: GenieSim 仿真节点
       :sync: geniesim-server

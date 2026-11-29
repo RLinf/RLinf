@@ -63,8 +63,9 @@ Start collection from the repository root (pass another config name as the first
 
 .. code-block:: bash
 
-   bash examples/embodiment/collect_data.sh
-   bash examples/embodiment/collect_data.sh realworld_collect_data_gello
+   rlinf collect realworld_collect_data
+   # or with GELLO:
+   rlinf collect realworld_collect_data_gello
 
 The script exits after ``runner.num_data_episodes`` successful episodes. Outputs land under ``logs/{timestamp}/demo_buffer/`` (successful ``.pt`` trajectories marked as expert data) and ``logs/{timestamp}/lerobot_dataset/rank_0/id_0/`` (or ``pickle_episode/*.pkl`` when exporting pickle episodes).
 

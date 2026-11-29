@@ -1,0 +1,122 @@
+CLI 参考
+========
+
+``rlinf`` 是统一的命令行工具，用于安装虚拟环境、查找与查看配方、校验 Hydra 配置，以及启动训练、评测和数据采集任务。
+
+先安装一次零依赖的轻量启动器：
+
+.. code-block:: bash
+
+   pip install rlinf-cli          # 或：uv tool install rlinf-cli
+
+所有子命令都会自动检测 ``.venv``，加载其 ``bin/activate`` 导出变量，并转发到当前 RLinf 仓库。也可以不全局安装，直接通过 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时执行。
+
+子命令一览
+----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - 命令
+     - 作用
+   * - ``rlinf install``
+     - 调用 ``requirements/install.sh`` 创建 ``uv`` 虚拟环境，并自动安装 shell hook。
+   * - ``rlinf use``
+     - 切换当前终端的虚拟环境（``--list`` 列出 ``.venv`` 与 ``.venv-*``）。
+   * - ``rlinf shell-init``
+     - 安装（默认）、打印（``--print``）或卸载（``--uninstall``）自动激活环境用的 shell hook，支持 bash、zsh、fish 与 pwsh。
+   * - ``rlinf doctor``
+     - 检查 Python、仓库根目录、加速卡、EGL / Vulkan / OSMesa 渲染库、Ray 与 Hugging Face（追加 ``--network`` 检测 ``HF_ENDPOINT`` 连通性）。
+   * - ``rlinf list``
+     - 列出精选配方，或用 ``--all``、``--family``、``--mode``、``--env``、``--model``、``--search`` 筛选全部配方。
+   * - ``rlinf show <target>``
+     - 查看配方的配置文件路径、入口脚本、节点数、放置方案、必需环境变量及启动命令（``--raw`` 输出原始 YAML）。
+   * - ``rlinf train <target>``
+     - 启动训练配方或本地 YAML 文件，支持直接追加 Hydra 参数覆盖。
+   * - ``rlinf eval <target>``
+     - 启动评测配方或本地 YAML 文件，支持直接追加 Hydra 参数覆盖。
+   * - ``rlinf collect <target>``
+     - 启动数据采集配方或本地 YAML 文件，支持直接追加 Hydra 参数覆盖。
+
+环境安装与切换
+--------------
+
+.. code-block:: bash
+
+   # 查看全部支持的目标、模型、环境、推理引擎与硬件平台
+   rlinf install --list
+
+   # 安装默认 .venv（自动为后续新终端安装 shell hook）
+   rlinf install embodied --model openpi --env libero
+
+   # 并存另一套环境栈
+   rlinf install embodied --model openvla --env maniskill_libero --venv .venv-openvla
+
+   # 列出并在当前终端切换虚拟环境
+   rlinf use --list
+   rlinf use .venv-openvla
+
+   # 不切换当前终端，单次指定虚拟环境运行
+   rlinf doctor --venv .venv-openvla
+   rlinf train maniskill_ppo_mlp --venv .venv-openvla
+
+运行 ``rlinf install --help`` 可查看全部版本覆盖、镜像与加速卡参数（例如 ``--platform``、``--torch``、``--use-mirror`` 与 ``--no-flash-attn``）。
+
+查找与校验配方
+--------------
+
+.. code-block:: bash
+
+   # 浏览精选配方或按条件筛选全量目录
+   rlinf list
+   rlinf list --family embodied --env libero
+   rlinf list --search openpi pi05 -v
+
+   # 查看元数据、必需环境变量或原始 YAML
+   rlinf show libero_spatial_ppo_openpi_pi05
+   rlinf show searchr1/train_qwen2.5 --raw
+
+   # 预览解析后的启动命令与环境变量（不实际运行）
+   rlinf train libero_spatial_ppo_openpi_pi05 --dry-run
+
+   # 在不启动 Ray 的情况下校验 Hydra 配置组合与覆盖项
+   rlinf train libero_spatial_ppo_openpi_pi05 --check \
+     actor.model.model_path=./RLinf-Pi05-LIBERO-SFT
+
+启动任务
+--------
+
+``rlinf train``、``rlinf eval`` 与 ``rlinf collect`` 均支持传入 ``rlinf list`` 中的配方名（可带 ``<subgroup>/<name>`` 前缀）或本地 YAML 路径。末尾追加的 Hydra 参数覆盖（``key=value``、``+key=value``、``~key``）会原样透传；如需透传原生标志，在前面加上 ``--``。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - 参数
+     - 作用
+   * - ``--venv <dir>``
+     - 使用 ``<dir>`` 中的 Python 解释器与激活环境启动任务。
+   * - ``--log-dir <dir>``
+     - 显式指定 ``runner.logger.log_path``，覆盖默认带时间戳的 ``logs/`` 目录。
+   * - ``--async``
+     - 强制使用异步具身训练入口（仅 ``train``；名称含 ``async`` 的配方会自动启用）。
+   * - ``--benchmark <name>``
+     - 指定评测 benchmark 子组（仅 ``eval``，等价于 ``<benchmark>/<name>``）。
+   * - ``--family <name>``
+     - 消除重名配方歧义，或为外部 YAML 指定任务族（``embodied``、``sft``、``offline_rl``、``diffusion``、``reasoning``、``agent``、``reward``）。
+   * - ``--subgroup <name>``
+     - 指定子组（例如 ``searchr1``、``wideseek_r1``、``rstar2``、``coding_online_rl``、``calc_x``、``libero``）。
+   * - ``--dry-run``
+     - 打印解析后的完整命令与关键环境变量，不启动任务。
+   * - ``--check``
+     - 执行 Hydra ``--cfg job`` 配置校验后退出，不启动 Ray。
+
+.. note::
+
+   多数查询类子命令支持 ``--json`` 输出以便脚本解析（``rlinf install --list --json``、``rlinf list --json``、``rlinf show <target> --json``、``rlinf doctor --json``）。
+
+Shell 脚本兼容说明
+------------------
+
+如果未安装 ``rlinf-cli``，仓库原有的 shell 脚本仍然保留并可直接运行：``rlinf install ...``、``rlinf train <config>`` 与 ``rlinf eval <benchmark> <config>``。

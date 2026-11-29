@@ -119,7 +119,7 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+      rlinf install embodied --model openvla-oft --env maniskill_libero
 
 2. 下载权重（中国大陆用户可先设置 ``HF_ENDPOINT=https://hf-mirror.com``）：
 
@@ -138,7 +138,7 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh maniskill_libero_grpo_openvlaoft
+      rlinf train maniskill_libero_grpo_openvlaoft
 
 5. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-maniskill_libero_grpo_openvlaoft/`` ）中确认同时出现 ``env/libero_10/success_once`` （初始约 0.2）、 ``env/maniskill/success_once`` （初始约 0.09）和汇总的 ``env/success_once`` 。eval 和 rollout 指标采用同样的 ``<group>/<name>/<metric>`` 命名，视频保存在 ``<video_base_dir>/seed_<n>/<name>/`` 。如需查看各环境耗时，可设置 ``runner.per_worker_log: True`` 并查看 ``time/env/interact`` 。
 

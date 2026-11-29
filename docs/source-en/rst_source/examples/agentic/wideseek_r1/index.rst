@@ -40,7 +40,7 @@ Overview
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images (including FA4 builds for Hopper+) are on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__; ``install.sh agentic`` auto-selects FA2 on pre-Hopper GPUs and FA4 on Hopper+.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images (including FA4 builds for Hopper+) are on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__; ``rlinf install agentic`` auto-selects FA2 on pre-Hopper GPUs and FA4 on Hopper+.
 
 .. tab-set::
 
@@ -52,7 +52,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. Search Backend**
 
@@ -116,7 +116,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/agent/wideseek_r1/run_train.sh train_qwen3_hybrid \
+         rlinf train wideseek_r1/train_qwen3_hybrid \
            rollout.model.model_path=./Qwen3-4B \
            data.train_data_paths=./WideSeek-R1-train-data/hybrid_20k.jsonl \
            agentloop.llm_ip=127.0.0.1
@@ -151,13 +151,13 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          # WideSearch (online Serper/Jina tools, data.is_markdown=True)
-         bash examples/agent/wideseek_r1/run_eval.sh eval_qwen3_widesearch \
+         rlinf eval wideseek_r1/eval_qwen3_widesearch \
            rollout.model.model_path=./WideSeek-R1-4b \
            data.val_data_paths=./WideSeek-R1-test-data \
            agentloop.llm_ip=127.0.0.1
 
          # Standard QA (offline Qdrant tools, data.is_markdown=False)
-         bash examples/agent/wideseek_r1/run_eval.sh eval_qwen3_qa \
+         rlinf eval wideseek_r1/eval_qwen3_qa \
            rollout.model.model_path=./WideSeek-R1-4b \
            data.val_data_paths=./ASearcher-test-data \
            agentloop.llm_ip=127.0.0.1

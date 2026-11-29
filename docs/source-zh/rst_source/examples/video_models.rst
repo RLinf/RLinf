@@ -60,7 +60,7 @@ Prompt、生成结果与奖励
 安装
 ----
 
-先满足 :doc:`RLinf 安装的前置条件 </rst_source/start/installation>`\ （中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``）：
+先满足 :doc:`RLinf 安装的前置条件 </rst_source/start/installation>`\ （中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``）：
 
 .. tab-set::
 
@@ -69,14 +69,14 @@ Prompt、生成结果与奖励
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         rlinf install embodied --model diffusion
 
    .. tab-item:: GPU OCR（Wan NFT）
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion --paddle-gpu && source .venv/bin/activate
+         rlinf install embodied --model diffusion --paddle-gpu
 
 安装器会创建 Python 3.10 环境，并安装 Diffusers、PEFT、Transformers 与 PaddleOCR（``--paddle-gpu`` 支持 CUDA 11.x / 12.x，供 Wan NFT 配置使用）。需要其他目录时可追加 ``--venv /path/to/venv``。
 
@@ -109,7 +109,7 @@ Prompt、生成结果与奖励
 
 .. code-block:: bash
 
-   bash examples/diffusion/run_diffusion.sh sd3_nft_ocr \
+   rlinf train sd3_nft_ocr \
        actor.model.model_path=./stable-diffusion-3.5-medium \
        env.train.dataset.path=./ocr_data \
        env.eval.dataset.path=./ocr_data

@@ -17,7 +17,7 @@ PhyAI 具身推理后端
 
 .. code-block:: bash
 
-   bash requirements/install.sh \
+   rlinf install \
      --python 3.12 \
      --torch 2.11.0 \
      --install-rlinf \
@@ -85,8 +85,7 @@ PPO 以产生数据的 policy 为基准衡量每次更新。如果这个基准�
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh \
-     libero_spatial_ppo_openpi_pi05_phyai
+   rlinf train libero_spatial_ppo_openpi_pi05_phyai
 
 该命令通过具身训练入口启动 FSDP actor、PhyAI rollout worker 和 LIBERO 环境 worker。每个训练 step 先由 PhyAI 收集 rollout，再由 actor 重新计算 log-probability 并更新参数，最后在下一轮 rollout 前把新权重同步到所有 PhyAI engine。
 

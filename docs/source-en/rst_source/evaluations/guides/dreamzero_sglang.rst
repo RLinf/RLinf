@@ -34,7 +34,7 @@ Setup and Run
 
 Requires CUDA 13.0 or later. Until `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_ lands upstream, place a local SGLang checkout containing that PR at ``./sglang`` and install its ``diffusion`` extra into the same virtual environment.
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -45,7 +45,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env libero --model dreamzero && source .venv/bin/activate
+         rlinf install embodied --env libero --model dreamzero
          pip install -e "./sglang/python[diffusion]"
 
       **2. Download LIBERO SFT Diffusers Checkpoint**
@@ -58,14 +58,14 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+         rlinf eval libero_spatial_dreamzero_eval_sglang \
            rollout.model.model_path=./RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 The default config is ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``, using `RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_.
 
 .. dropdown:: Generate Missing Metadata
 
-   The checkpoint normally ships with ``experiment_cfg/metadata.json``. If it is missing, generate it from your LIBERO dataset directory (``./libero_dataset``) and pass ``rollout.model.metadata_json_path=./metadata.json`` to ``run_eval.sh``:
+   The checkpoint normally ships with ``experiment_cfg/metadata.json``. If it is missing, generate it from your LIBERO dataset directory (``./libero_dataset``) and pass ``rollout.model.metadata_json_path=./metadata.json`` to ``rlinf eval``:
 
    .. code-block:: bash
 
@@ -107,7 +107,7 @@ The default config is ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+      rlinf eval libero_spatial_dreamzero_eval_sglang \
         rollout.sglang.server.num_gpus=2 \
         rollout.sglang.server.cfg_parallel_degree=2 \
         rollout.model.model_path=./RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers

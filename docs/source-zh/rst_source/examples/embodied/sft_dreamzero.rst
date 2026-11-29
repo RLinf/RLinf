@@ -86,7 +86,7 @@ DreamZero 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model dreamzero --env libero && source .venv/bin/activate
+         rlinf install embodied --model dreamzero --env libero
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -168,7 +168,7 @@ DreamZero 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_14b
+         rlinf train libero_sft_dreamzero_14b
 
       其他配方替换配置后缀即可：``libero_sft_dreamzero_5b``、``droid_sft_dreamzero_14b`` 或 ``libero_franka_mix_sft_dreamzero_5b``。
 
@@ -188,7 +188,7 @@ DreamZero 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh --platform ascend embodied --model dreamzero && source .venv/bin/activate
+         rlinf install --platform ascend embodied --model dreamzero
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -202,7 +202,7 @@ DreamZero 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b
+         rlinf train libero_sft_dreamzero_5b
 
       actor 或 rollout worker 运行在 NPU 上时，RLinf 会自动将 DreamZero 外部包中的 CUDA 调用重定向到 NPU，并在该 worker 进程内以 eager 模式运行编译算子。
 

@@ -307,11 +307,11 @@ Async PPO 里的关键量之一是 ``proximal_logprobs``。它有两种来源：
 10. 启动方式与模型链接
 ----------------------
 
-使用 ``run_async.sh`` 启动 Async PPO：
+使用 ``rlinf train`` 启动 Async PPO：
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_async.sh maniskill_async_ppo_openvla
+   rlinf train maniskill_async_ppo_openvla
 
 运行前确认：
 

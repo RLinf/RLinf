@@ -67,9 +67,11 @@ DIRTY_TAB_TITLE = re.compile(
     re.IGNORECASE,
 )
 LAUNCH_SCRIPT = re.compile(
+    r"\brlinf\s+(?:train|eval|collect)\b|"
     r"\brun_(?:embodiment|eval|vla_sft|reasoning|agent|diffusion|sft|realworld_async)\.sh\b|"
     r"\bexamples/embodiment/train_embodied_agent\.py\b"
 )
+INSTALL_CMD = re.compile(r"\brlinf\s+install\b|requirements/install\.sh")
 BARE_TRAIN_EMBODIED = re.compile(
     r"\bpython3?\s+(?:\S*/)?examples/embodiment/train_embodied_agent\.py\b"
 )
@@ -78,7 +80,7 @@ ROOT_DATA_PATH = re.compile(r"(?:^|[\s=\"'])/data/(?:[^\s\"']*|$)")
 SEQUENTIAL_ROBOT_PAGE = re.compile(
     r"/(?:franka|dual_franka|arx5|dosw1|gim_arm|lekiwi|piper|r2|so101|"
     r"xsquare_turtle2|hg-dagger|dagger|data_collection|teleoperation|"
-    r"supermimic_motion)[^/]*\.rst$"
+    r"supermimic_motion|recap|rlt|steam|video_models)[^/]*\.rst$"
 )
 BASH_ARRAY = re.compile(r"^\s*[A-Z_][A-Z0-9_]*=\(")
 HYDRA_OVERRIDE = re.compile(r"\b[a-z_][a-z0-9_]*\.[a-z0-9_.]+=\S+")
@@ -91,10 +93,15 @@ CLI_PATH_OVERRIDE = re.compile(
     r"(?:actor|rollout)\.model\.model_path=|data\.train_data_paths="
 )
 EVAL_RUN_CMD = re.compile(
-    r"evaluations/run_eval\.sh\s+(?:[a-z0-9_-]+\s+)?([A-Za-z0-9_/-]+)"
+    r"(?:evaluations/run_eval\.sh\s+(?:[a-z0-9_-]+\s+)?|"
+    r"\brlinf\s+eval\s+(?:--(?:venv|log-dir|benchmark|family|subgroup)\s+\S+\s+|"
+    r"--(?:dry-run|check)\s+)*(?:[a-z0-9_-]+/)?)"
+    r"([A-Za-z0-9_.-]+)"
 )
 ANY_RUN_CMD = re.compile(
-    r"(?:examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_]+\.sh\s+|"
+    r"(?:\brlinf\s+(?:train|eval|collect)\s+(?:--(?:venv|log-dir|benchmark|family|subgroup)\s+\S+\s+|"
+    r"--(?:async|dry-run|check)\s+)*(?:[a-z0-9_-]+/)?|"
+    r"examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_]+\.sh\s+|"
     r"examples/embodiment/train_embodied_agent\.py[^\n]*--config-name(?:=|\s+))"
     r"([A-Za-z0-9_./-]+)"
 )
@@ -325,17 +332,29 @@ def _check_multinode_trap(
             nm = re.search(r"^\s*num_nodes:\s*(\d+)", cfg_text, re.MULTILINE)
             if nm and int(nm.group(1)) > 1:
                 n = nm.group(1)
-                mentioned = any(
-                    tok in source
-                    for tok in (
-                        f"{n} node",
-                        f"{n}-node",
-                        f"{n} 节点",
-                        f"{n} 个节点",
-                        f"num_nodes={n}",
-                        f"num_nodes: {n}",
-                        "cluster.num_nodes=1",
+                node_tokens = [
+                    f"{n} node",
+                    f"{n}-node",
+                    f"{n} 节点",
+                    f"{n} 个节点",
+                    f"num_nodes={n}",
+                    f"num_nodes: {n}",
+                    "cluster.num_nodes=1",
+                ]
+                if n == "2":
+                    node_tokens.extend(
+                        [
+                            "two-node",
+                            "two nodes",
+                            "双节点",
+                            "两节点",
+                            "两台机器",
+                            "两台主机",
+                        ]
                     )
+                mentioned = any(
+                    tok in source.lower() if tok.isascii() else tok in source
+                    for tok in node_tokens
                 )
                 if not mentioned:
                     findings.append(
@@ -541,7 +560,7 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                             "major",
                             lineno,
                             "docs/command-launcher",
-                            "use ``bash examples/embodiment/run_embodiment.sh <config>`` "
+                            "use ``rlinf train <recipe>`` "
                             "instead of invoking ``train_embodied_agent.py`` directly",
                         )
                     if PLACEHOLDER_PATH.search(stripped) and not re.search(
@@ -571,9 +590,7 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                         ):
                             first_outside_launch_line = lineno
 
-                if "requirements/install.sh" in stripped and not stripped.startswith(
-                    "#"
-                ):
+                if INSTALL_CMD.search(stripped) and not stripped.startswith("#"):
                     has_install = True
                     if block["in_tabset"]:
                         has_install_in_tabset = True
@@ -582,7 +599,7 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                             "major",
                             lineno,
                             "docs/command-placeholder",
-                            "install.sh command contains a <...> placeholder; "
+                            "install command contains a <...> placeholder; "
                             "provide a directly copy-pasteable command",
                         )
 
@@ -626,7 +643,7 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                     "major",
                     block["line"],
                     "docs/command-tabset",
-                    "wrap install.sh and hf download commands in ``.. tab-set::`` "
+                    "wrap install and hf download commands in ``.. tab-set::`` "
                     "(even for a single option) and group companion setup/download commands together",
                 )
 

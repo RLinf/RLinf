@@ -48,7 +48,7 @@ LIBERO 强化学习
 
       NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA
 
-| **你将完成：** 安装依赖 → 下载基座模型 → 运行 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装依赖 → 下载基座模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 已下载的基座检查点（见下文步骤）。
 
 任务
@@ -126,7 +126,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env maniskill_libero
 
       **2. 下载资源与模型**
 
@@ -157,7 +157,7 @@ LIBERO 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Pro
@@ -187,7 +187,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env liberopro && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env liberopro
 
       **2. 下载资源与模型**
 
@@ -199,12 +199,12 @@ LIBERO 强化学习
 
       **3. 启动训练**
 
-      LIBERO-Pro 复用标准 LIBERO 配置族，并通过 ``LIBERO_TYPE=pro`` 选择套件。使用 ``run_embodiment.sh`` 启动训练（``libero_10_openvlaoft_eval`` 等独立评测见 :doc:`LIBERO 评测指南 <../../evaluations/guides/libero>`）：
+      LIBERO-Pro 复用标准 LIBERO 配置族，并通过 ``LIBERO_TYPE=pro`` 选择套件。使用 ``rlinf train`` 启动训练（``libero_10_openvlaoft_eval`` 等独立评测见 :doc:`LIBERO 评测指南 <../../evaluations/guides/libero>`）：
 
       .. code-block:: bash
 
          export LIBERO_TYPE=pro
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Plus
@@ -238,7 +238,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env liberoplus && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env liberoplus
 
       **2. 下载资源与模型**
 
@@ -253,12 +253,12 @@ LIBERO 强化学习
 
       **3. 启动训练**
 
-      LIBERO-Plus 复用标准 LIBERO 配置族，并通过 ``LIBERO_TYPE=plus`` 选择套件。使用 ``run_embodiment.sh`` 启动训练（``libero_10_openvlaoft_eval`` 等独立评测见 :doc:`LIBERO 评测指南 <../../evaluations/guides/libero>`）：
+      LIBERO-Plus 复用标准 LIBERO 配置族，并通过 ``LIBERO_TYPE=plus`` 选择套件。使用 ``rlinf train`` 启动训练（``libero_10_openvlaoft_eval`` 等独立评测见 :doc:`LIBERO 评测指南 <../../evaluations/guides/libero>`）：
 
       .. code-block:: bash
 
          export LIBERO_TYPE=plus
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Mem
@@ -275,7 +275,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env libero
          git clone https://github.com/libero-mem/libero-mem.git ../LIBERO-Mem
          git -C ../LIBERO-Mem checkout 0eee0defa4024e51511b6e15a79f30e9620209de
          uv pip uninstall rlinf-libero
@@ -314,7 +314,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
-         bash evaluations/run_eval.sh libero libero_mem_openpi_pi05_eval
+         rlinf eval libero_mem_openpi_pi05_eval
 
       .. dropdown:: 观测历史与成功指标
 

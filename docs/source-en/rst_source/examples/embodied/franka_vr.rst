@@ -122,7 +122,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       .. warning::
 
@@ -173,7 +173,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_collect_data_pico
+         rlinf collect realworld_collect_data_pico
 
       .. warning::
 

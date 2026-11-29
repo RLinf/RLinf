@@ -63,8 +63,9 @@
 
 .. code-block:: bash
 
-   bash examples/embodiment/collect_data.sh
-   bash examples/embodiment/collect_data.sh realworld_collect_data_gello
+   rlinf collect realworld_collect_data
+   # 或使用 GELLO：
+   rlinf collect realworld_collect_data_gello
 
 成功条数达到 ``runner.num_data_episodes`` 后脚本自动退出。默认输出写入 ``logs/{timestamp}/demo_buffer/``\ （标记为专家数据的成功 ``.pt`` 轨迹）与 ``logs/{timestamp}/lerobot_dataset/rank_0/id_0/``\ （导出 pickle 格式时为 ``pickle_episode/*.pkl``）。
 

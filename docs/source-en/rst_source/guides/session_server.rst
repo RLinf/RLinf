@@ -61,7 +61,7 @@ Start a 2-node Ray cluster (:doc:`multi_node`) and the retrieval server (:doc:`S
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server \
+   rlinf train searchr1/train_qwen2.5_async_session_server \
      'data.train_data_paths=["./data/searchr1_train.jsonl"]' \
      rollout.model.model_path=./models/Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000

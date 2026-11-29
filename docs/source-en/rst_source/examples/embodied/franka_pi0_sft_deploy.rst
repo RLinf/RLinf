@@ -92,7 +92,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         rlinf install embodied --model openpi --env franka
 
       **Measure target pose**
 
@@ -128,7 +128,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_collect_data
+         rlinf collect realworld_collect_data
 
       Teleoperate with the SpaceMouse, press ``c`` after each episode to mark success and reset the arm, and return the object to its start position. By default, collection stops after 20 episodes (configured by ``num_data_episodes``) and saves LeRobot shards under ``logs/<running-timestamp>/lerobot_dataset/rank_*/id_*/``.
 
@@ -153,7 +153,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_bin_relocation_sft_openpi \
+         rlinf train realworld_bin_relocation_sft_openpi \
            data.train_data_paths=./lerobot_data/realworld_franka_bin_relocation \
            actor.model.model_path=./pi0-model \
            +actor.model.openpi_data.norm_stats_path=./assets/pi0_realworld/realworld_franka_bin_relocation/norm_stats.json
@@ -182,7 +182,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_pnp_eval \
+         rlinf eval realworld_pnp_eval \
            runner.ckpt_path=./logs/checkpoints/global_step_2000/actor/model_state_dict/full_weights.pt \
            rollout.model.model_path=./pi0-model \
            +rollout.model.openpi_data.norm_stats_path=./assets/pi0_realworld/realworld_franka_bin_relocation/norm_stats.json
@@ -209,7 +209,7 @@ Setup and Run
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh realworld_eval
+      rlinf eval realworld_eval
 
 Results and Troubleshooting
 ---------------------------

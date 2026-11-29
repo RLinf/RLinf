@@ -94,7 +94,7 @@ Each episode scores one generated image or video for its prompt.
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run
 ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt
 images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 See :doc:`video_models` for full shared setup notes.
@@ -108,7 +108,7 @@ See :doc:`video_models` for full shared setup notes.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         rlinf install embodied --model diffusion
 
       **2. Download**
 
@@ -127,7 +127,7 @@ See :doc:`video_models` for full shared setup notes.
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh sd3_nft_ocr
+         rlinf train sd3_nft_ocr
 
    .. tab-item:: Wan2.2 TI2V 5B (Image / Video OCR)
 
@@ -138,7 +138,7 @@ See :doc:`video_models` for full shared setup notes.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion --paddle-gpu && source .venv/bin/activate
+         rlinf install embodied --model diffusion --paddle-gpu
 
       **2. Download**
 
@@ -156,9 +156,9 @@ See :doc:`video_models` for full shared setup notes.
       .. code-block:: bash
 
          # Single-frame image OCR
-         bash examples/diffusion/run_diffusion.sh wan22_ti2v_5b_nft_ocr
+         rlinf train wan22_ti2v_5b_nft_ocr
          # Video OCR
-         bash examples/diffusion/run_diffusion.sh wan22_ti2v_5b_nft_video_ocr
+         rlinf train wan22_ti2v_5b_nft_video_ocr
 
 The launcher generates candidates, scores them with OCR, updates LoRA
 parameters, and writes logs under ``logs/<timestamp>-<config>/``.

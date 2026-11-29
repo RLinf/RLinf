@@ -45,7 +45,7 @@ Train OpenVLA-OFT with GRPO on LIBERO suites simulated by the Wan world model.
 
       NVIDIA CUDA · :ref:`Huawei Ascend CANN <wan-hardware>` (Wan backend)
 
-| **You'll do:** install → download the VLA model → download the Wan world-model weights + init data → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download the VLA model → download the Wan world-model weights + init data → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · an OpenVLA-OFT SFT checkpoint · Wan world-model weights and init dataset (steps below).
 
 Tasks
@@ -113,7 +113,7 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env wan
 
       **2. Download**
 
@@ -137,11 +137,11 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
            train:
              wan_wm_hf_ckpt_path: ./RLinf-Wan-LIBERO-Spatial
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_spatial_grpo_openvlaoft
+         rlinf train wan_libero_spatial_grpo_openvlaoft
 
    .. tab-item:: LIBERO-Object
       :sync: object
@@ -151,7 +151,7 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env wan
 
       **2. Download**
 
@@ -175,11 +175,11 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
            train:
              wan_wm_hf_ckpt_path: ./RLinf-Wan-LIBERO-Object
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_object_grpo_openvlaoft
+         rlinf train wan_libero_object_grpo_openvlaoft
 
    .. tab-item:: LIBERO-Goal
       :sync: goal
@@ -189,7 +189,7 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env wan
 
       **2. Download**
 
@@ -213,11 +213,11 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
            train:
              wan_wm_hf_ckpt_path: ./RLinf-Wan-LIBERO-Goal
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_goal_grpo_openvlaoft
+         rlinf train wan_libero_goal_grpo_openvlaoft
 
    .. tab-item:: Huawei Ascend CANN
       :sync: ascend
@@ -231,7 +231,7 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install --platform ascend embodied --model openvla-oft --env wan
 
       The installer adds the matching ``torch-npu`` package and skips CUDA flash-attention. Install MindIE-SD separately in this activated environment, using a build compatible with your CANN and PyTorch versions. The installer does not install MindIE-SD.
 
@@ -276,7 +276,7 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_spatial_grpo_openvlaoft
+         rlinf train wan_libero_spatial_grpo_openvlaoft
 
 .. dropdown:: Other LIBERO VLA SFT checkpoint (Long)
 

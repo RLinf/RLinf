@@ -76,7 +76,7 @@ Franka GELLO 遥操作
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
          git clone https://github.com/wuphilipp/gello_software.git ../gello_software
          git -C ../gello_software submodule update --init third_party/DynamixelSDK
@@ -120,9 +120,7 @@ Franka GELLO 遥操作
       .. code-block:: bash
 
          # 终端 1 —— 启动单臂采集（双臂关节采集使用 realworld_collect_data_gello_joint_dual_franka）
-         bash examples/embodiment/collect_data.sh \
-             realworld_collect_data_gello 2>&1 \
-             | tee logs/collect.log
+         rlinf collect realworld_collect_data_gello 2>&1 | tee logs/collect.log
 
          # 终端 2 —— 实时进度条（传 --no-replay 可直接从日志末尾开始监听）
          python -m toolkits.realworld_check.collect_monitor logs/collect.log

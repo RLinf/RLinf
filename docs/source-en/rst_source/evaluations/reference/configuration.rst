@@ -150,4 +150,4 @@ Training-only configs under ``examples/embodiment/config/`` bind the model prese
 Config Fallback
 ---------------
 
-If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``run_eval.sh`` falls back to ``examples/embodiment/config/`` for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). See :doc:`cli`.
+If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). See :doc:`cli`.

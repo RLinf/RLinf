@@ -88,7 +88,7 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robolab && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robolab
 
       **2. 下载模型**
 
@@ -115,7 +115,7 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos \
+         rlinf eval robolab_pi05_droid_jointpos \
            rollout.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
 本接入仅支持评估。导出全部 120 个任务、配置任务步数上限以及运行完整 benchmark 的步骤见 :doc:`评估指南 <../../evaluations/guides/robolab>`。

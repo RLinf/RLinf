@@ -22,7 +22,7 @@ At a Glance
    * - Item
      - Details
    * - Requirements
-     - Python 3.12 via ``bash requirements/install.sh agentic`` (installs ``megatron-bridge`` 0.5.0, ``nvidia-modelopt`` 0.45.0, and Megatron-LM ``core_r0.18.0``)
+     - Python 3.12 via ``rlinf install agentic`` (installs ``megatron-bridge`` 0.5.0, ``nvidia-modelopt`` 0.45.0, and Megatron-LM ``core_r0.18.0``)
    * - Key YAML toggles
      - ``actor.training_backend: megatron``, ``actor.megatron.mbridge: True``, and ``actor.megatron.use_hf_ckpt: True``
    * - Supported tasks
@@ -45,7 +45,7 @@ need to clone extra repositories or set ``PYTHONPATH``:
 
 .. code-block:: bash
 
-   bash requirements/install.sh agentic && source .venv/bin/activate
+   rlinf install agentic
    python -c "from megatron.bridge import AutoBridge; print('Megatron-Bridge OK')"
 
 This creates a Python 3.12 virtual environment, installs ``megatron-bridge``
@@ -178,7 +178,7 @@ For VLM SFT training:
 
 .. code-block:: bash
 
-   bash examples/sft/run_vlm_sft.sh qwen2_5_vl_megatron_sft_vlm
+   rlinf train qwen2_5_vl_megatron_sft_vlm
 
 Path Differences
 ~~~~~~~~~~~~~~~~

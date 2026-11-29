@@ -117,7 +117,7 @@ SGLang 服务评测指南
 
 .. note::
 
-   **配置回退：** 若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。若要评测只定义了 ``actor.model`` 的训练配置，请按 :doc:`reference/configuration` 将模型预设重绑定到 ``@rollout.model``。标准 LIBERO、LIBERO-PRO 与 LIBERO-PLUS 通过环境变量切换（见 :doc:`guides/libero`）。
+   **配置回退：** 若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。若要评测只定义了 ``actor.model`` 的训练配置，请按 :doc:`reference/configuration` 将模型预设重绑定到 ``@rollout.model``。标准 LIBERO、LIBERO-PRO 与 LIBERO-PLUS 通过环境变量切换（见 :doc:`guides/libero`）。
 
 评测架构
 --------
@@ -184,7 +184,7 @@ SGLang 服务评测指南
       :link: reference/cli
       :link-type: doc
 
-      ``run_eval.sh`` 用法与 Hydra 覆盖。
+      ``rlinf eval`` 用法与 Hydra 覆盖。
 
    .. grid-item-card:: 模型
       :link: reference/models

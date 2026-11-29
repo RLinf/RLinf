@@ -87,7 +87,7 @@ RoboCasa365 是 RLinf 中面向基准测试的厨房操作集成。与旧版 :do
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robocasa365 && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robocasa365
 
       **2a. 下载资源与模型**
 
@@ -156,7 +156,7 @@ RoboCasa365 是 RLinf 中面向基准测试的厨房操作集成。与旧版 :do
       .. code-block:: bash
 
          export ROBOCASA_ASSETS_PATH="$PWD/robocasa_assets"
-         bash examples/embodiment/run_embodiment.sh robocasa365_opendrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-pi0-robocasa-pretrain-human300
+         rlinf train robocasa365_opendrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-pi0-robocasa-pretrain-human300
 
       .. dropdown:: 进阶配置（可选）
 
@@ -184,7 +184,7 @@ RoboCasa365 是 RLinf 中面向基准测试的厨房操作集成。与旧版 :do
 
            .. code-block:: bash
 
-              bash evaluations/run_eval.sh robocasa365 robocasa365_eval_openpi \
+              rlinf eval robocasa365_eval_openpi \
                 env.eval.task_soup=composite_unseen \
                 env.eval.task_mode=composite
 

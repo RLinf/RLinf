@@ -10,7 +10,7 @@
       :link: cli
       :link-type: doc
 
-      ``evaluations/run_eval.sh`` 语法、benchmark 前缀自动推断、配置回退与 Hydra 覆盖参数。
+      ``rlinf eval`` 语法、benchmark 前缀自动推断、配置回退与 Hydra 覆盖参数。
 
    .. grid-item-card:: 配置参考
       :link: configuration

@@ -93,7 +93,7 @@ For the derivation and reference implementation, see the
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run
 ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt
 images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup notes.
@@ -107,7 +107,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         rlinf install embodied --model diffusion
 
       **2. Download**
 
@@ -126,7 +126,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh sd3_art_ocr
+         rlinf train sd3_art_ocr
 
    .. tab-item:: Wan2.2 TI2V 5B (Video OCR)
 
@@ -135,7 +135,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         rlinf install embodied --model diffusion
 
       **2. Download**
 
@@ -152,7 +152,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh wan22_ti2v_5b_art_video_ocr
+         rlinf train wan22_ti2v_5b_art_video_ocr
 
 Logs go under ``logs/<timestamp>-<config>/``. Training reports image OCR scores
 as ``env/avg`` and video OCR scores as ``env/video_ocr``. For scalar definitions,

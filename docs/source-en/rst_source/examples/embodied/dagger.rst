@@ -43,7 +43,7 @@ DAgger-finetune an embodied policy: the student acts, an expert relabels visited
 
       Sync · Async
 
-| **You'll do:** install → set student/expert checkpoints → launch ``run_embodiment.sh`` (or ``run_async.sh``) → watch ``env/success_once``.
+| **You'll do:** install → set student/expert checkpoints → run ``rlinf train`` (add ``--async`` for async mode) → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a student and an expert checkpoint (steps below).
 
 Supported Configurations
@@ -113,7 +113,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       Set the student and expert paths in ``examples/embodiment/config/libero_spatial_dagger_openpi.yaml`` (or ``libero_spatial_dagger_openpi_lerobot.yaml`` for online LeRobot; rollout inherits ``actor.model.model_path`` automatically):
@@ -133,12 +133,12 @@ Setup and Run
       .. code-block:: bash
 
          # Sync mode
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train libero_spatial_dagger_openpi
+         rlinf train libero_spatial_dagger_openpi_lerobot
 
          # Async mode
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi
-         bash examples/embodiment/run_async.sh libero_spatial_dagger_openpi_lerobot
+         rlinf train --async libero_spatial_dagger_openpi
+         rlinf train --async libero_spatial_dagger_openpi_lerobot
 
    .. tab-item:: RoboTwin (Pi0)
       :sync: robotwin
@@ -148,7 +148,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robotwin
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
       Set the student, expert, and RoboTwin asset paths in ``examples/embodiment/config/robotwin_adjust_bottle_dagger_openpi.yaml``:
@@ -174,8 +174,8 @@ Setup and Run
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         # Sync mode (or use run_async.sh for async mode)
-         bash examples/embodiment/run_embodiment.sh robotwin_adjust_bottle_dagger_openpi
+         # Sync mode (or pass --async for async mode)
+         rlinf train robotwin_adjust_bottle_dagger_openpi
 
    .. tab-item:: ManiSkill (MLP)
       :sync: maniskill
@@ -185,7 +185,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       Set the expert checkpoint (from a PPO run in :doc:`mlp`) and optional student warm start in ``examples/embodiment/config/maniskill_dagger_mlp.yaml``:
 
@@ -199,8 +199,8 @@ Setup and Run
 
       .. code-block:: bash
 
-         # Sync mode (or use run_async.sh for async mode)
-         bash examples/embodiment/run_embodiment.sh maniskill_dagger_mlp
+         # Sync mode (or pass --async for async mode)
+         rlinf train maniskill_dagger_mlp
 
 .. dropdown:: Online LeRobot DAgger
 

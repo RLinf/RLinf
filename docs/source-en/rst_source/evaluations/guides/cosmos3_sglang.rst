@@ -34,7 +34,7 @@ Setup and Run
 
 The ``sglang`` target installs LIBERO with SGLang 0.5.19 (``diffusion`` extra), pins PyTorch 2.13.0, and picks the CUDA 12 or CUDA 13 wheel for your driver. Convert your SFT checkpoint into ``./model_diffusers`` following :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` and place ``libero_native_frame_wise_relative_rot6d.json`` from NVIDIA ``cosmos-framework`` in the working directory before launching.
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -45,13 +45,13 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model sglang --env libero && source .venv/bin/activate
+         rlinf install embodied --model sglang --env libero
 
       **2. Evaluate LIBERO-Spatial**
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang \
+         rlinf eval libero_spatial_cosmos3_eval_sglang \
            rollout.model.model_path=./model_diffusers \
            rollout.model.action_stats_path=./libero_native_frame_wise_relative_rot6d.json \
            env.eval.total_num_envs=128
@@ -125,6 +125,6 @@ Logs go to ``logs/<timestamp>-<config>/eval_embodiment.log`` (see :doc:`../refer
    * - Local requests blocked by proxy
      - Export ``NO_PROXY=127.0.0.1,localhost`` before launch.
    * - LIBERO rendering errors
-     - ``run_eval.sh`` uses EGL by default; on hosts without EGL, set ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
+     - ``rlinf eval`` uses EGL by default; on hosts without EGL, set ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
    * - GPU not released before re-run
      - Check ``nvidia-smi`` for leftover SGLang server processes; on a dedicated host, stop your Ray session with ``ray stop`` (check ``ray status`` first on shared machines because ``ray stop`` is machine-wide).

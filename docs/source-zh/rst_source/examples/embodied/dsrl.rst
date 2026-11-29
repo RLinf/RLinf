@@ -48,7 +48,7 @@ DSRL
 
       ~500K 可训练参数
 
-| **你将完成：** 安装（同 π₀）→ 运行 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装（同 π₀）→ 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 预训练的 π₀ 检查点（见 :doc:`pi0`）。
 
 任务
@@ -101,7 +101,7 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. 下载模型**
 
@@ -128,7 +128,7 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dsrl_openpi
+         rlinf train libero_spatial_dsrl_openpi
 
 .. dropdown:: 进阶配置（可选）
 

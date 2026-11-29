@@ -35,7 +35,7 @@ Overview
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -46,7 +46,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. Download**
 
@@ -63,7 +63,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-ppo-megatron \
+         rlinf train qwen2.5-1.5b-ppo-megatron \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \
            data.val_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \

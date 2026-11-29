@@ -105,7 +105,7 @@ SO-101 配置与 SFT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env so101 && source .venv/bin/activate
+         rlinf install embodied --model openpi --env so101
 
       **2. 查找串口并检查权限**
 
@@ -176,7 +176,7 @@ SO-101 配置与 SFT
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_so101_collect_data_joint
+         rlinf collect realworld_so101_collect_data_joint
 
       按键说明：``a`` 开始或放弃录制、``b`` 切换分段、``c`` 保存成功 episode、``q`` 安全退出；主机接有多个键盘时设置 ``RLINF_KEYBOARD_DEVICE`` 指向稳定的 ``/dev/input/by-id/...`` 路径。数据写入运行目录的 ``collected_data``；需要合并多次采集或导出 MP4 预览画面时，可在计算统计量与训练前使用 ``toolkits/lerobot/merge_lerobot_datasets.py`` 与 ``toolkits/lerobot/visualize_lerobot_dataset.py``。
 
@@ -201,7 +201,7 @@ SO-101 配置与 SFT
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_so101 \
+         rlinf train realworld_sft_openpi_so101 \
            data.train_data_paths=./so101_dataset \
            actor.model.model_path=./pi05_base_pytorch \
            actor.model.openpi_data.norm_stats_path=./assets/pi05_so101_joint/so101_dataset/norm_stats.json
@@ -212,7 +212,7 @@ SO-101 配置与 SFT
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_so101_eval_openpi \
+         rlinf eval realworld_so101_eval_openpi \
            rollout.model.model_path=./logs/checkpoints/global_step_10000 \
            rollout.model.openpi_data.norm_stats_path=./assets/pi05_so101_joint/so101_dataset/norm_stats.json
 

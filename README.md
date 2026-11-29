@@ -35,15 +35,16 @@ RLinf is a flexible and scalable open-source RL infrastructure designed for Embo
 
 ## Quick Start
 
-Install locally with `requirements/install.sh` (pass `--venv <dir>` when keeping separate model/env stacks, or pull a prebuilt image from [Docker Hub](https://hub.docker.com/r/rlinf/rlinf)):
+Install the lightweight `rlinf-cli` launcher once, then use `rlinf` to create environments (pass `--venv <dir>` to keep multiple stacks side by side) and launch runs (prebuilt images are on [Docker Hub](https://hub.docker.com/r/rlinf/rlinf)):
 
 ```bash
 git clone https://github.com/RLinf/RLinf.git && cd RLinf
-bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
-bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+pip install rlinf-cli
+rlinf install embodied --env maniskill_libero
+rlinf train maniskill_ppo_mlp
 ```
 
-That launches ManiSkill3 PPO MLP training on one GPU. Next, read the [RLinf Walkthrough](https://rlinf.readthedocs.io/en/latest/rst_source/start/walkthrough.html) for a visual tour of the framework and repo layout, or browse the [Embodied Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/index.html) and [Agentic Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/agentic/index.html).
+That launches ManiSkill3 PPO MLP training on one GPU — `rlinf` detects `.venv` automatically with no manual `source .venv/bin/activate`. Run `rlinf list` to browse recipes or `rlinf doctor` to check your environment. Next, read the [RLinf Walkthrough](https://rlinf.readthedocs.io/en/latest/rst_source/start/walkthrough.html) for a visual tour of the framework and repo layout, or browse the [Embodied Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/index.html) and [Agentic Examples](https://rlinf.readthedocs.io/en/latest/rst_source/examples/agentic/index.html).
 
 ## What's NEW!
 

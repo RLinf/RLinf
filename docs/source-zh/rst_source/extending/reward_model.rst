@@ -169,13 +169,13 @@ reward model 的训练数据通常来自 episode 级数据采集。RLinf 提供�
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp_collect
+   rlinf collect maniskill_ppo_mlp_collect
 
 对于 VLM Trend reward，RLinf 也提供了可直接运行的数据采集配置：
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp_vlm_trend_reward_collect
+   rlinf collect maniskill_ppo_mlp_vlm_trend_reward_collect
 
 该配置保持 ``reward.use_reward_model: false``，并在 eval 环境上开启数据采集。保存下来的 episode 会包含 VLM 流程后续需要的双视角图像观测，例如 ``main_images`` 和 ``extra_view_images``。
 
@@ -318,7 +318,7 @@ RLinf 支持两条 reward 训练路径。``examples/reward/run_reward_training.s
 
 .. code-block:: bash
 
-   bash examples/reward/run_reward_training.sh
+   rlinf train reward_training
 
 训练日志会保存到新建的 ``logs/<timestamp>-reward_training`` 目录下。
 
@@ -336,7 +336,7 @@ RLinf 支持两条 reward 训练路径。``examples/reward/run_reward_training.s
 .. code-block:: bash
 
    export VLM_TREND_REWARD_DATA_ROOT=/path/to/processed_vlm_trend_reward_data
-   bash examples/sft/run_vlm_sft.sh qwen3vl_sft_vlm_trend_reward
+   rlinf train qwen3vl_sft_vlm_trend_reward
 
 对应配置会读取 JSONL manifest 和逐样本 pickle 文件：
 
@@ -416,8 +416,8 @@ terminal-success 预处理保留与在线采样一致的 ``0``/``1`` 窗口，�
 
 .. code-block:: bash
 
-   bash examples/sft/run_vlm_sft.sh vlm_trend_success_sft
-   bash examples/sft/run_vlm_sft.sh vlm_trend_potential_sft
+   rlinf train vlm_trend_success_sft
+   rlinf train vlm_trend_potential_sft
 
 将 ``pipeline.yaml`` 中的 ``paths.potential_checkpoint`` 指向选中的 Potential VLM SFT 权重文件（通常是 ``.../global_step_*/actor/model_state_dict/full_weights.pt``）。如果自行导出过 PEFT adapter，也可以填写包含 ``adapter_config.json`` 的目录。
 
@@ -535,7 +535,7 @@ reward channel 已启用时，``EnvWorker`` 会先获取 ``reward_model_output``
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --env maniskill_libero --model qwen3_vl \
+   rlinf install embodied --env maniskill_libero --model qwen3_vl \
      --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1
 
 部署下方任一 reward 方法前，先使用 ManiSkill 稠密环境奖励预热 MLP policy，采用 ``maniskill_ppo_mlp`` 并保持 ``reward.use_reward_model: false``。本地 VLM Trend、本地 Success + Potential 和 SGLang API 推理都需要完成这一步。使用同一组 1,024 个固定 reset state、每条 50 步的 episode 评估保存的 checkpoint，选择 ``eval/success_at_end`` 约为 50% 的权重，再开始使用 reward model 的 PPO 训练：
@@ -648,8 +648,7 @@ Success + Potential 使用上方选好的 warmup checkpoint 和三个 reward 产
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh \
-     maniskill_ppo_mlp_shaped_vlm
+   rlinf train maniskill_ppo_mlp_shaped_vlm
 
 ``ShapedVLMRewardModel`` 计算 ``scale * (gamma * potential_t - potential_{t-1})``，并在满足连续确认窗口后，每个 episode 仅添加一次 ``success_bonus``。两组状态都会在 ``done`` 时重置。
 
@@ -858,9 +857,7 @@ ManiSkill PickCube3View 实验从独立评估成功率为 58.89% 的 policy chec
 
 .. code-block:: bash
 
-   bash examples/reward/realworld_collect_process_dataset.sh
-   # 或显式指定配置名：
-   bash examples/reward/realworld_collect_process_dataset.sh realworld_collect_dataset
+   rlinf collect realworld_collect_dataset
 
 终端会实时打印进度条：
 
@@ -1116,9 +1113,7 @@ Reward worker 部署在 GPU 节点（``"4090"``）上，与机器人节点（``f
 
 .. code-block:: bash
 
-   bash examples/reward/run_realworld_teleop.sh
-   # 或显式指定配置名：
-   bash examples/reward/run_realworld_teleop.sh realworld_teleop
+   rlinf eval realworld_teleop
 
 终端每步输出如下：
 

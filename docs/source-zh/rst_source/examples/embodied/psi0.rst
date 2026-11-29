@@ -74,7 +74,7 @@ adapter 将头部相机图像、机器人状态和任务指令输入模型，再
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model psi0 --env simple && source .venv/bin/activate
+         rlinf install embodied --model psi0 --env simple
 
       **2a. 下载 Qwen3-VL 元数据与 SIMPLE 共享资源**
 
@@ -158,7 +158,7 @@ adapter 将头部相机图像、机器人状态和任务指令输入模型，再
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh simple_openoven_ppo_psi0
+         rlinf train simple_openoven_ppo_psi0
 
 .. note::
 

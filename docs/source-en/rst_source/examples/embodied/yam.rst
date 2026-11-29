@@ -79,7 +79,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env yam && source .venv/bin/activate
+         rlinf install embodied --env yam
 
       **2. Check CAN interfaces, RealSense serials, and model XML paths** (read-only queries; motors stay disabled):
 
@@ -110,7 +110,7 @@ Setup and Run
          python -m toolkits.realworld_check.test_pico_data --zmq-addr "$YAM_PICO_ZMQ_ADDR"
 
          # Launch collection
-         bash examples/embodiment/collect_data.sh realworld_dual_yam_collect_data_pico
+         rlinf collect realworld_dual_yam_collect_data_pico
 
       On your first takeover, test one arm at a time with small motions to verify direction and scaling. If direction is wrong, release both grips and stop collection before editing yaw. If either controller drops out, both arms hold until both grips are released. After any fault stop, confirm the robot state on site before resuming.
 

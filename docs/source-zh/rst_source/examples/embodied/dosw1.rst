@@ -121,7 +121,7 @@ Dexmal DOS-W1 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env dosw1 && source .venv/bin/activate
+         rlinf install embodied --env dosw1
 
       **2. 启动 AirBot 服务并标定目标关节**
 
@@ -169,7 +169,7 @@ Dexmal DOS-W1 在线强化学习
 
          .. code-block:: bash
 
-            bash examples/embodiment/collect_data.sh dosw1_collect_data
+            rlinf collect dosw1_collect_data
 
          用主动臂摆好初始姿态后按 ``s`` 开始，遥操作完成抓取与抬起，按 ``d`` 保存或按 ``r`` 放弃重来。达到 ``runner.num_data_episodes``\ （默认 ``20``）条后自动退出，数据写入 ``<log_path>/demo_buffer/``\ （原始回合位于 ``<log_path>/pickle_episode/``）。在训练配置中指向该目录即可启用 RLPD：
 
@@ -188,7 +188,7 @@ Dexmal DOS-W1 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env dosw1 && source .venv/bin/activate
+         rlinf install embodied --env dosw1
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 
       **2. 启动 Ray head**
@@ -294,10 +294,10 @@ Dexmal DOS-W1 在线强化学习
              runner.max_epochs=1
 
          # 同步真机训练
-         bash examples/embodiment/run_realworld.sh dosw1_pick_sac_flow
+         rlinf train dosw1_pick_sac_flow
 
          # 异步真机训练
-         bash examples/embodiment/run_realworld_async.sh dosw1_pick_sac_flow_async
+         rlinf train dosw1_pick_sac_flow_async
 
 结果与常见问题
 --------------

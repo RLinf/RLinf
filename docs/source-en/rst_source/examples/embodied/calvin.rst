@@ -44,7 +44,7 @@ Fine-tune an OpenPI policy on CALVIN and evaluate long-horizon subtask completio
 
       1 node · 8 GPUs
 
-| **You'll do:** install → download an SFT checkpoint → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download an SFT checkpoint → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · CALVIN assets from the install step · an SFT checkpoint.
 
 Tasks
@@ -102,7 +102,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env calvin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env calvin
 
       **2. Download**
 
@@ -127,11 +127,11 @@ Setup and Run
            - ``examples/embodiment/config/calvin_d_d_ppo_openpi.yaml``
            - ``calvin_d_d_ppo_openpi``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh calvin_d_d_ppo_openpi \
+         rlinf train calvin_d_d_ppo_openpi \
            actor.model.model_path=./RLinf-Pi0-CALVIN-ABC-D-SFT
 
    .. tab-item:: OpenPI π₀.₅
@@ -142,7 +142,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env calvin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env calvin
 
       **2. Download**
 
@@ -173,11 +173,11 @@ Setup and Run
            - ``examples/embodiment/config/calvin_abcd_d_ppo_openpi_pi05.yaml``
            - ``calvin_abcd_d_ppo_openpi_pi05``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh calvin_d_d_ppo_openpi_pi05 \
+         rlinf train calvin_d_d_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-CALVIN-ABC-D-SFT
 
 For standalone evaluation, use the unified :doc:`Evaluation CLI

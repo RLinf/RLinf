@@ -84,7 +84,7 @@ Genesis 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env genesis && source .venv/bin/activate
+         rlinf install embodied --env genesis
 
       **2. 下载模型**
 
@@ -114,15 +114,15 @@ Genesis 强化学习
 
       .. include:: _model_path.rst
 
-      使用 ``run_embodiment.sh`` 启动训练：
+      使用 ``rlinf train`` 启动训练：
 
       .. code-block:: bash
 
          # 状态观测 MLP + PPO
-         bash examples/embodiment/run_embodiment.sh genesis_cubepick_ppo_mlp
+         rlinf train genesis_cubepick_ppo_mlp
 
          # 视觉 CNN + PPO
-         bash examples/embodiment/run_embodiment.sh genesis_cubepick_ppo_cnn actor.model.model_path=$PWD/RLinf-ResNet10-pretrained
+         rlinf train genesis_cubepick_ppo_cnn actor.model.model_path=$PWD/RLinf-ResNet10-pretrained
 
       .. dropdown:: 进阶配置（可选）
 

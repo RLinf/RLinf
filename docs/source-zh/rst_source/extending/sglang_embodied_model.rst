@@ -36,7 +36,7 @@
      - 设置 ``rollout.rollout_backend: sglang``、``rollout.sglang.serving_mode: embodied``、``rollout.sglang.server_type: embodied`` 和 ``rollout.model.model_type: "<your_model>"``。
    * - 5. 运行评测
      - ``evaluations/run_eval.sh``
-     - 执行 ``bash evaluations/run_eval.sh <benchmark> <config>``。
+     - 执行 ``rlinf eval <benchmark> <config>``。
 
 
 第一部分：适配新模型
@@ -730,9 +730,7 @@ DreamZero 的观测归一化和动作反归一化依赖数据集 metadata。LIBE
 
    export DREAMZERO_PATH=/path/to/DreamZero
 
-   bash evaluations/run_eval.sh \
-     libero \
-     libero_spatial_dreamzero_eval_sglang \
+   rlinf eval libero_spatial_dreamzero_eval_sglang \
      rollout.model.model_path=/path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
      rollout.model.metadata_json_path=/path/to/metadata.json
 
@@ -742,9 +740,7 @@ DreamZero 的观测归一化和动作反归一化依赖数据集 metadata。LIBE
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh \
-     libero \
-     libero_spatial_dreamzero_eval_sglang \
+   rlinf eval libero_spatial_dreamzero_eval_sglang \
      rollout.model.model_path=/path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
      rollout.model.metadata_json_path=/path/to/metadata.json \
      env.eval.total_num_envs=4

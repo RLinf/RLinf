@@ -113,7 +113,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model starvla --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model starvla --env maniskill_libero
 
       **2. 下载模型**
 
@@ -134,7 +134,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_starvla
+         rlinf train libero_spatial_grpo_starvla
 
       独立评估详见 :doc:`LIBERO 评测指南 <../../evaluations/guides/libero>`。
 
@@ -155,7 +155,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model starvla --env libero && source .venv/bin/activate
+         rlinf install --platform ascend embodied --model starvla --env libero
 
       **2. 下载模型**
 
@@ -180,7 +180,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_starvla
+         rlinf train libero_spatial_grpo_starvla
 
       如果使用 Qwen2.5-VL checkpoint，可以在实验配置中启用以下选项，减少 attention 中的数据复制和重复算子下发：
 

@@ -44,7 +44,7 @@ Fine-tune OpenPI π₀.₅ on a ManiSkill-compatible GSEnv task.
 
       1 node · 8 GPUs
 
-| **You'll do:** install → add ManiSkill-GS assets → download model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → add ManiSkill-GS assets → download model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · ManiSkill-GS checkout · GSEnv assets · an SFT checkpoint.
 
 Tasks
@@ -97,7 +97,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
          git clone -b v01 https://github.com/chenkang455/ManiSkill-GS.git
          uv pip install -e ./ManiSkill-GS
 
@@ -117,11 +117,11 @@ Setup and Run
 
       .. include:: _model_path.rst
 
-      Launch PPO training with ``run_embodiment.sh``:
+      Launch PPO training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh gsenv_ppo_openpi_pi05 actor.model.model_path=$PWD/RLinf-Pi05-GSEnv-PutCubeOnPlate-V0-SFT
+         rlinf train gsenv_ppo_openpi_pi05 actor.model.model_path=$PWD/RLinf-Pi05-GSEnv-PutCubeOnPlate-V0-SFT
 
       .. dropdown:: Advanced configuration (optional)
 

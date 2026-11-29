@@ -35,7 +35,7 @@ Qwen2.5 数学推理（PPO）
 安装与运行
 ----------
 
-中国大陆用户可在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+中国大陆用户可在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
 
 .. tab-set::
 
@@ -46,7 +46,7 @@ Qwen2.5 数学推理（PPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. 下载模型与数据**
 
@@ -63,7 +63,7 @@ Qwen2.5 数学推理（PPO）
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-ppo-megatron \
+         rlinf train qwen2.5-1.5b-ppo-megatron \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \
            data.val_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \

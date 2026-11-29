@@ -158,7 +158,7 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
    .. tab-item:: Out-of-Tree (External Repo)
@@ -176,5 +176,5 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
       .. code-block:: bash
 
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg

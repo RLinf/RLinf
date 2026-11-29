@@ -44,7 +44,7 @@ RL-finetune a VLA across Meta-World's 50 tasks; pi0 + PPO reaches ~78% average s
 
       1 node · 8 GPUs
 
-| **You'll do:** install deps → download the SFT model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install deps → download the SFT model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · an SFT checkpoint (steps below).
 
 Tasks
@@ -95,7 +95,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env metaworld && source .venv/bin/activate
+         rlinf install embodied --model openpi --env metaworld
 
       **2. Download**
 
@@ -123,11 +123,11 @@ Setup and Run
            - PPO
            - ``metaworld_45_ppo_openpi.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh metaworld_50_ppo_openpi \
+         rlinf train metaworld_50_ppo_openpi \
            actor.model.model_path=./RLinf-Pi0-MetaWorld-SFT
 
    .. tab-item:: OpenPI π₀.₅
@@ -138,7 +138,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env metaworld && source .venv/bin/activate
+         rlinf install embodied --model openpi --env metaworld
 
       **2. Download**
 
@@ -163,11 +163,11 @@ Setup and Run
            - PPO
            - ``metaworld_50_ppo_openpi_pi05.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh metaworld_50_ppo_openpi_pi05 \
+         rlinf train metaworld_50_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-MetaWorld-SFT
 
    .. tab-item:: OpenVLA-OFT
@@ -178,7 +178,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env metaworld && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env metaworld
 
       **2. Download**
 
@@ -203,11 +203,11 @@ Setup and Run
            - GRPO
            - ``metaworld_50_grpo_openvlaoft.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh metaworld_50_grpo_openvlaoft \
+         rlinf train metaworld_50_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-MetaWorld-SFT
 
 .. admonition:: Configure further

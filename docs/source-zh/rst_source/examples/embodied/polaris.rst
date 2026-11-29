@@ -104,7 +104,7 @@ PolaRiS 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         rlinf install embodied --model openpi --env polaris
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 
@@ -141,7 +141,7 @@ PolaRiS 强化学习
 
          source ./isaac_sim/setup_conda_env.sh
          export POLARIS_DATA_PATH="$PWD/PolaRiS-Hub"
-         bash examples/embodiment/run_embodiment.sh polaris_tapeintocontainer_ppo_openpi_pi05
+         rlinf train polaris_tapeintocontainer_ppo_openpi_pi05
 
       独立评估请走 :doc:`PolaRiS 评测指南 <../../evaluations/guides/polaris>`\ （``polaris_tapeintocontainer_openpi_pi05_eval``）。
 
@@ -155,7 +155,7 @@ PolaRiS 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         rlinf install embodied --model openpi --env polaris
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
 
@@ -192,7 +192,7 @@ PolaRiS 强化学习
 
          source ./isaac_sim/setup_conda_env.sh
          export POLARIS_DATA_PATH="$PWD/PolaRiS-Hub"
-         bash examples/embodiment/run_embodiment.sh polaris_tapeintocontainer_ppo_openpi
+         rlinf train polaris_tapeintocontainer_ppo_openpi
 
       独立评估请走 :doc:`PolaRiS 评测指南 <../../evaluations/guides/polaris>`\ （``polaris_movelattecup_openpi_eval``）。
 

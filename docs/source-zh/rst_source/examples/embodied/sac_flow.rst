@@ -101,7 +101,7 @@ SAC-Flow 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --env maniskill_libero
 
       **2. 启动训练**
 
@@ -109,7 +109,7 @@ SAC-Flow 工作原理
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_sac_flow_state
+         rlinf train maniskill_sac_flow_state
 
    .. tab-item:: 真机（Franka）
 
@@ -121,7 +121,7 @@ SAC-Flow 工作原理
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          export LIBFRANKA_VERSION=0.19.0
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       **2. 启动训练**
 
@@ -129,7 +129,7 @@ SAC-Flow 工作原理
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_sac_flow_image
+         rlinf train --async realworld_sac_flow_image
 
 .. dropdown:: 进阶配置（可选）
 

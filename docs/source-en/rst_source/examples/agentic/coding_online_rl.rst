@@ -37,7 +37,7 @@ Online PPO uses a disaggregated 8-GPU single-node layout (rollout 0–3, inferen
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__; common config fields live in :doc:`Training configuration </rst_source/reference/configuration>`.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__; common config fields live in :doc:`Training configuration </rst_source/reference/configuration>`.
 
 .. tab-set::
 
@@ -50,7 +50,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
          uv pip install httpx
 
       Configure ``~/.continue/config.yaml`` with your RLinf host and select ``my-autocomplete`` as **Autocomplete Model** in Continue:
@@ -90,7 +90,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/agent/coding_online_rl/run_main_coding_online_rl.sh \
+         rlinf train coding_online_rl/qwen2.5-1.5b-ppo \
            rollout.model.model_path=./Qwen2.5-Coder-1.5B \
            runner.output_dir=./results
 
@@ -101,7 +101,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
          uv pip install httpx modelscope
 
       **2. Download**
@@ -122,7 +122,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
          export LLMASJUDGE_API_URL=your_api_url
          export LLMASJUDGE_API_KEY=your_api_key
          export LLMASJUDGE_MODEL=your_model  # optional; ensure the prompt fits your model
-         bash examples/agent/coding_online_rl/run_main_coding_rl_llm_judge.sh \
+         rlinf train coding_online_rl/qwen2.5-1.5b-grpo-llm_judge \
            rollout.model.model_path=./Qwen2.5-Coder-1.5B \
            runner.output_dir=./results \
            data.train_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \

@@ -133,7 +133,7 @@ BWM 强化学习
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash examples/embodiment/run_embodiment.sh bwm_robotwin_adjust_bottle_ppo_openpi_pi05
+         rlinf train bwm_robotwin_adjust_bottle_ppo_openpi_pi05
 
       本示例运行 PPO + GAE（gamma 1.0），每步 48 个环境 x 2 个 rollout epoch，共 14 步：前 4 步只训练 critic，之后 10 步联合更新。critic 读取 VLM 特征（``value_after_vlm``）。使用 FSDP ``no_shard``\ （openpi 的要求）。在 Triton 缺少 ``triton_key`` 的 ROCm 环境中，加上 ``actor.model.openpi.torch_compile=False``。
 
@@ -150,7 +150,7 @@ BWM 强化学习
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_pi05_eval \
+         rlinf eval robotwin_adjust_bottle_openpi_pi05_eval \
            rollout.model.model_path=./WorldArena \
            runner.ckpt_path=./logs/checkpoints/global_step_14/actor/model_state_dict/full_weights.pt \
            env.eval.assets_path="${ROBOTWIN_PATH}"

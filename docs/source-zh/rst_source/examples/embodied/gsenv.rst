@@ -93,7 +93,7 @@ GSEnv（也称 ManiSkill-GS）将 ManiSkill 物理仿真与 3D Gaussian Splattin
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
          git clone -b v01 https://github.com/chenkang455/ManiSkill-GS.git
          uv pip install -e ./ManiSkill-GS
 
@@ -113,11 +113,11 @@ GSEnv（也称 ManiSkill-GS）将 ManiSkill 物理仿真与 3D Gaussian Splattin
 
       .. include:: _model_path.rst
 
-      使用 ``run_embodiment.sh`` 启动 PPO 训练：
+      使用 ``rlinf train`` 启动 PPO 训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh gsenv_ppo_openpi_pi05 actor.model.model_path=$PWD/RLinf-Pi05-GSEnv-PutCubeOnPlate-V0-SFT
+         rlinf train gsenv_ppo_openpi_pi05 actor.model.model_path=$PWD/RLinf-Pi05-GSEnv-PutCubeOnPlate-V0-SFT
 
       .. dropdown:: 进阶配置（可选）
 

@@ -62,7 +62,7 @@ RECAP 全程离线运行，包含四个阶段：
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
 
 下载模型
@@ -273,7 +273,7 @@ Step 2：训练价值模型（Value Model SFT）
 
 .. code-block:: bash
 
-   bash examples/offline_rl/advantage_labeling/recap/run_value_sft.sh recap_value_model_sft
+   rlinf train recap_value_model_sft
 
 .. dropdown:: 进阶配置（可选）
 
@@ -473,7 +473,7 @@ Step 4：CFG Training
 
 .. code-block:: bash
 
-   bash examples/offline_rl/policy_optimization/cfg_rl/run_cfg_rl.sh cfg_rl_openpi
+   rlinf train cfg_rl_openpi
 
 .. dropdown:: 进阶配置（可选）
 

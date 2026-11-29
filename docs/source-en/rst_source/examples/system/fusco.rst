@@ -35,7 +35,7 @@ Use this page to enable FUSCO acceleration for Megatron-backed MoE training in R
 Setup and Run
 -------------
 
-RLinf integrates FUSCO through patching, supporting MoE training with Megatron-LM as the backend. In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+RLinf integrates FUSCO through patching, supporting MoE training with Megatron-LM as the backend. In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -48,7 +48,7 @@ RLinf integrates FUSCO through patching, supporting MoE training with Megatron-L
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
          git clone https://github.com/infinigence/FUSCO.git
          cd FUSCO && python setup.py install && cd ..

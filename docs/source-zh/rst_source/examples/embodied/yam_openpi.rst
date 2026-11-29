@@ -70,7 +70,7 @@ SFT 在 GPU 节点运行。真机评估使用双节点 Ray 集群：GPU 节点�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env yam && source .venv/bin/activate
+         rlinf install embodied --model openpi --env yam
 
       **在 YAM 控制节点合并成功分片并计算归一化统计量**\ （将 ``YAM_COLLECTION`` 设为包含 ``lerobot_dataset/`` 的采集运行目录）：
 
@@ -137,7 +137,7 @@ SFT 在 GPU 节点运行。真机评估使用双节点 Ray 集群：GPU 节点�
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_dual_yam_sft_openpi_pi05 \
+         rlinf train realworld_dual_yam_sft_openpi_pi05 \
              data.train_data_paths="$YAM_DATASET" \
              actor.model.model_path="$YAM_MODELS/pi05_base_openpi" \
              actor.model.openpi_data.norm_stats_path="$YAM_DATASET/norm_stats.json"
@@ -169,7 +169,7 @@ SFT 在 GPU 节点运行。真机评估使用双节点 Ray 集群：GPU 节点�
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh realworld_dual_yam_openpi_pi05_eval \
+         rlinf eval realworld_dual_yam_openpi_pi05_eval \
              rollout.model.model_path="$YAM_CHECKPOINT" \
              rollout.model.openpi_data.norm_stats_path="$YAM_DATASET/norm_stats.json"
 

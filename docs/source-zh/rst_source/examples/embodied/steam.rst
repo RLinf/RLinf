@@ -57,7 +57,7 @@ STEAM（Self-supervised Temporal Ensemble Advantage Modeling，自监督时序�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
 下载模型
 ----------------------------------------
@@ -131,7 +131,7 @@ Step 1：价值模型 SFT
 
 .. code-block:: bash
 
-   bash examples/offline_rl/advantage_labeling/steam/run_steam_sft.sh steam_value_model_sft
+   rlinf train steam_value_model_sft
 
 .. dropdown:: 进阶配置（可选）
 
@@ -222,7 +222,7 @@ Step 3：CFG 训练
 
 .. code-block:: bash
 
-   bash examples/offline_rl/policy_optimization/cfg_rl/run_cfg_rl.sh cfg_rl_openpi \
+   rlinf train cfg_rl_openpi \
        data.advantage_tag=steam_k32_ensemble3_q30
 
 使用 :doc:`RLT <rlt>` 中的 ManiSkill 关节控制数据时，设置 ``actor.model.openpi.config_name: pi05_rlt_maniskill_joint`` 与 ``actor.model.action_dim: 8``。完整 CFG 参数见 :doc:`RECAP <recap>`，策略评测见 :doc:`评测 </rst_source/evaluations/index>`。

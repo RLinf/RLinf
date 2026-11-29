@@ -40,7 +40,7 @@ Qwen2.5 数学推理（GRPO）
 安装与运行
 ----------
 
-中国大陆用户可在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+中国大陆用户可在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
 
 .. tab-set::
 
@@ -51,7 +51,7 @@ Qwen2.5 数学推理（GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. 下载模型与数据**
 
@@ -70,7 +70,7 @@ Qwen2.5 数学推理（GRPO）
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-megatron \
+         rlinf train qwen2.5-1.5b-grpo-megatron \
            cluster.num_nodes=1 \
            rollout.model.model_path=./DeepSeek-R1-Distill-Qwen-1.5B \
            actor.tokenizer.tokenizer_model=./DeepSeek-R1-Distill-Qwen-1.5B \
@@ -84,7 +84,7 @@ Qwen2.5 数学推理（GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. 下载模型与数据**
 
@@ -103,7 +103,7 @@ Qwen2.5 数学推理（GRPO）
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-7b-grpo-megatron \
+         rlinf train qwen2.5-7b-grpo-megatron \
            cluster.num_nodes=1 \
            rollout.model.model_path=./DeepSeek-R1-Distill-Qwen-7B \
            actor.tokenizer.tokenizer_model=./DeepSeek-R1-Distill-Qwen-7B \
@@ -114,7 +114,7 @@ Qwen2.5 数学推理（GRPO）
 
    - **完整 16 节点训练**：按 :doc:`/rst_source/guides/multi_node` 启动 Ray 集群后，去掉 ``cluster.num_nodes=1`` 并将模型与数据指向共享存储路径，在 head 节点运行启动命令。
 
-   - **切换 vLLM rollout 后端**：执行 ``bash requirements/install.sh agentic --engine vllm`` 安装环境，启动时追加 ``rollout.rollout_backend=vllm``。详见 :doc:`Rollout 引擎版本 </rst_source/guides/version>` 与 :doc:`训练配置 </rst_source/reference/configuration>`。
+   - **切换 vLLM rollout 后端**：执行 ``rlinf install agentic --engine vllm`` 安装环境，启动时追加 ``rollout.rollout_backend=vllm``。详见 :doc:`Rollout 引擎版本 </rst_source/guides/version>` 与 :doc:`训练配置 </rst_source/reference/configuration>`。
 
    - **自定义数据集格式**：默认配置读取 ``prompt`` 与 ``solutions`` 字段（boxed 答案正确得 +5 Reward，错误得 -5）。使用其他数据集时可覆盖 ``data.prompt_key`` 与 ``data.answer_key``；若提示词为对话消息列表，开启 ``data.apply_chat_template=True``。
 

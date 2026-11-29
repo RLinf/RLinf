@@ -178,7 +178,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       若固件需要 0.15.0，在命令前加 ``LIBFRANKA_VERSION=0.15.0``；需要自定义 wheel 时用 ``FRANKY_WHEEL`` 指定 URL 或本地路径；系统 APT 依赖已装好时可追加 ``--no-root``。
 
@@ -239,11 +239,10 @@ Franka 在线强化学习
       .. code-block:: bash
 
          RLINF_LOG_DIR="$PWD/logs/franka-demo" \
-           bash examples/embodiment/collect_data.sh realworld_collect_data \
+           rlinf collect realworld_collect_data \
            "env.eval.override_cfg.target_ee_pose=$FRANKA_TARGET_POSE"
 
-         bash examples/embodiment/run_realworld_async.sh \
-           realworld_peginsertion_rlpd_cnn_async \
+         rlinf train realworld_peginsertion_rlpd_cnn_async \
            "env.train.override_cfg.target_ee_pose=$FRANKA_TARGET_POSE" \
            "algorithm.demo_buffer.load_path=$PWD/logs/franka-demo/demo_buffer" \
            "actor.model.model_path=$PWD/models/RLinf-ResNet10-pretrained"
@@ -259,7 +258,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       **2. 采集演示并下载权重**
 
@@ -303,7 +302,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         LIBFRANKA_VERSION=0.15.0 bash requirements/install.sh embodied --env franka-ros --venv franka-ros && source franka-ros/bin/activate
+         LIBFRANKA_VERSION=0.15.0 rlinf install embodied --env franka-ros --venv franka-ros && source franka-ros/bin/activate
 
       安装脚本在 ``franka-ros/franka_catkin_ws`` 编译 libfranka、RLinf 的 ``franka_ros`` 分支及 ``serl_franka_controllers``，并将 ROS 初始化脚本追加到 ``franka-ros/bin/activate``。
 
@@ -455,16 +454,16 @@ Franka 在线强化学习
    .. code-block:: bash
 
       # OpenPI
-      bash requirements/install.sh embodied --model openpi --env franka --venv openpi && source openpi/bin/activate
+      rlinf install embodied --model openpi --env franka --venv openpi && source openpi/bin/activate
 
       # OpenVLA
-      bash requirements/install.sh embodied --model openvla --env franka --venv openvla && source openvla/bin/activate
+      rlinf install embodied --model openvla --env franka --venv openvla && source openvla/bin/activate
 
       # OpenVLA-OFT
-      bash requirements/install.sh embodied --model openvla-oft --env franka --venv openvla-oft && source openvla-oft/bin/activate
+      rlinf install embodied --model openvla-oft --env franka --venv openvla-oft && source openvla-oft/bin/activate
 
       # GR00T
-      bash requirements/install.sh embodied --model gr00t --env franka --venv gr00t && source gr00t/bin/activate
+      rlinf install embodied --model gr00t --env franka --venv gr00t && source gr00t/bin/activate
 
    相关指南：
 

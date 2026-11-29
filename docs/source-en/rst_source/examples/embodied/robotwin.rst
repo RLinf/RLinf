@@ -44,7 +44,7 @@ Fine-tune a VLA on RoboTwin 2.0; OpenVLA-OFT + GRPO lifts average task success b
 
       NVIDIA CUDA · :ref:`AMD ROCm <robotwin-hardware>` (1–2 nodes · 8–16 GPUs)
 
-| **You'll do:** install → clone RoboTwin + assets → download an SFT model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → clone RoboTwin + assets → download an SFT model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · RoboTwin repo and assets · an SFT checkpoint.
 
 Tasks
@@ -126,7 +126,7 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
@@ -158,11 +158,11 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
            - ``examples/embodiment/config/robotwin_place_empty_cup_ppo_openvlaoft.yaml``
            - ``robotwin_place_empty_cup_ppo_openvlaoft``
 
-      Launch training with ``run_embodiment.sh``, overriding ``actor.model.model_path`` (rollout inherits it automatically) and ``env.train.assets_path`` / ``env.eval.assets_path`` (pointing to the ``RoboTwin`` directory, parent of ``assets/``) on the command line (or set the same keys in the selected YAML):
+      Launch training with ``rlinf train``, overriding ``actor.model.model_path`` (rollout inherits it automatically) and ``env.train.assets_path`` / ``env.eval.assets_path`` (pointing to the ``RoboTwin`` directory, parent of ``assets/``) on the command line (or set the same keys in the selected YAML):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robotwin_place_empty_cup_grpo_openvlaoft \
+         rlinf train robotwin_place_empty_cup_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-RoboTwin-SFT-place_empty_cup \
            env.train.assets_path=../RoboTwin \
            env.eval.assets_path=../RoboTwin
@@ -177,7 +177,7 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
@@ -224,11 +224,11 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
            eval:
              assets_path: ../RoboTwin
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robotwin_adjust_bottle_ppo_openpi_pi05
+         rlinf train robotwin_adjust_bottle_ppo_openpi_pi05
 
    .. tab-item:: LingBotVLA
       :sync: lingbotvla
@@ -240,7 +240,7 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvla --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model lingbotvla --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
@@ -277,11 +277,11 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
            eval:
              assets_path: ../RoboTwin
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_grpo_lingbotvla
+         rlinf train robotwin_click_bell_grpo_lingbotvla
 
    .. tab-item:: AMD ROCm
       :sync: rocm
@@ -295,7 +295,7 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
@@ -341,7 +341,7 @@ Select a model tab for NVIDIA CUDA, or switch to **AMD ROCm** for AMD GPUs.
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robotwin_adjust_bottle_ppo_openpi_pi05
+         rlinf train robotwin_adjust_bottle_ppo_openpi_pi05
 
 .. dropdown:: Advanced configuration (optional)
 

@@ -35,7 +35,7 @@ Overview
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -48,7 +48,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
          uv pip install -r requirements/agentic/agentlightning_constraints.txt
          uv pip install "agentlightning==0.3.0" "litellm<1.95" \
            "autogen-agentchat" "autogen-ext[openai]" "mcp>=1.10.0" \
@@ -84,7 +84,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn \
+         rlinf train calc_x/qwen2.5-1.5b-enginehttp-multiturn \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
            data.train_data_paths='["./calc_x/train.parquet"]' \
            data.val_data_paths='["./calc_x/test.parquet"]'
@@ -98,12 +98,12 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
          .. code-block:: bash
 
             # Multi-turn evaluation
-            bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn_eval \
+            rlinf eval calc_x/qwen2.5-1.5b-enginehttp-multiturn_eval \
               rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
               data.val_data_paths='["./calc_x/test.parquet"]'
 
             # Trajectory-level evaluation
-            bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-trajectory_eval \
+            rlinf eval calc_x/qwen2.5-1.5b-enginehttp-trajectory_eval \
               rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
               data.val_data_paths='["./calc_x/test.parquet"]'
 

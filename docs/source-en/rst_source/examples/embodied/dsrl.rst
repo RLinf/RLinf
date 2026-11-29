@@ -49,7 +49,7 @@ Steer a frozen π₀ diffusion policy with a lightweight SAC agent (~500K params
 
       ~500K trainable params
 
-| **You'll do:** install (same as π₀) → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install (same as π₀) → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a pretrained π₀ checkpoint (see :doc:`pi0`).
 
 Tasks
@@ -102,7 +102,7 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. Download**
 
@@ -129,7 +129,7 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_dsrl_openpi
+         rlinf train libero_spatial_dsrl_openpi
 
 .. dropdown:: Advanced configuration (optional)
 

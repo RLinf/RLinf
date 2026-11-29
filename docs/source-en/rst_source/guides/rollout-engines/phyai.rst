@@ -30,7 +30,7 @@ one virtual environment, then activate it:
 
 .. code-block:: bash
 
-   bash requirements/install.sh \
+   rlinf install \
      --python 3.12 \
      --torch 2.11.0 \
      --install-rlinf \
@@ -129,8 +129,7 @@ With the checkpoint path set, launch the example from the repository root:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh \
-     libero_spatial_ppo_openpi_pi05_phyai
+   rlinf train libero_spatial_ppo_openpi_pi05_phyai
 
 What this does: starts the embodied training entry point with an FSDP actor,
 PhyAI rollout workers, and LIBERO environment workers. Each step collects

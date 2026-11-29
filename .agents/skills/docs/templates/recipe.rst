@@ -91,7 +91,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model <model> --env <env> && source .venv/bin/activate
+         rlinf install embodied --model <model> --env <env>
 
       **2. Download**
 
@@ -114,7 +114,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh <config_name> actor.model.model_path=$PWD/<checkpoint>
+         rlinf train <config_name> actor.model.model_path=$PWD/<checkpoint>
 
       .. include:: _model_path.rst
 

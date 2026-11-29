@@ -45,7 +45,7 @@ Train OpenVLA-OFT with GRPO on LIBERO suites simulated by the OpenSora world mod
 
       1 node · GPUs
 
-| **You'll do:** install → download the VLA model → download the OpenSora world-model weights + init data → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download the VLA model → download the OpenSora world-model weights + init data → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · an OpenVLA-OFT SFT checkpoint · OpenSora world-model weights and init dataset (steps below).
 
 Tasks
@@ -105,7 +105,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env opensora && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env opensora
 
       **2. Download**
 
@@ -129,11 +129,11 @@ Setup and Run
            train:
              opensora_wm_hf_ckpt_path: ./RLinf-OpenSora-LIBERO-Spatial
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh opensora_libero_spatial_grpo_openvlaoft
+         rlinf train opensora_libero_spatial_grpo_openvlaoft
 
    .. tab-item:: LIBERO-Object
       :sync: object
@@ -143,7 +143,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env opensora && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env opensora
 
       **2. Download**
 
@@ -168,11 +168,11 @@ Setup and Run
            train:
              opensora_wm_hf_ckpt_path: ./RLinf-OpenSora-LIBERO-Object
 
-      Launch training with ``run_embodiment.sh``:
+      Launch training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh opensora_libero_spatial_grpo_openvlaoft
+         rlinf train opensora_libero_spatial_grpo_openvlaoft
 
 .. dropdown:: Other LIBERO VLA SFT checkpoints (Goal / Long)
 
