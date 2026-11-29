@@ -172,23 +172,23 @@ SuperMimic 算法原理
 实验性 BONES-SEED
 ~~~~~~~~~~~~~~~~
 
-动作数据按 :doc:`supermimic_motion` 转换到 ``./data/bones_g1`` 后，在 0 号 GPU 上训练过滤后留下的全部片段，共 80,000 次更新（默认开启 CUDA 图回放与 bf16 混合精度）：
+``./data/bones_g1`` 中的 ``clip_*.pt`` 可先在 0 号 GPU 上试跑。配方默认加载 40 条通过名字过滤的片段（默认 bf16，CUDA 图回放开）：
 
 .. code-block:: bash
 
    export MUJOCO_GL=disabled
    export SUPERMIMIC_MOTION_PATH=./data/bones_g1
    bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
-       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
-       env.train.num_clips=null \
-       runner.max_epochs=80000
+       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed
 
-日志里的 ``kept``\ 应为 135798。checkpoint 仍按主配置每 2000 次更新保存。
+``.pt`` 全库不使用磁盘上的身体运动学缓存。每个 actor 和每个训练 env worker 大约需要 64 GB 主机内存。
 
-四卡沿用上面的环境变量，启动命令改为：
+80,000 次更新的结果来自已经打好的打包目录。转换脚本不生成这份目录。四卡命令如下，日志里的 ``kept``\ 应为 135798：
 
 .. code-block:: bash
 
+   export MUJOCO_GL=disabled
+   export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
    bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
        env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
        env.train.num_clips=null \
@@ -196,7 +196,7 @@ SuperMimic 算法原理
        '~cluster.component_placement' \
        '+cluster.component_placement={actor:0-3,env:0-3,rollout:0-3}'
 
-环境数、世界模型批次和想象 rollout 数仍是配方中的全局总量，多卡时自动均分，见下方多卡训练。全库评测见 :doc:`../../evaluations/guides/supermimic`。
+首次计算身体运动学的 worker 还需要大约 50 GB 主机内存，写入 ``body_kinematics/`` 后，其他 worker 映射这些文件。每个 worker 仍保留约 14 GB 动作张量。环境数和 batch 用配方里的全局总量，多卡时自动均分，见下方多卡训练。全库评测见 :doc:`../../evaluations/guides/supermimic`。
 
 .. dropdown:: 多卡训练
 

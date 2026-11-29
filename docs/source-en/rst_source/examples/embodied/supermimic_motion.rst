@@ -70,9 +70,11 @@ Activate ``.venv-supermimic`` and run all commands from the RLinf repository roo
 
       On load, RLinf rejects clips whose names match the exclusion terms listed in Appendix E. That leaves 135,798 of 142,220. The paper's name filter keeps 129,667 and does not publish the full term list.
 
-      Converted clips are written to ``./data/bones_g1``. An existing file is skipped on a later conversion. Launch training from :doc:`supermimic`; that command reads this directory.
+      Converted clips are written to ``./data/bones_g1``. An existing file is skipped on a later conversion. The 40-clip GPU 0 trial and the packed full run are both in :doc:`supermimic`.
 
-      The 80,000-update numbers used a separate packed directory. This script does not create it. Pack only the clips that remain after the name filter. ``body_kinematics/`` must be writable. Each actor and each training env worker holds about 14 GB of motion in host memory, and the body-kinematics cache is about 50 GB on disk.       The directory contains:
+      A full ``clip_*.pt`` library does not write the kinematics cache, so each actor and each training env worker needs about 64 GB of host memory.
+
+      The 80,000-update numbers used ``./data/bones_g1_packed``, which already exists. This script does not create it. Pack only the clips that remain after the name filter. ``body_kinematics/`` must be writable. The worker that computes the cache the first time needs about 50 GB more host memory; after that write, other workers map the 50 GB cache. Each worker still holds about 14 GB of motion. The directory contains:
 
       .. list-table::
          :header-rows: 1
@@ -93,7 +95,7 @@ Activate ``.venv-supermimic`` and run all commands from the RLinf repository roo
          * - ``q0.npy``, ``motion_names.json``
            - Optional default pose and clip names
 
-      Point ``SUPERMIMIC_MOTION_PATH`` at that directory and use the BONES-SEED launch in :doc:`supermimic`, changing only the data path. ``root_ang_vel_w`` is stored in the world frame and converted to the body frame on load. The first worker writes body kinematics under ``body_kinematics/``; later workers map those files.
+      The full run points ``SUPERMIMIC_MOTION_PATH`` at this directory. ``root_ang_vel_w`` is stored in the world frame and converted to the body frame on load.
 
       Full-library evaluation is in :doc:`../../evaluations/guides/supermimic`.
 

@@ -70,9 +70,11 @@ G1 动作数据准备
 
       加载 ``clip_*.pt``\ 时，名字撞上附录 E 排除词的片段会被丢掉，142,220 条留下 135,798 条。论文的名字过滤留下 129,667 条，完整词表没有公布。
 
-      转换结果写在 ``./data/bones_g1``。同名文件已经存在时，再次转换会跳过。启动训练见 :doc:`supermimic`，命令直接读取这个目录。
+      转换结果写在 ``./data/bones_g1``。同名文件已经存在时，再次转换会跳过。0 号 GPU 上的 40 条试跑，以及打包目录上的全量训练，见 :doc:`supermimic`。
 
-      文档中 80,000 次更新的结果用的是另一份打包目录，转换脚本不生成它。打包前只收名字过滤留下的片段。``body_kinematics/``\ 需要写权限。每个 actor 和每个训练 env worker 大约占用 14 GB 主机内存，身体部位缓存大约 50 GB 磁盘。      目录内容如下：
+      ``.pt`` 全库不写入磁盘运动学缓存，每个 actor 和每个训练 env worker 大约需要 64 GB 主机内存。
+
+      80,000 次更新的结果用的是已经打好的 ``./data/bones_g1_packed``。转换脚本不生成它。打包前只收名字过滤留下的片段。``body_kinematics/``\ 需要写权限。首次计算的那个 worker 还需要大约 50 GB 主机内存；写完之后，其他 worker 映射这份约 50 GB 的磁盘缓存。每个 worker 仍保留约 14 GB 动作张量。目录内容如下：
 
       .. list-table::
          :header-rows: 1
@@ -93,7 +95,7 @@ G1 动作数据准备
          * - ``q0.npy``、``motion_names.json``
            - 可选，默认姿态和片段名
 
-      把 ``SUPERMIMIC_MOTION_PATH``\ 指到该目录后，启动命令与 :doc:`supermimic` 中的 BONES-SEED 相同，只改数据路径。``root_ang_vel_w``\ 按世界系存放，加载时转回身体系。第一个 worker 把身体部位数据写入 ``body_kinematics/``，之后的 worker 映射这些文件。
+      全量训练把 ``SUPERMIMIC_MOTION_PATH``\ 指到这个目录。``root_ang_vel_w``\ 按世界系存放，加载时转回身体系。
 
       全库评测见 :doc:`../../evaluations/guides/supermimic`。
 

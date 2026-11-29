@@ -172,23 +172,23 @@ Setup and Run
 Experimental BONES-SEED
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-After :doc:`supermimic_motion` has written ``./data/bones_g1``, this command trains every clip that passes the name filter for 80,000 updates on GPU 0 (CUDA graph replay and bf16 mixed precision stay on):
+The ``clip_*.pt`` files in ``./data/bones_g1`` can be tried on GPU 0 first. The recipe loads 40 clips that pass the name filter (bf16 and CUDA graph replay stay on):
 
 .. code-block:: bash
 
    export MUJOCO_GL=disabled
    export SUPERMIMIC_MOTION_PATH=./data/bones_g1
    bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
-       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
-       env.train.num_clips=null \
-       runner.max_epochs=80000
+       env.train.motion_format=bones_seed env.eval.motion_format=bones_seed
 
-The log should report ``kept`` as 135798. Checkpoints are still saved every 2000 updates.
+A full ``clip_*.pt`` library does not use the on-disk body-kinematics cache. Each actor and each training env worker needs about 64 GB of host memory.
 
-On four GPUs, keep the environment variables above and launch with:
+The 80,000-update numbers come from a packed directory that already exists. The conversion script does not create it. The four-GPU command follows, and the log should report ``kept`` as 135798:
 
 .. code-block:: bash
 
+   export MUJOCO_GL=disabled
+   export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
    bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
        env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
        env.train.num_clips=null \
@@ -196,7 +196,7 @@ On four GPUs, keep the environment variables above and launch with:
        '~cluster.component_placement' \
        '+cluster.component_placement={actor:0-3,env:0-3,rollout:0-3}'
 
-Environment count, world-model batches, and imagined rollouts stay at the recipe's global totals and are split across GPUs, as in Multi-GPU Training below. Full-library evaluation is in :doc:`../../evaluations/guides/supermimic`.
+The worker that computes body kinematics the first time needs about 50 GB more host memory. After it writes ``body_kinematics/``, the other workers map those files. Each worker still holds about 14 GB of motion. Environment count and batches stay at the recipe's global totals and are split across GPUs, as in Multi-GPU Training below. Full-library evaluation is in :doc:`../../evaluations/guides/supermimic`.
 
 .. dropdown:: Multi-GPU Training
 
