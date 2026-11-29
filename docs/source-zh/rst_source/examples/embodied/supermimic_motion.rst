@@ -68,25 +68,59 @@ G1 动作数据准备
 
       成功时最后一行是 ``[bones-seed] done: 142220 converted, 0 skipped, 0 failed``。
 
-      加载时按附录 E 点名的词过滤，142,220 条留下 135,798 条。论文的名字过滤留下 129,667 条，完整词表没有公布。打成一个字段一个 ``.npy``、外加 ``motion_ends.npy`` 的目录后，就不用逐个打开 ``clip_*.pt``。``root_ang_vel_w`` 按世界系存放，加载时转回身体系。
+      加载 ``clip_*.pt``\ 时，名字撞上附录 E 排除词的片段会被丢掉，142,220 条留下 135,798 条。论文的名字过滤留下 129,667 条，完整词表没有公布。
 
-      在这份动作库上用 GenCoord 训练 80,000 次更新。日志里的 ``kept`` 应为 135798。
+      下面这条命令在 0 号 GPU 上训练，加载通过过滤的 40 条：
 
       .. code-block:: bash
 
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/bones_g1
          bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+             env.train.motion_format=bones_seed env.eval.motion_format=bones_seed
+
+      如果对这个 ``clip_*.pt``\ 目录把 ``num_clips``\ 设成 ``null``，每个 actor 和每个训练 env worker 都要在内存里放下整库：动作大约 14 GB，各身体部位的位置和速度大约 50 GB。rollout worker 不加载动作库。
+
+      80,000 次更新那次用 4 张 GPU、bf16，数据是打包目录。打包前先做名字过滤，只收留下的片段，每个字段一个数组：
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 46 54
+
+         * - 文件
+           - 内容
+         * - ``root_pos_w.npy``、``root_quat_w.npy``
+           - 根位置、根四元数，一帧一行
+         * - ``root_lin_vel_w.npy``、``root_ang_vel_w.npy``
+           - 世界系下的根线速度和角速度
+         * - ``joint_pos.npy``、``joint_vel.npy``
+           - 29 个关节的位置和速度
+         * - ``motion_ends.npy``
+           - 每条片段结束帧的下标，不含这一帧
+         * - ``joint_names.json``
+           - 按顺序排列的 29 个 G1 关节名
+         * - ``q0.npy``、``motion_names.json``
+           - 可选，默认姿态和片段名
+
+      把 ``SUPERMIMIC_MOTION_PATH``\ 指到这个目录。加载时把 ``root_ang_vel_w``\ 转回身体系。第一个 worker 把身体部位数据写到 ``body_kinematics/``，后面的 worker 映射这些文件。动作张量仍然每个 worker 各有一份。
+
+      .. code-block:: bash
+
+         export MUJOCO_GL=disabled
+         export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
+         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
              env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
              env.train.num_clips=null env.eval.num_clips=null \
              runner.max_epochs=80000
 
-      全库评测要盖住留下的 135,798 条。``env.eval.total_num_envs`` 与 ``env.eval.rollout_epoch`` 的乘积要不少于这个数量，16,384 和 9 够用，环境分到四张 GPU 上。``max_steps_per_rollout_epoch`` 取保留片段里最长的控制步数（帧数减 1）。
+      上面这条命令仍在 0 号 GPU 上。四卡结果还要加上 :doc:`supermimic` 里的 placement，把 ``0-1`` 换成 ``0-3``。日志里的 ``kept``\ 应为 135798。
+
+      全库评测要盖住留下的 135,798 条。``env.eval.total_num_envs`` 与 ``env.eval.rollout_epoch`` 的乘积要不少于这个数量，16,384 和 9 够用，环境分到四张 GPU 上。``max_steps_per_rollout_epoch`` 取保留片段里最长的控制步数（帧数减 1）。评测命令见 :doc:`../../evaluations/guides/supermimic`。
 
 这次训练的结果
 ~~~~~~~~~~~~~~
 
-名字过滤留下 135,798 条片段。用 4 卡、bf16、GenCoord 对这批片段训了 80,000 次更新，中间存了 20,000 和 80,000 两个权重，两个都做了全库评测，结果如下：
+名字过滤留下 135,798 条片段。用 4 卡、bf16、GenCoord 对打包后的这批片段训了 80,000 次更新，中间存了 20,000 和 80,000 两个权重，两个都做了全库评测，结果如下：
 
 .. list-table::
    :header-rows: 1

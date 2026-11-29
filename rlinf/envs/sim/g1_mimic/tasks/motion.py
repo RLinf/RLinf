@@ -54,7 +54,6 @@ from rlinf.envs.sim.g1_mimic.kinematics.features import (
     rotvec_from_quat,
 )
 
-
 # Bump when the on-disk body-kinematics layout changes. The file digest also
 # hashes one probe pose, so a change to the kinematic tree misses this file
 # even when the version stays put.
@@ -208,9 +207,7 @@ class MotionLibrary:
         library.frames = frames
         library._index_cache = {}
         library._kin_cache = None
-        library._kin_cache_dir = (
-            None if kin_cache_dir is None else Path(kin_cache_dir)
-        )
+        library._kin_cache_dir = None if kin_cache_dir is None else Path(kin_cache_dir)
         library.clip_names = (
             list(names)
             if names is not None
@@ -460,9 +457,7 @@ class MotionLibrary:
                         f"body kinematics cache at {dest} could not be read back"
                     )
                 elapsed = time.monotonic() - started
-                _log_motion(
-                    f"wrote body kinematics cache {dest} in {elapsed:.0f}s"
-                )
+                _log_motion(f"wrote body kinematics cache {dest} in {elapsed:.0f}s")
             else:
                 _log_motion(f"loaded body kinematics cache {dest}")
             self._kin_cache = cached

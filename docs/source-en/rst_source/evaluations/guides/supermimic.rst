@@ -1,7 +1,7 @@
 SuperMimic Evaluation
 =====================
 
-Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Both run through ``evaluations/run_eval.sh`` and export JSON and CSV summaries.
+Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Experimental BONES-SEED uses the motion-tracking command with the overrides in that section. Both protocols run through ``evaluations/run_eval.sh`` and export JSON and CSV summaries.
 
 Related docs: :doc:`SuperMimic training recipe <../../examples/embodied/supermimic>` · :doc:`G1 Motion Tracking Environment <../../examples/embodied/g1_mimic>` · :doc:`Motion data preparation <../../examples/embodied/supermimic_motion>`.
 
@@ -59,6 +59,13 @@ Activate ``.venv-supermimic`` from the repository root and choose an evaluation 
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
       * **Custom or >40 clips:** Set ``env.eval.num_clips=null`` and ensure ``env.eval.total_num_envs * env.eval.rollout_epoch`` is at least the total clip count. If any clip exceeds ``13656`` control steps (273.12 s at 50 Hz), raise ``env.eval.max_steps_per_rollout_epoch`` as well.
+      * **BONES-SEED:** Point ``SUPERMIMIC_MOTION_PATH`` at the clip directory or the packed directory, and append the overrides below. 16,384 environments and 9 rollout epochs cover the 135,798 kept clips. Set ``env.eval.max_steps_per_rollout_epoch`` to the longest kept clip in control steps (frame count minus 1). Split those environments across four GPUs with ``{env:0-3,rollout:0-3}``.
+
+        .. code-block:: bash
+
+           env.eval.motion_format=bones_seed env.eval.num_clips=null \
+               env.eval.total_num_envs=16384 env.eval.rollout_epoch=9
+
       * **Select another GPU:** Override ``cluster.component_placement``, for example ``'~cluster.component_placement' '+cluster.component_placement={env:1,rollout:1}'``.
 
    .. tab-item:: Standing Push Recovery

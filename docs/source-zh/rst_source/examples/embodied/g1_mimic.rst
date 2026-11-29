@@ -135,13 +135,13 @@ G1 动作跟踪环境
      - 说明
    * - ``motion_path``
      - ``${oc.env:SUPERMIMIC_MOTION_PATH,""}``
-     - 存放转换后 ``clip_*.pt`` 文件的目录
+     - ``clip_*.pt``\ 所在目录，或打包后的 BONES-SEED 目录
    * - ``motion_format``
      - ``lafan1``
      - 动作库格式：``lafan1`` 或实验性\ ``bones_seed``
    * - ``num_clips``
      - ``null``\ （默认训练配置为 ``40``）
-     - 加载片段数量；``null`` 加载目录下全部片段
+     - 加载条数。``null``\ 加载该格式保留的全部片段：``lafan1``\ 是目录里的每个文件，``bones_seed``\ 是附录 E 名字过滤后留下的片段。打包目录在打包前已经滤过，``null``\ 会加载其中的全部片段。
    * - ``motion_on_cpu``
      - ``False``
      - 将动作库留在 CPU 内存，仅把查询帧传到 GPU

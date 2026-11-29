@@ -68,25 +68,59 @@ Activate ``.venv-supermimic`` and run all commands from the RLinf repository roo
 
       A successful run ends with ``[bones-seed] done: 142220 converted, 0 skipped, 0 failed``.
 
-      Loading keeps clips whose names match the terms named in Appendix E: 135,798 of 142,220. The paper's name filter keeps 129,667 and does not publish the full term list. A packed directory, one ``.npy`` file per field plus ``motion_ends.npy``, avoids opening a file per clip. ``root_ang_vel_w`` is stored in the world frame and converted to the body frame on load.
+      On load, RLinf rejects clips whose names match the exclusion terms listed in Appendix E. That leaves 135,798 of 142,220. The paper's name filter keeps 129,667 and does not publish the full term list.
 
-      Train GenCoord on that library for 80,000 updates. The log should report ``kept`` as 135798.
+      This command stays on GPU 0 and loads 40 clips that pass the filter:
 
       .. code-block:: bash
 
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/bones_g1
          bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+             env.train.motion_format=bones_seed env.eval.motion_format=bones_seed
+
+      Setting ``num_clips`` to ``null`` on that ``clip_*.pt`` directory loads the whole library into every actor and every training env worker: about 14 GB of motion and 50 GB of body kinematics per worker. Rollout workers do not load the library.
+
+      The 80,000-update run used a packed directory on 4 GPUs in bf16. Pack only the clips that remain after the name filter, one array per field:
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 46 54
+
+         * - File
+           - Contents
+         * - ``root_pos_w.npy``, ``root_quat_w.npy``
+           - Root position and quaternion, one row per frame
+         * - ``root_lin_vel_w.npy``, ``root_ang_vel_w.npy``
+           - Root linear and angular velocity in the world frame
+         * - ``joint_pos.npy``, ``joint_vel.npy``
+           - 29 joint positions and velocities
+         * - ``motion_ends.npy``
+           - Exclusive end index of each clip
+         * - ``joint_names.json``
+           - The 29 G1 joint names, in order
+         * - ``q0.npy``, ``motion_names.json``
+           - Optional default pose and clip names
+
+      Point ``SUPERMIMIC_MOTION_PATH`` at that directory. The loader converts ``root_ang_vel_w`` to the body frame. The first worker writes body kinematics under ``body_kinematics/``; later workers map those files. Each worker still holds its own copy of the motion tensor.
+
+      .. code-block:: bash
+
+         export MUJOCO_GL=disabled
+         export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
+         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
              env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
              env.train.num_clips=null env.eval.num_clips=null \
              runner.max_epochs=80000
 
-      Full-library evaluation has to cover all 135,798 kept clips. ``env.eval.total_num_envs`` times ``env.eval.rollout_epoch`` must be at least that count; 16,384 and 9 do, with the envs split across four GPUs. Set ``max_steps_per_rollout_epoch`` to the longest kept clip in control steps (frame count minus 1).
+      The command above is still GPU 0. The reported run also places actor, env, and rollout on GPUs 0-3, using the placement override on the :doc:`supermimic` page with ``0-3`` in place of ``0-1``. The log should report ``kept`` as 135798.
+
+      Full-library evaluation has to cover all 135,798 kept clips. ``env.eval.total_num_envs`` times ``env.eval.rollout_epoch`` must be at least that count; 16,384 and 9 do, with the envs split across four GPUs. Set ``max_steps_per_rollout_epoch`` to the longest kept clip in control steps (frame count minus 1). See :doc:`../../evaluations/guides/supermimic` for the evaluation command.
 
 This training run
 ~~~~~~~~~~~~~~~~~
 
-The name filter keeps 135,798 clips. One GenCoord run on 4 GPUs in bf16 trained them for 80,000 updates, saved the 20,000 and 80,000 checkpoints, and evaluated both on the full library.
+The name filter keeps 135,798 clips. One GenCoord run on 4 GPUs in bf16 trained the packed library for 80,000 updates, saved the 20,000 and 80,000 checkpoints, and evaluated both on the full library.
 
 .. list-table::
    :header-rows: 1

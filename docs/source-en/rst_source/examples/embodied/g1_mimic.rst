@@ -135,13 +135,13 @@ The default preset lives in ``examples/embodiment/config/env/g1_mimic.yaml``. Co
      - Meaning
    * - ``motion_path``
      - ``${oc.env:SUPERMIMIC_MOTION_PATH,""}``
-     - Directory containing converted ``clip_*.pt`` files
+     - Directory of ``clip_*.pt`` files, or a packed BONES-SEED directory
    * - ``motion_format``
      - ``lafan1``
      - Motion-library format: ``lafan1`` or experimental ``bones_seed``
    * - ``num_clips``
      - ``null`` (``40`` in recipe)
-     - Number of clips to load; ``null`` loads every clip in ``motion_path``
+     - How many clips to load. ``null`` loads every clip the format keeps: every file for ``lafan1``, and the clips left after the Appendix E name filter for ``bones_seed``. A packed directory is already filtered, so ``null`` loads every packed clip.
    * - ``motion_on_cpu``
      - ``False``
      - Keep the motion library in host RAM and transfer only queried frames to GPU

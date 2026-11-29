@@ -543,13 +543,13 @@ def test_bones_seed_packed_directory_restores_body_angular_velocity(tmp_path):
     quat = torch.zeros(total, 4)
     quat[:, 0] = 1.0
     quat[3:] = torch.tensor([0.70710678, 0.0, 0.0, 0.70710678])
-    body_ang = torch.tensor(
-        [[0.2, -0.3, 0.4]] * total, dtype=torch.float32
-    )
+    body_ang = torch.tensor([[0.2, -0.3, 0.4]] * total, dtype=torch.float32)
     world_ang = torch.einsum("tij,tj->ti", quat_to_rotmat(quat), body_ang)
     root_pos = torch.zeros(total, 3)
     root_pos[:, 2] = 0.8
-    joint_pos = torch.arange(total, dtype=torch.float32).unsqueeze(-1).repeat(1, 29) * 0.01
+    joint_pos = (
+        torch.arange(total, dtype=torch.float32).unsqueeze(-1).repeat(1, 29) * 0.01
+    )
     joint_vel = torch.zeros(total, 29)
     lin_vel = torch.zeros(total, 3)
     q0 = torch.linspace(-0.2, 0.2, 29)

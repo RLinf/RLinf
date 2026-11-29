@@ -197,7 +197,9 @@ def _load_field(directory: Path, name: str, rows: int, cols: int) -> torch.Tenso
 
     path = directory / f"{name}.npy"
     if not path.is_file():
-        raise FileNotFoundError(f"{directory} is a packed library but has no {name}.npy")
+        raise FileNotFoundError(
+            f"{directory} is a packed library but has no {name}.npy"
+        )
     array = np.load(path, mmap_mode="r")
     if array.ndim != 2 or array.shape[1] != cols or array.shape[0] < rows:
         raise ValueError(
@@ -245,15 +247,15 @@ def _load_packed_bones_library(directory: Path, num_clips: int | None) -> Motion
         )
     joint_names = json.loads(names_path.read_text())
     if list(joint_names) != list(G1_JOINT_NAMES):
-        raise ValueError(
-            f"{directory} joint order does not match the G1 29-dof list"
-        )
+        raise ValueError(f"{directory} joint order does not match the G1 29-dof list")
     ends = torch.from_numpy(np.asarray(np.load(ends_path), dtype=np.int64)).reshape(-1)
     total = int(ends[-1]) if ends.numel() else 0
-    for name, cols in _PACK_FIELDS.items():
+    for name in _PACK_FIELDS:
         path = directory / f"{name}.npy"
         if not path.is_file():
-            raise FileNotFoundError(f"{directory} is a packed library but has no {name}.npy")
+            raise FileNotFoundError(
+                f"{directory} is a packed library but has no {name}.npy"
+            )
     if num_clips is not None:
         if int(ends.numel()) < num_clips:
             raise FileNotFoundError(
@@ -277,7 +279,9 @@ def _load_packed_bones_library(directory: Path, num_clips: int | None) -> Motion
         raise ValueError(f"{directory} root quaternion is not normalized")
     q0_path = directory / "q0.npy"
     if q0_path.is_file():
-        q0 = torch.from_numpy(np.asarray(np.load(q0_path), dtype=np.float32)).reshape(-1)
+        q0 = torch.from_numpy(np.asarray(np.load(q0_path), dtype=np.float32)).reshape(
+            -1
+        )
         if q0.shape != (29,):
             raise ValueError(f"{q0_path} has shape {tuple(q0.shape)}, expected (29,)")
     else:

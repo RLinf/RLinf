@@ -1,7 +1,7 @@
 SuperMimic 评测
 ===============
 
-使用 ``evaluations/run_eval.sh`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。
+使用 ``evaluations/run_eval.sh`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。实验性 BONES-SEED 也走动作跟踪命令，覆盖项写在那一节里。
 
 相关文档：:doc:`SuperMimic 训练示例 <../../examples/embodied/supermimic>` · :doc:`G1 动作跟踪环境 <../../examples/embodied/g1_mimic>` · :doc:`动作数据准备 <../../examples/embodied/supermimic_motion>`。
 
@@ -59,6 +59,13 @@ SuperMimic 评测
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
       * **自定义或超过 40 条片段：** 设置 ``env.eval.num_clips=null``，同时保证 ``env.eval.total_num_envs * env.eval.rollout_epoch`` 不少于片段总数；如果有片段超过 ``13656`` 个控制步（50 Hz 下 273.12 秒），需同步调大 ``env.eval.max_steps_per_rollout_epoch``。
+      * **BONES-SEED：** 把 ``SUPERMIMIC_MOTION_PATH``\ 指到片段目录或打包目录，再追加下面的覆盖项。16,384 个环境、9 轮评测可以盖住留下的 135,798 条。``env.eval.max_steps_per_rollout_epoch``\ 取保留片段里最长的控制步数（帧数减 1）。这批环境分到四张 GPU 上，placement 写成 ``{env:0-3,rollout:0-3}``。
+
+        .. code-block:: bash
+
+           env.eval.motion_format=bones_seed env.eval.num_clips=null \
+               env.eval.total_num_envs=16384 env.eval.rollout_epoch=9
+
       * **切换 GPU：** 用 ``cluster.component_placement`` 指定卡号，例如 ``'~cluster.component_placement' '+cluster.component_placement={env:1,rollout:1}'``。
 
    .. tab-item:: 站立推力恢复
