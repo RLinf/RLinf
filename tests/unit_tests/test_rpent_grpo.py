@@ -1123,12 +1123,13 @@ def test_cleanup_replay_dirs_whitelists_training_images_and_preserves_artifacts(
     assert (other_dir / "file.txt").exists()  # non-training_images ignored
 
 
-def test_rpent_configs_use_dapo_token_mean_and_cleanup_after_step() -> None:
+def test_rpent_configs_use_trajectory_mean_and_cleanup_after_step() -> None:
     from omegaconf import OmegaConf
 
     cfg_dir = (
         Path(__file__).resolve().parents[2] / "examples/agent/rpent/config"
     )
+    expected_scales = ["group_level", "agent_level", "turn_level"]
     for name in (
         "train_qwen3.5_4b_rpent_grpo.yaml",
         "train_qwen3.5_4b_rpent_grpo_48gpu.yaml",
@@ -1136,7 +1137,73 @@ def test_rpent_configs_use_dapo_token_mean_and_cleanup_after_step() -> None:
         "train_qwen3.5_4b_rpent_grpo_a100_libero_sync.yaml",
     ):
         cfg = OmegaConf.load(cfg_dir / name)
-        assert list(cfg.algorithm.loss_scales) == []
-        assert cfg.algorithm.use_valid_token_scale is True
+        assert list(cfg.algorithm.loss_scales) == expected_scales
+        assert cfg.algorithm.use_valid_token_scale is False
         assert cfg.actor.multimodal.prefetch_batches == 2
         assert cfg.actor.multimodal.cleanup_after_step is True
+
+    acfg = OmegaConf.load(cfg_dir / "train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml")
+    assert acfg.algorithm.down_sampling.do_down_sampling is True
+    assert acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
+    assert acfg.rollout_buffer.max_buffered_groups == (
+        acfg.rollout_buffer.max_inflight_groups + acfg.data.rollout_batch_size
+    )
+    assert (
+        acfg.env.rpent.libero.sampling_episodes
+        + acfg.env.rpent.robotwin.sampling_episodes
+        == acfg.data.sampling_batch_size * acfg.algorithm.group_size
+    )
+
+
+def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monkeypatch) -> None:
+    import torch
+    from rlinf.algorithms.loss_scales import (
+        agent_scale,
+        group_scale,
+        restore_source_dp_normalization,
+        turn_scale,
+    )
+
+    masks = [
+        torch.ones(10, dtype=torch.bool),
+        torch.ones(5, dtype=torch.bool),
+        torch.ones(15, dtype=torch.bool),
+        torch.ones(10, dtype=torch.bool),
+    ]
+    batch = {
+        "idx_to_traj": [0, 1, 1, 1],
+        "extra:idx_to_sub_traj": torch.tensor([0, 0, 0, 0]),
+        "extra:source_dp": torch.tensor([0, 1, 1, 1]),
+        "response_mask": masks,
+        "advantages": [
+            torch.full((10,), 1.0),
+            torch.full((5,), -1.0),
+            torch.full((15,), -1.0),
+            torch.full((10,), -1.0),
+        ],
+        "loss_scales": [m.float() for m in masks],
+    }
+    ctx = {
+        "folding_scale": [],
+        "actor_global_batch_size": 4.0,
+        "data_parallel_world_size": 2,
+    }
+    batch = group_scale(ctx, batch)
+    batch = agent_scale(ctx, batch)
+    batch = turn_scale(ctx, batch)
+
+    def _fake_all_reduce(tensor, group=None):
+        tensor.copy_(torch.tensor([3, 7], dtype=tensor.dtype, device=tensor.device))
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+    restore_source_dp_normalization(batch, ctx, dp_group=None, device="cpu")
+
+    row_losses = []
+    for adv, ls, m in zip(batch["advantages"], batch["loss_scales"], masks):
+        row_losses.append((-(adv * ls)[m]).mean().item())
+    traj0_total = row_losses[0]
+    traj1_total = sum(row_losses[1:])
+    assert abs(traj0_total + traj1_total) < 1e-6, f"Imbalanced: {traj0_total} vs {traj1_total}"
+    assert abs(row_losses[2] / row_losses[1] - 3.0) < 1e-6
+    assert abs(row_losses[3] / row_losses[1] - 2.0) < 1e-6

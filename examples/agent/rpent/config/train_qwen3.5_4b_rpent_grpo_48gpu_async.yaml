@@ -51,8 +51,11 @@ algorithm:
   shuffle_rollout: false
   loss_type: actor
   loss_agg_func: token-mean
-  loss_scales: []
-  use_valid_token_scale: true
+  loss_scales:
+    - group_level
+    - agent_level
+    - turn_level
+  use_valid_token_scale: false
   kl_beta: 0.0
   kl_penalty_type: low_var_kl
   ratio_clip_eps: 0.2
@@ -63,7 +66,9 @@ algorithm:
   calculate_entropy: false
   early_stop_imp_ratio: 5.0
   down_sampling:
-    do_down_sampling: false
+    do_down_sampling: true
+    down_sampling_config:
+      reject_equal_reward: true
   sampling_params:
     do_sample: true
     temperature: 1.0
@@ -79,7 +84,7 @@ data:
   type: reasoning
   max_prompt_length: 1792
   rollout_batch_size: 32
-  sampling_batch_size: 40
+  sampling_batch_size: 54
   val_rollout_batch_size: null
   num_workers: 0
   prompt_key: prompt
@@ -97,12 +102,12 @@ env:
       endpoint: http://${oc.env:RPENT_ROUTER_HOST,127.0.0.1}:28561
       train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/libero/train.jsonl
       rollout_episodes: 128
-      sampling_episodes: 160
+      sampling_episodes: 224
     robotwin:
       endpoint: http://${oc.env:RPENT_ROUTER_HOST,127.0.0.1}:28562
       train_data_paths: ${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data/robotwin/train.jsonl
       rollout_episodes: 128
-      sampling_episodes: 160
+      sampling_episodes: 208
 
 agentloop:
   group_name: AgentLoopGroup
@@ -151,8 +156,8 @@ tools:
     tool_timeout_s: 1800
 
 rollout_buffer:
-  max_inflight_groups: 40
-  max_buffered_groups: 64
+  max_inflight_groups: 54
+  max_buffered_groups: 86
   max_dropped_groups_per_step: 320
 
 rollout:

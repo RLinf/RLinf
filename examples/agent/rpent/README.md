@@ -206,4 +206,4 @@ PYTHONPATH=/path/to/RLinf:/path/to/RPent:/path/to/Megatron-LM \
   pytest tests/unit_tests/test_rpent_grpo.py -v
 ```
 
-- `examples/agent/rpent/config/train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml`: 4-node 32-GPU colocated shared Async GRPO config (`loss_scales: []`, BF16 pixel replay prefetch + `cleanup_after_step: true`, CUDA graphs enabled, `save_interval: 3`).
+- `examples/agent/rpent/config/train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml`: 4-node 32-GPU colocated shared Async GRPO config (`loss_scales: [group_level, agent_level, turn_level]` + `use_valid_token_scale: false`, `reject_equal_reward: true`, `max_inflight/buffered=54/86`, BF16 pixel replay prefetch + `cleanup_after_step: true`, CUDA graphs enabled, `save_interval: 3`).
