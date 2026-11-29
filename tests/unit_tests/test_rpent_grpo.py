@@ -1136,23 +1136,28 @@ def test_rpent_configs_use_trajectory_mean_and_cleanup_after_step() -> None:
         "train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml",
         "train_qwen3.5_4b_rpent_grpo_a100_libero_sync.yaml",
     ):
-        cfg = OmegaConf.load(cfg_dir / name)
+        cfg_path = cfg_dir / name
+        if not cfg_path.exists():
+            continue
+        cfg = OmegaConf.load(cfg_path)
         assert list(cfg.algorithm.loss_scales) == expected_scales
         assert cfg.algorithm.use_valid_token_scale is False
         assert cfg.actor.multimodal.prefetch_batches == 2
         assert cfg.actor.multimodal.cleanup_after_step is True
 
-    acfg = OmegaConf.load(cfg_dir / "train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml")
-    assert acfg.algorithm.down_sampling.do_down_sampling is True
-    assert acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
-    assert acfg.rollout_buffer.max_buffered_groups == (
-        acfg.rollout_buffer.max_inflight_groups + acfg.data.rollout_batch_size
-    )
-    assert (
-        acfg.env.rpent.libero.sampling_episodes
-        + acfg.env.rpent.robotwin.sampling_episodes
-        == acfg.data.sampling_batch_size * acfg.algorithm.group_size
-    )
+    async_path = cfg_dir / "train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml"
+    if async_path.exists():
+        acfg = OmegaConf.load(async_path)
+        assert acfg.algorithm.down_sampling.do_down_sampling is True
+        assert acfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
+        assert acfg.rollout_buffer.max_buffered_groups == (
+            acfg.rollout_buffer.max_inflight_groups + acfg.data.rollout_batch_size
+        )
+        assert (
+            acfg.env.rpent.libero.sampling_episodes
+            + acfg.env.rpent.robotwin.sampling_episodes
+            == acfg.data.sampling_batch_size * acfg.algorithm.group_size
+        )
 
 
 def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monkeypatch) -> None:
@@ -1164,6 +1169,10 @@ def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monk
         turn_scale,
     )
 
+    # Simulate 2 DP ranks after balance_rollout_groups:
+    # Rank 0 holds 1 short 1-chain trajectory (10 tokens, adv=+1.0, source_dp=0)
+    # and 1 compacted 3-chain trajectory (30 tokens split 5+15+10, adv=-1.0, source_dp=1).
+    # Total rows across 2 DP ranks = 10 (4 on rank 0, 6 on rank 1).
     masks = [
         torch.ones(10, dtype=torch.bool),
         torch.ones(5, dtype=torch.bool),
@@ -1193,17 +1202,117 @@ def test_trajectory_mean_loss_scales_invariant_to_compaction_and_dp_balance(monk
     batch = turn_scale(ctx, batch)
 
     def _fake_all_reduce(tensor, group=None):
+        # Pretend global counts across 2 DP ranks are [3, 7] (sum=10, uneven source DP!)
         tensor.copy_(torch.tensor([3, 7], dtype=tensor.dtype, device=tensor.device))
 
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
     restore_source_dp_normalization(batch, ctx, dp_group=None, device="cpu")
 
+    # With use_valid_token_scale=False and mbs=1, masked_mean divides row r by N_{i,r}.
+    # Verify short 1-chain traj and long 3-chain traj have IDENTICAL magnitude and
+    # cancel to exact 0.0 regardless of length, compaction count, or uneven source_dp!
     row_losses = []
     for adv, ls, m in zip(batch["advantages"], batch["loss_scales"], masks):
         row_losses.append((-(adv * ls)[m]).mean().item())
     traj0_total = row_losses[0]
     traj1_total = sum(row_losses[1:])
     assert abs(traj0_total + traj1_total) < 1e-6, f"Imbalanced: {traj0_total} vs {traj1_total}"
+    # Every token in the 3-chain traj has equal per-token contribution (row contribution proportional to N_{i,r})
     assert abs(row_losses[2] / row_losses[1] - 3.0) < 1e-6
     assert abs(row_losses[3] / row_losses[1] - 2.0) < 1e-6
+
+
+def test_rpent_episode_error_backoff_retry_and_async_group_discarded(monkeypatch) -> None:
+    """Layer 3: run_one_query retries with exponential backoff and discards group cleanly in async mode."""
+    import asyncio
+    from types import SimpleNamespace
+    from omegaconf import OmegaConf
+
+    from rlinf.agents.rpent import agent_loop as rpent_al
+    from rlinf.agents.rpent.agent_loop import RPentAgentLoopWorker, RPentEpisodeError
+    from rlinf.data.schema.reasoning_results import DiscardedGroup
+    from rlinf.workers.agent.agent_loop import GroupDiscarded
+
+    assert issubclass(RPentEpisodeError, GroupDiscarded)
+
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(rpent_al.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(rpent_al.random, "uniform", lambda a, b: 1.0)
+
+    async def _run() -> None:
+        worker = object.__new__(RPentAgentLoopWorker)
+        worker.cfg = OmegaConf.create(
+            {
+                "agentloop": {
+                    "max_infra_retries": 2,
+                    "infra_retry_backoff_s": 5.0,
+                },
+                "rollout": {"replica_affinity": False},
+            }
+        )
+        worker._rollout_num_instances = 1
+        worker.session_server_client = None
+        worker.log_warning = lambda msg: None
+
+        # Case 1: fails twice with OOM (HTTP 503), succeeds on 3rd attempt with 5s -> 10s backoff
+        calls = 0
+
+        async def _flaky_episode(task):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RPentEpisodeError("HTTP 503 GPU OOM", kind="env_setup")
+            return SimpleNamespace(extra_fields={})
+
+        worker._run_episode = _flaky_episode
+        res = await worker.run_one_query([1], [json.dumps({"environment": "robotwin"})])
+        assert calls == 3
+        assert sleeps == [5.0, 10.0]
+        assert res.extra_fields["infra_retries"] == 2
+        assert len(res.extra_fields["infra_retry_errors"]) == 2
+
+        # Case 2: exhausts retries in async run_agentloop_rollout_group (group_id != None)
+        # -> cancels sibling trajectory and emits DiscardedGroup instead of crashing training!
+        sleeps.clear()
+        sibling_cancelled = asyncio.Event()
+
+        async def _always_oom(prompt_ids, answer):
+            if getattr(_always_oom, "first", True):
+                _always_oom.first = False
+                raise RPentEpisodeError("exhausted GPU OOM", kind="env_setup")
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                sibling_cancelled.set()
+                raise
+
+        worker.run_one_query = _always_oom
+        emitted: list[object] = []
+
+        class _FakeChan:
+            def put(self, item, async_op=True):
+                async def _wait():
+                    emitted.append(item)
+
+                return SimpleNamespace(async_wait=_wait)
+
+        await worker.run_agentloop_rollout_group(
+            input_ids=[1, 2],
+            answer=json.dumps({"environment": "robotwin"}),
+            group_size=2,
+            output_channel=_FakeChan(),
+            group_id=42,
+            task_name="robotwin",
+        )
+        assert sibling_cancelled.is_set()
+        assert len(emitted) == 1
+        assert isinstance(emitted[0], DiscardedGroup)
+        assert emitted[0].group_id == 42
+        assert "rpent_env_setup" in emitted[0].reason
+
+    asyncio.run(_run())

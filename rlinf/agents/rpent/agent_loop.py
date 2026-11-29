@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import struct
 import time
 from collections import Counter
@@ -48,6 +49,7 @@ from rlinf.utils.image_replay import (
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
+    GroupDiscarded,
     MultiAgentLoopOutput,
     MultiAgentLoopWorker,
 )
@@ -77,11 +79,17 @@ def _unpack_execute_response(payload: bytes) -> tuple[dict[str, Any], list[bytes
     return meta, images
 
 
-class RPentEpisodeError(RuntimeError):
-    """Typed infrastructure error eligible for episode-level retry."""
+class RPentEpisodeError(GroupDiscarded):
+    """Typed infrastructure error eligible for episode-level retry.
+
+    Inherits from ``GroupDiscarded`` so that once retries are exhausted in
+    continuous async mode (``group_id is not None``), the spoiled group is
+    cleanly discarded and bounded by ``rollout_buffer.max_dropped_groups_per_step``
+    instead of terminating the entire distributed training run.
+    """
 
     def __init__(self, message: str, *, kind: str) -> None:
-        super().__init__(message)
+        super().__init__(f"rpent_{kind}: {message}")
         self.kind = kind
 
 
@@ -601,7 +609,10 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
         self, prompt_ids: list[int], answer: list[str]
     ) -> MultiAgentLoopOutput:
         task = episode_task(answer)
-        retries = int(self.cfg.agentloop.get("max_infra_retries", 1))
+        retries = int(self.cfg.agentloop.get("max_infra_retries", 2))
+        base_backoff = max(
+            0.0, float(self.cfg.agentloop.get("infra_retry_backoff_s", 5.0))
+        )
         errors: list[dict[str, str]] = []
         for attempt in range(retries + 1):
             try:
@@ -611,10 +622,23 @@ class RPentAgentLoopWorker(MultiAgentLoopWorker):
                     {"type": type(exc).__name__, "kind": exc.kind, "message": str(exc)}
                 )
                 if attempt == retries:
+                    if getattr(self, "_logger", None) is not None:
+                        self.log_warning(
+                            f"RPent infrastructure retries exhausted ({retries + 1} attempts, "
+                            f"kind={exc.kind}); propagating GroupDiscarded: {exc!r}"
+                        )
                     raise
-                self.log_warning(
-                    f"Retrying RPent infrastructure failure ({attempt + 1}/{retries}): {exc!r}"
+                delay = (
+                    min(base_backoff * (2**attempt), 30.0) * random.uniform(0.8, 1.2)
+                    if base_backoff > 0.0
+                    else 0.0
                 )
+                self.log_warning(
+                    f"Retrying RPent infrastructure failure ({attempt + 1}/{retries}) "
+                    f"after {delay:.1f}s: {exc!r}"
+                )
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
                 continue
             result.extra_fields["infra_retries"] = attempt
             result.extra_fields["infra_retry_errors"] = errors

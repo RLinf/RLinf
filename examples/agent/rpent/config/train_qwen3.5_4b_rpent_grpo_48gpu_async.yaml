@@ -132,6 +132,7 @@ agentloop:
     preserve_first_user_message: true
     receipts: false
   max_infra_retries: 3
+  infra_retry_backoff_s: 5.0
   max_infra_retry_rate: 1.0
   env_vars:
     PYTHONPATH: ${oc.env:RPENT_LOCAL_CACHE,/tmp/rpent_ppo}/RLinf:${oc.env:RPENT_LOCAL_CACHE,/tmp/rpent_ppo}/RPent:${oc.env:RPENT_LOCAL_CACHE,/tmp/rpent_ppo}/envs/rl-overlay:/opt/venv/reason/Megatron-LM
