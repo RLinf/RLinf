@@ -776,7 +776,7 @@ def test_so101_camera_failure_uses_camera_retry_policy():
     from rlinf.envs.real.so101.base import SO101Env
 
     env = SO101Env.__new__(SO101Env)
-    env.config = SimpleNamespace(camera_max_age=0.5, camera_reopen_attempts=3)
+    env.config = SimpleNamespace(camera_max_age=0.5, camera_reopen_attempts=5)
     env._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
     env.observation_space = gym.spaces.Dict(
         {
@@ -801,7 +801,7 @@ def test_so101_camera_failure_uses_camera_retry_policy():
 
     with pytest.raises(RuntimeError, match="camera_max_age=0.500s"):
         env._get_camera_frames()
-    assert camera.calls == [{"timeout": 0.5, "attempts": 3, "max_age": 0.5}]
+    assert camera.calls == [{"timeout": 0.5, "attempts": 5, "max_age": 0.5}]
 
 
 def test_so101_close_keeps_robot_for_a_retry_after_cleanup_failure():
@@ -2133,7 +2133,8 @@ def test_so101_hg_dagger_switches_control_at_next_action_step(monkeypatch):
     assert [frame["state"].item() for frame in episode] == [1, 2, 3, 4, 5]
 
 
-def test_so101_hg_dagger_success_hold_is_not_labeled_as_intervention(monkeypatch):
+@pytest.fixture
+def manual_so101_hg_dagger(monkeypatch):
     from rlinf.envs.real.so101.wrappers import SO101HGDAggerWrapper
     from rlinf.envs.real.wrappers.episode import session as session_module
 
@@ -2211,6 +2212,46 @@ def test_so101_hg_dagger_success_hold_is_not_labeled_as_intervention(monkeypatch
     assert manual["intervene_flag"].tolist() == [True]
     np.testing.assert_array_equal(inner.actions[-1], [7.0])
 
+    return wrapper, inner, leader
+
+
+@pytest.mark.parametrize(
+    "smooth_enabled,handback_before_decision,expected_action",
+    [
+        pytest.param(True, True, 3.0, id="handback-before-inference-decision"),
+        pytest.param(True, False, -1.0, id="handback-after-inference-skipped"),
+        pytest.param(False, False, 3.0, id="inference-always-enabled"),
+    ],
+)
+def test_so101_hg_dagger_handback_at_chunk_boundary(
+    manual_so101_hg_dagger, smooth_enabled, handback_before_decision, expected_action
+):
+    wrapper, inner, leader = manual_so101_hg_dagger
+    if handback_before_decision:
+        wrapper.listener.batches = [["Key.space"]]
+    skip_inference = smooth_enabled and wrapper.smooth_intervention_active()
+    assert skip_inference == (smooth_enabled and not handback_before_decision)
+    if not handback_before_decision:
+        wrapper.listener.batches = [["Key.space"]]
+
+    # Distinct values expose any execution of a supplied chunk after handback.
+    action = np.array([99.0 if skip_inference else 3.0])
+    wrapper.on_action_chunk_begin()
+    for _ in range(2):
+        _, _, _, _, info = wrapper.step(action)
+        assert leader.mode == "policy"
+        assert "intervene_action" not in info
+        np.testing.assert_array_equal(inner.actions[-1], [expected_action])
+    assert not wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([4.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [4.0])
+
+
+def test_so101_hg_dagger_success_hold_is_not_labeled_as_intervention(
+    manual_so101_hg_dagger,
+):
+    wrapper, inner, leader = manual_so101_hg_dagger
     wrapper.listener.batches = [["c"]]
     _, reward, terminated, _, info = wrapper.step(np.array([2.0]))
 

@@ -545,7 +545,7 @@ class SO101Env(gym.Env):
                 size = declared[name].shape[:2][::-1]
                 raw_frame = camera.get_frame(
                     timeout=_CAMERA_FRAME_TIMEOUT_S,
-                    attempts=config.camera_reopen_attempts,
+                    attempts=self.config.camera_reopen_attempts,
                     max_age=self.config.camera_max_age,
                 )
             except queue.Empty as exc:

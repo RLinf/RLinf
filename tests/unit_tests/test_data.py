@@ -25,7 +25,6 @@ import shutil
 import subprocess
 import sys
 import textwrap
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -941,6 +940,16 @@ def test_legacy_dataset_keeps_task_in_frame():
 
     assert [f["task"] for f in dataset.frames] == ["pick up the cube"] * 2
     assert dataset.saved_episodes == 1
+
+
+def test_writer_propagates_dataset_finalize_failure():
+    class Dataset:
+        def finalize(self):
+            raise OSError("cannot flush metadata")
+
+    writer = _make_writer(Dataset())
+    with pytest.raises(OSError, match="cannot flush metadata"):
+        writer.finalize()
 
 
 def test_current_dataset_gets_task_as_argument():
@@ -3108,6 +3117,49 @@ def test_online_lerobot_finishes_recorded_frames_on_an_idle_terminal(only_succes
     assert bool(episode[-1]["is_success"])
 
 
+def test_dagger_sync_receive_waits_for_delayed_and_empty_shards(monkeypatch):
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+
+    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+    actor.enable_online_lerobot = True
+    monkeypatch.setattr(
+        "rlinf.workers.actor.fsdp_dagger_policy_worker.clear_memory", lambda sync: None
+    )
+    actor._rollout_geometry = RolloutGeometry(
+        layout=EnvLayout(_config().env.train, 1, "env.train"),
+        stage_num=2,
+        num_action_chunks=1,
+        actor_world_size=1,
+    )
+    actor.dataset = SimpleNamespace(is_ready=lambda: False)
+    received = []
+    actor._append_lerobot_episode = received.append
+    episode = [{"state": [1.0]}]
+
+    async def run():
+        queue = asyncio.Queue()
+
+        def get(*, async_op):
+            assert async_op
+            return SimpleNamespace(async_wait=queue.get)
+
+        channel = SimpleNamespace(get=get, get_nowait=queue.get_nowait)
+        receive = inspect.unwrap(EmbodiedDAGGERFSDPPolicy.recv_rollout_trajectories)
+        task = asyncio.create_task(receive(actor, channel))
+        await asyncio.sleep(0)
+        assert not task.done()
+        queue.put_nowait([])
+        await asyncio.sleep(0)
+        assert not task.done()
+        queue.put_nowait([episode])
+        queue.put_nowait([])  # First shard of the next round.
+        await asyncio.wait_for(task, timeout=2)
+        assert queue.qsize() == 1
+        assert received == [episode]
+
+    asyncio.run(run())
+
+
 def test_lerobot_frame_owns_observation_and_image_conversion():
     frame = LeRobotFrame.from_step(
         observation={
@@ -3451,25 +3503,19 @@ def test_streaming_keeps_aborted_and_unfinished_takes_but_not_discards(tmp_path)
     assert takes == [(2, False), (2, True), (2, False)]
 
 
-def test_lerobot_v3_archive_metadata_can_resume(tmp_path, monkeypatch):
-    """Resume scans the LeRobot v3 episode metadata layout."""
-    import types
+def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
+    """Resume packed episodes by their data file and keep task instructions."""
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
-    from rlinf.data.datasets.dagger.lerobot_io import (
-        _episode_parquet_path,
-        _read_lerobot_episodes,
-        _read_lerobot_tasks,
-    )
 
     shard = tmp_path / "rank_0" / "id_4"
-    episode_meta = shard / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
-    episode_meta.parent.mkdir(parents=True)
-    episode_meta.touch()
-    (shard / "meta" / "tasks.parquet").touch()
-    data_path = shard / "data" / "chunk-000" / "file-000.parquet"
-    data_path.parent.mkdir(parents=True)
-    data_path.touch()
+    meta_dir = shard / "meta" / "episodes" / "chunk-000"
+    meta_dir.mkdir(parents=True)
+    data_dir = shard / "data" / "chunk-001"
+    data_dir.mkdir(parents=True)
     (shard / "meta" / "info.json").write_text(
         json.dumps(
             {
@@ -3478,40 +3524,110 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path, monkeypatch):
             }
         )
     )
-
-    class _Table:
-        def __init__(self, rows):
-            self._rows = rows
-
-        def to_pylist(self):
-            return self._rows
-
-    parquet = types.ModuleType("pyarrow.parquet")
-    parquet.read_table = lambda path: _Table(
-        [{"episode_index": 4, "length": 7}]
-        if Path(path).name == "file-000.parquet" and "episodes" in str(path)
-        else [{"task_index": 0, "task": "pick"}]
+    pd.DataFrame({"task_index": [0, 1]}, index=["pick", "place"]).to_parquet(
+        shard / "meta" / "tasks.parquet"
     )
-    parquet.read_metadata = lambda _path: types.SimpleNamespace(num_rows=7)
-    pyarrow = types.ModuleType("pyarrow")
-    pyarrow.parquet = parquet
-    monkeypatch.setitem(sys.modules, "pyarrow", pyarrow)
-    monkeypatch.setitem(sys.modules, "pyarrow.parquet", parquet)
-
-    records = _read_lerobot_episodes(shard)
-    assert records == [
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": [0, 1],
+                "length": [2, 1],
+                "data/chunk_index": [1, 1],
+                "data/file_index": [3, 3],
+            }
+        ),
+        meta_dir / "file-000.parquet",
+    )
+    file = data_dir / "file-003.parquet"
+    rows = pa.table(
         {
-            "episode_index": 4,
-            "length": 7,
-            "_data_path": "data/chunk-000/file-000.parquet",
+            "episode_index": [0, 0, 1],
+            "task_index": [0, 0, 1],
+            "state": [[1.0], [2.0], [3.0]],
+        }
+    )
+    pq.write_table(rows, file)
+    assert RollingLeRobotDataset.archived_shard_info(shard) == {
+        "num_episodes": 2,
+        "num_frames": 3,
+    }
+    _, episodes = RollingLeRobotDataset._load_archived_shard_episodes(shard)
+    assert [[frame["task"] for frame in episode] for episode in episodes] == [
+        ["pick", "pick"],
+        ["place"],
+    ]
+    assert [[frame["state"].item() for frame in episode] for episode in episodes] == [
+        [1.0, 2.0],
+        [3.0],
+    ]
+    pq.write_table(rows.slice(0, 2), file)
+    assert RollingLeRobotDataset.archived_shard_info(shard) is None
+
+
+def test_lerobot_archive_error_stops_training(tmp_path):
+    """A failed write retains pending episodes and reaches the training caller."""
+    import logging
+    import threading
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+
+    pytest.importorskip("lerobot")
+    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "dagger": {
+                    "online_lerobot": {
+                        "data_path": str(tmp_path),
+                        "finalize_interval": 1,
+                    }
+                }
+            }
+        }
+    )
+    actor._rank = 0
+    actor._logger = logging.getLogger(__name__)
+    actor.device = "cpu"
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._lerobot_loader = None
+    actor._lerobot_archive_error = actor._lerobot_resume_error = None
+    actor._last_lerobot_episode_time = actor._pending_archive_path = None
+    actor._pending_archive_episodes = []
+    actor._pending_archive_lock = threading.RLock()
+    actor._next_lerobot_archive_id = 0
+    actor.dataset = RollingLeRobotDataset(
+        root_dir=tmp_path, chunk_size=1, in_memory_mode=True
+    )
+    assert actor._lerobot_io_stats() == {
+        "recv/last_episode_age_s": -1,
+        "archive/errors": 0,
+    }
+
+    # Occupy the destination with a regular file so the writer cannot create the shard.
+    (tmp_path / "rank_0").write_text("not a directory")
+    episode = [
+        {
+            "state": np.zeros(1, dtype=np.float32),
+            "actions": np.zeros(1, dtype=np.float32),
+            "task": "pick",
         }
     ]
-    assert _episode_parquet_path(shard, {}, records[0]) == data_path
-    assert _read_lerobot_tasks(shard / "meta" / "tasks.jsonl") == {0: "pick"}
-    assert RollingLeRobotDataset.archived_shard_info(shard) == {
-        "num_episodes": 1,
-        "num_frames": 7,
-    }
+    with pytest.raises(OSError) as caught:
+        actor._append_lerobot_episode(episode)
+    assert actor._pending_archive_episodes == [episode]
+    assert actor._lerobot_io_stats()["recv/last_episode_age_s"] >= 0
+    assert actor._lerobot_io_stats()["archive/errors"] == 1
+    torch.distributed.init_process_group(
+        "gloo", init_method=(tmp_path / "group").as_uri(), world_size=1, rank=0
+    )
+    try:
+        with pytest.raises(RuntimeError, match="archive or resume failed") as err:
+            actor._skip_lerobot_training()
+        assert err.value.__cause__ is caught.value
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):

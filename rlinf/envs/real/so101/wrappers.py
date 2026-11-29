@@ -296,6 +296,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         self._control_mode = "policy"
         self._pending_space = False
         self._hold_action_chunk = False
+        self._next_chunk_skips_inference = False
         self._deferred_keys: list[str] = []
 
     def _set_control_mode(self, mode: str) -> None:
@@ -311,6 +312,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         super().begin_episode()
         self._pending_space = False
         self._hold_action_chunk = False
+        self._next_chunk_skips_inference = False
         self._deferred_keys.clear()
         self._set_control_mode("policy")
 
@@ -356,13 +358,14 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
                 self._deferred_keys.append(key)
 
     def smooth_intervention_active(self) -> bool:
-        """Report when the leader or a pending Space press owns the next chunk."""
+        """Decide whether the next chunk can use supplied actions."""
         self._poll_control_keys()
-        return self._recording and (
-            self._control_mode == "manual" or self._pending_space
+        self._next_chunk_skips_inference = self._recording and (
+            (self._control_mode == "manual") != self._pending_space
         )
+        return self._next_chunk_skips_inference
 
-    def _apply_pending_space(self) -> None:
+    def _apply_pending_space(self, *, hold_on_handback: bool) -> None:
         """Apply a queued handover before the next action."""
         if not self._pending_space or not self._recording:
             return
@@ -377,6 +380,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
             self._countdown_before_manual()
             release(context)
             self._set_control_mode("manual")
+            self._hold_action_chunk = False
             return
 
         hold = self._teleop_attr("hold_for_reset")
@@ -384,7 +388,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
             raise RuntimeError("SO-101 leader cannot hold during policy handover")
         hold(context)
         self._set_control_mode("policy")
-        self._hold_action_chunk = True
+        self._hold_action_chunk = hold_on_handback
 
     def _step_with_hold(
         self, action: ActType, *, hold: bool
@@ -392,7 +396,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         """Report handback holds as executed actions until the next policy chunk."""
         if hold:
             return super()._step_with_hold(action, hold=True)
-        self._apply_pending_space()
+        self._apply_pending_space(hold_on_handback=True)
         if not self._hold_action_chunk:
             return self.env.step(action)
 
@@ -413,7 +417,9 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
             on_begin()
 
         self._hold_action_chunk = False
-        self._apply_pending_space()
+        # A handback arriving after inference was skipped has no fresh policy actions.
+        self._apply_pending_space(hold_on_handback=self._next_chunk_skips_inference)
+        self._next_chunk_skips_inference = False
 
     def step(
         self, action: ActType

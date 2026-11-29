@@ -387,6 +387,11 @@ class LeRobotDatasetWriter:
             self._image_pool.shutdown(wait=True)
             self._image_pool = None
 
+        # LeRobot v3 buffers episode metadata and Parquet footers until finalize.
+        finalize = getattr(self.dataset, "finalize", None)
+        if finalize is not None:
+            finalize()
+
         if hasattr(self.dataset, "episode_buffer"):
             self.dataset.episode_buffer = None
 

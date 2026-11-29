@@ -744,7 +744,8 @@ class LerobotOutput(TrajectoryOutput):
 
         scope = (chunk.key.step_id, *chunk.source)
         env_rank = chunk.key.env_rank
-        expected = self._geometry.spec(env_rank).cfg.rollout_epoch * self._geometry.chunk_count(env_rank)
+        rollout_epoch = self._geometry.spec(env_rank).cfg.rollout_epoch
+        expected = rollout_epoch * self._geometry.chunk_count(env_rank)
         received = sum(
             self._lerobot_scope(key) == scope for key in self._completed_keys
         )

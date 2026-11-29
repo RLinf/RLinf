@@ -58,11 +58,11 @@ def _read_lerobot_tasks(path: Path) -> dict[int, str]:
             return {}
         import pyarrow.parquet as pq
 
-        return {
-            int(row["task_index"]): str(row["task"])
-            for row in pq.read_table(parquet_path).to_pylist()
-            if "task_index" in row and "task" in row
-        }
+        # LeRobot v3 stores each instruction in the DataFrame index.
+        tasks = pq.read_table(parquet_path).to_pandas()
+        if "task" in tasks.columns:
+            tasks = tasks.set_index("task")
+        return {int(index): str(task) for task, index in tasks["task_index"].items()}
     return {
         int(row["task_index"]): str(row["task"])
         for row in _read_jsonl(path)
@@ -83,9 +83,11 @@ def _episode_parquet_path(
     info: dict[str, Any],
     episode: dict[str, Any],
 ) -> Path:
-    data_path = episode.get("_data_path")
-    if data_path is not None:
-        return shard_path / str(data_path)
+    if "data/file_index" in episode:
+        return shard_path / info["data_path"].format(
+            chunk_index=episode["data/chunk_index"],
+            file_index=episode["data/file_index"],
+        )
     episode_index = int(episode["episode_index"])
     chunks_size = int(info.get("chunks_size", 1000))
     episode_chunk = episode_index // chunks_size
@@ -114,11 +116,7 @@ def _read_lerobot_episodes(path: Path) -> list[dict[str, Any]]:
 
     records: list[dict[str, Any]] = []
     for metadata_path in metadata_paths:
-        relative = metadata_path.relative_to(episodes_root)
-        data_path = Path("data") / relative
-        for record in pq.read_table(metadata_path).to_pylist():
-            record["_data_path"] = data_path.as_posix()
-            records.append(record)
+        records.extend(pq.read_table(metadata_path).to_pylist())
     return records
 
 
@@ -127,10 +125,14 @@ def _load_lerobot_episode_frames(
     shard_path: Path,
     feature_specs: dict[str, Any],
     task_by_index: dict[int, str],
+    episode_index: int | None = None,
 ) -> list[dict[str, Any]]:
     import pyarrow.parquet as pq
 
-    rows = pq.read_table(parquet_path).to_pylist()
+    filters = (
+        [("episode_index", "=", episode_index)] if episode_index is not None else None
+    )
+    rows = pq.read_table(parquet_path, filters=filters).to_pylist()
     return [
         _lerobot_row_to_frame(
             row,
