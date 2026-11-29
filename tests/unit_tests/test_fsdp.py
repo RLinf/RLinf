@@ -1819,6 +1819,39 @@ def test_lora_wrap_policy_unwraps_peft_base_and_wraps_coarse_layers():
     mixed_layer0 = mixed_peft.base_model.language_model.layers[0]
     assert mixed_policy(module=mixed_layer0.lora_a, recurse=False, nonwrapped_numel=16)
 
+    no_split_lora = _ToyDecoderLayer(adapter_dtype=torch.bfloat16)
+    no_split_policy = get_fsdp_wrap_policy(
+        module=no_split_lora,
+        config=OmegaConf.create({"use_orig_params": True}),
+        is_lora=True,
+    )
+    assert no_split_policy is not None
+    assert no_split_policy(
+        module=no_split_lora.lora_a, recurse=False, nonwrapped_numel=16
+    )
+    assert not no_split_policy(
+        module=no_split_lora.base_proj, recurse=False, nonwrapped_numel=64
+    )
+
+    no_split_lora.extra = nn.Linear(2, 2, bias=False).to(torch.bfloat16)
+    no_split_lora.extra.weight.requires_grad_(False)
+    no_split_lora.extra._fsdp_wrap_role = "independent_component"
+    role_only_policy = get_fsdp_wrap_policy(
+        module=no_split_lora,
+        config=OmegaConf.create({"use_orig_params": True}),
+        is_lora=True,
+    )
+    assert role_only_policy is not None
+    assert role_only_policy(
+        module=no_split_lora.extra, recurse=False, nonwrapped_numel=4
+    )
+    assert role_only_policy(
+        module=no_split_lora.lora_a, recurse=False, nonwrapped_numel=16
+    )
+    assert not role_only_policy(
+        module=no_split_lora.base_proj, recurse=False, nonwrapped_numel=64
+    )
+
 
 def test_pi0_fast_wrap_policy_groups_uniform_dtype_blocks_and_preserves_tied_weights():
     from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
@@ -1918,7 +1951,7 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(monkeypatch)
     assert full_shard_kwargs["ignored_states"] is None
 
 
-def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported():
+def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
     from rlinf.hybrid_engines.fsdp.optim import build_adam, build_adamw
 
     weight = nn.Parameter(torch.ones(4))
@@ -1928,11 +1961,24 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported():
     adam.step()
     assert torch.all(weight < 1.0)
 
-    meta_weight = nn.Parameter(torch.ones(4, device="meta"))
-    adam_fallback = build_adam([meta_weight], fused=True)
-    adamw_fallback = build_adamw([meta_weight], eps=1e-8, weight_decay=0.01, fused=True)
-    assert isinstance(adam_fallback, torch.optim.Adam)
-    assert isinstance(adamw_fallback, torch.optim.AdamW)
+    orig_adam = torch.optim.Adam
+    orig_adamw = torch.optim.AdamW
+    for attr in ("Adam", "AdamW"):
+        orig_cls = getattr(torch.optim, attr)
+
+        def _reject_fused(*args, _orig=orig_cls, **kwargs):
+            if kwargs.get("fused"):
+                raise RuntimeError("fused not supported")
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(torch.optim, attr, _reject_fused)
+
+    adam_fallback = build_adam([nn.Parameter(torch.ones(4))], fused=True)
+    adamw_fallback = build_adamw(
+        [nn.Parameter(torch.ones(4))], eps=1e-8, weight_decay=0.01, fused=True
+    )
+    assert isinstance(adam_fallback, orig_adam)
+    assert isinstance(adamw_fallback, orig_adamw)
     assert not adam_fallback.defaults.get("fused", False)
     assert not adamw_fallback.defaults.get("fused", False)
 
