@@ -207,37 +207,60 @@ class Scheduler(_Scheduler):
         self, tags: list[str] | None = None
     ) -> dict[str, list[str]]:
         """Offload serving pipeline modules to pinned CPU memory."""
+        if self._sync_failed:
+            raise RuntimeError(
+                "Restart the server after a failed weight synchronization or offload"
+            )
+        target_modules = self._resolve_pipeline_modules(tags)
         moved = False
-        with pinned_offload_context():
-            for name, module in self._resolve_pipeline_modules(tags):
-                if name in self._offloaded_modules:
-                    continue
-                device = next(
-                    (
-                        tensor.device
-                        for tensor in itertools.chain(
-                            module.parameters(), module.buffers()
-                        )
-                        if tensor.device.type != "cpu"
-                    ),
-                    None,
-                )
-                if device is None:
-                    continue
-                self._offloaded_modules[name] = device
-                module.to("cpu")
-                moved = True
-        if moved:
-            Worker.torch_platform.current_stream().synchronize()
-            gc.collect()
-            Worker.torch_platform.empty_cache()
-        self._is_offloaded = bool(self._offloaded_modules)
+        try:
+            with pinned_offload_context():
+                for name, module in target_modules:
+                    if name in self._offloaded_modules:
+                        continue
+                    device = next(
+                        (
+                            tensor.device
+                            for tensor in itertools.chain(
+                                module.parameters(), module.buffers()
+                            )
+                            if tensor.device.type != "cpu"
+                        ),
+                        None,
+                    )
+                    if device is None:
+                        continue
+                    module.to("cpu")
+                    self._offloaded_modules[name] = device
+                    moved = True
+            if moved:
+                Worker.torch_platform.current_stream().synchronize()
+                gc.collect()
+                Worker.torch_platform.empty_cache()
+        except Exception:
+            # A failed module.to() can leave tensors on mixed devices.
+            self._weights_ready = False
+            self._sync_failed = True
+            if moved:
+                try:
+                    Worker.torch_platform.current_stream().synchronize()
+                    gc.collect()
+                    Worker.torch_platform.empty_cache()
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._is_offloaded = bool(self._offloaded_modules)
         return {"offloaded": sorted(self._offloaded_modules)}
 
     def resume_memory_occupation(
         self, tags: list[str] | None = None
     ) -> dict[str, list[str]]:
         """Restore offloaded serving pipeline modules back to their accelerators."""
+        if self._sync_failed:
+            raise RuntimeError(
+                "Restart the server after a failed weight synchronization or offload"
+            )
         if not self._offloaded_modules:
             self._is_offloaded = False
             return {"resumed": [], "offloaded": []}
@@ -245,17 +268,27 @@ class Scheduler(_Scheduler):
             target_names = list(self._offloaded_modules)
         else:
             target_names = [tag for tag in tags if tag in self._offloaded_modules]
-        modules = getattr(self.worker.pipeline, "modules", {})
+        modules = self.worker.pipeline.modules
         resumed: list[str] = []
-        for name in target_names:
-            device = self._offloaded_modules.pop(name)
-            module = modules.get(name) if isinstance(modules, Mapping) else None
-            if isinstance(module, torch.nn.Module):
-                module.to(device)
+        try:
+            for name in target_names:
+                device = self._offloaded_modules[name]
+                modules[name].to(device)
+                self._offloaded_modules.pop(name)
                 resumed.append(name)
-        if resumed:
-            Worker.torch_platform.current_stream().synchronize()
-        self._is_offloaded = bool(self._offloaded_modules)
+            if resumed:
+                Worker.torch_platform.current_stream().synchronize()
+        except Exception:
+            self._weights_ready = False
+            self._sync_failed = True
+            if resumed:
+                try:
+                    Worker.torch_platform.current_stream().synchronize()
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._is_offloaded = bool(self._offloaded_modules)
         return {
             "resumed": sorted(resumed),
             "offloaded": sorted(self._offloaded_modules),
@@ -268,7 +301,7 @@ class Scheduler(_Scheduler):
             )
         if self._sync_failed:
             raise RuntimeError(
-                "Restart the server after a failed weight synchronization"
+                "Restart the server after a failed weight synchronization or offload"
             )
         self._weights_ready = False
         import torch.distributed as dist
@@ -314,9 +347,17 @@ class Scheduler(_Scheduler):
         return OutputBatch(output={"version": version})
 
     def _handle_generation(self, reqs, **kwargs):
+        if self._sync_failed:
+            raise RuntimeError(
+                "Serving weights are unavailable; restart the server after a failed sync or offload"
+            )
         if not self._weights_ready:
             raise RuntimeError(
                 "Serving weights are unavailable until a complete actor sync succeeds"
+            )
+        if self._is_offloaded:
+            raise RuntimeError(
+                "Serving weights are offloaded; resume_memory_occupation before generation"
             )
         return super()._handle_generation(reqs, **kwargs)
 
