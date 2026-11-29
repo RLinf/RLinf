@@ -60,15 +60,15 @@ SuperMimic 评测
 
       * **自定义或超过 40 条片段：** 设置 ``env.eval.num_clips=null``，同时保证 ``env.eval.total_num_envs * env.eval.rollout_epoch`` 不少于片段总数；如果有片段超过 ``13656`` 个控制步（50 Hz 下 273.12 秒），需同步调大 ``env.eval.max_steps_per_rollout_epoch``。
 
-      实验性 BONES-SEED 评测已经打好的打包目录。把 ``RUN`` 换成训练日志目录名，把 ``MAX_STEPS`` 设为保留片段的最长控制步数（帧数减 1）。16,384 个环境、9 轮盖住过滤后留下的 135,798 条：
+      实验性 BONES-SEED 评测已经打好的打包目录。``CHECKPOINT`` 填写 80,000 次更新的 ``full_weights.pt`` 完整路径。``MAX_STEPS`` 从 ``motion_ends.npy`` 计算，是最长片段的控制步数（帧数减 1）。16,384 个环境、9 轮盖住过滤后留下的 135,798 条：
 
       .. code-block:: bash
 
          source .venv-supermimic/bin/activate
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
-         export CHECKPOINT="./logs/RUN-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_80000/actor/model_state_dict/full_weights.pt"
-         export MAX_STEPS=""
+         export CHECKPOINT=""
+         export MAX_STEPS=$(python -c 'import os, numpy as np; ends = np.load(os.path.join(os.environ["SUPERMIMIC_MOTION_PATH"], "motion_ends.npy")); lengths = np.diff(ends, prepend=0); print(max(int(lengths.max()) - 1, 1))')
          export TOTAL_NUM_ENVS="env.eval.total_num_envs=16384" ROLLOUT_EPOCH="env.eval.rollout_epoch=9"
 
          bash evaluations/run_eval.sh supermimic_lafan1_eval \

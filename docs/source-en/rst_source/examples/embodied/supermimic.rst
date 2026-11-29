@@ -425,7 +425,7 @@ Numbers recorded during training. The per-step tracking reward tops out at 0.1.
      - 14.04
      - 0.0077
 
-Seconds per update for this GenCoord setup on NVIDIA A800 are below. Precision is bf16. Environment count, world-model batches, and imagined rollouts use the recipe's global totals and are split across GPUs.
+Seconds per update for this GenCoord setup on NVIDIA A800 are below. Precision is bf16. Environment count, world-model batches, and imagined rollouts use the recipe's global totals and are split across GPUs. The timing window matches the LAFAN1 section above.
 
 .. list-table::
    :header-rows: 1

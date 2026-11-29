@@ -60,15 +60,15 @@ Activate ``.venv-supermimic`` from the repository root and choose an evaluation 
 
       * **Custom or >40 clips:** Set ``env.eval.num_clips=null`` and ensure ``env.eval.total_num_envs * env.eval.rollout_epoch`` is at least the total clip count. If any clip exceeds ``13656`` control steps (273.12 s at 50 Hz), raise ``env.eval.max_steps_per_rollout_epoch`` as well.
 
-      Experimental BONES-SEED evaluates a packed directory that already exists. Replace ``RUN`` with the training log directory name, and set ``MAX_STEPS`` to the longest kept clip in control steps (frame count minus 1). 16,384 environments and 9 rollout epochs cover the 135,798 clips left by the name filter:
+      Experimental BONES-SEED evaluates a packed directory that already exists. Set ``CHECKPOINT`` to the full path of the 80,000-update ``full_weights.pt``. ``MAX_STEPS`` is computed from ``motion_ends.npy`` as the longest clip in control steps (frame count minus 1). 16,384 environments and 9 rollout epochs cover the 135,798 clips left by the name filter:
 
       .. code-block:: bash
 
          source .venv-supermimic/bin/activate
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
-         export CHECKPOINT="./logs/RUN-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_80000/actor/model_state_dict/full_weights.pt"
-         export MAX_STEPS=""
+         export CHECKPOINT=""
+         export MAX_STEPS=$(python -c 'import os, numpy as np; ends = np.load(os.path.join(os.environ["SUPERMIMIC_MOTION_PATH"], "motion_ends.npy")); lengths = np.diff(ends, prepend=0); print(max(int(lengths.max()) - 1, 1))')
          export TOTAL_NUM_ENVS="env.eval.total_num_envs=16384" ROLLOUT_EPOCH="env.eval.rollout_epoch=9"
 
          bash evaluations/run_eval.sh supermimic_lafan1_eval \
