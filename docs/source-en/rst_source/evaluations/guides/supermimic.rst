@@ -59,12 +59,21 @@ Activate ``.venv-supermimic`` from the repository root and choose an evaluation 
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
       * **Custom or >40 clips:** Set ``env.eval.num_clips=null`` and ensure ``env.eval.total_num_envs * env.eval.rollout_epoch`` is at least the total clip count. If any clip exceeds ``13656`` control steps (273.12 s at 50 Hz), raise ``env.eval.max_steps_per_rollout_epoch`` as well.
-      * **BONES-SEED:** Point ``SUPERMIMIC_MOTION_PATH`` at the clip directory or the packed directory, and append the overrides below. 16,384 environments and 9 rollout epochs cover the 135,798 kept clips. Set ``env.eval.max_steps_per_rollout_epoch`` to the longest kept clip in control steps (frame count minus 1). Split those environments across four GPUs with ``{env:0-3,rollout:0-3}``.
 
-        .. code-block:: bash
+      Experimental BONES-SEED evaluates the converted ``./data/bones_g1`` directory. The command below evaluates the 80,000-update checkpoint. 16,384 environments and 9 rollout epochs cover the 135,798 clips left by the name filter:
 
-           env.eval.motion_format=bones_seed env.eval.num_clips=null \
-               env.eval.total_num_envs=16384 env.eval.rollout_epoch=9
+      .. code-block:: bash
+
+         source .venv-supermimic/bin/activate
+         export MUJOCO_GL=disabled
+         export SUPERMIMIC_MOTION_PATH=./data/bones_g1
+
+         bash evaluations/run_eval.sh supermimic_lafan1_eval \
+             runner.ckpt_path=./logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_80000/actor/model_state_dict/full_weights.pt \
+             env.eval.motion_format=bones_seed env.eval.num_clips=null \
+             env.eval.total_num_envs=16384 env.eval.rollout_epoch=9
+
+      Set ``env.eval.max_steps_per_rollout_epoch`` to the longest kept clip in control steps (frame count minus 1). For four GPUs, append ``'~cluster.component_placement' '+cluster.component_placement={env:0-3,rollout:0-3}'``. Results go to ``eval_results`` under the log directory unless ``runner.eval_export.output_dir`` is set. To reproduce the packed-library numbers, point ``SUPERMIMIC_MOTION_PATH`` at that directory.
 
       * **Select another GPU:** Override ``cluster.component_placement``, for example ``'~cluster.component_placement' '+cluster.component_placement={env:1,rollout:1}'``.
 

@@ -70,18 +70,9 @@ G1 动作数据准备
 
       加载 ``clip_*.pt``\ 时，名字撞上附录 E 排除词的片段会被丢掉，142,220 条留下 135,798 条。论文的名字过滤留下 129,667 条，完整词表没有公布。
 
-      下面这条命令在 0 号 GPU 上训练，加载通过过滤的 40 条：
+      转换结果写在 ``./data/bones_g1``。同名文件已经存在时，再次转换会跳过。启动训练见 :doc:`supermimic`，命令直接读取这个目录。
 
-      .. code-block:: bash
-
-         export MUJOCO_GL=disabled
-         export SUPERMIMIC_MOTION_PATH=./data/bones_g1
-         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
-             env.train.motion_format=bones_seed env.eval.motion_format=bones_seed
-
-      如果对这个 ``clip_*.pt``\ 目录把 ``num_clips``\ 设成 ``null``，每个 actor 和每个训练 env worker 都要在内存里放下整库：动作大约 14 GB，各身体部位的位置和速度大约 50 GB。rollout worker 不加载动作库。
-
-      80,000 次更新那次用 4 张 GPU、bf16，数据是打包目录。打包前先做名字过滤，只收留下的片段，每个字段一个数组：
+      文档中 80,000 次更新的结果用的是另一份打包目录，转换脚本不生成它。打包前只收名字过滤留下的片段。``body_kinematics/``\ 需要写权限。每个 actor 和每个训练 env worker 大约占用 14 GB 主机内存，身体部位缓存大约 50 GB 磁盘。      目录内容如下：
 
       .. list-table::
          :header-rows: 1
@@ -102,89 +93,9 @@ G1 动作数据准备
          * - ``q0.npy``、``motion_names.json``
            - 可选，默认姿态和片段名
 
-      把 ``SUPERMIMIC_MOTION_PATH``\ 指到这个目录。加载时把 ``root_ang_vel_w``\ 转回身体系。第一个 worker 把身体部位数据写到 ``body_kinematics/``，后面的 worker 映射这些文件。动作张量仍然每个 worker 各有一份。
+      把 ``SUPERMIMIC_MOTION_PATH``\ 指到该目录后，启动命令与 :doc:`supermimic` 中的 BONES-SEED 相同，只改数据路径。``root_ang_vel_w``\ 按世界系存放，加载时转回身体系。第一个 worker 把身体部位数据写入 ``body_kinematics/``，之后的 worker 映射这些文件。
 
-      .. code-block:: bash
-
-         export MUJOCO_GL=disabled
-         export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
-         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
-             env.train.motion_format=bones_seed env.eval.motion_format=bones_seed \
-             env.train.num_clips=null env.eval.num_clips=null \
-             runner.max_epochs=80000
-
-      上面这条命令仍在 0 号 GPU 上。四卡结果还要加上 :doc:`supermimic` 里的 placement，把 ``0-1`` 换成 ``0-3``。日志里的 ``kept``\ 应为 135798。
-
-      全库评测要盖住留下的 135,798 条。``env.eval.total_num_envs`` 与 ``env.eval.rollout_epoch`` 的乘积要不少于这个数量，16,384 和 9 够用，环境分到四张 GPU 上。``max_steps_per_rollout_epoch`` 取保留片段里最长的控制步数（帧数减 1）。评测命令见 :doc:`../../evaluations/guides/supermimic`。
-
-这次训练的结果
-~~~~~~~~~~~~~~
-
-名字过滤留下 135,798 条片段。用 4 卡、bf16、GenCoord 对打包后的这批片段训了 80,000 次更新，中间存了 20,000 和 80,000 两个权重，两个都做了全库评测，结果如下：
-
-.. list-table::
-   :header-rows: 1
-   :widths: 14 22 18 24 22
-
-   * - 更新次数
-     - ``normalized_return``
-     - 摔倒
-     - ``body_pos_err``\ （m）
-     - ``torso_ori_err``
-   * - 80000
-     - 0.937
-     - 421（0.310%）
-     - 0.021
-     - 0.079
-   * - 20000
-     - 0.927
-     - 830（0.611%）
-     - 0.023
-     - —
-
-80,000 的存档上，135,798 条里有 0.997 播完，平均一条 7.34 秒。
-
-训练时记下的数如下。单步跟踪奖励最高是 0.1。
-
-.. list-table::
-   :header-rows: 1
-   :widths: 16 18 20 22 24
-
-   * - 更新次数
-     - 单步奖励
-     - 摔倒比例
-     - actor 回报
-     - ``state_loss``
-   * - 20000
-     - 0.085
-     - 0.0028
-     - 13.84
-     - 0.0091
-   * - 40000
-     - 0.086
-     - 0.0032
-     - 13.91
-     - 0.0072
-   * - 80000
-     - 0.087
-     - 0.0033
-     - 14.04
-     - 0.0077
-
-同一套 GenCoord 配置下，每次更新的耗时如下。
-
-.. list-table::
-   :header-rows: 1
-   :widths: 40 60
-
-   * - GPU
-     - 秒/次更新
-   * - 1 卡
-     - 0.920
-   * - 2 卡
-     - 0.652
-   * - 4 卡
-     - 0.367
+      全库评测见 :doc:`../../evaluations/guides/supermimic`。
 
 片段文件格式
 ------------

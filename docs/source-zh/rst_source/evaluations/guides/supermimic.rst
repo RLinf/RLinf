@@ -59,12 +59,21 @@ SuperMimic 评测
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
       * **自定义或超过 40 条片段：** 设置 ``env.eval.num_clips=null``，同时保证 ``env.eval.total_num_envs * env.eval.rollout_epoch`` 不少于片段总数；如果有片段超过 ``13656`` 个控制步（50 Hz 下 273.12 秒），需同步调大 ``env.eval.max_steps_per_rollout_epoch``。
-      * **BONES-SEED：** 把 ``SUPERMIMIC_MOTION_PATH``\ 指到片段目录或打包目录，再追加下面的覆盖项。16,384 个环境、9 轮评测可以盖住留下的 135,798 条。``env.eval.max_steps_per_rollout_epoch``\ 取保留片段里最长的控制步数（帧数减 1）。这批环境分到四张 GPU 上，placement 写成 ``{env:0-3,rollout:0-3}``。
 
-        .. code-block:: bash
+      实验性 BONES-SEED 评测转换得到的 ``./data/bones_g1``。下面评测 80,000 次更新的 checkpoint，16,384 个环境、9 轮盖住过滤后留下的 135,798 条：
 
-           env.eval.motion_format=bones_seed env.eval.num_clips=null \
-               env.eval.total_num_envs=16384 env.eval.rollout_epoch=9
+      .. code-block:: bash
+
+         source .venv-supermimic/bin/activate
+         export MUJOCO_GL=disabled
+         export SUPERMIMIC_MOTION_PATH=./data/bones_g1
+
+         bash evaluations/run_eval.sh supermimic_lafan1_eval \
+             runner.ckpt_path=./logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_80000/actor/model_state_dict/full_weights.pt \
+             env.eval.motion_format=bones_seed env.eval.num_clips=null \
+             env.eval.total_num_envs=16384 env.eval.rollout_epoch=9
+
+      ``env.eval.max_steps_per_rollout_epoch``\ 取保留片段里最长的控制步数（帧数减 1）。四张 GPU 在命令末尾加上 ``'~cluster.component_placement' '+cluster.component_placement={env:0-3,rollout:0-3}'``。结果默认写到日志目录下的 ``eval_results``；打包目录上的全库评测把 ``SUPERMIMIC_MOTION_PATH``\ 改到那份目录。
 
       * **切换 GPU：** 用 ``cluster.component_placement`` 指定卡号，例如 ``'~cluster.component_placement' '+cluster.component_placement={env:1,rollout:1}'``。
 
