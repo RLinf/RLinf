@@ -98,11 +98,34 @@ def _cuda_device_uuid(device_index: int = 0) -> str:
 class VllmOmniHTTPClient:
     """HTTP + msgpack client for vLLM-Omni policy rollout and native WTE weight sync."""
 
-    def __init__(self, base_url: str, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 120.0,
+        wte_backend: str = "ipc",
+        nccl_lib_path: str | None = None,
+        device_index: int = 0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.wte_backend = wte_backend
+        self.nccl_lib_path = nccl_lib_path
+        self.device_index = device_index
         self._session = requests.Session()
         self._wte_initialized = False
+        self._nccl_sender = None
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = self._session.post(
+            f"{self.base_url}{path}",
+            json=payload,
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
+
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> dict[str, Any]:
+        return self._post("/init_weight_transfer_engine", {"init_info": init_info})
 
     def get_capabilities(self) -> dict[str, Any]:
         resp = self._session.get(f"{self.base_url}/v1/rl/capabilities", timeout=self.timeout)
@@ -138,6 +161,15 @@ class VllmOmniHTTPClient:
 
     def ensure_wte_initialized(self, packed: bool = False) -> None:
         if self._wte_initialized:
+            return
+        if self.wte_backend == "nccl":
+            from rlinf.workers.rollout.nccl_wte_sender import NcclWteSender
+            self._nccl_sender = NcclWteSender(
+                device_index=self.device_index,
+                nccl_lib_path=self.nccl_lib_path,
+            )
+            self._nccl_sender.init_group([self], packed=packed)
+            self._wte_initialized = True
             return
         resp = self._session.post(
             f"{self.base_url}/init_weight_transfer_engine",
@@ -244,7 +276,11 @@ class _VllmOmniWTEWeightTarget(torch.nn.Module):
         if not normalized:
             return
         converted = new_to_old_state_dict(normalized)
-        self.client.update_weights_ipc(converted, device_index=self.device_index)
+        if self.client.wte_backend == "nccl":
+            self.client.ensure_wte_initialized()
+            self.client._nccl_sender.broadcast_tensors(converted, [self.client])
+        else:
+            self.client.update_weights_ipc(converted, device_index=self.device_index)
         self.loaded_count += len(converted)
 
 
@@ -400,7 +436,15 @@ class VllmOmniRolloutWorker(Worker):
             )
             self._launcher.start(wait_ready=True)
 
-        self._client = VllmOmniHTTPClient(self._server_url, timeout=self._timeout)
+        wte_backend = str(self._omni_cfg.get("weight_transfer_backend", "ipc"))
+        nccl_lib_path = self._omni_cfg.get("nccl_lib_path", None)
+        self._client = VllmOmniHTTPClient(
+            self._server_url,
+            timeout=self._timeout,
+            wte_backend=wte_backend,
+            nccl_lib_path=str(nccl_lib_path) if nccl_lib_path else None,
+            device_index=self._ipc_device_index,
+        )
         caps = self._client.get_capabilities()
         if not self.only_eval:
             if not caps.get("train_trace"):
