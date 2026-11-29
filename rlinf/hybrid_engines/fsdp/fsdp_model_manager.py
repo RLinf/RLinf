@@ -520,7 +520,17 @@ class FSDPModelManager:
         """
         total_steps = optim_config.get("total_training_steps", 0)
         num_warmup_steps = int(optim_config.get("lr_warmup_steps", -1))
-        lr_scheduler = optim_config.get("lr_scheduler", "constant")
+        lr_scheduler = optim_config.get("lr_scheduler", None)
+        if lr_scheduler is None:
+            warmup_style = optim_config.get("warmup_style", None)
+            if warmup_style is not None:
+                self._logger.warning(
+                    "[FSDP] `actor.optim.warmup_style` is deprecated; use "
+                    f"`actor.optim.lr_scheduler` instead. Falling back to {warmup_style!r}."
+                )
+                lr_scheduler = warmup_style
+            else:
+                lr_scheduler = "constant"
         num_cycles = optim_config.get("num_cycles", 0.5)
         min_lr = optim_config.get("min_lr", 0.0)
         min_lr_rate = optim_config.get("min_lr_rate", None)

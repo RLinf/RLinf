@@ -87,14 +87,139 @@ class FSDPSftWorker(FSDPModelManager, Worker):
         # set the dataloader epoch and data iter offset
         self._data_epoch = 0
         self._data_iter_offset = 0
+        self._ema_decay: float | None = None
+        self._ema_params: dict[str, torch.Tensor] = {}
 
     def init_worker(self):
         self._infer_total_training_steps()
         self.setup_model_and_optimizer()
+        self._init_ema()
 
         if self.cfg.actor.get("enable_offload", False):
             self.offload_param_and_grad()
             self.offload_optimizer()
+
+    def _init_ema(self) -> None:
+        """Initialize optional exponential moving average shadow parameters."""
+        ema_decay = self.cfg.actor.optim.get("ema_decay", None)
+        if ema_decay is None:
+            return
+        decay = float(ema_decay)
+        if not (0.0 < decay < 1.0):
+            raise ValueError(
+                f"actor.optim.ema_decay must be in (0, 1) when set; got {decay}."
+            )
+        ema_device = str(self.cfg.actor.optim.get("ema_device", "auto")).lower()
+        self._ema_decay = decay
+        self._ema_params = {}
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            target_device = torch.device("cpu") if ema_device == "cpu" else param.device
+            self._ema_params[name] = param.detach().to(
+                device=target_device, dtype=torch.float32, copy=True
+            )
+        logging.info(
+            "[SFT] Enabled EMA with decay=%s (device=%s, %d parameter tensors)",
+            self._ema_decay,
+            ema_device,
+            len(self._ema_params),
+        )
+
+    @torch.no_grad()
+    def _update_ema(self) -> None:
+        if not self._ema_params or self._ema_decay is None:
+            return
+        decay = self._ema_decay
+        one_minus_decay = 1.0 - decay
+        for name, param in self.model.named_parameters():
+            ema = self._ema_params.get(name)
+            if ema is None:
+                continue
+            ema.mul_(decay).add_(
+                param.detach().to(device=ema.device, dtype=ema.dtype),
+                alpha=one_minus_decay,
+            )
+
+    def _save_ema_checkpoint(self, save_path: str) -> None:
+        if not self._ema_params:
+            return
+        ema_dir = os.path.join(save_path, "ema_checkpoint")
+        os.makedirs(ema_dir, exist_ok=True)
+        torch.save(
+            {
+                "ema_decay": self._ema_decay,
+                "ema_params": {k: v.detach().cpu() for k, v in self._ema_params.items()},
+            },
+            os.path.join(ema_dir, f"ema_rank_{self._rank}.pt"),
+        )
+        torch.distributed.barrier()
+
+        if not self._cfg.fsdp_config.get("save_full_model_weights", True):
+            return
+
+        # Swap EMA weights into the model to gather a full state dict for eval,
+        # then restore the live training weights.
+        from torch.distributed.checkpoint.state_dict import (
+            StateDictOptions,
+            get_model_state_dict,
+        )
+
+        backups: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                ema = self._ema_params.get(name)
+                if ema is None:
+                    continue
+                backups[name] = param.detach().clone()
+                param.data.copy_(ema.to(device=param.device, dtype=param.dtype))
+        try:
+            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            ema_state_dict = get_model_state_dict(model=self.model, options=opts)
+            if self._rank == 0:
+                sd_save_path = os.path.join(save_path, "model_state_dict")
+                os.makedirs(sd_save_path, exist_ok=True)
+                full_weights_path = os.path.join(sd_save_path, "full_weights.pt")
+                raw_weights_path = os.path.join(sd_save_path, "raw_full_weights.pt")
+                if os.path.exists(full_weights_path):
+                    os.replace(full_weights_path, raw_weights_path)
+                torch.save(ema_state_dict, full_weights_path)
+            torch.distributed.barrier()
+        finally:
+            with torch.no_grad():
+                for name, param in self.model.named_parameters():
+                    backup = backups.get(name)
+                    if backup is not None:
+                        param.data.copy_(backup)
+            del backups
+
+    def _load_ema_checkpoint(self, load_path: str) -> None:
+        if not self._ema_params:
+            return
+        ema_file = os.path.join(
+            load_path, "ema_checkpoint", f"ema_rank_{self._rank}.pt"
+        )
+        if not os.path.exists(ema_file):
+            logging.warning(
+                "[SFT] EMA checkpoint not found at %s; re-initializing EMA from model.",
+                ema_file,
+            )
+            self._init_ema()
+            return
+        payload = torch.load(ema_file, map_location="cpu", weights_only=False)
+        saved_ema = payload.get("ema_params", {})
+        for name, ema in self._ema_params.items():
+            if name in saved_ema:
+                ema.copy_(saved_ema[name].to(device=ema.device, dtype=ema.dtype))
+        torch.distributed.barrier()
+
+    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        super().save_checkpoint(save_path, step)
+        self._save_ema_checkpoint(save_path)
+
+    def load_checkpoint(self, load_path: str) -> None:
+        super().load_checkpoint(load_path)
+        self._load_ema_checkpoint(load_path)
 
     def _infer_total_training_steps(self) -> None:
         """Derive the scheduler horizon from an explicit null config value."""
@@ -199,6 +324,8 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             # in one step do the optimizer step
             grad_norm, lr_list = self.optimizer_step()
             self.optimizer.zero_grad(set_to_none=True)
+            if torch.isfinite(torch.as_tensor(grad_norm)):
+                self._update_ema()
 
             self.lr_scheduler.step()
             lr_value = self.optimizer.param_groups[0]["lr"]

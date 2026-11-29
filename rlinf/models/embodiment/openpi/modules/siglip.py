@@ -79,7 +79,7 @@ class MlpBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.fc1(x)
-        x = F.gelu(x, approximate="tanh" if self.pytorch_numerics else "none")
+        x = F.gelu(x, approximate="tanh")
         x = self.dropout(x)
         x = self.fc2(x)
         return x
