@@ -53,9 +53,9 @@ class _EpochAwareOpenPIDataLoader:
     def __init__(self, openpi_data_loader: Any) -> None:
         self._wrapped = openpi_data_loader
         self._data_loader = getattr(openpi_data_loader, "_data_loader", None)
-        self._torch_loader = getattr(self._data_loader, "_data_loader", None) or getattr(
-            self._data_loader, "torch_loader", None
-        )
+        self._torch_loader = getattr(
+            self._data_loader, "_data_loader", None
+        ) or getattr(self._data_loader, "torch_loader", None)
 
     @property
     def sampler(self) -> Any:

@@ -1,5 +1,5 @@
-π₀ / π₀.₅ RL
-==============
+OpenPI RL
+=========
 
 .. |huggingface| image:: /_static/svg/hf-logo.svg
    :width: 16px
@@ -10,20 +10,14 @@
    :align: center
    :width: 35%
 
-   The π₀ / π₀.₅ flow-based VLA models.
+   OpenPI π₀ / π₀.₅ flow-based VLA models.
 
 Fine-tune the **π₀** and **π₀.₅** flow-based VLA models with
 reinforcement learning (PPO / GRPO) across several simulators using RLinf. For the full
 method, see the paper
 `πRL: Online RL Fine-Tuning for Flow-Based Vision-Language-Action Models <https://arxiv.org/abs/2510.25889>`__.
 
-Use :doc:`Visual Short Memory <pi0/short_memory>` to condition OpenPI on past camera
-frames during SFT and evaluation.
-
-.. toctree::
-   :hidden:
-
-   Visual Short Memory <pi0/short_memory>
+To cold-start an SFT checkpoint first, see :doc:`OpenPI SFT <sft_openpi>`.
 
 Overview
 --------

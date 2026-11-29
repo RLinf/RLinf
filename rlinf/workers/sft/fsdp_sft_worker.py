@@ -149,7 +149,9 @@ class FSDPSftWorker(FSDPModelManager, Worker):
         torch.save(
             {
                 "ema_decay": self._ema_decay,
-                "ema_params": {k: v.detach().cpu() for k, v in self._ema_params.items()},
+                "ema_params": {
+                    k: v.detach().cpu() for k, v in self._ema_params.items()
+                },
             },
             os.path.join(ema_dir, f"ema_rank_{self._rank}.pt"),
         )

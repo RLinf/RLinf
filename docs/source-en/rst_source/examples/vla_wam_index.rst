@@ -32,7 +32,7 @@ Model recipes default to NVIDIA CUDA. AMD ROCm, Huawei Ascend CANN, Moore Thread
    * - :doc:`OpenVLA-OFT <embodied/openvla_oft>`
      - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <openvla-oft-hardware>` · Kunlunxin XPU
      - LIBERO · ManiSkill (AMD, Ascend, MUSA) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :ref:`Wan world model <wan-hardware>` (Ascend, MUSA, ROCm, Kunlunxin)
-   * - :doc:`π₀ / π₀.₅ (OpenPI) <embodied/pi0>`
+   * - :doc:`OpenPI <embodied/openpi_index>`
      - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA
      - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA)
    * - :doc:`StarVLA (QwenOFT) <embodied/starvla>`
@@ -111,13 +111,13 @@ Open a model page for the full workflow and its supported environments.
 
       Train OpenVLA-OFT on LIBERO and ManiSkill across NVIDIA CUDA, AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA.
 
-   .. grid-item-card:: π₀ / π₀.₅ (OpenPI)
+   .. grid-item-card:: OpenPI
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
-      :img-alt: OpenPI π₀ and π₀.₅ models
-      :link: embodied/pi0
+      :img-alt: OpenPI models
+      :link: embodied/openpi_index
       :link-type: doc
 
-      Fine-tune π₀ and π₀.₅ with Flow-SDE or Flow-Noise PPO across LIBERO, ManiSkill, RoboTwin, CALVIN, and MetaWorld.
+      Full-parameter SFT, online RL (Flow-SDE / Flow-Noise PPO & GRPO), and visual short-memory training for π₀ and π₀.₅ across simulators and real robots.
 
    .. grid-item-card:: π₀-FAST
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
@@ -155,7 +155,7 @@ Open a model page for the full workflow and its supported environments.
    MLP <embodied/mlp>
    MolmoAct2 (Eval Only) <embodied/molmoact2>
    OpenVLA-OFT <embodied/openvla_oft>
-   π₀ / π₀.₅ <embodied/pi0>
+   OpenPI <embodied/openpi_index>
    π₀-FAST <embodied/pi0_fast>
    Psi0 <embodied/psi0>
    StarVLA <embodied/starvla>

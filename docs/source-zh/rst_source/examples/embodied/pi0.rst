@@ -1,5 +1,5 @@
-π₀ / π₀.₅ 强化学习
-====================
+OpenPI 强化学习
+===============
 
 .. |huggingface| image:: /_static/svg/hf-logo.svg
    :width: 16px
@@ -10,16 +10,11 @@
    :align: center
    :width: 35%
 
-   π₀ / π₀.₅ 基于流匹配的 VLA 模型。
+   OpenPI π₀ / π₀.₅ 基于流匹配的 VLA 模型。
 
 使用 RLinf 在多种仿真器上对 **π₀** 与 **π₀.₅** 这两类基于流匹配的 VLA 模型做强化学习微调（PPO / GRPO）。方法细节见论文 `πRL: Online RL Fine-Tuning for Flow-Based Vision-Language-Action Models <https://arxiv.org/abs/2510.25889>`__。
 
-需要在 SFT 和评测中使用相机历史时，参阅 :doc:`视觉短期记忆 <pi0/short_memory>`。
-
-.. toctree::
-   :hidden:
-
-   视觉短期记忆 <pi0/short_memory>
+需要从零冷启动 SFT checkpoint 时，参阅 :doc:`OpenPI 监督微调 <sft_openpi>`。
 
 概览
 ----------------------------------------

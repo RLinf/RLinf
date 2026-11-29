@@ -7,171 +7,144 @@ OpenPI 监督微调
 
    OpenPI π₀ / π₀.₅ 视觉-语言-动作模型。
 
-在 RLinf 中对 π₀ / π₀.₅ 做 **全量 SFT** 或 **LoRA**。policy 统一使用 ``model_type: openpi``，即与 JAX 参考实现对齐的 PyTorch 版本。SFT 通常作为强化学习的冷启动：先模仿示范数据，再在更好的先验上继续做 RL。
+本页介绍如何在 RLinf 中使用与官方 JAX 数值对齐的原生 PyTorch 实现（``model_type: openpi``）对 π₀ / π₀.₅ 执行 **全量监督微调（SFT）**，作为真机部署或后续强化学习（RL）冷启动的起点。其他 OpenPI 场景（RL、视觉短期记忆、真机端到端与检查点转换）请见 :doc:`OpenPI 总览 <openpi_index>`。
 
-在 LIBERO-Mem 上使用视觉历史时，参阅 :doc:`OpenPI Short Memory 评测与训练 </rst_source/examples/embodied/pi0/short_memory>`；双 Franka 真机的 SFT 与部署见 :doc:`dual_franka_openpi_pytorch`。
-
-概览
+快速开始
 ----------------------------------------
 
-在 LIBERO、真机 Franka、BEHAVIOR-1K、RoboTwin 及自定义 LeRobot 数据集上对 OpenPI π₀ / π₀.₅ 做全量或 LoRA SFT。
+.. include:: _setup_common.rst
 
-.. grid:: 2 4 4 4
-   :gutter: 2
-
-   .. grid-item-card:: 模型
-      :text-align: center
-
-      π₀ · π₀.₅
-
-   .. grid-item-card:: 方法
-      :text-align: center
-
-      Full SFT · LoRA
-
-   .. grid-item-card:: 数据
-      :text-align: center
-
-      LeRobot · BEHAVIOR
-
-   .. grid-item-card:: 硬件
-      :text-align: center
-
-      1+ 节点 · GPU
-
-| **你将完成：** 安装依赖 → 准备数据与归一化统计 → ``bash examples/sft/run_vla_sft.sh <启动名>`` → 观察训练损失。
-| **前置条件：** :doc:`安装 </rst_source/start/installation>` · 对应格式的数据集与基座权重。
-
-配置一览
+1. 安装环境
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-实验配置通过 Hydra ``defaults`` 引入不含路径的模型模板，并设置任务选项。启动时直接通过 Hydra 命令行覆盖本地数据集、基座权重和归一化统计路径。
+``--model openpi`` 会同时安装官方 OpenPI 运行时（transforms 与数据管线）以及 RLinf 的原生 PyTorch 网络实现。按目标环境选择安装命令：
 
-.. list-table::
+.. tab-set::
+
+   .. tab-item:: LIBERO / 真机 / 自定义
+      :sync: openpi-sft-libero
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         source .venv/bin/activate
+
+   .. tab-item:: BEHAVIOR-1K
+      :sync: openpi-sft-behavior
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env behavior
+         source .venv/bin/activate
+
+   .. tab-item:: RoboTwin
+      :sync: openpi-sft-robotwin
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env robotwin
+         source .venv/bin/activate
+
+2. 准备 FP32 基座权重
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+官方 JAX ``pi05_base`` / ``pi0_base`` 权重以 **FP32** 存储。请使用 RLinf 转换器导出 FP32 ``model.safetensors``\ （避免提前截断为 BF16 造成起步 loss 偏移）：
+
+.. code-block:: bash
+
+   mkdir -p ./checkpoints/jax
+   gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+
+   # 转换为 RLinf OpenPI FP32 权重（π₀ 模型需追加 --no-pi05）
+   python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+     --input-model ./checkpoints/jax/pi05_base \
+     --input-norm-stats ./assets/pi05_libero/libero/norm_stats.json \
+     --output-model ./pi05_base_openpi \
+     --output-norm-stats ./pi05_base_openpi/physical-intelligence/libero/norm_stats.json \
+     --action-dim 32 \
+     --action-horizon 10 \
+     --max-token-len 200
+
+- 按具体任务调整 ``--action-horizon``\ （LIBERO π₀.₅ / ManiSkill 为 10，双臂 Franka 为 20，BEHAVIOR 为 32，RoboTwin / LIBERO π₀ 为 50）。
+- 若已有官方 OpenPI PyTorch 权重（键名为 ``paligemma_with_expert.*``），RLinf 加载时可自动在内存中映射，也可通过 ``--mode openpi_pytorch_to_openpi`` 预先转换；但仍建议优先从官方 JAX 权重直接导出 FP32 版本。
+
+3. 准备数据集与归一化统计
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **LeRobot 格式版本**：当前 ``openpi`` 依赖 ``lerobot==0.1.0``，本地数据集目录需为 **LeRobot v2.0 / v2.1** 格式（直接包含 ``meta/info.json``、JSONL 元数据与 ``data/`` 目录）；LeRobot v3.0（Parquet 元数据）无法直接加载。
+- **计算归一化统计**：使用与训练完全一致的 ``--config-name`` 计算 ``norm_stats.json``\ （默认写入 ``./assets/<config_name>/<repo_id>/norm_stats.json``）：
+
+.. code-block:: bash
+
+   python toolkits/lerobot/calculate_norm_stats.py \
+     --config-name pi05_libero \
+     --repo-id ./libero-data
+
+.. warning::
+
+   ``--config-name`` **必须与训练配置一致，切勿混用 π₀ 与 π₀.₅ 的统计文件**。例如 ``pi0_libero`` 开启了增量动作变换（``extra_delta_transform=True``），而 ``pi05_libero`` 关闭了该项，混用会导致动作归一化严重偏移。
+
+4. 启动训练
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+各任务预设配置位于 ``examples/sft/config/``，启动时通过 Hydra CLI 覆盖本地路径即可：
+
+.. list-table:: 预设配置一览
    :header-rows: 1
-   :widths: 18 38 22 22
+   :widths: 22 40 16 22
 
    * - 任务
      - 实验配置（``examples/sft/config/``）
      - 模型模板
-     - 启动名
+     - ``config_name``
+   * - LIBERO π₀.₅（推荐）
+     - ``libero_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_libero``
    * - LIBERO π₀
      - ``libero_sft_openpi.yaml``
      - ``model/pi0``
-     - ``libero_sft_openpi``
-   * - 真机 Franka bin-relocation
-     - ``realworld_bin_relocation_sft_openpi.yaml``
-     - ``model/pi0``
-     - ``realworld_bin_relocation_sft_openpi``
-   * - 自定义 LeRobot
-     - ``custom_sft_openpi.yaml``
-     - ``model/pi0``
-     - ``custom_sft_openpi``
+     - ``pi0_libero``
    * - BEHAVIOR-1K π₀.₅
      - ``behavior_sft_openpi_pi05.yaml``
      - ``model/pi0_5``
-     - ``behavior_sft_openpi_pi05``
-   * - RoboTwin adjust_bottle π₀
+     - ``pi05_behavior``
+   * - RoboTwin π₀
      - ``robotwin_adjust_bottle_sft_openpi.yaml``
      - ``model/pi0``
-     - ``robotwin_adjust_bottle_sft_openpi``
-
-安装与运行
-----------
-
-.. include:: _setup_common.rst
-
-``--model openpi`` 会安装官方 OpenPI 运行环境（transforms 与数据管线），训练网络使用 RLinf 的 ``openpi`` 实现。
+     - ``pi0_aloha_robotwin``
+   * - 真机 Franka π₀
+     - ``realworld_bin_relocation_sft_openpi.yaml``
+     - ``model/pi0``
+     - ``pi0_realworld``
+   * - 自定义 LeRobot
+     - ``custom_sft_openpi.yaml``
+     - ``model/pi0`` / ``pi0_5``
+     - ``pi0_custom``
 
 .. tab-set::
 
-   .. tab-item:: LIBERO 与真机 Franka
-      :sync: libero-franka
-
-      **1. 安装环境**
+   .. tab-item:: LIBERO (π₀.₅ / π₀)
+      :sync: libero
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         # π₀.₅（默认开启 FP32 master weights、openpi_cosine 与 EMA=0.999）
+         bash examples/sft/run_vla_sft.sh libero_sft_openpi_pi05 \
+           data.train_data_paths=./libero-data \
+           actor.model.model_path=./pi05_base_openpi \
+           actor.model.openpi_data.norm_stats_path=./assets/pi05_libero/libero-data/norm_stats.json
 
-      **2. 准备数据**
-
-      新采集的真机 Franka 数据集需先计算 ``norm_stats.json``\ （见下文“新 LeRobot 数据集的归一化统计”）。
-
-      **3. 启动训练**
-
-      在仓库根目录通过 Hydra CLI 覆盖数据集与基座权重路径启动训练（日志和 checkpoint 写入 ``runner.logger.log_path``，每 ``runner.save_interval`` 步保存到 ``.../checkpoints/global_step_<N>/``）：
-
-      .. code-block:: bash
-
-         # LIBERO
+         # π₀
          bash examples/sft/run_vla_sft.sh libero_sft_openpi \
            data.train_data_paths=./libero-data \
            actor.model.model_path=./pi0_base_openpi
 
-         # 真机 Franka
-         bash examples/sft/run_vla_sft.sh realworld_bin_relocation_sft_openpi \
-           data.train_data_paths=./realworld-franka-bin-relocation \
-           actor.model.model_path=./pi0_base_openpi \
-           +actor.model.openpi_data.norm_stats_path=./assets/pi0_realworld/realworld_franka_bin_relocation/norm_stats.json
-
-      .. dropdown:: 进阶配置（可选）
-
-         可选的 placement、LoRA 和 OpenPI 覆写（各实验 YAML 已有默认值）：
-
-         .. code-block:: yaml
-
-            cluster:
-              num_nodes: 1
-              component_placement:
-                actor,env,rollout: 0-0
-
-            actor:
-              model:
-                num_action_chunks: 4          # 环境执行长度，非网络 horizon
-                is_lora: False                # LoRA 时改为 True，并设 lora_rank
-                openpi:
-                  task: sft
-                  embed_dtype: bf16
-                  config_name: "pi0_libero"   # 真机改为 pi0_realworld
-
-   .. tab-item:: BEHAVIOR-1K
+   .. tab-item:: BEHAVIOR-1K (π₀.₅)
       :sync: behavior
-
-      **1. 安装环境**
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior && source .venv/bin/activate
-
-      **2. 下载并转换基座权重**
-
-      从 ``gs://openpi-assets/checkpoints/pi05_base`` 下载 π₀.₅ JAX 基座，并转换为 RLinf OpenPI 格式（以 BEHAVIOR 的 32-step horizon 为例；需提前准备好任务的 ``norm_stats.json``，转换器默认处理 π₀.₅，不要加 ``--no-pi05``）：
-
-      .. code-block:: bash
-
-         mkdir -p ./checkpoints/jax
-         gcloud storage cp --recursive \
-           gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
-
-         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
-           --input-model ./checkpoints/jax/pi05_base \
-           --input-norm-stats ./assets/behavior-1k/2025-challenge-demos/norm_stats.json \
-           --output-model ./pi05_base_openpi \
-           --output-norm-stats ./pi05_base_openpi/task/norm_stats.json \
-           --action-dim 32 \
-           --action-horizon 32 \
-           --max-token-len 200
-
-      确认 ``./pi05_base_openpi`` 包含 ``model.safetensors`` 和 ``config.json``。
-
-      其他 π₀.₅ SFT 配置按各自 horizon 调整 ``--action-horizon``\ （ManiSkill RLT 为 10，Franka RLT 与 dual-Franka 为 20）。官方 OpenPI PyTorch 格式（键名为 ``paligemma_with_expert.*``）即使包含 ``model.safetensors``，仍需使用 ``--mode openpi_pytorch_to_openpi`` 转换。
-
-      **3. 启动训练**
-
-      通过 Hydra CLI 覆盖数据集、转换后的基座权重与归一化统计路径：
 
       .. code-block:: bash
 
@@ -181,114 +154,28 @@ OpenPI 监督微调
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path=./assets/behavior-1k/2025-challenge-demos/norm_stats.json
 
-      .. dropdown:: 进阶配置（可选）
+      - ``data.use_skill: false`` 使用主任务文本；``true`` 按时间窗口从 ``data.task_subtasks`` 取逐帧技能文本（数据集折叠后的 orchestrator 不能作标签）。
 
-         仓库自带配置已引入 ``model/pi0_5`` 与 ``hybrid_engines/openpi_fsdp``，并设置好 BEHAVIOR 流式加载项：
-
-         .. code-block:: yaml
-
-            data:
-              repo_id: "behavior-1k/2025-challenge-demos"
-              modalities: ["rgb"]
-              num_workers: 8
-              tasks: ["turning_on_radio"]
-              use_skill: false
-              task_subtasks:
-                turning_on_radio:
-                  - "move to radio"
-                  - "pick up radio from coffee table"
-                  - "press radio"
-                  - "place radio on coffee table"
-
-            actor:
-              model:
-                openpi:
-                  task: sft
-                  embed_dtype: bf16
-
-         - ``use_skill: false`` 用主任务文本；``true`` 按窗口从 ``task_subtasks`` 取逐帧技能文本（数据集里折叠后的 orchestrator 不能作为标签）。
-
-         - ``fine_grained_level`` 与 ``tolerance_s`` 控制流式时间对齐。
-
-   .. tab-item:: RoboTwin
+   .. tab-item:: RoboTwin (π₀)
       :sync: robotwin
 
-      **1. 安装环境**
+      先下载预处理数据 `adjust_bottle <https://huggingface.co/datasets/RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data>`_（可选参考权重 `RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle <https://huggingface.co/RLinf/RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle>`_）：
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
-
-      **2. 下载数据与参考权重**
-
-      下载处理好的 `adjust_bottle <https://huggingface.co/datasets/RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data>`_ 数据集（以及可选的参考 SFT 权重 `RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle <https://huggingface.co/RLinf/RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle>`_）：
-
-      .. code-block:: bash
-
-         hf download RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data --repo-type dataset --local-dir ./robotwin-adjust-bottle-data
-         hf download RLinf/RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle
-
-      **3. 启动训练**
-
-      通过 Hydra CLI 覆盖数据集与基座权重路径（``norm_stats_path`` 自动按 ``actor.model.model_path`` 解析）：
-
-      .. code-block:: bash
+         hf download RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data \
+           --repo-type dataset --local-dir ./robotwin-adjust-bottle-data
 
          bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi \
            data.train_data_paths=./robotwin-adjust-bottle-data \
-           actor.model.model_path=./pi0_base_pytorch_new
+           actor.model.model_path=./pi0_base_openpi
 
-      .. dropdown:: 进阶配置（可选）
-
-         使用 14 维 ALOHA 动作与 3 路图像（进模型前按 OpenPI 规则补零至 32 维）。切换任务时修改 ``norm_stats_path`` 中的任务名：
-
-         .. code-block:: yaml
-
-            data:
-              num_workers: 4
-
-            actor:
-              model:
-                num_action_chunks: 50
-                action_dim: 14
-                openpi:
-                  task: sft
-                  embed_dtype: bf16
-                  config_name: "pi0_aloha_robotwin"
-                  num_images_in_input: 3
-                openpi_data:
-                  norm_stats_path: ${actor.model.model_path}/physical-intelligence/robotwin/adjust_bottle/norm_stats.json
+      切换任务时修改配置中 ``actor.model.openpi_data.norm_stats_path`` 对应的任务子目录即可。
 
    .. tab-item:: 自定义 LeRobot 数据集
       :sync: custom-lerobot
 
-      **1. 安装环境**
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
-
-      **2. 准备数据集与 dataconfig**
-
-      将 LeRobot 数据集目录（直接包含 ``meta/info.json`` 和 ``data/``）放到训练机，数据需包含相机图像、状态、动作与任务文本（``task`` 或 ``prompt``）。
-
-      ``examples/sft/config/custom_sft_openpi.yaml`` 默认使用 ``actor.model.openpi.config_name: "pi0_custom"``。按你的相机键名、状态与动作维度以及增量或绝对动作格式调整该 dataconfig，或在 OpenPI dataconfig 注册表中新增条目。
-
-      用与训练一致的 ``--config-name`` 计算 ``norm_stats.json``：
-
-      .. code-block:: bash
-
-         python toolkits/lerobot/calculate_norm_stats.py \
-           --config-name pi0_custom \
-           --repo-id ./custom-lerobot-data
-
-      该命令会在 ``./assets/pi0_custom/custom-lerobot-data/norm_stats.json`` 生成统计文件。
-
-      **3. 启动训练**
-
-      通过 Hydra CLI 覆盖数据集、基座权重和归一化统计路径：
+      按你的相机键名、状态/动作维度与增量/绝对动作约定修改或注册 ``dataconfig``\ （默认 ``pi0_custom``），先用第 3 步计算 ``norm_stats.json``，再启动训练：
 
       .. code-block:: bash
 
@@ -297,49 +184,39 @@ OpenPI 监督微调
            actor.model.model_path=./pi0_base_openpi \
            +actor.model.openpi_data.norm_stats_path=./assets/pi0_custom/custom-lerobot-data/norm_stats.json
 
-      .. dropdown:: 进阶配置（可选）
+      训练 π₀.₅ 时可复制 ``examples/sft/config/libero_sft_openpi_pi05.yaml`` 作为起点，替换 ``config_name``、``action_dim``、``num_action_chunks`` 与 ``discrete_state_input``。
 
-         ``examples/sft/config/custom_sft_openpi.yaml`` 中的核心路径配置：
+JAX 对齐与收敛关键配置
+----------------------------------------
 
-         .. code-block:: yaml
+若新建或修改自己的 SFT 配置（尤其是真机精细操作任务），请务必核对以下 5 项，以保证与官方 OpenPI JAX 收敛曲线和评测成功率严格对齐：
 
-            data:
-              train_data_paths: ./custom-lerobot-data
+.. important::
 
-            actor:
-              model:
-                model_path: ./pi0_base_openpi
-                num_action_chunks: 4
-                openpi:
-                  task: sft
-                  config_name: "pi0_custom"
-                openpi_data:
-                  norm_stats_path: ./assets/pi0_custom/custom-lerobot-data/norm_stats.json
+   **1. 必须启用 FP32 Master Weights + openpi_fsdp（最关键）**
 
-.. dropdown:: 通用约定（精度、FSDP 与 action horizon）
+   - 正确写法：``actor.model.precision: fp32`` + ``actor.model.openpi.embed_dtype: bf16`` + 引入 ``hybrid_engines/openpi_fsdp@actor.fsdp_config``\ （并配 ``mixed_precision: {param_dtype: bf16, reduce_dtype: fp32, buffer_dtype: fp32}``）。
+   - **切勿使用** ``precision: null`` / ``bf16`` **搭配普通** ``hybrid_engines/fsdp``：这会将主干权重原地存为 BF16 并直接做 BF16 AdamW 更新。在 ``2.5e-5 ~ 5e-5`` 的小学习率下，近一半的参数更新量会因 BF16 尾数舍入归零，导致 loss 早期分离、余弦衰减后期停滞、真机精细操作成功率大幅下滑。
+   - 显存紧张时优先使用 ``sharding_strategy: full_shard`` + ``gradient_checkpointing: true``\ （``use_reentrant: false``），**不要**\ 通过把 ``precision`` 降为 ``bf16`` 来省显存。
 
-   .. list-table::
-      :header-rows: 1
-      :widths: 26 74
+2. **开启 EMA（提升推理与真机评测成功率）**
 
-      * - 项目
-        - 约定
-      * - 任务模式
-        - 训练时设 ``openpi.task: sft``，评测配置设 ``eval``。
-      * - 动作 chunk 与网络 horizon
-        - ``num_action_chunks`` 控制环境单次执行步数；``openpi.action_horizon`` 控制网络预测长度（``pi05_behavior`` 为 **32**，``pi0_aloha_robotwin`` 与 ``pi0_libero`` 为 **50**，``pi0_realworld`` 为 **10**）。
-      * - 数据窗口长度
-        - 标准 LeRobot SFT 按 dataconfig 的 horizon 切分数据窗口；BEHAVIOR 与双臂 Franka 流式加载器按 ``num_action_chunks`` 切分，这两份配置需将其设为与网络 horizon 一致。
-      * - 主权重与激活精度
-        - 设 ``actor.model.precision: fp32`` 保持主权重与优化器更新为 FP32，设 ``actor.model.openpi.embed_dtype: bf16`` 让主干激活使用 BF16。省略 ``embed_dtype`` 时跟随 ``model.precision``\ （``precision: null`` 对应 BF16）。
-      * - 混合精度（FSDP1）
-        - 使用 ``hybrid_engines/openpi_fsdp`` 可在主干 BF16 计算时，保留 projection、RMSNorm、视觉 embedding 与 RLT Stage 1 权重为 FP32。
-      * - 分片策略
-        - OpenPI 支持 ``no_shard``、``shard_grad_op`` 和 ``full_shard``，且需开启 ``use_orig_params: true``。
-      * - 激活显存与学习率
-        - 开启 ``gradient_checkpointing: true`` 与 ``gradient_checkpointing_use_reentrant: false`` 可降低激活显存。BEHAVIOR 与 RoboTwin 使用 ``openpi_cosine`` 学习率调度。
-      * - Tokenizer
-        - 自动从基座模型加载。
+   - Flow Matching 策略对权重抖动敏感，建议对齐官方开启 ``actor.optim.ema_decay: 0.99``\ （1k–10k step）或 ``0.999``\ （10k–30k step，对齐官方 ``pi05_libero``）。
+   - EMA 不改变训练前向/反向过程，单步开销可忽略；保存 checkpoint 时会自动将 EMA 权重导出为 ``actor/model_state_dict/full_weights.pt``\ （原始训练权重同步备份为 ``raw_full_weights.pt``），评测直接加载即自动生效。单卡显存紧张可加 ``actor.optim.ema_device: cpu``。
+
+3. **使用 OpenPI 余弦学习率调度**
+
+   - 设置 ``lr_scheduler: "openpi_cosine"``，与官方 JAX 的线性预热（从 ``peak_lr / (warmup + 1)`` 起步）+ 余弦衰减公式完全一致；旧字段 ``warmup_style`` 已弃用。
+
+4. **区分动作 chunk 与网络预测步长**
+
+   - ``openpi.action_horizon`` 是网络预测长度（默认自动读取 ``config_name`` 对应的官方配置）；``num_action_chunks`` 是环境每次执行的步长。BEHAVIOR 与双臂 Franka 流式加载器按 ``num_action_chunks`` 切分窗口，这两类任务需保持两者相等。
+
+5. **自定义 π₀.₅ 离散状态输入注意事项**
+
+   - 开启 ``discrete_state_input: true`` 时，自定义 ``Inputs`` transform **不要**\ 在归一化与分词之前把状态向量补零 pad 到 32 维（应由后续 ``PadStatesAndActions`` 在分词之后补零），否则补零维度会被离散化拼进文本 prompt，污染输入。
+
+.. dropdown:: 推荐最小配置模板（与官方 JAX 对齐）
 
    .. code-block:: yaml
 
@@ -354,17 +231,46 @@ OpenPI 监督微调
           openpi:
             task: sft
             embed_dtype: bf16
+            config_name: "pi05_libero"
+        optim:
+          lr: 5.0e-5
+          adam_beta1: 0.9
+          adam_beta2: 0.95
+          adam_eps: 1.0e-8
+          weight_decay: 1.0e-10
+          clip_grad: 1.0
+          lr_scheduler: "openpi_cosine"
+          lr_warmup_steps: 10000
+          total_training_steps: 1000000
+          min_lr: 5.0e-5
+          ema_decay: 0.999
         fsdp_config:
-          sharding_strategy: no_shard
+          strategy: "fsdp"
+          sharding_strategy: "full_shard"      # 或 no_shard / shard_grad_op
           use_orig_params: true
+          gradient_checkpointing: true
+          gradient_checkpointing_use_reentrant: false
           mixed_precision:
             param_dtype: bf16
             reduce_dtype: fp32
             buffer_dtype: fp32
 
-.. dropdown:: 支持的数据集与自定义 LeRobot 配置
+评测与监控
+----------------------------------------
 
-   用 ``actor.model.openpi.config_name`` 选择数据格式：
+- **监控训练**：运行 ``tensorboard --logdir ./logs --port 6006`` 观察 ``train/loss``、``train/grad_norm`` 与 ``train/learning_rate``\ （指标定义见 :doc:`训练指标 <../../reference/metrics>`）。
+- **直接评测 SFT Checkpoint**：``openpi`` 评测可直接加载 ``.../checkpoints/global_step_<N>``\ （自动读取其中的 ``full_weights.pt``，开启 EMA 时即为 EMA 权重），无需先转为 ``model.safetensors``。
+- **保持评测参数一致**：设置 ``openpi.task: eval``，保持 ``config_name`` 与 ``num_action_chunks`` 与训练一致，并 **显式传入训练时的** ``norm_stats_path``：
+
+.. code-block:: bash
+
+   bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
+     rollout.model.model_path=./logs/checkpoints/global_step_30000 \
+     rollout.model.openpi_data.norm_stats_path=./pi0_base_openpi/physical-intelligence/robotwin/adjust_bottle/norm_stats.json
+
+如需导出独立部署目录（含 ``model.safetensors``、``config.json`` 与 ``norm_stats.json``），可使用检查点转换器的 ``sft_to_openpi`` 模式（见 :doc:`检查点转换 <../../guides/convertor>`）。
+
+.. dropdown:: 附录：内置 ``config_name`` 注册表
 
    .. list-table::
       :header-rows: 1
@@ -378,6 +284,8 @@ OpenPI 监督微调
         - 真机 Franka
       * - ``pi05_yam_joint``
         - 真机双臂 YAM
+      * - ``pi05_so101_joint``
+        - 真机 SO-101
       * - ``pi0_aloha_robotwin``
         - RoboTwin（ALOHA）
       * - ``pi05_behavior``
@@ -392,54 +300,3 @@ OpenPI 监督微调
         - DexJoCo WaterPlant
       * - ``pi0_custom``
         - 自定义 LeRobot
-
-   **自定义 LeRobot 数据集：** 在 ``examples/sft/config/custom_sft_openpi.yaml`` 中设置 ``actor.model.openpi.config_name: "pi0_custom"``，在 OpenPI dataconfig 注册表中注册 ``pi0_custom``，并按实际观测字段和动作空间调整自定义数据配置类。
-
-.. dropdown:: 新 LeRobot 数据集的归一化统计
-
-   新采集的 LeRobot 数据需在 SFT 前计算 ``state`` 和 ``actions`` 的 ``norm_stats``，真机数据尤其需要：
-
-   .. code-block:: bash
-
-      # 本地数据集目录（含 meta/info.json）：
-      python toolkits/lerobot/calculate_norm_stats.py \
-          --config-name pi0_realworld \
-          --repo-id ./realworld_franka_bin_relocation
-
-      # 或 Hugging Face repo id（默认缓存在 ~/.cache/huggingface/lerobot）：
-      python toolkits/lerobot/calculate_norm_stats.py \
-          --config-name pi0_realworld \
-          --repo-id realworld_franka_bin_relocation
-
-   - **输入与缓存**：``--repo-id`` 支持本地路径或 LeRobot HF repo id，可用 ``HF_LEROBOT_HOME`` 修改缓存目录。
-
-   - **配置一致**：``--config-name`` 必须与训练使用的 dataconfig 一致。
-
-   - **输出位置**：脚本默认写出到 ``./assets/<config_name>/<repo_id>/norm_stats.json``。
-
-   - **显式传入统计路径**：训练和评测不会自动从 SFT 的 ``full_weights.pt`` 目录寻找统计文件，需显式传入 ``openpi_data.norm_stats_path``\ （省略时会回退到 ``{assets_dir}/{asset_id}/norm_stats.json`` 并打印警告）。
-
-   - **RoboTwin 与 BEHAVIOR**：RoboTwin 将统计固定在基础权重旁的 ``physical-intelligence/robotwin/<task>/norm_stats.json``；BEHAVIOR 不使用该脚本，直接用 ``actor.model.openpi_data.norm_stats_path`` 指向已有统计文件。
-
-   - **训练稳定性**：若标准差过小或 q99–q01 范围过窄，适当放宽通常更稳，尤其是 SFT 后继续做在线 RL 时。
-
-.. dropdown:: 评测 SFT 检查点
-
-   ``openpi`` 评测可直接加载 ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``\ （或 ``global_step_<N>`` 目录），无需先转成 ``model.safetensors``。
-
-   - 评测配置保持 ``openpi.task: eval``，并让 ``config_name`` 与 ``num_action_chunks`` 同训练一致。
-
-   - 显式将 ``openpi_data.norm_stats_path`` 指回训练统计文件：
-
-   .. code-block:: bash
-
-      bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
-        rollout.model.model_path=./logs/checkpoints/global_step_30000 \
-        rollout.model.openpi_data.norm_stats_path=./pi0_base_pytorch_new/physical-intelligence/robotwin/adjust_bottle/norm_stats.json
-
-   详细评测步骤见 :doc:`BEHAVIOR-1K 评测 <../../evaluations/guides/behavior>` 和 :doc:`RoboTwin 评测 <../../evaluations/guides/robotwin>`。如需导出独立目录（``model.safetensors``、``config.json`` 与 ``norm_stats.json``），使用 OpenPI 检查点转换器的 ``sft_to_openpi`` 模式（见 :doc:`检查点转换 <../../guides/convertor>`）。
-
-可视化与结果
-----------------------------------------
-
-运行 ``tensorboard --logdir ./logs --port 6006`` 观察 **训练损失** 变化。完整指标定义与日志后端见 :doc:`训练指标 <../../reference/metrics>`。
