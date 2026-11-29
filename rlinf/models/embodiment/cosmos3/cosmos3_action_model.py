@@ -88,17 +88,32 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         return next(self.omni.parameters()).device
 
     def _compute_device(self) -> torch.device:
+        from rlinf.scheduler import Worker
+
         device = getattr(self.omni, "tensor_kwargs", {}).get("device")
         if isinstance(device, torch.device):
+            if (
+                device.type == Worker.torch_device_type
+                and device.index is None
+                and Worker.torch_platform.is_available()
+            ):
+                return torch.device(
+                    Worker.torch_device_type, Worker.torch_platform.current_device()
+                )
             return device
         if isinstance(device, int) and not isinstance(device, bool):
-            return torch.device(device)
+            return torch.device(Worker.torch_device_type, device)
         if device is not None:
             device_str = str(device)
             if device_str.isdigit():
-                return torch.device(int(device_str))
-            if device_str == "cuda" and torch.cuda.is_available():
-                return torch.device("cuda", torch.cuda.current_device())
+                return torch.device(Worker.torch_device_type, int(device_str))
+            if (
+                device_str == Worker.torch_device_type
+                and Worker.torch_platform.is_available()
+            ):
+                return torch.device(
+                    Worker.torch_device_type, Worker.torch_platform.current_device()
+                )
             return torch.device(device_str)
         return self.device
 

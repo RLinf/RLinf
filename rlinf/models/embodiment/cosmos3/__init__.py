@@ -170,7 +170,7 @@ def _guard_flash_attn_namespace() -> None:
     if hasattr(flash_attn, "__version__"):
         return
     try:
-        importlib.metadata.version("flash_attn")
+        flash_attn.__version__ = importlib.metadata.version("flash_attn")
     except importlib.metadata.PackageNotFoundError:
         flash_attn.__version__ = "0.0.0"
 

@@ -222,7 +222,9 @@ class MultiStepRolloutWorker(Worker):
 
         prepare_for_inference = getattr(self.hf_model, "prepare_for_inference", None)
         if callable(prepare_for_inference):
-            prepare_for_inference(self.device)
+            prepare_for_inference(
+                torch.device(f"{self.torch_device_type}:{self.device}")
+            )
 
         self.prefix_runtime = PrefixRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"

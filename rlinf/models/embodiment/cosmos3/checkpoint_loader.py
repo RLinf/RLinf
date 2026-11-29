@@ -24,27 +24,51 @@ import torch.distributed.checkpoint as dcp
 from torch import nn
 
 
-def native_checkpoint_covers_language_model(
-    model: nn.Module, model_path: str, keys_to_skip_loading: list[str]
-) -> bool:
-    """Whether a local DCP replaces every persistent language-model tensor."""
+def _resolve_local_dcp_dir(model_path: str) -> Path | None:
     checkpoint_path = Path(model_path).expanduser()
     if (checkpoint_path / "model").is_dir():
         checkpoint_path /= "model"
     if not (checkpoint_path / ".metadata").is_file():
+        return None
+    return checkpoint_path
+
+
+def _dcp_covers_module(
+    model_path: str,
+    prefix: str,
+    module: nn.Module,
+    keys_to_skip_loading: list[str],
+) -> bool:
+    """Whether a local DCP replaces every persistent tensor under prefix."""
+    dcp_dir = _resolve_local_dcp_dir(model_path)
+    if dcp_dir is None:
         return False
-    metadata = dcp.FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata
+    metadata = dcp.FileSystemReader(dcp_dir).read_metadata().state_dict_metadata
     from rlinf.models.embodiment.cosmos3.weight_mapping import strip_wrapper_prefixes
 
-    state = model.net.language_model.state_dict()
-    for name, tensor in state.items():
-        name = f"net.language_model.{strip_wrapper_prefixes(name)}"
-        if any(key in name for key in keys_to_skip_loading):
+    skips = [key for key in keys_to_skip_loading if key]
+    state = module.state_dict()
+    for param_name, tensor in state.items():
+        key = f"{prefix}.{strip_wrapper_prefixes(param_name)}"
+        if any(skip in key for skip in skips):
             return False
-        entry = metadata.get(name)
-        if entry is None or tuple(entry.size) != tuple(tensor.shape):
+        entry = metadata.get(key)
+        entry_size = getattr(entry, "size", None)
+        if entry_size is None or tuple(entry_size) != tuple(tensor.shape):
             return False
     return bool(state)
+
+
+def native_checkpoint_covers_language_model(
+    model: nn.Module, model_path: str, keys_to_skip_loading: list[str]
+) -> bool:
+    """Whether a local DCP replaces every persistent language-model tensor."""
+    return _dcp_covers_module(
+        model_path,
+        "net.language_model",
+        model.net.language_model,
+        keys_to_skip_loading,
+    )
 
 
 def load_pretrained_checkpoint(
@@ -164,10 +188,11 @@ def _load_native_checkpoint(
         )
         return False
 
+    expanded_path = os.path.expanduser(model_path)
     dcp_dir = (
-        os.path.join(model_path, "model")
-        if os.path.isdir(os.path.join(model_path, "model"))
-        else model_path
+        os.path.join(expanded_path, "model")
+        if os.path.isdir(os.path.join(expanded_path, "model"))
+        else expanded_path
     )
     _load_model(
         model,
@@ -178,10 +203,4 @@ def _load_native_checkpoint(
     net_ema = getattr(model, "net_ema", None)
     if net_ema is None:
         return True
-    skips = [key for key in keys_to_skip_loading if key]
-    ema_skipped = any(
-        skip in f"net_ema.{param_name}"
-        for param_name in net_ema.state_dict()
-        for skip in skips
-    )
-    return not ema_skipped
+    return _dcp_covers_module(dcp_dir, "net_ema", net_ema, keys_to_skip_loading)
