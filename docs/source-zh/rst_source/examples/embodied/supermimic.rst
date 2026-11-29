@@ -425,7 +425,7 @@ SuperMimic 算法原理
      - 14.04
      - 0.0077
 
-同一套 GenCoord 配置下每次更新的耗时如下。精度是 bf16。环境数、世界模型批次和想象 rollout 数用配方里的全局总量，多卡时自动均分。
+同一套 GenCoord 配置下，在 NVIDIA A800 上每次更新的耗时如下。精度是 bf16。环境数、世界模型批次和想象 rollout 数用配方里的全局总量，多卡时自动均分。
 
 .. list-table::
    :header-rows: 1
