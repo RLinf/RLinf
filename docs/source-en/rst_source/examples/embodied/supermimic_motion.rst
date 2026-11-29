@@ -137,6 +137,21 @@ Numbers recorded during training. The per-step tracking reward tops out at 0.1.
      - 14.04
      - 0.0077
 
+Seconds per update on the same GenCoord setup:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - GPUs
+     - s/update
+   * - 1
+     - 0.920
+   * - 2
+     - 0.652
+   * - 4
+     - 0.367
+
 Clip File Format
 ----------------
 
