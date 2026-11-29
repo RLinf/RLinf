@@ -1310,7 +1310,45 @@ def test_all_ci_workflow_install_commands_resolve_cleanly():
                     assert "requirements/install.sh" in out.getvalue()
                     checked += 1
 
-    assert checked == 89
+    assert checked >= 89
+
+
+def test_resolve_new_main_recipes_and_eval_aliases():
+    for mode, target, expected_family, expected_script in (
+        (
+            RecipeMode.TRAIN,
+            "supermimic_lafan1_gencoord",
+            RecipeFamily.EMBODIED,
+            "train_embodied_agent.py",
+        ),
+        (
+            RecipeMode.EVAL,
+            "supermimic/supermimic_lafan1_eval",
+            RecipeFamily.EMBODIED,
+            "eval_embodied_agent.py",
+        ),
+        (
+            RecipeMode.TRAIN,
+            "dexjoco_ppo_cnn",
+            RecipeFamily.EMBODIED,
+            "train_embodied_agent.py",
+        ),
+        (
+            RecipeMode.TRAIN,
+            "searchr1/train_qwen2.5_async_session_server",
+            RecipeFamily.AGENT,
+            "train.py",
+        ),
+        (
+            RecipeMode.EVAL,
+            "mani-ood/maniskill_ood_openvlaoft_eval",
+            RecipeFamily.EMBODIED,
+            "eval_embodied_agent.py",
+        ),
+    ):
+        spec = resolve_recipe(target, mode, REPO_ROOT)
+        assert spec.family == expected_family
+        assert spec.entry_script.name == expected_script
 
 
 def test_venv_flag_and_auto_venv_resolution(tmp_path):

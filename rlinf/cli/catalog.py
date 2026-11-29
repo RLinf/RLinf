@@ -119,6 +119,11 @@ _AGENT_SUBGROUP_ALIASES: dict[str, str] = {
     "calc_x": "calc_x",
 }
 
+_SUBGROUP_ALIASES: dict[str, str] = {
+    **_AGENT_SUBGROUP_ALIASES,
+    "mani-ood": "maniskill",
+}
+
 
 def find_repo_root(start: Path | None = None) -> Path:
     """Locate the RLinf checkout root containing ``examples/`` and ``rlinf/``.
@@ -753,7 +758,7 @@ def resolve_recipe_any_mode(
     if "/" in normalized:
         lookup_subgroup, lookup_name = normalized.split("/", 1)
     if lookup_subgroup is not None:
-        lookup_subgroup = _AGENT_SUBGROUP_ALIASES.get(
+        lookup_subgroup = _SUBGROUP_ALIASES.get(
             lookup_subgroup.lower(), lookup_subgroup
         )
 
@@ -1068,7 +1073,7 @@ def resolve_recipe(
     if "/" in normalized:
         lookup_subgroup, lookup_name = normalized.split("/", 1)
     if lookup_subgroup is not None:
-        lookup_subgroup = _AGENT_SUBGROUP_ALIASES.get(
+        lookup_subgroup = _SUBGROUP_ALIASES.get(
             lookup_subgroup.lower(), lookup_subgroup
         )
 
