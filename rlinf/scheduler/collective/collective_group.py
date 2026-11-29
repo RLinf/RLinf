@@ -2378,7 +2378,15 @@ class CollectiveGroup:
             cpu_payloads = (
                 [
                     torch.cat(
-                        [tensor.reshape(-1).view(torch.uint8) for tensor in cpu_tensors]
+                        [
+                            # Singleton dimensions may have any stride in a contiguous tensor.
+                            tensor.resolve_conj()
+                            .resolve_neg()
+                            .unsqueeze(-1)
+                            .view(torch.uint8)
+                            .flatten()
+                            for tensor in cpu_tensors
+                        ]
                     )
                 ]
                 if coalesce_cpu
@@ -2504,53 +2512,52 @@ class CollectiveGroup:
             else:
                 accel_entries.append((idx, tensor, shape_dtype))
 
+        wire_sizes = []
+        for tensor, compressed_size in zip(cpu_tensors, compressed_numel):
+            if compressed_size is not None and (
+                type(compressed_size) is not int
+                or not 0 < compressed_size < tensor.nbytes
+            ):
+                raise ValueError("Invalid compressed tensor size in metadata.")
+            wire_sizes.append(
+                tensor.nbytes if compressed_size is None else compressed_size
+            )
+
         with self._track_payload_time(work=work):
-            packed_cpu = None
-            packed_offset = 0
+            packed_views = None
             if metadata.get("coalesced_cpu", False):
-                packed_bytes = sum(
-                    tensor.numel() * tensor.element_size()
-                    if wire_numel is None
-                    else wire_numel
-                    for tensor, wire_numel in zip(cpu_tensors, compressed_numel)
-                )
-                packed_cpu = torch.empty(packed_bytes, dtype=torch.uint8)
-                self._recv(packed_cpu, CollectiveGroup.CPU, comm_id)
-            for tensor, wire_numel in zip(cpu_tensors, compressed_numel):
+                packet = torch.empty(sum(wire_sizes), dtype=torch.uint8, device="cpu")
+                self._recv(packet, CollectiveGroup.CPU, comm_id)
+                packed_views = packet.split(wire_sizes)
+
+            for index, (tensor, wire_numel) in enumerate(
+                zip(cpu_tensors, compressed_numel)
+            ):
+                wire_tensor = packed_views[index] if packed_views is not None else None
                 if wire_numel is None:
-                    if packed_cpu is None:
+                    if wire_tensor is None:
                         self._recv(tensor, CollectiveGroup.CPU, comm_id)
                     else:
-                        target_bytes = tensor.reshape(-1).view(torch.uint8)
-                        end = packed_offset + target_bytes.numel()
-                        target_bytes.copy_(packed_cpu[packed_offset:end])
-                        packed_offset = end
+                        tensor.reshape(-1).view(torch.uint8).copy_(wire_tensor)
                     continue
 
-                tensor_bytes = tensor.numel() * tensor.element_size()
-                if type(wire_numel) is not int or not 0 < wire_numel < tensor_bytes:
-                    raise ValueError("Invalid compressed tensor size in metadata.")
-
-                buffer = self._worker._tensor_buffer_pool.try_acquire(wire_numel)
-                wire_tensor = (
-                    buffer.tensor[:wire_numel]
-                    if buffer is not None
-                    else torch.empty(wire_numel, dtype=torch.uint8, device="cpu")
-                )
+                buffer = None
                 decompressor = None
                 try:
-                    if packed_cpu is None:
+                    if wire_tensor is None:
+                        buffer = self._worker._tensor_buffer_pool.try_acquire(
+                            wire_numel
+                        )
+                        wire_tensor = (
+                            buffer.tensor[:wire_numel]
+                            if buffer is not None
+                            else torch.empty(
+                                wire_numel, dtype=torch.uint8, device="cpu"
+                            )
+                        )
                         self._recv(wire_tensor, CollectiveGroup.CPU, comm_id)
-                    else:
-                        end = packed_offset + wire_numel
-                        wire_tensor.copy_(packed_cpu[packed_offset:end])
-                        packed_offset = end
                     decompressor = codec_provider.acquire_decompressor()
-                    decompressor.decompress_into(
-                        wire_tensor,
-                        wire_numel,
-                        tensor,
-                    )
+                    decompressor.decompress_into(wire_tensor, wire_numel, tensor)
                 finally:
                     if decompressor is not None:
                         codec_provider.release(decompressor)
