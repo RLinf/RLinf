@@ -63,7 +63,7 @@ algorithm:
   rewards_lower_bound: 0.1
   rewards_upper_bound: 0.9
   importance_sampling_fix: True
-  importance_sampling_clip: 1.0
+  importance_sampling_clip: 2.0
   recompute_logprobs: True
 
 env:
