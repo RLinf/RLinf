@@ -1,7 +1,7 @@
 Qwen3.5 多轮视觉 Agent 训练
 ===========================
 
-训练多轮 Qwen3.5 视觉 Agent 时，开启多轮图像对齐即可让 SGLang rollout 与 Megatron-Bridge 训练使用相同的预处理图像和图像区间，无需临时文件旁路落盘。
+训练多轮 Qwen3.5 或 Qwen3.8 视觉 Agent 时，开启多轮图像对齐即可让 SGLang rollout 与 Megatron-Bridge 训练使用相同的预处理图像和图像区间。
 
 适用范围与环境
 --------------
@@ -34,7 +34,7 @@ Qwen3.5 多轮视觉 Agent 训练
 配置训练
 --------
 
-多轮图像对齐默认关闭。在训练 YAML 中开启 ``rollout.sglang.align_multimodal_inputs: true``，并配套启用动态 batch 与 Megatron-Bridge（Qwen3.5 和 Qwen3.8 的 ``model_type`` 会自动从权重目录的 ``config.json`` 识别，只需填写 ``rollout.model.model_path``）：
+多轮图像对齐默认关闭。在训练 YAML 中开启 ``rollout.sglang.align_multimodal_inputs: true``，并配套启用动态 batch 与 Megatron-Bridge：
 
 .. code-block:: yaml
 
@@ -53,7 +53,7 @@ Qwen3.5 多轮视觉 Agent 训练
        ckpt_convertor:
          hf_model_path: ${rollout.model.model_path}
 
-开发配套的多轮视觉 Agent 时，按照 :ref:`multi-turn-visual-agents` 完成多轮交互与图像区间记录。
+Qwen3.5 和 Qwen3.8 的 ``model_type`` 会从权重目录的 ``config.json`` 自动识别，无需在 ``rollout``、``actor`` 或 ``critic`` 中手动填写。开发配套的多轮视觉 Agent 时，按照 :ref:`multi-turn-visual-agents` 完成多轮交互与图像区间记录。
 
 .. dropdown:: 可选：同时训练 Critic
 
@@ -91,7 +91,7 @@ Qwen3.5 多轮视觉 Agent 训练
    hf download Qwen/Qwen3.5-4B --local-dir ./Qwen3.5-4B
    bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B
 
-日志中两轮 rollout 均输出 ``passed``，且最终打印的 Actor 与 Critic JSON 中 ``loss`` 为有限值、``grad_norm`` 与 ``changed`` 参数数均大于 0，说明对齐链路正常。
+日志中两轮 rollout 均输出 ``passed``，且最终打印的 Actor 与 Critic JSON 中 ``loss`` 为有限值、``grad_norm`` 与 ``changed`` 参数数均大于 0，说明多轮图像对齐运行正常。
 
 .. dropdown:: 查看 2×A100 80 GB 预期输出
 
@@ -133,20 +133,20 @@ Qwen3.5 多轮视觉 Agent 训练
    * - ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` 冲突
      - 清除自定义的 ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` 环境变量（执行 ``unset``），由 RLinf 在启动 SGLang 时自动注册处理器。
    * - ``Found literal visual special token(s) outside real image spans``
-     - 在采样阶段屏蔽视觉特殊 token，或训练前过滤环境文本中的字面图像占位 token。
+     - Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。编写 Agent 时请在拼接环境文本前过滤这些 token，或在每次生成传入的 SGLang ``sampling_params`` 中将其屏蔽（见 :ref:`multi-turn-visual-agents`）。
 
 工作原理
 --------
 
-多轮图像对齐分三步打通 Agent、rollout 与 Megatron-Bridge 训练：
+多轮图像对齐分三步协调 Agent、rollout 与 Megatron-Bridge 训练：
 
 1. **Agent 预展开图像占位 token**：生成前用与 SGLang 相同的图像处理器展开当前图像的 ``<|image_pad|>``，并记录图像区间。
-2. **SGLang 按区间编码**：SGLang 只对图像区间内的占位 token 编码真实图像，把模型生成文本里的图像占位 token 当作普通文本处理。
-3. **原生 Megatron-Bridge 前向与边界校验**：训练入口先校验非图像区未混入字面视觉特殊 token，再直接执行原生 Megatron-Bridge 前向并保留原有 PP、CP 排布。
+2. **SGLang 按区间编码**：SGLang 只对已标记的图像区间编码真实图像，避免文本中意外出现的 ``<|image_pad|>`` 或 ``<|vision_start|>`` 影响 rollout。
+3. **Megatron-Bridge 校验与训练**：训练前先检查记录的图像区间外没有 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``，再使用对齐后的图像张量和图像区间训练模型。
 
 .. note::
 
-   对齐链路保证 SGLang 与 Megatron-Bridge 使用相同的预处理图像和图像区间；推理和训练两套后端之间的浮点与算子实现差异，仍可能带来细微的 logprob 数值偏差。
+   多轮图像对齐保证 SGLang 与 Megatron-Bridge 使用相同的预处理图像和图像区间；推理和训练两套后端之间的浮点与算子实现差异，仍可能带来细微的 logprob 数值偏差。
 
 相关指南
 --------
