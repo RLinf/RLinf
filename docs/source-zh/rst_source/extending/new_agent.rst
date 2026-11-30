@@ -367,23 +367,35 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 传入图像输入
 ------------
 
-在 ``MultiAgentLoopWorker`` 中传入图像时，开启 ``rollout.sglang.align_multimodal_inputs: true`` 与 ``agentloop.is_dynamic_rollout_batch: true``，并用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本和 PNG/JPEG 字节，使 SGLang rollout 与 Megatron-Bridge 训练保持一致：
+在配置中开启 ``rollout.sglang.align_multimodal_inputs: True`` 与 ``agentloop.is_dynamic_rollout_batch: True``，继承 ``MultiAgentLoopWorker`` 并在查询循环中使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本与 PNG/JPEG 字节，使 SGLang rollout 与 Megatron-Bridge 训练保持一致：
 
 .. code-block:: python
 
-   state = self.create_multimodal_turn_state(prompt_ids)
-   state.append_image(image_bytes)          # 按需在首轮或后续轮次追加图像
-   state.append_text(user_text)             # 或使用 state.append_tokens(token_ids)
-   result = await self.generate(
-       state.prompt_ids,
-       sampling_params=sampling_params,
-       **state.generate_kwargs(),
+   from rlinf.workers.agent.agent_loop import (
+       MultiAgentLoopOutput,
+       MultiAgentLoopWorker,
    )
-   row = state.record_turn(result)          # 返回带对齐 multi_modal_inputs 的 AgentLoopOutput
 
-.. note::
 
-   Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加文本前请先过滤这些 token，或在生成时通过 ``sampling_params`` 屏蔽。
+   class VisionAgentLoopWorker(MultiAgentLoopWorker):
+       async def run_one_query(
+           self, prompt_ids: list[int], **kwargs
+       ) -> MultiAgentLoopOutput:
+           state = self.create_multimodal_turn_state(prompt_ids)
+           rows = []
+           state.append_image(image_bytes)      # 自动插入视觉占位 token 并缓存预处理像素
+           state.append_text(user_text)         # 或使用 state.append_tokens(token_ids)
+           result = await self.generate(
+               state.prompt_ids,
+               sampling_params=sampling_params,
+               **state.generate_kwargs(),
+           )
+           rows.append(state.record_turn(result))  # 将回复 token 追加到 state.prompt_ids 供下一轮使用
+           return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+.. warning::
+
+   Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这些 token，并用 ``sampling_params`` 禁止模型生成它们。
 
 下一步
 ------

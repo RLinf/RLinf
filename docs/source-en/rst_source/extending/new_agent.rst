@@ -364,26 +364,38 @@ If the parser lives outside RLinf, export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 
 
 .. _passing-image-inputs:
 
-Passing Image Inputs
---------------------
+Pass Image Inputs
+-----------------
 
-To pass images inside ``MultiAgentLoopWorker``, enable ``rollout.sglang.align_multimodal_inputs: true`` and ``agentloop.is_dynamic_rollout_batch: true`` in your config, then manage text and PNG/JPEG bytes with ``self.create_multimodal_turn_state(prompt_ids)`` so SGLang rollout and Megatron-Bridge training stay aligned:
+Enable ``rollout.sglang.align_multimodal_inputs: True`` and ``agentloop.is_dynamic_rollout_batch: True`` in your config, then subclass ``MultiAgentLoopWorker`` and use ``self.create_multimodal_turn_state(prompt_ids)`` inside the query loop to manage text and PNG/JPEG bytes so SGLang rollout and Megatron-Bridge training stay aligned:
 
 .. code-block:: python
 
-   state = self.create_multimodal_turn_state(prompt_ids)
-   state.append_image(image_bytes)          # optional: add image(s) before or between turns
-   state.append_text(user_text)             # or state.append_tokens(token_ids)
-   result = await self.generate(
-       state.prompt_ids,
-       sampling_params=sampling_params,
-       **state.generate_kwargs(),
+   from rlinf.workers.agent.agent_loop import (
+       MultiAgentLoopOutput,
+       MultiAgentLoopWorker,
    )
-   row = state.record_turn(result)          # returns AgentLoopOutput with aligned multi_modal_inputs
 
-.. note::
 
-   Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending text, or suppress them via ``sampling_params``.
+   class VisionAgentLoopWorker(MultiAgentLoopWorker):
+       async def run_one_query(
+           self, prompt_ids: list[int], **kwargs
+       ) -> MultiAgentLoopOutput:
+           state = self.create_multimodal_turn_state(prompt_ids)
+           rows = []
+           state.append_image(image_bytes)      # inserts vision placeholders and caches pixels
+           state.append_text(user_text)         # or state.append_tokens(token_ids)
+           result = await self.generate(
+               state.prompt_ids,
+               sampling_params=sampling_params,
+               **state.generate_kwargs(),
+           )
+           rows.append(state.record_turn(result))  # appends response tokens to state.prompt_ids
+           return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+.. warning::
+
+   Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params``.
 
 Next Steps
 ----------
