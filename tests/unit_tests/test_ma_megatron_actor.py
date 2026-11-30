@@ -64,7 +64,6 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
     actor.role, actor.enable_dynamic_batch_size = "actor", False
     actor.logprob_forward_micro_batch_size, actor.use_profiler = 2, False
     identity_model = torch.nn.Identity()
-    identity_model._rlinf_qwen_vl_token_mask = True
     actor.model = [identity_model]
     actor.cfg = OmegaConf.create(
         {
@@ -3321,12 +3320,7 @@ def test_bridge_save_checkpoint_and_qwen35_setup(tmp_path, monkeypatch):
         tmp_path
     )
     bridge = AutoBridge.from_hf_pretrained(str(tmp_path), trust_remote_code=True)
-    for is_critic, align_mm in (
-        (False, False),
-        (True, False),
-        (False, True),
-        (True, True),
-    ):
+    for is_critic in (False, True):
         provider = bridge.to_megatron_provider(load_weights=False)
         worker = mm_mod.MegatronModelManager.__new__(mm_mod.MegatronModelManager)
         worker._cfg = OmegaConf.create(
@@ -3336,21 +3330,13 @@ def test_bridge_save_checkpoint_and_qwen35_setup(tmp_path, monkeypatch):
                 "optim": {"use_distributed_optimizer": False},
             }
         )
-        worker.cfg = OmegaConf.create(
-            {
-                "rollout": {
-                    "rollout_backend": "sglang",
-                    "sglang": {"align_multimodal_inputs": align_mm},
-                }
-            }
-        )
         worker.transformer_config = SimpleNamespace(attention_backend=AttnBackend.flash)
         worker._rank, worker.is_dedicated_critic_model = 1, is_critic
         worker._configure_mbridge_provider(provider)
         assert provider.attention_backend is AttnBackend.flash
         hooks = getattr(provider, "_pre_wrap_hooks", [])
-        assert len(hooks) == int(is_critic) + int(align_mm)
-        if not (is_critic and align_mm):
+        assert len(hooks) == int(is_critic)
+        if not is_critic:
             continue
         chunk = torch.nn.Module()
         chunk.post_process, chunk.share_embeddings_and_output_weights = True, True
@@ -3374,104 +3360,6 @@ def test_bridge_save_checkpoint_and_qwen35_setup(tmp_path, monkeypatch):
         worker._cfg.model.load_mtp = True
         with pytest.raises(ValueError, match="Dedicated critic models.*load_mtp"):
             worker._configure_mbridge_provider(provider)
-
-
-def test_qwen_vl_token_mask_hook_isolates_literals_and_supports_pp_cp(monkeypatch):
-    pytest.importorskip("megatron.bridge")
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.utils import (
-        preprocess_packed_seqs,
-    )
-
-    from rlinf.hybrid_engines.megatron.multimodal_inputs import (
-        install_qwen_vl_token_mask,
-    )
-
-    groups = _parallel_groups(monkeypatch, tp=1, cp=2, rank=1)
-
-    class _FakeQwenVL(Qwen3VLModel):
-        image_token_id, video_token_id, vision_start_token_id = 2, 4, 1
-
-        def __init__(self, pre_process: bool):
-            torch.nn.Module.__init__(self)
-            self.pg_collection, self.pre_process = groups, pre_process
-
-    class _OtherVLM(torch.nn.Module):
-        image_token_id, vision_start_token_id = 2, 1
-
-    seen = {}
-
-    def fake_reorganize(input_ids=None, image_input_mask=None, **_kw):
-        seen.setdefault("reorg", []).append(
-            (
-                input_ids.clone(),
-                image_input_mask.clone() if image_input_mask is not None else None,
-            )
-        )
-        return torch.ones(4, 1), torch.tensor([[1, 2, 2]]), image_input_mask
-
-    def fake_rope(input_ids=None, **_kw):
-        seen["rope_ids"] = input_ids.clone()
-        return torch.zeros(3, *input_ids.shape, dtype=torch.long), None
-
-    def bridge_forward(
-        self,
-        input_ids,
-        attention_mask=None,
-        packed_seq_params=None,
-        mm_token_type_ids=None,
-    ):
-        if not self.pre_process:
-            return input_ids, None
-        globals()["reorganize_inputs"](input_ids, pixel_values=torch.ones(4, 1))
-        globals()["get_rope_index"](input_ids=input_ids)
-        local_ids, _ = globals()["preprocess_packed_seqs"](
-            input_ids, attention_mask, pre_process=True, pg_collection=groups
-        )
-        _, _, local_mask = globals()["reorganize_inputs"](input_ids=local_ids)
-        return input_ids, local_mask
-
-    for name, fn in (
-        ("reorganize_inputs", fake_reorganize),
-        ("get_rope_index", fake_rope),
-        ("preprocess_packed_seqs", preprocess_packed_seqs),
-    ):
-        monkeypatch.setitem(bridge_forward.__globals__, name, fn)
-    _FakeQwenVL.forward = bridge_forward
-
-    stage0, stage1, other = (
-        _FakeQwenVL(pre_process=True),
-        _FakeQwenVL(pre_process=False),
-        _OtherVLM(),
-    )
-    assert install_qwen_vl_token_mask([stage0, stage1, other]) == [
-        stage0,
-        stage1,
-        other,
-    ]
-    assert not hasattr(other, "_rlinf_qwen_vl_token_mask")
-    install_qwen_vl_token_mask([stage0, stage1])
-
-    raw_ids = torch.tensor([[1, 2, 2, 3, 1, 2, 3, 9]])
-    mask = torch.ones_like(raw_ids, dtype=torch.bool)
-    types = torch.tensor([[0, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.uint8)
-    packed = SimpleNamespace(cu_seqlens_q=torch.tensor([0, 8]))
-
-    out_ids, cp_mask = stage0(
-        raw_ids, attention_mask=mask, packed_seq_params=packed, mm_token_type_ids=types
-    )
-    assert torch.equal(out_ids, raw_ids)
-    assert seen["reorg"][0][0][0].tolist() == [1, 2, 2, 3, -1, -1, 3, 9]
-    expected_reorg_mask = [False, True, True, False, False, False, False, False]
-    assert seen["reorg"][0][1][0].tolist() == expected_reorg_mask
-    assert torch.equal(seen["rope_ids"], seen["reorg"][0][0])
-    expected_cp_mask = [True, False, False, False]
-    assert cp_mask.shape == (1, 4) and cp_mask[0].tolist() == expected_cp_mask
-
-    stage1_out, stage1_mask = stage1(
-        raw_ids, attention_mask=mask, packed_seq_params=packed, mm_token_type_ids=types
-    )
-    assert torch.equal(stage1_out, raw_ids) and stage1_mask is None
 
 
 def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
@@ -3519,15 +3407,31 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
         ],
     }
 
-    with pytest.raises(ValueError, match="token mask hook"):
-        ragged_multimodal_inputs(
-            dense, model, [torch.tensor([1, 2, 2, 3])], aligned_mode=True
-        )
-
-    model._rlinf_qwen_vl_token_mask = True
     inputs = ragged_multimodal_inputs(
         dense, model, [torch.tensor([1, 2, 2, 3])], aligned_mode=True
     )
     assert torch.equal(inputs["input_ids"], torch.tensor([[1, 2, 2, 3]]))
     assert inputs["mm_token_type_ids"].tolist() == [[0, 1, 1, 0]]
     assert inputs["attention_mask"].tolist() == [[True, True, True, True]]
+
+    for stray_tokens in ([1, 2, 2, 3, 2, 9], [1, 2, 2, 3, 1, 9]):
+        stray_batch = {
+            "input_ids": torch.tensor([stray_tokens]),
+            "attention_mask": torch.ones((1, 6), dtype=torch.bool),
+            "multi_modal_inputs": [
+                {
+                    "pixel_values": torch.ones(8, 4),
+                    "image_grid_thw": torch.tensor([[1, 2, 4]]),
+                    "mm_token_type_ids": torch.tensor(
+                        [0, 1, 1, 0, 0, 0], dtype=torch.uint8
+                    ),
+                }
+            ],
+        }
+        with pytest.raises(ValueError, match="literal visual special token"):
+            ragged_multimodal_inputs(
+                stray_batch,
+                model,
+                [torch.tensor(stray_tokens)],
+                aligned_mode=True,
+            )

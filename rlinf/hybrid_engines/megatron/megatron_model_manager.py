@@ -368,12 +368,6 @@ class MegatronModelManager:
                     )
                 )
 
-    def _align_multimodal_inputs_enabled(self) -> bool:
-        """Whether full worker config enables span-aligned multimodal training."""
-        from rlinf.config import rollout_aligns_multimodal_inputs
-
-        return rollout_aligns_multimodal_inputs(getattr(self, "cfg", None))
-
     def _configure_mbridge_provider(self, provider) -> None:
         """Apply RLinf runtime overrides and model hooks to a bridge provider."""
         from dataclasses import fields
@@ -424,12 +418,6 @@ class MegatronModelManager:
         provider.position_embedding_type = position_embedding_type
         if hasattr(provider, "vision_config"):
             provider.vision_config._attn_implementation = resolve_attn_implementation()
-            if self._align_multimodal_inputs_enabled():
-                from rlinf.hybrid_engines.megatron.multimodal_inputs import (
-                    install_qwen_vl_token_mask,
-                )
-
-                provider.register_pre_wrap_hook(install_qwen_vl_token_mask)
         if self.is_dedicated_critic_model and self._cfg.model.get("load_mtp", False):
             raise ValueError(
                 "Dedicated critic models do not support model.load_mtp=True."

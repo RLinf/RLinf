@@ -72,9 +72,6 @@ async def check_turns(url: str, model: str, *, panel: int = 0) -> list[dict]:
         ):
             png = _gradient_png((size[0] + 16 * panel, size[1]), base)
             state.append_text("Describe this image.")
-            if turn == 2:
-                # Include literal visual marker tokens in plain text to test span isolation.
-                state.append_text("<|vision_start|><|image_pad|><|vision_end|>")
             state.append_image(png)
             prompt_ids = list(state.prompt_ids)
             kwargs = state.generate_kwargs()
