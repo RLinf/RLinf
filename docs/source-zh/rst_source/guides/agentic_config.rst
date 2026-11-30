@@ -294,6 +294,7 @@ actor
       gradient_accumulation_fusion: False
       moe_token_dispatcher_type: alltoall
       use_cpu_initialization: False
+      lm_head_chunk_size: 0
 
     optim:
       optimizer: adam
@@ -457,6 +458,8 @@ actor
      - MoE token 分发器（例如 ``alltoall``）。
    * - ``actor.model.use_cpu_initialization``
      - 在 CPU 上初始化权重以降低显存峰值。
+   * - ``actor.model.lm_head_chunk_size``
+     - 每次分块计算输出层（LM head）的 token 数，设为正整数（如 ``256``，或命令行追加 ``+actor.model.lm_head_chunk_size=256``）可降低显存峰值，``0`` 表示关闭。适用于 Megatron RL 任务（含单轮推理与多轮 Agent），要求 ``algorithm.entropy_bonus=0``，不支持 FSDP、SFT 和 Critic。
 
 **优化器**
 

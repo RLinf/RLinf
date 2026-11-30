@@ -246,6 +246,7 @@ actor
 
     model:
       megatron_checkpoint: null
+      lm_head_chunk_size: 0
 
     seed: 1234
 
@@ -259,6 +260,8 @@ actor
      - 训练（actor）worker 的逻辑分组名。
    * - ``actor.model.megatron_checkpoint``
      - 训练前加载的模型 Megatron checkpoint 路径。
+   * - ``actor.model.lm_head_chunk_size``
+     - 每次分块计算输出层（LM head）的 token 数，设为正整数（如 ``256``，或命令行追加 ``+actor.model.lm_head_chunk_size=256``）可降低显存峰值，``0`` 表示关闭。适用于 Megatron RL 任务（含单轮推理与多轮 Agent），要求 ``algorithm.entropy_bonus=0``，不支持 FSDP、SFT 和 Critic。
    * - ``actor.seed``
      - 全局随机种子，便于复现。
 

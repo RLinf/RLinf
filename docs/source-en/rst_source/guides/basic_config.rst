@@ -251,6 +251,7 @@ actor
 
     model:
       megatron_checkpoint: null
+      lm_head_chunk_size: 0
 
     seed: 1234
 
@@ -264,6 +265,8 @@ actor
      - Logical name for the training (actor) workers.
    * - ``actor.model.megatron_checkpoint``
      - Path to a Megatron model checkpoint to load before training.
+   * - ``actor.model.lm_head_chunk_size``
+     - Number of tokens per LM head projection chunk to reduce peak GPU memory during actor scoring and training (for example, ``256`` or CLI ``+actor.model.lm_head_chunk_size=256``; ``0`` disables). Supported on Megatron RL tasks (both single-turn reasoning and multi-turn agent workloads) with ``algorithm.entropy_bonus=0``; unsupported on FSDP, SFT, or critic models.
    * - ``actor.seed``
      - Global seed for reproducibility.
 
