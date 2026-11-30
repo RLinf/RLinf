@@ -367,7 +367,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 多轮视觉 Agent（Qwen3.5）
 -------------------------
 
-编写多轮 Qwen3.5 或 Qwen3.8 视觉 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker``，并直接重写 ``run_one_query()``。通过 ``self.create_multimodal_turn_state(prompt_ids)`` 可以自动展开图像占位 token、记录图像区间并缓存图像张量；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
+编写多轮 Qwen3.5 或 Qwen3.8 视觉 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker``，并重写 ``run_one_query()``。使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理多轮文本与图像状态；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
 
 .. list-table::
    :header-rows: 1
@@ -376,15 +376,15 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
    * - 接口
      - 作用
    * - ``self.create_multimodal_turn_state(prompt_ids)``
-     - 初始化单条轨迹状态，复用当前 Worker 的 Hugging Face processor、``actor.model.precision`` 精度与图像缓存。
+     - 用首轮初始 token ID 创建单条轨迹的状态对象。
    * - ``state.append_text(text)`` / ``state.append_tokens(ids)``
-     - 向 ``state.prompt_ids`` 追加文本或 token ID（如对话模板标记与用户消息）。
+     - 向当前对话追加用户文本、工具输出或对话模板标记。
    * - ``state.append_image(raw_bytes)``
-     - 读取 PNG 或 JPEG 格式的 ``bytes`` 图像数据，按预处理结果向 ``state.prompt_ids`` 写入 ``<|vision_start|>``、对应数量的 ``<|image_pad|>`` 与 ``<|vision_end|>``，并记录对应图像区间。
+     - 向当前轮追加一张 PNG 或 JPEG 图像（``bytes``）。
    * - ``state.generate_kwargs()``
-     - 返回传给 ``self.generate()`` 的图像参数；尚未出现图像时返回空字典。
+     - 获取传给 ``self.generate()`` 的图像参数（尚未出现图像时为空字典）。
    * - ``state.record_turn(result)``
-     - 为当前轮生成带 ``multi_modal_inputs`` 的 ``AgentLoopOutput``\ （默认 ``is_end=False``），并将采样生成的 token 追加到 ``state.prompt_ids``。
+     - 记录本轮生成结果，并推进对话状态用于下一轮调用。
 
 下面的最小实现演示多轮交互循环、图像接入与整条轨迹打分：
 
@@ -439,9 +439,11 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
                rows[-1].is_end = True
            return MultiAgentLoopOutput(single_turn_outputs=rows)
 
-.. note::
+如果第 1 轮调用 ``self.generate()`` 前就需要输入图像，先把图像前的初始文本 token 传给 ``self.create_multimodal_turn_state()``，再依次调用 ``state.append_image()`` 和 ``state.append_text()``，此时 ``len(state.prompt_ids)`` 即为展开后的实际长度。
 
-   如果第 1 轮调用 ``self.generate()`` 前就需要输入图像，先将图像前的文本 token 传给 ``self.create_multimodal_turn_state()``，再依次调用 ``state.append_image()`` 和 ``state.append_text()``，随后直接进入循环；此时 ``len(state.prompt_ids)`` 已包含展开后的真实长度。
+.. warning::
+
+   Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前请先过滤这些 token，或在生成时通过 ``sampling_params`` 屏蔽。
 
 .. dropdown:: 进阶：底层 generate() 参数与轨迹数据格式
 
