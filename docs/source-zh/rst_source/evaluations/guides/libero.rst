@@ -15,7 +15,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
 使用 ``--env libero`` 时，安装脚本会将 LIBERO clone 到 ``.venv/libero``\ （若已设置 ``LIBERO_PATH`` 则复用已有目录），并在 ``.venv/bin/activate`` 中将其加入 ``PYTHONPATH``。
 
-支持的模型包括 ``openpi``、``openvla-oft``、``starvla``、``dreamzero``、``cosmos3``、``fastwam``、``molmoact2`` 和 ``pi0_fast``，安装时替换 ``--model`` 参数即可。使用 SGLang 后端评测 Cosmos3 时需额外传入 ``--engine sglang``\ （见 :doc:`cosmos3_sglang`）；DreamZero SGLang 评测见 :doc:`dreamzero_sglang`。
+安装时按 :doc:`../reference/models` 中的模型列表替换 ``--model``\ （例如 ``openpi``、``cosmos3`` 或 ``dreamzero``）。使用 SGLang 后端评测 Cosmos3 时需额外传入 ``--engine sglang``\ （见 :doc:`cosmos3_sglang`）；DreamZero SGLang 评测见 :doc:`dreamzero_sglang`。
 
 示例配置
 --------
@@ -40,16 +40,16 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
      - DreamZero
    * - ``libero_spatial_dreamzero_eval_sglang.yaml``
      - Spatial
-     - DreamZero（SGLang backend）
+     - DreamZero（SGLang 后端）
    * - ``libero_spatial_cosmos3_eval_sglang.yaml``
      - Spatial
-     - Cosmos3-Nano（SGLang backend）
+     - Cosmos3-Nano（SGLang 后端）
    * - ``libero_spatial_cosmos3_eval_hf.yaml``
      - Spatial
-     - Cosmos3-Nano（HF backend）
+     - Cosmos3-Nano（HF 后端）
    * - ``libero_spatial_cosmos3_edge_eval_sglang.yaml``
      - Spatial
-     - Cosmos3-Edge（SGLang backend）
+     - Cosmos3-Edge（SGLang 后端）
    * - ``libero_spatial_fastwam_eval.yaml``
      - Spatial
      - FastWAM
@@ -85,7 +85,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
      - π₀.₅
    * - ``libero_10_apxinf_pi05_eval.yaml``
      - Long (libero_10)
-     - π₀.₅（ApxInf backend）
+     - π₀.₅（ApxInf 后端）
    * - ``libero_10_openvlaoft_eval.yaml``
      - Long (libero_10)
      - OpenVLA-OFT
@@ -99,7 +99,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
      - Long (libero_10)
      - π₀-FAST
 
-DreamZero SGLang backend 见 :doc:`dreamzero_sglang`。Cosmos3 SGLang backend 见 :doc:`cosmos3_sglang`。
+DreamZero SGLang 后端见 :doc:`dreamzero_sglang`。Cosmos3 SGLang 后端见 :doc:`cosmos3_sglang`。
 
 如需通过与动作块执行重叠来隐藏推理延迟，请参考 :doc:`RTC <../../guides/rtc>`。
 

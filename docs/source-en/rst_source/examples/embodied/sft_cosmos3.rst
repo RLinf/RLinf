@@ -81,7 +81,9 @@ Use ``.venv-sglang`` for SGLang-backed Cosmos3-Edge Diffusion-NFT training and S
 
 .. note::
 
-   ``install.sh`` automatically clones the validated ``NVIDIA/cosmos-framework`` revision into ``.venv/cosmos-framework`` (and ``.venv-sglang/cosmos-framework``), including the LIBERO action normalization file. To reuse existing local checkouts instead of cloning, export ``COSMOS_FRAMEWORK_PATH`` or ``SGLANG_COSMOS3_PATH`` before running ``install.sh``.
+   ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision into ``.venv/cosmos-framework`` and ``.venv-sglang/cosmos-framework``, including the LIBERO action normalization file.
+
+   To reuse local checkouts instead of cloning, export ``COSMOS_FRAMEWORK_PATH`` or ``SGLANG_COSMOS3_PATH`` before installing.
 
 Download and Convert Weights
 ----------------------------
@@ -100,6 +102,7 @@ Download the pinned ``nvidia/Cosmos3-Edge`` base weights and Wan2.2 VAE:
      --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
      --local-dir ./assets/Cosmos3-Edge
    hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+     --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
      --local-dir ./assets/Wan2.2-TI2V-5B
 
 Convert the Edge base weights to DCP inside ``.venv`` (overriding remote bucket and credential fields to read the local VAE file):
@@ -129,7 +132,9 @@ Download ``nvidia/Cosmos3-Nano``, the Qwen3-VL tokenizer files, and Wan2.2 VAE:
    # In mainland China: export HF_ENDPOINT=https://hf-mirror.com
    hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
    hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
-   hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ./assets/Wan2.2-TI2V-5B
+   hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+     --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+     --local-dir ./assets/Wan2.2-TI2V-5B
 
 Convert the Nano base weights to DCP inside ``.venv``:
 
@@ -163,7 +168,7 @@ Choose ``--src`` by training stage:
 
 .. note::
 
-   Without a local Diffusers template, omit ``--base-model-path`` and set ``LIBERO_ROOT`` in a ``cosmos-framework`` export environment (``transformers 4.57.x`` + ``diffusers 0.39.0``). See ``python -m toolkits.cosmos3.convert_checkpoint --help``.
+   Without a local Diffusers template, omit ``--base-model-path`` and set ``LIBERO_ROOT`` in a cosmos-framework export environment (transformers 4.57.x + diffusers 0.39.0). Run ``python -m toolkits.cosmos3.convert_checkpoint --help`` for details.
 
 Prepare Data
 ------------
@@ -179,7 +184,9 @@ Download the four LIBERO LeRobot v3 suites into ``./data/LIBERO_LeRobot_v3``. ``
      hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
    done
 
-During training, the dataloader converts LIBERO's 7-D axis-angle actions (3 translation + 3 axis-angle + 1 gripper) into 10-D rot6d (3 translation + 6 rot6d + 1 gripper) and applies quantile normalization with ``libero_native_frame_wise_relative_rot6d.json`` (bundled in ``.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/``). That statistics file was computed at 20 FPS; if you train on 10 FPS community datasets, recompute matching statistics and keep ``action_normalization`` (``quantile_rot``) and ``action_stats_path`` consistent across training and evaluation.
+During training, the dataloader converts LIBERO's 7-D axis-angle actions (3 translation + 3 axis-angle + 1 gripper) into 10-D rot6d (3 translation + 6 rot6d + 1 gripper) and applies quantile normalization with ``libero_native_frame_wise_relative_rot6d.json`` (under ``.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/``).
+
+That statistics file was computed at 20 FPS; if you train on 10 FPS community datasets, recompute matching statistics and keep ``action_normalization`` (``quantile_rot``) and ``action_stats_path`` consistent across training and evaluation.
 
 Run It
 ------
@@ -362,9 +369,11 @@ Common issues during Cosmos3 SFT and Diffusion-NFT runs:
    * - Action head shape mismatch when starting SFT
      - Confirm ``keys_to_skip_loading`` skips the base DROID 8-D action head (configured by default in ``examples/embodiment/config/model/cosmos3.yaml``).
    * - Hugging Face download hangs on an offline machine
-     - Pre-download ``Qwen/Qwen3-VL-8B-Instruct``, ``Wan-AI/Wan2.2-TI2V-5B`` (``--revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e Wan2.2_VAE.pth``), and ``Wan-AI/Wan2.2-TI2V-5B-Diffusers`` (``--include "vae/*"``) into ``HF_HOME``, then export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1``.
+     - Pre-download ``Qwen/Qwen3-VL-8B-Instruct``, ``Wan-AI/Wan2.2-TI2V-5B`` (pinned ``Wan2.2_VAE.pth``), and ``Wan-AI/Wan2.2-TI2V-5B-Diffusers`` (VAE files) into ``HF_HOME``.
+
+       Export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1`` before launching.
    * - Actions look wrong or success rate is near zero
-     - Verify ``action_normalization`` (``quantile_rot``), ``action_stats_path``, ``num_inference_steps``, ``num_frames``, and ``size`` match between SFT and rollout.
+     - Verify ``action_normalization``, ``action_stats_path``, ``num_inference_steps``, ``num_frames``, and ``size`` match between SFT and rollout.
 
 Related Docs
 ~~~~~~~~~~~~

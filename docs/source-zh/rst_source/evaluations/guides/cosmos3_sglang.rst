@@ -28,7 +28,9 @@ Cosmos3 SGLang 评测
 
 .. note::
 
-   **精简纯评测模式**：如果只做 SGLang 评测、不需要 Cosmos3 训练依赖，可省略 ``--model cosmos3``，执行 ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``。这种模式不会安装 ``cosmos-framework``，需要单独提供 ``libero_native_frame_wise_relative_rot6d.json``\ （将 ``action_stats_path`` 指向已有 SFT 环境中的 ``.venv/cosmos-framework/...``，或手动克隆 ``cosmos-framework``）：
+   **精简纯评测模式**：如果只做 SGLang 评测、不需要 Cosmos3 训练依赖，可省略 ``--model cosmos3``，执行 ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``。
+
+   这种模式不会安装 ``cosmos-framework``，需要将 ``action_stats_path`` 指向已有 SFT 环境中的 ``.venv/cosmos-framework/...``，或手动克隆仓库获取归一化统计文件：
 
    .. code-block:: bash
 
@@ -64,7 +66,7 @@ SGLang 评测读取 Diffusers 组件目录 ``model_diffusers``。如果本地还
 - **SFT checkpoint**：``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。默认导出在线权重；传入 ``--use-ema-weights`` 可改为导出 SFT EMA 权重。
 - **Diffusion-NFT checkpoint**：``.../checkpoints/global_step_<N>/actor/nft_rollout_state.pt``\ （rollout 使用的滞后 NFT EMA 权重）或 ``.../actor/model_state_dict/full_weights.pt``\ （actor 在线权重）。导出这两个文件都不要加 ``--use-ema-weights``。
 
-输出目录 ``<out>/model_diffusers`` 必须尚不存在且位于 ``--base-model-path`` 之外。导出完成后，tokenizer 与 processor 文件已包含在 ``model_diffusers`` 内，评测可直接离线运行。
+输出目录 ``<out>/model_diffusers`` 不能已存在，且必须位于 ``--base-model-path`` 之外。导出完成后，tokenizer 与 processor 文件已包含在 ``model_diffusers`` 内，评测可直接离线运行。
 
 启动评测
 --------
@@ -98,7 +100,7 @@ Cosmos3-Nano（LIBERO-Spatial）
 
 .. note::
 
-   如果不用 SGLang，可激活 ``.venv``，在 ``evaluations/libero/libero_spatial_cosmos3_eval_hf.yaml`` 中填写 ``model_path``、``wan_vae_path`` 与 ``action_stats_path``，运行 ``bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_hf`` 启动原生 Hugging Face 评测。
+   如果不用 SGLang，可激活 ``.venv``，在 ``evaluations/libero/libero_spatial_cosmos3_eval_hf.yaml`` 中填写本地模型、VAE 与统计文件路径，运行 ``bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_hf`` 启动原生 Hugging Face 评测。
 
 评测输出与效果
 --------------

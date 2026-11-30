@@ -15,7 +15,7 @@ Environment Setup
 
 With ``--env libero``, the installer clones LIBERO into ``.venv/libero`` (or reuses an existing checkout when ``LIBERO_PATH`` is set) and appends it to ``PYTHONPATH`` in ``.venv/bin/activate``.
 
-Supported models include ``openpi``, ``openvla-oft``, ``starvla``, ``dreamzero``, ``cosmos3``, ``fastwam``, ``molmoact2``, and ``pi0_fast`` — replace ``--model`` accordingly during installation. For SGLang-backed Cosmos3 configs, add ``--engine sglang`` (see :doc:`cosmos3_sglang`); for DreamZero SGLang evaluation, see :doc:`dreamzero_sglang`.
+Replace ``--model`` to match any LIBERO model in :doc:`../reference/models` (such as ``openpi``, ``cosmos3``, or ``dreamzero``). For SGLang-backed Cosmos3 evaluation, add ``--engine sglang`` (see :doc:`cosmos3_sglang`); for DreamZero SGLang evaluation, see :doc:`dreamzero_sglang`.
 
 Example Configs
 ---------------

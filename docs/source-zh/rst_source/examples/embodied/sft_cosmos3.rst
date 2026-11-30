@@ -81,7 +81,9 @@ SGLang 训练与评测环境
 
 .. note::
 
-   ``install.sh`` 会自动把已验证版本的 ``NVIDIA/cosmos-framework`` 克隆到 ``.venv/cosmos-framework``\ （以及 ``.venv-sglang/cosmos-framework``），其中已包含 LIBERO 动作归一化统计文件。如需复用本地已有目录，可在运行 ``install.sh`` 前导出 ``COSMOS_FRAMEWORK_PATH`` 或 ``SGLANG_COSMOS3_PATH``。
+   ``install.sh`` 会自动将已验证版本的 ``NVIDIA/cosmos-framework`` 克隆到 ``.venv/cosmos-framework`` 与 ``.venv-sglang/cosmos-framework``，其中包含 LIBERO 动作归一化统计文件。
+
+   如需复用本地已有目录，可在安装前导出 ``COSMOS_FRAMEWORK_PATH`` 或 ``SGLANG_COSMOS3_PATH``。
 
 下载权重与转换
 --------------
@@ -100,6 +102,7 @@ Cosmos3-Edge 基座权重（推荐）
      --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
      --local-dir ./assets/Cosmos3-Edge
    hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+     --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
      --local-dir ./assets/Wan2.2-TI2V-5B
 
 在 ``.venv`` 中将 Edge 基座权重转为 DCP（覆盖远端 bucket 与凭据配置，直接读取本地 VAE 文件）：
@@ -129,7 +132,9 @@ Cosmos3-Nano 基座权重
    # 国内镜像可先执行：export HF_ENDPOINT=https://hf-mirror.com
    hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
    hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
-   hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ./assets/Wan2.2-TI2V-5B
+   hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+     --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+     --local-dir ./assets/Wan2.2-TI2V-5B
 
 在 ``.venv`` 中将 Nano 基座权重转为 DCP：
 
@@ -154,7 +159,7 @@ SFT 完成后（进入 Diffusion-NFT 或 SGLang 评测前），或 NFT 完成后
      --base-model-path ./assets/Cosmos3-Edge \
      --out ./assets/cosmos3-edge-policy-liberoall-10k
 
-脚本会校验全部 transformer 权重键名与形状，将权重写入 ``<out>/model_diffusers``，并从模板复制 tokenizer、VAE、scheduler 和配置文件。``<out>/model_diffusers`` 必须尚不存在，且位于模板目录之外。
+脚本会校验全部 transformer 权重键名与形状，将权重写入 ``<out>/model_diffusers``，并从模板复制 tokenizer、VAE、scheduler 和配置文件。``<out>/model_diffusers`` 不能已存在，且必须位于模板目录之外。
 
 ``--src`` 按训练阶段选择：
 
@@ -163,7 +168,7 @@ SFT 完成后（进入 Diffusion-NFT 或 SGLang 评测前），或 NFT 完成后
 
 .. note::
 
-   如果本地没有匹配的 Diffusers 模板，可在 ``cosmos-framework`` 导出环境（``transformers 4.57.x`` + ``diffusers 0.39.0``）中省略 ``--base-model-path`` 并设置 ``LIBERO_ROOT`` 直接导出，详见 ``python -m toolkits.cosmos3.convert_checkpoint --help``。
+   如果本地没有匹配的 Diffusers 模板，可在 cosmos-framework 导出环境（transformers 4.57.x + diffusers 0.39.0）中省略 ``--base-model-path`` 并设置 ``LIBERO_ROOT`` 直接导出，详见 ``python -m toolkits.cosmos3.convert_checkpoint --help``。
 
 准备数据
 --------
@@ -179,7 +184,9 @@ SFT 完成后（进入 Diffusion-NFT 或 SGLang 评测前），或 NFT 完成后
      hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
    done
 
-训练时，数据加载器会在线将 LIBERO 的 7 维 axis-angle 动作（3 平移 + 3 axis-angle + 1 夹爪）转为 10 维 rot6d（3 平移 + 6 rot6d + 1 夹爪），并用 ``.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json`` 做 quantile 归一化。这个统计文件按 20 FPS 的 LIBERO 数据计算；如果换用 10 FPS 社区数据集，需重算统计文件，并保证训练与评测使用一致的 ``action_normalization``\ （``quantile_rot``）和 ``action_stats_path``。
+训练时，数据加载器会在线将 LIBERO 的 7 维 axis-angle 动作（3 平移 + 3 axis-angle + 1 夹爪）转为 10 维 rot6d（3 平移 + 6 rot6d + 1 夹爪），并用 ``.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json`` 做 quantile 归一化。
+
+这个统计文件按 20 FPS 的 LIBERO 数据计算；如果换用 10 FPS 社区数据集，需重算统计文件，并保证训练与评测使用一致的 ``action_normalization``\ （``quantile_rot``）和 ``action_stats_path``。
 
 运行
 ----
@@ -362,9 +369,11 @@ Cosmos3 SFT 与 Diffusion-NFT 训练常见报错与处理方式：
    * - SFT 加载基座权重报动作头形状不匹配
      - 确认 ``keys_to_skip_loading`` 已跳过基座 DROID 8 维动作头（``examples/embodiment/config/model/cosmos3.yaml`` 默认已配置）。
    * - 离线环境卡在 Hugging Face 下载
-     - 预先将 ``Qwen/Qwen3-VL-8B-Instruct``、``Wan-AI/Wan2.2-TI2V-5B``\ （``--revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e Wan2.2_VAE.pth``）与 ``Wan-AI/Wan2.2-TI2V-5B-Diffusers``\ （``--include "vae/*"``）下载到 ``HF_HOME``，启动前导出 ``HF_HUB_OFFLINE=1`` 与 ``TRANSFORMERS_OFFLINE=1``。
+     - 预先将 ``Qwen/Qwen3-VL-8B-Instruct``、``Wan-AI/Wan2.2-TI2V-5B``\ （固定版本 ``Wan2.2_VAE.pth``）与 ``Wan-AI/Wan2.2-TI2V-5B-Diffusers``\ （VAE 文件）下载到 ``HF_HOME``。
+
+       启动前导出 ``HF_HUB_OFFLINE=1`` 与 ``TRANSFORMERS_OFFLINE=1``。
    * - 动作异常或成功率接近 0
-     - 核对训练与推理两侧的 ``action_normalization``\ （``quantile_rot``）、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否一致。
+     - 核对训练与推理两侧的 ``action_normalization``、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否一致。
 
 相关文档
 ~~~~~~~~

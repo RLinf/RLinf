@@ -28,7 +28,9 @@ This single environment supports both SGLang evaluation and Cosmos3-Edge Diffusi
 
 .. note::
 
-   **Lightweight eval-only option:** if you only run SGLang evaluation and do not need Cosmos3 actor training dependencies, omit ``--model cosmos3`` and run ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``. Because this mode skips installing ``cosmos-framework``, supply ``libero_native_frame_wise_relative_rot6d.json`` separately—either point ``action_stats_path`` at an existing ``.venv/cosmos-framework/...`` from SFT, or clone ``cosmos-framework`` manually:
+   **Lightweight eval-only option:** if you only run SGLang evaluation without Cosmos3 actor training dependencies, omit ``--model cosmos3`` and run ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``.
+
+   This mode skips ``cosmos-framework``, so point ``action_stats_path`` at an existing ``.venv/cosmos-framework/...`` from SFT, or clone the repo manually:
 
    .. code-block:: bash
 
@@ -98,7 +100,7 @@ Set ``rollout.model.model_path`` and ``rollout.model.action_stats_path`` in ``ev
 
 .. note::
 
-   To evaluate Cosmos3-Nano with native Hugging Face rollout instead of SGLang, activate ``.venv``, set ``model_path``, ``wan_vae_path``, and ``action_stats_path`` in ``evaluations/libero/libero_spatial_cosmos3_eval_hf.yaml``, and run ``bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_hf``.
+   To evaluate Cosmos3-Nano with native Hugging Face rollout instead of SGLang, activate ``.venv``, set the local model, VAE, and stats paths in ``evaluations/libero/libero_spatial_cosmos3_eval_hf.yaml``, and run ``bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_hf``.
 
 Evaluation Output and Results
 -----------------------------

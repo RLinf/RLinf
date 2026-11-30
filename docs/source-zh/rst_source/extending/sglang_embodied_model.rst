@@ -32,7 +32,7 @@
      - ``examples/embodiment/config/model/`` 与 ``evaluations/<benchmark>/``
      - 声明模型维度、server 参数与 rollout 参数。
    * - 本地验证
-     - ``tests/unit_tests/test_models.py``
+     - 本地 CPU 验证脚本
      - 在 CPU 上验证注册、请求编码与响应解码。
 
 整体架构
@@ -162,8 +162,12 @@ HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一�
      - 将 ``env_obs`` 转为 ``(payload, state)``，其中 ``state`` 原样传给 ``parse_response``。
    * - ``parse_response(response, state)``
      - 返回 ``(actions, info)``，其中 ``actions`` 形状须为 ``[N, num_action_chunks, action_dim]``。
-   * - ``supports_training`` 与 RL 钩子
-     - 设为 ``True``，实现 ``validate_training``、``map_weight_name``、``create_weight_target``\ （返回 ``SGLangWeightTarget``，供 server 侧在线权重同步或 ``runner.ckpt_path`` 加载）与 ``parse_rollout_response``；并在 ``build_request``\ （或将确定性分组上下文拆到事件循环的 ``prepare_request_context``、再由工作线程的 ``build_request_with_context`` 编码）中处理 ``mode="train"``，详见 ``Cosmos3SGLangAdapter``。
+   * - ``prepare_request_context`` / ``build_request_with_context``
+     - 可选拆分：在事件循环中生成确定性分组上下文，再在工作线程中编码请求。
+   * - ``supports_training`` / ``parse_rollout_response``
+     - 设为 ``True``，在 ``build_request`` 中处理 ``mode="train"``，并实现 ``validate_training`` 与训练响应解析（参考 ``Cosmos3SGLangAdapter``）。
+   * - ``map_weight_name`` / ``create_weight_target``
+     - 映射 actor 权重键并返回 ``SGLangWeightTarget``，供 server 侧在线权重同步或 ``runner.ckpt_path`` 加载。
 
 步骤 3：注册适配器
 ------------------
@@ -193,21 +197,29 @@ HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一�
 仓外扩展注册（``RLINF_EXT_MODULE``）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-如果将 RLinf 作为第三方依赖使用，可把注册代码放入外部模块并通过 ``RLINF_EXT_MODULE`` 注入，使驱动进程和每个 Ray worker 启动时自动完成注册：
+如果将 RLinf 作为第三方依赖使用，可把注册逻辑放进外部模块的 ``register()`` 函数，并通过 ``RLINF_EXT_MODULE`` 注入。每个 worker 启动时会导入该模块并调用 ``register()``，同时把模型导入延迟到构建函数内：
 
 .. code-block:: python
 
    # my_embodied_ext.py
    from rlinf.config import EMBODIED_MODEL, SupportedModel
    from rlinf.models.embodiment.sglang_adapter import register_sglang_adapter
-   from my_pkg.sglang_adapter import YourSGLangAdapter
 
-   SupportedModel.YOUR_MODEL = SupportedModel.register("your_model", force=True)
-   EMBODIED_MODEL.add(SupportedModel.YOUR_MODEL)
-   register_sglang_adapter("your_model", lambda: YourSGLangAdapter, force=True)
+
+   def _build_your_model():
+       from my_pkg.sglang_adapter import YourSGLangAdapter
+
+       return YourSGLangAdapter
+
+
+   def register() -> None:
+       SupportedModel.YOUR_MODEL = SupportedModel.register("your_model", force=True)
+       EMBODIED_MODEL.add(SupportedModel.YOUR_MODEL)
+       register_sglang_adapter("your_model", _build_your_model, force=True)
 
 .. code-block:: bash
 
+   export PYTHONPATH="<ext_dir>:$PYTHONPATH"
    export RLINF_EXT_MODULE=my_embodied_ext
 
 步骤 4：编写模型与 Rollout 配置
@@ -267,11 +279,13 @@ HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一�
    * - ``env.eval.max_steps_per_rollout_epoch``
      - 须能被 ``rollout.model.num_action_chunks`` 整除。
    * - ``rollout.sglang.launch_router``
-     - 仅在适配器声明 ``supports_router = True`` 且所用 router 支持转发 ``action_path``\ （以及 RL 时的 ``rollout_path``）时开启；存在多个 rollout worker（``rollout_world_size > 1``）时不可与 ``rollout.enable_offload: true`` 同时开启。
+     - 仅在适配器支持路由且 router 转发 ``action_path``\ （以及 RL 时的 ``rollout_path``）时开启；多 rollout worker 下不可与 ``rollout.enable_offload: true`` 同时开启。
    * - ``rollout.sglang.http_max_retries``
      - RL 训练须保持为 ``0``，避免请求重试时重新采样动作。
-   * - RL 训练与部署约束
-     - 单个具身 server 实例必须部署在单节点内（``nnodes = 1``）。RL 训练要求 ``cfg_parallel_degree: 1``、``rollout.enable_cuda_graph: false`` 与 ``runner.enable_decoupled_mode: false``。如果启用增量同步 ``weight_syncer/patch_syncer``，还要求 ``tp_size: 1``、未量化且常驻显存的推理权重（``dit_cpu_offload: false`` 与 ``dit_layerwise_offload: false``）以及 ``init_sync.enabled: true``、``prefixes: null``；不需要增量同步时省略 ``weight_syncer`` 即可回退到全量同步。
+   * - Server 与 RL 约束
+     - 单个 server 实例部署在单节点内（``nnodes = 1``）。RL 训练要求 ``cfg_parallel_degree: 1``、``rollout.enable_cuda_graph: false`` 与 ``runner.enable_decoupled_mode: false``。
+   * - 增量权重同步约束
+     - 启用 ``weight_syncer/patch_syncer`` 要求 ``tp_size: 1``、未量化且常驻显存的权重（关闭 DiT CPU 与逐层 offload），以及 ``init_sync.enabled: true`` 和 ``prefixes: null``；省略 ``weight_syncer`` 即可回退全量同步。
 
 仓内参考实现
 ------------
@@ -336,12 +350,6 @@ RLinf 内置了两套完整的 SGLang 具身适配器可供对照：
    obs = {"task_descriptions": ["pick up cup", "place cup"]}
    actions, info = asyncio.run(adapter.async_request_actions(StubClient(), obs, mode="eval"))
    assert actions.shape == (2, 16, 7)
-
-将对应单元测试加入 ``tests/unit_tests/test_models.py`` 并在 CPU 上运行：
-
-.. code-block:: bash
-
-   CUDA_VISIBLE_DEVICES="" pytest tests/unit_tests/test_models.py -k "sglang"
 
 通过后，调小 ``env.eval.total_num_envs`` 在 GPU 上跑一次小规模评测：
 

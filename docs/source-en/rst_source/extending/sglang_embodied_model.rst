@@ -32,7 +32,7 @@ Summary of files and extension points for SGLang embodied rollout:
      - ``examples/embodiment/config/model/`` and ``evaluations/<benchmark>/``
      - Define model dimensions, server args, and rollout settings.
    * - Verify locally
-     - ``tests/unit_tests/test_models.py``
+     - Standalone CPU script
      - Check registration, request encoding, and response parsing on CPU.
 
 Architecture
@@ -162,8 +162,12 @@ The base class ``SGLangEmbodiedAdapter`` handles HTTP transport over the worker'
      - Convert ``env_obs`` into ``(payload, state)``. ``state`` passes unchanged to ``parse_response``.
    * - ``parse_response(response, state)``
      - Return ``(actions, info)`` where ``actions`` has shape ``[N, num_action_chunks, action_dim]``.
-   * - ``supports_training`` and RL hooks
-     - Set ``supports_training = True`` and implement ``validate_training``, ``map_weight_name``, ``create_weight_target`` (returning an ``SGLangWeightTarget`` for server-side weight sync or ``runner.ckpt_path`` loading), and ``parse_rollout_response``. Handle ``mode="train"`` in ``build_request`` (or split deterministic per-group state into ``prepare_request_context`` on the event loop before off-thread ``build_request_with_context``). See ``Cosmos3SGLangAdapter``.
+   * - ``prepare_request_context`` / ``build_request_with_context``
+     - Optional split for async batching: draw deterministic per-group state on the event loop, then encode payloads off-thread.
+   * - ``supports_training`` / ``parse_rollout_response``
+     - Set ``True``, handle ``mode="train"`` in ``build_request``, and implement ``validate_training`` alongside response parsing (see ``Cosmos3SGLangAdapter``).
+   * - ``map_weight_name`` / ``create_weight_target``
+     - Map actor keys and return an ``SGLangWeightTarget`` for server-side RL weight sync or ``runner.ckpt_path`` loading.
 
 Step 3: Register the Adapter
 ----------------------------
@@ -193,21 +197,29 @@ Add a lazy builder to ``_register_builtin_sglang_adapters()`` in ``rlinf/models/
 Out-of-Tree Registration (``RLINF_EXT_MODULE``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When RLinf is installed as a dependency, place the registrations in an external Python module and point ``RLINF_EXT_MODULE`` at it so both the driver and every Ray worker register your model on startup:
+When RLinf is installed as a dependency, put the registrations inside ``register()`` in an external module and point ``RLINF_EXT_MODULE`` at it. Each worker imports that module and calls ``register()`` on startup while keeping model imports lazy inside the builder:
 
 .. code-block:: python
 
    # my_embodied_ext.py
    from rlinf.config import EMBODIED_MODEL, SupportedModel
    from rlinf.models.embodiment.sglang_adapter import register_sglang_adapter
-   from my_pkg.sglang_adapter import YourSGLangAdapter
 
-   SupportedModel.YOUR_MODEL = SupportedModel.register("your_model", force=True)
-   EMBODIED_MODEL.add(SupportedModel.YOUR_MODEL)
-   register_sglang_adapter("your_model", lambda: YourSGLangAdapter, force=True)
+
+   def _build_your_model():
+       from my_pkg.sglang_adapter import YourSGLangAdapter
+
+       return YourSGLangAdapter
+
+
+   def register() -> None:
+       SupportedModel.YOUR_MODEL = SupportedModel.register("your_model", force=True)
+       EMBODIED_MODEL.add(SupportedModel.YOUR_MODEL)
+       register_sglang_adapter("your_model", _build_your_model, force=True)
 
 .. code-block:: bash
 
+   export PYTHONPATH="<ext_dir>:$PYTHONPATH"
    export RLINF_EXT_MODULE=my_embodied_ext
 
 Step 4: Add Model and Rollout Configs
@@ -267,11 +279,13 @@ Configuration rules:
    * - ``env.eval.max_steps_per_rollout_epoch``
      - Must be divisible by ``rollout.model.num_action_chunks``.
    * - ``rollout.sglang.launch_router``
-     - Keep ``false`` unless the adapter sets ``supports_router = True`` and the installed router forwards ``action_path`` (and ``rollout_path`` for RL). Cannot combine ``launch_router: true`` with ``rollout.enable_offload: true`` when ``rollout_world_size > 1``.
+     - Keep ``false`` unless the adapter supports routing and the router forwards ``action_path`` (and ``rollout_path`` for RL). Do not combine with ``rollout.enable_offload: true`` across multiple rollout workers.
    * - ``rollout.sglang.http_max_retries``
      - Must be ``0`` during RL training so rollouts never silently resample on retry.
-   * - RL training and placement constraints
-     - Each embodied server instance must fit on a single node (``nnodes = 1``). RL training requires ``cfg_parallel_degree: 1``, ``rollout.enable_cuda_graph: false``, and ``runner.enable_decoupled_mode: false``. Incremental ``weight_syncer/patch_syncer`` additionally requires ``tp_size: 1``, unquantized resident weights (``dit_cpu_offload: false`` and ``dit_layerwise_offload: false``), and ``init_sync.enabled: true`` with ``prefixes: null``; omit ``weight_syncer`` to use full weight sync.
+   * - Server and RL constraints
+     - Each server instance stays on one node (``nnodes = 1``). RL training requires ``cfg_parallel_degree: 1``, ``rollout.enable_cuda_graph: false``, and ``runner.enable_decoupled_mode: false``.
+   * - Incremental weight sync
+     - Using ``weight_syncer/patch_syncer`` requires ``tp_size: 1``, unquantized resident weights (CPU and layerwise DiT offload disabled), and ``init_sync.enabled: true`` with ``prefixes: null``; omit ``weight_syncer`` for full sync.
 
 Reference Implementations
 -------------------------
@@ -336,12 +350,6 @@ Before launching a GPU server, verify registration, request encoding, and respon
    obs = {"task_descriptions": ["pick up cup", "place cup"]}
    actions, info = asyncio.run(adapter.async_request_actions(StubClient(), obs, mode="eval"))
    assert actions.shape == (2, 16, 7)
-
-Add permanent unit tests for your adapter in ``tests/unit_tests/test_models.py`` and run them on CPU:
-
-.. code-block:: bash
-
-   CUDA_VISIBLE_DEVICES="" pytest tests/unit_tests/test_models.py -k "sglang"
 
 Then run a small GPU evaluation check by reducing ``env.eval.total_num_envs``:
 
