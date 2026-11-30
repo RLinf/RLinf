@@ -1,0 +1,22 @@
+# Default runtime configuration for the vLLM-Omni HTTP + Native WTE rollout backend.
+#
+# Architecture:
+# - Control plane: pure HTTP + msgpack (/v1/realtime/batch_step, /v1/rl/capabilities,
+#   and vLLM #69590 WTE lifecycle endpoints). Zero vllm/vllm_omni imports in RLinf.
+# - Data plane: native WTE CUDA IPC (colocated, backend="ipc") or pure-ctypes
+#   cross-node NCCL broadcast (disaggregated, backend="nccl").
+
+auto_launch: True
+compile_policy: True
+weight_transfer_backend: "ipc"  # "ipc" (colocated) or "nccl" (cross-node disaggregated)
+nccl_lib_path: null
+server_bin: "vllm"
+deploy_config: null
+server_log_dir: "/tmp/rlinf_vllm_omni_servers"
+startup_timeout_s: 360.0
+server_url: "http://127.0.0.1:8200"
+server_urls: null
+ipc_device_index: 0
+ipc_device_indices: null
+timeout: 240.0
+image_transport_dtype: "float16"

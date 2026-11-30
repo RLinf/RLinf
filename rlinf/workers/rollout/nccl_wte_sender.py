@@ -116,6 +116,9 @@ class NcclWteSender:
         self._lib.ncclCommDestroy.argtypes = [ctypes.c_void_p]
         self._lib.ncclCommDestroy.restype = ctypes.c_int
 
+        self._lib.ncclCommAbort.argtypes = [ctypes.c_void_p]
+        self._lib.ncclCommAbort.restype = ctypes.c_int
+
         self._lib.ncclGetErrorString.argtypes = [ctypes.c_int]
         self._lib.ncclGetErrorString.restype = ctypes.c_char_p
 
@@ -128,10 +131,12 @@ class NcclWteSender:
     def is_initialized(self) -> bool:
         return bool(self._comm.value)
 
-    def destroy(self) -> None:
+    def destroy(self, abort: bool = False) -> None:
         if self._comm.value:
             try:
-                self._check(self._lib.ncclCommDestroy(self._comm), "ncclCommDestroy")
+                fn = self._lib.ncclCommAbort if abort else self._lib.ncclCommDestroy
+                op = "ncclCommAbort" if abort else "ncclCommDestroy"
+                self._check(fn(self._comm), op)
             finally:
                 self._comm = ctypes.c_void_p(None)
                 self._world_size = 0
@@ -144,7 +149,7 @@ class NcclWteSender:
     ) -> dict[str, Any]:
         """Establish a fresh NCCL communicator across trainer (rank 0) and N HTTP servers."""
         if self.is_initialized:
-            self.destroy()
+            self.destroy(abort=True)
 
         torch.cuda.set_device(self.device_index)
         uid = _NcclUniqueId()

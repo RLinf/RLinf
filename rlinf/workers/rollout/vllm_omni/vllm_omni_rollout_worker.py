@@ -16,9 +16,7 @@
 
 from __future__ import annotations
 
-import base64
 import gc
-import pickle
 import random
 import uuid
 from dataclasses import dataclass
@@ -26,10 +24,8 @@ from typing import Any, Literal
 
 import msgpack
 import numpy as np
-import requests
 import torch
 from omegaconf import DictConfig, OmegaConf
-from torch.multiprocessing.reductions import reduce_tensor
 from tqdm import tqdm
 
 from rlinf.algorithms.prefix_off_policy.config import is_prefix_off_policy_loss
@@ -62,6 +58,7 @@ from rlinf.utils.ckpt_convertor.openpi.openpi_to_openpi_pytorch import (
 )
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.workers.rollout.wte_http_client import WteHttpClient
 
 
 def _pack_tensor(arr: Any) -> dict[str, Any]:
@@ -91,51 +88,15 @@ def _unpack_tensors(obj: Any) -> Any:
     return obj
 
 
-def _cuda_device_uuid(device_index: int = 0) -> str:
-    return str(torch.cuda.get_device_properties(device_index).uuid)
-
-
-class VllmOmniHTTPClient:
-    """HTTP + msgpack client for vLLM-Omni policy rollout and native WTE weight sync."""
-
-    def __init__(
-        self,
-        base_url: str,
-        timeout: float = 120.0,
-        wte_backend: str = "ipc",
-        nccl_lib_path: str | None = None,
-        device_index: int = 0,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
-        self.wte_backend = wte_backend
-        self.nccl_lib_path = nccl_lib_path
-        self.device_index = device_index
-        self._session = requests.Session()
-        self._wte_initialized = False
-        self._nccl_sender = None
-
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        resp = self._session.post(
-            f"{self.base_url}{path}",
-            json=payload,
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json() if resp.content else {}
-
-    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> dict[str, Any]:
-        return self._post("/init_weight_transfer_engine", {"init_info": init_info})
+class VllmOmniHTTPClient(WteHttpClient):
+    """HTTP + msgpack client for vLLM-Omni policy rollout, inheriting native WTE sync."""
 
     def get_capabilities(self) -> dict[str, Any]:
-        resp = self._session.get(f"{self.base_url}/v1/rl/capabilities", timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.json()
+        return self._get("/v1/rl/capabilities")
 
     def get_weight_version(self) -> str:
-        resp = self._session.get(f"{self.base_url}/get_weight_version", timeout=self.timeout)
-        resp.raise_for_status()
-        return str(resp.json()["weight_version"])
+        res = super().get_weight_version()
+        return str(res["weight_version"]) if isinstance(res, dict) and "weight_version" in res else str(res)
 
     def batch_step(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _default(x: Any) -> Any:
@@ -158,98 +119,6 @@ class VllmOmniHTTPClient:
                 f"vLLM-Omni batch_step failed with HTTP {resp.status_code}: {resp.content[:512]!r}"
             )
         return _unpack_tensors(msgpack.unpackb(resp.content, raw=False))
-
-    def ensure_wte_initialized(self, packed: bool = False) -> None:
-        if self._wte_initialized:
-            return
-        if self.wte_backend == "nccl":
-            from rlinf.workers.rollout.nccl_wte_sender import NcclWteSender
-            self._nccl_sender = NcclWteSender(
-                device_index=self.device_index,
-                nccl_lib_path=self.nccl_lib_path,
-            )
-            self._nccl_sender.init_group([self], packed=packed)
-            self._wte_initialized = True
-            return
-        resp = self._session.post(
-            f"{self.base_url}/init_weight_transfer_engine",
-            json={"init_info": {"packed": packed}},
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        self._wte_initialized = True
-
-    def start_weight_update(self, update_id: str) -> dict[str, Any]:
-        self.ensure_wte_initialized()
-        resp = self._session.post(
-            f"{self.base_url}/start_weight_update",
-            json={"update_id": update_id},
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def update_weights_ipc(
-        self,
-        tensors: dict[str, torch.Tensor],
-        device_index: int = 0,
-    ) -> dict[str, Any]:
-        if not tensors:
-            return {"message": "empty"}
-        dev_uuid = _cuda_device_uuid(device_index)
-        cuda_device = torch.device(f"cuda:{device_index}")
-        names: list[str] = []
-        dtype_names: list[str] = []
-        shapes: list[list[int]] = []
-        ipc_handles: list[dict[str, tuple]] = []
-        live_cuda_tensors: list[torch.Tensor] = []
-        for name, tensor in tensors.items():
-            t = tensor.detach().to(device=cuda_device).contiguous()
-            live_cuda_tensors.append(t)
-            names.append(name)
-            dtype_names.append(str(t.dtype).replace("torch.", ""))
-            shapes.append(list(t.shape))
-            _func, args = reduce_tensor(t)
-            ipc_handles.append({dev_uuid: args})
-        torch.cuda.synchronize(cuda_device)
-        handles_b64 = base64.b64encode(pickle.dumps(ipc_handles)).decode("ascii")
-        resp = self._session.post(
-            f"{self.base_url}/update_weights",
-            json={
-                "update_info": {
-                    "names": names,
-                    "dtype_names": dtype_names,
-                    "shapes": shapes,
-                    "ipc_handles_pickled": handles_b64,
-                }
-            },
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        del live_cuda_tensors
-        return resp.json()
-
-    def finish_weight_update(
-        self,
-        update_id: str,
-        weight_version: str,
-    ) -> dict[str, Any]:
-        resp = self._session.post(
-            f"{self.base_url}/finish_weight_update",
-            json={"update_id": update_id, "weight_version": weight_version},
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def abort_weight_update(self, update_id: str) -> dict[str, Any]:
-        resp = self._session.post(
-            f"{self.base_url}/abort_weight_update",
-            json={"update_id": update_id},
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
 
 
 class _VllmOmniWTEWeightTarget(torch.nn.Module):
@@ -276,11 +145,7 @@ class _VllmOmniWTEWeightTarget(torch.nn.Module):
         if not normalized:
             return
         converted = new_to_old_state_dict(normalized)
-        if self.client.wte_backend == "nccl":
-            self.client.ensure_wte_initialized()
-            self.client._nccl_sender.broadcast_tensors(converted, [self.client])
-        else:
-            self.client.update_weights_ipc(converted, device_index=self.device_index)
+        self.client.update_weights(converted, device_index=self.device_index)
         self.loaded_count += len(converted)
 
 
@@ -398,6 +263,7 @@ class VllmOmniRolloutWorker(Worker):
         if bool(self._omni_cfg.get("auto_launch", False)):
             import os
             from urllib.parse import urlparse
+
             from rlinf.workers.rollout.wte_http_client import (
                 ManagedHttpServerLauncher,
                 ManagedServerConfig,

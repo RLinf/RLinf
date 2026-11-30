@@ -379,6 +379,44 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         return rollout_batch, group_success_metrics
 
+    @Worker.timer("actor/recompute_prev_values")
+    def _recompute_prev_values_if_missing(self, batch: dict[str, Any]) -> None:
+        """Recompute prev_values using the frozen actor critic when an external rollout server has no value head."""
+        fwd = batch.get("forward_inputs")
+        if fwd is None:
+            return
+        rewards = batch["rewards"]
+        # rewards has shape [T, B, ...]
+        T, B = int(rewards.shape[0]), int(rewards.shape[1])
+        flat_fwd = {
+            k: v.reshape(T * B, *v.shape[2:]) if torch.is_tensor(v) and v.ndim >= 2 else v
+            for k, v in fwd.items()
+        }
+        mb_size = max(1, int(self.cfg.actor.micro_batch_size))
+        total = T * B
+        val_chunks = []
+        self.model.eval()
+        with torch.no_grad():
+            for start in range(0, total, mb_size):
+                end = min(start + mb_size, total)
+                mb = {
+                    k: (v[start:end].to(self.device) if torch.is_tensor(v) else v)
+                    for k, v in flat_fwd.items()
+                }
+                with self.amp_context:
+                    out = self.model(
+                        forward_inputs=mb,
+                        compute_logprobs=False,
+                        compute_entropy=False,
+                        compute_values=True,
+                        use_cache=False,
+                    )
+                val_chunks.append(out["values"].detach().float().cpu())
+        vals = torch.cat(val_chunks, dim=0).reshape(T, B, 1)
+        # Append bootstrap slot [T+1, B, 1] matching RLinf GAE convention
+        bootstrap = vals[-1:].clone()
+        batch["prev_values"] = torch.cat([vals, bootstrap], dim=0).contiguous()
+
     @Worker.timer("actor/compute_adv")
     def compute_advantages_and_returns(self) -> dict[str, torch.Tensor]:
         """Compute each env's advantages and returns, then merge the envs.
@@ -393,6 +431,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             algorithm_cfg = self._env_algorithm_cfgs[spec.name]
             if algorithm_cfg.adv_type == "opd":
                 self.compute_opd_teacher_logprobs(batch)
+            if (
+                self.cfg.actor.model.get("add_value_head", False)
+                and batch.get("prev_values") is None
+                and batch.get("proximal_values") is None
+            ):
+                self._recompute_prev_values_if_missing(batch)
 
             kwargs = {
                 "task_type": self.cfg.runner.task_type,

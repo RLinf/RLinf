@@ -1721,7 +1721,15 @@ def validate_embodied_cfg(cfg):
         f"rollout.rollout_backend={rollout_backend!r}, got envs listed under "
         f"{listed}; only rollout_backend='huggingface' runs listed envs."
     )
-    if rollout_backend == "phyai":
+    if rollout_backend == "vllm_omni":
+        assert model_type == SupportedModel.OPENPI, (
+            f"Expected model_type='openpi' for rollout_backend='vllm_omni', got {model_cfg.model_type!r}."
+        )
+        if not only_eval:
+            assert cfg.weight_syncer.get("type") == "bucket", (
+                f"Expected weight_syncer.type='bucket' for rollout_backend='vllm_omni', got {cfg.weight_syncer.get('type')!r}."
+            )
+    elif rollout_backend == "phyai":
         assert model_type == SupportedModel.OPENPI, (
             "Expected model_type='openpi' for rollout_backend='phyai', "
             f"got {model_cfg.model_type!r}."
