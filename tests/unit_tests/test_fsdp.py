@@ -1788,26 +1788,18 @@ def test_lora_wrap_policy_unwraps_peft_base_and_wraps_coarse_layers():
     layer0 = uniform_peft.base_model.language_model.layers[0]
     vis0 = uniform_peft.base_model.visual.blocks[0]
 
-    default_policy = get_fsdp_wrap_policy(
-        module=uniform_peft,
-        config=OmegaConf.create({"use_orig_params": False}),
-        is_lora=True,
-        model_type="qwen2.5",
-    )
-    assert default_policy is not None
-    assert default_policy(module=layer0.lora_a, recurse=False, nonwrapped_numel=16)
-    assert default_policy(module=layer0, recurse=False, nonwrapped_numel=64)
-
-    policy = get_fsdp_wrap_policy(
-        module=uniform_peft,
-        config=OmegaConf.create({"use_orig_params": True}),
-        is_lora=True,
-        model_type="qwen2.5",
-    )
-    assert policy is not None
-    assert policy(module=layer0, recurse=False, nonwrapped_numel=80)
-    assert policy(module=vis0, recurse=False, nonwrapped_numel=64)
-    assert not policy(module=layer0.lora_a, recurse=False, nonwrapped_numel=16)
+    for use_orig_params in (False, True):
+        policy = get_fsdp_wrap_policy(
+            module=uniform_peft,
+            config=OmegaConf.create({"use_orig_params": use_orig_params}),
+            is_lora=True,
+            model_type="qwen2.5",
+        )
+        assert policy is not None
+        assert policy(module=layer0, recurse=False, nonwrapped_numel=80)
+        assert policy(module=vis0, recurse=False, nonwrapped_numel=64)
+        assert policy(module=layer0.lora_a, recurse=False, nonwrapped_numel=16)
+        assert not policy(module=layer0.base_proj, recurse=False, nonwrapped_numel=64)
 
     mixed_peft = _ToyPeftWrapper(_ToyVLAModel(adapter_dtype=torch.float32))
     mixed_policy = get_fsdp_wrap_policy(
@@ -1817,6 +1809,10 @@ def test_lora_wrap_policy_unwraps_peft_base_and_wraps_coarse_layers():
         model_type="qwen2.5",
     )
     mixed_layer0 = mixed_peft.base_model.language_model.layers[0]
+    mixed_vis0 = mixed_peft.base_model.visual.blocks[0]
+    assert mixed_policy is not None
+    assert mixed_policy(module=mixed_layer0, recurse=False, nonwrapped_numel=80)
+    assert mixed_policy(module=mixed_vis0, recurse=False, nonwrapped_numel=64)
     assert mixed_policy(module=mixed_layer0.lora_a, recurse=False, nonwrapped_numel=16)
 
     no_split_lora = _ToyDecoderLayer(adapter_dtype=torch.bfloat16)
@@ -1930,6 +1926,27 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(monkeypatch)
     )
     assert no_shard_kwargs["auto_wrap_policy"] is None
     assert no_shard_kwargs["ignored_states"] == [model_no_shard.frozen.proj.weight]
+
+    no_shard_cpu_offload_actor = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "is_lora": False},
+                "fsdp_config": {
+                    "sharding_strategy": "no_shard",
+                    "cpu_offload": True,
+                    "use_orig_params": True,
+                    "mixed_precision": {"param_dtype": "bf16"},
+                },
+            }
+        )
+    )
+    model_no_shard_cpu_offload = _FrozenBackboneModel()
+    no_shard_cpu_offload_kwargs = strategy_module.FSDPStrategy(
+        no_shard_cpu_offload_actor, 1
+    ).wrap_model(model_no_shard_cpu_offload, object())
+    assert no_shard_cpu_offload_kwargs["auto_wrap_policy"] is not None
+    assert no_shard_cpu_offload_kwargs["ignored_states"] is None
+    assert no_shard_cpu_offload_kwargs["cpu_offload"].offload_params is True
 
     full_shard_actor = validate_fsdp_cfg(
         OmegaConf.create(

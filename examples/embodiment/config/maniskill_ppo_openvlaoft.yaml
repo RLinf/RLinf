@@ -60,8 +60,7 @@ actor:
   optim:
     adam_beta2: 0.999
     clip_grad: 10.0
-  # On >=80 GB GPUs, you can set `use_orig_params: True` for block-level LoRA
-  # wrapping, and add `forward_prefetch: True` and `backward_prefetch: "pre"`
+  # On >=80 GB GPUs, set `forward_prefetch: True` and `backward_prefetch: "pre"`
   # to overlap FSDP AllGather communication with layer compute.
   fsdp_config:
     gradient_checkpointing: True

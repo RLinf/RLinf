@@ -176,8 +176,7 @@ class FSDPStrategy(FSDPStrategyBase):
                 ignored_states = frozen_params
                 ignored_set = set(frozen_params)
                 if (
-                    not self.cfg.fsdp_config.cpu_offload
-                    and Worker.torch_platform is not None
+                    Worker.torch_platform is not None
                     and Worker.torch_platform.is_available()
                 ):
                     target_device = torch.device(
@@ -247,6 +246,7 @@ class FSDPStrategy(FSDPStrategyBase):
         use_single_root_no_shard = False
         if (
             sharding_strategy == ShardingStrategy.NO_SHARD
+            and not self.cfg.fsdp_config.cpu_offload
             and not self._has_explicit_wrap_config(self.cfg.fsdp_config)
         ):
             ignored_states, use_single_root_no_shard = self._prepare_no_shard_states(

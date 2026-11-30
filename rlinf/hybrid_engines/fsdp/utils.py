@@ -514,17 +514,9 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         )
         policies.append(lambda_policy)
 
-    # Keep LoRA adapters in separate leaf units by default so frozen base blocks do
-    # not allocate gradients; opt into block-level wrapping only with
-    # use_orig_params=True, a coarse layer policy beyond role markers, and uniform
-    # floating dtypes.
-    has_coarse_policy = len(policies) > int(has_wrap_role)
-    use_coarse_lora_layers = (
-        bool(config.get("use_orig_params", False))
-        and has_coarse_policy
-        and _module_has_single_floating_dtype(module)
-    )
-    if is_lora and not use_coarse_lora_layers:
+    # Keep LoRA adapters in separate leaf units so frozen base blocks do not
+    # allocate gradients under FSDP1 even when use_orig_params=True.
+    if is_lora:
         from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 
         def lambda_policy_fn(module):
