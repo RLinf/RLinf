@@ -367,7 +367,9 @@ If the parser lives outside RLinf, export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 
 Pass Image Inputs
 -----------------
 
-Enable ``rollout.sglang.align_multimodal_inputs: True`` and ``agentloop.is_dynamic_rollout_batch: True`` in your config, then subclass ``MultiAgentLoopWorker`` and use ``self.create_multimodal_turn_state(prompt_ids)`` inside the query loop to manage text and PNG/JPEG bytes so SGLang rollout and Megatron-Bridge training stay aligned:
+In multi-turn visual agent training, preprocessing images separately on the SGLang rollout side and the Megatron-Bridge training side can introduce pixel or placeholder-token drift, leading to unstable RL updates. Preprocessing images and expanding placeholders once inside the agent loop ensures rollout and training share identical visual inputs and token boundaries while avoiding redundant re-encoding of earlier images across turns.
+
+Enable ``rollout.sglang.align_multimodal_inputs: True`` and ``agentloop.is_dynamic_rollout_batch: True`` in your config, then subclass ``MultiAgentLoopWorker`` and use ``self.create_multimodal_turn_state(prompt_ids)`` inside the query loop to manage text and PNG/JPEG bytes:
 
 .. code-block:: python
 
