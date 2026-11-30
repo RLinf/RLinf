@@ -362,145 +362,28 @@ Launch both worker groups in your entry script and pass them to ``AgentRunner`` 
 
 If the parser lives outside RLinf, export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` before launching so every Ray worker registers it automatically (see :ref:`out-of-tree-extensions`).
 
-.. _multi-turn-visual-agents:
+.. _passing-image-inputs:
 
-Multi-Turn Visual Agents
-------------------------
+Passing Image Inputs
+--------------------
 
-For multi-turn agents that receive image observations, subclass ``MultiAgentLoopWorker`` instead of ``AgentLoopWorker`` in Step 3 and implement ``run_one_query()``. Use ``self.create_multimodal_turn_state(prompt_ids)`` to track text and images across turns so SGLang rollout and Megatron-Bridge training stay aligned.
-
-Enable multimodal alignment and Megatron-Bridge in your training YAML (see :doc:`../guides/agentic_config` and :doc:`mbridge` for backend options):
-
-.. code-block:: yaml
-
-   rollout:
-     rollout_backend: sglang
-     sglang:
-       align_multimodal_inputs: true
-
-   agentloop:
-     is_dynamic_rollout_batch: true
-
-   actor:
-     training_backend: megatron
-     megatron:
-       mbridge: true
-       use_hf_ckpt: true
-       ckpt_convertor:
-         hf_model_path: ${rollout.model.model_path}
-
-When ``model_type`` is ``null``, rollout, actor, and critic auto-detect it from ``config.json``; if you enable a critic, mirror the same Megatron-Bridge settings under ``critic.megatron``.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 36 64
-
-   * - API
-     - Role
-   * - ``self.create_multimodal_turn_state(prompt_ids)``
-     - Start tracking a new trajectory from the initial prompt token IDs.
-   * - ``state.append_text(text)`` / ``state.append_tokens(ids)``
-     - Add user text, tool output, or chat-template markers to the conversation.
-   * - ``state.append_image(raw_bytes)``
-     - Add a PNG or JPEG image (``bytes``) to the current turn.
-   * - ``state.generate_kwargs()``
-     - Get the image kwargs to pass into ``self.generate()`` (empty before any image arrives).
-   * - ``state.record_turn(result)``
-     - Record the model reply for this turn and advance the conversation state for the next turn.
-
-The minimal loop below shows multi-turn generation, image turns, and episode scoring:
+To pass images inside ``MultiAgentLoopWorker``, enable ``rollout.sglang.align_multimodal_inputs: true`` and ``agentloop.is_dynamic_rollout_batch: true`` in your config, then manage text and PNG/JPEG bytes with ``self.create_multimodal_turn_state(prompt_ids)`` so SGLang rollout and Megatron-Bridge training stay aligned:
 
 .. code-block:: python
 
-   from rlinf.workers.agent.agent_loop import (
-       MultiAgentLoopOutput,
-       MultiAgentLoopWorker,
+   state = self.create_multimodal_turn_state(prompt_ids)
+   state.append_image(image_bytes)          # optional: add image(s) before or between turns
+   state.append_text(user_text)             # or state.append_tokens(token_ids)
+   result = await self.generate(
+       state.prompt_ids,
+       sampling_params=sampling_params,
+       **state.generate_kwargs(),
    )
+   row = state.record_turn(result)          # returns AgentLoopOutput with aligned multi_modal_inputs
 
+.. note::
 
-   class VisionAgentLoop(MultiAgentLoopWorker):
-       async def run_one_query(
-           self, prompt_ids: list[int], answer: str
-       ) -> MultiAgentLoopOutput:
-           max_turns = int(self.cfg.agentloop.get("max_turns", 3))
-           max_seq_len = int(self.cfg.runner.seq_length)
-           state = self.create_multimodal_turn_state(prompt_ids)
-           rows = []
-           for turn in range(max_turns):
-               remaining = max_seq_len - len(state.prompt_ids)
-               if remaining <= 0:
-                   break
-               result = await self.generate(
-                   state.prompt_ids,
-                   sampling_params={"max_new_tokens": remaining},
-                   **state.generate_kwargs(),
-               )
-               row = state.record_turn(result)
-               rows.append(row)
-               if turn + 1 == max_turns:
-                   break
-
-               next_text, next_image_bytes = await step_env(row)  # your tool or environment step
-               if next_text is None and next_image_bytes is None:
-                   break
-               # Close the previous assistant message per chat template, including length-capped turns.
-               im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
-               if not row.response_ids or row.response_ids[-1] != im_end_id:
-                   state.append_text("<|im_end|>")
-               state.append_text("\n<|im_start|>user\n")
-               if next_image_bytes is not None:
-                   state.append_image(next_image_bytes)
-               if next_text:
-                   state.append_text(next_text)
-               state.append_text("<|im_end|>\n<|im_start|>assistant\n")
-
-           episode_reward = score_episode(rows, answer)  # your episode scorer
-           for row in rows:
-               row.reward_score = episode_reward
-           if rows:
-               rows[-1].is_end = True
-           return MultiAgentLoopOutput(single_turn_outputs=rows)
-
-When turn 1 already includes an image before the first ``self.generate()`` call, pass the initial text tokens before the image to ``self.create_multimodal_turn_state()`` and call ``state.append_image()`` / ``state.append_text()`` upfront so ``len(state.prompt_ids)`` reflects the full prompt length.
-
-.. warning::
-
-   Megatron-Bridge training rejects ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, or suppress them via ``sampling_params`` during generation.
-
-.. dropdown:: Quick Self-Check
-
-   Run the single-command alignment check against a local VLM checkpoint before launching a full RL run (supports 1, 2, or 8 GPUs via ``cluster.component_placement.actor``):
-
-   .. code-block:: bash
-
-      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=<local_vlm_checkpoint>
-
-.. dropdown:: Advanced: Low-Level generate() Arguments and Trajectory Data Format
-
-   If you manage prompts manually instead of using ``MultiModalTurnState`` returned by ``self.create_multimodal_turn_state()``, keep three contracts aligned on every turn after an image appears:
-
-   - Pass the cumulative ``image_data`` and ``image_spans`` arguments below to ``self.generate()``.
-   - Append each sampled response and expand new images with the same ``<|image_pad|>`` counts as SGLang when advancing ``prompt_ids``.
-   - Populate ``multi_modal_inputs`` on each returned turn output as summarized below:
-
-   .. list-table::
-      :header-rows: 1
-      :widths: 28 72
-
-      * - Argument / Field
-        - Contract & Shape
-      * - ``image_data``
-        - Cumulative list of raw PNG or JPEG bytes, 1-to-1 with ``image_spans``.
-      * - ``image_spans``
-        - Half-open ``[start, end)`` ranges of expanded image pad tokens between ``<|vision_start|>`` and ``<|vision_end|>``.
-      * - ``multi_modal_inputs["pixel_values"]``
-        - Concatenated tensor or cache-shared list of per-image tensors (``multi_modal_inputs`` is ``None`` on text-only turns before any image).
-      * - ``multi_modal_inputs["image_grid_thw"]``
-        - Long tensor of shape ``(N, 3)`` for all ``N`` cumulative images in the turn.
-      * - ``multi_modal_inputs["mm_token_type_ids"]``
-        - ``uint8`` tensor matching ``prompt_ids + response_ids`` length: ``1`` inside real image spans, ``0`` for text. Megatron-Bridge training rejects ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens where this mask is ``0``, so strip them before ``state.append_text()`` or suppress them via ``sampling_params`` in ``self.generate()``.
-
-   Training collation automatically skips trajectory packing on batches with ``multi_modal_inputs`` so distinct images never fold together.
+   Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending text, or suppress them via ``sampling_params``.
 
 Next Steps
 ----------
