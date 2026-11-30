@@ -30,7 +30,7 @@ Overview
 
       Linux robot workstation · NVIDIA GPU for SFT and evaluation
 
-| **Prerequisites:** Connect the devices above and a physical keyboard or a/b/c pedal to the Linux robot workstation. Connect the Robotiq gripper by USB–RS485 and make the UR5e controller reachable from the workstation. Use an NVIDIA GPU on each host that runs SFT or evaluation. See :doc:`Installation </rst_source/start/installation>` for system prerequisites.
+| **Prerequisites:** Connect the devices above and a physical keyboard to the Linux robot workstation. Connect the Robotiq gripper by USB–RS485 and make the UR5e controller reachable from the workstation. Use an NVIDIA GPU on each host that runs SFT or evaluation. See :doc:`Installation </rst_source/start/installation>` for system prerequisites.
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -143,7 +143,7 @@ Setup and Run
          and dataset FPS consistent if you change either setting.
 
          Give the runtime user access to the SpaceMouse, camera, serial
-         adapter, and keyboard or pedal. Select the keyboard explicitly with
+         adapter, and keyboard. Select the keyboard explicitly with
          ``env.eval.keyboard_device`` if discovery picks the wrong device.
          The collector listens to the physical device through Linux evdev.
 
@@ -160,7 +160,7 @@ Setup and Run
 
       Move the SpaceMouse puck to translate or rotate the TCP. The left
       button closes the gripper and the right button opens it. On the
-      keyboard or pedal, press **a** to start, **b** to mark a segment,
+      keyboard, press **a** to start, **b** to mark a segment,
       and **c** to save a successful episode. Press **a** again to discard
       the active recording.
 
@@ -224,7 +224,7 @@ Setup and Run
            rollout.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
            rollout.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
-      Press **a** on the physical keyboard or pedal to start the policy,
+      Press **a** on the physical keyboard to start the policy,
       **c** for success, or **b** for failure. Either outcome ends the
       episode and returns the TCP to its reset pose. Restore the task
       objects before the next trial. Press Ctrl-C to exit.
@@ -252,7 +252,7 @@ for the shared launcher settings.
      - What to check
    * - The camera is missing
      - Verify its serial number and Linux permissions with the standalone Orbbec RGB check.
-   * - The keyboard or pedal does not respond
+   * - The keyboard does not respond
      - Verify the selected input device and its evdev access permissions.
    * - Evaluation cannot load the policy
      - Check that the chosen checkpoint contains ``actor/model_state_dict/full_weights.pt`` and that the statistics path points to the file used in SFT.

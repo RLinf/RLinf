@@ -29,7 +29,7 @@ UR5e 配置与控制
 
       Linux 控制主机 · 微调和评估使用 NVIDIA GPU
 
-| **前置条件：** 将上方设备和实体键盘或 a/b/c 踏板接到 Linux 控制主机。夹爪通过 USB–RS485 连接，控制主机需能访问 UR5e 控制器。运行微调或评估的主机需配备 NVIDIA GPU。系统依赖见 :doc:`安装 </rst_source/start/installation>`。
+| **前置条件：** 将上方设备和实体键盘接到 Linux 控制主机。夹爪通过 USB–RS485 连接，控制主机需能访问 UR5e 控制器。运行微调或评估的主机需配备 NVIDIA GPU。系统依赖见 :doc:`安装 </rst_source/start/installation>`。
 
 观测与动作
 ~~~~~~~~~~
@@ -114,7 +114,7 @@ UR5e 配置与控制
 
          有桌面显示环境时，可以开启 ``env.eval.override_cfg.enable_camera_player`` 检查相机构图，用 ``camera_crop_regions`` 调整裁剪区域。默认记录 224 × 224 的 RGB 图像。修改频率时，采集频率和数据集帧率需保持一致。
 
-         运行采集程序的 Linux 用户需要能访问 SpaceMouse、相机、串口适配器和键盘或踏板。采集程序通过 Linux evdev 读取实体设备。自动识别选错键盘时，用 ``env.eval.keyboard_device`` 指定设备。
+         运行采集程序的 Linux 用户需要能访问 SpaceMouse、相机、串口适配器和键盘。采集程序通过 Linux evdev 读取实体设备。自动识别选错键盘时，用 ``env.eval.keyboard_device`` 指定设备。
 
          采集时复位默认保持夹爪开合状态。开启 ``open_gripper_on_reset`` 可以在 TCP 回位前松开夹爪。夹爪可能在连接激活时移动。连接前清空夹爪周围空间，并确认机械臂的回位路径。
 
@@ -124,7 +124,7 @@ UR5e 配置与控制
 
          bash examples/embodiment/collect_data.sh realworld_ur5e_collect_data
 
-      推拉或转动 SpaceMouse 控制末端平移或旋转，左键闭合夹爪，右键张开。在键盘或踏板上按 **a** 开始记录，按 **b** 标记分段，按 **c** 保存成功的 episode。记录中再次按 **a** 会丢弃这一条。
+      推拉或转动 SpaceMouse 控制末端平移或旋转，左键闭合夹爪，右键张开。在键盘上按 **a** 开始记录，按 **b** 标记分段，按 **c** 保存成功的 episode。记录中再次按 **a** 会丢弃这一条。
 
       启动时和保存成功 episode 后，TCP 会回到配置的复位位姿。开始下一条前先把操作对象放回起始位置。数据集保存在本次运行的日志目录下，目录名为 ``lerobot_dataset/``。正式采集前，先检查一条演示。
 
@@ -164,7 +164,7 @@ UR5e 配置与控制
            rollout.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
            rollout.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
-      在实体键盘或踏板上按 **a** 启动 policy，按 **c** 标记成功，按 **b** 标记失败。标记结果后，评估结束当前 episode 并复位 TCP。把操作对象放回起始位置后再开始下一次评估。按 Ctrl-C 退出。
+      在实体键盘上按 **a** 启动 policy，按 **c** 标记成功，按 **b** 标记失败。标记结果后，评估结束当前 episode 并复位 TCP。把操作对象放回起始位置后再开始下一次评估。按 Ctrl-C 退出。
 
 结果与排错
 ----------
@@ -185,7 +185,7 @@ UR5e 配置与控制
      - 检查方法
    * - 找不到相机
      - 单独测试 Orbbec RGB 采集，核对相机序列号和 Linux 设备权限。
-   * - 键盘或踏板没有响应
+   * - 键盘没有响应
      - 检查选中的输入设备，以及运行用户是否有权限读取对应的 evdev 节点。
    * - 评估无法加载模型
      - 确认 checkpoint 目录包含 ``actor/model_state_dict/full_weights.pt``，并核对统计文件是否与训练时一致。
