@@ -19,17 +19,17 @@ Confirm that your hardware, model, and software stack match the requirements bel
    * - **Not supported**
      - Video or audio inputs, FSDP training, ``session_server.enable: true``, or dedicated ``inference`` / ``actor_inference`` / ``critic_inference`` deployments.
    * - **Hardware**
-     - At least 1 GPU (24 GB+ GPU memory) for the rollout-only verification, or 2× or 8× 80 GB GPUs for the full Actor and Critic training update verification.
+     - Multi-GPU nodes with 80 GB+ GPUs for Megatron-Bridge Actor and Critic training (2× or 8× 80 GB GPUs for the full verification script; 1 GPU with 24 GB+ memory is sufficient for rollout-only verification).
    * - **Requirements**
      - Python 3.12 ``agentic`` environment with SGLang ``0.5.12.post1`` or newer (the default SGLang build in :doc:`version`), Megatron Core 0.18.x, Megatron-Bridge 0.5.0 (:doc:`../extending/mbridge`), and ``fla-core`` (installed by ``requirements/install.sh agentic``).
 
-.. dropdown:: Install the agentic environment
+.. dropdown:: Install the Agentic Environment
 
-   From the repository root, create the Python 3.12 ``agentic`` environment (see :doc:`../start/installation` for mirror and installer flags; Megatron-Bridge requires Python 3.12 rather than the Python 3.11 reasoning image):
+   From the repository root, create the Python 3.12 ``agentic`` environment (see :doc:`../start/installation` for mirror and installer flags; Megatron-Bridge requires Python 3.12, so do not use the Python 3.11 reasoning image):
 
    .. code-block:: bash
 
-      bash requirements/install.sh agentic --sglang 0.5.12.post1 && source .venv/bin/activate
+      bash requirements/install.sh agentic && source .venv/bin/activate
 
 Configure Training
 ------------------
@@ -40,8 +40,6 @@ Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_mult
 
    agentloop:
      is_dynamic_rollout_batch: true
-   session_server:
-     enable: false
    rollout:
      model:
        model_type: qwen3_5
@@ -109,7 +107,7 @@ The check passes when both rollout turns print ``passed`` and the printed JSON s
 
 .. dropdown:: 1-GPU Rollout-Only and 8-GPU Checks
 
-   Override GPU selection with ``cluster.component_placement.actor``. Without an override, the script uses GPUs ``0-1`` when all host GPUs are visible; under restricted GPU visibility, it runs on all exposed GPUs when 1, 2, or 8 are visible (including non-contiguous indices) and selects the first 2 when 3–7 are visible:
+   Override GPU selection with ``cluster.component_placement.actor`` (default 2 GPUs, or all visible GPUs when 1 or 8 are exposed):
 
    - **1 GPU** (rollout-only): skips the 2-GPU tensor-parallel Megatron update and verifies two-turn image alignment only (passes when logs print ``Turn 2 passed``).
    - **8 GPUs** (``0-7``): runs the full Actor and Critic update check with ``TP=2, DP=4``.
@@ -149,7 +147,7 @@ Multi-turn image alignment coordinates the agent, rollout, and Megatron-Bridge t
 2. **Span-isolated SGLang rollout**: SGLang encodes real images only inside the marked image spans and keeps image placeholder tokens emitted in generated text as ordinary text tokens.
 3. **Mask-aware Megatron-Bridge forward**: Training keeps the full token sequence and native PP/CP layout intact while inserting vision features into the token embeddings and computing M-RoPE indices only for real image tokens.
 
-.. dropdown:: Cross-Backend Logprob Differences
+.. note::
 
    Alignment guarantees identical processed images and image spans across SGLang and Megatron-Bridge; small numerical logprob differences across inference and training kernels remain normal.
 

@@ -179,22 +179,22 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     [torch.cat((mask[1:], mask.new_zeros(1))) for mask in response_rows]
                 )
             module = unwrap_model(model)
-            with self.ragged_model_inputs(batch, module, rows) as model_inputs:
-                packed_params = model_inputs["packed_seq_params"]
-                output = self.custom_forward(
-                    model,
-                    **model_inputs,
-                    sequence_parallel=self.transformer_config.sequence_parallel,
-                    logits_processor=logits_processor,
-                    logits_processor_args=logits_processor_args,
-                    mtp_labels=label if train_mtp else None,
-                    mtp_loss_mask=mtp_mask,
-                    temperature=self.cfg.algorithm.sampling_params.temperature,
-                    lm_head_chunk_size=self.lm_head_chunk_size,
-                    calculate_entropy=(
-                        self.calculate_entropy if self.lm_head_chunk_size else False
-                    ),
-                )
+            model_inputs = self.ragged_model_inputs(batch, module, rows)
+            packed_params = model_inputs["packed_seq_params"]
+            output = self.custom_forward(
+                model,
+                **model_inputs,
+                sequence_parallel=self.transformer_config.sequence_parallel,
+                logits_processor=logits_processor,
+                logits_processor_args=logits_processor_args,
+                mtp_labels=label if train_mtp else None,
+                mtp_loss_mask=mtp_mask,
+                temperature=self.cfg.algorithm.sampling_params.temperature,
+                lm_head_chunk_size=self.lm_head_chunk_size,
+                calculate_entropy=(
+                    self.calculate_entropy if self.lm_head_chunk_size else False
+                ),
+            )
 
             if module.post_process:
                 output_rows = {
