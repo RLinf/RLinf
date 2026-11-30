@@ -367,7 +367,7 @@ If the parser lives outside RLinf, export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 
 Multi-Turn Visual Agents (Qwen3.5)
 ----------------------------------
 
-For multi-turn Qwen3.5 or Qwen3.8 agents that receive image observations, subclass ``MultiAgentLoopWorker`` instead of ``AgentLoopWorker`` in Step 3 and override ``run_one_query()`` directly. Use ``self.create_multimodal_turn_state(prompt_ids)`` to expand image pad tokens, track image spans, and cache image tensors; see :doc:`../guides/qwen35_multi_turn_images` for the matching training setup.
+For multi-turn Qwen3.5 or Qwen3.8 agents that receive image observations, subclass ``MultiAgentLoopWorker`` instead of ``AgentLoopWorker`` in Step 3 and implement ``run_one_query()``. Use ``self.create_multimodal_turn_state(prompt_ids)`` to track text and images across turns; see :doc:`../guides/qwen35_multi_turn_images` for the matching training setup.
 
 .. list-table::
    :header-rows: 1
@@ -376,15 +376,15 @@ For multi-turn Qwen3.5 or Qwen3.8 agents that receive image observations, subcla
    * - API
      - Role
    * - ``self.create_multimodal_turn_state(prompt_ids)``
-     - Initialize per-trajectory state sharing the worker's Hugging Face processor, ``actor.model.precision`` dtype, and image cache.
+     - Start tracking a new trajectory from the initial prompt token IDs.
    * - ``state.append_text(text)`` / ``state.append_tokens(ids)``
-     - Append text or token IDs to ``state.prompt_ids`` (such as chat-template tags or user messages).
+     - Add user text, tool output, or chat-template markers to the conversation.
    * - ``state.append_image(raw_bytes)``
-     - Decode PNG or JPEG ``bytes``, preprocess the image, insert exact ``<|image_pad|>`` tokens wrapped by ``<|vision_start|>`` and ``<|vision_end|>`` into ``state.prompt_ids``, and record the span.
+     - Add a PNG or JPEG image (``bytes``) to the current turn.
    * - ``state.generate_kwargs()``
-     - Return image kwargs for ``self.generate()`` (empty dict before any image arrives).
+     - Get the image kwargs to pass into ``self.generate()`` (empty before any image arrives).
    * - ``state.record_turn(result)``
-     - Build an ``AgentLoopOutput`` for this turn with aligned ``multi_modal_inputs`` (default ``is_end=False``) and append the sampled response tokens to ``state.prompt_ids``.
+     - Record the model reply for this turn and advance the conversation state for the next turn.
 
 The minimal loop below shows multi-turn generation, image turns, and episode scoring:
 
@@ -439,9 +439,11 @@ The minimal loop below shows multi-turn generation, image turns, and episode sco
                rows[-1].is_end = True
            return MultiAgentLoopOutput(single_turn_outputs=rows)
 
-.. note::
+When turn 1 already includes an image before the first ``self.generate()`` call, pass the initial text tokens before the image to ``self.create_multimodal_turn_state()`` and call ``state.append_image()`` / ``state.append_text()`` upfront so ``len(state.prompt_ids)`` reflects the full prompt length.
 
-   When turn 1 already includes an image before the first ``self.generate()`` call, pass the tokens before the image to ``self.create_multimodal_turn_state()`` and call ``state.append_image()`` / ``state.append_text()`` upfront; ``len(state.prompt_ids)`` then tracks the true expanded prompt length.
+.. warning::
+
+   Megatron-Bridge training rejects ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, or suppress them via ``sampling_params`` during generation.
 
 .. dropdown:: Advanced: Low-Level generate() Arguments and Trajectory Data Format
 
