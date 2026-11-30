@@ -3,14 +3,14 @@ DreamZero SGLang 评测
 
 通过 RLinf 的 SGLang embodied 后端，使用 SGLang 原生 Diffusers 格式的 DreamZero checkpoint 在 LIBERO 上评测 DreamZero。
 
-与 :doc:`../../examples/embodied/sft_dreamzero` 中的原生评测相比，每个 rollout worker 会在分配的 GPU 上独立启动并管理一个 SGLang Diffusion server 进程，不在 worker 内加载庞大的 DreamZero 网络。rollout worker 保留 DreamZero 数据变换栈，通过 VLA action API 向本地 server 发送批量观测，再将返回的动作块反归一化后送入 LIBERO。
+与 :doc:`../../examples/embodied/sft_dreamzero` 中的原生评测相比，此后端在独立的 SGLang server 进程中运行 DreamZero 网络。RLinf v0.4 由评测驱动脚本启动 server，并将 URL 分配给 rollout worker。worker 保留 DreamZero 数据变换栈，通过 VLA action API 发送观测，再将返回的动作块反归一化后送入 LIBERO。
 
 安装测试环境
 ------------
 
 DreamZero SGLang 评测需要 CUDA 13.0 及以上版本。
 
-克隆 RLinf 并安装 embodied、LIBERO 与 DreamZero 依赖：
+单独克隆 RLinf v0.4，安装 embodied、LIBERO 与 DreamZero 依赖：
 
 .. tab-set::
 
@@ -18,8 +18,9 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本。
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero
+         git clone --branch v0.4 --single-branch https://github.com/RLinf/RLinf.git ./RLinf-dreamzero
          cd ./RLinf-dreamzero
+         git describe --tags --exact-match
          bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero
          source .venv-dreamzero/bin/activate
 
@@ -27,10 +28,13 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本。
 
       .. code-block:: bash
 
-         git clone https://gh-proxy.com/github.com/RLinf/RLinf.git ./RLinf-dreamzero
+         git clone --branch v0.4 --single-branch https://gh-proxy.com/github.com/RLinf/RLinf.git ./RLinf-dreamzero
          cd ./RLinf-dreamzero
+         git describe --tags --exact-match
          bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero --use-mirror
          source .venv-dreamzero/bin/activate
+
+版本检查命令应输出 ``v0.4``\ 。
 
 若虚拟环境中未包含 ``RLinf/dreamzero``，克隆并导出 ``DREAMZERO_PATH``：
 
@@ -103,7 +107,7 @@ checkpoint 中通常包含 ``experiment_cfg/metadata.json``。如缺失，可从
    * - ``rollout.rollout_backend: sglang``
      - 选择 SGLang rollout 后端。
    * - ``rollout.sglang.serving_mode: embodied``
-     - 启用具身 SGLang rollout worker，由每个 worker 在分配的 GPU 上启动并管理本地 server。
+     - 启用具身 SGLang rollout。
    * - ``rollout.sglang.server.pipeline_config.default_num_inference_steps``
      - server 侧 DreamZero 去噪步数。
    * - ``rollout.sglang.server.pipeline_config.cfg_scale``
@@ -124,12 +128,17 @@ checkpoint 中通常包含 ``experiment_cfg/metadata.json``。如缺失，可从
 并行覆盖参数
 ------------
 
-RLinf 会根据 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导每个 server 实例占用的 GPU 数。要在 ``libero_spatial_dreamzero_eval_sglang`` 上开启 2 卡 CFG 并行，直接覆盖 ``cfg_parallel_degree`` 即可：
+CFG 并行是可选项，保持 ``cfg_parallel_degree: 1`` 即不开启。此 DreamZero 配置的 ``rollout.sglang.server.num_gpus`` 应设为 ``tp_size * sp_degree * cfg_parallel_degree``\ 。
+
+RLinf v0.4 优先使用显式的 ``num_gpus``；缺省时只计算外层 ``tensor_parallel_size * pipeline_parallel_size``，不会计入 SP 或 CFG。YAML 默认写了 ``num_gpus: 1``，调整并行度时需同步修改。
+
+例如，使用两卡 SP 并行，TP 和 CFG 并行度均保持为 ``1``\ ：
 
 .. code-block:: bash
 
    bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-     rollout.sglang.server.cfg_parallel_degree=2 \
+     rollout.sglang.server.num_gpus=2 \
+     rollout.sglang.server.sp_degree=2 \
      rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 验证

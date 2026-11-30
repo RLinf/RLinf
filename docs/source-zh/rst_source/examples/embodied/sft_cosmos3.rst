@@ -36,6 +36,7 @@ Cosmos3 监督微调与 NFT 训练（LIBERO）
 ----
 
 .. include:: _setup_common.rst
+   :end-before: 然后，使用下列两种方式之一准备依赖
 
 安装 Cosmos3 训练环境（``--env libero`` 会一并安装 LIBERO 仿真环境）：
 
@@ -59,15 +60,26 @@ Cosmos3 监督微调与 NFT 训练（LIBERO）
 
 克隆 ``cosmos-framework`` 并导出路径，供 RLinf 加载 Cosmos3 数据变换与归一化统计文件：
 
-.. code-block:: bash
+.. tab-set::
 
-   git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
-   export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
+   .. tab-item:: 海外源
+
+      .. code-block:: bash
+
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+         export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
+
+   .. tab-item:: 国内镜像
+
+      .. code-block:: bash
+
+         git clone https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+         export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
 
 Nano SFT 离线缓存
 ~~~~~~~~~~~~~~~~~
 
-Nano SFT 和基座 DCP 转换会读取 Hugging Face 缓存中的 ``Qwen3-VL-8B-Instruct`` 与 ``Wan2.2-TI2V-5B``。离线机器需先将它们下载到 ``HF_HOME``，启动前再设置 ``HF_HUB_OFFLINE=1`` 和 ``TRANSFORMERS_OFFLINE=1``：
+Nano SFT 和基座 DCP 转换会读取 Hugging Face 缓存中的 ``Qwen3-VL-8B-Instruct`` 与 ``Wan2.2-TI2V-5B``。离线机器需先将它们下载到 ``HF_HOME``，启动前再导出 ``HF_HUB_OFFLINE=1`` 和 ``TRANSFORMERS_OFFLINE=1``：
 
 .. tab-set::
 
@@ -93,15 +105,28 @@ Nano SFT 和基座 DCP 转换会读取 Hugging Face 缓存中的 ``Qwen3-VL-8B-I
 准备数据
 --------
 
-将 ``data.train_data_paths`` 指向原始 LIBERO LeRobot v3 目录（``data_type: libero_all`` 要求目录下包含 ``libero_spatial``、``libero_object``、``libero_goal`` 和 ``libero_10``）。数据加载器会在训练时在线把 LIBERO 的 7 维 axis-angle 动作转为 10 维 rot6d，并用 ``libero_native_frame_wise_relative_rot6d.json`` 完成 quantile 归一化。
+将 4 个 LIBERO LeRobot v3 套件下载到 ``./data/LIBERO_LeRobot_v3``\ （``data_type: libero_all`` 需要全部 4 个子目录；若仅训练 ``data_type: libero_10`` 可只下载 ``libero_10``）：
 
-.. code-block:: yaml
+.. tab-set::
 
-   data:
-     train_data_paths: ./data/LIBERO_LeRobot_v3
-     data_type: "libero_all"   # 也可设为 "libero_10" 仅训练单个套件
+   .. tab-item:: 海外源
 
-训练与评测必须使用相同的 ``action_normalization``\ （``quantile_rot``）和同一份 ``action_stats_path`` 统计文件。
+      .. code-block:: bash
+
+         for suite in libero_spatial libero_object libero_goal libero_10; do
+           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
+         done
+
+   .. tab-item:: 国内镜像
+
+      .. code-block:: bash
+
+         export HF_ENDPOINT=https://hf-mirror.com
+         for suite in libero_spatial libero_object libero_goal libero_10; do
+           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
+         done
+
+Cosmos3 数据加载器会在训练时在线把 LIBERO 的 7 维 axis-angle 动作转为 10 维 rot6d，并用 ``libero_native_frame_wise_relative_rot6d.json`` 完成 quantile 归一化。随仓库提供的统计文件基于 20 FPS 的 LIBERO 数据计算；若使用 10 FPS 社区数据集，请重算对应统计文件，并确保训练与评测使用相同的 ``action_normalization``\ （``quantile_rot``）和同一份 ``action_stats_path``。
 
 动作表示说明
 ~~~~~~~~~~~~
@@ -127,7 +152,7 @@ Cosmos3 模型内部预测 10 维 rot6d 动作，LIBERO 环境接收 7 维 axis-
 Cosmos3-Nano SFT
 ----------------
 
-Nano SFT 从 DCP 格式的 ``nvidia/Cosmos3-Nano`` 基座权重热启动。先下载 Hugging Face Diffusers 快照：
+Nano SFT 从 DCP 格式的 ``nvidia/Cosmos3-Nano`` 基座权重热启动，并读取本地的 Qwen3-VL tokenizer 与 Wan2.2 VAE。先下载这三份资源：
 
 .. tab-set::
 
@@ -136,6 +161,8 @@ Nano SFT 从 DCP 格式的 ``nvidia/Cosmos3-Nano`` 基座权重热启动。先�
       .. code-block:: bash
 
          hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
+         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ./assets/Wan2.2-TI2V-5B
 
    .. tab-item:: 国内镜像
 
@@ -143,19 +170,19 @@ Nano SFT 从 DCP 格式的 ``nvidia/Cosmos3-Nano`` 基座权重热启动。先�
 
          export HF_ENDPOINT=https://hf-mirror.com
          hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
+         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ./assets/Wan2.2-TI2V-5B
 
-在训练用虚拟环境中将 Diffusers 快照转为 DCP，确保 DCP 元数据与训练 Python 版本一致：
+在训练用虚拟环境中将 Diffusers 快照转为 DCP，确保 DCP 元数据与训练 Python 版本一致（离线机器请先导出 ``HF_HUB_OFFLINE=1`` 和 ``TRANSFORMERS_OFFLINE=1``）：
 
 .. code-block:: bash
 
-   export HF_HUB_OFFLINE=1
-   export TRANSFORMERS_OFFLINE=1
    python -m cosmos_framework.scripts.convert_model_to_dcp \
      --checkpoint-path ./assets/Cosmos3-Nano \
      --no-use-ema-weights \
      -o ./assets/Cosmos3-Nano-DCP-py311
 
-编辑 ``examples/sft/config/libero_sft_cosmos3.yaml``，填写本地模型、tokenizer、VAE、统计文件与数据路径：
+在 ``examples/sft/config/libero_sft_cosmos3.yaml`` 中配置本地路径：
 
 .. code-block:: yaml
 
@@ -175,7 +202,7 @@ Nano SFT 从 DCP 格式的 ``nvidia/Cosmos3-Nano`` 基座权重热启动。先�
 
    bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
 
-脚本使用 FSDP2 在各 GPU 上分片训练，日志写入 ``logs/<时间戳>-libero_sft_cosmos3/run_embodiment.log``，每隔 ``runner.save_interval`` 步将 checkpoint 存至 ``checkpoints/global_step_<N>/``。断点续训时设置 ``runner.resume_dir`` 即可。
+训练使用 FSDP2 在各 GPU 上分片，日志写入 ``logs/<时间戳>-libero_sft_cosmos3/``，每隔 ``runner.save_interval`` 步将 checkpoint 存至 ``<log_path>/<experiment_name>/checkpoints/global_step_<N>/``。断点续训时设置 ``runner.resume_dir`` 即可。
 
 .. warning::
 
@@ -184,7 +211,7 @@ Nano SFT 从 DCP 格式的 ``nvidia/Cosmos3-Nano`` 基座权重热启动。先�
 Cosmos3-Edge SFT
 ----------------
 
-Edge SFT 使用 ``examples/sft/config/libero_sft_cosmos3_edge.yaml``，采用 Nemotron 主干和 Edge processor。先下载完整 Edge 快照与 Wan2.2 VAE：
+Edge SFT 使用 ``examples/sft/config/libero_sft_cosmos3_edge.yaml``，采用 Nemotron 主干和 Edge processor（``data_type: libero_all`` 至少需要 4 张 GPU）。先下载完整 Edge 快照与 Wan2.2 VAE：
 
 .. tab-set::
 
@@ -226,7 +253,7 @@ Edge SFT 使用 ``examples/sft/config/libero_sft_cosmos3_edge.yaml``，采用 Ne
 
 保留原始 ``./assets/Cosmos3-Edge`` 目录供 ``actor.model.tokenizer_path`` 读取 Edge processor 元数据与 tokenizer。
 
-在 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 中配置本地路径（``data_type: libero_all`` 至少需要 4 张 GPU）：
+在 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 中配置本地路径：
 
 .. code-block:: yaml
 
@@ -270,15 +297,17 @@ SFT 关键配置
    * - ``runner.max_steps`` / ``save_interval``
      - 总训练步数与保存间隔。
 
+.. _cosmos3-checkpoint-conversion:
+
 转换 Checkpoint
 ---------------
 
-SFT 产出的权重位于 ``checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。SGLang 评测和 NFT 训练都需要 Diffusers 组件目录 ``model_diffusers``。使用架构匹配的 Diffusers 目录作为模板即可同时支持 Nano 与 Edge 导出：
+SFT 产出的权重位于 ``logs/<时间戳>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。SGLang 评测和 NFT 训练都需要 Diffusers 组件目录 ``model_diffusers``。使用架构匹配的 Diffusers 目录作为模板即可同时支持 Nano 与 Edge 导出：
 
 .. code-block:: bash
 
    python -m toolkits.cosmos3.convert_checkpoint \
-     --src ./results/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
+     --src ./logs/<时间戳>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
      --base-model-path ./assets/Cosmos3-Edge \
      --out ./assets/cosmos3-edge-policy-liberoall-10k
 
@@ -320,7 +349,7 @@ SFT 产出的权重位于 ``checkpoints/global_step_<N>/actor/model_state_dict/f
 Cosmos3-Edge NFT 训练
 ---------------------
 
-导出 ``model_diffusers`` 后，在 LIBERO-Spatial 上使用 Diffusion-NFT 与 SGLang rollout 启动 Cosmos3-Edge 训练。先编辑 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 中的本地路径：
+导出 ``model_diffusers`` 后，在 LIBERO-Spatial 上使用 Diffusion-NFT 与 SGLang rollout 启动 Cosmos3-Edge 训练。默认配置 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 面向 **4 张 80 GB GPU**\ （``actor``、``env``、``rollout`` 同卡部署在 ``0-3``）。先在该 YAML 中配置本地路径：
 
 .. code-block:: yaml
 
@@ -336,9 +365,9 @@ Cosmos3-Edge NFT 训练
 
    bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang
 
-每个 rollout worker 会在初始化时于分配的 GPU 上启动专属 SGLang Diffusion server，训练结束时自动关闭。权重同步采用 patch 模式：第 0 步建立完整基线权重，后续步骤仅同步发生变化的权重元素。若 actor 与 rollout 同卡部署显存紧张，可同时开启 ``rollout.enable_offload: true`` 与 ``actor.enable_offload: true``。
+每个 rollout worker 会在初始化时于分配的 GPU 上启动专属 SGLang Diffusion server，训练结束时自动关闭。权重同步采用 patch 模式：第 0 步建立完整基线权重，后续步骤仅同步发生变化的权重元素。若 actor 与 rollout 同卡部署显存紧张，可同时开启 ``rollout.enable_offload=true`` 与 ``actor.enable_offload=true``。
 
-训练完成后，按 :doc:`Cosmos3 SGLang 评测 <../../evaluations/guides/cosmos3_sglang>` 导出并评测最终 checkpoint。
+训练完成后，先按 :ref:`cosmos3-checkpoint-conversion` 导出最终权重，再按 :doc:`Cosmos3 SGLang 评测 <../../evaluations/guides/cosmos3_sglang>` 评测。
 
 可视化与结果
 ------------
@@ -348,6 +377,12 @@ Cosmos3-Edge NFT 训练
 .. code-block:: bash
 
    tensorboard --logdir ./logs --port 6006
+
+Cosmos3-Edge NFT 训练重点关注以下指标：
+
+- ``train/actor/loss`` 与 ``train/actor/grad_norm``：actor Diffusion-NFT 损失与梯度范数（各步应保持有限值）。
+- ``rollout/success_once`` 与 ``rollout/return``：LIBERO-Spatial 采样成功率与回合回报。
+- ``time/sync_weights``：第 0 步完成全量基线同步，后续步骤以增量 patch 快速同步。
 
 各项指标定义见 :doc:`训练指标 </rst_source/reference/metrics>`。
 
@@ -363,7 +398,7 @@ Cosmos3-Edge NFT 训练
    * - 80 GB GPU 初始化即 OOM
      - 保持 ``actor.model.load_to_device: false``；同卡运行 SGLang NFT 时同时开启 ``rollout.enable_offload: true`` 和 ``actor.enable_offload: true``。
    * - 报 ``sglang version 0.0.0.dev... is not supported``
-     - 带 ``SETUPTOOLS_SCM_PRETEND_VERSION=0.5.19`` 重新安装 ``../sglang-cosmos3/python``。
+     - 带 ``SETUPTOOLS_SCM_PRETEND_VERSION=0.5.19`` 重新安装 ``.venv-sglang/sglang-cosmos3/python``。
    * - SFT 热启动报动作头形状不匹配
      - 确认 ``keys_to_skip_loading`` 已跳过基座 DROID 8 维动作头（``examples/embodiment/config/model/cosmos3.yaml`` 默认已配置）。
    * - 离线环境卡在 Hugging Face 下载

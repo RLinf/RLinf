@@ -7239,8 +7239,11 @@ def test_cosmos3_action_codec_validation_and_1d_array():
         Cosmos3ActionCodec.prepare_images(obs_mismatch, 1, 16, 16)
 
 
-def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes():
+def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes(monkeypatch):
+    from types import SimpleNamespace
+
     from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
+    from rlinf.scheduler import Worker
 
     class _WrappedLayer(torch.nn.Module):
         def __init__(self):
@@ -7263,12 +7266,49 @@ def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes():
     torch.testing.assert_close(
         model.omni.net["layer"]._checkpoint_wrapped_module.weight, expected
     )
+    monkeypatch.setattr(Worker, "torch_device_type", "xpu")
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: True, current_device=lambda: 3),
+    )
     model.omni.tensor_kwargs = {"device": 0}
-    assert model._compute_device() == torch.device("cuda", 0)
+    assert model._compute_device() == torch.device("xpu", 0)
     model.omni.tensor_kwargs = {"device": "0"}
-    assert model._compute_device() == torch.device("cuda", 0)
+    assert model._compute_device() == torch.device("xpu", 0)
+    model.omni.tensor_kwargs = {"device": "xpu"}
+    assert model._compute_device() == torch.device("xpu", 3)
+    model.omni.tensor_kwargs = {"device": torch.device("xpu")}
+    assert model._compute_device() == torch.device("xpu", 3)
+    model.omni.tensor_kwargs = {"device": torch.device("xpu", 1)}
+    assert model._compute_device() == torch.device("xpu", 1)
     model.omni.tensor_kwargs = {"device": torch.device("cpu")}
     assert model._compute_device() == torch.device("cpu")
+
+
+def test_cosmos3_guard_flash_attn_namespace_sets_version(monkeypatch):
+    import importlib.metadata
+    import sys
+    import types
+
+    from rlinf.models.embodiment.cosmos3 import _guard_flash_attn_namespace
+
+    for preset, version_fn, expected in [
+        (None, lambda _: "2.7.4", "2.7.4"),
+        (
+            None,
+            lambda n: (_ for _ in ()).throw(importlib.metadata.PackageNotFoundError(n)),
+            "0.0.0",
+        ),
+        ("2.8.0", lambda _: "2.7.4", "2.8.0"),
+    ]:
+        mod = types.ModuleType("flash_attn")
+        if preset is not None:
+            mod.__version__ = preset
+        monkeypatch.setitem(sys.modules, "flash_attn", mod)
+        monkeypatch.setattr(importlib.metadata, "version", version_fn)
+        _guard_flash_attn_namespace()
+        assert mod.__version__ == expected
 
 
 def test_cosmos3_convert_checkpoint_export_from_template_handles_wrapped_keys(tmp_path):
@@ -7349,3 +7389,111 @@ def test_cosmos3_sglang_adapter_preserves_seed_zero_and_independent_nft_seed():
     )
     assert train_payload["seed"] == 11
     assert state["nft_noise_seed"] == 22
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing_ema", "shape_mismatch", "bytes_metadata", "complete_ema", "skipped_ema"],
+)
+def test_cosmos3_native_checkpoint_validates_dcp_metadata(tmp_path, monkeypatch, case):
+    import sys
+    import types
+
+    import torch.distributed.checkpoint as dcp
+
+    from rlinf.models.embodiment.cosmos3.checkpoint_loader import (
+        load_pretrained_checkpoint,
+        native_checkpoint_covers_language_model,
+    )
+    from rlinf.models.embodiment.cosmos3.weight_mapping import strip_wrapper_prefixes
+
+    def _make_net(fill: float) -> torch.nn.Module:
+        inner = torch.nn.Module()
+        inner.register_parameter("weight", torch.nn.Parameter(torch.full((2, 2), fill)))
+        layer = torch.nn.Module()
+        layer._checkpoint_wrapped_module = inner
+        lm = torch.nn.Module()
+        lm.layer = layer
+        net = torch.nn.Module()
+        net.language_model = lm
+        net.action_head = torch.nn.Parameter(torch.full((2,), fill))
+        return net
+
+    model = torch.nn.Module()
+    model.net = _make_net(1.0)
+    model.net_ema = _make_net(-999.0)
+
+    dcp_state = {
+        "net.language_model.layer.weight": torch.full((2, 2), 2.0),
+        "net.action_head": torch.full((2,), 3.0),
+    }
+    if case == "shape_mismatch":
+        dcp_state["net_ema.language_model.layer.weight"] = torch.full((4, 4), 7.0)
+        dcp_state["net_ema.action_head"] = torch.full((2,), 8.0)
+    elif case == "bytes_metadata":
+        dcp_state["net_ema.language_model.layer.weight"] = {"non_tensor": True}
+        dcp_state["net_ema.action_head"] = torch.full((2,), 8.0)
+    elif case in {"complete_ema", "skipped_ema"}:
+        dcp_state["net_ema.language_model.layer.weight"] = torch.full((2, 2), 7.0)
+        dcp_state["net_ema.action_head"] = torch.full((2,), 8.0)
+
+    dcp_dir = tmp_path / "model"
+    dcp.save(
+        state_dict=dcp_state,
+        storage_writer=dcp.FileSystemWriter(dcp_dir),
+        no_dist=True,
+    )
+
+    if case == "bytes_metadata":
+        lm_bytes_dir = tmp_path / "lm_bytes"
+        dcp.save(
+            state_dict={"net.language_model.layer.weight": {"non_tensor": True}},
+            storage_writer=dcp.FileSystemWriter(lm_bytes_dir),
+            no_dist=True,
+        )
+        assert not native_checkpoint_covers_language_model(model, str(lm_bytes_dir), [])
+    elif case == "complete_ema":
+        assert native_checkpoint_covers_language_model(model, str(tmp_path), [])
+        assert not native_checkpoint_covers_language_model(
+            model, str(tmp_path), ["language_model"]
+        )
+
+    def _fake_load_model(
+        target, checkpoint_path, credential_path, keys_to_skip_loading
+    ):
+        skips = [k for k in (keys_to_skip_loading or []) if k]
+        meta = dcp.FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata
+        targets = {
+            strip_wrapper_prefixes(k): t
+            for k, t in target.state_dict().items()
+            if not any(s in strip_wrapper_prefixes(k) for s in skips)
+            and getattr(meta.get(strip_wrapper_prefixes(k)), "size", None) == t.shape
+        }
+        if targets:
+            dcp.load(
+                state_dict=targets,
+                storage_reader=dcp.FileSystemReader(checkpoint_path),
+                no_dist=True,
+            )
+
+    loader_mod = types.ModuleType("cosmos_framework.utils.generator.model_loader")
+    loader_mod._is_safetensors_checkpoint = lambda path, cred: False
+    loader_mod._load_model = _fake_load_model
+    for name in (
+        "cosmos_framework",
+        "cosmos_framework.utils",
+        "cosmos_framework.utils.generator",
+    ):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(
+        sys.modules, "cosmos_framework.utils.generator.model_loader", loader_mod
+    )
+
+    skips = ["net_ema"] if case == "skipped_ema" else []
+    load_pretrained_checkpoint(model, str(tmp_path), "native", skips)
+    expected = (7.0, 8.0) if case == "complete_ema" else (2.0, 3.0)
+    torch.testing.assert_close(
+        model.net_ema.language_model.layer._checkpoint_wrapped_module.weight,
+        torch.full((2, 2), expected[0]),
+    )
+    torch.testing.assert_close(model.net_ema.action_head, torch.full((2,), expected[1]))

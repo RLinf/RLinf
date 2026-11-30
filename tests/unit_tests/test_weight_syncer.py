@@ -2442,7 +2442,8 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
 
 
 @pytest.mark.skipif(
-    Worker.accelerator_type != AcceleratorType.NV_GPU,
+    Worker.accelerator_type != AcceleratorType.NV_GPU
+    or not Worker.torch_platform.is_available(),
     reason="Requires CUDA IPC tensor handles",
 )
 def test_fsdp_llm_actor_cuda_ipc_weight_sync():
@@ -3218,6 +3219,193 @@ def test_sglang_router_verify_routes_and_embodied_paths():
         ("init_router",),
         ("verify_routes", ["/v1/actions/generations"]),
     ]
+
+
+@pytest.mark.parametrize("method", ["shutdown", "async_shutdown"])
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+def test_sglang_backend_shutdown_terminates_on_client_error(method, error_type):
+    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
+
+    events = []
+
+    class Client:
+        async def aclose(self):
+            events.append("close")
+            raise error_type("client close failed")
+
+    class Process:
+        def terminate(self):
+            events.append("terminate")
+
+    backend = SGLangServerBackend(
+        {}, None, acquire_free_port=None, log_info=None, log_error=None
+    )
+    backend._client = Client()
+    backend._process = Process()
+    with pytest.raises(error_type, match="client close failed"):
+        if method == "async_shutdown":
+            asyncio.run(backend.async_shutdown())
+        else:
+            backend.shutdown()
+    assert events == ["close", "terminate"]
+    assert backend._client is backend._process is None
+    asyncio.run(backend.async_shutdown())
+    backend.shutdown()
+    assert events == ["close", "terminate"]
+
+
+@pytest.mark.parametrize("failed_client", ["backend", "router"])
+def test_embodied_stop_cleans_both_clients_on_error(failed_client):
+    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
+    from rlinf.workers.rollout.sglang.sglang_embodied_worker import SGLangEmbodiedWorker
+
+    events = []
+
+    class Client:
+        def __init__(self, name):
+            self.name = name
+
+        async def aclose(self):
+            events.append(self.name)
+            if self.name == failed_client:
+                raise RuntimeError(f"{self.name} close failed")
+
+    class Process:
+        def terminate(self):
+            events.append("terminate")
+
+    backend = SGLangServerBackend(
+        {}, None, acquire_free_port=None, log_info=None, log_error=None
+    )
+    backend._client = Client("backend")
+    backend._process = Process()
+    worker = SGLangEmbodiedWorker.__new__(SGLangEmbodiedWorker)
+    worker._backend = backend
+    worker._router_client = Client("router")
+    worker.http_client = backend._client
+    worker._weights_ready = True
+    worker.sglang_server_url = "http://localhost:9000"
+    with pytest.raises(RuntimeError, match=f"{failed_client} close failed"):
+        asyncio.run(worker.stop())
+    assert events == ["backend", "terminate", "router"]
+    assert worker._backend is worker._router_client is worker.http_client is None
+    assert not worker._weights_ready
+    assert worker.sglang_server_url is None
+    asyncio.run(worker.stop())
+    assert events == ["backend", "terminate", "router"]
+
+
+@pytest.mark.parametrize("operation", ["release", "resume"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
+    monkeypatch, operation, fail
+):
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    pytest.importorskip("sglang.multimodal_gen.runtime.managers.scheduler")
+    from rlinf.hybrid_engines.sglang.common.embodied_scheduler import Scheduler
+
+    class MovableModule(torch.nn.Module):
+        # Meta tensors exercise device migration without requiring an accelerator.
+        def __init__(self, fail=False):
+            super().__init__()
+            self.register_buffer("weight", torch.empty(2, device="meta"))
+            self.fail = fail
+
+        def to(self, device):
+            self.to_empty(device=device)
+            if self.fail:
+                raise RuntimeError("partial device move failed")
+            return self
+
+    sync_calls = []
+    empty_cache_calls = []
+    monkeypatch.setattr(
+        Worker.torch_platform,
+        "current_stream",
+        lambda: SimpleNamespace(synchronize=lambda: sync_calls.append("sync")),
+    )
+    monkeypatch.setattr(
+        Worker.torch_platform, "empty_cache", lambda: empty_cache_calls.append("cache")
+    )
+    first, second = MovableModule(), MovableModule()
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.worker = SimpleNamespace(
+        pipeline=SimpleNamespace(modules={"first": first, "second": second})
+    )
+    scheduler._rlinf_worker = object()
+    scheduler._offloaded_modules = {}
+    scheduler._is_offloaded = False
+    scheduler._weights_ready = True
+    scheduler._sync_failed = False
+    if operation == "resume":
+        scheduler.release_memory_occupation()
+        assert first.weight.device.type == second.weight.device.type == "cpu"
+    sync_calls.clear()
+    empty_cache_calls.clear()
+    second.fail = fail
+    move = (
+        scheduler.release_memory_occupation
+        if operation == "release"
+        else scheduler.resume_memory_occupation
+    )
+    if fail:
+        with pytest.raises(RuntimeError, match="partial device move failed"):
+            move()
+        expected = {"first"} if operation == "release" else {"second"}
+        assert set(scheduler._offloaded_modules) == expected
+        assert scheduler._is_offloaded
+        assert scheduler._sync_failed and not scheduler._weights_ready
+        assert sync_calls == ["sync"]
+        assert empty_cache_calls == (["cache"] if operation == "release" else [])
+        with pytest.raises(
+            RuntimeError, match="Serving weights are unavailable; restart the server"
+        ):
+            scheduler._handle_generation([])
+        with pytest.raises(RuntimeError, match="Restart the server"):
+            scheduler.sync_hf_weight([])
+        with pytest.raises(RuntimeError, match="Restart the server"):
+            scheduler.release_memory_occupation()
+        with pytest.raises(RuntimeError, match="Restart the server"):
+            scheduler.resume_memory_occupation()
+    else:
+        move()
+        expected = {"first", "second"} if operation == "release" else set()
+        assert set(scheduler._offloaded_modules) == expected
+        assert scheduler._is_offloaded == bool(expected)
+        assert scheduler._weights_ready and not scheduler._sync_failed
+        if operation == "release":
+            with pytest.raises(RuntimeError, match="Serving weights are offloaded"):
+                scheduler._handle_generation([])
+            scheduler.resume_memory_occupation()
+            with pytest.raises(ValueError, match="Unknown embodied offload tag"):
+                scheduler.release_memory_occupation(tags=["missing"])
+            assert scheduler._weights_ready and not scheduler._sync_failed
+        assert not scheduler._is_offloaded
+        assert first.weight.device.type == second.weight.device.type == "meta"
+
+
+@pytest.mark.parametrize("method", ["offload_model", "reload_model"])
+def test_embodied_worker_offload_failure_marks_weights_unready(method):
+    from rlinf.workers.rollout.sglang.sglang_embodied_worker import SGLangEmbodiedWorker
+
+    class FailingBackend:
+        async def offload(self, tags=None):
+            raise RuntimeError("offload rpc failed")
+
+        async def onload(self, tags=None):
+            raise RuntimeError("onload rpc failed")
+
+    worker = SGLangEmbodiedWorker.__new__(SGLangEmbodiedWorker)
+    worker._backend = FailingBackend()
+    worker._weights_ready = True
+    worker._is_offloaded = method == "reload_model"
+
+    with pytest.raises(RuntimeError, match="rpc failed"):
+        asyncio.run(getattr(worker, method)())
+    assert not worker._weights_ready
+    assert worker._is_offloaded == (method == "reload_model")
 
 
 if __name__ == "__main__":

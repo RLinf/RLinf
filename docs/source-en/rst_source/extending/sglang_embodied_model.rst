@@ -1,37 +1,57 @@
-Adapting an Embodied Model in SGLang Server
-===============================================
+Adapting an Embodied Model for SGLang
+=====================================
 
-This document describes how to integrate an embodied model already adapted to SGLang Server into
-RLinf's evaluation rollout and evaluate the model using the various simulators supported by RLinf.
-
-The document is divided into two parts:
-
-- The first part describes the steps and interface conventions required when adapting any new model;
-- The second part uses DreamZero as an example and explains, item by item, the code and YAML configuration that need to be modified.
+Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangEmbodiedWorker`` launches one server subprocess per assigned GPU group, sends batched observations over HTTP, and returns environment-ready action chunks without loading model weights inside the rollout worker.
 
 .. note::
 
-   This document covers the **SGLang embodied rollout** path for evaluation and RL rollout. For FSDP actor or SFT model registration, refer to
-   :doc:`Adding a New Model with FSDP <new_model_fsdp>` and
-   :doc:`Adding a New SFT Model <new_model_sft>`.
+   This guide covers the **SGLang embodied rollout** path for evaluation and RL rollout. For FSDP actor or SFT model registration, see :doc:`Adding a New Model with FSDP <new_model_fsdp>` and :doc:`Adding a New SFT Model <new_model_sft>`.
 
+At a Glance
+-----------
 
-Part One: Adapting a New Model
-==============================
+.. list-table::
+   :header-rows: 1
+   :widths: 22 34 44
 
-Overall Architecture
---------------------
+   * - Step
+     - File or Hook
+     - Purpose
+   * - Register model type
+     - ``rlinf/config.py`` (``SupportedModel``, ``EMBODIED_MODEL``)
+     - Let config validation accept ``rollout.model.model_type``.
+   * - Implement adapter
+     - ``rlinf/models/embodiment/<model>/sglang_adapter.py``
+     - Subclass ``SGLangEmbodiedAdapter`` to build payloads and parse actions.
+   * - Register adapter
+     - ``rlinf/models/embodiment/sglang_adapter.py`` or ``RLINF_EXT_MODULE``
+     - Register a lazy builder with ``register_sglang_adapter``.
+   * - Add configs
+     - ``examples/embodiment/config/model/`` and ``evaluations/<benchmark>/``
+     - Define model dimensions, server args, and rollout settings.
+   * - Verify locally
+     - ``tests/unit_tests/test_models.py``
+     - Check registration, request encoding, and response parsing on CPU.
 
-The SGLang embodied path separates general orchestration from model-specific logic:
+Architecture
+------------
 
-- ``EmbodiedComponentPlacement`` groups the rollout hardware ranks into one process per SGLang Diffusion server instance, deriving each instance's GPU width automatically from ``dp_size * tp_size * sp_degree * cfg_parallel_degree``;
-- Each ``SGLangEmbodiedWorker`` launches and owns one ``SGLangServerBackend`` (``server_type="embodied"``) on its assigned GPUs during ``init_worker()``, creates its direct loopback control/inference client, loads the model's **sglang adapter**, and exchanges observations and actions with ``EnvWorker`` through channels. When ``rollout.sglang.launch_router: true`` and the adapter sets ``supports_router = True``, the driver launches an optional router via ``launch_embodied_sglang_router`` and routes generation requests through it while keeping control/weight-sync requests on loopback;
-- The **sglang adapter** subclasses ``SGLangEmbodiedAdapter`` (e.g. ``DreamZeroSGLangAdapter`` or ``Cosmos3SGLangAdapter``) and owns model-specific request building (``build_request``), response parsing (``parse_response``), and optional training rollout and weight mapping hooks (``supports_training``, ``validate_training``, ``create_weight_target``, ``map_weight_name``, ``parse_rollout_response``). The base class dispatches asynchronous HTTP requests through the worker's ``InferenceHTTPClient``.
+The SGLang embodied rollout stack splits orchestration from model-specific transforms across three layers:
 
-Therefore, integrating a new model usually **does not require modifying**
-``rlinf/workers/rollout/sglang/sglang_embodied_worker.py``. Server parameters come from the YAML
-``rollout.sglang.server`` block passed directly to ``ServerArgs.from_kwargs``. The
-model is selected by ``rollout.model.model_type``, and the call flow is as follows:
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Component
+     - Responsibility
+   * - ``EmbodiedComponentPlacement``
+     - Groups rollout hardware ranks into one worker process per server instance, deriving GPUs per server from ``dp_size * tp_size * sp_degree * cfg_parallel_degree``.
+   * - ``SGLangEmbodiedWorker`` and ``SGLangServerBackend``
+     - Launches one ``server_type="embodied"`` server subprocess per worker during ``init_worker()``, owns the loopback ``InferenceHTTPClient``, optionally registers with ``launch_embodied_sglang_router``, and exchanges batches with ``EnvWorker``.
+   * - ``SGLangEmbodiedAdapter`` subclass
+     - Implements model-specific observation encoding, payload assembly, response decoding, and optional RL weight-sync hooks. The base class handles off-thread encoding and HTTP dispatch over the worker's client.
+
+Integrating a new model does not require modifying ``rlinf/workers/rollout/sglang/sglang_embodied_worker.py``. Startup parameters in ``rollout.sglang.server`` pass directly to ``ServerArgs.from_kwargs``, and ``rollout.model.model_type`` selects the adapter class:
 
 .. code-block:: text
 
@@ -42,186 +62,137 @@ model is selected by ``rollout.model.model_type``, and the call flow is as follo
                  │
                  ▼
    SGLangEmbodiedWorker.init_worker()
-                 │
-                 ├── get_sglang_adapter_cls("<your_model>") → YourSglangAdapter(cfg, rank)
+                 ├── get_sglang_adapter_cls("<your_model>") → YourSGLangAdapter(cfg, rank)
                  └── SGLangServerBackend(server_type="embodied").initialize()
                        (rollout.sglang.server → ServerArgs.from_kwargs → dispatch_launch)
                  │
                  ▼ (optional, when rollout.sglang.launch_router: true)
-   driver: launch_embodied_sglang_router() → rollout_group.set_sglang_router_url()
+   launch_embodied_sglang_router() → rollout_group.set_sglang_router_url()
 
-   SGLangEmbodiedWorker.predict(env_obs, mode)   # driven by EmbodiedEvalRunner / EmbodiedRunner
-                 │
-                 ├── adapter.async_build_request(env_obs, mode) → (payload, state)
-                 └── adapter.async_send_request(client, payload, state, mode) → [N, H, D] actions
+   SGLangEmbodiedWorker.predict(env_obs, mode)
+                 └── SGLangEmbodiedAdapter.async_request_actions(client, env_obs, mode)
+                       ├── build_request(env_obs, mode) → (payload, state)
+                       ├── client.async_post(action_path, payload, msgpack=...)
+                       └── parse_response(resp, state) → (actions [N, H, D], info)
 
+Prerequisites
+-------------
 
-To enter this call flow, satisfy the following configuration fields:
+Before writing RLinf code, verify that the target SGLang runtime provides:
 
-.. code-block:: yaml
-
-   runner:
-     task_type: embodied_eval   # or embodied for RL training
-     only_eval: true            # false for RL training
-
-   rollout:
-     rollout_backend: sglang
-     sglang:
-       serving_mode: embodied   # rollout worker = SGLangEmbodiedWorker
-       backend_type: server
-       launch_server: true      # worker launches its own server subprocess
-       launch_router: false     # set true to front workers with an SGLang router
-     model:
-       model_type: "<your_model>"
-
-``rollout.sglang.serving_mode`` selects ``SGLangEmbodiedWorker`` (which always launches ``server_type="embodied"`` via ``sglang.multimodal_gen.runtime.launch_server.dispatch_launch``), while ``rollout.model.model_type`` selects which adapter class the worker loads from the adapter registry.
-
-
-Adaptation Steps
-----------------
-
-The following describes, in the recommended order, the work required for a new model.
-
-Step 1: Confirm the SGLang Server Action Interface
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-RLinf's sglang adapter builds requests for and parses responses from SGLang
-Server (the actual HTTP round-trip is performed by the worker). Before writing
-RLinf code, first confirm that the SGLang side already has the following
-capabilities:
-
-1. ``sglang serve`` can load the target model or target Pipeline;
-2. SGLang Server provides a VLA interface for this model that accepts batched observations and returns batched actions;
-3. The request and response formats are fixed and can represent the images, text, states, and cache information required by the model.
+1. A Diffusion pipeline loadable by ``sglang serve`` for your checkpoint layout.
+2. An action HTTP route (such as ``POST /v1/actions/generations``) that accepts batched observations and returns batched actions.
+3. Fixed request and response schemas covering the images, prompts, states, and optional cache fields your model expects.
 
 .. warning::
 
-   The sglang adapter in the RLinf repository is only responsible for building action requests and parsing responses. The model Pipeline, action route, and
-   related ``sglang serve`` parameters still need to be implemented in the SGLang version being used.
+   The RLinf adapter only encodes requests, decodes responses, and maps weights. The SGLang pipeline, action route, and server flags must already exist in the SGLang build you install.
 
+Step 1: Register the Model Type
+-------------------------------
 
-Step 2: Register ``model_type``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Register the model in ``rlinf/config.py`` so that configuration validation recognizes the name:
+Register the model name in ``rlinf/config.py`` and include it in ``EMBODIED_MODEL`` so config validation accepts it:
 
 .. code-block:: python
 
    SupportedModel.YOUR_MODEL = SupportedModel.register("your_model", force=True)
-
-If the model needs to pass embodied configuration validation, it must also be added to ``EMBODIED_MODEL``:
-
-.. code-block:: python
 
    EMBODIED_MODEL = {
        # ...
        SupportedModel.YOUR_MODEL,
    }
 
-``"your_model"``, the name used in ``register_sglang_adapter``, and
-``rollout.model.model_type`` in the YAML must be identical. The adapter registry
-lookup is case-insensitive, but using lowercase everywhere is still recommended.
+Use the same lowercase string in ``SupportedModel.register``, ``register_sglang_adapter``, and ``rollout.model.model_type``.
 
+Step 2: Implement ``SGLangEmbodiedAdapter``
+-------------------------------------------
 
-Step 3: Implement the sglang adapter
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Create the adapter file under the model's own directory (in the model layer,
-next to the training-side model code):
-
-.. code-block:: text
-
-   rlinf/models/embodiment/<your_model>/sglang_adapter.py
-
-The adapter subclasses :class:`SGLangEmbodiedAdapter` from
-``rlinf/models/embodiment/sglang_adapter.py`` with the constructor signature
-``(cfg, rank)``. Implement ``build_request`` and ``parse_response`` and declare
-``action_path`` (and set ``supports_router = False`` if the adapter relies on
-per-server session state):
+Create ``rlinf/models/embodiment/<your_model>/sglang_adapter.py`` beside your model code and subclass ``SGLangEmbodiedAdapter`` from ``rlinf/models/embodiment/sglang_adapter.py``:
 
 .. code-block:: python
 
+   from typing import Any
+
    import torch
+   from omegaconf import DictConfig
+
    from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
 
 
-   class YourSglangAdapter(SGLangEmbodiedAdapter):
+   class YourSGLangAdapter(SGLangEmbodiedAdapter):
        action_path = "/v1/actions/generations"
+       supports_router = True
+       supports_training = False
 
-       def __init__(self, cfg, rank):
+       def __init__(self, cfg: DictConfig, rank: int):
            self.cfg_rollout = cfg.rollout
            self.model_cfg = cfg.rollout.model
            self.rank = rank
-           # Create lightweight transforms here (do not load large model weights).
+           # Build lightweight transforms only; never load model weights here.
 
-       def build_request(self, env_obs, mode="eval"):
-           # 1. Convert RLinf env_obs to model input and normalize it;
-           # 2. Assemble the server request payload (a dict);
-           # 3. Return (payload, state); state is passed back to parse_response as-is.
-           payload = {...}
-           state = ...            # e.g. the intermediate observation used for denormalization
+       def build_request(
+           self, env_obs: dict[str, Any], mode: str = "eval"
+       ) -> tuple[dict[str, Any], Any]:
+           payload = {
+               "model": self.model_cfg.model_path,
+               "input": {
+                   "prompt": list(env_obs["task_descriptions"]),
+                   "images": env_obs["main_images"],
+               },
+           }
+           state = {"batch_size": len(env_obs["task_descriptions"])}
            return payload, state
 
-       def parse_response(self, resp, state):
-           # 1. Read the normalized action from the server response;
-           # 2. Denormalize it to environment-scale actions.
-           actions = ...
-           info = {
-               "prev_logprobs": ...,
-               "prev_values": ...,
-               "forward_inputs": ...,
-           }
-           return torch.as_tensor(actions, dtype=torch.float32), info
+       def parse_response(
+           self, response: Any, state: Any
+       ) -> tuple[torch.Tensor, dict[str, Any]]:
+           raw_actions = response["data"][0]["action"]["values"]
+           actions = torch.as_tensor(raw_actions, dtype=torch.float32)
+           return actions, {}
 
-Interface contract:
+The base class ``SGLangEmbodiedAdapter`` executes HTTP transport using the ``InferenceHTTPClient`` owned by ``SGLangEmbodiedWorker`` (calling ``async_request_actions``, or ``async_build_request`` + ``async_send_request`` when ``request_groups`` splits a batch). Your subclass never opens sockets or loads model weights; it only implements the model hooks below:
 
-- **HTTP transport lives on ``SGLangEmbodiedAdapter``** — the worker hands its
-  ``InferenceHTTPClient`` to ``adapter.async_request_actions`` (or
-  ``async_build_request`` + ``async_send_request`` when ``request_groups`` splits
-  a batch), which runs ``build_request`` off the event loop, posts to
-  ``action_path`` (or ``rollout_path`` for training), and parses the response;
-- The ``env_obs`` passed to ``build_request`` is a dictionary of environment
-  observations organized by batch; general fields include ``main_images`` and
-  ``task_descriptions``, and the model can also use ``wrist_images``, ``states``
-  or other views. It returns ``(payload, state)``: ``payload`` is the request
-  body sent to the server, and ``state`` is any intermediate value to be reused
-  in ``parse_response``;
-- ``parse_response`` returns ``(actions, info)``: ``actions`` must be a Tensor
-  with shape ``[N, num_action_chunks, action_dim]``; ``info`` carries
-  ``prev_logprobs``, ``prev_values``, and ``forward_inputs``;
-- For eval-only adapters, leave ``supports_training = False`` (the default on
-  ``SGLangEmbodiedAdapter``). To enable RL training rollout and live weight sync
-  (as in ``Cosmos3SGLangAdapter``), set ``supports_training = True`` and
-  implement ``validate_training``, ``map_weight_name``, ``create_weight_target``,
-  and ``parse_rollout_response``.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
 
-.. important::
+   * - Hook or Attribute
+     - Contract
+   * - ``__init__(cfg, rank)``
+     - Initialize lightweight data transforms and stats only. Keep weights inside the ``sglang serve`` subprocess.
+   * - ``action_path`` / ``rollout_path``
+     - HTTP paths for evaluation (default ``/v1/actions/generations``) and RL rollout (default ``/rollout/generate``).
+   * - ``action_request_msgpack`` / ``rollout_response_msgpack``
+     - Control msgpack vs. JSON serialization per route so image arrays avoid JSON list expansion.
+   * - ``supports_router``
+     - Set ``False`` when the adapter relies on per-server session caches (such as ``DreamZeroSGLangAdapter``).
+   * - ``request_groups(env_obs)``
+     - Optional method returning index groups when a server batches only environments that share a prompt or limit.
+   * - ``build_request(env_obs, mode)``
+     - Convert ``env_obs`` into ``(payload, state)``. ``state`` passes unchanged to ``parse_response``.
+   * - ``parse_response(response, state)``
+     - Return ``(actions, info)`` where ``actions`` has shape ``[N, num_action_chunks, action_dim]``.
+   * - ``supports_training`` and RL hooks
+     - Set ``supports_training = True`` and implement ``validate_training``, ``map_weight_name``, ``create_weight_target``, and ``parse_rollout_response`` to enable live actor-to-server weight sync and RL rollout (see ``Cosmos3SGLangAdapter``).
 
-   Do not load the model in the adapter. The model should exist only in the
-   ``sglang serve`` subprocess. Keep only data transformations and a small amount
-   of request context in the adapter; otherwise weights will be loaded repeatedly
-   and additional GPU memory will be consumed.
+Step 3: Register the Adapter
+----------------------------
 
+In-Tree Registration
+~~~~~~~~~~~~~~~~~~~~
 
-Step 4: Register the adapter
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The adapter is registered with a **lazy builder** in
-``_register_builtin_sglang_adapters()`` inside
-``rlinf/models/embodiment/sglang_adapter.py`` (mirroring the model-registration
-style of ``rlinf.models``): put the heavy imports inside the builder so your
-adapter module is imported only when that ``model_type`` is actually looked up:
+Add a lazy builder to ``_register_builtin_sglang_adapters()`` in ``rlinf/models/embodiment/sglang_adapter.py`` so heavy model dependencies import only when that ``model_type`` is selected:
 
 .. code-block:: python
 
    # rlinf/models/embodiment/sglang_adapter.py
-   def _register_builtin_sglang_adapters():
+   def _register_builtin_sglang_adapters() -> None:
        def _build_your_model():
            from rlinf.models.embodiment.your_model.sglang_adapter import (
-               YourSglangAdapter,
+               YourSGLangAdapter,
            )
 
-           return YourSglangAdapter
+           return YourSGLangAdapter
 
        register_sglang_adapter(
            SupportedModel.YOUR_MODEL.value,
@@ -229,690 +200,181 @@ adapter module is imported only when that ``model_type`` is actually looked up:
            force=True,
        )
 
-The worker looks it up via ``get_sglang_adapter_cls(model_type)`` in
-``init_worker``. If registration is missing, Worker initialization reports that
-no sglang adapter is registered for the corresponding ``model_type``.
-
-
-Step 5: Add the Model YAML and Evaluation YAML
+Out-of-Tree Registration (``RLINF_EXT_MODULE``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-It is recommended to maintain the model configuration and SGLang evaluation configuration separately:
-
-.. code-block:: text
-
-   examples/embodiment/config/model/<your_model>.yaml
-   evaluations/<benchmark>/<your_model>_eval_sglang.yaml
-
-The model configuration describes the model's fixed structure, such as action dimensions, action horizon, and input image size;
-the evaluation YAML describes the checkpoint, environment, resources, Server startup parameters, and HTTP parameters. This allows the same
-model configuration to be reused by multiple YAML configuration files.
-
-
-Step 6: Test and Debug
-~~~~~~~~~~~~~~~~~~~~~~
-
-For the first run, it is recommended to reduce ``env.eval.total_num_envs`` and confirm the following in order:
-
-1. The rollout Worker type in the logs is ``SGLangEmbodiedWorker`` and the server
-   Worker type is ``SGLangServerWorker`` (``server_type=embodied``);
-2. The ``multimodal_gen sglang serve: launching in-process ...`` line printed in
-   the logs carries the correct ``pipeline``, ``backend``, ``tp_size`` and GPU;
-3. ``/health`` responds before the timeout (server first-time compilation +
-   weight loading is slow, so allow enough time);
-4. The request sent by the Policy can be parsed correctly by the action endpoint;
-5. The action dimensions and dtype output by the Server meet the convention;
-6. The denormalized action shape matches the simulator's requirements;
-7. Increase the number of parallel environments and the degree of model parallelism only after a small-scale run succeeds.
-
-
-Part Two: DreamZero as an Example
-=================================
-
-DreamZero's SGLang evaluation path consists of the following files:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 45 55
-
-   * - File
-     - Purpose
-   * - ``rlinf/config.py``
-     - Register ``dreamzero`` and add it to ``EMBODIED_MODEL``
-   * - ``rlinf/models/embodiment/dreamzero/sglang_adapter.py``
-     - ``DreamZeroSGLangAdapter``: observation transforms, request building, response parsing, and action postprocessing
-   * - ``rlinf/models/embodiment/sglang_adapter.py``
-     - adapter registry (``register_sglang_adapter`` / ``get_sglang_adapter_cls``); lazily registers the DreamZero adapter
-   * - ``examples/embodiment/config/model/dreamzero_5b.yaml``
-     - DreamZero 5B model configuration
-   * - ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``
-     - SGLang evaluation YAML for LIBERO-Spatial
-
-
-Code Adaptation
----------------
-
-Register the Model
-~~~~~~~~~~~~~~~~~~
-
-DreamZero is registered in ``rlinf/config.py`` as follows:
+When RLinf is installed as a dependency, place the registrations in an external Python module and point ``RLINF_EXT_MODULE`` at it so both the driver and every Ray worker register your model on startup:
 
 .. code-block:: python
 
-   SupportedModel.DREAMZERO = SupportedModel.register("dreamzero", force=True)
+   # my_embodied_ext.py
+   from rlinf.config import EMBODIED_MODEL, SupportedModel
+   from rlinf.models.embodiment.sglang_adapter import register_sglang_adapter
+   from my_pkg.sglang_adapter import YourSGLangAdapter
 
-At the same time, ``SupportedModel.DREAMZERO`` is added to ``EMBODIED_MODEL``. Therefore, the evaluation YAML
-can use:
+   SupportedModel.YOUR_MODEL = SupportedModel.register("your_model", force=True)
+   EMBODIED_MODEL.add(SupportedModel.YOUR_MODEL)
+   register_sglang_adapter("your_model", lambda: YourSGLangAdapter, force=True)
+
+.. code-block:: bash
+
+   export RLINF_EXT_MODULE=my_embodied_ext
+
+Step 4: Add Model and Rollout Configs
+-------------------------------------
+
+Keep fixed model parameters under ``examples/embodiment/config/model/<your_model>.yaml`` and compose them into an evaluation config under ``evaluations/<benchmark>/<your_model>_eval_sglang.yaml``:
 
 .. code-block:: yaml
 
-   rollout:
-     model:
-       model_type: dreamzero
-
-
-Adapter Adaptation
-~~~~~~~~~~~~~~~~~~~
-
-``sglang_adapter.py`` uses a **single class** ``DreamZeroSGLangAdapter`` to hold
-all of the DreamZero adaptation logic (observation/action transforms + request
-assembly + response parsing):
-
-1. ``__init__(cfg, rank)`` reuses the training data transforms
-   (``build_dreamzero_composed_transform``) to prepare observation conversion and
-   action inverse-transform; it does not load the large model nor build an HTTP client;
-2. ``build_request(env_obs, mode)`` turns an env observation into the server
-   request payload and returns a ``state`` (the converted observation) for
-   ``parse_response`` to reuse;
-3. ``parse_response(resp, state)`` reads the normalized action from the response
-   and denormalizes it to environment-scale actions;
-4. ``action_path`` declares the action endpoint ``/v1/actions/generations``.
-
-**The HTTP request is performed by ``SGLangEmbodiedWorker``** — the adapter only
-builds the payload and parses the response, it does not send requests; server
-parameters also come entirely from the YAML ``rollout.sglang.server`` block.
-
-The adapter is registered via a lazy builder (see
-``rlinf/models/embodiment/sglang_adapter.py``):
-
-.. code-block:: python
-
-   register_sglang_adapter(
-       SupportedModel.DREAMZERO.value,
-       _build_dreamzero_sglang_adapter,   # lazily imports DreamZeroSGLangAdapter inside
-       force=True,
-   )
-
-The complete data flow for one inference is:
-
-.. code-block:: text
-
-   RLinf env_obs
-       │
-       ├── build_request()
-       │     ├── _observation_convert()
-       │     │     main_images       → video.image
-       │     │     wrist_images      → video.wrist_image
-       │     │     states            → state.state
-       │     │     task_descriptions → annotation.task
-       │     ├── _normalize_obs()   dataset transform + metadata normalization
-       │     │     (text is NOT tokenized on the client; the SGLang server does it)
-       │     └── assemble payload (raw prompt text + normalized observation)
-       │
-       ├── worker: POST /v1/actions/generations (msgpack)
-       │
-       └── parse_response()
-             ├── _unapply()  [B, H, max_action_dim] → environment-scale actions
-             └── actions [B, H, action_dim]
-
-Using ``embodiment_tag: libero_sim`` as an example, ``main_images`` and
-``wrist_images`` are converted into two video modalities, an external camera and a wrist camera; ``states`` is converted into
-robot state, and ``task_descriptions`` is converted into language instructions. The inverse transformation slices out the action dimensions required by LIBERO according to
-the metadata and binarizes gripper actions to ``-1`` or ``1``.
-
-To make DreamZero support a new simulator, it is usually also necessary to add, under
-``rlinf/data/datasets/dreamzero/data_transforms/``, the corresponding
-``embodiment_tag``, ``RolloutObsLayout``, modality definitions, training prompt format, and
-embodiment id.
-
-
-HTTP Requests
-~~~~~~~~~~~~~
-
-The adapter's ``build_request`` assembles the payload for
-``POST /v1/actions/generations``, which the worker sends via
-``http_client.post(..., msgpack=True)``. The logical structure of the payload is
-as follows (transported with msgpack, so Tensors and ndarrays do not need to be
-expanded into large lists first):
-
-.. code-block:: json
-
-   {
-     "model": "/path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-repacked",
-     "input": {
-       "prompt": [
-         "<training-format prompt>"
-       ],
-       "observation": {}
-     },
-     "parameters": {
-       "session_ids": [
-         "rlinf-eval-r0-stage0-slot0"
-       ],
-       "reset_mask": [
-         false
-       ],
-       "negative_prompts": [
-         "<negative prompt>"
-       ],
-       "seed": 1140
-     },
-     "runtime": {
-       "response_format": "envelope",
-       "output_format": "numpy"
-     }
-   }
-
-Where:
-
-- ``input.prompt`` is the **raw instruction text** for each environment (it is
-  not tokenized on the client; the SGLang server tokenizes it);
-- ``input.observation`` is the normalized model input (the output of
-  ``_normalize_obs`` with the prompt/token-related keys removed);
-- ``parameters.session_ids`` identifies each logical environment slot and is used by the Server to reuse video or text caches;
-- ``parameters.reset_mask`` is used to clear the cache for the corresponding
-  session before the next request (all ``false`` by default in evaluation);
-- ``parameters.negative_prompts`` are the negative prompts;
-- ``parameters.seed`` comes from ``rollout.sglang.seed``.
-
-The worker reads the normalized actions returned by the Server from the following
-location and hands them to ``parse_response``:
-
-.. code-block:: python
-
-   response["data"][0]["action"]["values"]
-
-These actions are still in DreamZero's normalized and padded action space and cannot be sent directly to the environment; they must pass through
-``DreamZeroSGLangAdapter._unapply`` (called inside ``parse_response``).
-
-
-Server Parameters and Pipeline Configuration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The server's startup parameters come entirely from the YAML
-``rollout.sglang.server`` block. That block is forwarded verbatim to
-``sglang.multimodal_gen``'s ``ServerArgs.from_kwargs(**)``: top-level keys are
-``ServerArgs`` fields, and the ``pipeline_config`` sub-block is dispatched by
-``from_kwargs`` into ``DreamZeroPipelineConfig`` (matched by
-``pipeline_class_name``), which also converts ``backend`` / ``disagg_role``
-strings to enums. A typical block looks like:
-
-.. code-block:: yaml
+   runner:
+     task_type: embodied_eval   # use embodied for RL training
+     only_eval: true            # use false for RL training
 
    rollout:
+     rollout_backend: sglang
+     pipeline_stage_num: 1
      sglang:
+       serving_mode: embodied
+       backend_type: server
+       launch_server: true
+       launch_router: false
+       http_timeout_s: 600
+       http_max_retries: 5
+       http_retry_backoff_s: 1.0
+       seed: 1140
        server:
          model_path: ${rollout.model.model_path}
          backend: sglang
-         pipeline_class_name: DreamZeroPipeline
-         tp_size: ${..tensor_parallel_size}
-         num_gpus: 1
-         attention_backend: TORCH_SDPA
-         dit_cpu_offload: false
-         cfg_parallel_degree: 1
+         pipeline_class_name: YourDiffusersPipeline
+         tp_size: 1
+         dp_size: 1
          sp_degree: 1
-         pipeline_config:            # → DreamZeroPipelineConfig
-           cfg_scale: 5.0
-           default_num_inference_steps: 16
-           action_horizon: 16
-           num_frames: 33
-           synthetic_height: 160
-           synthetic_width: 320
-           dreamzero_compile_components: true
-           dreamzero_max_sessions: 128
-
-Key points:
-
-- ``host`` / ``port`` / ``master_port`` are filled at runtime by
-  ``SGLangServerWorker`` (free ports allocated serially under a PortLock);
-  do not set them in YAML;
-- the top-level ``ServerArgs`` fields map directly to ``sglang serve`` arguments
-  (``backend``, ``attention_backend``, ``tp_size``, ``num_gpus``,
-  ``dit_cpu_offload``, ``cfg_parallel_degree``, ``sp_degree``, ...);
-- the ``pipeline_config`` sub-block maps to ``DreamZeroPipelineConfig`` fields,
-  named identically to the sglang side (``cfg_scale``,
-  ``default_num_inference_steps``, ``dreamzero_compile_components``,
-  ``dreamzero_max_sessions``, ...);
-- all model paths point to ``rollout.model.model_path``; the Server loads the
-  different model components per the checkpoint layout.
-
-Model shape-related fields (``num_frames``, tile parameters, ``synthetic_*``,
-``action_horizon``, ...) must remain consistent with the checkpoint training
-configuration and cannot be changed arbitrarily based only on GPU memory
-availability.
-
-
-Model YAML
-----------
-
-The DreamZero model configuration is located at
-``examples/embodiment/config/model/dreamzero_5b.yaml``. Fields directly related to SGLang evaluation
-can be summarized as:
-
-.. code-block:: yaml
-
-   model_type: "dreamzero"
-
-   model_path: null
-   metadata_json_path: null
-
-   action_dim: 32
-   state_horizon: 1
-   action_horizon: 24
-   num_action_per_block: 24
-   max_action_dim: 32
-   max_state_dim: 64
-
-   target_video_height: 176
-   target_video_width: 320
-
-   action_head_cfg:
-     config:
-       num_frames: 33
-       tile_size_height: 34
-       tile_size_width: 34
-       tile_stride_height: 18
-       tile_stride_width: 16
-       tiled: false
-
-The meanings of the main fields are as follows:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 30 70
-
-   * - Field
-     - Meaning
-   * - ``model_type``
-     - Lookup key for the adapter registry; must be ``dreamzero``
-   * - ``model_path``
-     - Full checkpoint path; must be overridden in the evaluation YAML
-   * - ``metadata_json_path``
-     - Dataset statistics used for state and action normalization and denormalization
-   * - ``action_dim`` / ``max_action_dim``
-     - Model action width; ``max_action_dim`` is the padded width used for multiple embodiments
-   * - ``action_horizon``
-     - Action horizon predicted by the Server in one request
-   * - ``num_action_per_block``
-     - Number of actions used by each action block in the DreamZero DiT
-   * - ``target_video_height`` / ``target_video_width``
-     - Video resolution used by the data transformations and Pipeline
-   * - ``action_head_cfg.config``
-     - DreamZero network structure and video and tile parameters; these should usually remain consistent with the training checkpoint
-
-The values in the model configuration are defaults. The evaluation YAML can override these values, but
-``action_horizon``, ``num_action_per_block``, video dimensions, and model structure-related fields must match
-the current checkpoint. For example, the LIBERO SGLang configuration in this section overrides the horizon from the default
-``24`` to ``16``; this is a requirement of that evaluation checkpoint, not a general recommendation.
-
-
-Detailed Evaluation YAML
-------------------------
-
-The complete example is located at
-``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``. The configuration blocks are explained below.
-
-Hydra defaults
-~~~~~~~~~~~~~~
-
-.. code-block:: yaml
-
-   defaults:
-     - env/libero_spatial@env.eval
-     - model/dreamzero_5b@rollout.model
-     - override hydra/job_logging: stdout
-
-   hydra:
-     searchpath:
-       - file://${oc.env:EMBODIED_PATH}/config/
-
-This composes the ``libero_spatial`` simulator configuration into ``env.eval`` and the
-``dreamzero_5b`` model configuration into ``rollout.model``. ``run_eval.sh`` sets
-``EMBODIED_PATH``.
-
-
-Cluster and Runner Configuration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: yaml
-
-   cluster:
-     num_nodes: 1
-     component_placement:
-       env,rollout: all
-
-   runner:
-     task_type: embodied_eval
-     max_epochs: 1
-     only_eval: True
-     ckpt_path: null
-
-Field descriptions:
-
-- ``component_placement`` specifies how env and rollout are placed;
-- ``task_type: embodied_eval`` selects ``EmbodiedEvalRunner`` (RL training uses ``task_type: embodied`` and ``only_eval: false``);
-- ``ckpt_path`` can be ``null`` when the server loads weights directly from ``rollout.model.model_path``; set it to overlay an RLinf checkpoint onto the server during evaluation.
-
-
-Environment Parallelism and Evaluation Steps
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: yaml
-
-   env:
-     eval:
-       rollout_epoch: 1
-       total_num_envs: 128
-       auto_reset: True
-       ignore_terminations: True
-       max_episode_steps: 480
-       max_steps_per_rollout_epoch: 1920
-       group_size: 1
-       use_fixed_reset_state_ids: True
-       use_ordered_reset_state_ids: True
-       is_eval: True
-
-``total_num_envs`` is the total number of parallel environments and must be divisible by the actual number of environment Workers,
-``pipeline_stage_num``, and ``group_size``.
-
-``max_steps_per_rollout_epoch`` must be divisible by
-``rollout.model.num_action_chunks``. The Worker calculates how many action requests are needed per epoch using the following
-formula:
-
-.. code-block:: python
-
-   n_eval_chunk_steps = (
-       env.eval.max_steps_per_rollout_epoch
-       // rollout.model.num_action_chunks
-   )
-
-In the example, ``1920 // 16 = 120``. ``num_action_chunks`` must be consistent with the action chunk length returned by one inference and
-actually executed by the environment.
-
-
-SGLang Worker Dispatch
-~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: yaml
-
-   rollout:
-     rollout_backend: "sglang"
-     pipeline_stage_num: 1
-     return_logprobs: false
-
-     sglang:
-       serving_mode: "embodied"      # rollout worker = SGLangEmbodiedWorker
-       backend_type: server
-       launch_server: true           # each worker owns its server subprocess
-       launch_router: false          # set true to front workers with an SGLang router
-       router_group_name: SGLangRouterGroup
-
-- ``rollout_backend: sglang`` selects the SGLang backend;
-- ``serving_mode: embodied`` selects ``SGLangEmbodiedWorker``, which launches an
-  embodied SGLang Diffusion server (via ``sglang.multimodal_gen``'s
-  ``dispatch_launch``) on the GPUs assigned to that worker;
-- ``launch_router: false`` sends generation requests directly to each worker's
-  local loopback server. Adapters that do not depend on per-server session state
-  can enable ``launch_router: true`` when using a router build that forwards
-  ``/v1/actions/generations`` and ``/rollout/generate``.
-
-``pipeline_stage_num`` participates in calculating the eval batch size for each rollout rank;
-``return_logprobs: false`` indicates that policy probabilities are not needed for evaluation.
-
-
-Server Startup and Parallel Configuration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-``rollout.sglang`` top level holds RLinf-private keys (HTTP client, launch
-toggles, router settings); the ``server`` sub-block holds the ``ServerArgs``
-fields forwarded to SGLang:
-
-.. code-block:: yaml
-
-   rollout:
-     sglang:
-       tensor_parallel_size: 1
-       pipeline_parallel_size: 1
-       launch_server: true
-       launch_router: false
-       seed: 1140
-
-       server:                       # → ServerArgs.from_kwargs
-         backend: sglang
-         pipeline_class_name: DreamZeroPipeline
-         tp_size: ${..tensor_parallel_size}
-         attention_backend: TORCH_SDPA
-         dit_cpu_offload: false
          cfg_parallel_degree: 1
-         sp_degree: 1
-         pipeline_config:            # → DreamZeroPipelineConfig
-           cfg_scale: 5.0
+         attention_backend: TORCH_SDPA
+         pipeline_config:
            default_num_inference_steps: 16
-           dreamzero_compile_components: true
+     model:
+       model_type: your_model
+       model_path: ./assets/your-model-diffusers
+       num_action_chunks: 16
+       action_dim: 7
 
-Top-level private-key fields:
+Key configuration rules:
 
 .. list-table::
    :header-rows: 1
    :widths: 32 68
 
-   * - Field
-     - Meaning
-   * - ``launch_server`` / ``launch_router``
-     - Whether each rollout worker launches its server subprocess (must be ``true``) and whether the driver launches an optional router
-   * - ``seed``
-     - Random seed used for each action evaluation request
+   * - Setting
+     - Rule
+   * - ``rollout.sglang.server.num_gpus``
+     - Omit it. ``EmbodiedComponentPlacement`` derives GPUs per server from ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` and assigns one worker per server instance.
+   * - ``host``, ``port``, ``master_port``
+     - Do not set them in YAML. ``SGLangServerBackend`` allocates free ports under the worker's port lock to avoid collisions across ranks.
+   * - ``env.eval.max_steps_per_rollout_epoch``
+     - Must be divisible by ``rollout.model.num_action_chunks``.
+   * - ``rollout.sglang.launch_router``
+     - Keep ``false`` unless the adapter sets ``supports_router = True`` and the installed router forwards ``action_path`` (and ``rollout_path`` for RL). Cannot combine ``launch_router: true`` with ``rollout.enable_offload: true`` when ``rollout_world_size > 1``.
+   * - ``rollout.sglang.http_max_retries``
+     - Must be ``0`` during RL training so rollouts never silently resample on retry.
 
-The ``server`` sub-block fields are ``ServerArgs`` fields (``backend``,
-``attention_backend``, ``dp_size``, ``tp_size``, ``sp_degree``,
-``cfg_parallel_degree``, ``dit_cpu_offload``, ...); the ``pipeline_config``
-sub-block holds ``DreamZeroPipelineConfig`` fields (``cfg_scale``,
-``default_num_inference_steps``, ``dreamzero_*``, ...). Omit ``server.num_gpus``:
-``EmbodiedComponentPlacement`` derives each server's GPU width automatically from
-``dp_size * tp_size * sp_degree * cfg_parallel_degree`` and packs the rollout
-hardware ranks into one worker/server per instance.
+Reference Implementations
+-------------------------
 
-**The HTTP port, master_port, and scheduler_ports are allocated by the worker's
-PortLock as free ports** — do not set ``host`` / ``port`` / ``port_base`` /
-``master_port_base`` in YAML; this avoids concurrent ranks grabbing the same
-port.
+RLinf ships two complete embodied SGLang adapters you can inspect as templates:
 
+.. list-table::
+   :header-rows: 1
+   :widths: 24 38 38
 
-HTTP Client Configuration
-~~~~~~~~~~~~~~~~~~~~~~~~~
+   * - Model
+     - Adapter and Configs
+     - Capabilities and Guide
+   * - Cosmos3 (Nano / Edge)
+     - ``rlinf/models/embodiment/cosmos3/sglang_adapter.py`` · ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` · ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``
+     - Eval + Diffusion-NFT RL rollout, prompt-based ``request_groups``, live patch weight sync. See :doc:`../evaluations/guides/cosmos3_sglang` and :doc:`../examples/embodied/sft_cosmos3`.
+   * - DreamZero
+     - ``rlinf/models/embodiment/dreamzero/sglang_adapter.py`` · ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``
+     - Eval-only (``supports_router = False``), per-slot session caching, msgpack action requests against ``RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers``. See :doc:`../evaluations/guides/dreamzero_sglang`.
 
-.. code-block:: yaml
+Verify Locally on CPU
+---------------------
 
-   rollout:
-     sglang:
-       http_timeout_s: 600
-       http_max_retries: 5
-       http_retry_backoff_s: 1.0
+Before launching a GPU server, verify registration, request encoding, and response parsing on CPU with a stub HTTP client:
 
-These fields are read by ``SGLangEmbodiedWorker`` to create the
-:class:`InferenceHTTPClient` that sends requests to the server. Field
-descriptions:
+.. code-block:: python
 
-- ``http_timeout_s`` is the timeout for a single action request;
-- ``http_max_retries`` is the number of retries for connection errors or retryable 5xx responses;
-- ``http_retry_backoff_s`` is the base wait time for linear backoff.
+   import asyncio
+   import numpy as np
+   import torch
+   from omegaconf import OmegaConf
 
-.. note::
-
-   Embodied action requests always use **msgpack** (so ndarrays are not expanded
-   into enormous JSON lists for images / large batches); the worker calls
-   ``http_client.post(..., msgpack=True)``, and there is no longer an
-   ``http_payload_format`` config option.
-
-
-DreamZero Model and Data Configuration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: yaml
-
-   rollout:
-     model:
-       model_type: "dreamzero"
-       precision: bf16
-       model_path: /path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-repacked
-       metadata_json_path: /path/to/metadata.json
-       embodiment_tag: "libero_sim"
-
-       action_horizon: 16
-       num_action_chunks: 16
-       num_action_per_block: 16
-       target_video_height: 160
-       target_video_width: 320
-
-Among these fields:
-
-- ``model_path`` is the checkpoint loaded by SGLang Server;
-- ``metadata_json_path`` provides normalization statistics from the training data. If it is not explicitly specified, the code only attempts
-  ``model_path/experiment_cfg/metadata.json``;
-- ``embodiment_tag`` selects the observation layout, modality transformations, action postprocessing, and embodiment id;
-- ``action_horizon`` is the action length generated by the model at one time;
-- ``num_action_chunks`` is the action length RLinf sends to and executes in the environment each time;
-- ``num_action_per_block`` is a DreamZero network structure parameter;
-- ``target_video_height`` and ``target_video_width`` must be consistent with the checkpoint and Server
-  Pipeline.
-
-All three action lengths in the current example are ``16``. If a new checkpoint's generation horizon differs from the chunk that is actually
-executed, the Server output, Policy slicing, and environment execution strategy must all be confirmed together; changing only
-one of these fields is insufficient.
+   from rlinf.models.embodiment.sglang_adapter import (
+       SGLangEmbodiedAdapter,
+       get_sglang_adapter_cls,
+       register_sglang_adapter,
+   )
 
 
-Generating Metadata
-~~~~~~~~~~~~~~~~~~~
+   class StubClient:
+       async def async_post(self, path, payload, **kwargs):
+           batch = len(payload["input"]["prompt"])
+           return {"data": [{"action": {"values": np.zeros((batch, 16, 7), dtype=np.float32)}}]}
 
-DreamZero's observation normalization and action denormalization depend on dataset metadata. The LIBERO example can use:
+
+   class DemoAdapter(SGLangEmbodiedAdapter):
+       def __init__(self, cfg, rank):
+           self.model_cfg = cfg.rollout.model
+
+       def build_request(self, env_obs, mode="eval"):
+           return {"input": {"prompt": list(env_obs["task_descriptions"])}}, None
+
+       def parse_response(self, response, state):
+           actions = torch.as_tensor(response["data"][0]["action"]["values"], dtype=torch.float32)
+           return actions, {}
+
+
+   register_sglang_adapter("demo_embodied", lambda: DemoAdapter, force=True)
+   adapter = get_sglang_adapter_cls("demo_embodied")(
+       OmegaConf.create({"rollout": {"model": {"model_type": "demo_embodied"}}}), rank=0
+   )
+   obs = {"task_descriptions": ["pick up cup", "place cup"]}
+   actions, info = asyncio.run(adapter.async_request_actions(StubClient(), obs, mode="eval"))
+   assert actions.shape == (2, 16, 7)
+
+Add permanent unit tests for your adapter in ``tests/unit_tests/test_models.py`` and run them on CPU:
 
 .. code-block:: bash
 
-   python toolkits/lerobot/generate_dreamzero_metadata.py \
-     --preset libero_sim \
-     --dataset-root /path/to/libero \
-     --output-metadata /path/to/metadata.json
+   CUDA_VISIBLE_DEVICES="" pytest tests/unit_tests/test_models.py -k "sglang"
 
-After generation, write the path to ``rollout.model.metadata_json_path``. The metadata must come from data and an embodiment matching the training
-checkpoint; using incorrect statistics may not cause an immediate error, but it results in incorrect action
-scales.
-
-
-Running Evaluation
-------------------
-
-After preparing the DreamZero dependencies, an SGLang environment that supports ``DreamZeroPipeline``, the checkpoint, and
-metadata, run the following from the repository root:
+Then run a small GPU evaluation check by reducing ``env.eval.total_num_envs``:
 
 .. code-block:: bash
 
-   export DREAMZERO_PATH=/path/to/DreamZero
+   bash evaluations/run_eval.sh libero <your_model>_eval_sglang \
+     env.eval.total_num_envs=4 \
+     rollout.model.model_path=./assets/your-model-diffusers
 
-   bash evaluations/run_eval.sh \
-     libero \
-     libero_spatial_dreamzero_eval_sglang \
-     rollout.model.model_path=/path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
-     rollout.model.metadata_json_path=/path/to/metadata.json
+Troubleshooting
+---------------
 
-For the detailed DreamZero SGLang evaluation workflow, see :doc:`../evaluations/guides/dreamzero_sglang`.
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
 
-For initial joint debugging, the number of environments can be overridden:
-
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh \
-     libero \
-     libero_spatial_dreamzero_eval_sglang \
-     rollout.model.model_path=/path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
-     rollout.model.metadata_json_path=/path/to/metadata.json \
-     env.eval.total_num_envs=4
-
-``run_eval.sh`` sets ``EMBODIED_PATH`` and adds ``DREAMZERO_PATH`` to
-``PYTHONPATH``. Make sure ``DREAMZERO_PATH`` points to the DreamZero
-code directory containing the ``groot`` package.
-
-Common Issues
--------------
-
-Worker Is Not ``SGLangEmbodiedWorker``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Check whether both of the following are set:
-
-.. code-block:: yaml
-
-   rollout:
-     rollout_backend: sglang
-     sglang:
-       serving_mode: embodied
-
-
-sglang adapter Not Registered
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Confirm that the following three names are identical and that the adapter is
-registered in ``_register_builtin_sglang_adapters()`` inside
-``rlinf/models/embodiment/sglang_adapter.py``:
-
-.. code-block:: text
-
-   SupportedModel.register("dreamzero")
-   register_sglang_adapter("dreamzero", _build_dreamzero_sglang_adapter, force=True)
-   rollout.model.model_type: dreamzero
-
-
-Server Fails to Start
-~~~~~~~~~~~~~~~~~~~~~
-
-The logs print a ``multimodal_gen sglang serve: launching in-process ...`` line
-and the server subprocess output (streamed straight to the Ray actor's
-stdout/stderr). Check the following first:
-
-- Whether the current SGLang installation contains ``DreamZeroPipeline`` and the action endpoint;
-- Whether the checkpoint path and component layout are correct;
-- Whether ``num_gpus``, ``tp_size``, and ``sp_degree`` match the available GPUs;
-- Whether the port is occupied (HTTP/master_port are auto-allocated by PortLock
-  but may still clash with external processes);
-- Whether enough startup wait time is given for first-time compilation and
-  weight loading.
-
-
-Request to Local Server Times Out
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-``NO_PROXY`` must include ``127.0.0.1,localhost``; otherwise, ``/health`` and action requests may
-be sent to an upstream proxy. The Worker sets it automatically when starting a local Server; when starting one manually or testing the Client separately,
-you need to check the proxy environment variables yourself.
-
-
-Incorrect Action Shape or Scale
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Check the following in order:
-
-1. Whether the Server output is ``[B, H, max_action_dim]``;
-2. Whether ``action_horizon``, ``num_action_chunks``, and ``num_action_per_block`` are consistent with the
-   checkpoint;
-3. Whether ``embodiment_tag`` selects the correct data transformation;
-4. Whether ``metadata_json_path`` comes from matching training data;
-5. Whether the action dimensions after ``unapply`` meet the environment's requirements;
-6. Whether the image resolution and view order are consistent with training.
-
-
-Abnormal GPU Memory Usage
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Confirm that the sglang adapter does not import and create a local large DreamZero model. The model can only be loaded by
-``sglang serve``. Also check ``max_sessions``, eval batch size, compilation options, and
-parallel configuration; DreamZero sets ``max_sessions`` to the current Worker's eval batch size by default, and
-increasing the number of parallel environments also increases the Server-side cache requirements.
+   * - Symptom
+     - Fix
+   * - Worker is not ``SGLangEmbodiedWorker``
+     - Set both ``rollout.rollout_backend: sglang`` and ``rollout.sglang.serving_mode: embodied``.
+   * - ``no sglang adapter registered``
+     - Confirm the string matches across ``SupportedModel.register``, ``register_sglang_adapter``, and ``rollout.model.model_type`` (and export ``RLINF_EXT_MODULE`` for out-of-tree adapters).
+   * - Server fails to start or times out on ``/health``
+     - Check worker logs for ``SGLangServerBackend`` launch output, verify the SGLang build includes your pipeline and route, confirm ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` divides the assigned GPUs, and allow enough startup time for first-run compilation.
+   * - Local HTTP requests hit a proxy
+     - Export ``NO_PROXY=127.0.0.1,localhost`` before launching.
+   * - Action shape or scale mismatch
+     - Confirm server output width, ``num_action_chunks``, normalization statistics, and camera resolution match training.
+   * - Unexpected GPU memory usage in rollout worker
+     - Ensure the adapter never imports or instantiates model weights; only the ``sglang serve`` subprocess should load the model.

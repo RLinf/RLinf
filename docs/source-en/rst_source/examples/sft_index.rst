@@ -48,9 +48,9 @@ After running SFT here, continue to :doc:`vla_wam_index` (model-centric RL) or :
             style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
        <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
          <a href="embodied/sft_cosmos3.html" style="text-decoration: underline; color: blue;">
-           <b>Cosmos3 Supervised Fine-Tuning</b>
+           <b>Cosmos3 SFT and NFT Training</b>
          </a><br>
-         LIBERO action-policy SFT on NVIDIA Cosmos3-Nano (OmniMoT)
+         LIBERO SFT for Cosmos3-Nano / Cosmos3-Edge and Diffusion-NFT RL with SGLang rollout
        </p>
      </div>
 

@@ -1,7 +1,7 @@
 Cosmos3 SGLang 评测
 ===================
 
-使用 SGLang Diffusion server 或原生 Hugging Face 后端在 LIBERO 仿真器上评测 Cosmos3-Nano 与 Cosmos3-Edge。
+使用由 rollout worker 管理的 SGLang Diffusion server 在 LIBERO 仿真器上评测 Cosmos3-Nano 与 Cosmos3-Edge。
 
 工作原理
 --------
@@ -21,15 +21,31 @@ Cosmos3 SGLang 评测
         --[N, 16, 7] 环境动作-->
    LIBERO env worker 推进仿真
 
-安装
-----
+前置条件与安装
+--------------
 
-按 Cosmos3 文档中的 :ref:`安装 SGLang 推理环境 <cosmos3-sglang-install>` 配置 ``.venv-sglang`` 并安装固定版本的 Cosmos3 SGLang 源码。
+- **硬件**：1–8 张 80 GB GPU（单卡即可完成快速验证，完整 LIBERO-Spatial 评测默认使用全部可用 GPU）。
+- **环境**：按 Cosmos3 文档中的 :ref:`安装 SGLang 推理环境 <cosmos3-sglang-install>` 配置 ``.venv-sglang`` 并安装固定版本的 Cosmos3 SGLang 源码。
+- **归一化统计文件**：若尚未克隆 ``cosmos-framework``，先将其克隆到本地以获取 ``libero_native_frame_wise_relative_rot6d.json``：
+
+.. tab-set::
+
+   .. tab-item:: 海外源
+
+      .. code-block:: bash
+
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+
+   .. tab-item:: 国内镜像
+
+      .. code-block:: bash
+
+         git clone https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
 
 准备 Checkpoint
 ---------------
 
-SGLang 评测读取 Diffusers 组件目录 ``model_diffusers``。请按 :doc:`Cosmos3 监督微调与 NFT 训练 <../../examples/embodied/sft_cosmos3>` 中的“转换 Checkpoint”一节导出 RLinf SFT 权重。
+SGLang 评测读取 Diffusers 组件目录 ``model_diffusers``。请按 :doc:`Cosmos3 监督微调与 NFT 训练 <../../examples/embodied/sft_cosmos3>` 中的 :ref:`cosmos3-checkpoint-conversion` 一节导出 RLinf SFT 或 NFT 权重。
 
 .. note::
 
@@ -38,38 +54,33 @@ SGLang 评测读取 Diffusers 组件目录 ``model_diffusers``。请按 :doc:`Co
 评测 Cosmos3-Edge（LIBERO-Spatial）
 -----------------------------------
 
-编辑 ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``，填写导出的 ``model_diffusers`` 路径和统计文件：
-
-.. code-block:: yaml
-
-   rollout:
-     model:
-       model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
-       action_stats_path: ./cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-在仓库根目录启动评测：
+在仓库根目录通过命令行覆盖参数直接启动完整 LIBERO-Spatial 评测（或在 ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 中写入相同路径）：
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
+     rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+     rollout.model.action_stats_path=./cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-单卡快速验证（4 个并行环境、32 步、1 个 epoch）：
+在 ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 中填好上述两个路径后，可执行单卡快速验证（4 个并行环境、32 步、1 个 epoch）：
 
 .. code-block:: bash
 
    bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
      cluster.component_placement.env=0 cluster.component_placement.rollout=0 \
-     env.eval.total_num_envs=4 env.eval.specific_reset_id=0 \
-     env.eval.max_episode_steps=32 env.eval.max_steps_per_rollout_epoch=32
+     env.eval.total_num_envs=4 env.eval.max_episode_steps=32 \
+     env.eval.max_steps_per_rollout_epoch=32
 
 评测 Cosmos3-Nano（LIBERO-Spatial）
 -----------------------------------
 
-使用 SGLang 评测 Cosmos3-Nano 时，编辑 ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml`` 中的 ``rollout.model.model_path`` 和 ``rollout.model.action_stats_path``，然后运行：
+通过命令行覆盖参数启动 Cosmos3-Nano 评测（或编辑 ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml``）：
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang
+   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang \
+     rollout.model.model_path=./assets/cosmos3-nano-policy/model_diffusers \
+     rollout.model.action_stats_path=./cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
 关键配置
 --------
@@ -109,7 +120,7 @@ SGLang 评测读取 Diffusers 组件目录 ``model_diffusers``。请按 :doc:`Co
 1. 启动 server：``Launching sglang server (server_type=embodied) ...``
 2. server 就绪：``sglang server ready at http://...``
 3. 逐 episode 输出：``[libero eval] task_id=.., trial_id=.., success=..``
-4. 汇总表格：``success_once``、``success_at_end`` 与 ``num_trajectories``。
+4. 汇总表格输出 ``eval/success_once``、``eval/success_at_end`` 与 ``num_trajectories``\ （完整 LIBERO-Spatial 评测约 500 条轨迹）。
 
 LIBERO 轨迹计数规则见 :ref:`libero-eval-config`。
 

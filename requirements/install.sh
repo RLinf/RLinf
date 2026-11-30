@@ -3456,7 +3456,7 @@ install_fastwam_model() {
 install_cosmos3_deps() {
     local cosmos_path
     # Skip Git LFS demo media (assets/, *.mp4, *.png); training only uses Python code and JSON stats.
-    cosmos_path=$(GIT_LFS_SKIP_SMUDGE=1 clone_or_reuse_repo COSMOS_FRAMEWORK_PATH "$VENV_DIR/cosmos-framework" https://github.com/NVIDIA/cosmos-framework.git)
+    cosmos_path=$(GIT_LFS_SKIP_SMUDGE=1 clone_or_reuse_repo COSMOS_FRAMEWORK_PATH "$VENV_DIR/cosmos-framework" "${GITHUB_PREFIX}https://github.com/NVIDIA/cosmos-framework.git")
     if [ -z "${COSMOS_FRAMEWORK_PATH:-}" ]; then
         # Revision the Cosmos3 Nano and Edge examples are validated with.
         GIT_LFS_SKIP_SMUDGE=1 git -C "$cosmos_path" checkout "${COSMOS3_GIT_REF:-09f23119ea92c707207bba55565e7a09d16896a2}" >&2
@@ -3564,10 +3564,14 @@ install_embodied_sglang_runtime() {
     local version="${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}"
     install_sglang "$version" diffusion
     if [ "$MODEL" = "cosmos3" ] || [ -z "$MODEL" ]; then
-        local sglang_path
-        sglang_path=$(clone_or_reuse_repo SGLANG_COSMOS3_PATH "$VENV_DIR/sglang-cosmos3" https://github.com/FxxxxU/sglang.git)
-        if [ -z "${SGLANG_COSMOS3_PATH:-}" ]; then
-            git -C "$sglang_path" checkout "${SGLANG_COSMOS3_GIT_REF:-cf565fafbcb833d7f156f08ff29bd9e5e65c2b3a}" >&2
+        local sglang_path sglang_ref="${SGLANG_COSMOS3_GIT_REF:-cf565fafbcb833d7f156f08ff29bd9e5e65c2b3a}"
+        sglang_path=$(clone_or_reuse_repo SGLANG_COSMOS3_PATH "$VENV_DIR/sglang-cosmos3" \
+            "${GITHUB_PREFIX}https://github.com/FxxxxU/sglang.git" --filter=blob:none --no-checkout)
+        if [ -z "${SGLANG_COSMOS3_PATH:-}" ] || [ ! -d "$sglang_path/python" ]; then
+            if ! git -C "$sglang_path" cat-file -e "$sglang_ref^{commit}" 2>/dev/null; then
+                git -C "$sglang_path" fetch --depth 1 origin "$sglang_ref" >&2
+            fi
+            git -C "$sglang_path" checkout --detach "$sglang_ref" >&2
         fi
         uv pip install "setuptools>=61.0" "setuptools-scm>=8.0" wheel
         SETUPTOOLS_SCM_PRETEND_VERSION="$version" SGLANG_BUILD_RUST_EXTS=none \
