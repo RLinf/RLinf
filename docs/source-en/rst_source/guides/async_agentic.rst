@@ -13,13 +13,12 @@ Turning It On
 -------------
 
 Asynchronous training requires a Megatron actor and the SGLang server backend.
-Start from a synchronous Search-R1 configuration and choose where to run the
-actor and rollout.
 
 Use Separate GPUs
 ~~~~~~~~~~~~~~~~~
 
-Use separate GPU sets to run generation and training at the same time.
+Start from the synchronous Search-R1 GRPO configuration. Put the actor and
+rollout on separate GPU sets so generation and training can run at the same time.
 
 .. code-block:: yaml
 
@@ -47,9 +46,8 @@ rejected when the configuration is validated, before any worker starts.
 Share GPUs
 ~~~~~~~~~~
 
-For SAO on shared GPUs, apply these changes to the async settings above.
-The actor and critic offload their training state to free GPU memory for
-generation.
+The Search-R1 SAO preset uses the settings below to share GPUs. The actor and
+critic offload their training state to free GPU memory for generation.
 
 .. code-block:: yaml
 

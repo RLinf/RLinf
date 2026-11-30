@@ -6,12 +6,12 @@
 如何开启
 --------
 
-异步训练使用 Megatron actor 和 SGLang server 后端。从同步 Search-R1 配置出发，为 actor 和 rollout 选择 GPU。
+异步训练使用 Megatron actor 和 SGLang server 后端。
 
 分离部署
 ~~~~~~~~
 
-将 actor 和 rollout 放在不同的 GPU 上，生成和训练可以同时运行。
+从同步 Search-R1 GRPO 配置出发，将 actor 和 rollout 放在不同的 GPU 上。这样生成和训练可以同时运行。
 
 .. code-block:: yaml
 
@@ -36,7 +36,7 @@
 共享 GPU
 ~~~~~~~~
 
-用共享 GPU 运行 SAO 时，在上面的异步配置中修改以下几项，卸载 actor 和 critic 的训练状态，为生成腾出显存。
+Search-R1 的 SAO 配置按下面的方式共享 GPU。actor 和 critic 卸载训练状态，为 rollout 腾出显存。
 
 .. code-block:: yaml
 
