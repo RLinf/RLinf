@@ -25,6 +25,10 @@ import torch.nn as nn
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
+from rlinf.models.embodiment.cosmos3.transforms.lerobot import (
+    prepare_lerobot_batch,
+    prepare_sft_observation_batch,
+)
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
@@ -89,11 +93,20 @@ class Cosmos3Policy(Cosmos3EnvIO, nn.Module, BasePolicy):
         )
 
     def prepare_lerobot_sft_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
-        from rlinf.models.embodiment.cosmos3.tasks.dagger import (
-            prepare_lerobot_sft_batch,
+        """Prepare expert actions and optional observed video for online SFT."""
+        return prepare_lerobot_batch(
+            batch,
+            max_action_dim=int(self.omni.config.max_action_dim),
+            normalizer=self._get_action_normalizer(),
+            prepare_observation_batch=partial(
+                prepare_sft_observation_batch,
+                cfg=self._rollout_config,
+                device=self.device,
+                tokenize_text=self.omni.tokenize_text,
+                input_video_key=self.omni.input_video_key,
+            ),
+            include_vision=self._rollout_config.get("sft_objective") == "joint",
         )
-
-        return prepare_lerobot_sft_batch(self, batch)
 
     def forward(self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.SFT:

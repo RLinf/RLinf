@@ -22,8 +22,7 @@ import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
-from functools import partial
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -32,13 +31,8 @@ import torch
 
 from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
-from rlinf.data.datasets.dagger.lerobot_io import _hf_column_to_numpy_bool_1d
 from rlinf.models import get_model
-from rlinf.models.embodiment.cosmos3 import Cosmos3Policy, load_inference_checkpoint
-from rlinf.models.embodiment.cosmos3.transforms.lerobot import (
-    prepare_lerobot_batch,
-    prepare_sft_observation_batch,
-)
+from rlinf.models.embodiment.cosmos3 import load_inference_checkpoint
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
 from rlinf.scheduler import Worker
 from rlinf.utils import drq
@@ -79,25 +73,6 @@ def _weight_sync_param_names(module: torch.nn.Module) -> list[str]:
     return [name for name in state if name in trainable_names] + [
         name for name in state if name in buffer_names
     ]
-
-
-def prepare_lerobot_sft_batch(
-    policy: Cosmos3Policy, batch: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Prepare expert actions and optional observed video for online SFT."""
-    return prepare_lerobot_batch(
-        batch,
-        max_action_dim=int(policy.omni.config.max_action_dim),
-        normalizer=policy._get_action_normalizer(),
-        prepare_observation_batch=partial(
-            prepare_sft_observation_batch,
-            cfg=policy._rollout_config,
-            device=policy.device,
-            tokenize_text=policy.omni.tokenize_text,
-            input_video_key=policy.omni.input_video_key,
-        ),
-        include_vision=policy._rollout_config.get("sft_objective") == "joint",
-    )
 
 
 class Cosmos3InMemoryArrowStore(InMemoryArrowStore):
@@ -239,6 +214,8 @@ class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
             self._valid_physical_set = set()
 
     def _new_in_memory_store(self) -> InMemoryArrowStore:
+        if not self._vision_horizon and not self._keep_uint8_images:
+            return super()._new_in_memory_store()
         return Cosmos3InMemoryArrowStore(
             chunk_size=self._shard_cache_chunk_size,
             action_sequence_keys=self._shard_cache_action_keys,
@@ -248,68 +225,16 @@ class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
             keep_uint8_images=self._keep_uint8_images,
         )
 
-    def append_episode_to_memory(self, path: str | Path, ep_frames: list[dict]) -> None:
-        if not ep_frames:
-            return
-        path = Path(path)
-        with self._rolling_access_lock:
-            if path in self._in_memory_shards:
-                ds_idx = self._sub_datasets.index(path)
-                if ds_idx != len(self._sub_datasets) - 1:
-                    raise ValueError(
-                        "Can only append to the latest in-memory LeRobot shard."
-                    )
-                store = self._in_memory_shards[path]
-            else:
-                store = self._new_in_memory_store()
-            old_len = len(store)
-            episode_index = store.num_episodes
-
-        # Build the expensive HuggingFace episode outside the sampling lock.
-        prepared_episode = store._prepare_episode_dataset(
-            ep_frames,
-            base=old_len,
-            episode_index=episode_index,
-        )
-        if not prepared_episode:
-            return
-
-        with self._rolling_access_lock:
-            if path in self._in_memory_shards:
-                ds_idx = self._sub_datasets.index(path)
-                if ds_idx != len(self._sub_datasets) - 1:
-                    raise ValueError(
-                        "Can only append to the latest in-memory LeRobot shard."
-                    )
-                store = self._in_memory_shards[path]
-                physical_base = self._cumulative_lengths[ds_idx]
-            else:
-                self._in_memory_shards[path] = store
-                self._sub_datasets.append(path)
-                physical_base = self._cumulative_lengths[-1]
-                self._cumulative_lengths.append(physical_base)
-
-            old_len = int(prepared_episode["base"])
-            added_frames = store._commit_prepared_episode(prepared_episode)
-            if added_frames <= 0:
-                return
-
-            self._cumulative_lengths[-1] += added_frames
-            self._total_episodes += 1
-            self._append_valid_episode_indices(
-                prepared_episode["dataset"], physical_base + old_len, added_frames
+    def _update_window_sampling_bounds(self) -> None:
+        # The parent calls this under the sampling lock after append or restore,
+        # before it exposes the new bounds or evicts a shard.
+        if self.require_full_window and self._sub_datasets:
+            store = self._in_memory_shards[self._sub_datasets[-1]]
+            base = self._cumulative_lengths[-2]
+            self._index_complete_windows(
+                [(base + store._ep_from[-1], base + store._ep_to[-1])]
             )
-
-            self._update_window_sampling_bounds()
-            self._evict_stale_shards()
-            logger.debug(
-                "[RollingLeRobotDataset] episode appended: %s "
-                "(+%d frames, physical_frames=%d, logical_samples=%d)",
-                path.name,
-                added_frames,
-                self._num_physical_frames(),
-                len(self),
-            )
+        super()._update_window_sampling_bounds()
 
     def _evict_stale_shards(self) -> int:
         """Evict shards before the sampling window while keeping the latest writable."""
@@ -335,65 +260,39 @@ class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
             )
         return n_evicted
 
-    def _append_valid_episode_indices(
-        self, episode: Any, physical_base: int, num_frames: int
-    ) -> None:
-        """Index eligible sample starts for an online or restored episode."""
-        if self._valid_physical_indices is None:
-            return
-        assert self._valid_physical_set is not None
-
-        num_starts = num_frames
-        if self.require_full_window:
-            window_length = max(int(self.chunk_size), self._vision_horizon + 1)
-            num_starts = max(0, num_frames - window_length + 1)
-        if num_starts == 0:
-            return
-
-        offsets = range(num_starts)
-        if self.require_all_intervene:
-            if self.intervene_flag_key not in episode.column_names:
-                logger.warning(
-                    "[RollingLeRobotDataset] require_all_intervene=True but "
-                    "column %r missing in appended in-memory episode; keeping "
-                    "all %d chunk starts for this episode.",
-                    self.intervene_flag_key,
-                    num_starts,
-                )
+    def _index_complete_windows(self, episodes: list[tuple[int, int]]) -> None:
+        """Restrict the newest episodes to complete action and video windows."""
+        indices = self._valid_physical_indices
+        suffix = bisect.bisect_left(indices, episodes[0][0])
+        length = max(int(self.chunk_size), self._vision_horizon + 1)
+        starts = []
+        for first, end in episodes:
+            stop = max(first, end - length + 1)
+            if self.require_all_intervene:
+                # The parent has already checked the expert flag for each chunk.
+                left = bisect.bisect_left(indices, first, suffix)
+                right = bisect.bisect_left(indices, stop, left)
+                starts.extend(indices[left:right])
             else:
-                flags = _hf_column_to_numpy_bool_1d(episode, self.intervene_flag_key)
-                assert int(flags.shape[0]) == num_frames
-                deltas = np.arange(max(1, int(self.chunk_size)), dtype=np.int64)
-                frame_indices = np.arange(num_starts, dtype=np.int64)[:, None] + deltas
-                in_episode = frame_indices < num_frames
-                step_ok = np.ones_like(in_episode, dtype=np.bool_)
-                step_ok[in_episode] = flags[frame_indices[in_episode]]
-                offsets = np.flatnonzero(step_ok.all(axis=1))
+                starts.extend(range(first, stop))
 
-        for offset in offsets:
-            index = physical_base + int(offset)
-            self._valid_physical_indices.append(index)
-            self._valid_physical_set.add(index)
+        self._valid_physical_set.difference_update(indices[suffix:])
+        indices[suffix:] = starts
+        self._valid_physical_set.update(starts)
 
     def _append_valid_indices_for_store(
         self, store: InMemoryArrowStore, physical_base: int
     ) -> None:
-        """Add eligible indices for one attached in-memory store."""
-        if self._valid_physical_indices is None:
-            return
-        # Resume rebuilds the index under the sampling lock, starting at frame zero.
-        if physical_base == 0:
+        if self.require_full_window and physical_base == 0:
             self._valid_physical_indices.clear()
             self._valid_physical_set.clear()
-
-        for ep_ds, ep_from, ep_to in zip(
-            store._episode_datasets,
-            store._ep_from,
-            store._ep_to,
-            strict=True,
-        ):
-            self._append_valid_episode_indices(
-                ep_ds, int(physical_base) + int(ep_from), int(ep_to) - int(ep_from)
+        super()._append_valid_indices_for_store(store, physical_base)
+        if self.require_full_window:
+            self._index_complete_windows(
+                [
+                    (physical_base + start, physical_base + end)
+                    for start, end in zip(store._ep_from, store._ep_to, strict=True)
+                ]
             )
 
     def get_stats(self) -> dict[str, Any]:
