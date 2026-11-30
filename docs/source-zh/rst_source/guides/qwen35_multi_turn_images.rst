@@ -1,12 +1,12 @@
 Qwen3.5 多轮视觉 Agent 训练
 ===========================
 
-训练多轮 Qwen3.5 或 Qwen3.8 视觉 Agent 时，开启多轮图像对齐即可让 SGLang rollout 与 Megatron-Bridge 训练使用相同的预处理图像和图像区间。
+用于训练跨多轮接收图像的 Qwen3.5 与 Qwen3.8 视觉 Agent。开启多轮图像对齐后，SGLang rollout 与 Megatron-Bridge 训练会使用相同的预处理图像和图像位置。
 
-适用范围与环境
---------------
+准备工作
+--------
 
-确认硬件、模型与软件环境满足以下要求后再配置训练。
+配置训练前，先确认硬件、模型与软件环境满足以下要求。
 
 .. list-table::
    :header-rows: 1
@@ -31,8 +31,42 @@ Qwen3.5 多轮视觉 Agent 训练
 
       bash requirements/install.sh agentic && source .venv/bin/activate
 
-配置训练
---------
+第 1 步：验证环境与模型
+-----------------------
+
+下载 ``Qwen/Qwen3.5-4B`` 并运行内置验证脚本（默认使用 2 张 GPU），在正式训练前确认环境和模型链路正常：
+
+.. code-block:: bash
+
+   hf download Qwen/Qwen3.5-4B --local-dir ./Qwen3.5-4B
+   bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B
+
+日志中两轮 rollout 均输出 ``passed``，且最终打印的 Actor 与 Critic JSON 中 ``loss`` 为有限值、``grad_norm`` 与 ``changed`` 参数数均大于 0，说明验证通过。
+
+.. dropdown:: 查看 2×A100 80 GB 预期输出
+
+   .. code-block:: json
+
+      {"role": "actor", "ranks": [{"rank": 0, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 294976}, {"rank": 1, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 272955}]}
+      {"role": "critic", "ranks": [{"rank": 0, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}, {"rank": 1, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}]}
+
+.. dropdown:: 单卡与 8 卡运行方式
+
+   可用 ``cluster.component_placement.actor`` 指定参与验证的 GPU（默认使用 2 张卡，可见 1 张或 8 张卡时自动使用全部可见卡）：
+
+   - **单卡**\ （仅验证 rollout）：跳过两卡张量并行的 Megatron 更新，仅检查两轮图像对齐（日志输出 ``Turn 2 passed`` 即通过）。
+   - **8 卡**\ （``0-7``）：运行包含 Actor 与 Critic 参数更新的完整验证（``TP=2, DP=4``）。
+
+   .. code-block:: bash
+
+      # 单卡仅测 SGLang 两轮图像对齐
+      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0
+
+      # 8 卡（TP=2、DP=4）完整验证
+      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0-7
+
+第 2 步：配置训练
+-----------------
 
 多轮图像对齐默认关闭。在训练 YAML 中开启 ``rollout.sglang.align_multimodal_inputs: true``，并配套启用动态 batch 与 Megatron-Bridge：
 
@@ -53,7 +87,7 @@ Qwen3.5 多轮视觉 Agent 训练
        ckpt_convertor:
          hf_model_path: ${rollout.model.model_path}
 
-Qwen3.5 和 Qwen3.8 的 ``model_type`` 会从权重目录的 ``config.json`` 自动识别，无需在 ``rollout``、``actor`` 或 ``critic`` 中手动填写。开发配套的多轮视觉 Agent 时，按照 :ref:`multi-turn-visual-agents` 完成多轮交互与图像区间记录。
+Qwen3.5 和 Qwen3.8 的 ``model_type`` 会从权重目录的 ``config.json`` 自动识别，无需在 ``rollout``、``actor`` 或 ``critic`` 中手动填写。
 
 .. dropdown:: 可选：同时训练 Critic
 
@@ -81,44 +115,23 @@ Qwen3.5 和 Qwen3.8 的 ``model_type`` 会从权重目录的 ``config.json`` 自
       rollout:
         return_logprobs: true
 
-快速验证
---------
+.. note::
 
-下载 ``Qwen/Qwen3.5-4B`` 后，运行内置验证脚本（默认使用 2 张 GPU），用合成图像检查两轮图像对齐以及 Actor 和 Critic 的单步参数更新（不读取上方的自定义训练 YAML）：
+   多轮图像对齐保证 SGLang 与 Megatron-Bridge 使用相同的预处理图像和图像位置；推理和训练两套后端之间的浮点与算子实现差异，仍可能带来细微的 logprob 数值偏差。
 
-.. code-block:: bash
+第 3 步：接入视觉 Agent
+-----------------------
 
-   hf download Qwen/Qwen3.5-4B --local-dir ./Qwen3.5-4B
-   bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B
+按照 :ref:`multi-turn-visual-agents` 编写多轮视觉交互循环，在每轮中追加图像、透传图像参数并为整条轨迹打分。
 
-日志中两轮 rollout 均输出 ``passed``，且最终打印的 Actor 与 Critic JSON 中 ``loss`` 为有限值、``grad_norm`` 与 ``changed`` 参数数均大于 0，说明多轮图像对齐运行正常。
+.. warning::
 
-.. dropdown:: 查看 2×A100 80 GB 预期输出
+   Megatron-Bridge 训练会拒绝真实图像区间外出现的视觉特殊 token（``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``）。编写 Agent（:ref:`multi-turn-visual-agents`）时，请过滤环境文本中的这些 token，或在每次生成的 SGLang ``sampling_params`` 中将其屏蔽。
 
-   .. code-block:: json
+常见问题排查
+------------
 
-      {"role": "actor", "ranks": [{"rank": 0, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 294976}, {"rank": 1, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 272955}]}
-      {"role": "critic", "ranks": [{"rank": 0, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}, {"rank": 1, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}]}
-
-.. dropdown:: 单卡 rollout 与 8 卡验证
-
-   可用 ``cluster.component_placement.actor`` 指定参与验证的 GPU（默认使用 2 张卡，可见 1 张或 8 张卡时自动使用全部可见卡）：
-
-   - **单卡**\ （仅验证 rollout）：跳过两卡张量并行的 Megatron 更新，仅检查两轮图像对齐（日志输出 ``Turn 2 passed`` 即通过）。
-   - **8 卡**\ （``0-7``）：运行包含 Actor 与 Critic 参数更新的完整验证（``TP=2, DP=4``）。
-
-   .. code-block:: bash
-
-      # 单卡仅测 SGLang 两轮图像对齐
-      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0
-
-      # 8 卡（TP=2、DP=4）完整验证
-      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0-7
-
-常见报错与排查
---------------
-
-配置不匹配或环境变量冲突时，按以下对应方式处理：
+遇到配置或环境异常时，按以下说明排查：
 
 .. list-table::
    :header-rows: 1
@@ -127,26 +140,13 @@ Qwen3.5 和 Qwen3.8 的 ``model_type`` 会从权重目录的 ``config.json`` 自
    * - 报错关键词
      - 处理方式
    * - ``non-empty image_spans and matching image_data``
-     - 仅在传入图像时提供图像区间，并确保区间数量与图像列表一致；推荐使用 :ref:`multi-turn-visual-agents` 中的多轮状态辅助接口。
+     - 仅在传入图像时提供图像区间，并确保区间数量与图像列表一致；推荐使用 :ref:`multi-turn-visual-agents` 中的辅助接口。
    * - ``SGLang image patch width ... differs``
      - 确认 Agent 使用与 ``rollout.model.model_path`` 相同的模型路径，且未单独修改与 SGLang 不一致的图像尺寸配置。
    * - ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` 冲突
      - 清除自定义的 ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` 环境变量（执行 ``unset``），由 RLinf 在启动 SGLang 时自动注册处理器。
    * - ``Found literal visual special token(s) outside real image spans``
-     - Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。编写 Agent 时请在拼接环境文本前过滤这些 token，或在每次生成传入的 SGLang ``sampling_params`` 中将其屏蔽（见 :ref:`multi-turn-visual-agents`）。
-
-工作原理
---------
-
-多轮图像对齐分三步协调 Agent、rollout 与 Megatron-Bridge 训练：
-
-1. **Agent 预展开图像占位 token**：生成前用与 SGLang 相同的图像处理器展开当前图像的 ``<|image_pad|>``，并记录图像区间。
-2. **SGLang 按区间编码**：SGLang 只对已标记的图像区间编码真实图像，避免文本中意外出现的 ``<|image_pad|>`` 或 ``<|vision_start|>`` 影响 rollout。
-3. **Megatron-Bridge 校验与训练**：训练前先检查记录的图像区间外没有 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``，再使用对齐后的图像张量和图像区间训练模型。
-
-.. note::
-
-   多轮图像对齐保证 SGLang 与 Megatron-Bridge 使用相同的预处理图像和图像区间；推理和训练两套后端之间的浮点与算子实现差异，仍可能带来细微的 logprob 数值偏差。
+     - 编写 Agent（:ref:`multi-turn-visual-agents`）时，在拼接环境文本前过滤 ``<|image_pad|>``、``<|video_pad|>`` 与多余的 ``<|vision_start|>``，或在每次生成的 SGLang ``sampling_params`` 中屏蔽这些 token。
 
 相关指南
 --------

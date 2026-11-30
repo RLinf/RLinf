@@ -1,10 +1,10 @@
 Multi-Turn Visual Agent Training (Qwen3.5)
 ==========================================
 
-Enable multi-turn image alignment when training Qwen3.5 or Qwen3.8 visual agents that receive images across turns. It ensures SGLang rollout and Megatron-Bridge training use identical preprocessed images and visual token spans across turns.
+Train Qwen3.5 or Qwen3.8 visual agents that receive new images across turns. Multi-turn image alignment keeps the processed images and their positions identical between SGLang rollout and Megatron-Bridge training.
 
-Scope and Environment
----------------------
+Prerequisites
+-------------
 
 Confirm that your hardware, model, and software stack match the requirements below.
 
@@ -31,8 +31,42 @@ Confirm that your hardware, model, and software stack match the requirements bel
 
       bash requirements/install.sh agentic && source .venv/bin/activate
 
-Configure Training
-------------------
+Step 1: Verify Your Setup
+-------------------------
+
+Download ``Qwen/Qwen3.5-4B`` and run the built-in verification script (2 GPUs by default) to confirm your environment before starting full training:
+
+.. code-block:: bash
+
+   hf download Qwen/Qwen3.5-4B --local-dir ./Qwen3.5-4B
+   bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B
+
+The check passes when both rollout turns print ``passed`` and the Actor and Critic JSON summaries print finite ``loss``, positive ``grad_norm``, and positive ``changed`` parameter counts.
+
+.. dropdown:: View Expected Output on 2×A100 80 GB
+
+   .. code-block:: json
+
+      {"role": "actor", "ranks": [{"rank": 0, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 294976}, {"rank": 1, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 272955}]}
+      {"role": "critic", "ranks": [{"rank": 0, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}, {"rank": 1, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}]}
+
+.. dropdown:: Run on 1 GPU or 8 GPUs
+
+   Override GPU selection with ``cluster.component_placement.actor`` (default 2 GPUs, or all visible GPUs when 1 or 8 are exposed):
+
+   - **1 GPU** (rollout-only): skips the 2-GPU tensor-parallel Megatron update and verifies two-turn image alignment only (passes when logs print ``Turn 2 passed``).
+   - **8 GPUs** (``0-7``): runs the full Actor and Critic update check with ``TP=2, DP=4``.
+
+   .. code-block:: bash
+
+      # 1-GPU rollout-only image span check
+      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0
+
+      # 8-GPU (TP=2, DP=4) full check
+      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0-7
+
+Step 2: Configure Training
+--------------------------
 
 Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_multimodal_inputs: true`` together with dynamic rollout batching and Megatron-Bridge in your training YAML:
 
@@ -53,7 +87,7 @@ Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_mult
        ckpt_convertor:
          hf_model_path: ${rollout.model.model_path}
 
-``model_type`` is auto-detected from the checkpoint's ``config.json`` for both Qwen3.5 and Qwen3.8, so you do not need to set it in ``rollout``, ``actor``, or ``critic``. To build a matching multi-turn visual agent, implement multi-turn rollout and image-span tracking as shown in :ref:`multi-turn-visual-agents`.
+``model_type`` is auto-detected from the checkpoint's ``config.json`` for both Qwen3.5 and Qwen3.8, so you do not need to set it in ``rollout``, ``actor``, or ``critic``.
 
 .. dropdown:: Optional: Train a Critic
 
@@ -81,44 +115,23 @@ Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_mult
       rollout:
         return_logprobs: true
 
-Quick Verification
-------------------
+.. note::
 
-Download ``Qwen/Qwen3.5-4B`` and run the built-in verification script (2 GPUs by default) to check two-turn span alignment and a single Actor and Critic optimizer step using synthetic images (independent of your custom training YAML):
+   Processed images and their positions match across SGLang and Megatron-Bridge; small numerical logprob differences between inference and training kernels remain normal.
 
-.. code-block:: bash
+Step 3: Connect Your Visual Agent
+---------------------------------
 
-   hf download Qwen/Qwen3.5-4B --local-dir ./Qwen3.5-4B
-   bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B
+Follow :ref:`multi-turn-visual-agents` to write a multi-turn visual loop that appends images per turn, forwards image kwargs during rollout, and scores each episode.
 
-The check passes when both rollout turns print ``passed`` and the printed JSON summaries for Actor and Critic show finite ``loss``, positive ``grad_norm``, and positive ``changed`` parameter counts.
+.. warning::
 
-.. dropdown:: View Expected Output on 2×A100 80 GB
-
-   .. code-block:: json
-
-      {"role": "actor", "ranks": [{"rank": 0, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 294976}, {"rank": 1, "loss": -0.960578441619873, "grad_norm": 290.3426818847656, "changed": 272955}]}
-      {"role": "critic", "ranks": [{"rank": 0, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}, {"rank": 1, "loss": 0.5, "grad_norm": 1544.2181396484375, "changed": 49}]}
-
-.. dropdown:: 1-GPU Rollout-Only and 8-GPU Checks
-
-   Override GPU selection with ``cluster.component_placement.actor`` (default 2 GPUs, or all visible GPUs when 1 or 8 are exposed):
-
-   - **1 GPU** (rollout-only): skips the 2-GPU tensor-parallel Megatron update and verifies two-turn image alignment only (passes when logs print ``Turn 2 passed``).
-   - **8 GPUs** (``0-7``): runs the full Actor and Critic update check with ``TP=2, DP=4``.
-
-   .. code-block:: bash
-
-      # 1-GPU rollout-only image span check
-      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0
-
-      # 8-GPU (TP=2, DP=4) full check
-      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0-7
+   Megatron-Bridge training rejects special vision tokens (``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>``) that appear in plain text outside real images. When implementing your agent (:ref:`multi-turn-visual-agents`), filter these tokens from environment text or suppress them in per-call SGLang ``sampling_params``.
 
 Troubleshooting
 ---------------
 
-Resolve configuration mismatches and environment conflicts with the fixes below:
+Resolve common setup errors and runtime mismatches below:
 
 .. list-table::
    :header-rows: 1
@@ -127,26 +140,13 @@ Resolve configuration mismatches and environment conflicts with the fixes below:
    * - Error
      - Fix
    * - ``non-empty image_spans and matching image_data``
-     - Pass image spans only when images exist and lengths match, or use the turn-state helper in :ref:`multi-turn-visual-agents`.
+     - Pass image spans only when images exist and lengths match, or follow :ref:`multi-turn-visual-agents`.
    * - ``SGLang image patch width ... differs``
-     - Ensure the agent uses the same checkpoint path as ``rollout.model.model_path`` and does not override image size settings differently from SGLang.
+     - Use the same checkpoint path as ``rollout.model.model_path`` in your agent, without overriding image size settings separately from SGLang.
    * - ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` conflict
      - Unset any custom value of this variable so RLinf can register its processor automatically.
    * - ``Found literal visual special token(s) outside real image spans``
-     - Megatron-Bridge rejects ``<|image_pad|>``, ``<|video_pad|>``, and stray ``<|vision_start|>`` outside real image spans. Filter these tokens from environment text before adding it to prompts, or suppress them in SGLang per-call ``sampling_params`` when implementing your agent (:ref:`multi-turn-visual-agents`).
-
-How It Works
-------------
-
-Multi-turn image alignment coordinates the agent, rollout, and Megatron-Bridge training in three steps:
-
-1. **Agent pre-expansion**: Before each generation call, the agent preprocesses new images with the same settings as SGLang, inserts exact ``<|image_pad|>`` counts, and records the image spans.
-2. **Span-isolated SGLang rollout**: SGLang encodes real images only inside the marked image spans, so stray ``<|image_pad|>`` or ``<|vision_start|>`` tokens in text do not corrupt rollout encoding.
-3. **Aligned Megatron-Bridge training**: Before each forward pass, training checks that no ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` appears outside the recorded image spans, then runs Megatron-Bridge on the aligned image tensors and token spans.
-
-.. note::
-
-   Alignment guarantees identical processed images and image spans across SGLang and Megatron-Bridge; small numerical logprob differences across inference and training kernels remain normal.
+     - Filter ``<|image_pad|>``, ``<|video_pad|>``, and stray ``<|vision_start|>`` out of environment text or suppress them in per-call SGLang ``sampling_params`` when implementing your agent (:ref:`multi-turn-visual-agents`).
 
 Related Guides
 --------------
