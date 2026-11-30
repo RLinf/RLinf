@@ -367,7 +367,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 多轮视觉 Agent（Qwen3.5）
 -------------------------
 
-编写多轮 Qwen3.5 视觉 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker``，并直接重写 ``run_one_query()``。通过 ``self.create_multimodal_turn_state(prompt_ids)`` 可以自动展开图像占位 token、记录图像区间并缓存图像张量；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
+编写多轮 Qwen3.5 或 Qwen3.8 视觉 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker``，并直接重写 ``run_one_query()``。通过 ``self.create_multimodal_turn_state(prompt_ids)`` 可以自动展开图像占位 token、记录图像区间并缓存图像张量；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
 
 .. list-table::
    :header-rows: 1
@@ -439,7 +439,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
                rows[-1].is_end = True
            return MultiAgentLoopOutput(single_turn_outputs=rows)
 
-.. dropdown:: 首轮输入已包含图像
+.. note::
 
    如果第 1 轮调用 ``self.generate()`` 前就需要输入图像，先将图像前的文本 token 传给 ``self.create_multimodal_turn_state()``，再依次调用 ``state.append_image()`` 和 ``state.append_text()``，随后直接进入循环；此时 ``len(state.prompt_ids)`` 已包含展开后的真实长度。
 
@@ -466,7 +466,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
       * - ``multi_modal_inputs["image_grid_thw"]``
         - 形状 ``(N, 3)`` 的长整型网格尺寸张量（``N`` 为本轮累计图像数）。
       * - ``multi_modal_inputs["mm_token_type_ids"]``
-        - 长度等于 ``prompt_ids + response_ids`` 的 ``uint8`` 张量：真实图像区间为 ``1``，文本与模型以普通文本输出的图像占位 token 为 ``0``。
+        - 长度等于 ``prompt_ids + response_ids`` 的 ``uint8`` 张量：真实图像区间为 ``1``，普通文本为 ``0``。Megatron-Bridge 训练会拒绝掩码为 ``0`` 处出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``，请在 ``state.append_text()`` 前过滤这些 token，或在 ``self.generate()`` 中通过 ``sampling_params`` 屏蔽。
 
    包含 ``multi_modal_inputs`` 的批次在训练组批时会自动跳过轨迹打包，避免不同样本的图像混入同一序列。
 
