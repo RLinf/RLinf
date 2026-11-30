@@ -1,7 +1,7 @@
 Qwen3.5 多轮视觉 Agent 训练
 ===========================
 
-训练多轮 Qwen3.5 视觉 Agent 时，开启多轮图像对齐即可让 SGLang rollout 与 Megatron-Bridge 训练使用相同的预处理图像和图像区间，避免模型生成的图像占位 token 污染历史视觉上下文。
+训练多轮 Qwen3.5 视觉 Agent 时，开启多轮图像对齐即可让 SGLang rollout 与 Megatron-Bridge 训练使用相同的预处理图像和图像区间，无需临时文件旁路落盘。
 
 适用范围与环境
 --------------
@@ -132,6 +132,8 @@ Qwen3.5 多轮视觉 Agent 训练
      - 确认 Agent 使用与 ``rollout.model.model_path`` 相同的模型路径，且未单独修改与 SGLang 不一致的图像尺寸配置。
    * - ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` 冲突
      - 清除自定义的 ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` 环境变量（执行 ``unset``），由 RLinf 在启动 SGLang 时自动注册处理器。
+   * - ``Found literal visual special token(s) outside real image spans``
+     - 在采样阶段屏蔽视觉特殊 token，或训练前过滤环境文本中的字面图像占位 token。
 
 工作原理
 --------
@@ -140,7 +142,7 @@ Qwen3.5 多轮视觉 Agent 训练
 
 1. **Agent 预展开图像占位 token**：生成前用与 SGLang 相同的图像处理器展开当前图像的 ``<|image_pad|>``，并记录图像区间。
 2. **SGLang 按区间编码**：SGLang 只对图像区间内的占位 token 编码真实图像，把模型生成文本里的图像占位 token 当作普通文本处理。
-3. **Megatron-Bridge 按掩码前向**：训练前向保留完整文本序列与原有 PP、CP 排布，仅在视觉特征写入和 M-RoPE 索引阶段屏蔽生成文本中的图像占位 token。
+3. **原生 Megatron-Bridge 前向与边界校验**：训练入口先校验非图像区未混入字面视觉特殊 token，再直接执行原生 Megatron-Bridge 前向并保留原有 PP、CP 排布。
 
 .. note::
 

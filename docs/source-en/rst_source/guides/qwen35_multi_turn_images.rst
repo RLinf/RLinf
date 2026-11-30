@@ -1,7 +1,7 @@
 Multi-Turn Visual Agent Training (Qwen3.5)
 ==========================================
 
-Enable multi-turn image alignment when training Qwen3.5 visual agents that receive images across turns. It ensures SGLang rollout and Megatron-Bridge training use identical preprocessed images and visual token boundaries so image placeholder tokens emitted as plain text in model responses do not corrupt earlier turns.
+Enable multi-turn image alignment when training Qwen3.5 visual agents that receive images across turns. It ensures SGLang rollout and Megatron-Bridge training use identical preprocessed images and visual token spans across turns without side-channel files.
 
 Scope and Environment
 ---------------------
@@ -132,6 +132,8 @@ Resolve configuration mismatches and environment conflicts with the fixes below:
      - Ensure the agent uses the same checkpoint path as ``rollout.model.model_path`` and does not override image size settings differently from SGLang.
    * - ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` conflict
      - Unset any custom value of this variable so RLinf can register its processor automatically.
+   * - ``Found literal visual special token(s) outside real image spans``
+     - Mask visual special tokens during sampling or sanitize literal visual placeholder tokens from environment text before training.
 
 How It Works
 ------------
@@ -140,7 +142,7 @@ Multi-turn image alignment coordinates the agent, rollout, and Megatron-Bridge t
 
 1. **Agent pre-expansion**: Before each generation call, the agent preprocesses new images with the same settings as SGLang, inserts exact ``<|image_pad|>`` counts, and records the image spans.
 2. **Span-isolated SGLang rollout**: SGLang encodes real images only inside the marked image spans and keeps image placeholder tokens emitted in generated text as ordinary text tokens.
-3. **Mask-aware Megatron-Bridge forward**: Training keeps the full token sequence and native PP/CP layout intact while inserting vision features into the token embeddings and computing M-RoPE indices only for real image tokens.
+3. **Native Megatron-Bridge forward with boundary validation**: Training validates that no stray literal visual tokens appear outside real image spans and runs the native Megatron-Bridge forward with PP/CP layouts intact.
 
 .. note::
 
