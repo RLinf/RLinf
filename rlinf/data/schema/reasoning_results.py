@@ -29,6 +29,7 @@ from rlinf.utils.data_iter_utils import (
     split_list,
 )
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
+from rlinf.utils.utils import get_current_device
 
 if TYPE_CHECKING:
     from vllm.outputs import CompletionOutput
@@ -582,27 +583,32 @@ class RolloutResult:
 
         # when do_down_sample is enabled, there might be no valid rewards
         if self.rewards is not None and self.rewards.numel() == 0:
+            device = get_current_device()
             batch = {
-                "input_ids": torch.zeros(0, dtype=torch.long).cuda(),
-                "attention_mask": torch.zeros(0, dtype=torch.bool).cuda(),
-                "response_mask": torch.zeros(0, dtype=torch.bool).cuda(),
-                "is_end": torch.zeros(0, dtype=torch.bool).cuda(),
-                "position_ids": torch.zeros(0, dtype=torch.long).cuda(),
-                "prompt_lengths": torch.zeros(0, dtype=torch.long).cuda(),
-                "response_lengths": torch.zeros(0, dtype=torch.long).cuda(),
+                "input_ids": torch.zeros(0, dtype=torch.long, device=device),
+                "attention_mask": torch.zeros(0, dtype=torch.bool, device=device),
+                "response_mask": torch.zeros(0, dtype=torch.bool, device=device),
+                "is_end": torch.zeros(0, dtype=torch.bool, device=device),
+                "position_ids": torch.zeros(0, dtype=torch.long, device=device),
+                "prompt_lengths": torch.zeros(0, dtype=torch.long, device=device),
+                "response_lengths": torch.zeros(0, dtype=torch.long, device=device),
             }
             if self.advantages is not None:
-                batch["advantages"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["advantages"] = torch.zeros(0, dtype=torch.float32, device=device)
             if self.recomputed_logprobs is not None:
                 batch["recomputed_logprobs"] = torch.zeros(
-                    0, dtype=torch.float32
-                ).cuda()
+                    0, dtype=torch.float32, device=device
+                )
             if self.ref_logprobs is not None:
-                batch["ref_logprobs"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["ref_logprobs"] = torch.zeros(
+                    0, dtype=torch.float32, device=device
+                )
             if self.rewards is not None:
-                batch["rewards"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["rewards"] = torch.zeros(0, dtype=torch.float32, device=device)
             if self.rollout_logprobs is not None:
-                batch["rollout_logprobs"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["rollout_logprobs"] = torch.zeros(
+                    0, dtype=torch.float32, device=device
+                )
             return batch
 
         prompt_lengths = torch.tensor(self.prompt_lengths)

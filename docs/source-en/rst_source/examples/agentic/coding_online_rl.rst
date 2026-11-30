@@ -27,12 +27,14 @@ Overview
    .. grid-item-card:: Hardware
       :text-align: center
 
-      8 GPUs (online) · 1–8 GPUs (offline)
+      8 GPUs (online) · 1–8 GPUs (offline) · :ref:`Ascend <coding-online-rl-hardware>`
 
 | **What you'll do:** install deps and Continue VSIX → download ``Qwen2.5-Coder-1.5B`` → launch online PPO or offline GRPO → verify with the test client.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · VS Code + Continue VSIX (online) or LLM-as-judge API key (offline).
 
 Online PPO uses a disaggregated 8-GPU single-node layout (rollout 0–3, inference 4–5, actor 6–7, reward 0–3; inference on port 8081, feedback on port 8082) in ``qwen2.5-1.5b-ppo.yaml``. Offline GRPO collocates all workers on 1–8 GPUs in ``qwen2.5-1.5b-grpo-llm_judge.yaml``.
+
+.. _coding-online-rl-hardware:
 
 Setup and Run
 -------------
@@ -127,6 +129,54 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
            runner.output_dir=./results \
            data.train_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \
            data.val_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_test_1k.jsonl"]'
+
+      For FSDP2 training, pass ``qwen2.5-1.5b-grpo-llm_judge-fsdp`` as the first launcher argument, before the model and data overrides.
+
+   .. tab-item:: Huawei Ascend CANN (Experimental)
+      :sync: ascend
+
+      **1. Install**
+
+      .. include:: _ascend_agentic.rst
+
+      Install the dataset client in the active environment:
+
+      .. code-block:: bash
+
+         uv pip install httpx modelscope
+
+      This tab runs offline GRPO with an LLM judge on one Ascend node, using all visible NPUs. The shared runtime has been checked on 8×910B3 (64 GB each) with Search-R1. This Coding RL configuration has not been retested on the current revision; its minimum memory requirement and convergence remain unverified.
+
+      **2. Download**
+
+      Download the code model and formatted FIM dataset:
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen2.5-Coder-1.5B --local-dir ./Qwen2.5-Coder-1.5B
+         modelscope download --dataset "paxionfruit/code-fim-v2-python-filtered" --local_dir ./code-fim-v2-python-filtered
+
+      **3. Launch**
+
+      Configure HCCL for multiple processes per NPU before starting this launcher:
+
+      .. code-block:: bash
+
+         export HCCL_INTRA_ROCE_ENABLE=1
+         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+
+      Set the judge API credentials as in the offline CUDA tab, then run from the repository root. If you change the judge model, check that its prompt format is compatible.
+
+      .. code-block:: bash
+
+         bash examples/agent/coding_online_rl/run_main_coding_rl_llm_judge.sh qwen2.5-1.5b-grpo-llm_judge-fsdp_ascend \
+           rollout.model.model_path=./Qwen2.5-Coder-1.5B \
+           'data.train_data_paths=["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \
+           'data.val_data_paths=["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_test_1k.jsonl"]' \
+           runner.output_dir=./results
+
+      Verify that judge requests succeed and actor updates produce finite reward and gradient-norm metrics. The Continue online PPO workflow is not validated on Ascend.
 
 .. dropdown:: Verify the client and troubleshooting
 

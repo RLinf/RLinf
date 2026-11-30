@@ -1153,6 +1153,99 @@ def test_attn_implementation_survives_a_probe_that_raises(monkeypatch):
     assert resolve_attn_implementation("flash_attention_2") == "sdpa"
 
 
+def test_ascend_worker_registers_attention_and_mask():
+    from transformers import AttentionInterface, AttentionMaskInterface
+    from transformers.masking_utils import flash_attention_mask
+
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        ascend_fusion_attention_forward,
+    )
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendNPUManager
+
+    AscendNPUManager.setup_worker_torch()
+    assert AttentionInterface()["ascend_fusion"] is ascend_fusion_attention_forward
+    assert AttentionMaskInterface()["ascend_fusion"] is flash_attention_mask
+
+
+def test_ascend_registration_preserves_legacy_transformers(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        register_ascend_fusion_attention,
+    )
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace())
+    register_ascend_fusion_attention()
+
+
+@pytest.mark.parametrize("mode", ["normal", "inference", "capture"])
+def test_ascend_attention_reuses_live_metadata_and_tracks_writes(monkeypatch, mode):
+    """The kernel receives fresh boundaries after a packed input changes."""
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        ascend_fusion_attention_forward,
+    )
+    from rlinf.scheduler import Worker
+
+    boundaries = []
+    masks = []
+
+    def fusion_attention(query, key, value, **kwargs):
+        boundaries.append(kwargs["actual_seq_qlen"])
+        masks.append(kwargs["atten_mask"])
+        return (query,)
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=fusion_attention)
+    )
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_current_stream_capturing=lambda: mode == "capture"),
+    )
+    context = torch.inference_mode if mode == "inference" else nullcontext
+    with context():
+        positions = torch.tensor([[0, 1, 0, 1]])
+        for dtype in (torch.float16, torch.bfloat16):
+            query = torch.ones(1, 2, 4, 8, dtype=dtype)
+            ascend_fusion_attention_forward(
+                None, query, query, query, None, position_ids=positions
+            )
+        positions[0, 1] = 0
+        ascend_fusion_attention_forward(
+            None, query, query, query, None, position_ids=positions
+        )
+        positions = torch.tensor([[0, 1, 2, 3]])
+        ascend_fusion_attention_forward(
+            None, query, query, query, None, position_ids=positions
+        )
+    assert boundaries == [(2, 4), (2, 4), (1, 2, 4), (4,)]
+    assert (boundaries[0] is boundaries[1]) == (mode == "normal")
+    assert all(mask is masks[0] for mask in masks)
+
+
+def test_dynamic_iterator_keeps_gloo_collectives_on_cpu(tmp_path, monkeypatch):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.data_iter_utils import get_iterator_dynamic
+
+    # Gloo must not query the host's accelerator when choosing collective storage.
+    def accelerator_device():
+        raise AssertionError("Gloo must use CPU collectives")
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda")
+    monkeypatch.setattr(
+        Worker, "torch_platform", SimpleNamespace(current_device=accelerator_device)
+    )
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "dynamic-gloo").as_uri(), rank=0, world_size=1
+    )
+    try:
+        batch = {"attention_mask": torch.tensor([[1, 1, 0], [1, 1, 1]])}
+        iterator, partitions, count = get_iterator_dynamic(batch, max_tokens_per_mbs=3)
+        assert count == 2
+        assert sorted(index for part in partitions for index in part) == [0, 1]
+        assert len(list(iterator)) == 2
+    finally:
+        dist.destroy_process_group()
+
+
 def test_attn_implementation_passes_through_non_flash_choices(monkeypatch):
     from rlinf.utils.attention import resolve_attn_implementation
 
@@ -2732,3 +2825,55 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_ascend_attention_matches_separate_causal_sequences(dtype, monkeypatch):
+    """Check packed NPU outputs and gradients against independent CPU attention."""
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU required")
+    from rlinf.hybrid_engines.fsdp.ascend_attention import (
+        ascend_fusion_attention_forward,
+    )
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_platform", torch.npu)
+    generator = torch.Generator().manual_seed(1591)
+    reference = [
+        torch.randn(1, heads, 7, 64, generator=generator)
+        .to(dtype)
+        .float()
+        .requires_grad_()
+        for heads in (4, 2, 2)
+    ]
+    inputs = [
+        tensor.detach().to(device="npu", dtype=dtype).requires_grad_()
+        for tensor in reference
+    ]
+    positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3]], device="npu")
+    output, _ = ascend_fusion_attention_forward(
+        None, *inputs, None, position_ids=positions
+    )
+    expected = torch.cat(
+        [
+            torch.nn.functional.scaled_dot_product_attention(
+                reference[0][:, :, start:end],
+                reference[1][:, :, start:end].repeat_interleave(2, dim=1),
+                reference[2][:, :, start:end].repeat_interleave(2, dim=1),
+                is_causal=True,
+            )
+            for start, end in ((0, 3), (3, 7))
+        ],
+        dim=2,
+    ).transpose(1, 2)
+    tolerance = 0.02 if dtype == torch.bfloat16 else 0.003
+    torch.testing.assert_close(
+        output.float().cpu(), expected, atol=tolerance, rtol=tolerance
+    )
+    output.float().square().mean().backward()
+    expected.square().mean().backward()
+    for actual, ref in zip(inputs, reference):
+        torch.testing.assert_close(
+            actual.grad.float().cpu(), ref.grad, atol=tolerance / 100, rtol=tolerance
+        )

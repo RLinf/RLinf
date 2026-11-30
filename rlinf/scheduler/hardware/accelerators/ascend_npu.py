@@ -242,6 +242,11 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def setup_worker_torch() -> None:
         """Install the fused-kernel SDPA and rotary-embedding routes."""
+        from rlinf.hybrid_engines.fsdp.ascend_attention import (
+            register_ascend_fusion_attention,
+        )
+
+        register_ascend_fusion_attention()
         install_npu_sdpa_mask_cast()
         install_npu_fused_rotary()
 

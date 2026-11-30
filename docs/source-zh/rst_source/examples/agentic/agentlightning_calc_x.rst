@@ -27,10 +27,12 @@ AgentLightning 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      单节点 · 至少 1 张 40 GB GPU
+      单节点 · 至少 1 张 40 GB GPU · :ref:`昇腾 <calc-x-hardware>`
 
 | **你将完成：** 安装 Agent Lightning 依赖 → 下载模型与 ``calc_x`` 数据集 → 运行 ``run_calc_x.sh``。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 从 Google Drive 获取的 ``calc_x`` parquet 数据集。
+
+.. _calc-x-hardware:
 
 安装与运行
 ----------
@@ -39,7 +41,8 @@ AgentLightning 强化学习
 
 .. tab-set::
 
-   .. tab-item:: Qwen2.5-1.5B-Instruct
+   .. tab-item:: NVIDIA CUDA
+      :sync: cuda
 
       **1. 安装环境**
 
@@ -89,6 +92,8 @@ AgentLightning 强化学习
            data.train_data_paths='["./calc_x/train.parquet"]' \
            data.val_data_paths='["./calc_x/test.parquet"]'
 
+      使用 FSDP2 训练时，将配置名替换为 ``qwen2.5-1.5b-enginehttp-multiturn-fsdp``，模型和数据路径参数保持一致。
+
       .. dropdown:: 独立评测与 YAML 配置（可选）
 
          如需直接修改配置文件而非命令行传参，在对应 YAML 中填写 ``rollout.model.model_path``、``data.train_data_paths`` 和 ``data.val_data_paths`` 后，仅传配置名运行 ``run_calc_x.sh`` 即可。
@@ -106,6 +111,51 @@ AgentLightning 强化学习
             bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-trajectory_eval \
               rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
               data.val_data_paths='["./calc_x/test.parquet"]'
+
+   .. tab-item:: 华为昇腾 CANN（实验性）
+      :sync: ascend
+
+      **1. 安装依赖**
+
+      .. include:: _ascend_agentic.rst
+
+      在已激活的环境中安装计算器工作流依赖：
+
+      .. code-block:: bash
+
+         uv pip install --no-config -r requirements/agentic/agentlightning_npu.txt
+
+      在一台昇腾机器上训练，训练会使用所有可见 NPU。共用运行环境已在 8 张 910B3（每张 64 GB）上通过 Search-R1 验证。当前版本尚未重测 Calc-X，最低显存要求和收敛效果也未验证。
+
+      **2. 下载模型与数据**
+
+      下载模型，并从 `Google Drive <https://drive.google.com/file/d/1FQMyKLLd6hP9dw9rfZn1EZOWNvKaDsqw/view>`_ 下载 Calc-X 数据，将 parquet 文件解压至 ``./calc_x/``：
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ./Qwen2.5-1.5B-Instruct
+
+      **3. 运行训练**
+
+      启动前设置 HCCL，支持多个进程共用一张 NPU：
+
+      .. code-block:: bash
+
+         export HCCL_INTRA_ROCE_ENABLE=1
+         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+
+      从仓库根目录启动，结果保存到 ``./results``：
+
+      .. code-block:: bash
+
+         bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
+           rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
+           'data.train_data_paths=["./calc_x/train.parquet"]' \
+           'data.val_data_paths=["./calc_x/test.parquet"]' \
+           runner.output_dir=./results
+
+      检查 rollout 之后是否完成 actor 更新，以及 reward 和梯度范数是否为有限值。仅启动成功还不能确认训练正常。
 
 可视化与结果
 ------------
