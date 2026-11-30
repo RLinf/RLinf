@@ -2818,6 +2818,7 @@ EOF
             install_common_embodied_deps
             install_ur5e_env
             uv pip install "rlinf-openpi==0.1.1"
+            use_opencv_gui_wheel
             install_flash_attn
             ;;
         polaris)
