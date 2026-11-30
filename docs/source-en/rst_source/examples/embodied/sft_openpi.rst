@@ -48,30 +48,7 @@ Quickstart
          bash requirements/install.sh embodied --model openpi --env robotwin
          source .venv/bin/activate
 
-2. Prepare FP32 Base Weights
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Official JAX ``pi05_base`` / ``pi0_base`` checkpoints store all weights in **FP32**. Convert directly to FP32 ``model.safetensors`` with RLinf's converter (avoid pre-quantizing to BF16, which causes higher initial loss over the first 50 steps):
-
-.. code-block:: bash
-
-   mkdir -p ./checkpoints/jax
-   gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
-
-   # Convert to RLinf OpenPI FP32 weights (add --no-pi05 for π₀)
-   python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
-     --input-model ./checkpoints/jax/pi05_base \
-     --input-norm-stats ./assets/pi05_libero/libero/norm_stats.json \
-     --output-model ./pi05_base_openpi \
-     --output-norm-stats ./pi05_base_openpi/physical-intelligence/libero/norm_stats.json \
-     --action-dim 32 \
-     --action-horizon 10 \
-     --max-token-len 200
-
-- Match ``--action-horizon`` to your task (10 for LIBERO π₀.₅ / ManiSkill, 20 for dual-Franka, 32 for BEHAVIOR, 50 for RoboTwin / LIBERO π₀).
-- Official OpenPI PyTorch checkpoints (``paligemma_with_expert.*`` keys) are mapped automatically on load (or pre-converted via ``--mode openpi_pytorch_to_openpi``), though converting directly from JAX to FP32 is recommended.
-
-3. Prepare Dataset and Normalization Stats
+2. Prepare Dataset and Normalization Stats
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **LeRobot dataset version**: ``openpi`` pins ``lerobot==0.1.0``, so local datasets must use **LeRobot v2.0 / v2.1** format (containing ``meta/info.json``, JSONL metadata files, and ``data/``); LeRobot v3.0 (Parquet metadata) is not supported directly.
@@ -86,6 +63,29 @@ Official JAX ``pi05_base`` / ``pi0_base`` checkpoints store all weights in **FP3
 .. warning::
 
    ``--config-name`` **must match training—never mix π₀ and π₀.₅ stats**. For example, ``pi0_libero`` enables delta-action transforms (``extra_delta_transform=True``) whereas ``pi05_libero`` disables them; mixing their stats severely corrupts action normalization.
+
+3. Prepare FP32 Base Weights
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Official JAX ``pi05_base`` / ``pi0_base`` checkpoints store all weights in **FP32**. Convert directly to FP32 ``model.safetensors`` with RLinf's converter (avoid pre-quantizing to BF16, which causes higher initial loss over the first 50 steps), bundling the stats computed in Step 2:
+
+.. code-block:: bash
+
+   mkdir -p ./checkpoints/jax
+   gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+
+   # Convert to RLinf OpenPI FP32 weights (add --no-pi05 for π₀)
+   python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+     --input-model ./checkpoints/jax/pi05_base \
+     --input-norm-stats ./assets/pi05_libero/libero-data/norm_stats.json \
+     --output-model ./pi05_base_openpi \
+     --output-norm-stats ./pi05_base_openpi/physical-intelligence/libero/norm_stats.json \
+     --action-dim 32 \
+     --action-horizon 10 \
+     --max-token-len 200
+
+- Match ``--action-horizon`` to your task (10 for LIBERO π₀.₅ / ManiSkill, 20 for dual-Franka, 32 for BEHAVIOR, 50 for RoboTwin / LIBERO π₀).
+- Official OpenPI PyTorch checkpoints (``paligemma_with_expert.*`` keys) are mapped automatically on load (or pre-converted via ``--mode openpi_pytorch_to_openpi``), though converting directly from JAX to FP32 is recommended.
 
 4. Launch Training
 ~~~~~~~~~~~~~~~~~~
@@ -175,7 +175,7 @@ Shipped configs live in ``examples/sft/config/``. Override local paths via Hydra
    .. tab-item:: Custom LeRobot Dataset
       :sync: custom-lerobot
 
-      Adapt or register a ``dataconfig`` (default ``pi0_custom``) matching your camera keys, state/action dimensions, and delta/absolute convention, compute ``norm_stats.json`` in Step 3, then launch:
+      Adapt or register a ``dataconfig`` (default ``pi0_custom``) matching your camera keys, state/action dimensions, and delta/absolute convention, compute ``norm_stats.json`` in Step 2, then launch:
 
       .. code-block:: bash
 
@@ -268,7 +268,7 @@ Evaluation & Monitoring
      rollout.model.model_path=./logs/checkpoints/global_step_30000 \
      rollout.model.openpi_data.norm_stats_path=./pi0_base_openpi/physical-intelligence/robotwin/adjust_bottle/norm_stats.json
 
-To export a standalone directory (``model.safetensors``, ``config.json``, ``norm_stats.json``), use the checkpoint converter's ``sft_to_openpi`` mode (see :doc:`Checkpoint conversion <../../guides/convertor>`).
+To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.utils.ckpt_convertor.openpi.convert --mode sft_to_openpi --help``; for generic FSDP / Megatron checkpoint conversion, see :doc:`Checkpoint conversion <../../guides/convertor>`.
 
 .. dropdown:: Appendix: Built-in ``config_name`` Registry
 

@@ -7,7 +7,7 @@ OpenPI
 
    OpenPI π₀ / π₀.₅ 视觉-语言-动作模型。
 
-RLinf 提供与官方 JAX 数值对齐的原生 PyTorch OpenPI 实现（``model_type: openpi``），覆盖从 **全量监督微调（SFT）**、**在线强化学习（PPO / GRPO）** 到 **视觉短期记忆（Short Memory）** 的完整链路。
+RLinf 提供与官方 JAX 数值对齐的原生 PyTorch OpenPI 实现（``model_type: openpi``），覆盖从 **全量监督微调（SFT）**、**在线强化学习（PPO / GRPO）** 到 **视觉短期记忆（Visual Short Memory）** 的完整链路。
 
 按训练阶段选择对应指南：
 
@@ -39,14 +39,14 @@ RLinf 提供与官方 JAX 数值对齐的原生 PyTorch OpenPI 实现（``model_
    * - 目标场景
      - 对应文档
    * - 通用 π₀ / π₀.₅ SFT（LIBERO / BEHAVIOR-1K / RoboTwin / 自定义 LeRobot）
-     - :doc:`OpenPI 监督微调 <sft_openpi>`\ （权重转换、归一化统计、JAX 对齐配置与启动命令）
+     - :doc:`OpenPI 监督微调 <sft_openpi>`\ （FP32 权重转换、归一化统计、JAX 对齐配置与 ``sft_to_openpi`` 导出）
    * - 真机端到端（遥操作采集 → SFT → 真机部署）
      - :doc:`Franka π₀ <franka_pi0_sft_deploy>` · :doc:`双臂 Franka π₀.₅ <dual_franka_openpi_pytorch>` · :doc:`双臂 YAM π₀.₅ <yam_openpi>` · :doc:`SO-101 π₀.₅ <so101>`
    * - SFT 后继续做在线强化学习（PPO / GRPO）
      - :doc:`OpenPI 强化学习 <pi0>`
-   * - 多帧视觉历史条件（Short Memory）
+   * - 多帧视觉历史条件（Visual Short Memory）
      - :doc:`OpenPI 视觉短期记忆 <pi0/short_memory>`
-   * - 检查点格式互转（JAX ↔ OpenPI ↔ SFT）
+   * - 通用 FSDP / Megatron 检查点转换（``.distcp`` / ``.pt`` → ``safetensors``）
      - :doc:`检查点转换 <../../guides/convertor>`
 
 .. toctree::

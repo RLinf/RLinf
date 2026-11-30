@@ -48,30 +48,7 @@ OpenPI 监督微调
          bash requirements/install.sh embodied --model openpi --env robotwin
          source .venv/bin/activate
 
-2. 准备 FP32 基座权重
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-官方 JAX ``pi05_base`` / ``pi0_base`` 权重以 **FP32** 存储。请使用 RLinf 转换器导出 FP32 ``model.safetensors``\ （避免提前截断为 BF16 造成起步 loss 偏移）：
-
-.. code-block:: bash
-
-   mkdir -p ./checkpoints/jax
-   gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
-
-   # 转换为 RLinf OpenPI FP32 权重（π₀ 模型需追加 --no-pi05）
-   python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
-     --input-model ./checkpoints/jax/pi05_base \
-     --input-norm-stats ./assets/pi05_libero/libero/norm_stats.json \
-     --output-model ./pi05_base_openpi \
-     --output-norm-stats ./pi05_base_openpi/physical-intelligence/libero/norm_stats.json \
-     --action-dim 32 \
-     --action-horizon 10 \
-     --max-token-len 200
-
-- 按具体任务调整 ``--action-horizon``\ （LIBERO π₀.₅ / ManiSkill 为 10，双臂 Franka 为 20，BEHAVIOR 为 32，RoboTwin / LIBERO π₀ 为 50）。
-- 若已有官方 OpenPI PyTorch 权重（键名为 ``paligemma_with_expert.*``），RLinf 加载时可自动在内存中映射，也可通过 ``--mode openpi_pytorch_to_openpi`` 预先转换；但仍建议优先从官方 JAX 权重直接导出 FP32 版本。
-
-3. 准备数据集与归一化统计
+2. 准备数据集与归一化统计
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **LeRobot 格式版本**：当前 ``openpi`` 依赖 ``lerobot==0.1.0``，本地数据集目录需为 **LeRobot v2.0 / v2.1** 格式（直接包含 ``meta/info.json``、JSONL 元数据与 ``data/`` 目录）；LeRobot v3.0（Parquet 元数据）无法直接加载。
@@ -86,6 +63,29 @@ OpenPI 监督微调
 .. warning::
 
    ``--config-name`` **必须与训练配置一致，切勿混用 π₀ 与 π₀.₅ 的统计文件**。例如 ``pi0_libero`` 开启了增量动作变换（``extra_delta_transform=True``），而 ``pi05_libero`` 关闭了该项，混用会导致动作归一化严重偏移。
+
+3. 准备 FP32 基座权重
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+官方 JAX ``pi05_base`` / ``pi0_base`` 权重以 **FP32** 存储。请使用 RLinf 转换器导出 FP32 ``model.safetensors``\ （避免提前截断为 BF16 造成起步 loss 偏移），并可传入第 2 步生成的统计文件：
+
+.. code-block:: bash
+
+   mkdir -p ./checkpoints/jax
+   gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+
+   # 转换为 RLinf OpenPI FP32 权重（π₀ 模型需追加 --no-pi05）
+   python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+     --input-model ./checkpoints/jax/pi05_base \
+     --input-norm-stats ./assets/pi05_libero/libero-data/norm_stats.json \
+     --output-model ./pi05_base_openpi \
+     --output-norm-stats ./pi05_base_openpi/physical-intelligence/libero/norm_stats.json \
+     --action-dim 32 \
+     --action-horizon 10 \
+     --max-token-len 200
+
+- 按具体任务调整 ``--action-horizon``\ （LIBERO π₀.₅ / ManiSkill 为 10，双臂 Franka 为 20，BEHAVIOR 为 32，RoboTwin / LIBERO π₀ 为 50）。
+- 若已有官方 OpenPI PyTorch 权重（键名为 ``paligemma_with_expert.*``），RLinf 加载时可自动在内存中映射，也可通过 ``--mode openpi_pytorch_to_openpi`` 预先转换；但仍建议优先从官方 JAX 权重直接导出 FP32 版本。
 
 4. 启动训练
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -159,7 +159,7 @@ OpenPI 监督微调
    .. tab-item:: RoboTwin (π₀)
       :sync: robotwin
 
-      先下载预处理数据 `adjust_bottle <https://huggingface.co/datasets/RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data>`_（可选参考权重 `RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle <https://huggingface.co/RLinf/RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle>`_）：
+      先下载预处理数据 `adjust_bottle <https://huggingface.co/datasets/RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data>`_\ （可选参考权重 `RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle <https://huggingface.co/RLinf/RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle>`_）：
 
       .. code-block:: bash
 
@@ -175,7 +175,7 @@ OpenPI 监督微调
    .. tab-item:: 自定义 LeRobot 数据集
       :sync: custom-lerobot
 
-      按你的相机键名、状态/动作维度与增量/绝对动作约定修改或注册 ``dataconfig``\ （默认 ``pi0_custom``），先用第 3 步计算 ``norm_stats.json``，再启动训练：
+      按你的相机键名、状态/动作维度与增量/绝对动作约定修改或注册 ``dataconfig``\ （默认 ``pi0_custom``），先用第 2 步计算 ``norm_stats.json``，再启动训练：
 
       .. code-block:: bash
 
@@ -268,7 +268,7 @@ JAX 对齐与收敛关键配置
      rollout.model.model_path=./logs/checkpoints/global_step_30000 \
      rollout.model.openpi_data.norm_stats_path=./pi0_base_openpi/physical-intelligence/robotwin/adjust_bottle/norm_stats.json
 
-如需导出独立部署目录（含 ``model.safetensors``、``config.json`` 与 ``norm_stats.json``），可使用检查点转换器的 ``sft_to_openpi`` 模式（见 :doc:`检查点转换 <../../guides/convertor>`）。
+如需导出独立 OpenPI 部署目录，可运行 ``python -m rlinf.utils.ckpt_convertor.openpi.convert --mode sft_to_openpi --help`` 查看参数；通用 FSDP / Megatron 检查点转换见 :doc:`检查点转换 <../../guides/convertor>`。
 
 .. dropdown:: 附录：内置 ``config_name`` 注册表
 

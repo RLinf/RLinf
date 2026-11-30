@@ -23,6 +23,8 @@ from omegaconf import OmegaConf
 
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
+    apply_openpi_model_overrides,
+    extract_openpi_model_overrides,
     norm_stats_path_from_data_kwargs,
     select_openpi_norm_stats,
 )
@@ -150,22 +152,12 @@ def build_official_openpi_sft_config(
         ),
         seed=int(OmegaConf.select(cfg, "actor.seed", default=config.seed)),
     )
-    model_overrides: dict[str, Any] = {}
-    discrete_state_input = OmegaConf.select(
-        model_cfg, "openpi.discrete_state_input", default=None
+    model_overrides = extract_openpi_model_overrides(
+        OmegaConf.select(model_cfg, "openpi", default=None)
     )
-    if discrete_state_input is not None:
-        model_overrides["discrete_state_input"] = bool(discrete_state_input)
-    max_token_len = OmegaConf.select(model_cfg, "openpi.max_token_len", default=None)
-    if max_token_len is not None:
-        model_overrides["max_token_len"] = int(max_token_len)
-    if model_overrides and dataclasses.is_dataclass(config.model):
-        valid_fields = {f.name for f in dataclasses.fields(config.model)}
-        filtered = {k: v for k, v in model_overrides.items() if k in valid_fields}
-        if filtered:
-            config = dataclasses.replace(
-                config, model=dataclasses.replace(config.model, **filtered)
-            )
+    overridden_model = apply_openpi_model_overrides(config.model, model_overrides)
+    if overridden_model is not config.model:
+        config = dataclasses.replace(config, model=overridden_model)
     _validate_openpi_model_shape(model_cfg, config)
 
     return config

@@ -39,14 +39,14 @@ Choose a guide by training stage:
    * - Use case
      - Guide
    * - General π₀ / π₀.₅ SFT (LIBERO / BEHAVIOR-1K / RoboTwin / Custom LeRobot)
-     - :doc:`OpenPI SFT <sft_openpi>` (weight conversion, norm stats, JAX-alignment checklist, launch commands)
+     - :doc:`OpenPI SFT <sft_openpi>` (FP32 weight conversion, norm stats, JAX-alignment checklist, ``sft_to_openpi`` export)
    * - Real-robot end-to-end (teleop → SFT → deploy)
      - :doc:`Franka π₀ <franka_pi0_sft_deploy>` · :doc:`Dual Franka π₀.₅ <dual_franka_openpi_pytorch>` · :doc:`Dual YAM π₀.₅ <yam_openpi>` · :doc:`SO-101 π₀.₅ <so101>`
    * - Online RL after SFT (PPO / GRPO)
      - :doc:`OpenPI RL <pi0>`
-   * - Visual history conditioning (Short Memory)
+   * - Visual history conditioning (Visual Short Memory)
      - :doc:`OpenPI Visual Short Memory <pi0/short_memory>`
-   * - Checkpoint conversion (JAX ↔ OpenPI ↔ SFT)
+   * - Generic FSDP / Megatron checkpoint conversion (``.distcp`` / ``.pt`` → ``safetensors``)
      - :doc:`Checkpoint conversion <../../guides/convertor>`
 
 .. toctree::
