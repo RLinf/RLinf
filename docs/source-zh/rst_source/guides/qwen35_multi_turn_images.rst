@@ -15,7 +15,7 @@ Qwen3.5 多轮视觉 Agent 训练
    * - 项目
      - 说明
    * - **支持组合**
-     - 本地稠密 Qwen3.5 模型，搭配默认 SGLang rollout 与 Megatron-Bridge 训练（支持流水线并行 PP 与上下文并行 CP）。
+     - 本地稠密 Qwen3.5 / Qwen3.8 模型，搭配默认 SGLang rollout 与 Megatron-Bridge 训练（支持流水线并行 PP 与上下文并行 CP）。
    * - **暂不支持**
      - 视频或音频输入、FSDP 训练、``session_server.enable: true``，以及独立部署的 ``inference`` / ``actor_inference`` / ``critic_inference`` 节点。
    * - **硬件要求**
@@ -34,7 +34,7 @@ Qwen3.5 多轮视觉 Agent 训练
 配置训练
 --------
 
-多轮图像对齐默认关闭。在训练 YAML 中开启 ``rollout.sglang.align_multimodal_inputs: true``，并配套启用动态 batch 与 Megatron-Bridge：
+多轮图像对齐默认关闭。在训练 YAML 中开启 ``rollout.sglang.align_multimodal_inputs: true``，并配套启用动态 batch 与 Megatron-Bridge（Qwen3.5 和 Qwen3.8 的 ``model_type`` 会自动从权重目录的 ``config.json`` 识别，只需填写 ``rollout.model.model_path``）：
 
 .. code-block:: yaml
 
@@ -42,14 +42,11 @@ Qwen3.5 多轮视觉 Agent 训练
      is_dynamic_rollout_batch: true
    rollout:
      model:
-       model_type: qwen3_5
        model_path: ./Qwen3.5-4B
      sglang:
        align_multimodal_inputs: true
    actor:
      training_backend: megatron
-     model:
-       model_type: qwen3_5
      megatron:
        mbridge: true
        use_hf_ckpt: true
@@ -67,8 +64,6 @@ Qwen3.5 多轮视觉 Agent 训练
       critic:
         use_critic_model: true
         training_backend: megatron
-        model:
-          model_type: qwen3_5
         megatron:
           mbridge: true
           use_hf_ckpt: true
