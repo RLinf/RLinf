@@ -1,7 +1,7 @@
 Multi-Turn Visual Agent Training (Qwen3.5)
 ==========================================
 
-Enable multi-turn image alignment when training Qwen3.5 visual agents that receive images across turns. It ensures SGLang rollout and Megatron-Bridge training use identical preprocessed images and visual token spans across turns without side-channel files.
+Enable multi-turn image alignment when training Qwen3.5 or Qwen3.8 visual agents that receive images across turns. It ensures SGLang rollout and Megatron-Bridge training use identical preprocessed images and visual token spans across turns.
 
 Scope and Environment
 ---------------------
@@ -34,7 +34,7 @@ Confirm that your hardware, model, and software stack match the requirements bel
 Configure Training
 ------------------
 
-Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_multimodal_inputs: true`` together with dynamic rollout batching and Megatron-Bridge in your training YAML (``model_type`` is auto-detected from the checkpoint's ``config.json`` for both Qwen3.5 and Qwen3.8, so only ``rollout.model.model_path`` is required):
+Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_multimodal_inputs: true`` together with dynamic rollout batching and Megatron-Bridge in your training YAML:
 
 .. code-block:: yaml
 
@@ -53,7 +53,7 @@ Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_mult
        ckpt_convertor:
          hf_model_path: ${rollout.model.model_path}
 
-To build a matching multi-turn visual agent, implement multi-turn rollout and image-span tracking as shown in :ref:`multi-turn-visual-agents`.
+``model_type`` is auto-detected from the checkpoint's ``config.json`` for both Qwen3.5 and Qwen3.8, so you do not need to set it in ``rollout``, ``actor``, or ``critic``. To build a matching multi-turn visual agent, implement multi-turn rollout and image-span tracking as shown in :ref:`multi-turn-visual-agents`.
 
 .. dropdown:: Optional: Train a Critic
 
@@ -133,7 +133,7 @@ Resolve configuration mismatches and environment conflicts with the fixes below:
    * - ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` conflict
      - Unset any custom value of this variable so RLinf can register its processor automatically.
    * - ``Found literal visual special token(s) outside real image spans``
-     - Mask visual special tokens during sampling or sanitize literal visual placeholder tokens from environment text before training.
+     - Megatron-Bridge rejects ``<|image_pad|>``, ``<|video_pad|>``, and stray ``<|vision_start|>`` outside real image spans. Filter these tokens from environment text before adding it to prompts, or suppress them in SGLang per-call ``sampling_params`` when implementing your agent (:ref:`multi-turn-visual-agents`).
 
 How It Works
 ------------
@@ -141,8 +141,8 @@ How It Works
 Multi-turn image alignment coordinates the agent, rollout, and Megatron-Bridge training in three steps:
 
 1. **Agent pre-expansion**: Before each generation call, the agent preprocesses new images with the same settings as SGLang, inserts exact ``<|image_pad|>`` counts, and records the image spans.
-2. **Span-isolated SGLang rollout**: SGLang encodes real images only inside the marked image spans and keeps image placeholder tokens emitted in generated text as ordinary text tokens.
-3. **Native Megatron-Bridge forward with boundary validation**: Training validates that no stray literal visual tokens appear outside real image spans and runs the native Megatron-Bridge forward with PP/CP layouts intact.
+2. **Span-isolated SGLang rollout**: SGLang encodes real images only inside the marked image spans, so stray ``<|image_pad|>`` or ``<|vision_start|>`` tokens in text do not corrupt rollout encoding.
+3. **Aligned Megatron-Bridge training**: Before each forward pass, training checks that no ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` appears outside the recorded image spans, then runs Megatron-Bridge on the aligned image tensors and token spans.
 
 .. note::
 

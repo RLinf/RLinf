@@ -367,7 +367,7 @@ If the parser lives outside RLinf, export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 
 Multi-Turn Visual Agents (Qwen3.5)
 ----------------------------------
 
-For multi-turn Qwen3.5 agents that receive image observations, subclass ``MultiAgentLoopWorker`` instead of ``AgentLoopWorker`` in Step 3 and override ``run_one_query()`` directly. Use ``self.create_multimodal_turn_state(prompt_ids)`` to expand image pad tokens, track image spans, and cache image tensors; see :doc:`../guides/qwen35_multi_turn_images` for the matching training setup.
+For multi-turn Qwen3.5 or Qwen3.8 agents that receive image observations, subclass ``MultiAgentLoopWorker`` instead of ``AgentLoopWorker`` in Step 3 and override ``run_one_query()`` directly. Use ``self.create_multimodal_turn_state(prompt_ids)`` to expand image pad tokens, track image spans, and cache image tensors; see :doc:`../guides/qwen35_multi_turn_images` for the matching training setup.
 
 .. list-table::
    :header-rows: 1
@@ -439,9 +439,9 @@ The minimal loop below shows multi-turn generation, image turns, and episode sco
                rows[-1].is_end = True
            return MultiAgentLoopOutput(single_turn_outputs=rows)
 
-.. dropdown:: Turn 1 Already Includes an Image
+.. note::
 
-   When turn 1 passes an image before the first ``self.generate()`` call, call ``self.create_multimodal_turn_state()`` with the tokens before the image and call ``state.append_image()`` / ``state.append_text()`` upfront; ``len(state.prompt_ids)`` then tracks the true expanded prompt length.
+   When turn 1 already includes an image before the first ``self.generate()`` call, pass the tokens before the image to ``self.create_multimodal_turn_state()`` and call ``state.append_image()`` / ``state.append_text()`` upfront; ``len(state.prompt_ids)`` then tracks the true expanded prompt length.
 
 .. dropdown:: Advanced: Low-Level generate() Arguments and Trajectory Data Format
 
@@ -466,7 +466,7 @@ The minimal loop below shows multi-turn generation, image turns, and episode sco
       * - ``multi_modal_inputs["image_grid_thw"]``
         - Long tensor of shape ``(N, 3)`` for all ``N`` cumulative images in the turn.
       * - ``multi_modal_inputs["mm_token_type_ids"]``
-        - ``uint8`` tensor matching ``prompt_ids + response_ids`` length: ``1`` inside real image spans, ``0`` for text and literal media tokens.
+        - ``uint8`` tensor matching ``prompt_ids + response_ids`` length: ``1`` inside real image spans, ``0`` for text. Megatron-Bridge training rejects ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens where this mask is ``0``, so strip them before ``state.append_text()`` or suppress them via ``sampling_params`` in ``self.generate()``.
 
    Training collation automatically skips trajectory packing on batches with ``multi_modal_inputs`` so distinct images never fold together.
 
