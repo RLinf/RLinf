@@ -364,10 +364,32 @@ If the parser lives outside RLinf, export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 
 
 .. _multi-turn-visual-agents:
 
-Multi-Turn Visual Agents (Qwen3.5)
-----------------------------------
+Multi-Turn Visual Agents
+------------------------
 
-For multi-turn Qwen3.5 or Qwen3.8 agents that receive image observations, subclass ``MultiAgentLoopWorker`` instead of ``AgentLoopWorker`` in Step 3 and implement ``run_one_query()``. Use ``self.create_multimodal_turn_state(prompt_ids)`` to track text and images across turns; see :doc:`../guides/qwen35_multi_turn_images` for the matching training setup.
+For multi-turn agents that receive image observations, subclass ``MultiAgentLoopWorker`` instead of ``AgentLoopWorker`` in Step 3 and implement ``run_one_query()``. Use ``self.create_multimodal_turn_state(prompt_ids)`` to track text and images across turns so SGLang rollout and Megatron-Bridge training stay aligned.
+
+Enable multimodal alignment and Megatron-Bridge in your training YAML (see :doc:`../guides/agentic_config` and :doc:`mbridge` for backend options):
+
+.. code-block:: yaml
+
+   rollout:
+     rollout_backend: sglang
+     sglang:
+       align_multimodal_inputs: true
+
+   agentloop:
+     is_dynamic_rollout_batch: true
+
+   actor:
+     training_backend: megatron
+     megatron:
+       mbridge: true
+       use_hf_ckpt: true
+       ckpt_convertor:
+         hf_model_path: ${rollout.model.model_path}
+
+When ``model_type`` is ``null``, rollout, actor, and critic auto-detect it from ``config.json``; if you enable a critic, mirror the same Megatron-Bridge settings under ``critic.megatron``.
 
 .. list-table::
    :header-rows: 1
@@ -421,7 +443,7 @@ The minimal loop below shows multi-turn generation, image turns, and episode sco
                next_text, next_image_bytes = await step_env(row)  # your tool or environment step
                if next_text is None and next_image_bytes is None:
                    break
-               # Close the previous assistant message per Qwen chat template, including length-capped turns.
+               # Close the previous assistant message per chat template, including length-capped turns.
                im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
                if not row.response_ids or row.response_ids[-1] != im_end_id:
                    state.append_text("<|im_end|>")
@@ -444,6 +466,14 @@ When turn 1 already includes an image before the first ``self.generate()`` call,
 .. warning::
 
    Megatron-Bridge training rejects ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, or suppress them via ``sampling_params`` during generation.
+
+.. dropdown:: Quick Self-Check
+
+   Run the single-command alignment check against a local VLM checkpoint before launching a full RL run (supports 1, 2, or 8 GPUs via ``cluster.component_placement.actor``):
+
+   .. code-block:: bash
+
+      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=<local_vlm_checkpoint>
 
 .. dropdown:: Advanced: Low-Level generate() Arguments and Trajectory Data Format
 
@@ -475,6 +505,5 @@ When turn 1 already includes an image before the first ``self.generate()`` call,
 Next Steps
 ----------
 
-- **Training a Qwen3.5 visual agent?** Configure SGLang rollout and Megatron-Bridge training in :doc:`Multi-Turn Visual Agent Training (Qwen3.5) <../guides/qwen35_multi_turn_images>`.
 - **Already have an OpenAI API or external agent?** Follow :doc:`Black-Box Agent <openai_agent>` to connect without rewriting parsers or ``ToolWorker``.
 - **Scale asynchronously across nodes:** Enable ``runner.async_mode: True`` (:doc:`Async Agentic RL <../guides/async_agentic>`) and offload rollout payloads with :doc:`Session Server <../guides/session_server>`.

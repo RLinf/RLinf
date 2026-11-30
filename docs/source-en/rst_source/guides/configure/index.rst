@@ -1,7 +1,7 @@
 Configure & Run
 ===============
 
-Start here once your first run works: monitor training curves, resume interrupted jobs, export checkpoints, reduce GPU memory with LoRA, mix multiple environments, or enable Qwen3.5 multi-turn image alignment.
+Start here once your first run works: monitor training curves, resume interrupted jobs, export checkpoints, reduce GPU memory with LoRA, or train on multiple environments together.
 
 .. grid:: 1 2 3 3
    :gutter: 2
@@ -36,12 +36,6 @@ Start here once your first run works: monitor training curves, resume interrupte
 
       Train or evaluate one policy across multiple environment configurations in a single run.
 
-   .. grid-item-card:: Multi-Turn Visual Agent Training (Qwen3.5)
-      :link: ../qwen35_multi_turn_images
-      :link-type: doc
-
-      Enable multi-turn image alignment for Qwen3.5 visual Agent RL across SGLang rollout and Megatron-Bridge training.
-
 .. toctree::
    :hidden:
 
@@ -50,4 +44,3 @@ Start here once your first run works: monitor training curves, resume interrupte
    Checkpoint Conversion <../convertor>
    LoRA Fine-Tuning <../lora>
    Multi-Env Training <../hetero_envs>
-   Multi-Turn Visual Agent Training (Qwen3.5) <../qwen35_multi_turn_images>
