@@ -14,7 +14,7 @@ RLinf supports two ways to bring an agent into RL training—pick the path based
          <marker id="ag-idx-en-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#7c3aed"/>
          </marker>
-         <marker id="ag-idx-en-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+         <marker id="ag-idx-en-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#ea580c"/>
          </marker>
          <marker id="ag-idx-en-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
@@ -39,7 +39,7 @@ RLinf supports two ways to bring an agent into RL training—pick the path based
          <text x="214" y="10.5" font-size="11" fill="#334155">Control</text>
          <line x1="270" y1="6.5" x2="292" y2="6.5" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#ag-idx-en-violet)"/>
          <text x="298" y="10.5" font-size="11" fill="#334155">HTTP / Tool</text>
-         <line x1="378" y1="6.5" x2="400" y2="6.5" stroke="#ea580c" stroke-width="2.4" marker-end="url(#ag-idx-en-orange)"/>
+         <line x1="378" y1="6.5" x2="400" y2="6.5" stroke="#ea580c" stroke-width="2.2" marker-end="url(#ag-idx-en-orange)"/>
          <text x="406" y="10.5" font-size="11" fill="#334155">Payloads / Weights</text>
        </g>
 

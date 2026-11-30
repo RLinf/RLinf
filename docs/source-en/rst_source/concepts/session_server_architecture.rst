@@ -21,7 +21,7 @@ In RLinf's built-in asynchronous setup, actor training and rollout generation ru
          <marker id="ss-flow-en-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#7c3aed"/>
          </marker>
-         <marker id="ss-flow-en-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+         <marker id="ss-flow-en-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#ea580c"/>
          </marker>
          <marker id="ss-flow-en-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
@@ -44,7 +44,7 @@ In RLinf's built-in asynchronous setup, actor training and rollout generation ru
          <line x1="150" y1="6" x2="174" y2="6" stroke="#7c3aed" stroke-width="2.4" marker-end="url(#ss-flow-en-violet)"/>
          <text x="182" y="10" font-size="11.5" fill="#334155">Agent loop / inference</text>
 
-         <line x1="322" y1="6" x2="346" y2="6" stroke="#ea580c" stroke-width="2.8" marker-end="url(#ss-flow-en-orange)"/>
+         <line x1="322" y1="6" x2="346" y2="6" stroke="#ea580c" stroke-width="2.4" marker-end="url(#ss-flow-en-orange)"/>
          <text x="354" y="10" font-size="11.5" fill="#334155">Accepted data / weights</text>
        </g>
 

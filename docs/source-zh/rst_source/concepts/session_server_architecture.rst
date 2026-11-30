@@ -21,7 +21,7 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
          <marker id="ss-flow-zh-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#7c3aed"/>
          </marker>
-         <marker id="ss-flow-zh-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+         <marker id="ss-flow-zh-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#ea580c"/>
          </marker>
          <marker id="ss-flow-zh-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
@@ -44,7 +44,7 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
          <line x1="138" y1="6" x2="162" y2="6" stroke="#7c3aed" stroke-width="2.4" marker-end="url(#ss-flow-zh-violet)"/>
          <text x="170" y="10" font-size="11.5" fill="#334155">Agent 多轮闭环 / 推理</text>
 
-         <line x1="312" y1="6" x2="336" y2="6" stroke="#ea580c" stroke-width="2.8" marker-end="url(#ss-flow-zh-orange)"/>
+         <line x1="312" y1="6" x2="336" y2="6" stroke="#ea580c" stroke-width="2.4" marker-end="url(#ss-flow-zh-orange)"/>
          <text x="344" y="10" font-size="11.5" fill="#334155">有效数据 / 权重同步</text>
        </g>
 

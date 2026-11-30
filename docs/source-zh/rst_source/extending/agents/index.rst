@@ -14,7 +14,7 @@ RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直�
          <marker id="ag-idx-zh-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#7c3aed"/>
          </marker>
-         <marker id="ag-idx-zh-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
+         <marker id="ag-idx-zh-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#ea580c"/>
          </marker>
          <marker id="ag-idx-zh-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
@@ -39,7 +39,7 @@ RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直�
          <text x="212" y="10.5" font-size="11" fill="#334155">控制 / 元数据</text>
          <line x1="296" y1="6.5" x2="318" y2="6.5" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#ag-idx-zh-violet)"/>
          <text x="324" y="10.5" font-size="11" fill="#334155">HTTP / 工具</text>
-         <line x1="402" y1="6.5" x2="424" y2="6.5" stroke="#ea580c" stroke-width="2.4" marker-end="url(#ag-idx-zh-orange)"/>
+         <line x1="402" y1="6.5" x2="424" y2="6.5" stroke="#ea580c" stroke-width="2.2" marker-end="url(#ag-idx-zh-orange)"/>
          <text x="430" y="10.5" font-size="11" fill="#334155">轨迹 / 权重</text>
        </g>
 
