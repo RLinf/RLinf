@@ -3352,8 +3352,10 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":
             from transformers import AutoConfig
 
-            with open_dict(cfg.algorithm):
-                cfg.algorithm.setdefault("critic_loss_type", "critic")
+            algorithm_cfg = cfg.get("algorithm")
+            if algorithm_cfg is not None:
+                with open_dict(algorithm_cfg):
+                    algorithm_cfg.setdefault("critic_loss_type", "critic")
 
             critic_hf_config = AutoConfig.from_pretrained(
                 cfg.rollout.model.model_path, trust_remote_code=True

@@ -48,6 +48,7 @@ def test_sglang_legacy_offload_does_not_require_pause_state(monkeypatch):
 
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._parked_requests = None
+    scheduler._sync_draft_model = None
     scheduler.offloaded_tags = {"weights": False}
     scheduler.weight_reload = "sync"
     calls = []
@@ -102,6 +103,7 @@ def test_shared_sglang_retraction_retains_prefix_logprobs_and_late_requests(
     )
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._parked_requests = None
+    scheduler._sync_draft_model = None
     scheduler.waiting_queue = []
     scheduler.running_batch = VendorBatch([req])
     scheduler.last_batch = scheduler.cur_batch = scheduler.chunked_req = None
