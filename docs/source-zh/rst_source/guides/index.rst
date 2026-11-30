@@ -14,7 +14,7 @@
      - 常见需求
      - 入口
    * - 把任务配好并稳定运行
-     - 日志曲线、断点续训、Checkpoint 转换、LoRA 省显存、多 Env 混训、Qwen3.5 多轮视觉 Agent 训练
+     - 日志曲线、断点续训、Checkpoint 转换、LoRA 省显存、多 Env 混训
      - :doc:`配置与运行 <configure/index>`
    * - 单卡 / 单机不够，要上集群
      - 多节点训练、异构集群、云边协同、自动 Placement、5D 并行、动态调度
@@ -36,7 +36,7 @@
       :link: configure/index
       :link-type: doc
 
-      配置日志与可视化、断点续训、Checkpoint 转换、LoRA 微调、多 Env 混合训练与 Qwen3.5 多轮视觉 Agent 训练。
+      配置日志与可视化、断点续训、Checkpoint 转换、LoRA 微调与多 Env 混合训练。
 
    .. grid-item-card:: 2. 扩展到多机集群
       :link: launch-scale/index
