@@ -382,7 +382,7 @@ For multi-turn Qwen3.5 agents that receive image observations, subclass ``MultiA
    * - ``state.append_image(raw_bytes)``
      - Decode PNG or JPEG ``bytes``, preprocess the image, insert exact ``<|image_pad|>`` tokens wrapped by ``<|vision_start|>`` and ``<|vision_end|>`` into ``state.prompt_ids``, and record the span.
    * - ``state.generate_kwargs()``
-     - Return image kwargs for ``self.generate`` (empty dict before any image arrives).
+     - Return image kwargs for ``self.generate()`` (empty dict before any image arrives).
    * - ``state.record_turn(result)``
      - Build an ``AgentLoopOutput`` for this turn with aligned ``multi_modal_inputs`` (default ``is_end=False``) and append the sampled response tokens to ``state.prompt_ids``.
 
@@ -447,7 +447,7 @@ The minimal loop below shows multi-turn generation, image turns, and episode sco
 
    If you manage prompts manually instead of using ``MultiModalTurnState`` returned by ``self.create_multimodal_turn_state()``, keep three contracts aligned on every turn after an image appears:
 
-   - Pass the cumulative ``image_data`` and ``image_spans`` arguments below to ``self.generate``.
+   - Pass the cumulative ``image_data`` and ``image_spans`` arguments below to ``self.generate()``.
    - Append each sampled response and expand new images with the same ``<|image_pad|>`` counts as SGLang when advancing ``prompt_ids``.
    - Populate ``multi_modal_inputs`` on each returned turn output as summarized below:
 
