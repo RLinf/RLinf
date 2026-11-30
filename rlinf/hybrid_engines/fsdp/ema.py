@@ -234,7 +234,6 @@ class FSDPEMA:
             dcp.save(
                 {"ema_checkpoint": ema_state},
                 checkpoint_id=ema_dir,
-                no_dist=not distributed,
             )
             if distributed:
                 torch.distributed.barrier()
@@ -292,7 +291,6 @@ class FSDPEMA:
             dcp.load(
                 {"ema_checkpoint": ema_state},
                 checkpoint_id=ema_dir,
-                no_dist=not distributed,
             )
             self.copy_from_model(model)
 
