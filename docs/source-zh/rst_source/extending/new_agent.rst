@@ -364,10 +364,32 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 .. _multi-turn-visual-agents:
 
-多轮视觉 Agent（Qwen3.5）
--------------------------
+多轮视觉 Agent
+--------------
 
-编写多轮 Qwen3.5 或 Qwen3.8 视觉 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker``，并重写 ``run_one_query()``。使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理多轮文本与图像状态；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
+编写在多轮交互中接收图像观测的 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker`` 并重写 ``run_one_query()``，通过 ``self.create_multimodal_turn_state(prompt_ids)`` 管理多轮文本与图像，使 SGLang rollout 与 Megatron-Bridge 训练保持一致。
+
+在训练配置中启用多模态对齐与 Megatron-Bridge（完整后端参数见 :doc:`../guides/agentic_config` 与 :doc:`mbridge`）：
+
+.. code-block:: yaml
+
+   rollout:
+     rollout_backend: sglang
+     sglang:
+       align_multimodal_inputs: true
+
+   agentloop:
+     is_dynamic_rollout_batch: true
+
+   actor:
+     training_backend: megatron
+     megatron:
+       mbridge: true
+       use_hf_ckpt: true
+       ckpt_convertor:
+         hf_model_path: ${rollout.model.model_path}
+
+``model_type`` 设为 ``null`` 时，rollout、actor 和 critic 会从 ``config.json`` 自动识别模型类型；使用 critic 时，请在 ``critic.megatron`` 下配置相同的 Megatron-Bridge 参数。
 
 .. list-table::
    :header-rows: 1
@@ -421,7 +443,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
                next_text, next_image_bytes = await step_env(row)  # 自定义工具或环境交互
                if next_text is None and next_image_bytes is None:
                    break
-               # 按 Qwen 对话模板闭合上一条 assistant 消息（含触及长度上限未输出结束标记的情况）。
+               # 按对话模板闭合上一条 assistant 消息（含触及长度上限未输出结束标记的情况）。
                im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
                if not row.response_ids or row.response_ids[-1] != im_end_id:
                    state.append_text("<|im_end|>")
@@ -444,6 +466,14 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 .. warning::
 
    Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前请先过滤这些 token，或在生成时通过 ``sampling_params`` 屏蔽。
+
+.. dropdown:: 快速自检
+
+   启动完整训练前，可用单条命令对本地多模态检查点验证图像对齐链路（支持通过 ``cluster.component_placement.actor`` 指定 1、2 或 8 张 GPU）：
+
+   .. code-block:: bash
+
+      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=<local_vlm_checkpoint>
 
 .. dropdown:: 进阶：底层 generate() 参数与轨迹数据格式
 
@@ -475,6 +505,5 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 下一步
 ------
 
-- **训练 Qwen3.5 视觉 Agent？** 参见 :doc:`Qwen3.5 多轮视觉 Agent 训练 <../guides/qwen35_multi_turn_images>` 完成训练配置与环境验证。
 - **已有 OpenAI API 或外部黑盒 Agent？** 参见 :doc:`黑盒 Agent <openai_agent>`，无需重写解析器与 ``ToolWorker``。
 - **扩展到多机异步训练：** 开启 ``runner.async_mode: True``\ （见 :doc:`异步 Agent RL <../guides/async_agentic>`），并按需通过 :doc:`Session Server <../guides/session_server>` 将轨迹存储下沉到 rollout 节点。

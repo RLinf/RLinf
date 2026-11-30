@@ -14,7 +14,7 @@ Where Are You in Your Run?
      - What You Will Set Up
      - Start Here
    * - Run, monitor, and manage a training job
-     - Logging, resume, checkpoint conversion, LoRA, multi-env training, Qwen3.5 multi-turn visual Agent RL
+     - Logging, resume, checkpoint conversion, LoRA, and multi-env training
      - :doc:`Configure & Run <configure/index>`
    * - Scale beyond one GPU or one machine
      - Multi-node Ray, heterogeneous clusters, cloud-edge, placement, 5D parallelism, dynamic scheduling
@@ -36,7 +36,7 @@ Where Are You in Your Run?
       :link: configure/index
       :link-type: doc
 
-      Track metrics, resume runs, convert checkpoints, enable LoRA, train across multiple environments, and set up Qwen3.5 visual Agent RL.
+      Track metrics, resume runs, convert checkpoints, enable LoRA, and train across multiple environments.
 
    .. grid-item-card:: 2. Scale to a Cluster
       :link: launch-scale/index
