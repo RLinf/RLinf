@@ -2693,6 +2693,7 @@ class TestMegatronModelConfig:
         with pytest.raises(AssertionError, match="model_type must match"):
             validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    @pytest.mark.placement
     def test_megatron_reasoning_auto_resolves_rollout_actor_critic_model_type(
         self, tmp_path
     ):
