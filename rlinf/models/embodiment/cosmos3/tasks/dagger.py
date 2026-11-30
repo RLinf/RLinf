@@ -33,7 +33,6 @@ from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
 from rlinf.models import get_model
 from rlinf.models.embodiment.cosmos3 import load_inference_checkpoint
-from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
 from rlinf.scheduler import Worker
 from rlinf.utils import drq
 from rlinf.utils.logging import get_logger
@@ -645,15 +644,3 @@ class Cosmos3AsyncDAggerActor(AsyncEmbodiedDAGGERFSDPPolicy, Cosmos3DAggerActor)
             await self._receiver_future
         elif self.enable_online_lerobot:
             await asyncio.to_thread(self._archive_pending_lerobot_episodes)
-
-
-class Cosmos3AsyncDAggerRunner(AsyncEmbodiedRunner):
-    """Publish Cosmos3 weight versions and finish logging after worker shutdown."""
-
-    def update_rollout_weights(self, no_wait: bool = False) -> None:
-        self.actor.set_global_step(self.global_step).wait()
-        super().update_rollout_weights(no_wait=no_wait)
-
-    def run(self) -> None:
-        super().run()
-        self._finish_run()
