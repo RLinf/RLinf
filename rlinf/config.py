@@ -2332,6 +2332,11 @@ def validate_openpi_art_cfg(cfg: DictConfig) -> None:
         "OpenPi ART treats each episode column as one trajectory; rollout_epoch must be 1."
     )
     if grouping == "cluster":
+        supported_suites = {"libero_object", "libero_spatial", "libero_10"}
+        assert train.task_suite_name in supported_suites, (
+            "OpenPI ART cluster grouping requires task_suite_name in "
+            f"{sorted(supported_suites)}, got {train.task_suite_name!r}."
+        )
         radius = cfg.algorithm.get("art_cluster_radius", None)
         assert (
             isinstance(radius, (int, float))

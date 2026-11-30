@@ -34,6 +34,7 @@ from rlinf.algorithms.diffusion.art import (
     compute_art_loss,
     prepare_art_training_inputs,
     prompt_disjoint_windows,
+    select_art_training_timesteps,
     validate_art_rollout,
 )
 from rlinf.config import validate_cfg, validate_openpi_art_cfg
@@ -338,7 +339,11 @@ def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps():
     assert all(len(set((window % 4 // 2).tolist())) == 2 for window in windows)
     rows = sum(len(window) for window in windows)
     assert rows == 12
-    worker._select_art_training_timesteps(generator)
+    select_art_training_timesteps(
+        worker.rollout_batch["forward_inputs"],
+        config=worker.cfg.algorithm,
+        generator=generator,
+    )
     inputs = worker.rollout_batch["forward_inputs"]
     selected = inputs["art_states"][..., 0, 0]
     assert "art_old_velocity" not in inputs
@@ -421,6 +426,7 @@ def test_openpi_art_recipe_composes_with_matching_batch_budget(
         cfg.env.train.init_params.ignore_done and cfg.env.eval.init_params.ignore_done
     )
     assert cfg.rollout.seed == cfg.actor.seed
+    assert cfg.rollout.rollout_backend == "huggingface"
     assert cfg.env.train.art_grouped_reset
     assert cfg.algorithm.art_grouping == (
         "cluster" if "_cluster" in config_name else "index"
@@ -453,6 +459,87 @@ def test_openpi_art_rejects_incompatible_rollouts(key, value, message, monkeypat
     OmegaConf.update(cfg, key, value)
     with pytest.raises(AssertionError, match=message):
         validate_openpi_art_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "suite", ["libero_object", "libero_spatial", "libero_10", "libero_goal"]
+)
+@pytest.mark.parametrize("grouping", ["index", "cluster"])
+def test_openpi_art_validates_cluster_suite_support(suite, grouping, monkeypatch):
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(config_name="libero_object_0_art_openpi")
+    cfg.env.train.task_suite_name = suite
+    cfg.algorithm.art_grouping = grouping
+    if grouping == "cluster" and suite == "libero_goal":
+        with pytest.raises(
+            AssertionError, match="cluster grouping requires task_suite_name"
+        ):
+            validate_openpi_art_cfg(cfg)
+        assert "art_grouping" not in cfg.env.train
+    else:
+        validate_openpi_art_cfg(cfg)
+        assert cfg.env.train.art_grouping == grouping
+
+
+@pytest.mark.parametrize("latent_shape", [(2, 3), (2, 3, 2, 2)])
+@pytest.mark.parametrize(
+    "fraction,exclude_final", [(1.0, False), (0.5, False), (0.5, True), (1.0, True)]
+)
+def test_art_training_timestep_selection_keeps_schedule_alignment(
+    latent_shape, fraction, exclude_final
+):
+    row_count, steps = 4, 4
+    states = torch.arange(float(steps)).view(1, steps, *([1] * len(latent_shape)))
+    states = states.expand(row_count, steps, *latent_shape).clone()
+    inputs = {
+        "art_states": states,
+        "art_sigmas": torch.tensor([1.0, 0.75, 0.5, 0.25]).expand(row_count, -1),
+        "art_sigmas_next": torch.tensor([0.75, 0.5, 0.25, 0.0]).expand(row_count, -1),
+        "art_guidance_magnitude": torch.ones(row_count),
+        "art_endpoint": states[:, 0].clone(),
+    }
+    config = OmegaConf.create(
+        {"art_timestep_fraction": fraction, "art_exclude_final_step": exclude_final}
+    )
+    select_art_training_timesteps(
+        inputs, config=config, generator=torch.Generator().manual_seed(7)
+    )
+    selected = inputs["art_states"].flatten(2)[..., 0]
+    pool = steps - int(exclude_final)
+    assert selected.shape == (row_count, max(1, int(pool * fraction)))
+    assert selected.lt(pool).all()
+    assert all(row.unique().numel() == selected.shape[1] for row in selected)
+    torch.testing.assert_close(inputs["art_sigmas"], 1 - selected / steps)
+    torch.testing.assert_close(inputs["art_sigmas_next"], 0.75 - selected / steps)
+    assert "art_endpoint" not in inputs
+
+
+@pytest.mark.parametrize("reward_range,expected_active", [(0.01, False), (0.2, True)])
+def test_art_covariance_threshold_ignores_fully_masked_rows(
+    reward_range, expected_active
+):
+    options = {"zero_signal_mode": "threshold", "zero_signal_atol": 0.1}
+    baseline = art_scalar_covariance(
+        torch.tensor([[0.0], [100.0]]),
+        torch.tensor([10.0, 10.0 + reward_range]),
+        torch.zeros(2, dtype=torch.long),
+        1,
+        coordinate_mask=torch.ones(2, 1, dtype=torch.bool),
+        **options,
+    )
+    padded = art_scalar_covariance(
+        torch.tensor([[0.0], [100.0], [999.0]]),
+        torch.tensor([10.0, 10.0 + reward_range, -999.0]),
+        torch.zeros(3, dtype=torch.long),
+        1,
+        coordinate_mask=torch.tensor([[True], [True], [False]]),
+        **options,
+    )
+    assert baseline["group_active"].tolist() == [expected_active]
+    for name in baseline:
+        torch.testing.assert_close(padded[name], baseline[name])
 
 
 def _tiny_art_pi0():

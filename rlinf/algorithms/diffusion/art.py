@@ -78,16 +78,37 @@ def prepare_art_training_inputs(
         "group_guidance_magnitudes"
     ][groups]
 
+    select_art_training_timesteps(forward_inputs, config=config, generator=generator)
+    return (
+        art_guidance_metrics(
+            guidance_stats,
+            forward_inputs["art_guidance_direction"],
+            forward_inputs["art_guidance_magnitude"],
+            rewards,
+        ),
+        bool(guidance_stats["group_active"].any()),
+    )
+
+
+@torch.no_grad()
+def select_art_training_timesteps(
+    forward_inputs: dict[str, torch.Tensor],
+    *,
+    config: DictConfig,
+    generator: torch.Generator,
+) -> None:
+    """Select aligned state/sigma timesteps in place and consume ``art_endpoint``.
+
+    Samples each row independently with a CPU generator. The final denoising
+    step is excluded before sampling when ``art_exclude_final_step`` is enabled.
+    """
     states = forward_inputs["art_states"]
     sigmas = forward_inputs["art_sigmas"]
     sigmas_next = forward_inputs["art_sigmas_next"]
     validate_art_rollout(
-        states,
-        sigmas,
-        sigmas_next,
-        forward_inputs["art_guidance_magnitude"],
+        states, sigmas, sigmas_next, forward_inputs["art_guidance_magnitude"]
     )
-    timestep_pool = states.shape[1]
+    row_count, timestep_pool = states.shape[:2]
     if config.get("art_exclude_final_step", False) and timestep_pool > 1:
         timestep_pool -= 1
     fraction = float(config.get("art_timestep_fraction", 1.0))
@@ -97,41 +118,18 @@ def prepare_art_training_inputs(
             torch.randperm(timestep_pool, generator=generator)[:train_timestep_count]
             for _ in range(row_count)
         ]
-    ).to(states.device)
-    latent_indices = selected.view(
-        row_count,
-        train_timestep_count,
-        *([1] * (states.ndim - 2)),
-    ).expand(-1, -1, *states.shape[2:])
-    forward_inputs["art_states"] = states.gather(1, latent_indices)
-    forward_inputs["art_sigmas"] = sigmas.gather(1, selected)
-    forward_inputs["art_sigmas_next"] = sigmas_next.gather(1, selected)
+    )
+    indices = (
+        selected.to(states.device)
+        .view(row_count, train_timestep_count, *([1] * (states.ndim - 2)))
+        .expand(-1, -1, *states.shape[2:])
+    )
+    forward_inputs["art_states"] = states.gather(1, indices)
+    forward_inputs["art_sigmas"] = sigmas.gather(1, selected.to(sigmas.device))
+    forward_inputs["art_sigmas_next"] = sigmas_next.gather(
+        1, selected.to(sigmas_next.device)
+    )
     del forward_inputs["art_endpoint"]
-
-    active = guidance_stats["group_active"]
-    covariance_rms = guidance_stats["group_covariance_rms"]
-    active_covariance = covariance_rms[active]
-    direction_rms = (
-        forward_inputs["art_guidance_direction"]
-        .float()
-        .flatten(1)
-        .square()
-        .mean(1)
-        .sqrt()
-    )
-    guidance_rms = direction_rms * forward_inputs["art_guidance_magnitude"].float()
-    return (
-        {
-            "actor/active_group_frac": active.float().mean().item(),
-            "actor/covariance_rms": (
-                active_covariance.mean().item() if active_covariance.numel() else 0.0
-            ),
-            "actor/guidance_rms": guidance_rms.mean().item(),
-            "actor/art_reward_mean": rewards.mean().item(),
-            "actor/art_reward_std": rewards.std(correction=0).item(),
-        },
-        bool(active.any()),
-    )
 
 
 def compute_art_loss(
@@ -547,10 +545,10 @@ def art_scalar_covariance(
         magnitudes = torch.where(active, magnitudes, 0.0)
     if zero_signal_mode == "threshold":
         maxima = r.new_full((group_count,), -torch.inf).scatter_reduce_(
-            0, groups, r, reduce="amax"
+            0, groups, torch.where(valid_rows, r, -torch.inf), reduce="amax"
         )
         minima = r.new_full((group_count,), torch.inf).scatter_reduce_(
-            0, groups, r, reduce="amin"
+            0, groups, torch.where(valid_rows, r, torch.inf), reduce="amin"
         )
         active &= (maxima - minima > atol) & (rms > atol)
         magnitudes = torch.where(active, magnitudes, 0.0)

@@ -22,7 +22,7 @@ from rlinf.algorithms.diffusion.art import (
     compute_art_loss,
     prepare_art_training_inputs,
     prompt_disjoint_windows,
-    validate_art_rollout,
+    select_art_training_timesteps,
 )
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.worker.worker import Worker
@@ -63,7 +63,11 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
             preparation_metrics, has_guidance, windows = (
                 self._prepare_art_trajectory_training_inputs(generator)
             )
-            self._select_art_training_timesteps(generator)
+            select_art_training_timesteps(
+                self.rollout_batch["forward_inputs"],
+                config=self.cfg.algorithm,
+                generator=generator,
+            )
         else:
             endpoints = self.rollout_batch["forward_inputs"]["art_endpoint"]
             rollout_size = endpoints.shape[0] * endpoints.shape[1]
@@ -441,43 +445,6 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
         parts = [torch.empty_like(local) for _ in range(self._world_size)]
         torch.distributed.all_gather(parts, local)
         return torch.cat(parts, dim=1).to(device=value.device, dtype=value.dtype)
-
-    @torch.no_grad()
-    def _select_art_training_timesteps(self, generator: torch.Generator) -> None:
-        forward_inputs = self.rollout_batch["forward_inputs"]
-        states = forward_inputs["art_states"]
-        sigmas = forward_inputs["art_sigmas"]
-        sigmas_next = forward_inputs["art_sigmas_next"]
-        validate_art_rollout(
-            states, sigmas, sigmas_next, forward_inputs["art_guidance_magnitude"]
-        )
-        row_count, timestep_pool = states.shape[:2]
-        if (
-            self.cfg.algorithm.get("art_exclude_final_step", False)
-            and timestep_pool > 1
-        ):
-            timestep_pool -= 1
-        fraction = float(self.cfg.algorithm.get("art_timestep_fraction", 1.0))
-        train_timestep_count = max(1, int(timestep_pool * fraction))
-        selected = torch.stack(
-            [
-                torch.randperm(timestep_pool, generator=generator)[
-                    :train_timestep_count
-                ]
-                for _ in range(row_count)
-            ]
-        )
-        indices = (
-            selected.to(states.device)
-            .view(row_count, train_timestep_count, *([1] * (states.ndim - 2)))
-            .expand(-1, -1, *states.shape[2:])
-        )
-        forward_inputs["art_states"] = states.gather(1, indices)
-        forward_inputs["art_sigmas"] = sigmas.gather(1, selected.to(sigmas.device))
-        forward_inputs["art_sigmas_next"] = sigmas_next.gather(
-            1, selected.to(sigmas_next.device)
-        )
-        del forward_inputs["art_endpoint"]
 
     @torch.no_grad()
     def _precompute_old_velocities(self) -> None:
