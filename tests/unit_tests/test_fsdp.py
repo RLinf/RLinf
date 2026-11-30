@@ -1927,6 +1927,18 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(monkeypatch)
     assert no_shard_kwargs["auto_wrap_policy"] is None
     assert no_shard_kwargs["ignored_states"] == [model_no_shard.frozen.proj.weight]
 
+    # Frozen fp32 weights under bf16 mixed precision cannot be ignored; keep
+    # child wrappers so frozen and trainable weights do not share a root unit.
+    model_fp32_under_bf16 = _FrozenBackboneModel().to(torch.float32)
+    fp32_under_bf16_kwargs = strategy_module.FSDPStrategy(no_shard_actor, 1).wrap_model(
+        model_fp32_under_bf16, object()
+    )
+    assert fp32_under_bf16_kwargs["ignored_states"] is None
+    assert fp32_under_bf16_kwargs["auto_wrap_policy"] is not None
+    assert fp32_under_bf16_kwargs["auto_wrap_policy"](
+        module=model_fp32_under_bf16.frozen, recurse=False, nonwrapped_numel=64
+    )
+
     no_shard_cpu_offload_actor = validate_fsdp_cfg(
         OmegaConf.create(
             {
@@ -1978,7 +1990,7 @@ def test_no_shard_keeps_child_wrappers_when_use_orig_params_is_false(monkeypatch
             self.backbone = nn.Linear(8, 8, bias=False)
             if freeze_backbone:
                 self.backbone.weight.requires_grad_(False)
-            self.value_head = ValueHead(8, hidden_sizes=(8,))
+            self.value_head = ValueHead(8, hidden_sizes=(8,), activation="relu")
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.value_head(self.backbone(x))
