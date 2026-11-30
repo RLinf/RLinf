@@ -81,7 +81,7 @@ ARX X5 数据采集
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env arx5 && source .venv/bin/activate
+         rlinf install embodied --env arx5
          export PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
 
       **查询稳定的 V4L2 相机路径**\ ，并在 ``examples/embodiment/config/collect_data_dual_arx5.yaml`` 中填写 CAN 接口、三路相机路径以及按视角顺时针旋转角度 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）：
@@ -121,7 +121,7 @@ ARX X5 数据采集
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh collect_data_dual_arx5
+         rlinf collect collect_data_dual_arx5
 
       **PICO 手柄按键：** 双臂复位后，按 **B** 开始录制，成功时按 **X** 结束并保存，失败时按 **A** 结束并丢弃。
 

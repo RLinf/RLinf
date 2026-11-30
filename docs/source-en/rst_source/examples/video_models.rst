@@ -73,7 +73,7 @@ Installation
 ------------
 
 Start from the :doc:`RLinf installation prerequisites
-</rst_source/start/installation>` (in mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``):
+</rst_source/start/installation>` (in mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``):
 
 .. tab-set::
 
@@ -82,14 +82,14 @@ Start from the :doc:`RLinf installation prerequisites
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         rlinf install embodied --model diffusion
 
    .. tab-item:: GPU OCR (Wan NFT)
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion --paddle-gpu && source .venv/bin/activate
+         rlinf install embodied --model diffusion --paddle-gpu
 
 The installer creates a Python 3.10 environment with Diffusers, PEFT,
 Transformers, and PaddleOCR (``--paddle-gpu`` supports CUDA 11.x/12.x for Wan
@@ -127,7 +127,7 @@ Pass the downloaded checkpoint and dataset paths directly via Hydra CLI override
 
 .. code-block:: bash
 
-   bash examples/diffusion/run_diffusion.sh sd3_nft_ocr \
+   rlinf train sd3_nft_ocr \
        actor.model.model_path=./stable-diffusion-3.5-medium \
        env.train.dataset.path=./ocr_data \
        env.eval.dataset.path=./ocr_data

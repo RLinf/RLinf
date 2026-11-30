@@ -40,7 +40,7 @@ chunked 8-dim actions.
 
       1 node · 1 GPU
 
-| **You'll do:** install → download Isaac Sim + datasets + model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download Isaac Sim + datasets + model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Isaac Sim · PolaRiS-Hub · an OpenPI checkpoint.
 
 Tasks
@@ -107,7 +107,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         rlinf install embodied --model openpi --env polaris
 
       Download Isaac Sim 5.1.0 and initialize its shell environment:
 
@@ -144,7 +144,7 @@ Setup and Run
 
          source ./isaac_sim/setup_conda_env.sh
          export POLARIS_DATA_PATH="$PWD/PolaRiS-Hub"
-         bash examples/embodiment/run_embodiment.sh polaris_tapeintocontainer_ppo_openpi_pi05
+         rlinf train polaris_tapeintocontainer_ppo_openpi_pi05
 
       For standalone evaluation, see the :doc:`PolaRiS evaluation guide <../../evaluations/guides/polaris>` (``polaris_tapeintocontainer_openpi_pi05_eval``).
 
@@ -158,7 +158,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env polaris && source .venv/bin/activate
+         rlinf install embodied --model openpi --env polaris
 
       Download Isaac Sim 5.1.0 and initialize its shell environment:
 
@@ -195,7 +195,7 @@ Setup and Run
 
          source ./isaac_sim/setup_conda_env.sh
          export POLARIS_DATA_PATH="$PWD/PolaRiS-Hub"
-         bash examples/embodiment/run_embodiment.sh polaris_tapeintocontainer_ppo_openpi
+         rlinf train polaris_tapeintocontainer_ppo_openpi
 
       For standalone evaluation, see the :doc:`PolaRiS evaluation guide <../../evaluations/guides/polaris>` (``polaris_movelattecup_openpi_eval``).
 

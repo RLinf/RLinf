@@ -40,7 +40,7 @@ At a Glance
      - Set ``rollout.rollout_backend: sglang``, ``rollout.sglang.serving_mode: embodied``, ``rollout.sglang.server_type: embodied``, and ``rollout.model.model_type: "<your_model>"``.
    * - 5. Run evaluation
      - ``evaluations/run_eval.sh``
-     - Launch with ``bash evaluations/run_eval.sh <benchmark> <config>``.
+     - Launch with ``rlinf eval <benchmark> <config>``.
 
 
 Part One: Adapting a New Model
@@ -889,9 +889,7 @@ metadata, run the following from the repository root:
 
    export DREAMZERO_PATH=/path/to/DreamZero
 
-   bash evaluations/run_eval.sh \
-     libero \
-     libero_spatial_dreamzero_eval_sglang \
+   rlinf eval libero_spatial_dreamzero_eval_sglang \
      rollout.model.model_path=/path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
      rollout.model.metadata_json_path=/path/to/metadata.json
 
@@ -901,9 +899,7 @@ For initial joint debugging, the number of environments can be overridden:
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh \
-     libero \
-     libero_spatial_dreamzero_eval_sglang \
+   rlinf eval libero_spatial_dreamzero_eval_sglang \
      rollout.model.model_path=/path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
      rollout.model.metadata_json_path=/path/to/metadata.json \
      env.eval.total_num_envs=4

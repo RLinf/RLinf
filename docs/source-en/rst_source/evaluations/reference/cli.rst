@@ -1,52 +1,49 @@
 CLI
 ===
 
-Activate your virtual environment from the repository root, then launch evaluations with ``evaluations/run_eval.sh``. Supported call forms:
+Launch evaluations from the repository root with ``rlinf eval`` (see :doc:`../../reference/cli` for all ``rlinf`` subcommands). Supported call forms:
 
-- **Explicit benchmark:** ``bash evaluations/run_eval.sh <benchmark> <config_name> [hydra_overrides...]``
-- **Auto-inferred benchmark:** ``bash evaluations/run_eval.sh <config_name> [hydra_overrides...]``
+- **By recipe name:** ``rlinf eval <config_name> [hydra_overrides...]``
+- **Explicit benchmark scope:** ``rlinf eval <benchmark>/<config_name> [hydra_overrides...]`` (or ``rlinf eval --benchmark <benchmark> <config_name>``)
+- **Local YAML file:** ``rlinf eval path/to/config.yaml [hydra_overrides...]``
 - **ManiSkill OOD batch mode:** ``bash evaluations/run_eval.sh mani-ood [config_name]`` (requires ``EVAL_NAME``, ``CKPT_PATH``, ``TOTAL_NUM_ENVS``, and ``EVAL_ROLLOUT_EPOCH``)
 
-Explicit Benchmark
-------------------
+Launch by Recipe Name or Benchmark
+----------------------------------
 
-Pass the benchmark folder name under ``evaluations/`` followed by the YAML config name (without ``.yaml``). This form loads configs from ``evaluations/<benchmark>/``, or falls back to eval-ready configs in ``examples/embodiment/config/`` that define ``rollout.model``:
-
-.. code-block:: bash
-
-   source .venv/bin/activate
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval
-   bash evaluations/run_eval.sh robotwin robotwin_place_empty_cup_openvlaoft_eval
-   bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval
-   bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos
-   bash evaluations/run_eval.sh simple simple_psi0_eval
-
-Auto-Infer Benchmark
---------------------
-
-When the config name starts with a recognized benchmark prefix, omit the benchmark argument and run ``<config_name> [hydra_overrides...]`` directly:
+Pass any config name discovered under ``evaluations/<benchmark>/`` (run ``rlinf list --mode eval`` to see them all). ``rlinf eval`` detects ``.venv`` automatically (or pass ``--venv <dir>``):
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero_spatial_openpi_pi05_eval
+   rlinf eval libero_spatial_openpi_pi05_eval
+   rlinf eval robotwin_place_empty_cup_openvlaoft_eval
+   rlinf eval behavior_openpi_pi05_eval
+   rlinf eval robolab_pi05_droid_jointpos
+   rlinf eval simple_psi0_eval
 
-Hydra Overrides
----------------
-
-Pass Hydra key-value overrides after the config name to change model paths, checkpoints, or parallel scale without editing YAML files:
+Scope explicitly with ``<benchmark>/<config_name>`` when disambiguating names across benchmarks:
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+   rlinf eval libero/libero_spatial_openpi_pi05_eval
+
+Hydra Overrides and Dry Run
+---------------------------
+
+Pass Hydra key-value overrides after the recipe name to change model paths, checkpoints, or parallel scale without editing YAML files. Use ``--check`` to validate Hydra composition without starting Ray, or ``--dry-run`` to preview the resolved command:
+
+.. code-block:: bash
+
+   rlinf eval libero_spatial_openpi_pi05_eval \
      rollout.model.model_path=./RLinf-Pi05-LIBERO-SFT \
      env.eval.total_num_envs=128 \
      env.eval.max_steps_per_rollout_epoch=960 \
      runner.ckpt_path=./checkpoints/full_weights.pt
 
-Supported Benchmark Prefixes
-----------------------------
+Supported Benchmark Subgroups
+-----------------------------
 
-``evaluations/run_eval.sh`` infers the benchmark from the config prefix (both ``_`` and ``-`` separators match):
+``rlinf eval`` discovers configs under ``evaluations/<benchmark>/`` and applies each benchmark's runtime environment defaults automatically:
 
 .. list-table::
    :header-rows: 1

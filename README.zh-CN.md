@@ -34,15 +34,16 @@ RLinf 是一个灵活且可扩展的开源框架，专为具身智能和智能�
 
 ## 快速开始
 
-使用 `requirements/install.sh` 本地安装（如需保留多套模型与环境组合，追加 `--venv <dir>`；也可前往 [Docker Hub](https://hub.docker.com/r/rlinf/rlinf) 拉取预构建镜像）：
+先安装轻量级 `rlinf-cli` 启动器，再用 `rlinf` 创建环境并启动训练（保留多套模型与环境组合时追加 `--venv <dir>`；预构建镜像见 [Docker Hub](https://hub.docker.com/r/rlinf/rlinf)）：
 
 ```bash
 git clone https://github.com/RLinf/RLinf.git && cd RLinf
-bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
-bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+pip install rlinf-cli
+rlinf install embodied --env maniskill_libero
+rlinf train maniskill_ppo_mlp
 ```
 
-上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
+上述命令会在单张 GPU 上启动 ManiSkill3 PPO MLP 训练——`rlinf` 自动识别 `.venv` 并加载其环境变量，无需手动 `source .venv/bin/activate`。运行 `rlinf list` 可浏览配方，`rlinf doctor` 可检查本地环境。接下来可以阅读 [快速熟悉 RLinf](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/walkthrough.html) 了解框架与仓库结构，或直接浏览 [具身示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/index.html) 与 [智能体示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/index.html)。
 
 ## 最新动态
 

@@ -111,7 +111,7 @@
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_async.sh realsimulator_robotwin_adjust_bottle_dagger_openpi
+   rlinf train --async realsimulator_robotwin_adjust_bottle_dagger_openpi
 
 .. dropdown:: 进阶配置（可选）
 

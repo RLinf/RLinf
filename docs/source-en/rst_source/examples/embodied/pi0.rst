@@ -53,7 +53,7 @@ RL-fine-tune π₀ / π₀.₅ on LIBERO, ManiSkill, MetaWorld, and CALVIN with 
 
       NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
 
-| **You'll do:** install → download an SFT checkpoint → pick a config → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download an SFT checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a π₀ / π₀.₅ SFT checkpoint (steps below).
 
 Tasks
@@ -125,7 +125,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. Download**
 
@@ -196,7 +196,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_openpi
+         rlinf train libero_spatial_ppo_openpi
 
       Pass ``libero_spatial_ppo_openpi_quickstart`` on smaller GPU setups. For standalone evaluation, see :doc:`evaluation <../../evaluations/index>`.
 
@@ -208,7 +208,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. Download**
 
@@ -273,7 +273,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       For standalone evaluation, see :doc:`evaluation <../../evaluations/index>` (or :doc:`RTC <../../guides/rtc>` for π₀.₅ inference latency hiding).
 
@@ -290,7 +290,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero
 
       **2. Download**
 
@@ -310,7 +310,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **ManiSkill on AMD ROCm**
 
@@ -318,7 +318,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero
 
       Configure CPU simulation:
 
@@ -328,7 +328,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: Huawei Ascend CANN
       :sync: ascend
@@ -343,7 +343,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install --platform ascend embodied --model openpi --env libero
 
       .. include:: _ascend_torch.rst
 
@@ -365,7 +365,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **ManiSkill on Huawei Ascend CANN**
 
@@ -373,7 +373,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install --platform ascend embodied --model openpi --env maniskill_libero
 
       Configure CPU simulation:
 
@@ -383,7 +383,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: Moore Threads MUSA
       :sync: musa
@@ -398,7 +398,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install --platform musa embodied --model openpi --env libero
 
       If a Transformers model path requests ``attn_implementation: flash_attention_2`` and Transformers cannot detect the vendor package, select ``sdpa`` instead.
 
@@ -420,7 +420,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **ManiSkill on Moore Threads MUSA**
 
@@ -440,7 +440,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
 .. dropdown:: Advanced configuration (optional)
 

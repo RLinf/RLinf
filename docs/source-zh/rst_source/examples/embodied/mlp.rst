@@ -37,7 +37,7 @@ MLP 策略是一种轻量网络，用于从低维状态输入（关节角、末�
 
       1 节点 · GPU
 
-| **你将完成：** 安装目标仿真器 → 选择配置 → 运行 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装目标仿真器 → 选择配置 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 目标仿真器的依赖。
 
 任务
@@ -100,7 +100,7 @@ MLP 策略是一种轻量网络，用于从低维状态输入（关节角、末�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --env maniskill_libero
 
       **2. 启动训练**
 
@@ -126,13 +126,13 @@ MLP 策略是一种轻量网络，用于从低维状态输入（关节角、末�
       .. code-block:: bash
 
          # ManiSkill（PPO-MLP）
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+         rlinf train maniskill_ppo_mlp
 
          # ManiSkill（SAC-MLP）
-         bash examples/embodiment/run_embodiment.sh maniskill_sac_mlp
+         rlinf train maniskill_sac_mlp
 
          # LIBERO-Spatial（GRPO-MLP）
-         bash examples/embodiment/run_embodiment.sh libero_spatial_0_grpo_mlp
+         rlinf train libero_spatial_0_grpo_mlp
 
    .. tab-item:: Franka-Sim
 
@@ -141,7 +141,7 @@ MLP 策略是一种轻量网络，用于从低维状态输入（关节角、末�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env frankasim && source .venv/bin/activate
+         rlinf install embodied --env frankasim
 
       **2. 启动训练**
 
@@ -160,7 +160,7 @@ MLP 策略是一种轻量网络，用于从低维状态输入（关节角、末�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh frankasim_ppo_mlp
+         rlinf train frankasim_ppo_mlp
 
 .. note::
 

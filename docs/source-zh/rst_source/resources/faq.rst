@@ -39,7 +39,7 @@
 安装第二个模型或环境后原环境失效
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**现象：** 再次执行 ``bash requirements/install.sh ...`` 安装另一套模型或仿真器后，之前安装的依赖被覆盖或导入报错。
+**现象：** 再次执行 ``rlinf install ...`` 安装另一套模型或仿真器后，之前安装的依赖被覆盖或导入报错。
 
 **原因：** ``install.sh`` 默认写入 ``.venv``，重跑会用新依赖覆盖原有虚拟环境。
 
@@ -47,8 +47,8 @@
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --model openvla --env maniskill_libero --venv .venv-maniskill
-   bash requirements/install.sh embodied --model openpi --env libero --venv .venv-libero
+   rlinf install embodied --model openvla --env maniskill_libero --venv .venv-maniskill
+   rlinf install embodied --model openpi --env libero --venv .venv-libero
 
 .. _faq-single-gpu:
 
@@ -61,8 +61,8 @@
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh <config_name> \
-     cluster.component_placement.actor,rollout,env=0 \
+   rlinf train <config_name> \
+     --placement 0 \
      env.train.total_num_envs=8 \
      actor.micro_batch_size=1 \
      actor.global_batch_size=8 \
@@ -104,14 +104,14 @@ total_num_envs 或 num_action_chunks 整除报错
 Hugging Face / GitHub 下载慢或超时
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**现象：** 运行 ``hf download`` 或 ``requirements/install.sh`` 拉取模型、数据集或依赖包时卡住或超时。
+**现象：** 运行 ``hf download`` 或 ``rlinf install`` 拉取模型、数据集或依赖包时卡住或超时。
 
 **修复：** 在中国大陆或受限网络环境下启用镜像源：
 
 .. code-block:: bash
 
    export HF_ENDPOINT=https://hf-mirror.com
-   bash requirements/install.sh embodied --model openvla --env maniskill_libero --use-mirror
+   rlinf install embodied --model openvla --env maniskill_libero --use-mirror
 
 也可以从 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__ 拉取预构建镜像（详见 :doc:`../start/installation`）。
 
@@ -339,7 +339,7 @@ Vulkan 驱动不兼容
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+      rlinf train maniskill_ppo_openpi_pi05
 
 4. 在 Ray 扩展的 “Paused Tasks” 列表中连接到暂停的 worker。调试完断开连接即可切换其他任务；首次连接报错时，执行 ``Developer: Reload Window`` 重载窗口。
 
@@ -352,6 +352,6 @@ Vulkan 驱动不兼容
 
 .. code-block:: bash
 
-   RAY_DEBUG=legacy bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+   RAY_DEBUG=legacy rlinf train maniskill_ppo_openpi_pi05
 
 日志提示 ``use 'ray debug' to connect`` 后，另开终端执行 ``ray debug`` 即可连接调试。参考：`Ray 调试文档 <https://docs.ray.io/en/latest/ray-observability/user-guides/debug-apps/ray-debugging.html>`__。

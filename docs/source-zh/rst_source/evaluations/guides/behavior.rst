@@ -32,7 +32,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 4.5 的大规模家居场景仿�
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -43,7 +43,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 4.5 的大规模家居场景仿�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior && source .venv/bin/activate
+         rlinf install embodied --model openpi --env behavior
 
       **2. 下载 Isaac Sim 4.5、BEHAVIOR-1K 资产（超 30 GB）与模型**
 
@@ -63,10 +63,10 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 4.5 的大规模家居场景仿�
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
+         rlinf eval behavior_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi0-Behavior
 
-``run_eval.sh`` 会根据 ``ISAAC_PATH`` 与 ``OMNIGIBSON_DATA_PATH`` 自动补全 ``OMNIGIBSON_DATASET_PATH``、``OMNIGIBSON_KEY_PATH``、``OMNIGIBSON_ASSET_PATH``、``EXP_PATH`` 与 ``CARB_APP_PATH``。使用第三方 OpenPI 权重（如 OpenPI-Comet）前须转换为 PyTorch 格式；OpenVLA-OFT 可从 ``examples/embodiment/config/`` 中的训练配置派生评测 YAML（见 :doc:`../reference/configuration`）。
+``rlinf eval`` 会根据 ``ISAAC_PATH`` 与 ``OMNIGIBSON_DATA_PATH`` 自动补全 ``OMNIGIBSON_DATASET_PATH``、``OMNIGIBSON_KEY_PATH``、``OMNIGIBSON_ASSET_PATH``、``EXP_PATH`` 与 ``CARB_APP_PATH``。使用第三方 OpenPI 权重（如 OpenPI-Comet）前须转换为 PyTorch 格式；OpenVLA-OFT 可从 ``examples/embodiment/config/`` 中的训练配置派生评测 YAML（见 :doc:`../reference/configuration`）。
 
 .. dropdown:: 硬件要求、Isaac Sim 与示例配置
 
@@ -87,7 +87,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 4.5 的大规模家居场景仿�
         - ``behavior_r1pro``
         - π₀.₅（``openpi``）
 
-   若 ``evaluations/behavior/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效；纯训练配置须按 :doc:`../reference/configuration` 将 ``@actor.model`` 重绑定到 ``@rollout.model``。保持 ``action_dim: 23``、``num_action_chunks: 32`` 与 ``openpi.config_name: pi05_behavior`` 与训练一致。通用 ``env.eval`` 字段见 :doc:`../reference/configuration` 中的 :ref:`env-eval-fields`。
+   若 ``evaluations/behavior/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效；纯训练配置须按 :doc:`../reference/configuration` 将 ``@actor.model`` 重绑定到 ``@rollout.model``。保持 ``action_dim: 23``、``num_action_chunks: 32`` 与 ``openpi.config_name: pi05_behavior`` 与训练一致。通用 ``env.eval`` 字段见 :doc:`../reference/configuration` 中的 :ref:`env-eval-fields`。
 
 .. _behavior-eval-config:
 
@@ -151,11 +151,11 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 4.5 的大规模家居场景仿�
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
+      rlinf eval behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.omni_config.task.activity_name=picking_up_trash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
+      rlinf eval behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.total_num_envs=4 \
         env.eval.num_env_subprocess=2
@@ -187,7 +187,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 4.5 的大规模家居场景仿�
    * - 缺少 BEHAVIOR 资源或 license 报错
      - 按 :doc:`../../examples/embodied/behavior` 完成 Isaac Sim、OmniGibson 资产与 license 配置后再评测。
    * - ``ISAAC_PATH`` 未设置
-     - 将 ``ISAAC_PATH`` 导出为 Isaac Sim 安装目录；``run_eval.sh`` 默认设置 ``OMNIGIBSON_HEADLESS=1``。
+     - 将 ``ISAAC_PATH`` 导出为 Isaac Sim 安装目录；``rlinf eval`` 默认设置 ``OMNIGIBSON_HEADLESS=1``。
    * - 显存不足
      - 降低 ``total_num_envs`` 或 ``num_env_subprocess``；单个环境约占 10 GiB 显存。
    * - 渲染马赛克或模糊

@@ -32,7 +32,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -43,7 +43,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env libero
 
       **2. 下载模型**
 
@@ -55,7 +55,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+         rlinf eval libero_spatial_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi05-LIBERO-SFT
 
       评测其他套件时，可将配置名替换为 ``libero_object_openpi_pi05_eval``、``libero_goal_openpi_eval``\ （π₀）或 ``libero_10_openpi_pi05_eval``。
@@ -67,7 +67,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env libero && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env libero
 
       **2. 下载模型**
 
@@ -79,7 +79,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_openvlaoft_eval \
+         rlinf eval libero_10_openvlaoft_eval \
            rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall
 
       评测其他套件时，可将配置名替换为 ``libero_object_openvlaoft_eval`` 或 ``libero_goal_openvlaoft_eval``。
@@ -91,7 +91,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model fastwam --env libero && source .venv/bin/activate
+         rlinf install embodied --model fastwam --env libero
 
       **2. 下载模型与归一化统计**
 
@@ -103,7 +103,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_fastwam_eval \
+         rlinf eval libero_spatial_fastwam_eval \
            rollout.model.model_path=./fastwam/libero_uncond_2cam224.pt \
            rollout.model.dataset_stats_path=./fastwam/libero_uncond_2cam224_dataset_stats.json
 
@@ -116,7 +116,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model molmoact2 --env libero && source .venv/bin/activate
+         rlinf install embodied --model molmoact2 --env libero
 
       **2. 下载模型**
 
@@ -128,7 +128,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_molmoact2_eval \
+         rlinf eval libero_10_molmoact2_eval \
            rollout.model.model_path=./MolmoAct2-LIBERO
 
       评测其他套件时，可将配置名替换为 ``libero_spatial_molmoact2_eval``、``libero_object_molmoact2_eval`` 或 ``libero_goal_molmoact2_eval``\ （详见 :doc:`../../examples/embodied/molmoact2`）。
@@ -140,7 +140,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model starvla --env libero && source .venv/bin/activate
+         rlinf install embodied --model starvla --env libero
 
       **2. 下载模型与基座 VLM**
 
@@ -155,7 +155,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_starvla_eval \
+         rlinf eval libero_spatial_starvla_eval \
            rollout.model.model_path=./Qwen2.5-VL-OFT-LIBERO-4in1
 
    .. tab-item:: π₀-FAST
@@ -165,7 +165,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
            --model pi0_fast --env libero \
            --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -187,7 +187,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_pi0_fast_eval \
+         rlinf eval libero_10_pi0_fast_eval \
            rollout.model.model_path=./pi0fast-libero \
            rollout.model.pi0_fast.text_tokenizer_name=./paligemma-3b-pt-224 \
            rollout.model.pi0_fast.action_tokenizer_name=./tokenizer-lib-mean
@@ -201,7 +201,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model dreamzero --env libero && source .venv/bin/activate
+         rlinf install embodied --model dreamzero --env libero
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
 
       **2. 下载权重、WAN2.2 组件并生成 LIBERO metadata**
@@ -225,7 +225,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval \
+         rlinf eval libero_spatial_dreamzero_eval \
            runner.ckpt_path=./RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Step18000/model.pt \
            rollout.model.metadata_json_path=./libero_metadata.json
 
@@ -238,7 +238,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env libero
          git clone --recursive https://github.com/RLinf/APXinf-robo.git ../APXinf-robo
          (cd ../APXinf-robo && pip install maturin && \
            CARGO_TARGET_DIR=target/wheel maturin build --release --features cuda \
@@ -260,7 +260,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       .. code-block:: bash
 
          export APXINF_PI05_MODEL_DIR="$(pwd)/pi05_libero_base"
-         bash evaluations/run_eval.sh libero libero_10_apxinf_pi05_eval
+         rlinf eval libero_10_apxinf_pi05_eval
 
       需要 Linux + NVIDIA GPU、CUDA 工具链与 Rust 工具链，详见 :ref:`ApxInf 推理后端 <apxinf-backend>` 与 :doc:`../../guides/apxinf`。
 
@@ -363,7 +363,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
    .. code-block:: bash
 
       export APXINF_PI05_MODEL_DIR="$(pwd)/pi05_libero_base"
-      bash evaluations/run_eval.sh libero libero_10_apxinf_pi05_eval
+      rlinf eval libero_10_apxinf_pi05_eval
 
    该配置保持原生 OpenPI 语义：两路方向已处理的 LIBERO 图像、8 维 state、π₀.₅ 无 state prompt、5 个 flow step、预测 10 步并执行前 5 步。做数值对齐测试时可设 ``rollout.model.apxinf.noise_source=observation`` 并传入显式 ``[B,10,32]`` 噪声张量。默认 10 个环境 × 10 轮评测 LIBERO-10 每任务 10 个初始状态（共 100 条轨迹）。完整编译与后端说明见 :doc:`../../guides/apxinf`。
 
@@ -458,7 +458,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       export LIBERO_TYPE=pro
       export LIBERO_PERTURBATION=all
-      bash evaluations/run_eval.sh libero libero_10_openvlaoft_eval \
+      rlinf eval libero_10_openvlaoft_eval \
         rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall
 
    **LIBERO-PLUS**
@@ -467,7 +467,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
       export LIBERO_TYPE=plus
       export LIBERO_SUFFIX=all
-      bash evaluations/run_eval.sh libero libero_10_openvlaoft_eval \
+      rlinf eval libero_10_openvlaoft_eval \
         rollout.model.model_path=./Openvla-oft-SFT-libero10-trajall
 
    **调整并行规模**
@@ -477,7 +477,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
    .. code-block:: bash
 
       # max_steps_per_rollout_epoch = ceil(500 / 128) * 240 = 960
-      bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+      rlinf eval libero_spatial_openpi_pi05_eval \
         env.eval.total_num_envs=128 \
         env.eval.max_steps_per_rollout_epoch=960 \
         rollout.model.model_path=./RLinf-Pi05-LIBERO-SFT
@@ -494,7 +494,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
    * - 现象
      - 处理
    * - 无头服务器 EGL 渲染报错
-     - ``run_eval.sh`` 默认使用 EGL 渲染；机器不支持 EGL 时执行 ``export MUJOCO_GL=osmesa`` 与 ``export PYOPENGL_PLATFORM=osmesa``。
+     - ``rlinf eval`` 默认使用 EGL 渲染；机器不支持 EGL 时执行 ``export MUJOCO_GL=osmesa`` 与 ``export PYOPENGL_PLATFORM=osmesa``。
    * - 测试集覆盖不完整
      - 参考 :ref:`评测配置详解 <libero-eval-config>`，协调设置 ``total_num_envs``、``auto_reset`` 与 ``max_steps_per_rollout_epoch``。
    * - 500 并行环境导致主机内存耗尽

@@ -32,7 +32,7 @@ BEHAVIOR-1K is a household scene simulation benchmark built on OmniGibson and Is
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -43,7 +43,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior && source .venv/bin/activate
+         rlinf install embodied --model openpi --env behavior
 
       **2. Download Isaac Sim 4.5, BEHAVIOR-1K Assets (>30 GB), and Checkpoint**
 
@@ -63,10 +63,10 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
+         rlinf eval behavior_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi0-Behavior
 
-``run_eval.sh`` fills ``OMNIGIBSON_DATASET_PATH``, ``OMNIGIBSON_KEY_PATH``, ``OMNIGIBSON_ASSET_PATH``, ``EXP_PATH``, and ``CARB_APP_PATH`` from ``ISAAC_PATH`` and ``OMNIGIBSON_DATA_PATH``. Convert third-party OpenPI checkpoints (such as OpenPI-Comet) to PyTorch format before setting ``rollout.model.model_path``; for OpenVLA-OFT, derive an eval YAML from ``examples/embodiment/config/`` (see :doc:`../reference/configuration`).
+``rlinf eval`` fills ``OMNIGIBSON_DATASET_PATH``, ``OMNIGIBSON_KEY_PATH``, ``OMNIGIBSON_ASSET_PATH``, ``EXP_PATH``, and ``CARB_APP_PATH`` from ``ISAAC_PATH`` and ``OMNIGIBSON_DATA_PATH``. Convert third-party OpenPI checkpoints (such as OpenPI-Comet) to PyTorch format before setting ``rollout.model.model_path``; for OpenVLA-OFT, derive an eval YAML from ``examples/embodiment/config/`` (see :doc:`../reference/configuration`).
 
 .. dropdown:: Hardware, Isaac Sim, and Example Configs
 
@@ -87,7 +87,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
         - ``behavior_r1pro``
         - π₀.₅ (``openpi``)
 
-   When ``evaluations/behavior/<config>.yaml`` is absent, ``run_eval.sh`` falls back to ``examples/embodiment/config/`` only for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). To evaluate a training-only config, rebind ``@actor.model`` to ``@rollout.model`` per :doc:`../reference/configuration`. Keep ``action_dim: 23``, ``num_action_chunks: 32``, and ``openpi.config_name: pi05_behavior`` aligned with training. Generic ``env.eval`` fields live in :ref:`env-eval-fields` (:doc:`../reference/configuration`).
+   When ``evaluations/behavior/<config>.yaml`` is absent, ``rlinf eval`` falls back to ``examples/embodiment/config/`` only for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). To evaluate a training-only config, rebind ``@actor.model`` to ``@rollout.model`` per :doc:`../reference/configuration`. Keep ``action_dim: 23``, ``num_action_chunks: 32``, and ``openpi.config_name: pi05_behavior`` aligned with training. Generic ``env.eval`` fields live in :ref:`env-eval-fields` (:doc:`../reference/configuration`).
 
 .. _behavior-eval-config:
 
@@ -151,11 +151,11 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
+      rlinf eval behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.omni_config.task.activity_name=picking_up_trash
 
-      bash evaluations/run_eval.sh behavior behavior_openpi_pi05_eval \
+      rlinf eval behavior_openpi_pi05_eval \
         rollout.model.model_path=./RLinf-Pi0-Behavior \
         env.eval.total_num_envs=4 \
         env.eval.num_env_subprocess=2
@@ -187,7 +187,7 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - Missing BEHAVIOR assets or license errors
      - Complete Isaac Sim, OmniGibson asset, and license setup per :doc:`../../examples/embodied/behavior` before evaluation.
    * - ``ISAAC_PATH`` not set
-     - Export ``ISAAC_PATH`` to your Isaac Sim directory so Isaac Sim can start; ``run_eval.sh`` sets ``OMNIGIBSON_HEADLESS=1`` by default.
+     - Export ``ISAAC_PATH`` to your Isaac Sim directory so Isaac Sim can start; ``rlinf eval`` sets ``OMNIGIBSON_HEADLESS=1`` by default.
    * - Out of GPU memory
      - Lower ``total_num_envs`` or ``num_env_subprocess``; each env uses about 10 GiB GPU memory.
    * - Blurry or blocky rendering

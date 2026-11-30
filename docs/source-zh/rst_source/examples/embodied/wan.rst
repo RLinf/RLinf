@@ -110,7 +110,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env wan
 
       **2. 下载资源与模型**
 
@@ -134,11 +134,11 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
            train:
              wan_wm_hf_ckpt_path: ./RLinf-Wan-LIBERO-Spatial
 
-      使用 ``run_embodiment.sh`` 启动训练：
+      使用 ``rlinf train`` 启动训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_spatial_grpo_openvlaoft
+         rlinf train wan_libero_spatial_grpo_openvlaoft
 
    .. tab-item:: LIBERO-Object
       :sync: object
@@ -148,7 +148,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env wan
 
       **2. 下载资源与模型**
 
@@ -172,11 +172,11 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
            train:
              wan_wm_hf_ckpt_path: ./RLinf-Wan-LIBERO-Object
 
-      使用 ``run_embodiment.sh`` 启动训练：
+      使用 ``rlinf train`` 启动训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_object_grpo_openvlaoft
+         rlinf train wan_libero_object_grpo_openvlaoft
 
    .. tab-item:: LIBERO-Goal
       :sync: goal
@@ -186,7 +186,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env wan
 
       **2. 下载资源与模型**
 
@@ -210,11 +210,11 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
            train:
              wan_wm_hf_ckpt_path: ./RLinf-Wan-LIBERO-Goal
 
-      使用 ``run_embodiment.sh`` 启动训练：
+      使用 ``rlinf train`` 启动训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_goal_grpo_openvlaoft
+         rlinf train wan_libero_goal_grpo_openvlaoft
 
    .. tab-item:: 华为昇腾 CANN
       :sync: ascend
@@ -228,7 +228,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh --platform ascend embodied --model openvla-oft --env wan && source .venv/bin/activate
+         rlinf install --platform ascend embodied --model openvla-oft --env wan
 
       安装器会添加匹配的 ``torch-npu`` 并跳过 CUDA flash-attention，但不会安装 MindIE-SD。请在已激活的环境中单独安装与 CANN、PyTorch 版本兼容的 MindIE-SD。
 
@@ -273,7 +273,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh wan_libero_spatial_grpo_openvlaoft
+         rlinf train wan_libero_spatial_grpo_openvlaoft
 
 .. dropdown:: 其他 LIBERO VLA SFT 检查点（Long）
 

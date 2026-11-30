@@ -79,7 +79,7 @@ YAM PICO 数据采集
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env yam && source .venv/bin/activate
+         rlinf install embodied --env yam
 
       **2. 查询 CAN 接口、相机序列号与模型 XML**\ （只读查询，不会启用电机或图像流）：
 
@@ -110,7 +110,7 @@ YAM PICO 数据采集
          python -m toolkits.realworld_check.test_pico_data --zmq-addr "$YAM_PICO_ZMQ_ADDR"
 
          # 启动采集
-         bash examples/embodiment/collect_data.sh realworld_dual_yam_collect_data_pico
+         rlinf collect realworld_dual_yam_collect_data_pico
 
       首次接管请逐臂小幅移动，核对方向与缩放；方向不符立即松开两侧 grip、停止采集并修正 yaw。任一手柄掉线时双臂会保持不动，直到两侧 grip 均松开。故障停机后须由现场操作员确认状态再恢复。
 

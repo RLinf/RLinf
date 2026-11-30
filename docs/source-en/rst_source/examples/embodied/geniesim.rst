@@ -52,7 +52,7 @@ selection success from 71% to 95% and block-size selection from 60% to 92%.
 
       2 GPU nodes
 
-| **You'll do:** install → start a GenieSim server → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → start a GenieSim server → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a reachable GenieSim server · a VLA checkpoint.
 
 Tasks
@@ -128,7 +128,7 @@ GenieSim training runs across two nodes: install RLinf and launch training on th
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env geniesim && source .venv/bin/activate
+         rlinf install embodied --model openpi --env geniesim
 
       **2. Download**
 
@@ -176,7 +176,7 @@ GenieSim training runs across two nodes: install RLinf and launch training on th
       .. code-block:: bash
 
          export GENIESIM_HOST_0=sim-host
-         bash examples/embodiment/run_embodiment.sh geniesim_pick_block_color_ppo_openpi_pi05
+         rlinf train geniesim_pick_block_color_ppo_openpi_pi05
 
       Each recipe's ``env.train.override_cfg.addresses`` lists the required server endpoints; edit this list to change the address or port. Training-time validation is disabled by default; if you enable it with a positive ``runner.val_check_interval``, set ``GENIESIM_EVAL_HOST`` to the validation simulation node and start one server per port in ``env.eval.override_cfg.addresses``.
 
@@ -185,7 +185,7 @@ GenieSim training runs across two nodes: install RLinf and launch training on th
       .. code-block:: bash
 
          export GENIESIM_EVAL_SERVER_ADDR=tcp://sim-host:5601
-         bash evaluations/run_eval.sh geniesim geniesim_pick_block_color_eval
+         rlinf eval geniesim_pick_block_color_eval
 
    .. tab-item:: GenieSim Server (Simulation Node)
       :sync: geniesim-server

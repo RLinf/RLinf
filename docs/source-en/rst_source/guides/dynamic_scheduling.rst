@@ -8,7 +8,7 @@ to reallocate GPU resources without stopping training.
 
 .. warning::
 
-   **Legacy environment prerequisite:** Dynamic scheduling requires a dedicated **Megatron-LM 0.11** checkout plus the external prebuilt resharding package (``params_resharding_release``), which is incompatible with the default ``bash requirements/install.sh agentic`` environment (Megatron-LM 0.18). For a runnable reference config, see ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml`` (launch with ``bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-megatron-dynamic`` after preparing the prerequisites below).
+   **Legacy environment prerequisite:** Dynamic scheduling requires a dedicated **Megatron-LM 0.11** checkout plus the external prebuilt resharding package (``params_resharding_release``), which is incompatible with the default ``rlinf install agentic`` environment (Megatron-LM 0.18). For a runnable reference config, see ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml`` (launch with ``rlinf train qwen2.5-1.5b-grpo-megatron-dynamic`` after preparing the prerequisites below).
 
 Online Scaling Mechanism
 ------------------------
@@ -76,7 +76,7 @@ Prerequisites
 
 .. warning::
 
-   Online scaling requires a dedicated **Megatron-LM 0.11** environment rather than the default ``install.sh agentic`` virtual environment (which installs Megatron-LM 0.18).
+   Online scaling requires a dedicated **Megatron-LM 0.11** environment rather than the default ``rlinf install agentic`` virtual environment (which installs Megatron-LM 0.18).
 
 1) Prepare Megatron-LM online scaling dependency (prebuilt):
 

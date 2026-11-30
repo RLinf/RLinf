@@ -49,7 +49,7 @@ Setup and Run
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         rlinf install embodied --model cosmos3 --env libero
          git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
          export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
 
@@ -106,7 +106,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
+         rlinf train libero_sft_cosmos3
 
 .. dropdown:: Key configuration
 

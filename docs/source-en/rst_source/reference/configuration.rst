@@ -6,7 +6,7 @@ RLinf recipes are Hydra YAML configs composed from reusable presets. Use this pa
 Where Config Files Live
 -----------------------
 
-All runnable configs live under ``examples/`` and ``evaluations/``, grouped by workload:
+All runnable configs live under ``examples/`` and ``evaluations/``, grouped by workload. Use ``rlinf list`` to discover them and ``rlinf train`` / ``rlinf eval`` / ``rlinf collect`` to launch them (see :doc:`cli`):
 
 .. list-table::
    :header-rows: 1
@@ -17,28 +17,28 @@ All runnable configs live under ``examples/`` and ``evaluations/``, grouped by w
      - Launcher
    * - Embodied RL (sim & real)
      - ``examples/embodiment/config/``
-     - ``bash examples/embodiment/run_embodiment.sh <config>`` (or ``run_async.sh``)
+     - ``rlinf train <config>`` (add ``--async`` for async runs without ``async`` in the name)
    * - SFT (VLA & VLM)
      - ``examples/sft/config/``
-     - ``bash examples/sft/run_vla_sft.sh <config>`` (or ``run_vlm_sft.sh``)
+     - ``rlinf train <config>``
    * - Offline RL
      - ``examples/offline_rl/config/``
-     - Recipe-specific scripts under ``examples/offline_rl/``
+     - ``rlinf train <config>``
    * - Reward Models & Collection
      - ``examples/reward/config/``
-     - Scripts under ``examples/reward/``
+     - ``rlinf train <config>`` / ``rlinf collect <config>`` / ``rlinf eval <config>``
    * - Math & VQA Reasoning
      - ``examples/reasoning/config/``
-     - ``examples/reasoning/run_main_grpo_math.sh`` (or ``run_main_grpo_vqa.sh``)
+     - ``rlinf train <config>``
    * - Agentic Workflows
      - ``examples/agent/<task>/config/``
-     - Launcher inside ``examples/agent/<task>/`` (``searchr1``, ``rstar2``, ``wideseek_r1``, ``coding_online_rl``)
+     - ``rlinf train <task>/<config>`` (``searchr1``, ``rstar2``, ``wideseek_r1``, ``coding_online_rl``, ``calc_x``)
    * - Diffusion & Video Gen
      - ``examples/diffusion/config/``
-     - Scripts under ``examples/diffusion/``
+     - ``rlinf train <config>``
    * - Standalone Evaluation
      - ``evaluations/<benchmark>/``
-     - ``bash evaluations/run_eval.sh <benchmark> <config>``
+     - ``rlinf eval <config>`` (or ``rlinf eval <benchmark>/<config>``)
 
 .. dropdown:: Reusable Hydra Preset Subdirectories (under ``examples/embodiment/config/``)
 
@@ -94,7 +94,7 @@ Override any field on the command line without editing the repository file:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvla_quickstart \
+   rlinf train maniskill_ppo_openvla_quickstart \
      actor.model.model_path=/path/to/local-checkpoint \
      env.train.total_num_envs=8 \
      actor.micro_batch_size=4 \

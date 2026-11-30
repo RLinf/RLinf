@@ -93,7 +93,7 @@ RoboCasa 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robocasa && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robocasa
 
       **2. 下载资源与模型**
 
@@ -110,11 +110,11 @@ RoboCasa 强化学习
 
       .. include:: _model_path.rst
 
-      使用 ``run_embodiment.sh`` 启动 PPO 训练：
+      使用 ``rlinf train`` 启动 PPO 训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robocasa_closedrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-Pi0-RoboCasa
+         rlinf train robocasa_closedrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-Pi0-RoboCasa
 
       .. dropdown:: 进阶配置（可选）
 

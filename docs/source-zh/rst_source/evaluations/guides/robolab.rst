@@ -32,7 +32,7 @@ RoboLab 评测
 安装与运行
 ----------
 
-需要 Linux、Python 3.11、``uv`` 与支持 Vulkan 的 NVIDIA GPU（已在 NVIDIA A800 80 GB + 570.172.08 驱动验证，系统依赖见 :doc:`安装指南 </rst_source/start/installation>`）。中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+需要 Linux、Python 3.11、``uv`` 与支持 Vulkan 的 NVIDIA GPU（已在 NVIDIA A800 80 GB + 570.172.08 驱动验证，系统依赖见 :doc:`安装指南 </rst_source/start/installation>`）。中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
 .. tab-set::
 
@@ -43,7 +43,7 @@ RoboLab 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robolab && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robolab
 
       **2. 下载模型**
 
@@ -55,7 +55,7 @@ RoboLab 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos \
+         rlinf eval robolab_pi05_droid_jointpos \
            rollout.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
    .. tab-item:: 全部 120 任务评测
@@ -67,7 +67,7 @@ RoboLab 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robolab && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robolab
 
       **2. 下载模型**
 
@@ -81,7 +81,7 @@ RoboLab 评测
 
          python -m toolkits.standalone_eval_scripts.robolab.export_tasks
          while IFS=$'\t' read -r task max_steps rest; do
-             bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos \
+             rlinf eval robolab_pi05_droid_jointpos \
                  rollout.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos \
                  "env.eval.init_params.task=${task}" \
                  "env.eval.max_episode_steps=${max_steps}" \

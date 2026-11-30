@@ -40,7 +40,7 @@ Setup and Run
 
 Prepare the shared prerequisites from the :doc:`Psi0 Guide </rst_source/examples/embodied/psi0>` first: :ref:`environment setup <psi0-setup-env>`, :ref:`Qwen3-VL metadata <psi0-qwen-metadata>` (cached via ``HF_HOME``, without ``--local-dir``), :ref:`SIMPLE simulation assets <simple-sim-assets>` in ``SIMPLE_ASSETS_DIR``, and :ref:`linking the assets <simple-link-assets>` to ``${VIRTUAL_ENV}/SIMPLE/data``.
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -51,7 +51,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model psi0 --env simple && source .venv/bin/activate
+         rlinf install embodied --model psi0 --env simple
 
       **2. Download Checkpoint and Reset States**
 
@@ -86,7 +86,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh simple simple_psi0_eval \
+         rlinf eval simple_psi0_eval \
            rollout.model.model_path="${PSI0_RUN_DIR}" \
            env.eval.reset_dataset.path="${SIMPLE_RESET_DIR}"
 
@@ -99,7 +99,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model psi0 --env simple && source .venv/bin/activate
+         rlinf install embodied --model psi0 --env simple
 
       **2. Download Checkpoint and Reset States**
 
@@ -133,7 +133,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          for SIMPLE_DR_LEVEL in 0 1 2; do
-           bash evaluations/run_eval.sh simple simple_psi0_eval \
+           rlinf eval simple_psi0_eval \
              rollout.model.model_path="${PSI0_RUN_DIR}" \
              env.eval.reset_dataset.path="${SIMPLE_RESET_DIR}" \
              env.eval.reset_dataset.dr_level="${SIMPLE_DR_LEVEL}" \
@@ -211,7 +211,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       export PSI0_RUN_DIR="${PSI0_ARTIFACT_ROOT}/psi-model/${PSI0_RUN_REL}"
       export SIMPLE_RESET_DIR="${PSI0_ARTIFACT_ROOT}/reset-states/${SIMPLE_TASK}"
 
-      bash evaluations/run_eval.sh simple simple_psi0_eval \
+      rlinf eval simple_psi0_eval \
         rollout.model.model_path="${PSI0_RUN_DIR}" \
         env.eval.reset_dataset.path="${SIMPLE_RESET_DIR}" \
         env.eval.init_params.task_id="simple/${SIMPLE_TASK}" \
@@ -253,7 +253,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       export SIMPLE_RESET_DIR="${PSI0_ARTIFACT_ROOT}/reset-states/${SIMPLE_TASK}"
       export PSI0_PPO_CHECKPOINT=./logs/psi0_ppo/checkpoints/global_step_20
 
-      bash evaluations/run_eval.sh simple simple_psi0_eval \
+      rlinf eval simple_psi0_eval \
         rollout.model.model_path="${PSI0_RUN_DIR}" \
         rollout.model.add_value_head=true \
         runner.ckpt_path="${PSI0_PPO_CHECKPOINT}/actor/model_state_dict/full_weights.pt" \

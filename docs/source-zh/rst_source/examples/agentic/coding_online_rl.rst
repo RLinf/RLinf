@@ -37,7 +37,7 @@ Coding Online RL
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__，通用字段见 :doc:`训练配置 </rst_source/reference/configuration>`。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__，通用字段见 :doc:`训练配置 </rst_source/reference/configuration>`。
 
 .. tab-set::
 
@@ -50,7 +50,7 @@ Coding Online RL
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
          uv pip install httpx
 
       将实际 RLinf 服务地址写入 ``~/.continue/config.yaml``，并在 Continue 的 Models 设置里把 Autocomplete 模型选为 ``my-autocomplete``：
@@ -90,7 +90,7 @@ Coding Online RL
 
       .. code-block:: bash
 
-         bash examples/agent/coding_online_rl/run_main_coding_online_rl.sh \
+         rlinf train coding_online_rl/qwen2.5-1.5b-ppo \
            rollout.model.model_path=./Qwen2.5-Coder-1.5B \
            runner.output_dir=./results
 
@@ -101,7 +101,7 @@ Coding Online RL
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
          uv pip install httpx modelscope
 
       **2. 下载模型与数据**
@@ -122,7 +122,7 @@ Coding Online RL
          export LLMASJUDGE_API_URL=your_api_url
          export LLMASJUDGE_API_KEY=your_api_key
          export LLMASJUDGE_MODEL=your_model  # 可选；确保 prompt 适配所选模型
-         bash examples/agent/coding_online_rl/run_main_coding_rl_llm_judge.sh \
+         rlinf train coding_online_rl/qwen2.5-1.5b-grpo-llm_judge \
            rollout.model.model_path=./Qwen2.5-Coder-1.5B \
            runner.output_dir=./results \
            data.train_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \

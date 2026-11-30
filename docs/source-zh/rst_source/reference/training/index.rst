@@ -9,6 +9,8 @@
 
    * - 页面
      - 内容
+   * - :doc:`CLI 参考 <../cli>`
+     - ``rlinf`` 全部子命令与参数（install、list、show、train、eval、collect、doctor）。
    * - :doc:`训练配置 <../configuration>`
      - Hydra YAML 结构与最常调的配置项。
    * - :doc:`训练指标 <../metrics>`
@@ -23,6 +25,7 @@
 .. toctree::
    :hidden:
 
+   CLI 参考 <../cli>
    训练配置 <../configuration>
    训练指标 <../metrics>
    基础配置 <../../guides/basic_config>

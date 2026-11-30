@@ -98,7 +98,7 @@ Franka HG-DAgger
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         LIBFRANKA_VERSION=0.19.0 bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         LIBFRANKA_VERSION=0.19.0 rlinf install embodied --env franka
 
       **2. 加入 Ray 集群**
 
@@ -138,7 +138,7 @@ Franka HG-DAgger
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh my_realworld_pnp_collect
+         rlinf collect my_realworld_pnp_collect
 
       采集会同时写出 replay-buffer 轨迹到 ``logs/{timestamp}/demo_buffer/``，以及 LeRobot 数据到 ``logs/{timestamp}/lerobot_dataset/``\ （数据格式见 :doc:`../../guides/data_collection`）。
 
@@ -185,7 +185,7 @@ Franka HG-DAgger
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         rlinf install embodied --model openpi --env franka
 
       **2. 启动 Ray head 节点**
 
@@ -221,7 +221,7 @@ Franka HG-DAgger
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh realworld_bin_relocation_sft_openpi
+         rlinf train realworld_bin_relocation_sft_openpi
 
       **4. 启动真机异步 HG-DAgger**
 
@@ -242,7 +242,7 @@ Franka HG-DAgger
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_pnp_dagger_openpi
+         rlinf train --async realworld_pnp_dagger_openpi
 
       .. dropdown:: 进阶配置（可选）
 

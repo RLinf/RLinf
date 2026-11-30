@@ -87,7 +87,7 @@ Diffusion-NFT
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。完整共用准备说明见 :doc:`video_models`。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。完整共用准备说明见 :doc:`video_models`。
 
 .. tab-set::
 
@@ -98,7 +98,7 @@ Diffusion-NFT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion && source .venv/bin/activate
+         rlinf install embodied --model diffusion
 
       **2. 下载模型与数据**
 
@@ -117,7 +117,7 @@ Diffusion-NFT
 
       .. code-block:: bash
 
-         bash examples/diffusion/run_diffusion.sh sd3_nft_ocr
+         rlinf train sd3_nft_ocr
 
    .. tab-item:: Wan2.2 TI2V 5B（图像 / 视频 OCR）
 
@@ -128,7 +128,7 @@ Diffusion-NFT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model diffusion --paddle-gpu && source .venv/bin/activate
+         rlinf install embodied --model diffusion --paddle-gpu
 
       **2. 下载模型与数据**
 
@@ -146,9 +146,9 @@ Diffusion-NFT
       .. code-block:: bash
 
          # 单帧图像 OCR
-         bash examples/diffusion/run_diffusion.sh wan22_ti2v_5b_nft_ocr
+         rlinf train wan22_ti2v_5b_nft_ocr
          # 视频 OCR
-         bash examples/diffusion/run_diffusion.sh wan22_ti2v_5b_nft_video_ocr
+         rlinf train wan22_ti2v_5b_nft_video_ocr
 
 启动脚本生成候选、计算 OCR 奖励并更新 LoRA 参数，日志写入 ``logs/<timestamp>-<config>/``。
 

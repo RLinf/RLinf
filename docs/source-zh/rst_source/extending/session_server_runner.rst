@@ -177,7 +177,7 @@ Runner 必须满足的两项契约
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server \
+   rlinf train searchr1/train_qwen2.5_async_session_server \
      session_server.verify_assembly=true
 
 正式训练关闭 ``verify_assembly`` 前，确认以下两项通过：

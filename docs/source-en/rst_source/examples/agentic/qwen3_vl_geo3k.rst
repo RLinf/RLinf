@@ -35,7 +35,7 @@ Overview
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -48,7 +48,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic \
+         rlinf install agentic \
              --torch 2.8.0 \
              --sglang 0.5.4 \
              --transformers 4.57.1 \
@@ -69,7 +69,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_vqa.sh qwen3-vl-2b-grpo-fsdp-geo3k \
+         rlinf train qwen3-vl-2b-grpo-fsdp-geo3k \
            rollout.model.model_path=./Qwen3-VL-2B-Instruct \
            data.train_data_paths='["./geo3k/data/train-00000-of-00001.parquet"]' \
            data.val_data_paths='["./geo3k/data/validation-00000-of-00001.parquet"]'

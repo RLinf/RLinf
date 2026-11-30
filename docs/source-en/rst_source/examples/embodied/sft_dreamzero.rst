@@ -88,7 +88,7 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model dreamzero --env libero && source .venv/bin/activate
+         rlinf install embodied --model dreamzero --env libero
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -170,7 +170,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_14b
+         rlinf train libero_sft_dreamzero_14b
 
       Swap the config suffix for other recipes: ``libero_sft_dreamzero_5b``, ``droid_sft_dreamzero_14b``, or ``libero_franka_mix_sft_dreamzero_5b``.
 
@@ -190,7 +190,7 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh --platform ascend embodied --model dreamzero && source .venv/bin/activate
+         rlinf install --platform ascend embodied --model dreamzero
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -204,7 +204,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b
+         rlinf train libero_sft_dreamzero_5b
 
       When an actor or rollout worker runs on an NPU, RLinf redirects CUDA calls inside the DreamZero package to NPU and runs compiled kernels eagerly across that worker process.
 

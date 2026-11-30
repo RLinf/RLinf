@@ -18,7 +18,7 @@ RLinf 通过 Megatron-LM 训练后端支持 `Megatron-Bridge <https://github.com
    * - 项目
      - 说明
    * - 环境要求
-     - Python 3.12，通过 ``bash requirements/install.sh agentic`` 安装（包含 ``megatron-bridge`` 0.5.0、``nvidia-modelopt`` 0.45.0 与 Megatron-LM ``core_r0.18.0``\ ）
+     - Python 3.12，通过 ``rlinf install agentic`` 安装（包含 ``megatron-bridge`` 0.5.0、``nvidia-modelopt`` 0.45.0 与 Megatron-LM ``core_r0.18.0``\ ）
    * - 关键 YAML 开关
      - ``actor.training_backend: megatron``、``actor.megatron.mbridge: True`` 与 ``actor.megatron.use_hf_ckpt: True``
    * - 支持任务
@@ -39,7 +39,7 @@ MBridge 使用 RLinf 的 agentic 运行环境。``install.sh`` 会一并安装 M
 
 .. code-block:: bash
 
-   bash requirements/install.sh agentic && source .venv/bin/activate
+   rlinf install agentic
    python -c "from megatron.bridge import AutoBridge; print('Megatron-Bridge OK')"
 
 该命令会创建 Python 3.12 虚拟环境，安装 ``megatron-bridge`` 0.5.0 与 ``nvidia-modelopt`` 0.45.0，并把 Megatron-LM ``core_r0.18.0`` 克隆到虚拟环境目录下，由 ``.venv/bin/activate`` 加入 ``PYTHONPATH``。如需复用已有的 Megatron-LM 目录，可在安装前设置 ``MEGATRON_PATH=<megatron_dir>``；``install.sh`` 会直接复用该目录且不切换分支，请自行确认其位于 ``core_r0.18.0``。
@@ -151,7 +151,7 @@ Reasoning RL 与 SFT 任务读取模型路径的配置字段不同。
 
 .. code-block:: bash
 
-   bash examples/sft/run_vlm_sft.sh qwen2_5_vl_megatron_sft_vlm
+   rlinf train qwen2_5_vl_megatron_sft_vlm
 
 路径差异
 ~~~~~~~~

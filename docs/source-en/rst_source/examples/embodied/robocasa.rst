@@ -44,7 +44,7 @@ Fine-tune OpenPI π₀ on a mobile-manipulation kitchen task in RoboCasa.
 
       1 node · 8 GPUs
 
-| **You'll do:** install → download kitchen assets + model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download kitchen assets + model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · RoboCasa kitchen assets · an SFT checkpoint.
 
 Tasks
@@ -96,7 +96,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robocasa && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robocasa
 
       **2. Download**
 
@@ -113,11 +113,11 @@ Setup and Run
 
       .. include:: _model_path.rst
 
-      Launch PPO training with ``run_embodiment.sh``:
+      Launch PPO training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robocasa_closedrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-Pi0-RoboCasa
+         rlinf train robocasa_closedrawer_ppo_openpi actor.model.model_path=$PWD/RLinf-Pi0-RoboCasa
 
       .. dropdown:: Advanced configuration (optional)
 

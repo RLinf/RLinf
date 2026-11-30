@@ -35,7 +35,7 @@ Moonlight-16B（MoE GRPO）
 安装与运行
 ----------
 
-中国大陆用户可在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+中国大陆用户可在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
 
 .. tab-set::
 
@@ -48,7 +48,7 @@ Moonlight-16B（MoE GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. 下载模型与数据**
 
@@ -65,7 +65,7 @@ Moonlight-16B（MoE GRPO）
 
       .. code-block:: bash
 
-         bash examples/reasoning/run_main_grpo_math.sh moonlight-16b-grpo-megatron \
+         rlinf train moonlight-16b-grpo-megatron \
            rollout.model.model_path=./Moonlight-16B-A3B-Instruct \
            actor.tokenizer.tokenizer_model=./Moonlight-16B-A3B-Instruct \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \

@@ -98,7 +98,7 @@ CALVIN 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env calvin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env calvin
 
       **2. 下载资源与模型**
 
@@ -127,7 +127,7 @@ CALVIN 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh calvin_d_d_ppo_openpi \
+         rlinf train calvin_d_d_ppo_openpi \
            actor.model.model_path=./RLinf-Pi0-CALVIN-ABC-D-SFT
 
    .. tab-item:: OpenPI π₀.₅
@@ -138,7 +138,7 @@ CALVIN 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env calvin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env calvin
 
       **2. 下载资源与模型**
 
@@ -173,7 +173,7 @@ CALVIN 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh calvin_d_d_ppo_openpi_pi05 \
+         rlinf train calvin_d_d_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-CALVIN-ABC-D-SFT
 
 独立评测请使用统一的 :doc:`Evaluation CLI <../../evaluations/reference/cli>`，通过配置回退机制复用相同后缀，例如 ``calvin_d_d_ppo_openpi_pi05``。

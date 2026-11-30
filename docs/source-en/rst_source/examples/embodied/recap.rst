@@ -66,7 +66,7 @@ Installation
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
 
 Download the Model
@@ -277,7 +277,7 @@ The training script automatically initializes the Ray cluster:
 
 .. code-block:: bash
 
-   bash examples/offline_rl/advantage_labeling/recap/run_value_sft.sh recap_value_model_sft
+   rlinf train recap_value_model_sft
 
 .. dropdown:: Advanced configuration (optional)
 
@@ -477,7 +477,7 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
 
 .. code-block:: bash
 
-   bash examples/offline_rl/policy_optimization/cfg_rl/run_cfg_rl.sh cfg_rl_openpi
+   rlinf train cfg_rl_openpi
 
 .. dropdown:: Advanced configuration (optional)
 

@@ -94,7 +94,7 @@ Franka ZED 与 Robotiq
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       赋予串口权限并在 NUC 上测试夹爪开合：
 
@@ -156,7 +156,7 @@ Franka ZED 与 Robotiq
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_collect_data_zed_robotiq
+         rlinf collect realworld_collect_data_zed_robotiq
 
       若复制了配置文件，将参数替换为新配置名即可。数据保存在 ``logs/<时间戳>-<配置名>/`` 下的 ``demo_buffer/`` 与 ``lerobot_dataset/``，后续训练时把该路径填到 ``algorithm.demo_buffer.load_path``。
 

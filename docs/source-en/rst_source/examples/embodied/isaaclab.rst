@@ -44,7 +44,7 @@ SFT then PPO-fine-tune a VLA on the IsaacLab Franka stack-cube task.
 
       1 node · 8 GPUs
 
-| **You'll do:** install → download Isaac Sim + an SFT model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download Isaac Sim + an SFT model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Isaac Sim · an SFT checkpoint (steps below).
 
 Tasks
@@ -94,7 +94,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model gr00t --env isaaclab && source .venv/bin/activate
+         rlinf install embodied --model gr00t --env isaaclab
 
       Download Isaac Sim 5.1.0 and initialize its shell environment:
 
@@ -126,7 +126,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh isaaclab_franka_stack_cube_ppo_gr00t
+         rlinf train isaaclab_franka_stack_cube_ppo_gr00t
 
       The default config separates env, rollout, and actor placement; tune ``cluster.component_placement``, ``rollout.pipeline_stage_num``, and ``actor.enable_offload`` for your GPU memory budget. For standalone evaluation, pass ``isaaclab_franka_stack_cube_ppo_gr00t`` to the unified :doc:`Evaluation CLI <../../evaluations/reference/cli>`.
 
@@ -140,7 +140,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env isaaclab && source .venv/bin/activate
+         rlinf install embodied --model openpi --env isaaclab
 
       Download Isaac Sim 5.1.0 and initialize its shell environment:
 
@@ -172,7 +172,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh isaaclab_franka_stack_cube_ppo_openpi_pi05
+         rlinf train isaaclab_franka_stack_cube_ppo_openpi_pi05
 
       The default config collocates ``actor,env,rollout: all``; tune ``cluster.component_placement``, ``rollout.pipeline_stage_num``, and ``actor.enable_offload`` for your GPU memory budget. For standalone evaluation, pass ``isaaclab_franka_stack_cube_ppo_openpi_pi05`` to the unified :doc:`Evaluation CLI <../../evaluations/reference/cli>`.
 

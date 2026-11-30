@@ -177,7 +177,7 @@ Launch the reference Search-R1 session server config (see :doc:`/rst_source/guid
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server \
+   rlinf train searchr1/train_qwen2.5_async_session_server \
      session_server.verify_assembly=true
 
 Confirm two checks before turning ``verify_assembly`` off for full training:

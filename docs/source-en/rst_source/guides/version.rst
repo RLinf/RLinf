@@ -47,8 +47,8 @@ engine; install twice with different ``--venv`` to get both:
 
 .. code-block:: bash
 
-   bash requirements/install.sh agentic --engine sglang
-   bash requirements/install.sh agentic --venv .venv-vllm --engine vllm
+   rlinf install agentic --engine sglang
+   rlinf install agentic --venv .venv-vllm --engine vllm
 
 The reason Docker image ships both, in ``reason`` (SGLang, activated by default)
 and ``reason-vllm``.
@@ -62,13 +62,13 @@ given as well:
 .. code-block:: bash
 
    # default: SGLang 0.5.12.post1 on torch 2.11
-   bash requirements/install.sh agentic
+   rlinf install agentic
 
    # the SGLang 0.4.x line, on torch 2.6
-   bash requirements/install.sh agentic --sglang 0.4.6.post5
+   rlinf install agentic --sglang 0.4.6.post5
 
    # vLLM 0.8.5, on torch 2.6
-   bash requirements/install.sh agentic --engine vllm --vllm 0.8.5
+   rlinf install agentic --engine vllm --vllm 0.8.5
 
 An unsupported version fails immediately and prints the builds that do exist,
 rather than resolving into a broken environment.

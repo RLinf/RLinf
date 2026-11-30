@@ -91,7 +91,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model evo1 --env libero && source .venv/bin/activate
+         rlinf install embodied --model evo1 --env libero
 
       **2. Download**
 
@@ -128,7 +128,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_evo1 actor.model.model_path=$PWD/Evo1_LIBERO
+         rlinf train libero_spatial_grpo_evo1 actor.model.model_path=$PWD/Evo1_LIBERO
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -143,13 +143,13 @@ Setup and Run
 
            .. code-block:: bash
 
-              bash examples/sft/run_vla_sft.sh libero_sft_evo1
+              rlinf train libero_sft_evo1
 
          - **Standalone evaluation**: evaluate a checkpoint with the standalone eval harness:
 
            .. code-block:: bash
 
-              bash evaluations/run_eval.sh libero libero_spatial_evo1_eval \
+              rlinf eval libero_spatial_evo1_eval \
                 rollout.model.model_path=$PWD/Evo1_LIBERO
 
          - **CUDA / Ascend graph capture**: when action-head kernel launch overhead bottlenecks rollout, enable graph capture for the deterministic rollout path and keep the rollout model resident so later calls reuse captured graphs (graphs capture lazily per input shape and dtype, and in-place weight updates stay visible to replay; offloading releases captured graphs):

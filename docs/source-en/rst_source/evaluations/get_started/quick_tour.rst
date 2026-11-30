@@ -6,7 +6,7 @@ Run an embodied evaluation with **OpenPI π₀.₅ on LIBERO Spatial** (``evalua
 Setup and Run
 -------------
 
-If ``.venv`` already holds another model/environment stack, pass ``--venv .venv-eval`` to ``install.sh`` and activate ``.venv-eval`` instead. For mainland China mirrors or Docker Hub images, see :doc:`../../start/installation`.
+If ``.venv`` already holds another model/environment stack, pass ``--venv .venv-eval`` to ``rlinf install`` and ``rlinf eval`` (or switch with ``rlinf use .venv-eval``). For ``rlinf-cli`` setup, mainland China mirrors, or Docker Hub images, see :doc:`../../start/installation`.
 
 .. tab-set::
 
@@ -17,7 +17,8 @@ If ``.venv`` already holds another model/environment stack, pass ``--venv .venv-
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env libero
 
       **2. Launch Evaluation** (auto-downloads `RLinf/RLinf-Pi05-LIBERO-SFT <https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT>`__ on first run; runtime ~5 minutes on a 24 GB+ GPU after install and download)
 
@@ -25,13 +26,13 @@ If ``.venv`` already holds another model/environment stack, pass ``--venv .venv-
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero_spatial_openpi_pi05_eval env.eval.total_num_envs=8
+         rlinf eval libero_spatial_openpi_pi05_eval env.eval.total_num_envs=8
 
       To evaluate the full 500-episode suite without exhausting host RAM (each LIBERO env uses ~2 GiB host RAM, so the default 500 parallel envs needs ~1 TiB RAM; see :doc:`../guides/libero`), run 128 parallel envs with auto-reset:
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero_spatial_openpi_pi05_eval \
+         rlinf eval libero_spatial_openpi_pi05_eval \
            env.eval.total_num_envs=128 \
            env.eval.max_steps_per_rollout_epoch=960
 
@@ -73,4 +74,4 @@ Evaluation prints a summary table to the terminal and appends the same table to 
       :link: ../reference/cli
       :link-type: doc
 
-      Explore ``run_eval.sh`` flags and override syntax.
+      Explore ``rlinf eval`` flags, benchmark options, and Hydra overrides.

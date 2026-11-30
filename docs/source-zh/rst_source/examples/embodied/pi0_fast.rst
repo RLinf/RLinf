@@ -89,7 +89,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -127,10 +127,10 @@
       .. code-block:: bash
 
          # 2 节点（16 卡）参考配置：
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_pi0_fast
+         rlinf train libero_10_grpo_pi0_fast
 
          # 单节点快速启动（覆盖 cluster.num_nodes=1）：
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_pi0_fast cluster.num_nodes=1
+         rlinf train libero_10_grpo_pi0_fast cluster.num_nodes=1
 
    .. tab-item:: Baseline 评测
       :sync: eval
@@ -142,7 +142,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         UV_TORCH_BACKEND=cu128 bash requirements/install.sh embodied \
+         UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
 
@@ -168,7 +168,7 @@
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_pi0_fast_eval
+         rlinf eval libero_10_pi0_fast_eval
 
 .. dropdown:: 策略语义与进阶选项
 

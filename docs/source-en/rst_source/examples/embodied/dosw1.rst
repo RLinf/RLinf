@@ -121,7 +121,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env dosw1 && source .venv/bin/activate
+         rlinf install embodied --env dosw1
 
       **2. Start AirBot services and calibrate target joints**
 
@@ -169,7 +169,7 @@ Setup and Run
 
          .. code-block:: bash
 
-            bash examples/embodiment/collect_data.sh dosw1_collect_data
+            rlinf collect dosw1_collect_data
 
          Position the follower arms via the leader arms, press ``s`` to start, teleoperate grasp and lift, then press ``d`` to save or ``r`` to discard. The script exits after ``runner.num_data_episodes`` (default ``20``) and writes ``<log_path>/demo_buffer/`` (and raw episodes in ``<log_path>/pickle_episode/``). Point RLPD training at the saved buffer:
 
@@ -188,7 +188,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env dosw1 && source .venv/bin/activate
+         rlinf install embodied --env dosw1
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 
       **2. Start the Ray head**
@@ -294,10 +294,10 @@ Setup and Run
              runner.max_epochs=1
 
          # Synchronous real-world training
-         bash examples/embodiment/run_realworld.sh dosw1_pick_sac_flow
+         rlinf train dosw1_pick_sac_flow
 
          # Asynchronous real-world training
-         bash examples/embodiment/run_realworld_async.sh dosw1_pick_sac_flow_async
+         rlinf train dosw1_pick_sac_flow_async
 
 Results and Troubleshooting
 ---------------------------

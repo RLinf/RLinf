@@ -44,7 +44,7 @@ environment:
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+   rlinf install embodied --model openpi --env libero
 
 Clone APXinf-robo recursively, then install the ApxInf CUDA binding, the ApxInf
 Python frontend, and the APXinf-robo wrapper into that active environment:
@@ -99,7 +99,7 @@ Return to the RLinf repository root and launch the provided LIBERO-10 config:
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_10_apxinf_pi05_eval
+   rlinf eval libero_10_apxinf_pi05_eval
 
 The default config uses 10 parallel environments and 10 rollout epochs. It
 evaluates 10 reset states for each of the 10 LIBERO-10 tasks, for 100

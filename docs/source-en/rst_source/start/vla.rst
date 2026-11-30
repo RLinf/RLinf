@@ -13,58 +13,64 @@ Setup and Run
 
       Runs PPO training on `ManiSkill3 <https://github.com/haosulab/ManiSkill>`__'s built-in ``PickCube-v1`` task (~4 GB VRAM on 1 GPU, no extra checkpoint or dataset downloads).
 
-      1. Clone RLinf and set up the ManiSkill3 virtual environment:
+      1. Clone RLinf, install the ``rlinf`` CLI, and set up the ManiSkill3 virtual environment:
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env maniskill_libero
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env maniskill_libero
 
-      2. Launch training:
+      2. Launch training (``rlinf`` automatically detects ``.venv`` and loads its environment):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
+         rlinf train maniskill_ppo_mlp
 
    .. tab-item:: Agent & LLM (GRPO)
       :sync: agentic
 
       Runs single-GPU GRPO math reasoning training on ``DeepSeek-R1-Distill-Qwen-1.5B`` with SGLang and Megatron (config ``examples/reasoning/config/math/qwen2.5-1.5b-single-gpu.yaml``).
 
-      1. Clone RLinf and set up the Agent & LLM virtual environment:
+      1. Clone RLinf, install the ``rlinf`` CLI, and set up the Agent & LLM virtual environment:
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic --engine sglang
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang
 
       2. Download the model and dataset, then launch training:
 
       .. code-block:: bash
 
+         source .venv/bin/activate   # only needed before your shell hook reloads
          hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir ./DeepSeek-R1-Distill-Qwen-1.5B
          hf download --repo-type dataset inclusionAI/AReaL-boba-Data --local-dir ./AReaL-boba-Data
-         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-single-gpu \
+         rlinf train qwen2.5-1.5b-single-gpu \
            rollout.model.model_path=./DeepSeek-R1-Distill-Qwen-1.5B \
            actor.tokenizer.tokenizer_model=./DeepSeek-R1-Distill-Qwen-1.5B \
            data.train_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]' \
            data.val_data_paths='["./AReaL-boba-Data/AReaL-boba-106k.jsonl"]'
 
-Need prebuilt Docker images, mainland China mirrors (``--use-mirror`` / ``HF_ENDPOINT``), other model or simulator stacks, or multi-GPU hardware specs? See :doc:`Installation & Hardware <installation>`. Each config name matches a YAML file in ``examples/embodiment/config/`` or ``examples/reasoning/config/math/`` — see :doc:`../reference/configuration` for all config directories.
+Need prebuilt Docker images, mainland China mirrors (``--use-mirror`` / ``HF_ENDPOINT``), other model or simulator stacks, or multi-GPU hardware specs? See :doc:`Installation & Hardware <installation>`. Run ``rlinf list`` to discover recipes, ``rlinf show <recipe>`` to inspect a config, and see :doc:`../reference/cli` and :doc:`../reference/configuration` for full CLI and YAML references.
 
 .. dropdown:: Common Overrides and Operations (Optional)
 
    .. code-block:: bash
 
+      # Check Python, GPUs, rendering libraries, Ray, and Hugging Face
+      rlinf doctor
+
+      # Validate a recipe and Hydra overrides without starting Ray
+      rlinf train maniskill_ppo_mlp --check
+
       # Resume from a saved checkpoint directory
-      bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+      rlinf train maniskill_ppo_mlp \
         runner.resume_dir=./logs/<run>/checkpoints/global_step_50
 
       # Pin a run to GPU 0
-      bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
-        cluster.component_placement.actor,rollout,env=0
+      rlinf train maniskill_ppo_mlp --placement 0
 
       # Clear a stale local Ray session (check `ray status` first on shared hosts)
       ray stop

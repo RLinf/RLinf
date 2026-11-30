@@ -119,7 +119,7 @@ Prerequisites:
 
    .. code-block:: bash
 
-      bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+      rlinf install embodied --model openvla-oft --env maniskill_libero
 
 2. Download the checkpoints (set ``HF_ENDPOINT=https://hf-mirror.com`` in mainland China):
 
@@ -138,7 +138,7 @@ Prerequisites:
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh maniskill_libero_grpo_openvlaoft
+      rlinf train maniskill_libero_grpo_openvlaoft
 
 5. Verify both environments in the terminal table or TensorBoard (under ``logs/<timestamp>-maniskill_libero_grpo_openvlaoft/``): look for ``env/libero_10/success_once`` (starting around 0.2) and ``env/maniskill/success_once`` (starting around 0.09) alongside the pooled ``env/success_once``. Eval and rollout metrics use the same ``<group>/<name>/<metric>`` naming, and videos save to ``<video_base_dir>/seed_<n>/<name>/``. To check per-env step latency, set ``runner.per_worker_log: True`` and read ``time/env/interact``.
 

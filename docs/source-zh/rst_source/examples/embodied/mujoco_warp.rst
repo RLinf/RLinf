@@ -120,7 +120,7 @@ humanoid 的观测是任务表中的 45 维 ``qpos`` 与 ``qvel``\ 。乘 ``rewa
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env mujoco_warp && source .venv/bin/activate
+         rlinf install embodied --env mujoco_warp
 
       安装脚本固定 ``mujoco-warp==3.17.0`` 和 ``warp-lang==1.16.0``。该组合已经过 CUDA 12 驱动验证，也避免无驱动的 Docker 构建解析到仅支持 CUDA 13 的 Warp wheel。
 
@@ -143,13 +143,13 @@ humanoid 的观测是任务表中的 45 维 ``qpos`` 与 ``qvel``\ 。乘 ``rewa
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh mujoco_warp_ppo_mlp
+         rlinf train mujoco_warp_ppo_mlp
 
       训练其他任务时，同时覆盖两个 env 的任务名和 actor 维度（其他任务的维度见上方任务表）：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh mujoco_warp_ppo_mlp \
+         rlinf train mujoco_warp_ppo_mlp \
              env.train.task_name=humanoid env.eval.task_name=humanoid \
              actor.model.obs_dim=45 actor.model.action_dim=17
 
@@ -181,7 +181,7 @@ humanoid 的观测是任务表中的 45 维 ``qpos`` 与 ``qvel``\ 。乘 ``rewa
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh mujoco_warp_ppo_mlp \
+   rlinf train mujoco_warp_ppo_mlp \
        env.eval.video_cfg.save_video=true
 
 评估视频保存在运行日志目录下的 ``video/eval`` 目录中。物理仿真仍由 MJWarp 执行。环境把每个 world 的 ``qpos``\ 、``qvel`` 和 ``ctrl`` 复制到原生 MuJoCo 并渲染 RGB 帧，录像 wrapper 再把这些帧写成 MP4。录像会增加设备到主机的同步和逐 world 渲染开销，因此测试吞吐量时应保持关闭。可通过 ``render_width`` 和 ``render_height`` 调整单个 world 的分辨率，通过 ``video_cfg.fps`` 覆盖默认控制频率。

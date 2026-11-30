@@ -95,7 +95,7 @@ Installation
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
 RLT uses ``model_type: openpi`` in the configs below. The install target is still ``openpi`` because the vendored PyTorch model shares the OpenPI runtime and the RLT Stage 1 dataloader keeps using the OpenPI data pipeline for ManiSkill and real-world compatibility.
 
@@ -321,7 +321,7 @@ Then launch collection:
 
 .. code-block:: bash
 
-   bash examples/embodiment/collect_data.sh realworld_collect_data
+   rlinf collect realworld_collect_data
 
 The LeRobot shard is ``logs/<timestamp>/lerobot_dataset/rank_0/id_0/``,
 which directly contains ``data/`` and ``meta/``. After collection, place that
@@ -360,7 +360,7 @@ Launch SFT:
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh realworld_rlt_stage1_sft_openpi_pi05
+   rlinf train realworld_rlt_stage1_sft_openpi_pi05
 
 The saved checkpoint directory should look like:
 
@@ -392,7 +392,7 @@ Set the Stage 1 checkpoint path, robot IP, and target pose in ``examples/embodim
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_rlt_stage2_ac_mlp
+   rlinf train --async realworld_rlt_stage2_ac_mlp
 
 The default keyboard module implements the key phase switch used by RLT: press ``b`` to enter the Stage 2 actor-controlled phase. Other behavior can be customized in the real-robot policy-switch wrapper.
 
@@ -417,7 +417,7 @@ policy to the Stage 2 actor. Pico A/B/X/Y stay gripper buttons.
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_dual_franka_rlt_stage2_ac_mlp
+   rlinf train --async realworld_dual_franka_rlt_stage2_ac_mlp
 
 Run the ManiSkill Joint Example
 -------------------------------
@@ -512,7 +512,7 @@ Launch training:
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh maniskill_rlt_stage1_sft_openpi_pi05
+   rlinf train maniskill_rlt_stage1_sft_openpi_pi05
 
 The saved FSDP checkpoint usually looks like:
 
@@ -539,13 +539,13 @@ Launch training:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_rlt_stage2_ac_mlp
+   rlinf train maniskill_rlt_stage2_ac_mlp
 
 To run the TD3-MLP variant, apply the same Stage 1 checkpoint settings to ``maniskill_rlt_stage2_td3_mlp.yaml`` and launch:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_rlt_stage2_td3_mlp
+   rlinf train maniskill_rlt_stage2_td3_mlp
 
 This variant is configured for ManiSkill simulation. It keeps the frozen Stage 1 features and transition replay path, while replacing the Stage 2 policy and update objective with a direct TD3 actor and twin-Q critic.
 

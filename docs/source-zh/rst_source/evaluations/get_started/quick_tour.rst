@@ -6,7 +6,7 @@
 安装与运行
 ----------
 
-如果 ``.venv`` 里已经安装了其他模型或环境，在 ``install.sh`` 末尾加 ``--venv .venv-eval`` 并激活 ``.venv-eval``，避免覆盖原有环境。国内镜像加速与 Docker Hub 预构建镜像见 :doc:`../../start/installation`。
+如果 ``.venv`` 里已经安装了其他模型或环境，在 ``rlinf install`` 与 ``rlinf eval`` 中传入 ``--venv .venv-eval``\ （或用 ``rlinf use .venv-eval`` 切换），避免覆盖原有环境。``rlinf-cli`` 安装、国内镜像加速与 Docker Hub 预构建镜像见 :doc:`../../start/installation`。
 
 .. tab-set::
 
@@ -17,7 +17,8 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env libero
 
       **2. 启动评测**\ （首次运行自动缓存下载 `RLinf/RLinf-Pi05-LIBERO-SFT <https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT>`__，环境与权重就绪后在 24 GB+ 单卡上约 5 分钟完成）
 
@@ -25,13 +26,13 @@
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero_spatial_openpi_pi05_eval env.eval.total_num_envs=8
+         rlinf eval libero_spatial_openpi_pi05_eval env.eval.total_num_envs=8
 
       如需评测完整 500 条轨迹套件，使用 128 并行环境配合自动重置，避免耗尽主机内存（单个 LIBERO 环境约占 2 GiB 主机内存，默认 500 并行约需 1 TiB，详见 :doc:`../guides/libero`）：
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero_spatial_openpi_pi05_eval \
+         rlinf eval libero_spatial_openpi_pi05_eval \
            env.eval.total_num_envs=128 \
            env.eval.max_steps_per_rollout_epoch=960
 
@@ -73,4 +74,4 @@
       :link: ../reference/cli
       :link-type: doc
 
-      查看 ``run_eval.sh`` 全部命令行参数与用法。
+      查看 ``rlinf eval`` 全部命令行参数、benchmark 选项与 Hydra 覆盖用法。

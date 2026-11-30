@@ -102,7 +102,7 @@ OpenSora 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env opensora && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env opensora
 
       **2. 下载资源与模型**
 
@@ -126,11 +126,11 @@ OpenSora 强化学习
            train:
              opensora_wm_hf_ckpt_path: ./RLinf-OpenSora-LIBERO-Spatial
 
-      使用 ``run_embodiment.sh`` 启动训练：
+      使用 ``rlinf train`` 启动训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh opensora_libero_spatial_grpo_openvlaoft
+         rlinf train opensora_libero_spatial_grpo_openvlaoft
 
    .. tab-item:: LIBERO-Object
       :sync: object
@@ -140,7 +140,7 @@ OpenSora 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env opensora && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env opensora
 
       **2. 下载资源与模型**
 
@@ -165,11 +165,11 @@ OpenSora 强化学习
            train:
              opensora_wm_hf_ckpt_path: ./RLinf-OpenSora-LIBERO-Object
 
-      使用 ``run_embodiment.sh`` 启动训练：
+      使用 ``rlinf train`` 启动训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh opensora_libero_spatial_grpo_openvlaoft
+         rlinf train opensora_libero_spatial_grpo_openvlaoft
 
 .. dropdown:: 其他 LIBERO VLA SFT 检查点（Goal / Long）
 

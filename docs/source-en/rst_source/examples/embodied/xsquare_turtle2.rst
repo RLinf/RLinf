@@ -108,7 +108,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env xsquare_turtle2 && source .venv/bin/activate
+         rlinf install embodied --env xsquare_turtle2
 
       **2. Record the target end-effector pose**
 
@@ -132,7 +132,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env xsquare_turtle2 && source .venv/bin/activate
+         rlinf install embodied --env xsquare_turtle2
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 
       **2. Start the Ray head**
@@ -217,10 +217,10 @@ Setup and Run
       .. code-block:: bash
 
          # Pipeline check without hardware motion
-         bash examples/embodiment/run_realworld_async.sh realworld_dummy_turtle2_sac_cnn
+         rlinf train --async realworld_dummy_turtle2_sac_cnn
 
          # Real-world training
-         bash examples/embodiment/run_realworld_async.sh realworld_button_turtle2_sac_cnn
+         rlinf train --async realworld_button_turtle2_sac_cnn
 
 Results and Troubleshooting
 ---------------------------

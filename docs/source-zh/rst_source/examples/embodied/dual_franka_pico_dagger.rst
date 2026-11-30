@@ -144,14 +144,14 @@
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          export LIBFRANKA_VERSION=0.19.0
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       **训练与 Rollout 节点**\ （在线 DAgger GPU 节点）：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         rlinf install embodied --model openpi --env franka
 
       **启动 PICO 数据流并在 env 节点验流**\ （确认数据正常后再启用机械臂）：
 
@@ -176,7 +176,7 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_dual_franka_collect_data_pico
+         rlinf collect realworld_dual_franka_collect_data_pico
 
       **采集操作步骤：**
 
@@ -206,7 +206,7 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_dual_franka_dagger_openpi
+         rlinf train --async realworld_dual_franka_dagger_openpi
 
       **运行期按键与接管：**
 

@@ -32,7 +32,7 @@ RoboTwin is a bimanual manipulation simulation platform covering tabletop tasks 
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
 .. tab-set::
 
@@ -43,7 +43,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. Download Model**
@@ -58,7 +58,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
          export ROBOT_PLATFORM=ALOHA
-         bash evaluations/run_eval.sh robotwin robotwin_place_empty_cup_openvlaoft_eval \
+         rlinf eval robotwin_place_empty_cup_openvlaoft_eval \
            rollout.model.model_path=./RLinf-OpenVLAOFT-RoboTwin-SFT-place_empty_cup \
            env.eval.assets_path="${ROBOTWIN_PATH}"
 
@@ -69,7 +69,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. Download Model**
@@ -83,7 +83,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_pi05_eval \
+         rlinf eval robotwin_adjust_bottle_openpi_pi05_eval \
            rollout.model.model_path=./RLinf-Pi05-RoboTwin-SFT-adjust_bottle \
            env.eval.assets_path="${ROBOTWIN_PATH}"
 
@@ -94,7 +94,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. Download Model**
@@ -108,7 +108,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
+         rlinf eval robotwin_adjust_bottle_openpi_eval \
            rollout.model.model_path=./RLinf-Pi0-RoboTwin-SFT-adjust_bottle \
            env.eval.assets_path="${ROBOTWIN_PATH}"
 
@@ -119,7 +119,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvla --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model lingbotvla --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. Download Weights and Qwen2.5-VL Backbone**
@@ -138,7 +138,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
          export LINGBOT_VLA_PATH="$(python -c "import lingbotvla, os; print(os.path.dirname(lingbotvla.__path__[0]))")"
-         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvla_eval \
+         rlinf eval robotwin_click_bell_lingbotvla_eval \
            rollout.model.model_path=./lingbot-vla-4b-posttrain-robotwin \
            rollout.model.tokenizer_path=./Qwen2.5-VL-3B-Instruct \
            rollout.model.lingbotvla.config_path=./lingbot-vla-4b \
@@ -153,7 +153,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model lingbotvlav2 --env robotwin
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
 
       **2. Download Checkpoint and Qwen3-VL Backbone**
@@ -169,7 +169,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
          export ROBOTWIN_ASSETS_PATH="${ROBOTWIN_PATH}"
-         bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+         rlinf eval robotwin_click_bell_lingbotvlav2_eval \
            rollout.model.model_path=./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt \
            rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
            rollout.model.lingbotvlav2.training_config_path=./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml \
@@ -182,7 +182,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
    **Memory & full-seed coverage:** Default configs run ``total_num_envs: 128`` with ``use_fixed_reset_state_ids: True``, which evaluates ~128 of 150–320 task seeds. On memory-constrained hosts, lower ``env.eval.total_num_envs`` (or enable ``env.enable_offload: True`` and ``rollout.enable_offload: True``), and to cover all seeds set ``use_fixed_reset_state_ids: False`` with ``auto_reset: True`` and a larger ``max_steps_per_rollout_epoch`` (see :ref:`Evaluation Configuration <robotwin-eval-config>`).
 
-On AMD ROCm, install with ``--platform amd`` and set ``planner_backend: mplib`` in the task config (see :ref:`Run on Different Hardware Backends <robotwin-hardware>`). ``run_eval.sh`` adds ``ROBOTWIN_PATH`` to ``PYTHONPATH``, and ``env.eval.assets_path`` points to the parent folder of ``assets/``. RLinf uses a ``0.01 m`` camera near plane so SAPIEN 3.0.1 keeps gripper fingers visible in wrist views (override ``env.eval.camera_near`` or set ``null`` for RoboTwin's default ``0.1 m``).
+On AMD ROCm, install with ``--platform amd`` and set ``planner_backend: mplib`` in the task config (see :ref:`Run on Different Hardware Backends <robotwin-hardware>`). ``rlinf eval`` adds ``ROBOTWIN_PATH`` to ``PYTHONPATH``, and ``env.eval.assets_path`` points to the parent folder of ``assets/``. RLinf uses a ``0.01 m`` camera near plane so SAPIEN 3.0.1 keeps gripper fingers visible in wrist views (override ``env.eval.camera_near`` or set ``null`` for RoboTwin's default ``0.1 m``).
 
 .. dropdown:: Example Configs
 
@@ -217,7 +217,7 @@ On AMD ROCm, install with ``--platform amd`` and set ``planner_backend: mplib`` 
         - ``click_bell``
         - LingbotVLA 2.0
 
-   If ``evaluations/robotwin/<config>.yaml`` does not exist, ``run_eval.sh`` falls back to ``examples/embodiment/config/`` only for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). The bundled ``eval_seeds.json`` covers **22 tasks**; to evaluate a training-only config, adapt it per :doc:`../reference/configuration`.
+   If ``evaluations/robotwin/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` only for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). The bundled ``eval_seeds.json`` covers **22 tasks**; to evaluate a training-only config, adapt it per :doc:`../reference/configuration`.
 
 .. _robotwin-eval-config:
 
@@ -303,12 +303,12 @@ On AMD ROCm, install with ``--platform amd`` and set ``planner_backend: mplib`` 
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
+      rlinf eval robotwin_adjust_bottle_openpi_eval \
         env.eval.total_num_envs=64 \
         rollout.model.model_path=./RLinf-Pi0-RoboTwin-SFT-adjust_bottle \
         env.eval.assets_path="${ROBOTWIN_PATH}"
 
-      bash evaluations/run_eval.sh robotwin robotwin_place_empty_cup_openvlaoft_eval \
+      rlinf eval robotwin_place_empty_cup_openvlaoft_eval \
         rollout.model.model_path=./RLinf-OpenVLAOFT-RoboTwin-SFT-place_empty_cup \
         runner.ckpt_path=./logs/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt \
         env.eval.assets_path="${ROBOTWIN_PATH}"
@@ -337,4 +337,4 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - Incomplete seed coverage
      - Default 128 envs with ``use_fixed_reset_state_ids: True`` covers only a subset of seeds; see :ref:`Evaluation Configuration <robotwin-eval-config>`.
    * - EGL rendering errors
-     - ``run_eval.sh`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
+     - ``rlinf eval`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.

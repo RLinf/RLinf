@@ -85,7 +85,7 @@ LeKiwi 移动底盘
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env lekiwi --install-rlinf --no-root && source .venv/bin/activate
+         rlinf install embodied --env lekiwi --install-rlinf --no-root
 
       **2. 查找串口并为轮电机编号**
 

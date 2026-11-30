@@ -158,7 +158,7 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
    .. tab-item:: 外部仓库注册（Out-of-Tree）
@@ -176,5 +176,5 @@
       .. code-block:: bash
 
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
+         rlinf train maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg

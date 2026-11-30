@@ -42,7 +42,7 @@ MetaWorld 强化学习
 
       1 节点 · 8 张 GPU
 
-| **你将完成：** 安装依赖 → 下载 SFT 模型 → 运行 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装依赖 → 下载 SFT 模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · SFT 检查点（见下文步骤）。
 
 任务
@@ -93,7 +93,7 @@ MetaWorld 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env metaworld && source .venv/bin/activate
+         rlinf install embodied --model openpi --env metaworld
 
       **2. 下载资源与模型**
 
@@ -125,7 +125,7 @@ MetaWorld 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh metaworld_50_ppo_openpi \
+         rlinf train metaworld_50_ppo_openpi \
            actor.model.model_path=./RLinf-Pi0-MetaWorld-SFT
 
    .. tab-item:: OpenPI π₀.₅
@@ -136,7 +136,7 @@ MetaWorld 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env metaworld && source .venv/bin/activate
+         rlinf install embodied --model openpi --env metaworld
 
       **2. 下载资源与模型**
 
@@ -165,7 +165,7 @@ MetaWorld 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh metaworld_50_ppo_openpi_pi05 \
+         rlinf train metaworld_50_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-MetaWorld-SFT
 
    .. tab-item:: OpenVLA-OFT
@@ -176,7 +176,7 @@ MetaWorld 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env metaworld && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env metaworld
 
       **2. 下载资源与模型**
 
@@ -205,7 +205,7 @@ MetaWorld 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh metaworld_50_grpo_openvlaoft \
+         rlinf train metaworld_50_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-MetaWorld-SFT
 
 .. admonition:: 进一步配置

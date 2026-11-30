@@ -45,7 +45,7 @@ RL-finetune a VLA on ManiSkill3; OpenVLA and OpenVLA-OFT exceed 90% success on p
 
       NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA (model-dependent)
 
-| **You'll do:** install deps → download assets + base model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install deps → download assets + base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the ManiSkill assets and a base checkpoint (steps below).
 
 Tasks
@@ -108,7 +108,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openvla --env maniskill_libero
 
       **2. Download**
 
@@ -134,11 +134,11 @@ Setup and Run
          * - GRPO
            - ``maniskill_grpo_openvla.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvla \
+         rlinf train maniskill_ppo_openvla \
            actor.model.model_path=./openvla-7b-rlvla-warmup
 
       .. dropdown:: Advanced configuration (optional)
@@ -171,7 +171,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env maniskill_libero
 
       **2. Download**
 
@@ -198,11 +198,11 @@ Setup and Run
          * - GRPO
            - ``maniskill_grpo_openvlaoft.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` and ``actor.model.lora_path`` on the command line (rollout inherits ``model_path`` automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` and ``actor.model.lora_path`` on the command line (rollout inherits ``model_path`` automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openvlaoft \
+         rlinf train maniskill_ppo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Main \
            actor.model.lora_path=./RLinf-OpenVLAOFT-ManiSkill-Base-Lora
 

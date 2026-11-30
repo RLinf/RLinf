@@ -35,7 +35,7 @@ rStar2 强化学习
 安装与运行
 ----------
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+中国大陆用户在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
 
 .. tab-set::
 
@@ -48,7 +48,7 @@ rStar2 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
          uv pip install math-verify sympy pylatexenc
          sudo apt-get update -y && sudo apt-get install redis -y
          git clone https://github.com/0xWJ/code-judge examples/agent/rstar2/code-judge
@@ -82,7 +82,7 @@ rStar2 强化学习
 
       .. code-block:: bash
 
-         bash examples/agent/rstar2/run_rstar2.sh rstar2-qwen2.5-7b-megatron \
+         rlinf train rstar2/rstar2-qwen2.5-7b-megatron \
            rollout.model.model_path=./Qwen2.5-7B-Instruct \
            data.train_data_paths='["./dapo/train.jsonl"]'
 

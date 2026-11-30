@@ -90,7 +90,7 @@ RoboVerse 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env roboverse && source .venv/bin/activate
+         rlinf install embodied --model openpi --env roboverse
 
       **2. 下载资源与模型**
 
@@ -121,7 +121,7 @@ RoboVerse 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh roboverse_ppo_openpi_pi05
+         rlinf train roboverse_ppo_openpi_pi05
 
 独立评测请使用统一的 :doc:`Evaluation CLI <../../evaluations/reference/cli>`，通过配置回退机制复用相同后缀 ``roboverse_ppo_openpi_pi05``。
 

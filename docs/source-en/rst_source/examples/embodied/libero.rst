@@ -51,7 +51,7 @@ RL-finetune a VLA on the LIBERO suites; OpenVLA-OFT + GRPO reaches ~98–99% suc
 
       NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA
 
-| **You'll do:** install deps → download the base model → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install deps → download the base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a downloaded base checkpoint (steps below).
 
 Tasks
@@ -131,7 +131,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env maniskill_libero
 
       **2. Download**
 
@@ -158,11 +158,11 @@ Setup and Run
          * - LIBERO-130
            - ``libero_130_grpo_openvlaoft.yaml``
 
-      Launch training with ``run_embodiment.sh``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
+      Launch training with ``rlinf train``, passing ``actor.model.model_path`` on the command line (rollout inherits it automatically):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Pro
@@ -192,7 +192,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env liberopro && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env liberopro
 
       **2. Download**
 
@@ -204,12 +204,12 @@ Setup and Run
 
       **3. Launch**
 
-      LIBERO-Pro reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=pro``. Launch training with ``run_embodiment.sh`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
+      LIBERO-Pro reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=pro``. Launch training with ``rlinf train`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
 
       .. code-block:: bash
 
          export LIBERO_TYPE=pro
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Plus
@@ -243,7 +243,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env liberoplus && source .venv/bin/activate
+         rlinf install embodied --model openvla-oft --env liberoplus
 
       **2. Download**
 
@@ -258,12 +258,12 @@ Setup and Run
 
       **3. Launch**
 
-      LIBERO-Plus reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=plus``. Launch training with ``run_embodiment.sh`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
+      LIBERO-Plus reuses the standard LIBERO configs and selects the suite via ``LIBERO_TYPE=plus``. Launch training with ``rlinf train`` (for standalone evaluation such as ``libero_10_openvlaoft_eval``, see :doc:`LIBERO evaluation guide <../../evaluations/guides/libero>`):
 
       .. code-block:: bash
 
          export LIBERO_TYPE=plus
-         bash examples/embodiment/run_embodiment.sh libero_10_grpo_openvlaoft \
+         rlinf train libero_10_grpo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-LIBERO-130-Base-Lora
 
    .. tab-item:: LIBERO-Mem
@@ -280,7 +280,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env libero
          git clone https://github.com/libero-mem/libero-mem.git ../LIBERO-Mem
          git -C ../LIBERO-Mem checkout 0eee0defa4024e51511b6e15a79f30e9620209de
          uv pip uninstall rlinf-libero
@@ -319,7 +319,7 @@ Setup and Run
       .. code-block:: bash
 
          export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
-         bash evaluations/run_eval.sh libero libero_mem_openpi_pi05_eval
+         rlinf eval libero_mem_openpi_pi05_eval
 
       .. dropdown:: Observation history and success metrics
 

@@ -77,7 +77,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env dexjoco && source .venv/bin/activate
+         rlinf install embodied --env dexjoco
 
       **2. Download & Export Data**
 
@@ -99,7 +99,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh dexjoco_sft_cnn \
+         rlinf train dexjoco_sft_cnn \
            data.train_data_paths="$(pwd)/data/dexjoco/dexjoco_cnn_datasets/water_plant" \
            actor.model.model_path="$(pwd)/data/RLinf-ResNet10-pretrained" \
            actor.model.action_norm_stats="$(pwd)/data/dexjoco/dexjoco_cnn_datasets/water_plant/meta.json"
@@ -111,7 +111,7 @@ Setup and Run
       .. code-block:: bash
 
          SFT_CKPT=$(ls -d "$(pwd)"/logs/*-dexjoco_sft_cnn/dexjoco_sft_cnn_nll/checkpoints/global_step_8000/actor/model_state_dict/full_weights.pt | tail -n 1)
-         bash examples/embodiment/run_embodiment.sh dexjoco_ppo_cnn \
+         rlinf train dexjoco_ppo_cnn \
            runner.ckpt_path="$SFT_CKPT" \
            actor.model.model_path="$(pwd)/data/RLinf-ResNet10-pretrained" \
            rollout.model.model_path="$(pwd)/data/RLinf-ResNet10-pretrained" \
@@ -124,7 +124,7 @@ Setup and Run
          .. code-block:: bash
 
             CKPT=$(ls -d "$(pwd)"/logs/*-dexjoco_ppo_cnn/dexjoco_ppo_cnn_nll/checkpoints/global_step_200/actor/model_state_dict/full_weights.pt | tail -n 1)
-            bash evaluations/run_eval.sh dexjoco dexjoco_cnn_eval \
+            rlinf eval dexjoco_cnn_eval \
               runner.ckpt_path="$CKPT" \
               rollout.model.model_path="$(pwd)/data/RLinf-ResNet10-pretrained" \
               rollout.model.action_norm_stats="$(pwd)/data/dexjoco/dexjoco_cnn_datasets/water_plant/meta.json" \
@@ -142,7 +142,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env dexjoco && source .venv/bin/activate
+         rlinf install embodied --model openpi --env dexjoco
 
       **2. Download & Convert Base Weights**
 
@@ -170,7 +170,7 @@ Setup and Run
       .. code-block:: bash
 
          # 2-node reproduction (16 GPUs); append cluster.num_nodes=1 for single-node (8 GPUs)
-         bash examples/sft/run_vla_sft.sh dexjoco_sft_openpi_pi05 \
+         rlinf train dexjoco_sft_openpi_pi05 \
            data.train_data_paths="$(pwd)/data/dexjoco/dexjoco_lerobot_datasets/water_plant" \
            actor.model.model_path="$(pwd)/data/pi05_base_openpi" \
            actor.model.openpi_data.norm_stats_path="$(pwd)/data/dexjoco/dexjoco_lerobot_datasets/water_plant/norm_stats.json"
@@ -182,7 +182,7 @@ Setup and Run
       .. code-block:: bash
 
          SFT_CKPT=$(ls -d "$(pwd)"/logs/*-dexjoco_sft_openpi_pi05/dexjoco_sft_openpi_pi05/checkpoints/global_step_5000 | tail -n 1)
-         bash examples/embodiment/run_embodiment.sh dexjoco_ppo_openpi_pi05 \
+         rlinf train dexjoco_ppo_openpi_pi05 \
            actor.model.model_path="$SFT_CKPT" \
            rollout.model.model_path="$SFT_CKPT" \
            actor.model.openpi_data.norm_stats_path="$(pwd)/data/dexjoco/dexjoco_lerobot_datasets/water_plant/norm_stats.json"
@@ -194,7 +194,7 @@ Setup and Run
          .. code-block:: bash
 
             CKPT=$(ls -d "$(pwd)"/logs/*-dexjoco_ppo_openpi_pi05/dexjoco_ppo_openpi_pi05/checkpoints/global_step_150 | tail -n 1)
-            bash evaluations/run_eval.sh dexjoco dexjoco_openpi_pi05_eval \
+            rlinf eval dexjoco_openpi_pi05_eval \
               rollout.model.model_path="$CKPT" \
               rollout.model.openpi_data.norm_stats_path="$(pwd)/data/dexjoco/dexjoco_lerobot_datasets/water_plant/norm_stats.json" \
               runner.logger.experiment_name=dexjoco_pi05_ppo150_eval

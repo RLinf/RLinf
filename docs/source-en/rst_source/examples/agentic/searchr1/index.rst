@@ -40,7 +40,7 @@ Overview
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__. Start the local retriever (Tab 1) before launching any training or evaluation run.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__. Start the local retriever (Tab 1) before launching any training or evaluation run.
 
 .. tab-set::
 
@@ -90,7 +90,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. Download**
 
@@ -107,7 +107,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/agent/searchr1/run_train.sh train_qwen2.5 \
+         rlinf train searchr1/train_qwen2.5 \
            rollout.model.model_path=./Qwen2.5-3B-Instruct \
            'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
 
@@ -119,9 +119,9 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
          .. code-block:: bash
 
-            bash examples/agent/searchr1/run_train.sh train_qwen2.5_ppo \
+            rlinf train searchr1/train_qwen2.5_ppo \
               rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
-            bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp \
+            rlinf train searchr1/train_qwen2.5_fsdp \
               rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
 
          **Export checkpoints to Hugging Face and evaluate** (uses ``examples/agent/searchr1/config/eval_qwen2.5.yaml``):
@@ -141,7 +141,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
               convertor.ckpt_path=/path/to/checkpoints/global_step_xxx/actor/model_state_dict/full_weights.pt \
               convertor.save_path=/path/to/hf_model
             # Standalone evaluation
-            bash examples/agent/searchr1/run_eval.sh eval_qwen2.5 \
+            rlinf eval searchr1/eval_qwen2.5 \
               rollout.model.model_path=/path/to/hf_model 'data.val_data_paths=["./Search-R1-Data/eval.jsonl"]'
 
    .. tab-item:: 3. GLM-4.7-Flash
@@ -154,7 +154,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh agentic && source .venv/bin/activate
+         rlinf install agentic
 
       **2. Download**
 
@@ -169,7 +169,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/agent/searchr1/run_train.sh train_glm4.7_flash \
+         rlinf train searchr1/train_glm4.7_flash \
            rollout.model.model_path=./GLM-4.7-Flash \
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000
@@ -180,7 +180,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
          .. code-block:: bash
 
-            bash examples/agent/searchr1/run_train.sh train_glm4.7_flash_2node_server \
+            rlinf train searchr1/train_glm4.7_flash_2node_server \
               rollout.model.model_path=./GLM-4.7-Flash \
               'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
               tools.search.server_addr=localhost:8000
@@ -202,7 +202,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         bash examples/agent/searchr1/run_train.sh train_glm4.7_flash_2node_async \
+         rlinf train searchr1/train_glm4.7_flash_2node_async \
            rollout.model.model_path=./GLM-4.7-Flash \
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000

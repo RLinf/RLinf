@@ -98,7 +98,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka
 
       **2. Teleoperation and target pose setup**
 
@@ -122,11 +122,11 @@ Setup and Run
       .. code-block:: bash
 
          # Expert demos
-         bash examples/embodiment/collect_data.sh realworld_collect_dexhand_data
+         rlinf collect realworld_collect_dexhand_data
 
          # Reward raw episodes (increase success_hold_steps and use a separate RLINF_LOG_DIR)
          RLINF_LOG_DIR="$PWD/logs/dexhand-reward-raw" \
-           bash examples/embodiment/collect_data.sh realworld_collect_dexhand_data \
+           rlinf collect realworld_collect_dexhand_data \
            "env.eval.override_cfg.success_hold_steps=20"
 
       Copy the reward raw episodes to the training node (or use shared storage), preprocess with ``examples/reward/preprocess_reward_dataset.py``, and train the reward model with ``examples/reward/run_reward_training.sh`` per :doc:`franka_reward_model`.
@@ -135,7 +135,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh realworld_dexpnp_rlpd_cnn_async
+         rlinf train realworld_dexpnp_rlpd_cnn_async
 
       .. dropdown:: Advanced configuration (optional)
 

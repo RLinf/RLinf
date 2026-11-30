@@ -96,7 +96,7 @@ MolmoAct2 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model molmoact2 --env libero && source .venv/bin/activate
+         rlinf install embodied --model molmoact2 --env libero
 
       安装前设置 ``MOLMOACT2_LEROBOT_PATH``，可以复用已有的 `RLinf/lerobot <https://github.com/RLinf/lerobot/tree/RLinf/molmoact2-hf-inference>`__ checkout。
 
@@ -134,7 +134,7 @@ MolmoAct2 评测
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_molmoact2_eval \
+         rlinf eval libero_10_molmoact2_eval \
            rollout.model.model_path=./MolmoAct2-LIBERO
 
       评测其他 suite 时，替换为上表中的对应命令后缀即可。

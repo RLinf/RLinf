@@ -67,7 +67,7 @@ Installation
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
 Download the Model
 ------------------
@@ -148,7 +148,7 @@ Train the ensemble progress critic using ``examples/offline_rl/config/steam_valu
 
 .. code-block:: bash
 
-   bash examples/offline_rl/advantage_labeling/steam/run_steam_sft.sh steam_value_model_sft
+   rlinf train steam_value_model_sft
 
 .. dropdown:: Advanced configuration (optional)
 
@@ -239,7 +239,7 @@ In ``examples/offline_rl/config/cfg_rl_openpi.yaml``, set ``data.train_data_path
 
 .. code-block:: bash
 
-   bash examples/offline_rl/policy_optimization/cfg_rl/run_cfg_rl.sh cfg_rl_openpi \
+   rlinf train cfg_rl_openpi \
        data.advantage_tag=steam_k32_ensemble3_q30
 
 For the ManiSkill joint-control data described in :doc:`RLT <rlt>`, set ``actor.model.openpi.config_name: pi05_rlt_maniskill_joint`` and ``actor.model.action_dim: 8``. See :doc:`RECAP <recap>` for full CFG options and :doc:`Evaluation </rst_source/evaluations/index>` to evaluate checkpoints.

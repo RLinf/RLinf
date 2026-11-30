@@ -174,13 +174,13 @@ only successful ones (``only_success: True``):
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp_collect
+   rlinf collect maniskill_ppo_mlp_collect
 
 For VLM Trend rewards, RLinf also provides a ready-to-run collection config:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp_vlm_trend_reward_collect
+   rlinf collect maniskill_ppo_mlp_vlm_trend_reward_collect
 
 This config keeps ``reward.use_reward_model: false`` and enables data collection on the
 evaluation environment. The saved episodes include the dual-view image observations
@@ -343,7 +343,7 @@ Launch ResNet reward model training:
 
 .. code-block:: bash
 
-   bash examples/reward/run_reward_training.sh
+   rlinf train reward_training
 
 Training logs are written to a newly created ``logs/<timestamp>-reward_training`` directory.
 
@@ -365,7 +365,7 @@ point ``VLM_TREND_REWARD_DATA_ROOT`` to the processed output root and launch VLM
 .. code-block:: bash
 
    export VLM_TREND_REWARD_DATA_ROOT=/path/to/processed_vlm_trend_reward_data
-   bash examples/sft/run_vlm_sft.sh qwen3vl_sft_vlm_trend_reward
+   rlinf train qwen3vl_sft_vlm_trend_reward
 
 The corresponding config reads the JSONL manifests and per-sample pickle files:
 
@@ -453,8 +453,8 @@ Train the two adapters with the Success and Potential SFT configs:
 
 .. code-block:: bash
 
-   bash examples/sft/run_vlm_sft.sh vlm_trend_success_sft
-   bash examples/sft/run_vlm_sft.sh vlm_trend_potential_sft
+   rlinf train vlm_trend_success_sft
+   rlinf train vlm_trend_potential_sft
 
 Set ``paths.potential_checkpoint`` in ``pipeline.yaml`` to the selected Potential
 VLM SFT weights file (typically
@@ -586,7 +586,7 @@ For VLM reward inference, install embodied dependencies with VLM reward support:
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --env maniskill_libero --model qwen3_vl \
+   rlinf install embodied --env maniskill_libero --model qwen3_vl \
      --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1
 
 Before deploying any of the reward methods below, warm up the MLP policy with
@@ -731,8 +731,7 @@ Then launch the configured recipe:
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh \
-     maniskill_ppo_mlp_shaped_vlm
+   rlinf train maniskill_ppo_mlp_shaped_vlm
 
 ``ShapedVLMRewardModel`` computes
 ``scale * (gamma * potential_t - potential_{t-1})`` and adds
@@ -974,9 +973,7 @@ Start collection (optionally pass a custom config name as the first argument):
 
 .. code-block:: bash
 
-   bash examples/reward/realworld_collect_process_dataset.sh
-   # or with an explicit config name:
-   bash examples/reward/realworld_collect_process_dataset.sh realworld_collect_dataset
+   rlinf collect realworld_collect_dataset
 
 A progress bar prints live to the terminal:
 
@@ -1261,9 +1258,7 @@ Set environment variables and launch teleoperation (optionally pass a custom con
 
 .. code-block:: bash
 
-   bash examples/reward/run_realworld_teleop.sh
-   # or with an explicit config name:
-   bash examples/reward/run_realworld_teleop.sh realworld_teleop
+   rlinf eval realworld_teleop
 
 The terminal prints per-step output:
 

@@ -82,7 +82,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model psi0 --env simple && source .venv/bin/activate
+         rlinf install embodied --model psi0 --env simple
 
       **2a. Qwen3-VL Metadata & Shared SIMPLE Assets**
 
@@ -166,7 +166,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh simple_openoven_ppo_psi0
+         rlinf train simple_openoven_ppo_psi0
 
 .. note::
 

@@ -77,7 +77,7 @@ FlexRLT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. 下载权重与 Backbone**
 
@@ -106,7 +106,7 @@ FlexRLT
       .. code-block:: bash
 
          CKPT_ROOT="$(pwd)/data/steam_peg"
-         bash examples/embodiment/run_embodiment.sh maniskill_prefix_stage2_td3_mlp_steam \
+         rlinf train maniskill_prefix_stage2_td3_mlp_steam \
            rollout.prefix_feature_model.model_path="$CKPT_ROOT/maniskill_rlt_stage1_sft_openpi_pi05/checkpoints/global_step_1000/actor" \
            rollout.expert_model.model_path="$CKPT_ROOT/maniskill_rlt_stage1_sft_openpi_pi05/checkpoints/global_step_3000/actor" \
            rollout.routing_gate.model.model_path="$CKPT_ROOT/rlt_steam_value_model_sft/checkpoints/global_step_5000/actor" \
@@ -120,7 +120,7 @@ FlexRLT
 
          .. code-block:: bash
 
-            bash examples/embodiment/run_embodiment.sh maniskill_prefix_stage2_td3_mlp_steam_calibration
+            rlinf train maniskill_prefix_stage2_td3_mlp_steam_calibration
             TRACE_DIR=$(ls -d "$(pwd)"/logs/*-maniskill_prefix_stage2_td3_mlp_steam_calibration/maniskill_prefix_stage2_td3_mlp_steam_calibration/gate_calibration | tail -n 1)
             python toolkits/rlt/calibrate_steam_gates.py "$TRACE_DIR" \
               --phase-head-output "$(pwd)/data/steam_peg/steam_phase_head.pt" \

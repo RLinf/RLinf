@@ -39,7 +39,7 @@ Full-parameter or LoRA SFT for OpenPI π₀ / π₀.₅ across LIBERO, real-worl
 
       1+ nodes · GPUs
 
-| **You'll do:** install → prepare data and norm stats → ``bash examples/sft/run_vla_sft.sh <launch-name>`` → watch the training loss.
+| **You'll do:** install → prepare data and norm stats → ``rlinf train <launch-name>`` → watch the training loss.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a matching dataset and base checkpoint.
 
 Configurations
@@ -93,7 +93,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. Prepare Data**
 
@@ -106,12 +106,12 @@ Setup and Run
       .. code-block:: bash
 
          # LIBERO
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi \
+         rlinf train libero_sft_openpi \
            data.train_data_paths=./libero-data \
            actor.model.model_path=./pi0_base_openpi
 
          # Real-world Franka
-         bash examples/sft/run_vla_sft.sh realworld_bin_relocation_sft_openpi \
+         rlinf train realworld_bin_relocation_sft_openpi \
            data.train_data_paths=./realworld-franka-bin-relocation \
            actor.model.model_path=./pi0_base_openpi \
            +actor.model.openpi_data.norm_stats_path=./assets/pi0_realworld/realworld_franka_bin_relocation/norm_stats.json
@@ -144,7 +144,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior && source .venv/bin/activate
+         rlinf install embodied --model openpi --env behavior
 
       **2. Download and Convert**
 
@@ -175,7 +175,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh behavior_sft_openpi_pi05 \
+         rlinf train behavior_sft_openpi_pi05 \
            data.train_data_paths=./2025-challenge-demos \
            data.behavior_dataset_root=./2025-challenge-demos \
            actor.model.model_path=./pi05_base_openpi \
@@ -218,7 +218,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install embodied --model openpi --env robotwin
 
       **2. Download**
 
@@ -235,7 +235,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi \
+         rlinf train robotwin_adjust_bottle_sft_openpi \
            data.train_data_paths=./robotwin-adjust-bottle-data \
            actor.model.model_path=./pi0_base_pytorch_new
 
@@ -268,7 +268,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         rlinf install embodied --model openpi --env maniskill_libero
 
       **2. Prepare Dataset and Dataconfig**
 
@@ -292,7 +292,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh custom_sft_openpi \
+         rlinf train custom_sft_openpi \
            data.train_data_paths=./custom-lerobot-data \
            actor.model.model_path=./pi0_base_openpi \
            +actor.model.openpi_data.norm_stats_path=./assets/pi0_custom/custom-lerobot-data/norm_stats.json
@@ -433,7 +433,7 @@ Setup and Run
 
    .. code-block:: bash
 
-      bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
+      rlinf eval robotwin_adjust_bottle_openpi_eval \
         rollout.model.model_path=./logs/checkpoints/global_step_30000 \
         rollout.model.openpi_data.norm_stats_path=./pi0_base_pytorch_new/physical-intelligence/robotwin/adjust_bottle/norm_stats.json
 
