@@ -1849,3 +1849,293 @@ def test_ragged_actor_and_critic_model_input_contract(
     assert torch.equal(collect(output)[..., 0], expected.float() * 2)
     output.sum().backward()
     assert model.weight.grad.item() == expected.sum().item()
+
+
+def test_dynamic_mixin_shares_base_run_forward_backward():
+    pytest.importorskip("megatron.core")
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+    from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
+    from rlinf.workers.megatron_worker import (
+        DynamicMegatronBatchMixin,
+        MegatronWorker,
+    )
+
+    assert MAMegatronActor.run_forward_backward is MegatronWorker.run_forward_backward
+    assert MAMegatronCritic.run_forward_backward is MegatronWorker.run_forward_backward
+    assert "MegatronWorker" in (DynamicMegatronBatchMixin.__doc__ or "")
+
+
+@pytest.mark.parametrize("role", ["actor", "critic"])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("vpp_size", [1, 2])
+def test_run_forward_backward_shared_hooks_ragged_inference(
+    monkeypatch, tmp_path, role, dynamic, vpp_size
+):
+    parallel_state = pytest.importorskip("megatron.core.parallel_state")
+    from rlinf.data.schema.actor_batch import DynamicActorBatch
+    from rlinf.workers import megatron_worker as mw
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+    from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
+
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "ragged_infer").as_uri(),
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        tp_size, cp_size = 2, 2
+        monkeypatch.setattr(
+            parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size
+        )
+        monkeypatch.setattr(
+            parallel_state, "get_context_parallel_world_size", lambda: cp_size
+        )
+        monkeypatch.setattr(
+            parallel_state,
+            "get_virtual_pipeline_model_parallel_world_size",
+            lambda: vpp_size,
+        )
+        monkeypatch.setattr(
+            parallel_state, "get_pipeline_model_parallel_world_size", lambda: 1
+        )
+        monkeypatch.setattr(
+            parallel_state, "get_data_parallel_group", lambda: dist.group.WORLD
+        )
+        monkeypatch.setattr(mw, "clear_memory", lambda: None)
+
+        captured_seq_len_effective = []
+        real_split_dynamic = mw.split_dynamic_batch_size
+
+        def spy_split_dynamic(*args, **kwargs):
+            captured_seq_len_effective.append(kwargs.get("seq_len_effective"))
+            return real_split_dynamic(*args, **kwargs)
+
+        monkeypatch.setattr(mw, "split_dynamic_batch_size", spy_split_dynamic)
+
+        profiler_events = []
+        record = SimpleNamespace(
+            start=lambda: profiler_events.append("record_start"),
+            stop=lambda: profiler_events.append("record_stop"),
+        )
+        profiler = SimpleNamespace(
+            start=lambda forward_only: profiler_events.append(
+                ("profiler_start", forward_only)
+            ),
+            stop=lambda forward_only: profiler_events.append(
+                ("profiler_stop", forward_only)
+            ),
+        )
+
+        cls = MAMegatronActor if role == "actor" else MAMegatronCritic
+        worker = cls.__new__(cls)
+        worker.enable_dynamic_batch_size = dynamic
+        worker.max_tokens_per_mbs = 16
+        worker.logprob_forward_micro_batch_size = 2
+        worker.transformer_config = SimpleNamespace(
+            microbatch_group_size_per_vp_stage=2
+        )
+        worker.torch_platform = SimpleNamespace(
+            current_device=lambda: torch.device("cpu")
+        )
+        worker.use_profiler = True
+        worker.profiler = profiler
+        worker.forward_only_record = record
+        worker.megatron_forward_backward_record = record
+        worker.model = [object()]
+        worker.log_debug = lambda msg: None
+        worker.get_forward_step_func = lambda: None
+        worker.make_data_iterator_list = lambda it: it
+
+        captured_call = {}
+
+        def fake_fwd_bwd(
+            *,
+            forward_step_func,
+            data_iterator,
+            model,
+            num_microbatches,
+            forward_only,
+            seq_length,
+            micro_batch_size,
+            collect_non_loss_data,
+        ):
+            chunks = list(data_iterator)
+            captured_call["num_microbatches"] = num_microbatches
+            captured_call["seq_length"] = seq_length
+            captured_call["num_rows"] = sum(len(c["input_ids"]) for c in chunks)
+            captured_call["forward_only"] = forward_only
+            return [[row.float() for row in c["input_ids"]] for c in chunks]
+
+        monkeypatch.setattr(mw, "get_forward_backward_func", lambda: fake_fwd_bwd)
+
+        rows = [
+            torch.tensor([1, 2, 3]),
+            torch.tensor([4, 5, 6, 7, 8]),
+            torch.arange(10, 19),
+        ]
+        batch = DynamicActorBatch(
+            input_ids=rows,
+            attention_mask=[torch.ones_like(r, dtype=torch.bool) for r in rows],
+        )
+
+        outputs = worker.run_forward_backward(batch, forward_only=True)
+
+        assert worker.return_loss is False
+        assert worker.num_microbatches == captured_call["num_microbatches"]
+        assert profiler_events == [
+            ("profiler_start", True),
+            "record_start",
+            "record_stop",
+            ("profiler_stop", True),
+        ]
+        expected_padded_rows = 4 if vpp_size == 2 else 3
+        assert captured_call["num_rows"] == expected_padded_rows
+        if dynamic:
+            # alignment = tp_size * (2 * cp_size) = 8
+            expected_effective = [8, 8, 16, 8] if vpp_size == 2 else [8, 8, 16]
+            assert torch.equal(
+                captured_seq_len_effective[0], torch.tensor(expected_effective)
+            )
+        else:
+            expected_total_seqlen = (3 + 5 + 9) + (1 if vpp_size == 2 else 0)
+            assert captured_call["seq_length"] == expected_total_seqlen
+            assert captured_call["num_microbatches"] == 2
+
+        assert len(outputs) == len(rows)
+        for actual, expected in zip(outputs, rows, strict=True):
+            torch.testing.assert_close(actual, expected.float())
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_run_forward_backward_ragged_training_and_padded_base(
+    monkeypatch, tmp_path, dynamic
+):
+    parallel_state = pytest.importorskip("megatron.core.parallel_state")
+    from rlinf.data.schema.actor_batch import DynamicActorBatch
+    from rlinf.workers import megatron_worker as mw
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "train_and_base").as_uri(),
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        monkeypatch.setattr(
+            parallel_state, "get_tensor_model_parallel_world_size", lambda: 1
+        )
+        monkeypatch.setattr(
+            parallel_state, "get_context_parallel_world_size", lambda: 1
+        )
+        monkeypatch.setattr(
+            parallel_state,
+            "get_virtual_pipeline_model_parallel_world_size",
+            lambda: 1,
+        )
+        monkeypatch.setattr(
+            parallel_state, "get_pipeline_model_parallel_world_size", lambda: 1
+        )
+        monkeypatch.setattr(
+            parallel_state, "get_data_parallel_group", lambda: dist.group.WORLD
+        )
+        monkeypatch.setattr(mw, "clear_memory", lambda: None)
+        monkeypatch.setattr(mw, "get_last_rank", lambda: 0)
+        monkeypatch.setattr(mw, "get_num_microbatches", lambda: 2)
+
+        def init_worker(worker):
+            worker.enable_dynamic_batch_size = dynamic
+            worker.max_tokens_per_mbs = 16
+            worker.logprob_forward_micro_batch_size = 2
+            worker.transformer_config = SimpleNamespace(
+                microbatch_group_size_per_vp_stage=1
+            )
+            worker.torch_platform = SimpleNamespace(
+                current_device=lambda: torch.device("cpu")
+            )
+            worker.use_profiler = False
+            worker.model = [object()]
+            worker.log_debug = lambda msg: None
+            worker.get_forward_step_func = lambda: None
+            worker.make_data_iterator_list = lambda it: it
+
+        # 1. Ragged training (forward_only=False): no row padding, metrics dict returned.
+        pad_called = False
+
+        def fail_pad(*args, **kwargs):
+            nonlocal pad_called
+            pad_called = True
+            raise AssertionError(
+                "pad_actor_batch_rows must not run when forward_only=False"
+            )
+
+        monkeypatch.setattr(mw, "pad_actor_batch_rows", fail_pad)
+        monkeypatch.setattr(
+            mw,
+            "get_forward_backward_func",
+            lambda: (
+                lambda *, data_iterator, **kwargs: [
+                    {"actor/policy_loss": torch.tensor(0.5)}
+                    for _ in list(data_iterator)
+                ]
+            ),
+        )
+        ma_actor = MAMegatronActor.__new__(MAMegatronActor)
+        init_worker(ma_actor)
+        ragged_batch = DynamicActorBatch(
+            input_ids=[
+                torch.tensor([1, 2, 3]),
+                torch.tensor([4, 5, 6, 7]),
+                torch.tensor([8, 9]),
+            ],
+            attention_mask=[
+                torch.ones(3, dtype=torch.bool),
+                torch.ones(4, dtype=torch.bool),
+                torch.ones(2, dtype=torch.bool),
+            ],
+        )
+        train_metrics = ma_actor.run_forward_backward(ragged_batch, forward_only=False)
+        assert not pad_called
+        assert ma_actor.return_loss is True
+        assert train_metrics == {"actor/policy_loss": pytest.approx(0.5)}
+
+        # 2. Base MegatronActor (padded tensors, no mixin): default seq_len_effective=None
+        # and fixed get_seq_length path preserved.
+        captured_effective = []
+        real_split_dynamic = mw.split_dynamic_batch_size
+
+        def spy_split_dynamic(*args, **kwargs):
+            captured_effective.append(kwargs.get("seq_len_effective"))
+            return real_split_dynamic(*args, **kwargs)
+
+        monkeypatch.setattr(mw, "split_dynamic_batch_size", spy_split_dynamic)
+        monkeypatch.setattr(mw, "broadcast_tensor_within_pp", lambda x: x)
+
+        base_seq_length = {}
+
+        def fake_base_fwd_bwd(*, data_iterator, seq_length, **kwargs):
+            base_seq_length["seq_length"] = seq_length
+            return [chunk["input_ids"].float() for chunk in list(data_iterator)]
+
+        monkeypatch.setattr(mw, "get_forward_backward_func", lambda: fake_base_fwd_bwd)
+        base_actor = MegatronActor.__new__(MegatronActor)
+        init_worker(base_actor)
+        padded_ids = torch.arange(24).reshape(4, 6)
+        padded_batch = {
+            "input_ids": padded_ids,
+            "attention_mask": torch.ones((4, 6), dtype=torch.bool),
+        }
+        base_out = base_actor.run_forward_backward(padded_batch, forward_only=True)
+        if dynamic:
+            assert captured_effective == [None]
+        else:
+            assert base_seq_length["seq_length"] == 6
+        torch.testing.assert_close(base_out, padded_ids.float())
+    finally:
+        dist.destroy_process_group()
