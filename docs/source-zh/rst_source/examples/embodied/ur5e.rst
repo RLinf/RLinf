@@ -85,7 +85,7 @@ UR5e 配置与控制
 
       命令会输出 10 个 RTDE 样本。要记录复位位姿时，把 ``--receive-only`` 换成 ``--read-only``，记录输出中的 ``TCP pose (m, xyz Euler rad)``。此模式会独占控制会话，仅打印当前位姿。
 
-      **检查 Orbbec RGB 图像。** UR5e 安装脚本会一并安装相机 SDK。按 :doc:`Orbbec 相机指南 <franka_orbbec>` 的序列号查询和 RGB 检查步骤确认相机可用。Linux 无法打开相机时，按 `Orbbec Linux 安装指南 <https://orbbec.github.io/pyorbbecsdk/source/2_installation/install_the_package.html>`_ 配置 udev 规则。
+      **检查 Orbbec RGB 图像。** UR5e 安装脚本会一并安装相机 SDK。按 :doc:`Orbbec 相机指南 <franka_orbbec>` 的序列号查询和 RGB 检查步骤确认相机可用。Linux 无法打开相机时，按 `Orbbec Linux 设备权限指南 <https://orbbec.github.io/pyorbbecsdk/zh_CN/source/2_installation/registration_script.html>`_ 配置 udev 规则。
 
       .. dropdown:: URSim 与伺服周期
 
@@ -134,7 +134,7 @@ UR5e 配置与控制
 
       .. code-block:: bash
 
-         python toolkits/lerobot/calculate_norm_stats.py \
+         python -m toolkits.lerobot.calculate_norm_stats \
            --config-name pi05_ur5e --repo-id data/ur5e_dataset
 
       本例将统计文件写到 ``./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json``。如果换了数据目录，以命令打印的路径为准。

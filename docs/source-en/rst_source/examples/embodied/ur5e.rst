@@ -101,7 +101,7 @@ Setup and Run
       serial-number and RGB checks in the
       :doc:`Orbbec camera guide <franka_orbbec>`. If Linux cannot open the camera, apply
       the udev rules in the
-      `Orbbec Linux installation guide <https://orbbec.github.io/pyorbbecsdk/source/2_installation/install_the_package.html>`_.
+      `Orbbec Linux device permissions guide <https://orbbec.github.io/pyorbbecsdk/en/source/2_installation/registration_script.html>`_.
       The UR5e installer already provides the camera SDK.
 
       .. dropdown:: URSim and servo timing
@@ -177,7 +177,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         python toolkits/lerobot/calculate_norm_stats.py \
+         python -m toolkits.lerobot.calculate_norm_stats \
            --config-name pi05_ur5e --repo-id data/ur5e_dataset
 
       For this example the statistics file is
