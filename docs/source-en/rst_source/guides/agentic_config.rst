@@ -174,7 +174,7 @@ rollout
    * - ``rollout.sglang.torch_compile_max_bs``
      - Max batch size eligible for ``torch.compile``.
    * - ``rollout.sglang.align_multimodal_inputs``
-     - Align multi-turn image tokens and pixel inputs between SGLang rollout and Megatron-Bridge training; see :ref:`multi-turn-visual-agents`.
+     - Align image tokens and pixel inputs between SGLang rollout and Megatron-Bridge training; see :ref:`passing-image-inputs`.
 
 **vLLM backend (``rollout.vllm``):**
 

@@ -362,145 +362,28 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 解析器位于外部仓库时，启动前导出 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 即可在所有 Ray Worker 中自动注册（见 :ref:`out-of-tree-extensions`）。
 
-.. _multi-turn-visual-agents:
+.. _passing-image-inputs:
 
-多轮视觉 Agent
---------------
+传入图像输入
+------------
 
-编写在多轮交互中接收图像观测的 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker`` 并重写 ``run_one_query()``，通过 ``self.create_multimodal_turn_state(prompt_ids)`` 管理多轮文本与图像，使 SGLang rollout 与 Megatron-Bridge 训练保持一致。
-
-在训练配置中启用多模态对齐与 Megatron-Bridge（完整后端参数见 :doc:`../guides/agentic_config` 与 :doc:`mbridge`）：
-
-.. code-block:: yaml
-
-   rollout:
-     rollout_backend: sglang
-     sglang:
-       align_multimodal_inputs: true
-
-   agentloop:
-     is_dynamic_rollout_batch: true
-
-   actor:
-     training_backend: megatron
-     megatron:
-       mbridge: true
-       use_hf_ckpt: true
-       ckpt_convertor:
-         hf_model_path: ${rollout.model.model_path}
-
-``model_type`` 设为 ``null`` 时，rollout、actor 和 critic 会从 ``config.json`` 自动识别模型类型；使用 critic 时，请在 ``critic.megatron`` 下配置相同的 Megatron-Bridge 参数。
-
-.. list-table::
-   :header-rows: 1
-   :widths: 36 64
-
-   * - 接口
-     - 作用
-   * - ``self.create_multimodal_turn_state(prompt_ids)``
-     - 用首轮初始 token ID 创建单条轨迹的状态对象。
-   * - ``state.append_text(text)`` / ``state.append_tokens(ids)``
-     - 向当前对话追加用户文本、工具输出或对话模板标记。
-   * - ``state.append_image(raw_bytes)``
-     - 向当前轮追加一张 PNG 或 JPEG 图像（``bytes``）。
-   * - ``state.generate_kwargs()``
-     - 获取传给 ``self.generate()`` 的图像参数（尚未出现图像时为空字典）。
-   * - ``state.record_turn(result)``
-     - 记录本轮生成结果，并推进对话状态用于下一轮调用。
-
-下面的最小实现演示多轮交互循环、图像接入与整条轨迹打分：
+在 ``MultiAgentLoopWorker`` 中传入图像时，开启 ``rollout.sglang.align_multimodal_inputs: true`` 与 ``agentloop.is_dynamic_rollout_batch: true``，并用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本和 PNG/JPEG 字节，使 SGLang rollout 与 Megatron-Bridge 训练保持一致：
 
 .. code-block:: python
 
-   from rlinf.workers.agent.agent_loop import (
-       MultiAgentLoopOutput,
-       MultiAgentLoopWorker,
+   state = self.create_multimodal_turn_state(prompt_ids)
+   state.append_image(image_bytes)          # 按需在首轮或后续轮次追加图像
+   state.append_text(user_text)             # 或使用 state.append_tokens(token_ids)
+   result = await self.generate(
+       state.prompt_ids,
+       sampling_params=sampling_params,
+       **state.generate_kwargs(),
    )
+   row = state.record_turn(result)          # 返回带对齐 multi_modal_inputs 的 AgentLoopOutput
 
+.. note::
 
-   class VisionAgentLoop(MultiAgentLoopWorker):
-       async def run_one_query(
-           self, prompt_ids: list[int], answer: str
-       ) -> MultiAgentLoopOutput:
-           max_turns = int(self.cfg.agentloop.get("max_turns", 3))
-           max_seq_len = int(self.cfg.runner.seq_length)
-           state = self.create_multimodal_turn_state(prompt_ids)
-           rows = []
-           for turn in range(max_turns):
-               remaining = max_seq_len - len(state.prompt_ids)
-               if remaining <= 0:
-                   break
-               result = await self.generate(
-                   state.prompt_ids,
-                   sampling_params={"max_new_tokens": remaining},
-                   **state.generate_kwargs(),
-               )
-               row = state.record_turn(result)
-               rows.append(row)
-               if turn + 1 == max_turns:
-                   break
-
-               next_text, next_image_bytes = await step_env(row)  # 自定义工具或环境交互
-               if next_text is None and next_image_bytes is None:
-                   break
-               # 按对话模板闭合上一条 assistant 消息（含触及长度上限未输出结束标记的情况）。
-               im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
-               if not row.response_ids or row.response_ids[-1] != im_end_id:
-                   state.append_text("<|im_end|>")
-               state.append_text("\n<|im_start|>user\n")
-               if next_image_bytes is not None:
-                   state.append_image(next_image_bytes)
-               if next_text:
-                   state.append_text(next_text)
-               state.append_text("<|im_end|>\n<|im_start|>assistant\n")
-
-           episode_reward = score_episode(rows, answer)  # 自定义轨迹打分函数
-           for row in rows:
-               row.reward_score = episode_reward
-           if rows:
-               rows[-1].is_end = True
-           return MultiAgentLoopOutput(single_turn_outputs=rows)
-
-如果第 1 轮调用 ``self.generate()`` 前就需要输入图像，先把图像前的初始文本 token 传给 ``self.create_multimodal_turn_state()``，再依次调用 ``state.append_image()`` 和 ``state.append_text()``，此时 ``len(state.prompt_ids)`` 即为展开后的实际长度。
-
-.. warning::
-
-   Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前请先过滤这些 token，或在生成时通过 ``sampling_params`` 屏蔽。
-
-.. dropdown:: 快速自检
-
-   启动完整训练前，可用单条命令对本地多模态检查点验证图像对齐链路（支持通过 ``cluster.component_placement.actor`` 指定 1、2 或 8 张 GPU）：
-
-   .. code-block:: bash
-
-      bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=<local_vlm_checkpoint>
-
-.. dropdown:: 进阶：底层 generate() 参数与轨迹数据格式
-
-   如果手动管理提示词（不使用 ``self.create_multimodal_turn_state()`` 返回的 ``MultiModalTurnState``），出现图像后的每一轮须满足以下三项要求：
-
-   - 向 ``self.generate()`` 传入下表中的 ``image_data`` 与 ``image_spans`` 参数。
-   - 推进 ``prompt_ids`` 时拼接当前轮生成结果，并在新图像位置按与 SGLang 相同的规则展开 ``<|image_pad|>``。
-   - 在每轮返回的输出对象中写入如下格式的 ``multi_modal_inputs``：
-
-   .. list-table::
-      :header-rows: 1
-      :widths: 28 72
-
-      * - 参数 / 字段
-        - 要求与格式
-      * - ``image_data``
-        - 截至当前轮的原始 PNG/JPEG 字节列表，与 ``image_spans`` 一一对应。
-      * - ``image_spans``
-        - 每张图已展开的 ``<|image_pad|>`` 左闭右开区间 ``[start, end)``，须位于 ``<|vision_start|>`` 与 ``<|vision_end|>`` 之间。
-      * - ``multi_modal_inputs["pixel_values"]``
-        - 图像特征张量或缓存复用的单图张量列表（出现图像前的纯文本轮次，``multi_modal_inputs`` 为 ``None``）。
-      * - ``multi_modal_inputs["image_grid_thw"]``
-        - 形状 ``(N, 3)`` 的长整型网格尺寸张量（``N`` 为本轮累计图像数）。
-      * - ``multi_modal_inputs["mm_token_type_ids"]``
-        - 长度等于 ``prompt_ids + response_ids`` 的 ``uint8`` 张量：真实图像区间为 ``1``，普通文本为 ``0``。Megatron-Bridge 训练会拒绝掩码为 ``0`` 处出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``，请在 ``state.append_text()`` 前过滤这些 token，或在 ``self.generate()`` 中通过 ``sampling_params`` 屏蔽。
-
-   包含 ``multi_modal_inputs`` 的批次在训练组批时会自动跳过轨迹打包，避免不同样本的图像混入同一序列。
+   Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加文本前请先过滤这些 token，或在生成时通过 ``sampling_params`` 屏蔽。
 
 下一步
 ------
