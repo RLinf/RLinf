@@ -7,92 +7,47 @@ OpenPI SFT
 
    OpenPI π₀ / π₀.₅ vision-language-action models.
 
-This guide covers **full-parameter SFT** for π₀ / π₀.₅ in RLinf using ``model_type: openpi``—RLinf's native PyTorch implementation numerically aligned with the official OpenPI JAX reference—for direct deployment or RL cold start. For RL, visual short memory, end-to-end real-robot guides, or checkpoint conversion, see :doc:`OpenPI <openpi_index>`.
+Run **full-parameter supervised fine-tuning (SFT)** for π₀ and π₀.₅ in RLinf using its native PyTorch implementation numerically aligned with the official OpenPI JAX reference—for direct deployment or RL cold start. For RL, visual short memory, or end-to-end real-robot guides, see :doc:`OpenPI <openpi_index>`.
 
-Quickstart
-----------
+Overview
+--------
+
+Fine-tune official OpenPI π₀ / π₀.₅ base weights in FP32 with BF16 compute, FSDP, and optional EMA on LeRobot datasets, then evaluate directly or export for standalone OpenPI deployment.
+
+.. grid:: 2 4 4 4
+   :gutter: 2
+
+   .. grid-item-card:: Models
+      :text-align: center
+
+      π₀ · π₀.₅
+
+   .. grid-item-card:: Method
+      :text-align: center
+
+      Full-Parameter SFT · EMA
+
+   .. grid-item-card:: Data
+      :text-align: center
+
+      LIBERO · BEHAVIOR-1K · RoboTwin · Custom LeRobot
+
+   .. grid-item-card:: Hardware
+      :text-align: center
+
+      1+ GPUs (80 GB recommended; 48 GB with ``gradient_checkpointing``)
+
+| **You'll do:** install → download LeRobot v2.0/v2.1 dataset & compute ``norm_stats.json`` → convert official JAX base weights to FP32 → launch ``run_vla_sft.sh`` → evaluate directly.
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · ``gsutil`` (or ``gcloud``) for downloading official JAX checkpoints · a LeRobot v2.0 / v2.1 dataset (JSONL metadata + ``data/``; LeRobot v3.0 Parquet metadata is not supported directly).
+
+Setup and Run
+-------------
 
 .. include:: _setup_common.rst
 
-1. Install
-~~~~~~~~~~
+Reference SFT configs under ``examples/sft/config/``:
 
-``--model openpi`` installs the official OpenPI runtime (transforms and data pipeline) alongside RLinf's native PyTorch network. Pick the command for your target suite:
-
-.. tab-set::
-
-   .. tab-item:: LIBERO / Real-World / Custom
-      :sync: openpi-sft-libero
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
-         source .venv/bin/activate
-
-   .. tab-item:: BEHAVIOR-1K
-      :sync: openpi-sft-behavior
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior
-         source .venv/bin/activate
-
-   .. tab-item:: RoboTwin
-      :sync: openpi-sft-robotwin
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin
-         source .venv/bin/activate
-
-2. Prepare Dataset and Normalization Stats
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-- **LeRobot dataset version**: ``openpi`` pins ``lerobot==0.1.0``, so local datasets must use **LeRobot v2.0 / v2.1** format (containing ``meta/info.json``, JSONL metadata files, and ``data/``); LeRobot v3.0 (Parquet metadata) is not supported directly.
-- **Compute normalization statistics** using the exact same ``--config-name`` as training (written to ``./assets/<config_name>/<repo_id>/norm_stats.json``):
-
-.. code-block:: bash
-
-   python toolkits/lerobot/calculate_norm_stats.py \
-     --config-name pi05_libero \
-     --repo-id ./libero-data
-
-.. warning::
-
-   ``--config-name`` **must match training—never mix π₀ and π₀.₅ stats**. For example, ``pi0_libero`` enables delta-action transforms (``extra_delta_transform=True``) whereas ``pi05_libero`` disables them; mixing their stats severely corrupts action normalization.
-
-3. Prepare FP32 Base Weights
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Official JAX ``pi05_base`` / ``pi0_base`` checkpoints store all weights in **FP32**. Convert directly to FP32 ``model.safetensors`` with RLinf's converter (avoid pre-quantizing to BF16, which causes higher initial loss over the first 50 steps), bundling the stats computed in Step 2:
-
-.. code-block:: bash
-
-   mkdir -p ./checkpoints/jax
-   gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
-
-   # Convert to RLinf OpenPI FP32 weights (add --no-pi05 for π₀)
-   python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
-     --input-model ./checkpoints/jax/pi05_base \
-     --input-norm-stats ./assets/pi05_libero/libero-data/norm_stats.json \
-     --output-model ./pi05_base_openpi \
-     --output-norm-stats ./pi05_base_openpi/physical-intelligence/libero/norm_stats.json \
-     --action-dim 32 \
-     --action-horizon 10 \
-     --max-token-len 200
-
-- Match ``--action-horizon`` to your task (10 for LIBERO π₀.₅ / ManiSkill, 20 for dual-Franka, 32 for BEHAVIOR, 50 for RoboTwin / LIBERO π₀).
-- Official OpenPI PyTorch checkpoints (``paligemma_with_expert.*`` keys) are mapped automatically on load (or pre-converted via ``--mode openpi_pytorch_to_openpi``), though converting directly from JAX to FP32 is recommended.
-
-4. Launch Training
-~~~~~~~~~~~~~~~~~~
-
-Shipped configs live in ``examples/sft/config/``. Override local paths via Hydra CLI:
-
-.. list-table:: Shipped Configurations
+.. list-table::
    :header-rows: 1
    :widths: 22 40 16 22
 
@@ -130,34 +85,113 @@ Shipped configs live in ``examples/sft/config/``. Override local paths via Hydra
    .. tab-item:: LIBERO (π₀.₅ / π₀)
       :sync: libero
 
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         source .venv/bin/activate
+
+      **2. Download dataset and compute normalization stats**
+
+      Download the LIBERO LeRobot v2.1 dataset and compute ``norm_stats.json`` with the exact same ``--config-name`` as training. Passing an absolute ``--repo-id`` writes ``norm_stats.json`` directly inside that dataset directory:
+
+      .. code-block:: bash
+
+         hf download physical-intelligence/libero --repo-type dataset --local-dir ./libero-data
+         LIBERO_DATA_DIR="$(realpath ./libero-data)"
+         python -m toolkits.lerobot.calculate_norm_stats \
+           --config-name pi05_libero \
+           --repo-id "${LIBERO_DATA_DIR}"
+
+      .. warning::
+
+         ``--config-name`` **must match training—never mix π₀ and π₀.₅ stats**. For example, ``pi0_libero`` enables delta-action transforms whereas ``pi05_libero`` disables them; mixing their stats severely corrupts action normalization.
+
+      **3. Convert official JAX weights to FP32**
+
+      Official JAX ``pi05_base`` / ``pi0_base`` checkpoints store all weights in **FP32**. Convert directly to FP32 ``model.safetensors`` (avoid pre-quantizing to BF16, which causes higher initial loss over the first 50 steps):
+
+      .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+
+         # Convert to RLinf OpenPI FP32 weights (add --no-pi05 for π₀)
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+           --input-model ./checkpoints/jax/pi05_base \
+           --input-norm-stats "${LIBERO_DATA_DIR}/norm_stats.json" \
+           --output-model ./pi05_base_openpi \
+           --output-norm-stats ./pi05_base_openpi/physical-intelligence/libero/norm_stats.json \
+           --action-dim 32 \
+           --action-horizon 10 \
+           --max-token-len 200
+
+      Match ``--action-horizon`` to your task (10 for LIBERO π₀.₅ / ManiSkill, 20 for dual-Franka, 32 for BEHAVIOR, 50 for RoboTwin / LIBERO π₀). Official OpenPI PyTorch checkpoints (``paligemma_with_expert.*`` keys) are mapped automatically on load (or pre-converted via ``--mode openpi_pytorch_to_openpi``), though converting directly from JAX to FP32 is recommended.
+
+      **4. Launch**
+
       .. code-block:: bash
 
          # π₀.₅ (FP32 master weights, openpi_cosine, EMA=0.999 enabled by default)
          bash examples/sft/run_vla_sft.sh libero_sft_openpi_pi05 \
-           data.train_data_paths=./libero-data \
+           data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
-           actor.model.openpi_data.norm_stats_path=./assets/pi05_libero/libero-data/norm_stats.json
+           actor.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
 
          # π₀
          bash examples/sft/run_vla_sft.sh libero_sft_openpi \
-           data.train_data_paths=./libero-data \
+           data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi
 
    .. tab-item:: BEHAVIOR-1K (π₀.₅)
       :sync: behavior
 
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env behavior
+         source .venv/bin/activate
+
+      **2. Download dataset and prepare FP32 base weights**
+
+      Download the BEHAVIOR-1K demonstration dataset and compute stats with ``--config-name pi05_behavior`` (converting ``pi05_base`` with ``--action-horizon 32`` as shown in the LIBERO tab):
+
+      .. code-block:: bash
+
+         hf download behavior-1k/2025-challenge-demos --repo-type dataset --local-dir ./2025-challenge-demos
+         BEHAVIOR_DATA_DIR="$(realpath ./2025-challenge-demos)"
+         python -m toolkits.lerobot.calculate_norm_stats \
+           --config-name pi05_behavior \
+           --repo-id "${BEHAVIOR_DATA_DIR}"
+
+      **3. Launch**
+
       .. code-block:: bash
 
          bash examples/sft/run_vla_sft.sh behavior_sft_openpi_pi05 \
-           data.train_data_paths=./2025-challenge-demos \
-           data.behavior_dataset_root=./2025-challenge-demos \
+           data.train_data_paths="${BEHAVIOR_DATA_DIR}" \
+           data.behavior_dataset_root="${BEHAVIOR_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
-           actor.model.openpi_data.norm_stats_path=./assets/behavior-1k/2025-challenge-demos/norm_stats.json
+           actor.model.openpi_data.norm_stats_path="${BEHAVIOR_DATA_DIR}/norm_stats.json"
 
-      - ``data.use_skill: false`` trains on main-task text; ``true`` samples per-frame skill labels from ``data.task_subtasks`` (collapsed orchestrators in the dataset are not valid labels).
+      ``data.use_skill: false`` trains on main-task text; ``true`` samples per-frame skill labels from ``data.task_subtasks`` (collapsed orchestrators in the dataset are not valid labels).
 
    .. tab-item:: RoboTwin (π₀)
       :sync: robotwin
+
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env robotwin
+         source .venv/bin/activate
+
+      **2. Download dataset**
 
       Download the processed `adjust_bottle <https://huggingface.co/datasets/RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data>`_ dataset (and optional reference weights `RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle <https://huggingface.co/RLinf/RLinf-Pi0-NEW-RoboTwin-SFT-adjust_bottle>`_):
 
@@ -165,6 +199,12 @@ Shipped configs live in ``examples/sft/config/``. Override local paths via Hydra
 
          hf download RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data \
            --repo-type dataset --local-dir ./robotwin-adjust-bottle-data
+
+      Convert ``pi0_base`` with ``--no-pi05 --action-horizon 50`` (following the conversion step in the LIBERO tab).
+
+      **3. Launch**
+
+      .. code-block:: bash
 
          bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi \
            data.train_data_paths=./robotwin-adjust-bottle-data \
@@ -175,14 +215,33 @@ Shipped configs live in ``examples/sft/config/``. Override local paths via Hydra
    .. tab-item:: Custom LeRobot Dataset
       :sync: custom-lerobot
 
-      Adapt or register a ``dataconfig`` (default ``pi0_custom``) matching your camera keys, state/action dimensions, and delta/absolute convention, compute ``norm_stats.json`` in Step 2, then launch:
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         source .venv/bin/activate
+
+      **2. Register data config and compute normalization stats**
+
+      Adapt or register a data configuration (default ``pi0_custom``) matching your camera keys, state/action dimensions, and delta/absolute convention, then compute ``norm_stats.json`` with an absolute dataset path:
+
+      .. code-block:: bash
+
+         CUSTOM_DATA_DIR="$(realpath ./custom-lerobot-data)"
+         python -m toolkits.lerobot.calculate_norm_stats \
+           --config-name pi0_custom \
+           --repo-id "${CUSTOM_DATA_DIR}"
+
+      **3. Launch**
 
       .. code-block:: bash
 
          bash examples/sft/run_vla_sft.sh custom_sft_openpi \
-           data.train_data_paths=./custom-lerobot-data \
+           data.train_data_paths="${CUSTOM_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi \
-           +actor.model.openpi_data.norm_stats_path=./assets/pi0_custom/custom-lerobot-data/norm_stats.json
+           +actor.model.openpi_data.norm_stats_path="${CUSTOM_DATA_DIR}/norm_stats.json"
 
       For custom π₀.₅ training, copy ``examples/sft/config/libero_sft_openpi_pi05.yaml`` and update ``config_name``, ``action_dim``, ``num_action_chunks``, and ``discrete_state_input``.
 
@@ -193,28 +252,13 @@ When authoring or customizing an OpenPI SFT YAML (especially for high-precision 
 
 .. important::
 
-   **1. Always use FP32 master weights + openpi_fsdp (Critical)**
+   Always keep **FP32 master weights** (``actor.model.precision: fp32``) with ``hybrid_engines/openpi_fsdp@actor.fsdp_config``. Storing backbone weights in BF16 in-place with plain FSDP rounds nearly half of small fine-tuning updates (2.5e-5 to 5e-5) to zero, causing early loss divergence and poor real-world precision.
 
-   - Required setup: ``actor.model.precision: fp32`` + ``actor.model.openpi.embed_dtype: bf16`` + ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` with ``mixed_precision: {param_dtype: bf16, reduce_dtype: fp32, buffer_dtype: fp32}``.
-   - **Never use** ``precision: null`` or ``bf16`` **with plain** ``hybrid_engines/fsdp``: this stores backbone weights in BF16 in-place and updates them directly in BF16 AdamW. At typical fine-tuning learning rates (``2.5e-5``–``5e-5``), nearly half of parameter updates round to zero, causing early loss divergence, late-stage stagnation, and poor real-world precision.
-   - To save GPU memory, use ``sharding_strategy: full_shard`` + ``gradient_checkpointing: true`` (``use_reentrant: false``)—**do not** drop ``precision`` to ``bf16``.
-
-2. **Enable EMA for evaluation stability**
-
-   - Flow-matching policies benefit significantly from EMA at inference. Set ``actor.optim.ema_decay: 0.99`` (1k–10k steps) or ``0.999`` (10k–30k steps, matching official ``pi05_libero``).
-   - EMA has negligible step overhead and does not alter training gradients. On checkpoint save, RLinf automatically exports EMA weights to ``actor/model_state_dict/full_weights.pt`` (backing up raw weights to ``raw_full_weights.pt``), so evaluation loads EMA weights automatically. Set ``actor.optim.ema_device: cpu`` if GPU memory is tight.
-
-3. **Use the OpenPI cosine LR schedule**
-
-   - Set ``lr_scheduler: "openpi_cosine"`` to match official JAX linear warmup (starting at ``peak_lr / (warmup + 1)``) + cosine decay. Do not use the deprecated ``warmup_style`` key.
-
-4. **Keep action chunks and network horizon distinct**
-
-   - ``openpi.action_horizon`` sets the network prediction horizon (inferred from ``config_name`` by default); ``num_action_chunks`` sets the env-executed chunk length. For BEHAVIOR and dual-Franka streaming loaders, set ``num_action_chunks`` equal to the network horizon.
-
-5. **Custom π₀.₅ discrete state input padding rule**
-
-   - When ``discrete_state_input: true``, do **not** zero-pad the state vector to 32 dims inside your custom ``Inputs`` transform before normalization and tokenization (let ``PadStatesAndActions`` pad afterwards), otherwise zero-padded dimensions get discretized into the text prompt.
+1. **Use FP32 master weights with OpenPI FSDP**: Keep FP32 master weights, BF16 embeddings (``actor.model.openpi.embed_dtype: bf16``), and the mixed-precision block shown in the template below. To save GPU memory, enable ``gradient_checkpointing: true`` with ``gradient_checkpointing_use_reentrant: false`` (and ``sharding_strategy: full_shard`` on multi-GPU runs) instead of dropping precision to BF16.
+2. **Enable EMA for evaluation stability**: Flow-matching policies benefit significantly from EMA at inference. Set ``actor.optim.ema_decay`` to 0.99 (1k–10k steps) or 0.999 (10k–30k steps, matching official ``pi05_libero``). EMA adds negligible step overhead, exports smoothed weights to ``full_weights.pt`` while backing up raw weights to ``raw_full_weights.pt``, and supports ``actor.optim.ema_device: cpu`` when GPU memory is tight.
+3. **Use the OpenPI cosine LR schedule**: Set ``lr_scheduler: "openpi_cosine"`` to match official JAX linear warmup (starting at ``peak_lr / (warmup + 1)``) + cosine decay. Do not use the deprecated ``warmup_style`` key.
+4. **Keep action chunks and network horizon distinct**: ``openpi.action_horizon`` sets the network prediction horizon (inferred from ``config_name`` by default); ``num_action_chunks`` sets the env-executed chunk length. For BEHAVIOR and dual-Franka streaming loaders, set ``num_action_chunks`` equal to the network horizon.
+5. **Avoid pre-padding discrete π₀.₅ states**: When ``discrete_state_input: true``, do not zero-pad the state vector to 32 dimensions inside your custom input transform before normalization and tokenization; let the standard state/action padding step pad afterwards so zero-padded entries are not discretized into the text prompt.
 
 .. dropdown:: Minimal JAX-Aligned YAML Template
 
@@ -255,22 +299,23 @@ When authoring or customizing an OpenPI SFT YAML (especially for high-precision 
             reduce_dtype: fp32
             buffer_dtype: fp32
 
-Evaluation & Monitoring
------------------------
+Visualization and Results
+-------------------------
 
-- **Monitor training**: run ``tensorboard --logdir ./logs --port 6006`` to track ``train/loss``, ``train/grad_norm``, and ``train/learning_rate`` (see :doc:`Training metrics <../../reference/metrics>`).
-- **Evaluate SFT checkpoints directly**: ``openpi`` evaluation loads ``.../checkpoints/global_step_<N>`` (resolving ``full_weights.pt``, i.e. EMA weights when enabled) without converting to ``model.safetensors``.
-- **Match training metadata**: keep ``openpi.task: eval``, match ``config_name`` and ``num_action_chunks`` to training, and **explicitly pass** ``norm_stats_path``:
+- **Monitor training**: Run ``tensorboard --logdir ./logs --port 6006`` to track ``train/loss``, ``train/grad_norm``, and ``train/learning_rate`` (see :doc:`Training metrics <../../reference/metrics>`).
+- **Evaluate SFT checkpoints directly**: OpenPI evaluation loads ``./logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>`` directly (resolving ``full_weights.pt``, i.e. EMA weights when enabled) without converting to ``model.safetensors``.
+- **Match training metadata**: Keep ``openpi.task: eval`` and match ``config_name``, action chunk length, and ``discrete_state_input`` to training (for example, LIBERO π₀.₅ SFT trains with ``discrete_state_input: False`). Pass normalization stats with ``++rollout.model.openpi_data.norm_stats_path=...`` so Hydra accepts the override even when the eval YAML omits the block:
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh robotwin robotwin_adjust_bottle_openpi_eval \
-     rollout.model.model_path=./logs/checkpoints/global_step_30000 \
-     rollout.model.openpi_data.norm_stats_path=./pi0_base_openpi/physical-intelligence/robotwin/adjust_bottle/norm_stats.json
+   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+     rollout.model.model_path=./logs/<timestamp>-libero_sft_openpi_pi05/<experiment_name>/checkpoints/global_step_30000 \
+     ++rollout.model.openpi.discrete_state_input=False \
+     ++rollout.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
 
 To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.utils.ckpt_convertor.openpi.convert --mode sft_to_openpi --help``; for generic FSDP / Megatron checkpoint conversion, see :doc:`Checkpoint conversion <../../guides/convertor>`.
 
-.. dropdown:: Appendix: Built-in ``config_name`` Registry
+.. dropdown:: Appendix: Built-in OpenPI Configuration Registry
 
    .. list-table::
       :header-rows: 1
@@ -298,5 +343,3 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - CALVIN
       * - ``pi05_dexjoco``
         - DexJoCo WaterPlant
-      * - ``pi0_custom``
-        - Custom LeRobot

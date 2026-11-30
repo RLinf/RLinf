@@ -197,7 +197,7 @@ Monitor SFT curves on the GPU node with ``tensorboard --logdir logs --port 6006`
    * - Symptom
      - Fix
    * - Out-of-memory error during SFT on a 48 GB GPU
-     - Keep ``actor.model.precision: fp32`` (to preserve FP32 master weights and optimizer states), set ``actor.micro_batch_size: 1`` and ``actor.global_batch_size: 1``, enable ``gradient_checkpointing: true`` and ``sharding_strategy: full_shard`` under ``actor.fsdp_config``, check free memory with ``nvidia-smi``, and increase batch size only after one optimizer step completes.
+     - Keep ``actor.model.precision: fp32`` (to preserve FP32 master weights and optimizer states), set ``actor.micro_batch_size: 1`` and ``actor.global_batch_size: 1``, enable ``gradient_checkpointing: true`` under ``actor.fsdp_config`` (and add ``sharding_strategy: full_shard`` for multi-GPU runs), check free memory with ``nvidia-smi``, and increase batch size only after one optimizer step completes.
    * - Ray worker fails to join the head node
      - Verify mutual ``ping -c 1`` between ``GPU_IP`` and ``CONTROL_IP``, confirm ``RAY_AUTH_MODE=token`` uses identical tokens on both hosts, and check ``ray status`` before launching.
    * - Grippers move unexpectedly on eval startup

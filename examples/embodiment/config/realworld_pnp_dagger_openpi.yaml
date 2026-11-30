@@ -174,7 +174,7 @@ actor:
     adam_eps: 1.0e-08
     weight_decay: 1.0e-10
     clip_grad: 4.0
-    warmup_style: "cosine"
+    lr_scheduler: "constant"
     lr_warmup_steps: 20
     total_training_steps: 1000
 
@@ -182,7 +182,8 @@ actor:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
     use_orig_params: True
-    gradient_checkpointing: False
+    gradient_checkpointing: True
+    gradient_checkpointing_use_reentrant: False
     wrappers:
       state_projection:
         module_names: [state_proj]

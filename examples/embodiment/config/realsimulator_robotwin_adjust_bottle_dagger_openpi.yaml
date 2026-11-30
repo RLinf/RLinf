@@ -200,7 +200,8 @@ actor:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
     use_orig_params: True
-    gradient_checkpointing: False
+    gradient_checkpointing: True
+    gradient_checkpointing_use_reentrant: False
     wrappers:
       state_projection:
         module_names: [state_proj]

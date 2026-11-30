@@ -217,7 +217,7 @@ actor:
     adam_eps: 1.0e-08
     weight_decay: 1.0e-10
     clip_grad: 4.0
-    warmup_style: "cosine"
+    lr_scheduler: "constant"
     lr_warmup_steps: 20
     total_training_steps: 1000
 

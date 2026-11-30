@@ -197,7 +197,7 @@ SFT 在 GPU 节点运行。真机评估使用双节点 Ray 集群：GPU 节点�
    * - 现象
      - 处理方法
    * - 48 GB 单卡 SFT 显存不足（OOM）
-     - 保持 ``actor.model.precision: fp32``\ （确保 FP32 主权重与优化器状态），先设为 ``actor.micro_batch_size: 1``、``actor.global_batch_size: 1``，并在 ``actor.fsdp_config`` 中开启 ``gradient_checkpointing: true`` 与 ``sharding_strategy: full_shard``，用 ``nvidia-smi`` 排查空闲显存，跑通完整更新步后再增大批量。
+     - 保持 ``actor.model.precision: fp32``\ （确保 FP32 主权重与优化器状态），先设为 ``actor.micro_batch_size: 1``、``actor.global_batch_size: 1``，并在 ``actor.fsdp_config`` 中开启 ``gradient_checkpointing: true``\ （多卡训练时配合 ``sharding_strategy: full_shard``），用 ``nvidia-smi`` 排查空闲显存，跑通完整更新步后再增大批量。
    * - Ray worker 无法加入 head 节点
      - 检查 ``GPU_IP`` 与 ``CONTROL_IP`` 双向 ``ping -c 1``，确认两机 ``RAY_AUTH_MODE=token`` 配置了完全一致的认证 token，并用 ``ray status`` 复核。
    * - 评估启动时夹爪自动开合

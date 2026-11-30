@@ -1,7 +1,7 @@
 SFT 与模仿学习
 ==============
 
-需要用监督微调或在线模仿学习为 VLA、WAM 或 VLM 冷启动时，从本节进入。完成 SFT 后，可继续查阅 :doc:`vla_wam_index` 或 :doc:`simulators_index` 用强化学习微调得到的 checkpoint。
+需要用监督微调或在线模仿学习为 VLA、WAM 或 VLM 冷启动时，从本节进入。如需对 π₀ 和 π₀.₅ 做全量微调，请参阅 :doc:`OpenPI 监督微调 <embodied/sft_openpi>`。完成 SFT 后，可继续查阅 :doc:`vla_wam_index` 或 :doc:`simulators_index` 用强化学习微调得到的 checkpoint。
 
 .. grid:: 1 2 3 3
    :gutter: 3
