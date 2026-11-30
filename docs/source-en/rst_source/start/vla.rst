@@ -70,8 +70,7 @@ Need prebuilt Docker images, mainland China mirrors (``--use-mirror`` / ``HF_END
         runner.resume_dir=./logs/<run>/checkpoints/global_step_50
 
       # Pin a run to GPU 0
-      rlinf train maniskill_ppo_mlp \
-        ~cluster.component_placement '+cluster.component_placement={env\,rollout\,actor: 0}'
+      rlinf train maniskill_ppo_mlp --placement 0
 
       # Clear a stale local Ray session (check `ray status` first on shared hosts)
       ray stop

@@ -87,7 +87,7 @@ Discovering and Validating Recipes
 Launching Runs
 --------------
 
-``rlinf train``, ``rlinf eval``, and ``rlinf collect`` accept either a recipe name from ``rlinf list`` (optionally scoped as ``<subgroup>/<name>``) or a path to a local YAML file. Any extra Hydra overrides (``key=value``, ``+key=value``, ``~key``) are forwarded verbatim; pass ``--`` before raw flags.
+Pass a recipe name from ``rlinf list`` (optionally ``<subgroup>/<name>``) or a local YAML path to ``rlinf train``, ``rlinf eval``, or ``rlinf collect``. Extra Hydra overrides are forwarded verbatim; pass ``--`` before raw flags.
 
 .. list-table::
    :header-rows: 1
@@ -97,6 +97,8 @@ Launching Runs
      - Effect
    * - ``--venv <dir>``
      - Run with the Python interpreter and activation environment from ``<dir>``.
+   * - ``--placement <spec>``
+     - Override ``cluster.component_placement``: pass ``--placement 0`` or ``--placement 0-3@a800`` to collocate all components, or repeat ``--placement actor,rollout=0@4090 --placement env=0@franka`` (supports ``<ranks>@<node_group>[,...]`` and preserves untouched components).
    * - ``--log-dir <dir>``
      - Set ``runner.logger.log_path`` explicitly instead of the timestamped ``logs/`` directory.
    * - ``--async``
@@ -119,4 +121,4 @@ Launching Runs
 Shell Scripts Compatibility
 ---------------------------
 
-The underlying shell scripts remain available when running without ``rlinf-cli``: ``rlinf install ...``, ``rlinf train <config>``, and ``rlinf eval <benchmark> <config>``.
+The underlying shell scripts remain available when running without ``rlinf-cli``: ``bash requirements/install.sh ...``, ``bash examples/embodiment/run_embodiment.sh <config>``, and ``bash evaluations/run_eval.sh <benchmark> <config>``.

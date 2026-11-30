@@ -87,7 +87,7 @@ CLI 参考
 启动任务
 --------
 
-``rlinf train``、``rlinf eval`` 与 ``rlinf collect`` 均支持传入 ``rlinf list`` 中的配方名（可带 ``<subgroup>/<name>`` 前缀）或本地 YAML 路径。末尾追加的 Hydra 参数覆盖（``key=value``、``+key=value``、``~key``）会原样透传；如需透传原生标志，在前面加上 ``--``。
+``rlinf train``、``rlinf eval`` 与 ``rlinf collect`` 均支持传入配方名（可带 ``<subgroup>/<name>`` 前缀）或本地 YAML 路径。末尾追加的 Hydra 参数覆盖会原样透传；透传原生标志时在前面加 ``--``。
 
 .. list-table::
    :header-rows: 1
@@ -97,6 +97,8 @@ CLI 参考
      - 作用
    * - ``--venv <dir>``
      - 使用 ``<dir>`` 中的 Python 解释器与激活环境启动任务。
+   * - ``--placement <spec>``
+     - 覆盖 ``cluster.component_placement``：传入 ``--placement 0`` 或 ``--placement 0-3@a800`` 将全部组件共置，或多次传入 ``--placement actor,rollout=0@4090 --placement env=0@franka`` 按组件与异构/真机 ``node_group`` 分配（支持 ``<ranks>@<node_group>[,...]``，未提及的组件保留原配置）。
    * - ``--log-dir <dir>``
      - 显式指定 ``runner.logger.log_path``，覆盖默认带时间戳的 ``logs/`` 目录。
    * - ``--async``
@@ -119,4 +121,4 @@ CLI 参考
 Shell 脚本兼容说明
 ------------------
 
-如果未安装 ``rlinf-cli``，仓库原有的 shell 脚本仍然保留并可直接运行：``rlinf install ...``、``rlinf train <config>`` 与 ``rlinf eval <benchmark> <config>``。
+如果未安装 ``rlinf-cli``，仓库原有的 shell 脚本仍然保留并可直接运行：``bash requirements/install.sh ...``、``bash examples/embodiment/run_embodiment.sh <config>`` 与 ``bash evaluations/run_eval.sh <benchmark> <config>``。

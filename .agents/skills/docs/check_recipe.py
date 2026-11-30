@@ -94,12 +94,12 @@ CLI_PATH_OVERRIDE = re.compile(
 )
 EVAL_RUN_CMD = re.compile(
     r"(?:evaluations/run_eval\.sh\s+(?:[a-z0-9_-]+\s+)?|"
-    r"\brlinf\s+eval\s+(?:--(?:venv|log-dir|benchmark|family|subgroup)\s+\S+\s+|"
+    r"\brlinf\s+eval\s+(?:--(?:venv|log-dir|benchmark|family|subgroup|placement)\s+\S+\s+|"
     r"--(?:dry-run|check)\s+)*(?:[a-z0-9_-]+/)?)"
     r"([A-Za-z0-9_.-]+)"
 )
 ANY_RUN_CMD = re.compile(
-    r"(?:\brlinf\s+(?:train|eval|collect)\s+(?:--(?:venv|log-dir|benchmark|family|subgroup)\s+\S+\s+|"
+    r"(?:\brlinf\s+(?:train|eval|collect)\s+(?:--(?:venv|log-dir|benchmark|family|subgroup|placement)\s+\S+\s+|"
     r"--(?:async|dry-run|check)\s+)*(?:[a-z0-9_-]+/)?|"
     r"examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_]+\.sh\s+|"
     r"examples/embodiment/train_embodied_agent\.py[^\n]*--config-name(?:=|\s+))"

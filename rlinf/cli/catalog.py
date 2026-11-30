@@ -629,6 +629,93 @@ def extract_required_env_vars(
     return sorted(searchpath_vars), sorted(body_vars)
 
 
+def extract_component_placement(
+    spec: RecipeSpec,
+    repo_root: Path,
+) -> dict[str, Any] | None:
+    """Resolve ``cluster.component_placement`` for ``spec``, walking ``defaults:`` recursively.
+
+    Args:
+        spec: Resolved :class:`RecipeSpec`.
+        repo_root: RLinf repository root.
+
+    Returns:
+        Dictionary copy of ``cluster.component_placement`` if found, otherwise ``None``.
+    """
+    search_dirs = [
+        spec.config_dir,
+        *spec.searchpath,
+        repo_root / _FAMILY_CONFIG_ROOTS[spec.family],
+        repo_root / "examples/embodiment/config",
+    ]
+    return _extract_placement_from_yaml(spec.config_file, search_dirs, seen=set())
+
+
+def _extract_placement_from_yaml(
+    yaml_path: Path,
+    search_dirs: list[Path],
+    *,
+    seen: set[Path],
+) -> dict[str, Any] | None:
+    resolved = yaml_path.resolve()
+    if resolved in seen or not resolved.is_file():
+        return None
+    seen.add(resolved)
+
+    parsed = _read_yaml_dict(resolved)
+    if not parsed:
+        return None
+
+    cluster = parsed.get("cluster")
+    if isinstance(cluster, dict) and isinstance(
+        cluster.get("component_placement"), dict
+    ):
+        return dict(cluster["component_placement"])
+
+    raw_defaults = parsed.get("defaults")
+    if not isinstance(raw_defaults, list):
+        return None
+
+    for item in reversed(raw_defaults):
+        candidates: list[tuple[str, str | None]] = []
+        if isinstance(item, str):
+            if item.startswith("override ") or item == "_self_":
+                continue
+            if "@" in item:
+                rel_part, pkg_part = item.split("@", 1)
+                candidates.append((rel_part.strip().lstrip("/"), pkg_part.strip()))
+            else:
+                candidates.append((item.strip().lstrip("/"), None))
+        elif isinstance(item, dict):
+            for key, val in item.items():
+                key_str = str(key).strip()
+                if key_str.startswith("override ") or not isinstance(val, str):
+                    continue
+                if "@" in key_str:
+                    k_rel, pkg_part = key_str.split("@", 1)
+                    pkg: str | None = pkg_part.strip()
+                else:
+                    k_rel, pkg = key_str, None
+                k_rel = k_rel.strip().lstrip("/")
+                candidates.append((f"{k_rel}/{val.strip()}", pkg))
+
+        for rel, target_pkg in candidates:
+            rel_file = rel if rel.endswith((".yaml", ".yml")) else f"{rel}.yaml"
+            for base_dir in search_dirs:
+                cand = (base_dir / rel_file).resolve()
+                if not cand.is_file():
+                    continue
+                if target_pkg == "cluster":
+                    pkg_parsed = _read_yaml_dict(cand)
+                    if isinstance(pkg_parsed.get("component_placement"), dict):
+                        return dict(pkg_parsed["component_placement"])
+                nested = _extract_placement_from_yaml(cand, search_dirs, seen=seen)
+                if nested is not None:
+                    return nested
+                break
+    return None
+
+
 def inspect_recipe(spec: RecipeSpec, repo_root: Path) -> dict[str, Any]:
     """Extract a concise, human- and JSON-friendly metadata summary for ``spec``.
 
@@ -683,6 +770,9 @@ def inspect_recipe(spec: RecipeSpec, repo_root: Path) -> dict[str, Any]:
     )
 
     model_path = actor_model.get("model_path") or rollout_model.get("model_path")
+    component_placement = cluster.get("component_placement")
+    if component_placement is None:
+        component_placement = extract_component_placement(spec, repo_root)
     return {
         "name": spec.name,
         "qualified_name": spec.qualified_name,
@@ -692,7 +782,7 @@ def inspect_recipe(spec: RecipeSpec, repo_root: Path) -> dict[str, Any]:
         "entry_script": _rel(spec.entry_script),
         "defaults": defaults_list,
         "num_nodes": cluster.get("num_nodes"),
-        "component_placement": cluster.get("component_placement"),
+        "component_placement": component_placement,
         "task_type": runner.get("task_type"),
         "max_epochs": runner.get("max_epochs"),
         "max_steps": runner.get("max_steps"),

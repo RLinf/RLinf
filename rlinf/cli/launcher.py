@@ -30,7 +30,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Sequence, TextIO
 
-from .catalog import RecipeMode, RecipeSpec, extract_required_env_vars
+from .catalog import (
+    RecipeMode,
+    RecipeSpec,
+    extract_component_placement,
+    extract_required_env_vars,
+)
 
 _KEY_ENV_KEYS: tuple[str, ...] = (
     "REPO_PATH",
@@ -322,6 +327,145 @@ def load_venv_activate_env(
     return env
 
 
+def _hydra_escape_key(key: str) -> str:
+    return key.replace("\\", "\\\\").replace(",", "\\,").replace(":", "\\:")
+
+
+def _hydra_format_value(val: object) -> str:
+    if isinstance(val, dict):
+        inner = ", ".join(
+            f"{_hydra_escape_key(str(k))}: {_hydra_format_value(v)}"
+            for k, v in val.items()
+        )
+        return "{" + inner + "}"
+    if isinstance(val, list):
+        return "[" + ", ".join(_hydra_format_value(v) for v in val) + "]"
+    s = str(val)
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _parse_placement_value(raw_value: str) -> str | dict[str, str]:
+    """Parse ``<ranks>`` or ``<ranks>@<node_group>`` into a placement value."""
+    spec = raw_value.strip()
+    if "@" not in spec:
+        if not spec:
+            raise ValueError(
+                "Empty placement rank specification. Expected e.g. '0', '0-3', or '0@4090'."
+            )
+        return spec
+
+    ranks_part, ng_part = spec.split("@", 1)
+    ranks = ranks_part.strip()
+    if "@" in ng_part:
+        raise ValueError(
+            f"Invalid '--placement' spec '{raw_value}': multiple '@' separators are not allowed."
+        )
+    groups = [g.strip() for g in ng_part.split(",") if g.strip()]
+    if not ranks or not groups:
+        raise ValueError(
+            f"Invalid '--placement' spec '{raw_value}'. "
+            "Expected '<ranks>@<node_group>[,<node_group>...]' (e.g. '0@franka' or '0-15@a800,4090')."
+        )
+    return {"node_group": ",".join(groups), "placement": ranks}
+
+
+def _build_placement_overrides(
+    recipe: RecipeSpec,
+    repo_root: Path,
+    placements: Sequence[str],
+    existing_overrides: Sequence[str],
+) -> list[str]:
+    """Translate ``--placement`` flags into valid Hydra ``cluster.component_placement`` overrides."""
+    if not placements:
+        return []
+
+    if any(
+        item.lstrip("+~").startswith("cluster.component_placement")
+        for item in existing_overrides
+    ):
+        raise ValueError(
+            "Cannot combine '--placement' with raw 'cluster.component_placement' Hydra overrides."
+        )
+
+    cleaned = [p.strip() for p in placements]
+    if any(not p for p in cleaned):
+        raise ValueError(
+            "Empty '--placement' value. Expected e.g. '0', '0-3@a800', or 'actor=0-3'."
+        )
+
+    has_eq = ["=" in p for p in cleaned]
+    if any(has_eq) and not all(has_eq):
+        raise ValueError(
+            "Cannot mix collocated '--placement <ranks>[@<node_group>]' with "
+            "per-component '--placement <comp>=<ranks>[@<node_group>]'. "
+            "Use one form consistently."
+        )
+
+    base_placement = extract_component_placement(recipe, repo_root) or {}
+
+    if not any(has_eq):
+        if len(cleaned) > 1:
+            raise ValueError(
+                f"Expected a single collocated '--placement <ranks>' value, got {cleaned}. "
+                "Use '--placement 0,1' or '--placement 0-1' for multiple ranks."
+            )
+        placement_val = _parse_placement_value(cleaned[0])
+        components: list[str] = []
+        for raw_key in base_placement:
+            for comp in str(raw_key).split(","):
+                comp = comp.strip()
+                if comp and comp not in components:
+                    components.append(comp)
+        if not components:
+            raise ValueError(
+                f"Recipe '{recipe.qualified_name}' does not declare 'cluster.component_placement'. "
+                "Specify component names explicitly, e.g. '--placement actor,env,rollout=0'."
+            )
+        final_mapping: dict[str, object] = {",".join(components): placement_val}
+    else:
+        parsed_entries: list[tuple[list[str], str | dict[str, str]]] = []
+        overridden_components: set[str] = set()
+        for item in cleaned:
+            raw_comps, raw_rank_spec = item.split("=", 1)
+            comps = [c.strip() for c in raw_comps.split(",") if c.strip()]
+            if not comps or not raw_rank_spec.strip():
+                raise ValueError(
+                    f"Invalid '--placement' spec '{item}'. "
+                    "Expected '<component>[,<component>...]=<ranks>[@<node_group>]'."
+                )
+            placement_val = _parse_placement_value(raw_rank_spec)
+            dups = [c for c in comps if c in overridden_components]
+            if dups:
+                raise ValueError(
+                    f"Duplicate component(s) in '--placement': {', '.join(dups)}."
+                )
+            overridden_components.update(comps)
+            parsed_entries.append((comps, placement_val))
+
+        final_mapping = {}
+        # Preserve untouched components from the recipe's base placement.
+        for raw_key, raw_val in base_placement.items():
+            remaining = [
+                c.strip()
+                for c in str(raw_key).split(",")
+                if c.strip() and c.strip() not in overridden_components
+            ]
+            if remaining:
+                final_mapping[",".join(remaining)] = raw_val
+        for comps, placement_val in parsed_entries:
+            final_mapping[",".join(comps)] = placement_val
+
+    entries = ", ".join(
+        f"{_hydra_escape_key(str(k))}: {_hydra_format_value(v)}"
+        for k, v in final_mapping.items()
+    )
+    return [
+        "~cluster.component_placement",
+        f"+cluster.component_placement={{{entries}}}",
+    ]
+
+
 def build_launch_plan(
     recipe: RecipeSpec,
     repo_root: Path,
@@ -329,6 +473,7 @@ def build_launch_plan(
     *,
     log_dir: Path | None = None,
     venv: Path | None = None,
+    placements: Sequence[str] = (),
     base_env: Mapping[str, str] | None = None,
     python_executable: str | None = None,
 ) -> LaunchPlan:
@@ -390,6 +535,10 @@ def build_launch_plan(
         if not _has_override_key(overrides, "runner.logger.log_path"):
             command.append(f"runner.logger.log_path={resolved_log_dir}")
 
+    placement_overrides = _build_placement_overrides(
+        recipe, repo_root, placements, overrides
+    )
+    command.extend(placement_overrides)
     command.extend(overrides)
     env_search_dirs = [
         recipe.config_dir,

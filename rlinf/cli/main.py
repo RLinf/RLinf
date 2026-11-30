@@ -58,6 +58,7 @@ _KNOWN_LAUNCH_FLAGS: tuple[str, ...] = (
     "--benchmark",
     "--log-dir",
     "--venv",
+    "--placement",
     "--dry-run",
     "--check",
     "--async",
@@ -388,6 +389,18 @@ def _build_parser() -> argparse.ArgumentParser:
             "--venv",
             type=Path,
             help="Virtual environment directory whose Python should run this command.",
+        )
+        sub.add_argument(
+            "--placement",
+            action="append",
+            dest="placements",
+            default=[],
+            metavar="SPEC",
+            help=(
+                "Override cluster.component_placement (e.g. '--placement 0', "
+                "'--placement 0-3@a800', or repeatable '--placement actor=0-3@4090 "
+                "--placement env=0@franka')."
+            ),
         )
         sub.add_argument(
             "--dry-run",
@@ -757,6 +770,7 @@ def _handle_launch(
         overrides,
         log_dir=args.log_dir,
         venv=args.venv,
+        placements=args.placements,
     )
     return execute_launch_plan(
         plan,

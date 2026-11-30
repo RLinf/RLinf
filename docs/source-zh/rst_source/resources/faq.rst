@@ -62,7 +62,7 @@
 .. code-block:: bash
 
    rlinf train <config_name> \
-     ~cluster.component_placement '+cluster.component_placement={actor\,rollout\,env: 0}' \
+     --placement 0 \
      env.train.total_num_envs=8 \
      actor.micro_batch_size=1 \
      actor.global_batch_size=8 \

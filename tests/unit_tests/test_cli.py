@@ -1728,3 +1728,241 @@ def test_use_without_hook_prints_manual_source_and_lists_venvs(tmp_path):
     )
     assert rc_missing == 2
     assert "not found" in err_missing.getvalue()
+
+
+def test_placement_flag_collocated_per_component_and_partial_compose(monkeypatch):
+    import hydra
+    from omegaconf import OmegaConf
+
+    from rlinf.cli.catalog import extract_component_placement
+
+    # 1. Collocated shorthand on direct YAML and inherited-defaults YAML.
+    for target, placement_arg, expected in (
+        ("maniskill_ppo_mlp", "2", {"env,rollout,actor": "2"}),
+        (
+            "libero_spatial_ppo_openpi_pi05",
+            "0-3",
+            {"actor,env,rollout": "0-3"},
+        ),
+        (
+            "libero_spatial_ppo_openpi_pi05",
+            "0,2",
+            {"actor,env,rollout": "0,2"},
+        ),
+    ):
+        spec = resolve_recipe(target, RecipeMode.TRAIN, REPO_ROOT)
+        plan = build_launch_plan(
+            spec,
+            REPO_ROOT,
+            placements=[placement_arg],
+            base_env={},
+            python_executable="/usr/bin/python3",
+        )
+        hydra_overrides = [
+            tok for tok in plan.command if "cluster.component_placement" in tok
+        ]
+        monkeypatch.setenv("REPO_PATH", str(REPO_ROOT))
+        monkeypatch.setenv("EMBODIED_PATH", str(REPO_ROOT / "examples/embodiment"))
+        with hydra.initialize_config_dir(
+            config_dir=str(spec.config_dir), version_base="1.1"
+        ):
+            cfg = hydra.compose(config_name=spec.name, overrides=hydra_overrides)
+        assert (
+            OmegaConf.to_container(cfg.cluster.component_placement, resolve=True)
+            == expected
+        )
+
+    # 2. Disaggregated / per-component override via repeatable --placement.
+    spec = resolve_recipe("libero_spatial_ppo_openpi_pi05", RecipeMode.TRAIN, REPO_ROOT)
+    assert extract_component_placement(spec, REPO_ROOT) == {"actor,env,rollout": "all"}
+    plan = build_launch_plan(
+        spec,
+        REPO_ROOT,
+        placements=["actor=0-1", "env,rollout=2-3:0-7"],
+        base_env={},
+        python_executable="/usr/bin/python3",
+    )
+    hydra_overrides = [
+        tok for tok in plan.command if "cluster.component_placement" in tok
+    ]
+    with hydra.initialize_config_dir(
+        config_dir=str(spec.config_dir), version_base="1.1"
+    ):
+        cfg = hydra.compose(config_name=spec.name, overrides=hydra_overrides)
+    assert OmegaConf.to_container(cfg.cluster.component_placement, resolve=True) == {
+        "actor": "0-1",
+        "env,rollout": "2-3:0-7",
+    }
+
+    # 3. Partial override preserves untouched components (including robot node_group dicts).
+    real_spec = resolve_recipe(
+        "realworld_dummy_franka_sac_cnn", RecipeMode.TRAIN, REPO_ROOT
+    )
+    real_plan = build_launch_plan(
+        real_spec,
+        REPO_ROOT,
+        placements=["actor=1"],
+        base_env={},
+        python_executable="/usr/bin/python3",
+    )
+    real_overrides = [
+        tok for tok in real_plan.command if "cluster.component_placement" in tok
+    ]
+    with hydra.initialize_config_dir(
+        config_dir=str(real_spec.config_dir), version_base="1.1"
+    ):
+        real_cfg = hydra.compose(config_name=real_spec.name, overrides=real_overrides)
+    got_real = OmegaConf.to_container(
+        real_cfg.cluster.component_placement, resolve=True
+    )
+    assert got_real["actor"] == "1"
+    assert got_real["env"] == {"node_group": "franka", "placement": "0"}
+    assert got_real["rollout"] == "0-0"
+
+    # 4. Heterogeneous and real-world @<node_group> syntax (collocated, multi-group, @node).
+    het_plan = build_launch_plan(
+        spec,
+        REPO_ROOT,
+        placements=[
+            "actor=0-15@a800,4090",
+            "rollout=0@4090",
+            "env=0@franka",
+        ],
+        base_env={},
+        python_executable="/usr/bin/python3",
+    )
+    het_overrides = [
+        tok for tok in het_plan.command if "cluster.component_placement" in tok
+    ]
+    with hydra.initialize_config_dir(
+        config_dir=str(spec.config_dir), version_base="1.1"
+    ):
+        het_cfg = hydra.compose(config_name=spec.name, overrides=het_overrides)
+    assert OmegaConf.to_container(
+        het_cfg.cluster.component_placement, resolve=True
+    ) == {
+        "actor": {"node_group": "a800,4090", "placement": "0-15"},
+        "rollout": {"node_group": "4090", "placement": "0"},
+        "env": {"node_group": "franka", "placement": "0"},
+    }
+
+    col_ng_plan = build_launch_plan(
+        spec,
+        REPO_ROOT,
+        placements=["0-3@a800"],
+        base_env={},
+        python_executable="/usr/bin/python3",
+    )
+    col_ng_overrides = [
+        tok for tok in col_ng_plan.command if "cluster.component_placement" in tok
+    ]
+    with hydra.initialize_config_dir(
+        config_dir=str(spec.config_dir), version_base="1.1"
+    ):
+        col_ng_cfg = hydra.compose(config_name=spec.name, overrides=col_ng_overrides)
+    assert OmegaConf.to_container(
+        col_ng_cfg.cluster.component_placement, resolve=True
+    ) == {"actor,env,rollout": {"node_group": "a800", "placement": "0-3"}}
+
+    # 5. rlinf show surfaces inherited component_placement.
+    out_show = io.StringIO()
+    assert (
+        main(
+            ["show", "libero_spatial_ppo_openpi_pi05"],
+            repo_root=REPO_ROOT,
+            stream=out_show,
+        )
+        == 0
+    )
+    assert "Placement:" in out_show.getvalue()
+    assert "actor,env,rollout" in out_show.getvalue()
+
+
+def test_placement_flag_validation_errors():
+    for bad_argv, expected_msg in (
+        (
+            [
+                "train",
+                "maniskill_ppo_mlp",
+                "--placement",
+                "0",
+                "--placement",
+                "1",
+                "--dry-run",
+            ],
+            "single collocated",
+        ),
+        (
+            [
+                "train",
+                "maniskill_ppo_mlp",
+                "--placement",
+                "0",
+                "--placement",
+                "actor=1",
+                "--dry-run",
+            ],
+            "Cannot mix",
+        ),
+        (
+            [
+                "train",
+                "maniskill_ppo_mlp",
+                "--placement",
+                "actor=0",
+                "--placement",
+                "actor,env=1",
+                "--dry-run",
+            ],
+            "Duplicate component",
+        ),
+        (
+            ["train", "maniskill_ppo_mlp", "--placement", "actor=", "--dry-run"],
+            "Invalid '--placement'",
+        ),
+        (
+            [
+                "train",
+                "maniskill_ppo_mlp",
+                "--placement",
+                "0@",
+                "--dry-run",
+            ],
+            "Invalid '--placement'",
+        ),
+        (
+            [
+                "train",
+                "maniskill_ppo_mlp",
+                "--placement",
+                "actor=@4090",
+                "--dry-run",
+            ],
+            "Invalid '--placement'",
+        ),
+        (
+            [
+                "train",
+                "maniskill_ppo_mlp",
+                "--placement",
+                "actor=0@a@b",
+                "--dry-run",
+            ],
+            "multiple '@'",
+        ),
+        (
+            [
+                "train",
+                "maniskill_ppo_mlp",
+                "--placement",
+                "0",
+                "cluster.component_placement.actor=0",
+                "--dry-run",
+            ],
+            "Cannot combine '--placement'",
+        ),
+    ):
+        err = io.StringIO()
+        rc = main(bad_argv, repo_root=REPO_ROOT, stream=io.StringIO(), err_stream=err)
+        assert rc == 2, f"Expected exit 2 for {bad_argv}, got {rc}"
+        assert expected_msg in err.getvalue(), f"Unexpected stderr: {err.getvalue()}"
