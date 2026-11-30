@@ -122,6 +122,8 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
 .. _realworld-eval-config:
 
+.. _realworld-eval-configs:
+
 .. dropdown:: Evaluation Config Reference
 
    Available configs under ``evaluations/realworld/`` (``realworld`` skips simulator env setup; missing names fall back to eval-ready configs in ``examples/embodiment/config/`` that define ``rollout.model``):
@@ -150,6 +152,9 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
         - π₀.₅
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM (2 nodes)
+        - π₀.₅
+      * - ``realworld_ur5e_openpi_pi05_eval.yaml``
+        - :doc:`UR5e <../../examples/embodied/ur5e>` (1 workstation)
         - π₀.₅
 
    Core fields to update in real-robot configs:

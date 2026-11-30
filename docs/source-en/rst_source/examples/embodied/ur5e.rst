@@ -1,390 +1,258 @@
 UR5e Setup and Control
 ======================
 
-Set up a UR5e, a USB-RS485 Robotiq 2F-85, one environment-mounted Orbbec Femto
-Bolt camera, and a SpaceMouse on one controller computer. Use the camera's RGB
-stream, check the driver and
-teleoperation, record LeRobot demonstrations, then fine-tune and deploy a
-π₀.₅ policy with the same observations and Cartesian-delta actions.
+Collect SpaceMouse demonstrations on a UR5e, fine-tune OpenPI π₀.₅,
+and evaluate the trained policy on the robot.
 
 Overview
 --------
 
-| **Prerequisites:** A Linux controller computer and a UR5e or URSim e-Series configured as UR5.
+.. grid:: 2 4 4 4
+   :gutter: 2
 
-The ``UR5e`` robot composes an arm registered under ``ur_rtde``, an optional
-independent Robotiq gripper, and explicitly configured cameras. Its arm action
-is an absolute TCP pose in the robot base frame. A local loop sends that target
-through the SDK's ``servoL`` position controller. The collection environment
-converts lower-rate SpaceMouse increments into these absolute targets.
+   .. grid-item-card:: Robot
+      :text-align: center
 
-The driver uses the controller's configured TCP and payload. Prepare those
-settings in PolyScope for the tool you fit. URSim with PolyScope 5.26.3 is the
-controller simulation used for the integration checks described here.
+      UR5e · Robotiq 2F-85
 
-Hardware Setup
---------------
+   .. grid-item-card:: Sensors and Teleoperation
+      :text-align: center
 
-Prepare a reachable controller before opening the RLinf connection. Use URSim
-for initial driver checks, then apply the manufacturer's setup procedure to
-your physical arm.
+      Orbbec Femto Bolt RGB · SpaceMouse
+
+   .. grid-item-card:: Workflow
+      :text-align: center
+
+      LeRobot collection · OpenPI π₀.₅ SFT and evaluation
+
+   .. grid-item-card:: Hardware
+      :text-align: center
+
+      Linux robot workstation · NVIDIA GPU for SFT and evaluation
+
+| **Prerequisites:** Connect the devices above and a physical keyboard or a/b/c pedal to the Linux robot workstation. Connect the Robotiq gripper by USB–RS485 and make the UR5e controller reachable from the workstation. Use an NVIDIA GPU on each host that runs SFT or evaluation. See :doc:`Installation </rst_source/start/installation>` for system prerequisites.
+
+Observation and Action
+~~~~~~~~~~~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 30 70
+   :widths: 20 80
 
-   * - Component
-     - Requirement
-   * - Controller
-     - UR5e or URSim e-Series configured as UR5. Control sessions require Remote Control and NORMAL / RUNNING state; receive-only sampling requires reachable, enabled RTDE.
-   * - Network services
-     - Dashboard (29999), Primary / Secondary (30001 / 30002), Real-time (30003), and RTDE (30004) enabled in PolyScope and reachable from the driver. The SDK uses these controller interfaces for its connection and control script.
-   * - Controller computer
-     - Linux computer with an RLinf Python environment and a network path to the robot controller.
-   * - Collection devices
-     - SpaceMouse, a physical keyboard or a/b/c pedal, a camera, and a Robotiq 2F-85 connected through USB-RS485 on the same Linux computer.
-
-Follow the `ur_rtde controller setup instructions
-<https://sdurobotics.gitlab.io/ur_rtde/pages/getting_started/environment_setup.html>`_
-to enable the services and Remote Control. Manage power, brakes, and safety
-recovery through your normal controller procedure before connecting.
+   * - Field
+     - Format
+   * - Observation
+     - The ``main`` RGB image and a seven-value state: gripper width, XYZ position, and xyz Euler angles relative to the TCP pose measured at reset. Width and position are in metres and angles are in radians.
+   * - Action
+     - Seven normalized values: XYZ and roll/pitch/yaw increments in the current tool frame, followed by the gripper command. A negative gripper value closes the jaws and a positive value opens them.
+   * - Reward
+     - The operator labels the episode outcome. SFT learns from successful demonstrations.
+   * - Prompt
+     - Set ``task_description`` to describe the task. Use the same instruction for collection and evaluation.
 
 Setup and Run
 -------------
 
-Follow :doc:`Installation </rst_source/start/installation>` for platform
-prerequisites and clone the repository. From its root, install and activate the
-UR5e and OpenPI environment:
+.. include:: _setup_common.rst
 
 .. tab-set::
 
-   .. tab-item:: UR5e and OpenPI
+   .. tab-item:: 1. Setup and Hardware Check
+
+      **Install.** On each host, clone RLinf and activate the UR5e and OpenPI environment:
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model openpi --env ur5e --venv .venv-ur5e
-         source .venv-ur5e/bin/activate
-         export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+         git clone https://github.com/RLinf/RLinf.git
+         cd RLinf
+         bash requirements/install.sh embodied --model openpi --env ur5e
+         source .venv/bin/activate
 
-This installs OpenPI together with ``ur_rtde``, Orbbec capture, SpaceMouse,
-serial Modbus, keyboard input, and LeRobot collection dependencies. Keep this environment activated for
-subsequent commands.
+      **Check the controller.** Set the TCP and payload in PolyScope and
+      follow the `ur_rtde controller setup guide <https://sdurobotics.gitlab.io/ur_rtde/pages/getting_started/environment_setup.html>`_.
+      The robot workstation needs network access to the Dashboard (29999),
+      Primary and Secondary (30001 and 30002), real-time (30003), and RTDE
+      (30004) services. A control session requires Remote Control and a
+      controller in NORMAL / RUNNING state.
 
-The Orbbec SDK is installed as ``pyorbbecsdk2==2.1.2`` and imports as
-``pyorbbecsdk``. Device permissions and stream checks are covered below.
+      An optional check with mock devices verifies that RLinf can construct
+      the robot and read its expected observations without hardware:
 
-Check the Driver
-~~~~~~~~~~~~~~~~
+      .. code-block:: bash
 
-Check the driver before combining the arm with the collection devices. For
-simulation, use URSim e-Series configured as UR5; the integration was checked
-with ``universalrobots/ursim_e-series:5.26.3``. Follow the `official URSim Docker
-instructions <https://github.com/UniversalRobots/Universal_Robots_Client_Library/blob/master/doc/setup/ursim_docker.rst>`_
-to make the controller ports reachable from the driver computer or container.
-Replace the example address below with your controller address.
+         python -m toolkits.realworld_check.check_robot_parts UR5e --mock \
+           --arg robot_ip=192.168.56.101 --arg node_rank=0
 
-You can first check robot registration and observation shapes against fake SDKs:
+      To read controller feedback without opening a control session,
+      replace the example IP with your controller's address:
+
+      .. code-block:: bash
+
+         python -m toolkits.realworld_check.test_ur_controller \
+           --robot-ip 192.168.56.101 --receive-only --frequency 10 --samples 10
+
+      The check prints ten RTDE samples. To get the xyz Euler pose used by
+      the configuration, run the same tool with ``--read-only`` in place
+      of ``--receive-only`` and record its ``TCP pose (m, xyz Euler rad)``
+      line. This opens an exclusive control session and sends no position
+      targets.
+
+      **Check the Orbbec RGB stream.** Follow the
+      serial-number and RGB checks in the
+      :doc:`Orbbec camera guide <franka_orbbec>`. If Linux cannot open the camera, apply
+      the udev rules in the
+      `Orbbec Linux installation guide <https://orbbec.github.io/pyorbbecsdk/source/2_installation/install_the_package.html>`_.
+      The UR5e installer already provides the camera SDK.
+
+      .. dropdown:: URSim and servo timing
+
+         For controller checks, configure URSim e-Series as UR5. Follow the
+         `URSim networking instructions <https://github.com/UniversalRobots/Universal_Robots_Client_Library/blob/master/doc/setup/ursim_docker.rst>`_
+         to expose the controller interfaces. Use the
+         `ur_rtde real-time setup guide <https://sdurobotics.gitlab.io/ur_rtde/pages/core_concepts/guides/realtime_setup.html>`_
+         to validate servo timing on the robot workstation under load.
+
+   .. tab-item:: 2. Teleoperation and Collection
+
+      Set the hardware, camera mapping, and episode count in
+      ``examples/embodiment/config/realworld_ur5e_collect_data.yaml``. Set the
+      task, reset pose, and limits under ``override_cfg`` in the shared
+      environment configuration,
+      ``examples/embodiment/config/env/realworld_ur5e_collect.yaml``.
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 37 63
+
+         * - What to set
+           - Value
+         * - Controller and gripper
+           - The UR5e IP in ``robot_ip`` and the USB–RS485 device path in ``gripper_connection``.
+         * - Camera
+           - Use the same serial number in ``camera_serials`` and in ``env.eval.override_cfg.camera_names``, which maps the serial number to ``main``.
+         * - Reset and workspace
+           - Fill ``reset_ee_pose``, ``ee_pose_limit_min``, and ``ee_pose_limit_max`` as [x, y, z, rx, ry, rz] in the robot base frame, in metres and xyz Euler radians. Choose a reset pose inside the configured limits.
+         * - Task
+           - Set ``task_description`` to the instruction for the task and ``runner.num_data_episodes`` to the desired number of successful episodes.
+
+      .. dropdown:: Camera, input device, and reset options
+
+         To check framing on a desktop, enable ``env.eval.override_cfg.enable_camera_player``.
+         Use ``camera_crop_regions`` to adjust the crop. Collection
+         records 224 × 224 RGB images by default. Keep the collection rate
+         and dataset FPS consistent if you change either setting.
+
+         Give the runtime user access to the SpaceMouse, camera, serial
+         adapter, and keyboard or pedal. Select the keyboard explicitly with
+         ``env.eval.keyboard_device`` if discovery picks the wrong device.
+         The collector listens to the physical device through Linux evdev.
+
+         Collection leaves the gripper as-is on reset by default.
+         Enable ``open_gripper_on_reset`` to release it before TCP return.
+         Confirm the reset path and clear the space around the fingers before
+         connecting the gripper, which can move during activation.
+
+      Launch collection from the repository root:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/collect_data.sh realworld_ur5e_collect_data
+
+      Move the SpaceMouse puck to translate or rotate the TCP. The left
+      button closes the gripper and the right button opens it. On the
+      keyboard or pedal, press **a** to start, **b** to mark a segment,
+      and **c** to save a successful episode. Press **a** again to discard
+      the active recording.
+
+      The TCP returns to the configured pose at startup and after each saved
+      episode. Restore the task objects before starting another recording.
+      The run writes ``lerobot_dataset/`` under its timestamped log directory.
+      Inspect one episode before recording the full dataset.
+
+   .. tab-item:: 3. SFT and Evaluation
+
+      **Prepare data and weights.** On the training host, copy the recorded
+      LeRobot directory to ``./data/ur5e_dataset`` and compute normalization
+      statistics from the repository root:
+
+      .. code-block:: bash
+
+         python toolkits/lerobot/calculate_norm_stats.py \
+           --config-name pi05_ur5e --repo-id data/ur5e_dataset
+
+      For this example the statistics file is
+      ``./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json``. Use the actual
+      path printed by the tool if you changed the dataset location.
+
+      Follow **Download and Convert** in the **BEHAVIOR-1K** tab of
+      :doc:`OpenPI SFT <sft_openpi>` to download and convert the π₀.₅ base
+      weights. Pass the UR5e statistics to ``--input-norm-stats`` and set
+      ``--action-horizon 20``. Keep action dimension ``32``,
+      max token length ``200``, and output directory ``./pi05_base_openpi``.
+
+      **Train.** Set the batch size and GPU placement for your training
+      host in ``examples/sft/config/realworld_ur5e_sft_openpi_pi05.yaml``.
+      Pass the three local paths at launch:
+
+      .. code-block:: bash
+
+         bash examples/sft/run_vla_sft.sh realworld_ur5e_sft_openpi_pi05 \
+           data.train_data_paths=./data/ur5e_dataset \
+           actor.model.model_path=./pi05_base_openpi \
+           actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
+
+      Checkpoints are saved under
+      ``ur5e_openpi_sft/checkpoints/`` in the timestamped training log directory.
+
+      **Evaluate.** On the robot workstation, copy the selected checkpoint
+      directory and the same statistics file. Place the checkpoint under
+      ``./checkpoints/ur5e_openpi_sft/`` and replace the example step number
+      in the command with the saved step. Use the same relative statistics
+      path as on the training host. Fill in the hardware and task in
+      ``evaluations/realworld/realworld_ur5e_openpi_pi05_eval.yaml``.
+      Evaluation inherits the reset pose and limits from the shared
+      environment configuration above. Keep the camera view, action scales,
+      and control rate aligned with collection. The evaluation template opens
+      the gripper before TCP reset.
+
+      Check the reset path and keep the robot stop controls within reach
+      before starting evaluation:
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh realworld realworld_ur5e_openpi_pi05_eval \
+           rollout.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
+           rollout.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
+
+      Press **a** on the physical keyboard or pedal to start the policy,
+      **c** for success, or **b** for failure. Either outcome ends the
+      episode and returns the TCP to its reset pose. Restore the task
+      objects before the next trial. Press Ctrl-C to exit.
+
+Results and Troubleshooting
+---------------------------
+
+Open TensorBoard to follow training loss. See
+:doc:`Training Metrics <../../reference/metrics>` for metric definitions.
 
 .. code-block:: bash
 
-   python -m toolkits.realworld_check.check_robot_parts UR5e --mock \
-     --arg robot_ip=192.168.56.101 --arg node_rank=0
+   tensorboard --logdir ./logs
 
-A successful check ends with ``OK: every part connected, observed what it declares, and let go.``
-To read the controller without starting its control script, use receive-only mode:
-
-.. code-block:: bash
-
-   python -m toolkits.realworld_check.test_ur_controller \
-     --robot-ip 192.168.56.101 --receive-only --frequency 10 --samples 10
-
-This logs ten feedback samples and disconnects. Its native UR TCP pose is
-``[x, y, z, rx, ry, rz]`` with a rotation vector in radians. To obtain the xyz
-Euler representation used by the reset and workspace settings, run:
-
-.. code-block:: bash
-
-   python -m toolkits.realworld_check.test_ur_controller \
-     --robot-ip 192.168.56.101 --read-only
-
-Record the ``TCP pose (m, xyz Euler rad)`` line for configuration. This mode
-starts the SDK control script, prints the measured state, and disconnects
-without sending a position target. It requires Remote Control and
-NORMAL / RUNNING controller state.
-
-.. warning::
-
-   Give the driver exclusive controller access. Opening a control session starts
-   the SDK's URScript program; disconnecting stops it. Manage power, brakes,
-   and safety recovery through PolyScope before connecting.
-
-For an interactive motion check in URSim, omit ``--read-only`` and enter:
-
-.. code-block:: text
-
-   where
-   offset 1 0 0
-   offset -1 0 0
-   quit
-
-Each offset is in millimetres in the base frame, preserves orientation, and
-is interpolated over one second; the maximum offset length is 5 mm. Wait for
-motion to settle between commands. ``quit``, EOF, and Ctrl-C close the session.
-For a real-robot check, follow the robot's bench procedure and keep its normal
-stop controls available; closing this session is not an emergency stop.
-
-The servo loop runs on the computer that owns the arm connection. Validate its
-timing under the expected load using the `ur_rtde real-time setup guide
-<https://sdurobotics.gitlab.io/ur_rtde/pages/core_concepts/guides/realtime_setup.html>`_.
-
-Observation and Action
-----------------------
-
-Use the arm's named fields when building a task. Each observation is a
-``float32`` array, and Cartesian values use the robot base frame.
+Evaluation saves video under the run's log directory. Play it back to
+check the task outcome and camera framing.
+See the :ref:`real-world evaluation configuration reference <realworld-eval-configs>`
+for the shared launcher settings.
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 16 56
+   :widths: 34 66
 
-   * - Field
-     - Shape
-     - Meaning
-   * - ``tcp_pose``
-     - ``(7,)``
-     - Position in metres followed by quaternion ``[qx, qy, qz, qw]``. The driver converts the UR rotation vector to this representation.
-   * - ``tcp_vel``
-     - ``(6,)``
-     - Linear velocity in m/s followed by angular velocity in rad/s.
-   * - ``arm_joint_position``
-     - ``(6,)``
-     - Joint angles in radians.
-   * - ``arm_joint_velocity``
-     - ``(6,)``
-     - Joint velocities in rad/s.
-
-The driver accepts an absolute TCP target ``[x, y, z, qx, qy, qz, qw]`` in
-the base frame and converts its quaternion to the rotation vector used by
-``servoL``. The local servo holds the latest target between environment steps;
-it starts on the first motion command.
-
-Set ``frequency`` (default 500 Hz), ``lookahead_time`` (0.1 s), and ``gain``
-(300) in the hardware configuration for this position servo.
-
-If the servo fails, subsequent state reads and actions report the error.
-Disconnect and resolve the controller fault before reconnecting. The
-collection environment's TCP reset is described under `Collect Demonstrations`_.
-
-Check the Orbbec RGB Camera
----------------------------
-
-Follow :doc:`Orbbec camera setup <franka_orbbec>` to find the Femto Bolt serial
-number and verify standalone RGB capture. The UR installer already provides
-the SDK. The collection template requests 1280 × 720 at 15 fps with depth
-disabled. The backend supplies BGR; UR collection records RGB.
-
-Keep the camera mounting, view, crop, and image name consistent between
-collection and policy execution. Enter the selected serial in the collection
-configuration described below.
-
-Collect Demonstrations
------------------------
-
-After the driver and camera checks, configure
-``examples/embodiment/config/realworld_ur5e_collect_data.yaml``. The recipe keeps
-the arm, gripper, environment camera, and environment on node 0. Replace ``ROBOT_IP``, the
-Robotiq serial path, and ``CAMERA_SERIAL`` in the hardware entry; replace the
-same serial in ``env.eval.override_cfg.camera_names`` so the chosen view is
-named ``main``. ``main_image_key`` selects that name.
-
-Fill ``reset_ee_pose``, ``ee_pose_limit_min``, and ``ee_pose_limit_max`` under
-``override_cfg`` in ``env/realworld_ur5e_collect.yaml`` before launching. These
-fields contain ``[x, y, z, rx, ry, rz]`` in the UR base frame, in metres and
-xyz Euler radians, following Franka's pose configuration convention. Replace
-their ``null`` values with the measured reset target and task limits. The reset
-target must lie inside the limits. Requested targets are clipped to the XYZ
-bounds and a continuous Euler window around the reset orientation. Each command
-limits the step from the measured pose toward the clipped target. Orientation
-steps follow the shortest rotation. Intermediate commands can lie outside the
-configured bounds. A measured pose outside the bounds does not itself stop the
-run. Set ``task_description`` for the demonstrations you will record.
-In the hardware entry, ``camera_resolution`` sets the camera output width then
-height and ``camera_fps`` requests its rate. In
-``env.eval.override_cfg``, ``image_size`` sets the recorded height then width,
-defaulting to 224 × 224 after crop and resize; ``camera_names`` and
-``camera_crop_regions`` configure the views there. ``step_frequency`` and dataset ``fps`` both default to 10. Keep them
-consistent when changing the collection rate. Set
-``env.eval.override_cfg.enable_camera_player: true`` to preview the images.
-
-At startup and after a saved episode, the environment returns the TCP to
-``reset_ee_pose``. ``open_gripper_on_reset`` defaults to ``false`` to preserve
-the gripper state. Set it to ``true`` to open a closed gripper before the TCP
-return, with a 0.6 s settling wait as in Franka's pick-and-place task.
-The return takes at least ``reset_duration`` seconds, with steps bounded by
-``action_scale`` relative to measured feedback. After interpolation, the arm
-continues toward the reset pose for up to ``reset_timeout`` seconds. Arrival
-uses ``reset_position_tolerance`` in metres and
-``reset_orientation_tolerance`` in radians; a timeout reports failure and
-attempts to hold the measured pose. Confirm the reset path before collection.
-
-Moving or rotating the SpaceMouse puck commands base-frame Cartesian
-increments with the same mapping as Franka. The left button closes the
-gripper and the right button opens it. Release the puck to stop adding
-increments; the first zero command after motion holds the measured pose.
-
-.. warning::
-
-   Connecting a Robotiq gripper runs its clear-and-activate sequence, which can
-   move the fingers. Clear the space around them before connecting. Enabling
-   ``open_gripper_on_reset`` also releases the grasp before each TCP reset.
-
-Collection uses the existing Linux evdev episode listener. Give the runtime
-user access to the SpaceMouse HID device, camera, serial adapter, and physical
-keyboard or pedal. Select the latter with ``env.eval.keyboard_device`` or
-``RLINF_KEYBOARD_DEVICE`` when discovery is ambiguous. Keys typed into an SSH
-terminal are not evdev input from that device.
-
-With the environment activated and the rig configured, start collection:
-
-.. code-block:: bash
-
-   bash examples/embodiment/collect_data.sh realworld_ur5e_collect_data
-
-The runner creates a timestamped log directory and writes its LeRobot dataset
-under ``lerobot_dataset/`` there. Use the physical device's ``a`` key to start
-recording, ``b`` to mark a segment, and ``c`` to finish a successful episode.
-Press ``a`` again to discard the active recording; the wrapper ignores a second
-``a`` during the first 1.5 s to avoid accidental double taps. The template keeps
-successful episodes and targets 20 of them through ``runner.num_data_episodes``.
-After a successful episode is saved, collection resets the TCP to its configured
-start pose. Restore the task objects before starting the next recording.
-
-.. warning::
-
-   Finishing a successful episode with ``c`` starts the configured TCP reset.
-   Confirm that path before saving. SpaceMouse input remains active before
-   recording starts and after an episode is aborted.
-
-Check the Recorded Representation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Inspect a short episode before collecting a full dataset. With the Robotiq
-gripper and the default ``use_relative_frame: True``, recorded and policy
-actions are seven normalized channels:
-``[dx, dy, dz, droll, dpitch, dyaw, gripper]``. Cartesian increments use the
-current end-effector frame. SpaceMouse keeps Franka's base-frame mapping;
-its recorded actions are converted to the same frame as policy actions.
-``action_scale`` defaults to ``[0.02, 0.1, 1]``; its first two values scale
-base-frame translation and Euler increments before workspace limiting. A
-negative gripper signal closes the jaws and a positive signal opens them.
-
-The recorded state is
-``[gripper_position, x_rel, y_rel, z_rel, roll_rel, pitch_rel, yaw_rel]``.
-The pose is relative to the measured pose returned by reset, so its six pose
-values start at zero. Width and position use metres, and xyz Euler angles use
-radians. The ``main`` RGB view is recorded as ``image``.
-
-Use ``pi05_ur5e`` for training and deployment with this format. Keep the
-relative-frame setting, state order, camera view, task prompt, collection
-rate, and action scales consistent across both stages.
-
-Fine-Tune π₀.₅
----------------
-
-Use the recorded LeRobot directory as the training dataset. Copy it to the GPU
-training host with this version of RLinf and the OpenPI environment. From the
-repository root, compute statistics with the same ``pi05_ur5e`` configuration
-that SFT and inference will use:
-
-.. code-block:: bash
-
-   python toolkits/lerobot/calculate_norm_stats.py \
-     --config-name pi05_ur5e \
-     --repo-id ./data/ur5e_dataset
-
-Replace the example path with the dataset directory containing
-``meta/info.json``. The command reports where it writes ``norm_stats.json``.
-Use that file for both training and deployment.
-Statistics use the same data transforms as training: the state keeps its seven
-values, and the seven recorded delta-action channels are padded to the model
-dimension.
-
-Prepare base weights in the RLinf OpenPI layout using the download and
-conversion instructions in :doc:`OpenPI SFT <sft_openpi>`. For this recipe,
-convert with ``--action-dim 32``, ``--action-horizon 20``, and
-``--max-token-len 200``. The model's 32-value action padding is separate from
-the UR environment's seven action channels.
-
-Edit ``examples/sft/config/realworld_ur5e_sft_openpi_pi05.yaml`` with the dataset,
-base weights, and statistics paths on the training host:
-
-.. code-block:: yaml
-
-   data:
-     train_data_paths: /path/to/ur5e_dataset
-   actor:
-     model:
-       model_path: /path/to/pi05_base_openpi
-       openpi_data:
-         norm_stats_path: /path/to/ur5e_dataset/norm_stats.json
-
-.. tab-set::
-
-   .. tab-item:: Training host
-
-      Set the batch size and GPU placement for the training host. Run SFT from
-      the repository root:
-
-      .. code-block:: bash
-
-         bash examples/sft/run_vla_sft.sh realworld_ur5e_sft_openpi_pi05
-
-SFT saves checkpoints under the run's
-``ur5e_openpi_sft/checkpoints/global_step_<N>/`` directory. Keep the dataset's
-statistics file with the experiment; the deployment configuration loads it
-separately from the checkpoint. See :doc:`OpenPI SFT <sft_openpi>` for training
-metrics, checkpoint formats, and resuming a run.
-
-Deploy the Trained Policy
--------------------------
-
-Return to the robot host with the trained checkpoint and the same statistics
-file. Configure
-``evaluations/realworld/realworld_ur5e_openpi_pi05_eval.yaml`` with the hardware
-addresses, serial paths, reset pose, pose limits, camera settings, and task description
-used for collection. Its hardware and environment fields follow the collection
-configuration. Keep the environment camera in the same position and preserve
-``action_scale`` and ``step_frequency``.
-
-The evaluation template sets ``open_gripper_on_reset: true``: startup and each
-episode reset open a closed gripper before returning the TCP. Set it to
-``false`` when the task must keep its grasp during reset.
-
-Set the model path to the SFT checkpoint directory, and point the statistics
-path to the training copy:
-
-.. code-block:: yaml
-
-   rollout:
-     model:
-       model_path: /path/to/ur5e_sft/checkpoints/global_step_30000
-       openpi_data:
-         norm_stats_path: /path/to/ur5e_dataset/norm_stats.json
-
-The template selects ``pi05_ur5e`` in evaluation mode, predicts a 20-step action
-sequence, and executes five actions before requesting another sequence. The
-environment applies its configured scale to each decoded delta. Start the
-existing real-world evaluation entry:
-
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh realworld realworld_ur5e_openpi_pi05_eval
-
-The physical keyboard or pedal controls policy execution: ``a`` starts a
-rollout, ``c`` marks success, and ``b`` marks failure. With ``auto_reset: true``,
-either outcome ends the episode and returns the TCP to ``reset_ee_pose`` before
-waiting for ``a`` again. Restore the task objects before starting another trial.
-``max_steps_per_rollout_epoch`` sets the run's step budget, and Ctrl-C closes
-the session, including while the operator-start prompt is waiting. The template
-records an evaluation video under the run's log directory. See :doc:`Real-World Evaluation
-<../../evaluations/guides/realworld>` for the shared evaluation workflow.
+   * - Symptom
+     - What to check
+   * - The camera is missing
+     - Verify its serial number and Linux permissions with the standalone Orbbec RGB check.
+   * - The keyboard or pedal does not respond
+     - Verify the selected input device and its evdev access permissions.
+   * - Evaluation cannot load the policy
+     - Check that the chosen checkpoint contains ``actor/model_state_dict/full_weights.pt`` and that the statistics path points to the file used in SFT.

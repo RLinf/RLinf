@@ -122,6 +122,8 @@ RealWorld 评测
 
 .. _realworld-eval-config:
 
+.. _realworld-eval-configs:
+
 .. dropdown:: 评测配置参考
 
    ``evaluations/realworld/`` 已有配置如下（``realworld`` 跳过仿真环境初始化；缺省配置仅回退加载 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置）：
@@ -150,6 +152,9 @@ RealWorld 评测
         - π₀.₅
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM（双节点）
+        - π₀.₅
+      * - ``realworld_ur5e_openpi_pi05_eval.yaml``
+        - :doc:`UR5e <../../examples/embodied/ur5e>`\ （单机）
         - π₀.₅
 
    真机配置需重点核对以下字段：
