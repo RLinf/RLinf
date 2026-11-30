@@ -17,7 +17,7 @@ Search-R1 强化学习训练
    .. grid-item-card:: 算法
       :text-align: center
 
-      GRPO · PPO · 异步多轮 RL
+      GRPO · PPO · SAO · 异步多轮 RL
 
    .. grid-item-card:: 工具
       :text-align: center
@@ -36,6 +36,7 @@ Search-R1 强化学习训练
 .. _searchr1-retriever:
 .. _searchr1-glm:
 .. _searchr1-async:
+.. _searchr1-sao:
 
 安装与运行
 ----------
@@ -209,7 +210,7 @@ Search-R1 强化学习训练
 
       ``max_inflight_groups``、``max_buffered_groups``、``max_actor_accept_staleness`` 与 ``rollout.pause_mode``\ （retract、in_place、drain）的调优原理见 :doc:`异步 Agent RL </rst_source/guides/async_agentic>`。如需启用 Session Server，追加 ``session_server.enable=true``\ （要求见 :doc:`Session Server </rst_source/guides/session_server>`\ ）。
 
-      共用 GPU 时，参照 :ref:`searchr1-sao` 运行异步训练。
+      共享 GPU 的启动命令见 :ref:`共享 GPU SAO <searchr1-sao>`\ 。
 
       .. dropdown:: 异步指标、断点续训与限制
 
@@ -219,51 +220,29 @@ Search-R1 强化学习训练
 
          **双节点 GLM 配置的限制：** 需配合 Megatron actor、多轮 agent loop、SGLang server 后端与分离式 placement 使用；直接使用 rollout logprob（``algorithm.recompute_logprobs: False``）；开启 ``reject_equal_reward`` 时需监控 ``dropped_groups``\ （``max_dropped_groups_per_step`` 默认为 10 × batch size）。
 
-.. _searchr1-sao:
+   .. tab-item:: 5. 共享 GPU SAO
+      :sync: searchr1-sao
 
-在共享 GPU 上运行 SAO
----------------------
+      用 1 台配有 8 张 A100（80 GB）的机器运行 SAO，SGLang 版本需为 0.5.12 或更高。actor、critic 和 rollout 共享 GPU，actor 和 critic 的 TP、PP 和 CP 均为 1。
 
-使用 ``train_qwen2.5_sao.yaml`` 在单台 8 卡机器上训练 Qwen2.5。此配置需要 SGLang 0.5.12 或更高版本，TP、PP 和 CP 均为 1。actor、critic 和 rollout 共用 GPU，learner 更新后可以继续生成未完成的轨迹。
+      **1. 安装与下载**
 
-按 Qwen2.5-3B 标签页安装环境并下载模型和训练数据，再按本地检索服务标签页启动服务。在 SAO 继承的 ``examples/agent/searchr1/config/train_qwen2.5_ppo.yaml`` 中填写模型、数据和检索服务地址：
+      按 **Qwen2.5-3B** 标签页安装环境，下载模型和训练数据。启动训练前，先按 **本地检索服务** 标签页启动 Wiki 检索服务。
 
-.. code-block:: yaml
+      **2. 启动训练**
 
-   rollout:
-     model:
-       model_path: ./Qwen2.5-3B-Instruct
-   data:
-     train_data_paths: ["./Search-R1-Data/train.jsonl"]
-   tools:
-     search:
-       server_addr: localhost:8000
+      在仓库根目录运行以下命令，用 SAO 配置启动训练。
 
-启动 SAO：
+      .. code-block:: bash
 
-.. code-block:: bash
+         bash examples/agent/searchr1/run_train.sh train_qwen2.5_sao \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr=localhost:8000
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_sao
+      每批训练时，SAO 先更新两次 critic，再用更新后的 critic 计算 advantage，最后更新一次 actor。actor 使用 rollout 记录的 logprob。算法细节见 `SAO 论文 <https://arxiv.org/abs/2607.07508>`__\ 。
 
-每批只有一个 minibatch 时，SAO 先更新两次 critic，用更新后的 critic 计算 policy advantage，再更新一次 actor。训练直接使用 rollout 记录的 logprob（``algorithm.recompute_logprobs: false``），保留生成的完整回答（``agentloop.truncate_response: false``）。双侧重要性采样和按轨迹长度调整的 GAE 见 `SAO 论文 <https://arxiv.org/abs/2607.07508>`__\ 。
-
-学习率预热沿用 PPO 的设置，持续 10 次 critic optimizer 更新。actor 从第一批开始更新。本示例不包含离线 critic 预训练。
-
-通过 ``critic_update/<index>/critic/*`` 查看每次 critic 更新的指标。更新索引在每批中从 0 开始。
-
-对比 PPO 与 SAO
-~~~~~~~~~~~~~~~
-
-Qwen3-4B 的 Search-R1 实验比较了同步 PPO 与全参数 SAO。两组在同一台机器的 8 张 A100 80 GB GPU 上训练，均使用 BF16 精度。上下文上限为 16k，最多调用 5 轮工具，随机种子为 1234。每步使用 1024 条轨迹和一个 minibatch，共训练 150 步。PPO 每步更新一次 critic，SAO 更新两次。
-
-.. raw:: html
-
-   <div style="text-align: center;">
-     <img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/search_r1/qwen3_4b_searchr1_ppo_sao_reward.png" alt="Qwen3-4B Search-R1 训练 reward：同步 PPO 与异步 SAO" style="width: 100%; background-color: white;"/>
-     <p><em>训练集上的精确匹配（EM）奖励随训练步数和实际用时变化。浅色线为原始值，深色线为最近 10 步的均值。</em></p>
-   </div>
-
-最后 10 步的训练 EM 奖励均值分别为 PPO 31.06%、SAO 36.57%。两组耗时分别为 11.11 小时和 8.11 小时，包含 checkpoint 保存，不含初始化。这些指标均在训练集上测得，每组只使用一个随机种子。
+      critic 的学习率预热持续 10 次 optimizer 更新。在 TensorBoard 的 ``critic_update/<index>/critic/*`` 下可以看到每次更新的指标。
 
 可视化与结果
 ------------
@@ -300,6 +279,12 @@ Qwen3-4B 的 Search-R1 实验比较了同步 PPO 与全参数 SAO。两组在同
      - **2024 tok/s**
      - **吞吐提升 1.75 倍**，staleness 1.3–1.4，reward 0.26–0.42，``ratio_abs`` 0.053–0.063。
 
+   * - Qwen3-4B（PPO / SAO）
+     - 8×A100-80G
+     - —
+     - —
+     - SAO 训练耗时 8.11 小时，最后 10 步的平均精确匹配（EM）reward 为 36.57%。PPO 耗时 11.11 小时，最后 10 步的平均 EM reward 为 31.06%。
+
 .. raw:: html
 
    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;">
@@ -308,6 +293,17 @@ Qwen3-4B 的 Search-R1 实验比较了同步 PPO 与全参数 SAO。两组在同
      <div style="flex: 1 1 45%; text-align: center;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/search_r1/glm_searchr1_reward.png" style="width: 100%;"/><p><em>GLM-4.7-Flash 轨迹 reward（8×A100，400 次更新）</em></p></div>
      <div style="flex: 1 1 45%; text-align: center;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/search_r1/glm_searchr1_async_step_time.png" style="width: 100%;"/><p><em>GLM-4.7-Flash 同步与异步步时对比（2×8 A100）</em></p></div>
    </div>
+
+对比 PPO 与 SAO
+~~~~~~~~~~~~~~~
+
+两组 Qwen3-4B 实验均使用全参数训练，随机种子为 1234，各训练 150 步。训练使用 BF16 精度，上下文上限为 16k，每条轨迹最多调用 5 轮工具，每步使用 1024 条轨迹。耗时包含 checkpoint 保存，不含初始化。
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/search_r1/qwen3_4b_searchr1_ppo_sao_reward.png
+   :alt: Qwen3-4B 同步 PPO 与共享 GPU SAO 的训练 reward
+   :width: 100%
+
+   EM reward 随训练步数和实际用时的变化。浅色线为每步原始值，深色线为最近 10 步的均值。
 
 .. dropdown:: 更多训练曲线与异步上限实验图
 

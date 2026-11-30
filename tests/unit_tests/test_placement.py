@@ -926,6 +926,15 @@ class TestSearchr1SaoValidation:
         with pytest.raises(ValueError, match="requires old values"):
             cfg_mod.validate_searchr1_cfg(cfg)
 
+    def test_sao_config_accepts_null_gae_lambda_alpha(self, monkeypatch):
+        import rlinf.config as cfg_mod
+
+        self._mock_cluster(monkeypatch)
+        monkeypatch.setattr(cfg_mod, "version", lambda name: "0.5.12.post1")
+        cfg = self._make_cfg()
+        cfg.algorithm.gae_lambda_alpha = None
+        assert cfg_mod.validate_searchr1_cfg(cfg) is cfg
+
     def test_collocated_async_can_train_without_a_critic(self, monkeypatch):
         import rlinf.config as cfg_mod
 

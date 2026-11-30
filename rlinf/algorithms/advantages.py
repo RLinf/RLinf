@@ -271,14 +271,16 @@ def compute_sao_advantages_and_returns(
     group_size: int = 1,
     gamma: float = 1.0,
     normalize_advantages: bool = True,
-    gae_lambda_alpha: float = 1.5,
+    gae_lambda_alpha: float | None = None,
     **kwargs,
 ) -> tuple[TokenRows, TokenRows]:
     """Use length-adaptive action GAE and independent Monte Carlo critic targets.
 
-    Missing values are used only to prepare critic targets before its updates;
-    policy advantages are recomputed from the updated critic afterwards.
+    A missing decay scale uses 1.5. When values are absent, the caller uses
+    only the critic targets and computes policy advantages after updating the critic.
     """
+    if gae_lambda_alpha is None:
+        gae_lambda_alpha = 1.5
     return _compute_gae_dynamic_advantages_and_returns(
         rewards=rewards,
         values=[torch.zeros_like(row, dtype=torch.float32) for row in loss_mask]

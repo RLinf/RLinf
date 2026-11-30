@@ -13,10 +13,13 @@ Turning It On
 -------------
 
 Asynchronous training requires a Megatron actor and the SGLang server backend.
-Put actor and rollout on separate GPU sets to overlap generation and training,
-or on the same GPU set to retain unfinished trajectories while alternating
-between generation and training. Starting from a synchronous Search-R1
-configuration, the separate-GPU example changes these settings:
+Start from a synchronous Search-R1 configuration and choose where to run the
+actor and rollout.
+
+Use Separate GPUs
+~~~~~~~~~~~~~~~~~
+
+Use separate GPU sets to run generation and training at the same time.
 
 .. code-block:: yaml
 
@@ -41,8 +44,47 @@ one; Search-R1 computes its rewards inside the agent loop and launches no
 reward worker. A configuration that misses one of these requirements is
 rejected when the configuration is validated, before any worker starts.
 
-Everything else has a default. The settings below are the ones you are most
-likely to touch; the rest of the page explains when.
+Share GPUs
+~~~~~~~~~~
+
+For SAO on shared GPUs, apply these changes to the async settings above.
+The actor and critic offload their training state to free GPU memory for
+generation.
+
+.. code-block:: yaml
+
+   cluster:
+     component_placement:
+       actor: 0-7
+       critic: 0-7
+       rollout: 0-7
+       reward: 0-7
+
+   actor:
+     offload_weight: true
+     offload_grad: true
+     offload_optimizer: true
+
+   critic:
+     offload_weight: true
+     offload_grad: true
+     offload_optimizer: true
+
+   rollout:
+     pause_mode: retract
+
+Once a full batch is ready, rollout pauses and frees GPU memory for training.
+It keeps the tokens and log probabilities already generated for unfinished
+requests. After training and weight sync, rollout uses the new weights to
+process those token prefixes and continue generation.
+
+See :ref:`Shared-GPU SAO <searchr1-sao>` for the Search-R1 launch command.
+
+Tune Async Settings
+~~~~~~~~~~~~~~~~~~~
+
+The same settings control how much data rollout can produce ahead of training
+with either GPU placement.
 
 .. list-table::
    :header-rows: 1
@@ -72,22 +114,6 @@ and ``rollout/buffer/admission_wait_buffer_full``. They show which of the two
 limits is holding generation back, and the sections below explain what to do
 about each.
 
-Share GPUs
-~~~~~~~~~~
-
-For a shared-GPU run, use SGLang 0.5.12 or later. Place actor and rollout
-on the same GPUs, enable ``actor.offload_weight``, ``actor.offload_grad``,
-and ``actor.offload_optimizer``, and set ``rollout.pause_mode: retract``.
-Use separate GPUs for the session server path.
-
-After the learner receives a full batch, rollout pauses generation and
-frees GPU memory. It keeps the tokens and log probabilities already generated
-for unfinished requests. Once training and weight sync finish, rollout
-processes the retained token prefixes with the updated weights and continues
-generation. Tool calls can finish during training.
-
-For SAO, place the critic on the same GPUs with the same offload settings
-and use TP=PP=CP=1. See :ref:`searchr1-sao` for setup and the update order.
 
 Why It Helps
 ------------
@@ -245,9 +271,9 @@ configuration check warns about it.
 Weight Sync During Generation
 -----------------------------
 
-After each training step, the new weights go into the rollout engines while
-generation is in full flight. ``rollout.pause_mode`` decides what happens to the
-requests that are mid-generation during the sync:
+With separate GPUs, RLinf syncs the new weights to the rollout engines after
+each training step. ``rollout.pause_mode`` controls how the engines handle
+requests that are still generating.
 
 - ``retract`` (the default) returns the in-flight requests to the engine's
   queue and syncs the weights. The tokens already generated are kept; the KV
@@ -280,5 +306,10 @@ Limitations
 -----------
 
 Asynchronous agentic RL uses a Megatron actor, the multi-turn agent loop, and
-the SGLang server backend. GRPO and SAO use the log probabilities recorded
-during rollout. SAO uses them for double-sided importance sampling.
+the SGLang server backend. Training uses the log probabilities recorded during
+rollout.
+
+- Shared GPUs require SGLang 0.5.12 or later and ``rollout.pause_mode: retract``.
+- :doc:`Session Server <session_server>` requires separate GPUs for actor and rollout.
+- Search-R1 PPO and SAO use tensor, pipeline, and context parallel sizes of 1
+  for both actor and critic.

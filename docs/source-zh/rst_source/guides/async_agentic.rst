@@ -6,7 +6,12 @@
 如何开启
 --------
 
-异步训练使用 Megatron actor 和 SGLang server 后端。actor 与 rollout 分别使用不同的 GPU，可以同时训练和生成；共用同一组 GPU，则会轮流生成和训练，并保留未完成的轨迹。下面给出分离式部署需要修改的配置：
+异步训练使用 Megatron actor 和 SGLang server 后端。从同步 Search-R1 配置出发，为 actor 和 rollout 选择 GPU。
+
+分离部署
+~~~~~~~~
+
+将 actor 和 rollout 放在不同的 GPU 上，生成和训练可以同时运行。
 
 .. code-block:: yaml
 
@@ -28,7 +33,41 @@
 
 ``component_placement`` 总要求有 ``reward`` 一项，所以这里保留了它；Search-R1 的 reward 在 agent loop 里计算，不会启动 reward worker。缺少上面任何一项要求的配置，会在配置校验阶段直接报错，不会等到 worker 启动之后。
 
-其余配置都有默认值。下表是最可能需要调整的几项，后文会逐一说明什么时候需要改。
+共享 GPU
+~~~~~~~~
+
+用共享 GPU 运行 SAO 时，在上面的异步配置中修改以下几项，卸载 actor 和 critic 的训练状态，为生成腾出显存。
+
+.. code-block:: yaml
+
+   cluster:
+     component_placement:
+       actor: 0-7
+       critic: 0-7
+       rollout: 0-7
+       reward: 0-7
+
+   actor:
+     offload_weight: true
+     offload_grad: true
+     offload_optimizer: true
+
+   critic:
+     offload_weight: true
+     offload_grad: true
+     offload_optimizer: true
+
+   rollout:
+     pause_mode: retract
+
+训练批次就绪后，rollout 暂停生成并释放显存，同时保留未完成请求已生成的 token 和对应的 logprob。训练和权重同步结束后，rollout 用新权重处理保留的前缀，再继续生成。
+
+启动命令见 :ref:`Search-R1 SAO <searchr1-sao>`\ 。
+
+调整异步配置
+~~~~~~~~~~~~
+
+下表的配置项适用于分离部署和共享 GPU，用来控制 rollout 可以提前准备多少训练数据。
 
 .. list-table::
    :header-rows: 1
@@ -55,16 +94,6 @@
 
 运行起来之后，最先要看的是 ``rollout/buffer/admission_wait_inflight_limit`` 和 ``rollout/buffer/admission_wait_buffer_full`` 两个指标，它们说明当前是哪个上限在限制投放。后面两节分别讲遇到哪种情况该怎么调。
 
-共享 GPU
-~~~~~~~~
-
-共享部署需要 SGLang 0.5.12 或更高版本。把 actor 和 rollout 放在同一组 GPU 上，开启 ``actor.offload_weight``、``actor.offload_grad`` 和 ``actor.offload_optimizer``，并设置 ``rollout.pause_mode: retract``\ 。
-
-session server 需要分离部署 actor 和 rollout。
-
-learner 收到完整批次后，rollout 暂停生成并释放显存，保留未完成请求已生成的 token 和对应的 logprob。训练和权重同步结束后，rollout 用新的权重重新处理保留的前缀，再继续生成。工具调用可以在训练期间完成。
-
-运行 SAO 时，将 critic 放在同一组 GPU 上并开启相同的卸载设置。TP、PP 和 CP 均为 1。运行命令和更新顺序见 :ref:`searchr1-sao`。
 
 异步为什么快
 ------------
@@ -129,7 +158,7 @@ Staleness
 生成期间的权重同步
 ------------------
 
-每个训练步结束后，新权重要在生成仍在运行时同步进 rollout 引擎。``rollout.pause_mode`` 决定同步期间正在生成的请求怎么处理：
+分离部署时，RLinf 在每个训练步结束后将新权重同步到 rollout 引擎。``rollout.pause_mode`` 决定同步期间如何处理正在生成的请求。
 
 - ``retract`` 是默认模式：把正在生成的请求退回引擎队列，再同步权重。已经生成的 token 保留；KV cache 随旧权重一起清空，恢复后重新计算，所以每个被退回的请求要多做一次 re-prefill。
 - ``in_place`` 暂停引擎的事件循环：正在运行的请求保留原有 KV cache，同步完成后用新权重继续解码。
@@ -145,4 +174,8 @@ Staleness
 限制
 ----
 
-异步 agentic RL 使用 Megatron actor、多轮 agent loop 和 SGLang server 后端。GRPO 和 SAO 都使用 rollout 记录的 logprob。SAO 用这些 logprob 计算双侧重要性采样。
+异步 agentic RL 使用 Megatron actor、多轮 agent loop 和 SGLang server 后端。训练使用 rollout 记录的 logprob。
+
+- 共享 GPU 需要 SGLang 0.5.12 或更高版本，并设置 ``rollout.pause_mode: retract``\ 。
+- :doc:`Session Server <session_server>` 需要为 actor 和 rollout 分配不同的 GPU。
+- Search-R1 PPO 和 SAO 的 actor 和 critic 均使用张量并行度、流水线并行度和上下文并行度 1。
