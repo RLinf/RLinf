@@ -1643,6 +1643,11 @@ def validate_embodied_cfg(cfg):
                 "Gateway launch fields (server, checkpoint_dir, "
                 f"tokenizer_dir); missing {missing_auto_launch}."
             )
+            if not (isinstance(gateway_url, str) and gateway_url.strip()):
+                assert max_batch_size is not None, (
+                    "Automatic PhyAI Gateway launch requires a positive "
+                    "rollout.phyai.max_batch_size."
+                )
     # Only the HF rollout worker serves each env configuration on its own loop.
     listed = [
         f"env.{mode}.envs"

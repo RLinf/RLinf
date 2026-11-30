@@ -252,6 +252,16 @@ class PhyAIServiceWorker(Worker):
             self._server_config = None
 
     def _prepare_server_config(self, server_port: int) -> Path:
+        max_batch_size = self._cfg.get("max_batch_size")
+        if (
+            not isinstance(max_batch_size, int)
+            or isinstance(max_batch_size, bool)
+            or max_batch_size <= 0
+        ):
+            raise ValueError(
+                "Automatic PhyAI Gateway launch requires a positive "
+                "rollout.phyai.max_batch_size."
+            )
         raw_server = self._cfg.get("server")
         if not isinstance(raw_server, dict) or not raw_server:
             raise ValueError(
@@ -274,8 +284,7 @@ class PhyAIServiceWorker(Worker):
         if not isinstance(plugin_args, dict) or not isinstance(adapter_args, dict):
             raise ValueError("PhyAI server config has invalid plugin or adapter args.")
         plugin_args["checkpoint_dir"] = str(checkpoint)
-        if self._cfg.get("max_batch_size") is not None:
-            plugin_args["max_batch_size"] = int(self._cfg["max_batch_size"])
+        plugin_args["max_batch_size"] = max_batch_size
         adapter_args["tokenizer_dir"] = str(tokenizer)
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".yaml", prefix="rlinf-phyai-", delete=False

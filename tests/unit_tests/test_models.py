@@ -4013,6 +4013,7 @@ def test_phyai_gateway_serving_mode_requires_eval_and_url(phyai_example_cfg):
 
 def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     phyai_example_cfg.runner.only_eval = True
+    phyai_example_cfg.env.eval.total_num_envs = 64
     OmegaConf.update(
         phyai_example_cfg, "rollout.phyai.serving_mode", "gateway", force_add=True
     )
@@ -4035,6 +4036,12 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
         phyai_example_cfg, "rollout.phyai.tokenizer_dir", "/tok", force_add=True
     )
     OmegaConf.update(
+        phyai_example_cfg, "rollout.phyai.max_batch_size", None, force_add=True
+    )
+    with pytest.raises(AssertionError, match="max_batch_size"):
+        validate_embodied_cfg(phyai_example_cfg)
+
+    OmegaConf.update(
         phyai_example_cfg, "rollout.phyai.max_batch_size", 8, force_add=True
     )
     validate_embodied_cfg(phyai_example_cfg)
@@ -4048,6 +4055,17 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
         )
         with pytest.raises(AssertionError, match="max_batch_size"):
             validate_embodied_cfg(phyai_example_cfg)
+
+    OmegaConf.update(
+        phyai_example_cfg, "rollout.phyai.max_batch_size", None, force_add=True
+    )
+    OmegaConf.update(
+        phyai_example_cfg,
+        "rollout.phyai.gateway_url",
+        "http://localhost:30000",
+        force_add=True,
+    )
+    validate_embodied_cfg(phyai_example_cfg)
 
 
 def _cosmos3_sglang_cfg(batching_max_size=None):
@@ -6437,6 +6455,9 @@ def test_phyai_service_worker_prepare_config_and_logs(monkeypatch, tmp_path):
     )
     monkeypatch.setenv("REPO_PATH", str(tmp_path))
     worker = PhyAIServiceWorker(cfg)
+    cfg.max_batch_size = None
+    with pytest.raises(ValueError, match="max_batch_size"):
+        PhyAIServiceWorker(cfg)._prepare_server_config(55123)
     generated = worker._prepare_server_config(55123)
     try:
         rendered = yaml.safe_load(generated.read_text())
@@ -6479,6 +6500,7 @@ def test_phyai_service_worker_start_rolls_back_temp_config_on_error(
             "server": {"plugin_args": {}, "server": {}, "adapter": {"args": {}}},
             "checkpoint_dir": str(ckpt_dir),
             "tokenizer_dir": str(tok_dir),
+            "max_batch_size": 8,
         }
     )
     worker = PhyAIServiceWorker(cfg)
