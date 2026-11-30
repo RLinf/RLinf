@@ -296,8 +296,6 @@ Late-Training Value Instability
 
 PPO becomes unstable on these tasks once long episodes push the value targets into the thousands: the value loss spikes by two orders of magnitude within one iteration and the policy collapses with it. Hopper shows this at learning rate 3e-4 after iteration 410, walker2d at 3e-5 after iteration 560 (restarting from a healthy checkpoint at 1e-5 does not prevent it), and half_cheetah at 3e-4 after iteration 400. The `hopper collapse curve <https://raw.githubusercontent.com/RLinf/misc/main/pic/mujoco_warp/hopper_seed42_default_lr3e-4_curves.png>`__ shows a full run through the collapse. Humanoid recovers from these dips on its own. Walker2d and half_cheetah are reported at their converged checkpoints (iterations 570 and 400) before the instability.
 
-When you train past the tables above, keep ``runner.save_interval`` small, watch ``train/critic/value_loss``, and restart from the latest healthy checkpoint with a lower learning rate if the value loss spikes.
-
 Compare with Published Results
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

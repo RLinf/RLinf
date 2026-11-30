@@ -300,8 +300,6 @@ half_cheetah、ant、humanoid 在训练早期就能存活满 1000 步，回报�
 
 humanoid 遇到这种下跌能自己恢复。walker2d 和 half_cheetah 报告的是失稳前的收敛 checkpoint（分别为第 570 和第 400 个 iteration）。
 
-超过上表继续训练时，把 ``runner.save_interval`` 调小，盯住 ``train/critic/value_loss``；一旦 value loss 飙高，就从最近一个健康的 checkpoint 用更低的学习率重启。
-
 与已有工作对比
 ^^^^^^^^^^^^^^
 
