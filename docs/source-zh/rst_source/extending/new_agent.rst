@@ -367,7 +367,9 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 传入图像输入
 ------------
 
-在配置中开启 ``rollout.sglang.align_multimodal_inputs: True`` 与 ``agentloop.is_dynamic_rollout_batch: True``，继承 ``MultiAgentLoopWorker`` 并在查询循环中使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本与 PNG/JPEG 字节，使 SGLang rollout 与 Megatron-Bridge 训练保持一致：
+在多轮视觉 Agent 训练中，如果 SGLang rollout 和 Megatron-Bridge 训练各自处理图像，预处理结果或视觉占位 token 稍有差异，就会造成训推输入错位、引发训练不稳定。在 Agent loop 中统一完成图像预处理和占位符展开，可以让推理与训练复用同一份图像特征和 token 边界，并避免多轮交互中重复编码历史图像。
+
+在配置中开启 ``rollout.sglang.align_multimodal_inputs: True`` 与 ``agentloop.is_dynamic_rollout_batch: True``，继承 ``MultiAgentLoopWorker`` 并在查询循环中使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本与 PNG/JPEG 字节：
 
 .. code-block:: python
 
