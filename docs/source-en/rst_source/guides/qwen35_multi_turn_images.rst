@@ -1,10 +1,10 @@
 Multi-Turn Visual Agent Training (Qwen3.5)
 ==========================================
 
-Train Qwen3.5 or Qwen3.8 visual agents that receive new images across turns. Multi-turn image alignment keeps the processed images and their positions identical between SGLang rollout and Megatron-Bridge training.
+Enable multi-turn image alignment when training Qwen3.5 or Qwen3.8 visual agents that receive new images across turns. It keeps preprocessed images and image positions identical between SGLang rollout and Megatron-Bridge training.
 
-Prerequisites
--------------
+Scope and Requirements
+----------------------
 
 Confirm that your hardware, model, and software stack match the requirements below.
 
@@ -31,10 +31,73 @@ Confirm that your hardware, model, and software stack match the requirements bel
 
       bash requirements/install.sh agentic && source .venv/bin/activate
 
-Step 1: Verify Your Setup
+Enable Multi-Turn Image Alignment
+---------------------------------
+
+Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_multimodal_inputs: true`` together with dynamic rollout batching and Megatron-Bridge in your training YAML:
+
+.. code-block:: yaml
+
+   agentloop:
+     is_dynamic_rollout_batch: true
+   rollout:
+     model:
+       model_path: ./Qwen3.5-4B
+     sglang:
+       align_multimodal_inputs: true
+   actor:
+     training_backend: megatron
+     megatron:
+       mbridge: true
+       use_hf_ckpt: true
+       ckpt_convertor:
+         hf_model_path: ${rollout.model.model_path}
+
+For both Qwen3.5 and Qwen3.8, ``model_type`` is read automatically from the checkpoint's ``config.json``, so leave it unset.
+
+.. dropdown:: Optional: Train a Critic
+
+   When ``critic.use_critic_model: true``, configure ``critic`` with Megatron-Bridge as well:
+
+   .. code-block:: yaml
+
+      critic:
+        use_critic_model: true
+        training_backend: megatron
+        megatron:
+          mbridge: true
+          use_hf_ckpt: true
+          ckpt_convertor:
+            hf_model_path: ${rollout.model.model_path}
+
+.. dropdown:: Optional: Reuse Rollout Logprobs
+
+   Training recomputes logprobs by default (``algorithm.recompute_logprobs: true``). To reuse SGLang rollout logprobs directly, set:
+
+   .. code-block:: yaml
+
+      algorithm:
+        recompute_logprobs: false
+      rollout:
+        return_logprobs: true
+
+.. note::
+
+   Preprocessed images and image positions match across SGLang and Megatron-Bridge; small numerical logprob differences between inference and training kernels remain normal.
+
+Connect Your Visual Agent
 -------------------------
 
-Download ``Qwen/Qwen3.5-4B`` and run the built-in verification script (2 GPUs by default) to confirm your environment before starting full training:
+Follow :ref:`multi-turn-visual-agents` to write a multi-turn visual loop that adds images each turn, passes image kwargs during rollout, and scores each episode.
+
+.. warning::
+
+   Megatron-Bridge training rejects ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. When writing your agent (:ref:`multi-turn-visual-agents`), filter these tokens from environment text or suppress them via ``sampling_params``.
+
+Quick Verification
+------------------
+
+Run the built-in self-check (2 GPUs by default) with synthetic images to verify your environment and two-turn alignment setup independently of your custom training config:
 
 .. code-block:: bash
 
@@ -65,69 +128,6 @@ The check passes when both rollout turns print ``passed`` and the Actor and Crit
       # 8-GPU (TP=2, DP=4) full check
       bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=./Qwen3.5-4B cluster.component_placement.actor=0-7
 
-Step 2: Configure Training
---------------------------
-
-Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_multimodal_inputs: true`` together with dynamic rollout batching and Megatron-Bridge in your training YAML:
-
-.. code-block:: yaml
-
-   agentloop:
-     is_dynamic_rollout_batch: true
-   rollout:
-     model:
-       model_path: ./Qwen3.5-4B
-     sglang:
-       align_multimodal_inputs: true
-   actor:
-     training_backend: megatron
-     megatron:
-       mbridge: true
-       use_hf_ckpt: true
-       ckpt_convertor:
-         hf_model_path: ${rollout.model.model_path}
-
-``model_type`` is auto-detected from the checkpoint's ``config.json`` for both Qwen3.5 and Qwen3.8, so you do not need to set it in ``rollout``, ``actor``, or ``critic``.
-
-.. dropdown:: Optional: Train a Critic
-
-   When ``critic.use_critic_model: true``, configure ``critic`` with Megatron-Bridge as well:
-
-   .. code-block:: yaml
-
-      critic:
-        use_critic_model: true
-        training_backend: megatron
-        megatron:
-          mbridge: true
-          use_hf_ckpt: true
-          ckpt_convertor:
-            hf_model_path: ${rollout.model.model_path}
-
-.. dropdown:: Optional: Reuse Rollout Logprobs
-
-   Training recomputes logprobs by default (``algorithm.recompute_logprobs: true``). To reuse SGLang rollout logprobs directly, set:
-
-   .. code-block:: yaml
-
-      algorithm:
-        recompute_logprobs: false
-      rollout:
-        return_logprobs: true
-
-.. note::
-
-   Processed images and their positions match across SGLang and Megatron-Bridge; small numerical logprob differences between inference and training kernels remain normal.
-
-Step 3: Connect Your Visual Agent
----------------------------------
-
-Follow :ref:`multi-turn-visual-agents` to write a multi-turn visual loop that appends images per turn, forwards image kwargs during rollout, and scores each episode.
-
-.. warning::
-
-   Megatron-Bridge training rejects special vision tokens (``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>``) that appear in plain text outside real images. When implementing your agent (:ref:`multi-turn-visual-agents`), filter these tokens from environment text or suppress them in per-call SGLang ``sampling_params``.
-
 Troubleshooting
 ---------------
 
@@ -146,7 +146,7 @@ Resolve common setup errors and runtime mismatches below:
    * - ``SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE`` conflict
      - Unset any custom value of this variable so RLinf can register its processor automatically.
    * - ``Found literal visual special token(s) outside real image spans``
-     - Filter ``<|image_pad|>``, ``<|video_pad|>``, and stray ``<|vision_start|>`` out of environment text or suppress them in per-call SGLang ``sampling_params`` when implementing your agent (:ref:`multi-turn-visual-agents`).
+     - Filter ``<|image_pad|>``, ``<|video_pad|>``, and stray ``<|vision_start|>`` from environment text or suppress them in ``sampling_params`` when writing your agent (:ref:`multi-turn-visual-agents`).
 
 Related Guides
 --------------
