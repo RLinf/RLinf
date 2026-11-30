@@ -15,7 +15,7 @@ Confirm that your hardware, model, and software stack match the requirements bel
    * - Item
      - Details
    * - **Supported setup**
-     - Local dense Qwen3.5 checkpoints with the default SGLang rollout worker and Megatron-Bridge training (supports pipeline parallelism PP and context parallelism CP).
+     - Local dense Qwen3.5 / Qwen3.8 checkpoints with the default SGLang rollout worker and Megatron-Bridge training (supports pipeline parallelism PP and context parallelism CP).
    * - **Not supported**
      - Video or audio inputs, FSDP training, ``session_server.enable: true``, or dedicated ``inference`` / ``actor_inference`` / ``critic_inference`` deployments.
    * - **Hardware**
@@ -34,7 +34,7 @@ Confirm that your hardware, model, and software stack match the requirements bel
 Configure Training
 ------------------
 
-Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_multimodal_inputs: true`` together with dynamic rollout batching and Megatron-Bridge in your training YAML:
+Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_multimodal_inputs: true`` together with dynamic rollout batching and Megatron-Bridge in your training YAML (``model_type`` is auto-detected from the checkpoint's ``config.json`` for both Qwen3.5 and Qwen3.8, so only ``rollout.model.model_path`` is required):
 
 .. code-block:: yaml
 
@@ -42,14 +42,11 @@ Multi-turn image alignment is off by default. Enable ``rollout.sglang.align_mult
      is_dynamic_rollout_batch: true
    rollout:
      model:
-       model_type: qwen3_5
        model_path: ./Qwen3.5-4B
      sglang:
        align_multimodal_inputs: true
    actor:
      training_backend: megatron
-     model:
-       model_type: qwen3_5
      megatron:
        mbridge: true
        use_hf_ckpt: true
@@ -67,8 +64,6 @@ To build a matching multi-turn visual agent, implement multi-turn rollout and im
       critic:
         use_critic_model: true
         training_backend: megatron
-        model:
-          model_type: qwen3_5
         megatron:
           mbridge: true
           use_hf_ckpt: true

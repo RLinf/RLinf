@@ -543,8 +543,8 @@ def _resolve_megatron_model_type(model_cfg: DictConfig, hf_config) -> None:
                 model_cfg.model_type = SupportedModel.QWEN3_5.value
         else:
             assert model_type == SupportedModel.QWEN3_5.value, (
-                f"Qwen3_5ForConditionalGeneration requires model_type='qwen3_5', "
-                f"got {model_type!r}."
+                "Qwen3_5ForConditionalGeneration requires model_type='qwen3_5' "
+                f"(or omit model_type to auto-detect), got {model_type!r}."
             )
     elif model_type == SupportedModel.QWEN3_5.value:
         raise ValueError(
@@ -3298,6 +3298,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             actor_hf_path, trust_remote_code=True
         )
         _resolve_megatron_model_type(cfg.actor.model, actor_hf_config)
+        if (
+            cfg.runner.task_type != "sft"
+            and OmegaConf.select(cfg, "rollout.model") is not None
+        ):
+            _resolve_megatron_model_type(cfg.rollout.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
 
     if cfg.runner.task_type == "embodied":
