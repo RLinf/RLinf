@@ -25,10 +25,6 @@ import torch.nn as nn
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
-from rlinf.models.embodiment.cosmos3.transforms.lerobot import (
-    prepare_lerobot_batch,
-    prepare_sft_observation_batch,
-)
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
@@ -74,34 +70,6 @@ class Cosmos3Policy(Cosmos3EnvIO, nn.Module, BasePolicy):
         if ema_keys:
             logger.info("Cosmos3: excluded %d EMA checkpoint keys", len(ema_keys))
 
-    @staticmethod
-    def get_weight_sync_param_names(module: nn.Module) -> list[str]:
-        """Resolve Cosmos checkpoint-wrapper names in the outermost model state dict."""
-        # Checkpoint wrappers rewrite parameter names. Resolve their serialized keys
-        # by tensor identity, including every alias of a tied weight or buffer.
-        state = module.state_dict(keep_vars=True)
-        names_by_id: dict[int, list[str]] = {}
-        for name, tensor in state.items():
-            names_by_id.setdefault(id(tensor), []).append(name)
-
-        trainable_names = set()
-        for param in module.parameters():
-            if param.requires_grad:
-                trainable_names.update(names_by_id[id(param)])
-
-        buffer_names = set()
-        for submodule in module.modules():
-            for name, buffer in submodule.named_buffers(
-                recurse=False, remove_duplicate=False
-            ):
-                if name not in submodule._non_persistent_buffers_set:
-                    buffer_names.update(names_by_id[id(buffer)])
-
-        buffer_names.difference_update(trainable_names)
-        return [name for name in state if name in trainable_names] + [
-            name for name in state if name in buffer_names
-        ]
-
     @property
     def device(self) -> torch.device:
         return next(self.omni.parameters()).device
@@ -121,20 +89,11 @@ class Cosmos3Policy(Cosmos3EnvIO, nn.Module, BasePolicy):
         )
 
     def prepare_lerobot_sft_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
-        """Prepare expert actions and optional observed video for online SFT."""
-        return prepare_lerobot_batch(
-            batch,
-            max_action_dim=int(self.omni.config.max_action_dim),
-            normalizer=self._get_action_normalizer(),
-            prepare_observation_batch=partial(
-                prepare_sft_observation_batch,
-                cfg=self._rollout_config,
-                device=self.device,
-                tokenize_text=self.omni.tokenize_text,
-                input_video_key=self.omni.input_video_key,
-            ),
-            include_vision=self._rollout_config.get("sft_objective") == "joint",
+        from rlinf.models.embodiment.cosmos3.tasks.dagger import (
+            prepare_lerobot_sft_batch,
         )
+
+        return prepare_lerobot_sft_batch(self, batch)
 
     def forward(self, forward_type: ForwardType = ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.SFT:
