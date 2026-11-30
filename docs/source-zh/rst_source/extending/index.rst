@@ -46,7 +46,7 @@
       :link: sglang_embodied_model
       :link-type: doc
 
-      使用 SGLang 后端接入具身模型，并在模拟器中评测。
+      使用 SGLang 后端接入具身模型，支持模拟器评测与 RL rollout。
 
    .. grid-item-card:: 新 SFT 模型
       :link: new_model_sft

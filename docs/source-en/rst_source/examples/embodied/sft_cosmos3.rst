@@ -1,7 +1,13 @@
 Cosmos3 SFT and NFT Training (LIBERO)
 =====================================
 
-Fine-tune NVIDIA Cosmos3-Nano or Cosmos3-Edge on LIBERO demonstrations with FSDP2, export the checkpoint to Diffusers format, and run Diffusion-NFT reinforcement learning with SGLang rollout.
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3-architecture.png
+   :align: center
+   :width: 90%
+
+   Cosmos3 OmniMoT combines an autoregressive understanding tower and a diffusion generation tower.
+
+Fine-tune NVIDIA Cosmos3-Nano or Cosmos3-Edge on LIBERO demonstrations with FSDP2, export checkpoints to Diffusers format, and run Diffusion-NFT reinforcement learning on Cosmos3-Edge with SGLang (or native Hugging Face) rollout.
 
 Overview
 --------
@@ -9,12 +15,12 @@ Overview
 .. grid:: 2 4 4 4
    :gutter: 2
 
-   .. grid-item-card:: Model
+   .. grid-item-card:: Models
       :text-align: center
 
       Cosmos3-Nano · Cosmos3-Edge · OmniMoT
 
-   .. grid-item-card:: Method
+   .. grid-item-card:: Methods
       :text-align: center
 
       SFT · Diffusion-NFT (GRPO)
@@ -29,8 +35,15 @@ Overview
 
       4–8× A800 / A100 80 GB GPU
 
-| **You will:** install dependencies → prepare base weights and LIBERO data → run SFT → export ``model_diffusers`` → evaluate or continue with Edge NFT training.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Cosmos3 base checkpoint (DCP) · Wan2.2 VAE · LIBERO LeRobot v3 dataset.
+**Workflow Outline**
+
+1. **Installation** — set up ``.venv`` (SFT and native HF) and ``.venv-sglang`` (SGLang NFT and evaluation).
+2. **Download and Convert Weights** — prepare DCP base weights for SFT and export RLinf checkpoints to ``model_diffusers``.
+3. **Prepare Data** — download LIBERO LeRobot v3 datasets (required for SFT only).
+4. **Run It** — launch Edge SFT, Nano SFT, or Edge Diffusion-NFT RL training.
+5. **Results and Visualization** — monitor TensorBoard metrics and inspect reference 50-step results.
+6. **Configuration Parameters** — review the main SFT, NFT, and SGLang configuration options.
+7. **Troubleshooting and Notes** — resolve common issues and find related RLinf guides.
 
 Installation
 ------------
@@ -38,211 +51,64 @@ Installation
 .. include:: _setup_common.rst
    :end-before: Then set up the dependencies
 
-Install the Cosmos3 training environment (``--env libero`` adds the LIBERO simulator):
+Install the virtual environment matching your stage:
 
-.. tab-set::
+SFT and Native Hugging Face Environment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   .. tab-item:: Global
-
-      .. code-block:: bash
-
-         unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero
-         source .venv/bin/activate
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero --use-mirror
-         source .venv/bin/activate
-
-Clone ``cosmos-framework`` and export its path so RLinf can load the Cosmos3 data transforms and normalization statistics:
-
-.. tab-set::
-
-   .. tab-item:: Global
-
-      .. code-block:: bash
-
-         git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
-         export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         git clone https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
-         export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
-
-Offline Cache for Nano SFT
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Nano SFT and base DCP conversion read ``Qwen3-VL-8B-Instruct`` and ``Wan2.2-TI2V-5B`` from the Hugging Face cache. On offline machines, pre-download them into ``HF_HOME`` and export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1`` before running:
-
-.. tab-set::
-
-   .. tab-item:: Global
-
-      .. code-block:: bash
-
-         export HF_HOME=${HF_HOME:-~/.cache/huggingface}
-         hf download Qwen/Qwen3-VL-8B-Instruct
-         hf download Wan-AI/Wan2.2-TI2V-5B --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e Wan2.2_VAE.pth
-         hf download Wan-AI/Wan2.2-TI2V-5B-Diffusers --include "vae/*"
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         export HF_HOME=${HF_HOME:-~/.cache/huggingface}
-         export HF_ENDPOINT=https://hf-mirror.com
-         hf download Qwen/Qwen3-VL-8B-Instruct
-         hf download Wan-AI/Wan2.2-TI2V-5B --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e Wan2.2_VAE.pth
-         hf download Wan-AI/Wan2.2-TI2V-5B-Diffusers --include "vae/*"
-
-Prepare Data
-------------
-
-Download the four LIBERO LeRobot v3 suites into ``./data/LIBERO_LeRobot_v3`` (required by ``data_type: libero_all``; download only ``libero_10`` if running ``data_type: libero_10``):
-
-.. tab-set::
-
-   .. tab-item:: Global
-
-      .. code-block:: bash
-
-         for suite in libero_spatial libero_object libero_goal libero_10; do
-           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
-         done
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         export HF_ENDPOINT=https://hf-mirror.com
-         for suite in libero_spatial libero_object libero_goal libero_10; do
-           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
-         done
-
-The Cosmos3 dataloader converts LIBERO's 7-D axis-angle actions into 10-D rot6d online and applies quantile normalization using ``libero_native_frame_wise_relative_rot6d.json``. The bundled statistics file was computed on a 20 FPS LIBERO conversion; if you train on 10 FPS community datasets, recompute matching stats or keep the same ``action_normalization`` (``quantile_rot``) and ``action_stats_path`` across training and evaluation.
-
-Action Representation
-~~~~~~~~~~~~~~~~~~~~~
-
-Cosmos3 predicts 10-D rot6d actions internally, while LIBERO expects 7-D axis-angle actions:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 24 16 60
-
-   * - Representation
-     - Dim
-     - Composition
-   * - ``raw_action_dim`` (model)
-     - 10
-     - 3 translation + 6 rot6d + 1 gripper
-   * - ``action_dim`` (env)
-     - 7
-     - 3 translation + 3 axis-angle + 1 gripper
-
-The dataloader maps 7-D LIBERO actions to 10-D rot6d during training; evaluation and RL rollout convert the 10-D predictions back to 7-D before stepping LIBERO.
-
-Cosmos3-Nano SFT
-----------------
-
-Nano SFT warm-starts from a DCP-format ``nvidia/Cosmos3-Nano`` base checkpoint and reads the Qwen3-VL tokenizer and Wan2.2 VAE locally. Download all three assets:
-
-.. tab-set::
-
-   .. tab-item:: Global
-
-      .. code-block:: bash
-
-         hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
-         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ./assets/Wan2.2-TI2V-5B
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         export HF_ENDPOINT=https://hf-mirror.com
-         hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
-         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ./assets/Wan2.2-TI2V-5B
-
-Convert the Diffusers snapshot to DCP inside the training virtualenv so the pickled DCP metadata matches the training Python version (on offline machines, export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1`` first):
+Use ``.venv`` for Cosmos3-Nano or Cosmos3-Edge SFT, base weight DCP conversion, and native Hugging Face Diffusion-NFT training or evaluation:
 
 .. code-block:: bash
 
-   python -m cosmos_framework.scripts.convert_model_to_dcp \
-     --checkpoint-path ./assets/Cosmos3-Nano \
-     --no-use-ema-weights \
-     -o ./assets/Cosmos3-Nano-DCP-py311
+   unset PYTHONPATH
+   # Add --use-mirror in mainland China.
+   bash requirements/install.sh embodied --model cosmos3 --env libero
+   source .venv/bin/activate
 
-Set the local paths in ``examples/sft/config/libero_sft_cosmos3.yaml``:
+.. _cosmos3-sglang-install:
 
-.. code-block:: yaml
+SGLang RL and Evaluation Environment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   data:
-     train_data_paths: ./data/LIBERO_LeRobot_v3
-
-   actor:
-     model:
-       model_path: ./assets/Cosmos3-Nano-DCP-py311
-       tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
-       wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-       action_stats_path: ./cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-Launch Nano SFT from the repository root:
+Use ``.venv-sglang`` for SGLang-backed Cosmos3-Edge Diffusion-NFT training and SGLang evaluation. This installs LIBERO, the SGLang 0.5.19 Diffusion runtime (with the pinned ``FxxxxU/sglang@cf565fa`` Cosmos3 extension), and ``cosmos-framework``:
 
 .. code-block:: bash
 
-   bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
+   unset PYTHONPATH
+   # Add --use-mirror in mainland China.
+   bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang
+   source .venv-sglang/bin/activate
 
-Training shards the model across GPUs with FSDP2, writes logs under ``logs/<timestamp>-libero_sft_cosmos3/``, and saves checkpoints every ``runner.save_interval`` steps under ``<log_path>/<experiment_name>/checkpoints/global_step_<N>/``. Set ``runner.resume_dir`` to resume from a saved step.
+.. note::
 
-.. warning::
+   ``install.sh`` automatically clones the validated ``NVIDIA/cosmos-framework`` revision into ``.venv/cosmos-framework`` (and ``.venv-sglang/cosmos-framework``), including the LIBERO action normalization file. To reuse existing local checkouts instead of cloning, export ``COSMOS_FRAMEWORK_PATH`` or ``SGLANG_COSMOS3_PATH`` before running ``install.sh``.
 
-   Keep ``actor.model.load_to_device: false`` in SFT configs. Cosmos3 builds both the online network and the FP32 EMA replica on CPU before FSDP2 sharding; eager GPU placement OOMs on an 80 GB GPU.
+Download and Convert Weights
+----------------------------
 
-Cosmos3-Edge SFT
-----------------
+Choose the base weights for the variant you plan to fine-tune. SFT loads DCP base checkpoints; Diffusion-NFT training and SGLang evaluation load exported Diffusers directories (``model_diffusers``).
 
-Edge SFT uses ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` with the Nemotron backbone and Edge processor (``data_type: libero_all`` requires at least 4 GPUs). Download the complete Edge snapshot and Wan2.2 VAE:
+Cosmos3-Edge Base Weights (Recommended)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. tab-set::
+Download the pinned ``nvidia/Cosmos3-Edge`` base weights and Wan2.2 VAE:
 
-   .. tab-item:: Global
+.. code-block:: bash
 
-      .. code-block:: bash
+   # In mainland China: export HF_ENDPOINT=https://hf-mirror.com
+   hf download nvidia/Cosmos3-Edge \
+     --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
+     --local-dir ./assets/Cosmos3-Edge
+   hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+     --local-dir ./assets/Wan2.2-TI2V-5B
 
-         hf download nvidia/Cosmos3-Edge \
-           --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
-           --local-dir ./assets/Cosmos3-Edge
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --local-dir ./assets/Wan2.2-TI2V-5B
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         export HF_ENDPOINT=https://hf-mirror.com
-         hf download nvidia/Cosmos3-Edge \
-           --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
-           --local-dir ./assets/Cosmos3-Edge
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --local-dir ./assets/Wan2.2-TI2V-5B
-
-Convert the Edge snapshot to DCP in the same virtualenv (clear the VAE bucket and credentials overrides so the local VAE file is read directly):
+Convert the Edge base weights to DCP inside ``.venv`` (overriding remote bucket and credential fields to read the local VAE file):
 
 .. code-block:: bash
 
    COSMOS_DEVICE=cpu python -m cosmos_framework.scripts.convert_model_to_dcp \
      --checkpoint-path "$PWD/assets/Cosmos3-Edge" \
-     --config-file "$COSMOS_FRAMEWORK_PATH/cosmos_framework/inference/configs/model/Cosmos3-Edge.yaml" \
+     --config-file "$VIRTUAL_ENV/cosmos-framework/cosmos_framework/inference/configs/model/Cosmos3-Edge.yaml" \
      --output-path "$PWD/assets/Cosmos3-Edge-DCP-py311" \
      --experiment-overrides \
        'model.config.tokenizer.bucket_name=""' \
@@ -251,9 +117,77 @@ Convert the Edge snapshot to DCP in the same virtualenv (clear the VAE bucket an
        model.config.vlm_config.tokenizer.repository=null \
        "model.config.vlm_config.tokenizer.tokenizer_type=$PWD/assets/Cosmos3-Edge"
 
-Keep the original ``./assets/Cosmos3-Edge`` directory for ``actor.model.tokenizer_path`` because it holds the Edge processor metadata and tokenizer.
+Keep ``./assets/Cosmos3-Edge`` on disk: SFT reads its tokenizer and processor metadata, and checkpoint export reuses it as a template.
 
-Set the local paths in ``examples/sft/config/libero_sft_cosmos3_edge.yaml``:
+Cosmos3-Nano Base Weights
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Download ``nvidia/Cosmos3-Nano``, the Qwen3-VL tokenizer files, and Wan2.2 VAE:
+
+.. code-block:: bash
+
+   # In mainland China: export HF_ENDPOINT=https://hf-mirror.com
+   hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
+   hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
+   hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ./assets/Wan2.2-TI2V-5B
+
+Convert the Nano base weights to DCP inside ``.venv``:
+
+.. code-block:: bash
+
+   python -m cosmos_framework.scripts.convert_model_to_dcp \
+     --checkpoint-path ./assets/Cosmos3-Nano \
+     --no-use-ema-weights \
+     -o ./assets/Cosmos3-Nano-DCP-py311
+
+.. _cosmos3-checkpoint-conversion:
+
+Export RLinf Checkpoints to Diffusers Format
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+After SFT (before running Diffusion-NFT or SGLang evaluation) or after NFT training (before evaluation), export the RLinf checkpoint into a ``model_diffusers`` directory using the matching base model directory (``./assets/Cosmos3-Edge`` or ``./assets/Cosmos3-Nano``) as a template:
+
+.. code-block:: bash
+
+   python -m toolkits.cosmos3.convert_checkpoint \
+     --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
+     --base-model-path ./assets/Cosmos3-Edge \
+     --out ./assets/cosmos3-edge-policy-liberoall-10k
+
+The converter validates every transformer key and shape, writes weights into ``<out>/model_diffusers``, and copies the template's tokenizer, VAE, scheduler, and config. The ``<out>/model_diffusers`` directory must not already exist and must lie outside ``--base-model-path``.
+
+Choose ``--src`` by training stage:
+
+- **SFT checkpoint:** ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. Default exports online weights; pass ``--use-ema-weights`` to export SFT EMA weights instead.
+- **Diffusion-NFT checkpoint:** ``.../checkpoints/global_step_<N>/actor/nft_rollout_state.pt`` (lagged NFT EMA weights used for rollout) or ``.../actor/model_state_dict/full_weights.pt`` (actor online weights). Omit ``--use-ema-weights`` for both files.
+
+.. note::
+
+   Without a local Diffusers template, omit ``--base-model-path`` and set ``LIBERO_ROOT`` in a ``cosmos-framework`` export environment (``transformers 4.57.x`` + ``diffusers 0.39.0``). See ``python -m toolkits.cosmos3.convert_checkpoint --help``.
+
+Prepare Data
+------------
+
+This step is required for SFT only. If you already have an exported ``model_diffusers`` checkpoint and only want to run Diffusion-NFT RL, skip directly to **Run It**.
+
+Download the four LIBERO LeRobot v3 suites into ``./data/LIBERO_LeRobot_v3``. ``data_type: libero_all`` distributes the four suites across at least 4 GPUs; for ``data_type: libero_10``, download only ``libero_10``:
+
+.. code-block:: bash
+
+   # In mainland China: export HF_ENDPOINT=https://hf-mirror.com
+   for suite in libero_spatial libero_object libero_goal libero_10; do
+     hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
+   done
+
+During training, the dataloader converts LIBERO's 7-D axis-angle actions (3 translation + 3 axis-angle + 1 gripper) into 10-D rot6d (3 translation + 6 rot6d + 1 gripper) and applies quantile normalization with ``libero_native_frame_wise_relative_rot6d.json`` (bundled in ``.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/``). That statistics file was computed at 20 FPS; if you train on 10 FPS community datasets, recompute matching statistics and keep ``action_normalization`` (``quantile_rot``) and ``action_stats_path`` consistent across training and evaluation.
+
+Run It
+------
+
+Cosmos3-Edge SFT
+~~~~~~~~~~~~~~~~
+
+Activate ``.venv`` and set the local paths in ``examples/sft/config/libero_sft_cosmos3_edge.yaml``:
 
 .. code-block:: yaml
 
@@ -265,7 +199,7 @@ Set the local paths in ``examples/sft/config/libero_sft_cosmos3_edge.yaml``:
        model_path: ./assets/Cosmos3-Edge-DCP-py311
        tokenizer_path: ./assets/Cosmos3-Edge
        wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-       action_stats_path: ./cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+       action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
 Launch Edge SFT from the repository root:
 
@@ -273,83 +207,35 @@ Launch Edge SFT from the repository root:
 
    bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge
 
-Key SFT Configuration
-~~~~~~~~~~~~~~~~~~~~~
+Cosmos3-Nano SFT
+~~~~~~~~~~~~~~~~
 
-.. list-table::
-   :header-rows: 1
-   :widths: 34 66
+Activate ``.venv`` and set the local paths in ``examples/sft/config/libero_sft_cosmos3.yaml``:
 
-   * - Field
-     - Description
-   * - ``actor.model.model_path``
-     - Cosmos3-Nano or Cosmos3-Edge DCP base checkpoint directory.
-   * - ``actor.model.tokenizer_path``
-     - Qwen3-VL tokenizer directory (Nano) or full Edge snapshot directory (Edge).
-   * - ``actor.model.wan_vae_path``
-     - Path to ``Wan2.2_VAE.pth``.
-   * - ``actor.model.load_to_device``
-     - Must be ``false`` so FSDP2 shards directly from CPU.
-   * - ``actor.model.ema_enabled``
-     - Enables Cosmos3 power-EMA (rate 0.1); set ``false`` if GPU memory is tight.
-   * - ``actor.micro_batch_size`` / ``global_batch_size``
-     - Per-GPU micro-batch and global batch (Nano: 32 / 2048; Edge: 64 / 256).
-   * - ``runner.max_steps`` / ``save_interval``
-     - Total optimizer steps and checkpoint save frequency.
+.. code-block:: yaml
 
-.. _cosmos3-checkpoint-conversion:
+   data:
+     train_data_paths: ./data/LIBERO_LeRobot_v3
 
-Checkpoint Conversion
----------------------
+   actor:
+     model:
+       model_path: ./assets/Cosmos3-Nano-DCP-py311
+       tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
+       wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+       action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-SFT saves checkpoints under ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. SGLang evaluation and NFT training load a Diffusers component directory (``model_diffusers``). Export it using a matching Diffusers template directory (works for both Nano and Edge):
+Launch Nano SFT from the repository root:
 
 .. code-block:: bash
 
-   python -m toolkits.cosmos3.convert_checkpoint \
-     --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
-     --base-model-path ./assets/Cosmos3-Edge \
-     --out ./assets/cosmos3-edge-policy-liberoall-10k
+   bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
 
-The converter checks every transformer tensor name and shape, writes the SFT weights into ``./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers``, and copies the template's tokenizer, VAE, scheduler, and config. The output directory must be new and outside the template. By default it exports the online weights; pass ``--use-ema-weights`` to export the EMA weights instead.
+RLinf writes SFT logs to ``logs/<timestamp>-<config>/`` and saves checkpoints every ``runner.save_interval`` steps under ``<log_path>/<experiment_name>/checkpoints/global_step_<N>/``.
 
-.. note::
+Cosmos3-Edge Diffusion-NFT Training (SGLang Rollout)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   If you do not have a matching Diffusers template and have a ``cosmos-framework`` export environment (``transformers 4.57.x`` + ``diffusers 0.39.0``), omit ``--base-model-path`` and set ``LIBERO_ROOT`` to run the four-step export path. See ``python -m toolkits.cosmos3.convert_checkpoint --help``.
-
-.. _cosmos3-sglang-install:
-
-Install SGLang Serving and RL Environment
------------------------------------------
-
-For Cosmos3-Edge NFT training and SGLang evaluation in a single environment, install Cosmos3, LIBERO, and the SGLang 0.5.19 Diffusion runtime (including the pinned ``FxxxxU/sglang@cf565fa`` Cosmos3 extension) together with ``--engine sglang``:
-
-.. tab-set::
-
-   .. tab-item:: Global
-
-      .. code-block:: bash
-
-         unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang
-         source .venv-sglang/bin/activate
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang --use-mirror
-         source .venv-sglang/bin/activate
-
-.. note::
-
-   If you only need standalone SGLang evaluation without actor training dependencies, omit ``--model cosmos3`` and run ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``. To reuse a local checkout of ``FxxxxU/sglang`` instead of cloning into ``.venv-sglang/sglang-cosmos3``, export ``SGLANG_COSMOS3_PATH`` before running ``install.sh``.
-
-Cosmos3-Edge NFT Training
--------------------------
-
-After exporting ``model_diffusers``, train Cosmos3-Edge on LIBERO-Spatial with Diffusion-NFT and SGLang rollout. The default config ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` targets **4× 80 GB GPUs** (``actor``, ``env``, and ``rollout`` collocated on GPUs ``0-3``). Set the local asset paths in that YAML:
+Export your SFT checkpoint to ``model_diffusers`` (see :ref:`Export RLinf Checkpoints to Diffusers Format <cosmos3-checkpoint-conversion>`), activate ``.venv-sglang``, and set the three local paths in ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` (configured for 4× 80 GB GPUs collocated on ``0-3``):
 
 .. code-block:: yaml
 
@@ -357,51 +243,135 @@ After exporting ``model_diffusers``, train Cosmos3-Edge on LIBERO-Spatial with D
      model:
        model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
        wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-       action_stats_path: ./cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+       action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-Launch training from the repository root:
+Launch Diffusion-NFT training from the repository root:
 
 .. code-block:: bash
 
    bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang
 
-Each rollout worker launches its own SGLang Diffusion server on its assigned GPUs during initialization and shuts it down when training ends. Patch weight synchronization initializes the full serving baseline on step 0 and transfers only changed parameter elements on subsequent steps. If GPU memory is tight when collocating actor and rollout on the same GPUs, set ``rollout.enable_offload=true`` and ``actor.enable_offload=true``.
+During initialization, RLinf launches SGLang Diffusion server instances across the rollout GPUs according to your parallelism config and stops them when training finishes.
 
-After training, export the final checkpoint following :ref:`cosmos3-checkpoint-conversion` and evaluate it following :doc:`Cosmos3 SGLang Evaluation <../../evaluations/guides/cosmos3_sglang>`.
+.. note::
 
-Visualization and Results
+   To run Diffusion-NFT with native Hugging Face rollout instead of SGLang, activate ``.venv``, set the same three paths in ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``, and run ``bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_hf``.
+
+After training finishes, export the final checkpoint (see :ref:`Export RLinf Checkpoints to Diffusers Format <cosmos3-checkpoint-conversion>`) and evaluate it with :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>`.
+
+Results and Visualization
 -------------------------
 
-Monitor training metrics and loss curves with TensorBoard:
+Launch TensorBoard to monitor training curves:
 
 .. code-block:: bash
 
    tensorboard --logdir ./logs --port 6006
 
-Key metrics to watch during Cosmos3-Edge NFT runs:
+Key metrics during Cosmos3-Edge Diffusion-NFT runs:
 
-- ``train/actor/loss`` and ``train/actor/grad_norm``: actor Diffusion-NFT loss and gradient norm (should stay finite across steps).
-- ``rollout/success_once`` and ``rollout/return``: LIBERO-Spatial rollout success rate and episode return.
-- ``time/sync_weights``: initial step-0 baseline sync followed by fast incremental patch syncs on subsequent steps.
+- ``env/success_once`` and ``env/return``: LIBERO-Spatial training-rollout success rate and episode return.
+- ``train/actor/nft_loss``, ``train/actor/total_loss``, and ``train/actor/grad_norm``: actor Diffusion-NFT loss, total loss, and gradient norm.
+- ``time/sync_weights``: full baseline sync on step 0 followed by incremental patch syncs on later steps.
 
-See :doc:`Training Metrics </rst_source/reference/metrics>` for full metric definitions.
-
-FAQ
----
+Measured 50-step training-rollout progression for ``libero_spatial_nft_cosmos3_edge_sglang`` on 4× A800 80 GB GPUs (64 envs, 4 rollout epochs, 256 trajectories per step, group size 8, ``lr: 1.0e-6``, FP32 master AdamW and FP32 EMA enabled):
 
 .. list-table::
    :header-rows: 1
-   :widths: 40 60
+   :widths: 34 20 20 26
+
+   * - Training Metric
+     - Step 1
+     - Step 50
+     - Mean (Steps 41–50)
+   * - ``env/success_once``
+     - 78.52%
+     - 94.14%
+     - 94.30%
+   * - ``env/return``
+     - 3.9258
+     - 4.7070
+     - 4.7148
+
+On the same 4× A800 setup, 4 independent DP1 SGLang servers with patch weight synchronization reach **1.43× rollout throughput** and **1.35× end-to-end step throughput** compared with native Hugging Face rollout.
+
+These numbers come from training rollouts. Run :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` on exported checkpoints for held-out evaluation, and see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions.
+
+Configuration Parameters
+------------------------
+
+SFT Parameters
+~~~~~~~~~~~~~~
+
+Common SFT fields you may adjust in the YAML:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - Parameter
+     - Meaning
+   * - ``actor.model.load_to_device``
+     - Must remain ``false`` so FSDP2 shards directly from CPU without exceeding 80 GB GPU memory at startup.
+   * - ``actor.model.ema_enabled``
+     - Enables Cosmos3 power-EMA (rate 0.1); set ``false`` if GPU memory is tight.
+   * - ``actor.micro_batch_size`` / ``global_batch_size``
+     - Per-GPU micro-batch and global batch (Nano: 32 / 2048; Edge: 64 / 256).
+   * - ``runner.max_steps`` / ``save_interval`` / ``resume_dir``
+     - Total optimizer steps, checkpoint save cadence, and optional resume directory.
+
+Diffusion-NFT and SGLang Parameters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Common fields for Diffusion-NFT training and SGLang rollout:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - Parameter
+     - Meaning
+   * - ``actor.model.checkpoint_format``
+     - Set to ``diffusers`` for RL so the exported policy loads with trained action heads and bundled tokenizer/processor.
+   * - ``actor.optim.use_fp32_master_params`` / ``algorithm.nft_ema_fp32``
+     - Both default to ``true`` so small ``lr: 1.0e-6`` updates and EMA weights accumulate in FP32 while forward/backward compute stays BF16.
+   * - ``rollout.enable_offload`` / ``actor.enable_offload``
+     - Set both to ``true`` in the YAML when collocating actor and rollout on the same GPUs hits memory pressure.
+   * - ``weight_syncer/patch_syncer``
+     - Requires ``tp_size: 1`` and resident weights (``dit_cpu_offload: false``); remove from ``defaults`` to switch to full sync when ``tp_size > 1``.
+   * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
+     - Per-server parallelism (RLinf derives GPUs per server from their product). RL training requires ``cfg_parallel_degree: 1`` and single-node server instances.
+   * - ``rollout.sglang.http_max_retries``
+     - Must remain ``0`` during RL training so rollouts do not resample on retry.
+
+Troubleshooting and Notes
+-------------------------
+
+Common issues during Cosmos3 SFT and Diffusion-NFT runs:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 38 62
 
    * - Symptom
      - Fix
-   * - OOM during model initialization on an 80 GB GPU
-     - Keep ``actor.model.load_to_device: false``; for collocated SGLang NFT training, also enable ``rollout.enable_offload: true`` and ``actor.enable_offload: true``.
+   * - OOM on an 80 GB GPU during startup or collocated NFT
+     - For SFT, keep ``actor.model.load_to_device: false`` (Cosmos3 builds both the online network and FP32 EMA replica on CPU before FSDP2 sharding). For collocated SGLang NFT, enable ``rollout.enable_offload`` and ``actor.enable_offload`` in the YAML.
    * - ``sglang version 0.0.0.dev... is not supported``
-     - Reinstall ``.venv-sglang/sglang-cosmos3/python`` with ``SETUPTOOLS_SCM_PRETEND_VERSION=0.5.19``.
-   * - Action head shape mismatch during SFT warm-start
+     - Reinstall ``.venv-sglang/sglang-cosmos3/python`` with ``SETUPTOOLS_SCM_PRETEND_VERSION=0.5.19 SGLANG_BUILD_RUST_EXTS=none uv pip install --no-deps --no-build-isolation -e .venv-sglang/sglang-cosmos3/python``.
+   * - Action head shape mismatch when starting SFT
      - Confirm ``keys_to_skip_loading`` skips the base DROID 8-D action head (configured by default in ``examples/embodiment/config/model/cosmos3.yaml``).
    * - Hugging Face download hangs on an offline machine
-     - Pre-download into ``HF_HOME`` and export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1``.
+     - Pre-download ``Qwen/Qwen3-VL-8B-Instruct``, ``Wan-AI/Wan2.2-TI2V-5B`` (``--revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e Wan2.2_VAE.pth``), and ``Wan-AI/Wan2.2-TI2V-5B-Diffusers`` (``--include "vae/*"``) into ``HF_HOME``, then export ``HF_HUB_OFFLINE=1`` and ``TRANSFORMERS_OFFLINE=1``.
    * - Actions look wrong or success rate is near zero
      - Verify ``action_normalization`` (``quantile_rot``), ``action_stats_path``, ``num_inference_steps``, ``num_frames``, and ``size`` match between SFT and rollout.
+
+Related Docs
+~~~~~~~~~~~~
+
+- :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` — evaluate exported SFT or Diffusion-NFT checkpoints on LIBERO.
+- :doc:`Training Metrics </rst_source/reference/metrics>` — definitions for ``env/``, ``train/``, ``rollout/``, and ``time/`` metrics.
+- :doc:`Worker Placement Strategy </rst_source/concepts/placement>` — configure GPU placement across actor, env, and rollout workers.
+- :doc:`Multi-Node Training </rst_source/guides/multi_node>` — scale Cosmos3 training across multiple nodes.
+- :doc:`Resume Training </rst_source/guides/resume>` — configure checkpoint intervals and resume from saved steps.
+- :doc:`Adapting an Embodied Model for SGLang </rst_source/extending/sglang_embodied_model>` — integrate additional embodied policies with SGLang rollout.

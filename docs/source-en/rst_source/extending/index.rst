@@ -50,7 +50,7 @@ SFT, then use Advanced Integrations for backend integration and weight transport
       :link: sglang_embodied_model
       :link-type: doc
 
-      Adapt the embodied model to the RLinf rollout worker using the sglang backend, and use various simulators to evaluate the model.
+      Adapt an embodied model to the RLinf rollout worker using the SGLang backend for evaluation and RL rollout.
 
    .. grid-item-card:: New SFT Model
       :link: new_model_sft

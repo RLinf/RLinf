@@ -3,7 +3,7 @@ LIBERO Evaluation
 
 LIBERO is a robotic manipulation simulation benchmark built on robosuite (MuJoCo), with suites including Spatial, Object, Goal, and Long. RLinf supports parallel VLA policy evaluation on LIBERO with task-level success metrics.
 
-Related training docs: :doc:`../../examples/embodied/libero`, :doc:`../../examples/embodied/sft_fastwam`, :ref:`LIBERO-Pro & LIBERO-Plus <liberopro-plus-benchmark>`
+Related training docs: :doc:`../../examples/embodied/libero`, :doc:`../../examples/embodied/sft_fastwam`, :doc:`../../examples/embodied/sft_cosmos3`, :ref:`LIBERO-Pro & LIBERO-Plus <liberopro-plus-benchmark>`
 
 Environment Setup
 -----------------
@@ -44,6 +44,9 @@ Available under ``evaluations/libero/``:
    * - ``libero_spatial_cosmos3_eval_sglang.yaml``
      - Spatial
      - Cosmos3-Nano (SGLang backend)
+   * - ``libero_spatial_cosmos3_eval_hf.yaml``
+     - Spatial
+     - Cosmos3-Nano (HF backend)
    * - ``libero_spatial_cosmos3_edge_eval_sglang.yaml``
      - Spatial
      - Cosmos3-Edge (SGLang backend)

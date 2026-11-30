@@ -25,6 +25,9 @@
    * - FastWAM
      - ``fastwam``
      - ``libero_spatial_fastwam_eval``、``libero_object_fastwam_eval``、``libero_goal_fastwam_eval``、``libero_10_fastwam_eval``
+   * - Cosmos3
+     - ``cosmos3``
+     - ``libero_spatial_cosmos3_edge_eval_sglang``、``libero_spatial_cosmos3_eval_sglang``、``libero_spatial_cosmos3_eval_hf``
    * - MolmoAct2
      - ``molmoact2``
      - ``libero_spatial_molmoact2_eval``、``libero_object_molmoact2_eval``、``libero_goal_molmoact2_eval``、``libero_10_molmoact2_eval``
