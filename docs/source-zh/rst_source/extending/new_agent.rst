@@ -367,7 +367,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 多轮视觉 Agent（Qwen3.5）
 -------------------------
 
-编写接收图像观测的多轮 Qwen3.5 Agent 时，用 ``MultiAgentLoopWorker`` 替代第 3 步中的 ``AgentLoopWorker`` 并直接重写 ``run_one_query()``，借助 ``self.create_multimodal_turn_state(prompt_ids)`` 自动展开图像占位 token、记录图像区间并缓存图像张量；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
+编写多轮 Qwen3.5 视觉 Agent 时，将第 3 步的 ``AgentLoopWorker`` 替换为 ``MultiAgentLoopWorker``，并直接重写 ``run_one_query()``。通过 ``self.create_multimodal_turn_state(prompt_ids)`` 可以自动展开图像占位 token、记录图像区间并缓存图像张量；配套训练配置见 :doc:`../guides/qwen35_multi_turn_images`。
 
 .. list-table::
    :header-rows: 1
@@ -380,9 +380,9 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
    * - ``state.append_text(text)`` / ``state.append_tokens(ids)``
      - 向 ``state.prompt_ids`` 追加文本或 token ID（如对话模板标记与用户消息）。
    * - ``state.append_image(raw_bytes)``
-     - 读取 PNG 或 JPEG 格式的 ``bytes`` 图像数据，按预处理结果向 ``state.prompt_ids`` 写入 ``<|vision_start|>``、对应数量的 ``<|image_pad|>`` 与 ``<|vision_end|>``，并记录该图像区间。
+     - 读取 PNG 或 JPEG 格式的 ``bytes`` 图像数据，按预处理结果向 ``state.prompt_ids`` 写入 ``<|vision_start|>``、对应数量的 ``<|image_pad|>`` 与 ``<|vision_end|>``，并记录对应图像区间。
    * - ``state.generate_kwargs()``
-     - 返回传给 ``self.generate`` 的图像参数；尚未出现图像时返回空字典。
+     - 返回传给 ``self.generate()`` 的图像参数；尚未出现图像时返回空字典。
    * - ``state.record_turn(result)``
      - 为当前轮生成带 ``multi_modal_inputs`` 的 ``AgentLoopOutput``\ （默认 ``is_end=False``），并将采样生成的 token 追加到 ``state.prompt_ids``。
 
@@ -441,13 +441,13 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 .. dropdown:: 首轮输入已包含图像
 
-   若第 1 轮调用 ``self.generate()`` 前就需要输入图像，先将图像前的文本 token 传给 ``self.create_multimodal_turn_state()``，再依次调用 ``state.append_image()`` 和 ``state.append_text()``，随后直接进入循环；此时 ``len(state.prompt_ids)`` 已包含展开后的真实长度。
+   如果第 1 轮调用 ``self.generate()`` 前就需要输入图像，先将图像前的文本 token 传给 ``self.create_multimodal_turn_state()``，再依次调用 ``state.append_image()`` 和 ``state.append_text()``，随后直接进入循环；此时 ``len(state.prompt_ids)`` 已包含展开后的真实长度。
 
 .. dropdown:: 进阶：底层 generate() 参数与轨迹数据格式
 
    如果手动管理提示词（不使用 ``self.create_multimodal_turn_state()`` 返回的 ``MultiModalTurnState``），出现图像后的每一轮须满足以下三项要求：
 
-   - 向 ``self.generate`` 传入下表中的 ``image_data`` 与 ``image_spans`` 参数。
+   - 向 ``self.generate()`` 传入下表中的 ``image_data`` 与 ``image_spans`` 参数。
    - 推进 ``prompt_ids`` 时拼接当前轮生成结果，并在新图像位置按与 SGLang 相同的规则展开 ``<|image_pad|>``。
    - 在每轮返回的输出对象中写入如下格式的 ``multi_modal_inputs``：
 

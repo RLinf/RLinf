@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import time
-from contextlib import nullcontext
 from functools import partial
 from typing import Callable, Optional
 
@@ -1443,7 +1442,7 @@ class DynamicMegatronBatchMixin:
 
     def ragged_model_inputs(
         self, batch: DynamicActorBatch, model: torch.nn.Module, rows: list[torch.Tensor]
-    ):
+    ) -> dict:
         """Prepare ragged forward inputs for text-only or multimodal microbatches."""
         if "multi_modal_inputs" in batch:
             from rlinf.config import rollout_aligns_multimodal_inputs
@@ -1461,14 +1460,12 @@ class DynamicMegatronBatchMixin:
         input_ids, attention_mask, position_ids, packed_params = (
             prepare_ragged_model_inputs(rows, model)
         )
-        return nullcontext(
-            {
-                "input_ids": input_ids,
-                "attention_mask": attention_mask,
-                "position_ids": position_ids,
-                "packed_seq_params": packed_params,
-            }
-        )
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "packed_seq_params": packed_params,
+        }
 
     def _receive_rollout_result(
         self, channel: Channel

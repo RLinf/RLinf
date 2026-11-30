@@ -85,10 +85,9 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
         microbatch = next(data_iterator)
         consumed = None
         if "multi_modal_inputs" in microbatch:
-            with actor.ragged_model_inputs(
+            consumed = actor.ragged_model_inputs(
                 microbatch, model, microbatch["input_ids"]
-            ) as inputs:
-                consumed = inputs
+            )
         observed.append(consumed)
         return 1
 
@@ -201,14 +200,12 @@ def test_ma_megatron_critic_forward_step_packing_and_multimodal(
             nonlocal mm_calls
             mm_calls += 1
             tokens, mask, _, packed_params = orig_prepare(rows, mod)
-            return mw_mod.nullcontext(
-                {
-                    "input_ids": tokens,
-                    "attention_mask": mask,
-                    "position_ids": None,
-                    "packed_seq_params": packed_params,
-                }
-            )
+            return {
+                "input_ids": tokens,
+                "attention_mask": mask,
+                "position_ids": None,
+                "packed_seq_params": packed_params,
+            }
 
         monkeypatch.setattr(mm_inputs_mod, "ragged_multimodal_inputs", fake_ragged_mm)
         prepare_calls = 0
@@ -3523,15 +3520,14 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
     }
 
     with pytest.raises(ValueError, match="token mask hook"):
-        with ragged_multimodal_inputs(
+        ragged_multimodal_inputs(
             dense, model, [torch.tensor([1, 2, 2, 3])], aligned_mode=True
-        ):
-            pass
+        )
 
     model._rlinf_qwen_vl_token_mask = True
-    with ragged_multimodal_inputs(
+    inputs = ragged_multimodal_inputs(
         dense, model, [torch.tensor([1, 2, 2, 3])], aligned_mode=True
-    ) as inputs:
-        assert torch.equal(inputs["input_ids"], torch.tensor([[1, 2, 2, 3]]))
-        assert inputs["mm_token_type_ids"].tolist() == [[0, 1, 1, 0]]
-        assert inputs["attention_mask"].tolist() == [[True, True, True, True]]
+    )
+    assert torch.equal(inputs["input_ids"], torch.tensor([[1, 2, 2, 3]]))
+    assert inputs["mm_token_type_ids"].tolist() == [[0, 1, 1, 0]]
+    assert inputs["attention_mask"].tolist() == [[True, True, True, True]]

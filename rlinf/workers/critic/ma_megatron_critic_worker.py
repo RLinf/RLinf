@@ -66,13 +66,13 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
             rows = [row.to(self.torch_device_type) for row in batch["input_ids"]]
             lengths = list(map(len, rows))
             module = unwrap_model(model)
-            with self.ragged_model_inputs(batch, module, rows) as model_inputs:
-                packed_params = model_inputs["packed_seq_params"]
-                output = self.custom_forward(
-                    model,
-                    **model_inputs,
-                    sequence_parallel=self.transformer_config.sequence_parallel,
-                )
+            model_inputs = self.ragged_model_inputs(batch, module, rows)
+            packed_params = model_inputs["packed_seq_params"]
+            output = self.custom_forward(
+                model,
+                **model_inputs,
+                sequence_parallel=self.transformer_config.sequence_parallel,
+            )
             if module.post_process:
                 value_rows = [
                     torch.nn.functional.pad(row.squeeze(-1).float()[:-1], (1, 0))

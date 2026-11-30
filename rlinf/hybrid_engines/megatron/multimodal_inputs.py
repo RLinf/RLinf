@@ -15,8 +15,6 @@
 """Keep literal visual special tokens in the text domain for Megatron-Bridge VLMs."""
 
 import inspect
-from collections.abc import Iterator
-from contextlib import contextmanager
 from functools import wraps
 from types import FunctionType, MethodType
 from typing import Any
@@ -208,14 +206,13 @@ def install_qwen_vl_token_mask(
     return model_chunks
 
 
-@contextmanager
 def ragged_multimodal_inputs(
     batch: dict,
     model: torch.nn.Module,
     rows: list[torch.Tensor],
     *,
     aligned_mode: bool = True,
-) -> Iterator[dict]:
+) -> dict:
     """Build TP/CP-aligned ragged multimodal forward inputs for a Bridge VLM."""
     from megatron.training.training import unwrap_model
 
@@ -262,7 +259,7 @@ def ragged_multimodal_inputs(
         else:
             token_types = token_types[:, :width]
         media["mm_token_type_ids"] = token_types
-    yield dict(
+    return dict(
         input_ids=ids,
         attention_mask=aligned_mask,
         position_ids=None,
