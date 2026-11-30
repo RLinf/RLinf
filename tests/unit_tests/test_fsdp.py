@@ -1968,6 +1968,65 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(monkeypatch)
     assert full_shard_kwargs["ignored_states"] is None
 
 
+def test_no_shard_keeps_child_wrappers_when_use_orig_params_is_false(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.strategy import fsdp as strategy_module
+    from rlinf.models.embodiment.modules.value_head import ValueHead
+
+    class _ActorCriticModel(nn.Module):
+        def __init__(self, freeze_backbone: bool = False):
+            super().__init__()
+            self.backbone = nn.Linear(8, 8, bias=False)
+            if freeze_backbone:
+                self.backbone.weight.requires_grad_(False)
+            self.value_head = ValueHead(8, hidden_sizes=(8,))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.value_head(self.backbone(x))
+
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(strategy_module, "FSDP", lambda **kwargs: kwargs)
+    monkeypatch.setattr(
+        strategy_module, "apply_buffer_dtype_compatibility", lambda _: None
+    )
+
+    no_shard_flat_actor = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "mlp_policy", "is_lora": False},
+                "fsdp_config": {
+                    "sharding_strategy": "no_shard",
+                    "use_orig_params": False,
+                    "mixed_precision": {"param_dtype": "fp32"},
+                },
+            }
+        )
+    )
+    trainable_model = _ActorCriticModel(freeze_backbone=False)
+    trainable_kwargs = strategy_module.FSDPStrategy(no_shard_flat_actor, 1).wrap_model(
+        trainable_model, object()
+    )
+    assert trainable_kwargs["use_orig_params"] is False
+    assert trainable_kwargs["ignored_states"] is None
+    assert trainable_kwargs["auto_wrap_policy"] is not None
+    assert trainable_kwargs["auto_wrap_policy"](
+        module=trainable_model.value_head, recurse=False, nonwrapped_numel=80
+    )
+    assert not trainable_kwargs["auto_wrap_policy"](
+        module=trainable_model.backbone, recurse=False, nonwrapped_numel=64
+    )
+
+    frozen_backbone_model = _ActorCriticModel(freeze_backbone=True)
+    frozen_kwargs = strategy_module.FSDPStrategy(no_shard_flat_actor, 1).wrap_model(
+        frozen_backbone_model, object()
+    )
+    assert frozen_kwargs["ignored_states"] == [frozen_backbone_model.backbone.weight]
+    assert frozen_kwargs["auto_wrap_policy"] is not None
+    assert frozen_kwargs["auto_wrap_policy"](
+        module=frozen_backbone_model.value_head, recurse=False, nonwrapped_numel=80
+    )
+
+
 def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
     from rlinf.hybrid_engines.fsdp.optim import build_adam, build_adamw
 

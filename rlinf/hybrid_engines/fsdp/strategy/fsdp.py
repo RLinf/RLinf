@@ -199,15 +199,16 @@ class FSDPStrategy(FSDPStrategyBase):
         floating_dtypes = {
             param.dtype for param in managed_params if param.is_floating_point()
         }
-        grad_flags = {param.requires_grad for param in managed_params}
         ignored_module_classes = tuple(mixed_precision._module_classes_to_ignore)
         has_ignored_modules = bool(ignored_module_classes) and any(
             isinstance(module, ignored_module_classes) for module in model.modules()
         )
+        # Require use_orig_params=True so single-root wrapping preserves
+        # parameter names for name-based optimizer partitioning.
         can_use_single_root = (
             bool(managed_params)
+            and bool(self.cfg.fsdp_config.use_orig_params)
             and len(floating_dtypes) <= 1
-            and (bool(self.cfg.fsdp_config.use_orig_params) or len(grad_flags) <= 1)
             and not has_ignored_modules
         )
         return ignored_states, can_use_single_root
