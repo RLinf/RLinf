@@ -3,10 +3,10 @@ Session Server
 
 Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为训练数据。开启后，轨迹 payload 留在 rollout 侧，不再经由 node 0 上的 Buffer Worker 中转；请求通过 SGLang Router 转发，并同时提供 OpenAI 兼容的 ``/v1/chat/completions`` 接口。
 
-如尚未了解异步 Agentic 训练，请先阅读 :doc:`异步 Agentic RL <async_agentic>`。
+如尚未了解整体数据面与异步训练流程，请先阅读 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。
 
-概览
-----
+何时启用
+--------
 
 .. list-table::
    :header-rows: 1
@@ -15,7 +15,7 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
    * - 维度
      - 说明
    * - **适用场景**
-     - 同组轨迹共享长前缀、每组数据量大（如长上下文或 R3）、node 0 内存紧张，或 Agent 直接调用 OpenAI chat completions 接口。
+     - 同组轨迹共享长前缀、每组数据量大（如长上下文或大组规模）、node 0 内存紧张，或 Agent 直接调用 OpenAI chat completions 接口。
    * - **保持默认**
      - 使用同步或评测 Runner、需要 ``pause_mode: drain``，或小规模训练不希望额外部署服务进程。
    * - **启动组件**
@@ -66,10 +66,10 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
      rollout.model.model_path=./models/Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
 
-工作原理与路由策略
-------------------
+工作原理
+--------
 
-Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分离：
+session server 将调度（**控制面**）与轨迹存储（**数据面**）分离，完整架构与生命周期图见 :doc:`Session Server 架构 <../concepts/session_server_architecture>`：
 
 .. list-table::
    :header-rows: 1
@@ -83,13 +83,13 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
      - Buffer Worker（准入、丢弃、交付）与 Runner（训练、权重同步）
    * - **数据面**
      - Generate 请求与记录的多轮轨迹 payload
-     - Session Server、SGLang Router、推理引擎与 payload channel（直到 Actor 拉取）
+     - session server、SGLang Router、推理引擎与 payload channel（直到 Actor 拉取）
 
 每个组依次经过四个步骤：
 
-1. **建立会话：** Agent Loop 为每条轨迹打开一个 session，同组全部 session 固定路由到同一个 Session Server。
+1. **建立会话：** Agent Loop 为每条轨迹打开一个 session，同组全部 session 固定路由到同一个 session server。
 
-2. **生成记录：** Session Server 经 Router 转发每轮请求，记录 token、logprob 与权重版本，先回复 Agent，再在后台写入 payload channel。
+2. **生成记录：** session server 经 Router 转发每轮请求，记录 token、logprob 与权重版本，先回复 Agent，再在后台写入 payload channel。
 
 3. **收尾关闭：** Agent Loop 关闭轨迹、上报 reward，并记录每轮保留的 token 长度（例如 Search-R1 在 ``</search>`` 处截断）。
 
@@ -102,7 +102,7 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
    **故障语义：** 仅连不上 Router 时才会重试（请求尚未到达引擎）。单次 payload 写入失败或超时只会作废并丢弃当前组；generate 超时、引擎中止或 payload channel 崩溃会直接终止训练。
 
 选择路由策略
-~~~~~~~~~~~~
+------------
 
 通过 ``rollout.router.policy`` 指定 Router 的引擎分配策略：
 
@@ -128,8 +128,8 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
    执行 ``ray start`` 与启动 ``train.py`` 的两个 shell 中必须设置相同的 ``NCCL_IB_HCA``，因为 RLinf 会把 ``train.py`` 的环境变量同步到各 Worker。
 
-监控、校验与配置参考
---------------------
+监控与配置参考
+--------------
 
 .. _session-server-metrics:
 
@@ -160,7 +160,7 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
 装配正确性校验
 ~~~~~~~~~~~~~~
 
-首次接入新的 token-ID Agent 时，建议先开启 ``session_server.verify_assembly=true`` 短跑几步：Actor 会在训练前将 Session Server 装配结果与直连 channel 路径逐字段比对（token、长度、logprob、reward、额外字段与采样参数），不一致即报错并指出字段名。该开关影响吞吐，正式训练请关闭。
+首次接入新的 token-ID Agent 时，建议先开启 ``session_server.verify_assembly=true`` 短跑几步：Actor 会在训练前将 session server 装配结果与直连 channel 路径逐字段比对（token、长度、logprob、reward、额外字段与采样参数），不一致即报错并指出字段名。该开关影响吞吐，正式训练请关闭。
 
 .. dropdown:: 完整配置参考（session_server 与 rollout.router）
 
@@ -175,10 +175,10 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 说明
       * - ``enable``
         - ``False``
-        - 开启 Session Server 数据面。
+        - 开启 session server 数据面。
       * - ``num_servers``
         - ``1``
-        - Session Server 数量，按轮询分布到各 rollout 节点。
+        - session server 数量，按轮询分布到各 rollout 节点。
       * - ``payload_shards``
         - ``1``
         - 每个 server 的 payload channel 进程数；写入出现 CPU 瓶颈时调大。
@@ -199,10 +199,10 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 后台写入反压预算；超过后回复需等待写入完成以限制内存。
       * - ``keep_alive_s``
         - ``5``
-        - Session Server 空闲连接保活秒数（整数）。
+        - session server 空闲连接保活秒数（整数）。
       * - ``engine_keep_alive_s``
         - ``120``
-        - 引擎空闲连接保活秒数（须大于 Router 的 50 秒连接池超时）。
+        - 推理服务空闲连接保活秒数（须大于 Router 的 50 秒连接池超时）。
       * - ``verify_assembly``
         - ``False``
         - 与直连 channel 装配结果逐项比对（仅限 token-ID Agent）。
@@ -210,7 +210,7 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - ``{}``
         - 固定传给 ``/v1/chat/completions`` 模板的参数（如 ``clear_thinking``）。
 
-   ``rollout.router``\ （与 :doc:`SGLang Server 与 Router <sglang_server>` 中的 ``router_server_args`` 相互独立）：
+   ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
    .. list-table::
       :header-rows: 1
@@ -257,10 +257,10 @@ Session Server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - 额外字段与日志
         - 仅允许 ``extra_fields_train``；``agentloop.print_outputs`` 仅在开启 ``verify_assembly`` 时生效。
       * - 容错
-        - 任一 Session Server 异常退出时训练直接结束，不自动重启。
+        - 任一 session server 异常退出时训练直接结束，不自动重启。
 
 相关扩展
 --------
 
 - **接入外部黑盒 Agent：** 参见 :doc:`黑盒 Agent </rst_source/extending/openai_agent>`，将 ``AsyncOpenAI`` 直接指向 ``/sessions/<session id>/v1/chat/completions``。
-- **将 Session Server 接入自定义 Runner：** 如需在内置异步 Runner 之外的自建 Runner 中编排 Session Server，参见 :doc:`将 Session Server 接入自定义 Runner </rst_source/extending/session_server_runner>`。
+- **将 session server 接入自定义 Runner：** 如需在内置异步 Runner 之外的自建 Runner 中编排 session server，参见 :doc:`将 Session Server 接入自定义 Runner </rst_source/extending/session_server_runner>`。

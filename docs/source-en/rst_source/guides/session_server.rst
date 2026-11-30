@@ -1,12 +1,12 @@
 Session Server
 ==============
 
-The Session Server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the Buffer Worker on node 0, the Session Server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
+The session server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the buffer worker on node 0, the session server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
-If you are new to asynchronous agentic training, read :doc:`Asynchronous Agentic RL <async_agentic>` first.
+If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first.
 
-At a Glance
------------
+When to Use It
+--------------
 
 .. list-table::
    :header-rows: 1
@@ -15,7 +15,7 @@ At a Glance
    * - Item
      - Summary
    * - **When to enable**
-     - Trajectories share long prefixes, groups have large payloads (for example long contexts or R3), node 0 memory is tight, or your agents call the OpenAI chat completions API.
+     - Trajectories share long prefixes, groups have large payloads (for example long contexts or large group sizes), node 0 memory is tight, or your agents call the OpenAI chat completions API.
    * - **Keep default when**
      - You use a synchronous/evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes.
    * - **What starts**
@@ -66,10 +66,10 @@ Start a 2-node Ray cluster (:doc:`multi_node`) and the retrieval server (:doc:`S
      rollout.model.model_path=./models/Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
 
-How It Works & Routing
-----------------------
+How It Works
+------------
 
-The Session Server splits scheduling (**control plane**) from trajectory storage (**data plane**):
+The session server splits scheduling (**control plane**) from trajectory storage (**data plane**); see :doc:`Session Server Architecture <../concepts/session_server_architecture>` for the full diagram and lifecycle:
 
 .. list-table::
    :header-rows: 1
@@ -80,20 +80,20 @@ The Session Server splits scheduling (**control plane**) from trajectory storage
      - Owners
    * - **Control**
      - Group metadata (rewards, weight versions, token counts, payload refs)
-     - Buffer Worker (admission, dropping, hand-off) & Runner (training, weight sync)
+     - Buffer worker (admission, dropping, hand-off) & runner (training, weight sync)
    * - **Data**
      - Generate requests and recorded turn payloads
-     - Session Server, SGLang router, rollout engines, and payload channels (until the Actor fetches them)
+     - Session server, SGLang router, rollout engines, and payload channels (until the actor fetches them)
 
 Each group flows through four steps:
 
-1. **Open:** The agent loop opens one session per trajectory, pinning all sessions of a group to the same Session Server.
+1. **Open:** The agent loop opens one session per trajectory, pinning all sessions of a group to the same session server.
 
-2. **Generate:** The Session Server forwards each turn through the router, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
+2. **Generate:** The session server forwards each turn through the router, records tokens, logprobs, and weight version, replies to the agent first, and writes to the payload channel in the background.
 
 3. **Close:** The agent loop closes each trajectory, reports rewards, and records kept token lengths (for example, Search-R1 cuts at ``</search>``).
 
-4. **Deliver:** Once the group completes, metadata goes to the Buffer Worker; at hand-off, the Actor fetches the payloads and assembles training sequences.
+4. **Deliver:** Once the group completes, metadata goes to the buffer worker; at hand-off, the actor fetches the payloads and assembles training sequences.
 
 Weight sync and control calls still go straight from each rollout worker to its engine.
 
@@ -102,7 +102,7 @@ Weight sync and control calls still go straight from each rollout worker to its 
    **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
 
 Choose a Routing Policy
-~~~~~~~~~~~~~~~~~~~~~~~
+-----------------------
 
 Set ``rollout.router.policy`` to pick how the router assigns requests to rollout engines:
 
@@ -128,8 +128,8 @@ Multi-Node Deployment
 
    Export the same ``NCCL_IB_HCA`` value in both the shell running ``ray start`` and the shell launching ``train.py``. RLinf propagates the ``train.py`` process environment to workers.
 
-Monitor, Verify, and Reference
-------------------------------
+Monitoring and Reference
+------------------------
 
 .. _session-server-metrics:
 
@@ -175,10 +175,10 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Description
       * - ``enable``
         - ``False``
-        - Enable the Session Server data plane.
+        - Enable the session server data plane.
       * - ``num_servers``
         - ``1``
-        - Number of Session Server workers, placed round-robin over rollout nodes.
+        - Number of session server workers, placed round-robin over rollout nodes.
       * - ``payload_shards``
         - ``1``
         - Payload channel processes per server; raise if payload writes become CPU-bound.
@@ -199,10 +199,10 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Backpressure budget for background writes; past it, replies wait for writes to finish.
       * - ``keep_alive_s``
         - ``5``
-        - Session Server idle HTTP keep-alive in whole seconds.
+        - Idle HTTP keep-alive for the session server in whole seconds.
       * - ``engine_keep_alive_s``
         - ``120``
-        - Rollout engine idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
+        - Rollout server idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
       * - ``verify_assembly``
         - ``False``
         - Field-by-field assembly check against the direct-channel path (token-ID agents only).
@@ -210,7 +210,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
 
-   ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Router <sglang_server>`):
+   ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
    .. list-table::
       :header-rows: 1
@@ -257,10 +257,10 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Extra fields & logging
         - Only ``extra_fields_train`` is accepted; ``agentloop.print_outputs`` prints only when ``verify_assembly`` is enabled.
       * - Fault tolerance
-        - If a Session Server exits, the run terminates without automatic restart.
+        - If a session server exits, the run terminates without automatic restart.
 
 Related Extensions
 ------------------
 
 - **Connect a black-box OpenAI API agent:** See :doc:`Black-Box Agent </rst_source/extending/openai_agent>` to point ``AsyncOpenAI`` at ``/sessions/<session id>/v1/chat/completions``.
-- **Wire Session Server into a custom runner:** See :doc:`Connect the Session Server to a Runner </rst_source/extending/session_server_runner>` when building a runner other than the built-in async runner.
+- **Wire session server into a custom runner:** See :doc:`Connect the Session Server to a Runner </rst_source/extending/session_server_runner>` when building a runner other than the built-in async runner.
