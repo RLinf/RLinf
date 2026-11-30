@@ -3022,6 +3022,67 @@ class TestMegatronModelConfig:
         with pytest.raises(AssertionError, match="model_type must match"):
             validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    def test_megatron_reasoning_auto_resolves_rollout_actor_critic_model_type(
+        self, tmp_path
+    ):
+        from pathlib import Path
+
+        from hydra import compose, initialize_config_dir
+        from omegaconf import open_dict
+        from transformers import Qwen3_5Config
+
+        from rlinf.config import validate_cfg
+
+        ckpt_dir = tmp_path / "Qwen3.8-27B"
+        hf = Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
+        hf.text_config.vocab_size = 1024
+        hf.save_pretrained(ckpt_dir)
+
+        cfg_dir = Path(__file__).resolve().parents[2] / "examples/agent/qwen35/config"
+        with initialize_config_dir(version_base=None, config_dir=str(cfg_dir)):
+            cfg = compose(
+                config_name="image_alignment",
+                overrides=[f"rollout.model.model_path={ckpt_dir}"],
+            )
+            omitted_cfg = compose(
+                config_name="image_alignment",
+                overrides=[f"rollout.model.model_path={ckpt_dir}"],
+            )
+            bad_cfg = compose(
+                config_name="image_alignment",
+                overrides=[
+                    f"rollout.model.model_path={ckpt_dir}",
+                    "rollout.model.model_type=qwen3_8",
+                ],
+            )
+
+        assert cfg.rollout.model.model_type is None
+        assert cfg.actor.model.model_type is None
+        assert cfg.critic.model.model_type is None
+
+        validated = validate_cfg(cfg)
+        assert (
+            validated.rollout.model.model_type
+            == validated.actor.model.model_type
+            == validated.critic.model.model_type
+            == "qwen3_5"
+        )
+
+        with open_dict(omitted_cfg):
+            del omitted_cfg.rollout.model["model_type"]
+            del omitted_cfg.actor.model["model_type"]
+            del omitted_cfg.critic.model["model_type"]
+        validated_omitted = validate_cfg(omitted_cfg)
+        assert (
+            validated_omitted.rollout.model.model_type
+            == validated_omitted.actor.model.model_type
+            == validated_omitted.critic.model.model_type
+            == "qwen3_5"
+        )
+
+        with pytest.raises(AssertionError, match="omit model_type to auto-detect"):
+            validate_cfg(bad_cfg)
+
     @pytest.mark.parametrize(
         "load_mtp,scale,valid",
         [
