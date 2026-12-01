@@ -1107,7 +1107,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             loss_kwargs["clip_ratio_c"] = resolve_ppo_clip_ratio_c(
                 self.cfg.algorithm, default_enabled=False
             )
-            loss_kwargs["log_dual_clip_fraction"] = True
+            loss_kwargs["log_dual_clip_fraction"] = (
+                loss_kwargs["clip_ratio_c"] is not None
+            )
         loss, metrics_data = policy_loss(**loss_kwargs)
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
         if compute_entropy and not loss_kwargs["critic_warmup"]:

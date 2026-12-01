@@ -30,7 +30,7 @@ from rlinf.utils.nested_dict_process import cat_list_of_dict_tensor
 
 from .evaluation import Bench2DexResults, normalize_profile
 from .runtime import make_bench2dex_runtime
-from .spec import Bench2DexSpec, JointPositionTargets
+from .spec import Bench2DexSpec
 from .venv import Bench2DexSubprocEnvWorker, Bench2DexVectorEnv
 
 
@@ -180,31 +180,12 @@ class Bench2DexEnv(gym.Env):
     def _wrap_obs(self, raw: dict) -> dict:
         """Convert one scene observation to the policy input format."""
         images = raw["images"]
-        tactile = raw["tactile"]
         obs = {
             "main_images": torch.as_tensor(images[self.spec["main_camera"]]).unsqueeze(
                 0
             ),
             "states": torch.as_tensor(raw["state"]).unsqueeze(0),
             "task_descriptions": [raw["instruction"]],
-            "extra_obs": {
-                "bench2dex": {
-                    "full_joint_positions": torch.as_tensor(
-                        raw["full_joint_positions"]
-                    ).unsqueeze(0),
-                    "active_joint_names": [list(raw["active_joint_names"])],
-                    "full_joint_names": [list(raw["full_joint_names"])],
-                    "robot_keys": [raw["robot_key"]],
-                    "tactile": {
-                        "site_names": [list(tactile["site_names"])],
-                        **{
-                            key: torch.as_tensor(value).unsqueeze(0).clone()
-                            for key, value in tactile.items()
-                            if key != "site_names"
-                        },
-                    },
-                },
-            },
         }
         for field, cameras in (
             ("extra_view_images", self.spec["extra_cameras"]),
@@ -214,6 +195,16 @@ class Bench2DexEnv(gym.Env):
                 obs[field] = torch.stack(
                     [torch.as_tensor(images[name]) for name in cameras]
                 ).unsqueeze(0)
+        if "tactile" in raw:
+            tactile = raw["tactile"]
+            obs["tactile"] = {
+                "site_names": [list(tactile["site_names"])],
+                **{
+                    key: torch.as_tensor(value).unsqueeze(0).clone()
+                    for key, value in tactile.items()
+                    if key != "site_names"
+                },
+            }
         return obs
 
     def _batch_obs(self, env_ids) -> dict:
@@ -282,14 +273,7 @@ class Bench2DexEnv(gym.Env):
 
     def step(self, actions, auto_reset: bool = True) -> tuple:
         """Execute absolute targets [N,J], then optionally reset completed scenes."""
-        if isinstance(actions, JointPositionTargets):
-            actions = JointPositionTargets(
-                actions.joint_positions[:, None],
-                actions.joint_names,
-                actions.joint_layout,
-            )
-        else:
-            actions = torch.as_tensor(actions).unsqueeze(1)
+        actions = torch.as_tensor(actions).unsqueeze(1)
         obs, reward, terminated, truncated, info = self._execute_chunk(
             actions, auto_reset=auto_reset and self.auto_reset
         )
@@ -304,17 +288,8 @@ class Bench2DexEnv(gym.Env):
         return self._execute_chunk(actions, auto_reset=self.auto_reset)
 
     def _execute_chunk(self, actions, *, auto_reset: bool) -> tuple:
-        packet = actions if isinstance(actions, JointPositionTargets) else None
-        positions = (
-            torch.as_tensor(packet.joint_positions if packet is not None else actions)
-            .detach()
-            .cpu()
-            .numpy()
-        )
-        layout = packet.joint_layout if packet is not None else "active"
-        if layout not in ("active", "full"):
-            raise ValueError(f"Expected active or full layout, got {layout!r}")
-        width = self.spec["action_dim"] if layout == "active" else self.spec["full_dof"]
+        positions = torch.as_tensor(actions).detach().cpu().numpy()
+        width = self.spec["action_dim"]
         if (
             positions.ndim != 3
             or positions.shape[0] != self.num_envs
@@ -336,14 +311,7 @@ class Bench2DexEnv(gym.Env):
         truncated = torch.zeros_like(terminated)
         valid = torch.zeros_like(terminated)
         ids = torch.where(~(self._terminated | self._truncated))[0].tolist()
-        commands = [
-            positions[i]
-            if packet is None
-            else JointPositionTargets(
-                positions[i : i + 1], packet.joint_names[i : i + 1], layout
-            )
-            for i in ids
-        ]
+        commands = [positions[i] for i in ids]
         transitions = self.env.chunk_step(
             commands,
             env_ids=ids,

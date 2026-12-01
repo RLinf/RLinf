@@ -46,9 +46,8 @@ from .rewards import StageCompletionReward
 from .spec import (
     Bench2DexEpisode,
     Bench2DexSpec,
-    JointPositionTargets,
-    joint_targets_in_runtime_order,
     load_episodes,
+    validate_active_joint_targets,
 )
 
 
@@ -392,11 +391,11 @@ class Bench2DexRuntime:
             self._stage_reward.reset(initial.current_completed)
         self._last_transition = None
 
-    def _set_action(self, action, layout: str) -> dict:
+    def _set_action(self, action) -> dict:
         import torch
         from robots.active_dof_utils import expand_to_full
 
-        target = expand_to_full(action, self.dof) if layout == "active" else action
+        target = expand_to_full(action, self.dof)
         self.targets[id(self.robot)][0, :] = torch.as_tensor(
             target, device=self.robot.device
         )
@@ -518,34 +517,35 @@ class Bench2DexRuntime:
             for name in self.spec.camera_names
         }
         qpos = self._joint_positions()
-        tactile = {
-            "site_names": [],
-            "tacmap": np.zeros((0, 0, 0), dtype=np.uint8),
-            "distance_along_normal_m": np.zeros((0, 0, 0), dtype=np.float32),
-            "contact_mask": np.zeros((0, 0, 0), dtype=bool),
-            "valid": np.zeros(0, dtype=bool),
-            "depth_valid": np.zeros(0, dtype=bool),
-            "contact_valid": np.zeros(0, dtype=bool),
-            "max_distance_m": np.float32(0),
-            "resolution_step": np.int64(0),
+        obs = {
+            "images": images,
+            "state": select_active(qpos, self.dof).astype(np.float32),
+            "instruction": self.task["description"],
         }
         if self.tactile_rig is not None:
             capture = self.tactile_rig.capture(dt=self.spec.physics_dt)
             sites = tuple(self.tactile_rig.site_names)
             shape = (self.tactile_rig.image_size, self.tactile_rig.image_size)
-            tactile["site_names"] = list(sites)
-            for field, dtype in (
-                ("tacmap", np.uint8),
-                ("distance_along_normal_m", np.float32),
-                ("contact_mask", bool),
-            ):
-                maps = capture[field]
-                tactile[field] = np.stack(
-                    [
-                        np.asarray(maps.get(site, np.zeros(shape)), dtype=dtype)
-                        for site in sites
-                    ]
-                ).copy()
+            tactile = {"site_names": list(sites)}
+            if sites:
+                for field, dtype in (
+                    ("tacmap", np.uint8),
+                    ("distance_along_normal_m", np.float32),
+                    ("contact_mask", bool),
+                ):
+                    maps = capture[field]
+                    tactile[field] = np.stack(
+                        [
+                            np.asarray(maps.get(site, np.zeros(shape)), dtype=dtype)
+                            for site in sites
+                        ]
+                    ).copy()
+            else:
+                tactile["tacmap"] = np.zeros((0, *shape), dtype=np.uint8)
+                tactile["distance_along_normal_m"] = np.zeros(
+                    (0, *shape), dtype=np.float32
+                )
+                tactile["contact_mask"] = np.zeros((0, *shape), dtype=bool)
             tactile["valid"] = np.array([site in capture["tacmap"] for site in sites])
             tactile["depth_valid"] = np.array(
                 [site in capture["distance_along_normal_m"] for site in sites]
@@ -555,16 +555,8 @@ class Bench2DexRuntime:
             )
             tactile["max_distance_m"] = np.float32(self.tactile_rig.max_distance)
             tactile["resolution_step"] = np.int64(self.tactile_rig.resolution_step)
-        return {
-            "images": images,
-            "state": select_active(qpos, self.dof).astype(np.float32),
-            "full_joint_positions": qpos.astype(np.float32, copy=True),
-            "active_joint_names": list(self.dof.active_joint_names),
-            "full_joint_names": list(self.dof.full_joint_names),
-            "robot_key": self.spec.robot_key,
-            "tactile": tactile,
-            "instruction": self.task["description"],
-        }
+            obs["tactile"] = tactile
+        return obs
 
     def _info(self) -> dict:
         return {
@@ -756,14 +748,8 @@ class Bench2DexRuntime:
         )
 
     def step(self, action) -> tuple:
-        """Execute one active/full joint target using the chunk execution path."""
-        if not isinstance(action, JointPositionTargets):
-            action = np.asarray(action).reshape(1, -1)
-        elif action.joint_positions.ndim == 3 and action.joint_positions.shape[1] != 1:
-            raise ValueError(
-                "Expected one action for Bench2DexRuntime.step, "
-                f"got {action.joint_positions.shape}"
-            )
+        """Execute one active joint target using the chunk execution path."""
+        action = np.asarray(action).reshape(1, -1)
         transitions = self.chunk_step(action)
         if transitions:
             return transitions[0]
@@ -774,17 +760,16 @@ class Bench2DexRuntime:
         self, actions, *, capture_intermediate_observations: bool = True
     ) -> list[tuple]:
         """Execute consumed actions; omitted intermediate observations are None."""
-        actions, layout = joint_targets_in_runtime_order(
+        actions = validate_active_joint_targets(
             actions,
-            active_joint_names=tuple(self.dof.active_joint_names),
-            full_joint_names=tuple(self.dof.full_joint_names),
+            action_dim=len(self.dof.active_joint_names),
         )
         if self.terminated or self.truncated:
             return []
         camera_calls_before = getattr(self, "_camera_capture_calls", 0)
         transitions = []
         for action_index, action in enumerate(actions):
-            command = self._set_action(action, layout)
+            command = self._set_action(action)
             for _ in range(self.spec.control_decimation):
                 self._advance_physics()
                 self._update_metrics(command)

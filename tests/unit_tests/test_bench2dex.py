@@ -280,12 +280,7 @@ class _CPURuntime:
         self.obs = {
             "images": {"main": np.zeros((2, 2, 3), dtype=np.uint8)},
             "state": np.zeros(1, dtype=np.float32),
-            "full_joint_positions": np.zeros(1, dtype=np.float32),
-            "active_joint_names": ["joint"],
-            "full_joint_names": ["joint"],
             "instruction": "test",
-            "robot_key": "test",
-            "tactile": {"site_names": []},
         }
         return self.obs, self.info
 
@@ -647,7 +642,7 @@ def runtime_factory(monkeypatch):
             return {"frame": len(observations)}
 
         runtime._advance_physics = lambda: None
-        runtime._set_action = lambda action, layout: {}
+        runtime._set_action = lambda action: {}
         runtime._read_object_states = lambda: states
         runtime._read_robot_state = lambda: {}
         runtime._observe = observe
@@ -1113,42 +1108,135 @@ def test_bench2dex_rejects_conflicting_openpi_rollout_options(
         validate_embodied_cfg(cfg)
 
 
-def test_bench2dex_boundary_joint_targets_reorder_and_validate():
-    from rlinf.envs.sim.bench2dex.spec import (
-        JointPositionTargets,
-        joint_targets_in_runtime_order,
-    )
+def test_bench2dex_env_tactile_observation_is_opt_in_and_isolated():
+    from types import SimpleNamespace
 
-    targets = JointPositionTargets(
-        joint_positions=np.array([[[10.0, 20.0, 30.0]]], dtype=np.float32),
-        joint_names=[["j2", "j0", "j1"]],
-        joint_layout="full",
-    )
-    reordered, layout = joint_targets_in_runtime_order(
-        targets,
-        active_joint_names=("j0", "j1"),
-        full_joint_names=("j0", "j1", "j2"),
-    )
-    assert layout == "full"
-    assert reordered.tolist() == [[20.0, 30.0, 10.0]]
+    import torch
 
-    plain, plain_layout = joint_targets_in_runtime_order(
+    from rlinf.data.schema.embodied_types import EnvOutput
+    from rlinf.envs.sim.bench2dex.bench2dex_env import Bench2DexEnv
+
+    env = Bench2DexEnv.__new__(Bench2DexEnv)
+    env.spec = {
+        "main_camera": "main",
+        "extra_cameras": (),
+        "wrist_cameras": (),
+    }
+    base_raw = {
+        "images": {"main": np.zeros((2, 2, 3), dtype=np.uint8)},
+        "state": np.zeros(2, dtype=np.float32),
+        "instruction": "pick object",
+    }
+
+    obs_disabled = env._wrap_obs(base_raw)
+    assert "tactile" not in obs_disabled
+    assert "extra_obs" not in obs_disabled
+
+    tactile_raw = {
+        **base_raw,
+        "tactile": {
+            "site_names": ["thumb", "index"],
+            "tacmap": np.ones((2, 4, 4), dtype=np.uint8),
+            "distance_along_normal_m": np.full((2, 4, 4), 0.005, dtype=np.float32),
+            "contact_mask": np.ones((2, 4, 4), dtype=bool),
+            "valid": np.array([True, True]),
+            "depth_valid": np.array([True, False]),
+            "contact_valid": np.array([True, True]),
+            "max_distance_m": np.float32(0.015),
+            "resolution_step": np.int64(1),
+        },
+    }
+    env._observations = [tactile_raw, tactile_raw]
+    batched = env._batch_obs([0, 1])
+    assert batched["tactile"]["site_names"] == [
+        ["thumb", "index"],
+        ["thumb", "index"],
+    ]
+    assert batched["tactile"]["tacmap"].shape == (2, 2, 4, 4)
+    assert batched["tactile"]["contact_mask"].dtype == torch.bool
+
+    # Shared EnvOutput must not forward env-only tactile payloads to RGB policies.
+    prepared = EnvOutput(obs=batched).to_dict()["obs"]
+    assert "tactile" not in prepared
+    assert "extra_obs" not in prepared
+
+    # Verify runtime _pack_observation omits tactile when tactile_rig is None
+    # and populates tactile when tactile_rig is enabled.
+    from rlinf.envs.sim.bench2dex.runtime import Bench2DexRuntime
+
+    rt = Bench2DexRuntime.__new__(Bench2DexRuntime)
+    rt.spec = SimpleNamespace(camera_names=("main",), physics_dt=0.01)
+    rt.dof = SimpleNamespace(active_indices=[0, 1])
+    rt.task = {"description": "pick object"}
+    rt._joint_positions = lambda: np.array([0.1, 0.2], dtype=np.float32)
+
+    import sys
+    import types
+
+    fake_robots = types.ModuleType("robots")
+    fake_active = types.ModuleType("robots.active_dof_utils")
+    fake_active.select_active = lambda qpos, dof: qpos[dof.active_indices]
+    orig_robots = sys.modules.get("robots")
+    orig_active = sys.modules.get("robots.active_dof_utils")
+    sys.modules["robots"] = fake_robots
+    sys.modules["robots.active_dof_utils"] = fake_active
+    try:
+        rt.tactile_rig = None
+        packed_off = rt._pack_observation({"main": np.zeros((2, 2, 3), dtype=np.uint8)})
+        assert "tactile" not in packed_off
+
+        class _FakeTactileRig:
+            site_names = ("thumb",)
+            image_size = 4
+            max_distance = 0.015
+            resolution_step = 1
+
+            def capture(self, *, dt: float) -> dict:
+                assert dt == 0.01
+                return {
+                    "tacmap": {"thumb": np.full((4, 4), 7, dtype=np.uint8)},
+                    "distance_along_normal_m": {
+                        "thumb": np.full((4, 4), 0.002, dtype=np.float32)
+                    },
+                    "contact_mask": {"thumb": np.ones((4, 4), dtype=bool)},
+                }
+
+        rt.tactile_rig = _FakeTactileRig()
+        packed_on = rt._pack_observation({"main": np.zeros((2, 2, 3), dtype=np.uint8)})
+        assert packed_on["tactile"]["site_names"] == ["thumb"]
+        assert packed_on["tactile"]["tacmap"].shape == (1, 4, 4)
+        assert int(packed_on["tactile"]["tacmap"][0, 0, 0]) == 7
+        assert bool(packed_on["tactile"]["valid"][0]) is True
+    finally:
+        if orig_robots is None:
+            sys.modules.pop("robots", None)
+        else:
+            sys.modules["robots"] = orig_robots
+        if orig_active is None:
+            sys.modules.pop("robots.active_dof_utils", None)
+        else:
+            sys.modules["robots.active_dof_utils"] = orig_active
+
+
+def test_bench2dex_active_joint_targets_validate():
+    from rlinf.envs.sim.bench2dex.spec import validate_active_joint_targets
+
+    plain = validate_active_joint_targets(
         np.array([[1.0, 2.0]], dtype=np.float32),
-        active_joint_names=("j0", "j1"),
-        full_joint_names=("j0", "j1", "j2"),
+        action_dim=2,
     )
-    assert plain_layout == "active"
     assert plain.tolist() == [[1.0, 2.0]]
 
-    with pytest.raises(ValueError, match="Expected joint names"):
-        joint_targets_in_runtime_order(
-            JointPositionTargets(
-                joint_positions=np.zeros((1, 1, 2), dtype=np.float32),
-                joint_names=[["j0", "wrong"]],
-                joint_layout="active",
-            ),
-            active_joint_names=("j0", "j1"),
-            full_joint_names=("j0", "j1", "j2"),
+    with pytest.raises(ValueError, match="Expected nonempty"):
+        validate_active_joint_targets(
+            np.zeros((1, 3), dtype=np.float32),
+            action_dim=2,
+        )
+
+    with pytest.raises(ValueError, match="must be finite"):
+        validate_active_joint_targets(
+            np.array([[1.0, np.nan]], dtype=np.float32),
+            action_dim=2,
         )
 
 

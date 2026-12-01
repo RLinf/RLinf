@@ -91,7 +91,7 @@ PPO 的目标函数定义如下：
       entropy_bonus: 0          # 可选：鼓励探索
       clip_ratio_high: 0.2      # PPO 裁剪参数 (epsilon)
       clip_ratio_low: 0.2       # 应与 clip_ratio_high 保持一致
-      clip_ratio_c: 3.0         # 双重裁剪上界
+      clip_ratio_c: 3.0         # 双重裁剪上界（大多数同步模型需配合 use_dual_clip: true 才生效）
       value_clip: 0.2           # 稳定价值函数更新
 
       gamma: 0.99               # GAE 折扣因子
@@ -128,7 +128,7 @@ Dual-Clip PPO 在负 Advantage 样本的概率比超过 ``clip_ratio_c`` 时限�
      - 说明
    * - ``algorithm.use_dual_clip``
      - 大多数模型为 ``false``\ （见说明）
-     - 启用或关闭双重裁剪。省略时，大多数同步 PPO 模型默认关闭，但 ``gr00t_n1d6``、``gr00t_n1d7``、``pi0_fast`` 和 ``lingbotvlav2`` 仍默认启用 ``clip_ratio_c=3.0``；显式设置 ``algorithm.use_dual_clip`` 时会记录 ``train/actor/dual_clip_fraction``。
+     - 启用或关闭双重裁剪。省略时，大多数同步 PPO 模型默认关闭，但 ``gr00t_n1d6``、``gr00t_n1d7``、``pi0_fast`` 和 ``lingbotvlav2`` 仍默认启用 ``clip_ratio_c=3.0``；开启 ``algorithm.use_dual_clip`` 且 ``clip_ratio_c`` 非空时会记录 ``train/actor/dual_clip_fraction``。
    * - ``algorithm.clip_ratio_c``
      - 启用时为 ``3.0``
      - 大于 ``1`` 的有限上界；设为 ``null`` 可禁用该上界。

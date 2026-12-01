@@ -814,7 +814,10 @@ def test_openpi_worker_passes_dual_clip_to_real_loss(ppo_actor, enabled):
         is_last=True,
     )
     assert metrics["actor/policy_loss"][0] == pytest.approx(6.0 if enabled else 8.0)
-    assert metrics["actor/dual_clip_fraction"][0] == int(enabled)
+    if enabled:
+        assert metrics["actor/dual_clip_fraction"][0] == 1
+    else:
+        assert "actor/dual_clip_fraction" not in metrics
     assert ppo_actor.model.logprob.grad.item() == pytest.approx(0 if enabled else 8.0)
 
 

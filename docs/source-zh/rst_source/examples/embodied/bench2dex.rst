@@ -1,7 +1,7 @@
 Bench2Dex
 =========
 
-使用 RLinf 在 `Bench2Dex <https://github.com/Bench2Dex/Bench2Dex>`__\ （基于 Isaac Sim 的灵巧手操作基准）并行环境中训练和评测 π₀.₅ policy。Bench2Dex 通过 ``none``、``cov``、``inv`` 和 ``inv_cov`` 四个泛化通道评测 policy；本页以 Task22 和 Task64 为例介绍完整流程，同时支持通过配置扩展到其他 Bench2Dex 场景和机器人。
+本页介绍如何用 RLinf 在 `Bench2Dex <https://github.com/Bench2Dex/Bench2Dex>`__ 上训练和评测 π₀.₅ policy。Bench2Dex 是基于 Isaac Sim 的灵巧手操作基准，通过 ``none``、``cov``、``inv`` 和 ``inv_cov`` 四个泛化通道评测 policy。下文以 Task22 和 Task64 为例；其他场景和机器人可按同一套配置项接入。
 
 概览
 ----
@@ -31,7 +31,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
       NVIDIA GPU
 
-| **你将完成：** 安装依赖 → 下载资产、场景锚点并转换 π₀.₅ 权重 → 运行 critic 预热与 PPO → 完成四通道评测 → 观察 ``env/success_once``。
+| **你将完成：** 安装依赖 → 下载资产、场景锚点并转换 π₀.₅ 权重 → 运行 PPO（Task22 先预热 critic）→ 完成四通道评测 → 观察 ``env/success_once`` 与 ``eval/success_once``。
 | **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · NVIDIA GPU（Task22 训练与 8 卡评测使用 8 × 80 GB GPU，Task64 训练与评测使用 4 × 80 GB GPU）。
 
 任务、观测与动作
@@ -89,9 +89,11 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            --python 3.11.14 --platform nvidia --venv .venv-bench2dex-openpi
          source .venv-bench2dex-openpi/bin/activate
 
+      激活 ``.venv-bench2dex-openpi`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
+
       **2. 下载资产、场景锚点并转换权重**
 
-      从 `Bench2Dex/Assets <https://huggingface.co/datasets/Bench2Dex/Assets>`__ 下载场景资产，从 `Bench2Dex/teleopdata <https://huggingface.co/datasets/Bench2Dex/teleopdata>`__ 下载 Task22 锚点，从 `Bench2Dex/policy_ckpt <https://huggingface.co/Bench2Dex/policy_ckpt>`__ 下载官方 π₀.₅ checkpoint：
+      从 `Bench2Dex/Assets <https://huggingface.co/datasets/Bench2Dex/Assets>`__ 下载场景资产，从 `Bench2Dex/teleopdata <https://huggingface.co/datasets/Bench2Dex/teleopdata>`__ 下载 Task22 锚点（HDF5 初始场景状态），从 `Bench2Dex/policy_ckpt <https://huggingface.co/Bench2Dex/policy_ckpt>`__ 下载官方 π₀.₅ checkpoint：
 
       .. code-block:: bash
 
@@ -104,9 +106,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            --include "22/multi_panda_with_orca/pi05/pi05_base_dex2bench_full/22_pi05_256/2000/**" \
            --local-dir ./data/bench2dex/jax
 
-      ``BENCH2DEX_ASSETS_PATH`` 需指向包含 ``dex2bench_dataset/`` 的父目录；激活 ``.venv-bench2dex-openpi`` 时会自动导出 ``BENCH2DEX_PATH``。
-
-      导出本地路径（Task22 的训练与评测配置直接读取 ``BENCH2DEX_ASSETS_PATH``、``BENCH2DEX_ANCHOR_DIR`` 和 ``BENCH2DEX_PI05_PATH``）并将下载的 checkpoint 转换为 PyTorch 格式：
+      导出以下本地路径并将下载的 checkpoint 转换为 PyTorch 格式。Task22 所有配置均读取 ``BENCH2DEX_ASSETS_PATH``\ （``dex2bench_dataset/`` 的父目录）、``BENCH2DEX_ANCHOR_DIR`` 和 ``BENCH2DEX_PI05_PATH``：
 
       .. code-block:: bash
 
@@ -129,12 +129,14 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
          bash examples/embodiment/run_embodiment.sh bench2dex_task22_critic_warmup_openpi_pi05 \
            runner.logger.log_path="$PWD/results/task22-warmup"
 
-      预热结束后，通过 ``runner.ckpt_path`` 加载本地保存的 ``full_weights.pt`` 启动 PPO，训练会重新初始化优化器：
+      预热会在 ``./results/task22-warmup/`` 下写入 TensorBoard 日志和第 10 轮 checkpoint。预热结束后，用 ``runner.ckpt_path`` 加载本地保存的 ``full_weights.pt`` 启动 PPO，训练会重新初始化优化器：
 
       .. code-block:: bash
 
          bash examples/embodiment/run_embodiment.sh bench2dex_task22_ppo_openpi_pi05 \
            runner.ckpt_path="$PWD/results/task22-warmup/bench2dex_task22_critic_warmup_openpi_pi05/checkpoints/global_step_10/actor/model_state_dict/full_weights.pt"
+
+      PPO 会在 ``./logs/`` 下写入日志与 checkpoint，可在 TensorBoard 中确认 ``env/success_once`` 和 ``eval/success_once`` 正常更新。
 
       **4. 四通道评测**
 
@@ -162,9 +164,11 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            --python 3.11.14 --platform nvidia --venv .venv-bench2dex-openpi
          source .venv-bench2dex-openpi/bin/activate
 
+      激活 ``.venv-bench2dex-openpi`` 会自动导出 ``BENCH2DEX_PATH``\ （Bench2Dex 源码目录）和 Isaac Sim EULA 环境变量。
+
       **2. 下载资产、场景锚点并转换权重**
 
-      从 `Bench2Dex/Assets <https://huggingface.co/datasets/Bench2Dex/Assets>`__ 下载资产，从 `Bench2Dex/teleopdata <https://huggingface.co/datasets/Bench2Dex/teleopdata>`__ 下载 Task64 锚点，从 `Bench2Dex/policy_ckpt <https://huggingface.co/Bench2Dex/policy_ckpt>`__ 下载 Task64 的 π₀.₅ checkpoint：
+      从 `Bench2Dex/Assets <https://huggingface.co/datasets/Bench2Dex/Assets>`__ 下载资产，从 `Bench2Dex/teleopdata <https://huggingface.co/datasets/Bench2Dex/teleopdata>`__ 下载 Task64 锚点（HDF5 初始场景状态），从 `Bench2Dex/policy_ckpt <https://huggingface.co/Bench2Dex/policy_ckpt>`__ 下载 Task64 的 π₀.₅ checkpoint：
 
       .. code-block:: bash
 
@@ -177,9 +181,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            --include "64/multi_panda_with_allegro/pi05/pi05_base_dex2bench_full/64_pi05_256/2000/**" \
            --local-dir ./data/bench2dex/jax
 
-      ``BENCH2DEX_ASSETS_PATH`` 需指向包含 ``dex2bench_dataset/`` 的父目录；激活 ``.venv-bench2dex-openpi`` 时会自动导出 ``BENCH2DEX_PATH``。
-
-      导出本地路径并将下载的 checkpoint 转换为 PyTorch 格式（Task64 训练与评测均读取 ``BENCH2DEX_ASSETS_PATH`` 和 ``BENCH2DEX_PI05_PATH``，``BENCH2DEX_ANCHOR_DIR`` 仅用于验证和四通道评测）：
+      导出以下本地路径并将下载的 checkpoint 转换为 PyTorch 格式。Task64 所有配置均读取 ``BENCH2DEX_ASSETS_PATH``\ （``dex2bench_dataset/`` 的父目录）和 ``BENCH2DEX_PI05_PATH``，训练期验证（``env.eval``）和四通道评测还会读取 ``BENCH2DEX_ANCHOR_DIR``：
 
       .. code-block:: bash
 
@@ -199,9 +201,11 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
          bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05
 
+      PPO 会在 ``./logs/`` 下写入日志与 checkpoint，可在 TensorBoard 中确认 rollout 正常推进并查看 ``env/success_once``。
+
       **4. 四通道评测**
 
-      使用 4 张 GPU 与 16 个并行环境在四个通道上评测 Task64，每个通道运行 50 个回合：
+      使用 4 张 GPU 和 16 个并行环境在四个通道上评测 Task64，每通道运行 50 个回合。``rollout.model.model_path`` 可填 ``$BENCH2DEX_PI05_PATH``，也可填训练保存的 ``full_weights.pt`` 路径：
 
       .. code-block:: bash
 
@@ -210,6 +214,8 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50 \
            "rollout.model.model_path=$BENCH2DEX_PI05_PATH" \
            "+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
+
+四通道评测脚本依次运行以下四个泛化通道：
 
 .. list-table:: 评测通道
    :header-rows: 1
@@ -228,7 +234,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
 .. dropdown:: 其他训练配置（异步 PPO 与 GRPO）
 
-   将启动命令中的配置名替换为下表对应项即可切换算法；异步 PPO 使用 ``examples/embodiment/run_async.sh``，GRPO 使用 ``examples/embodiment/run_embodiment.sh``。各配置均直接读取 ``BENCH2DEX_PI05_PATH``：
+   异步 PPO 使用 ``examples/embodiment/run_async.sh``，GRPO 使用 ``examples/embodiment/run_embodiment.sh``，传入下表对应的配置名即可切换算法。各配置均直接读取 ``BENCH2DEX_PI05_PATH``：
 
    .. list-table::
       :header-rows: 1
@@ -248,7 +254,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
 .. dropdown:: 适配其他 Bench2Dex 任务与录制视频（可选）
 
-   运行其他 Bench2Dex 任务和机器人构型时，通过下表中的 Hydra 配置项指定场景、机器人与对应权重、锚点：
+   运行其他 Bench2Dex 任务和机器人构型时，先准备好对应的场景锚点和转换后的权重，再覆盖下表中的 Hydra 配置项：
 
    .. list-table::
       :header-rows: 1
@@ -263,11 +269,17 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       * - ``actor.model.action_dim`` / ``actor.model.openpi.model_action_dim``
         - 设置为 policy 控制的机器人受控关节数。
       * - ``env.train.max_episode_steps`` / ``env.train.max_steps_per_rollout_epoch``
-        - 分别设置为任务控制步上限以及按 ``actor.model.num_action_chunks`` 向上取整后的单轮 rollout 步数上限。
+        - 分别为任务控制步上限（须与任务定义一致），以及按 ``actor.model.num_action_chunks`` 向上取整后的单轮 rollout 步数上限。
       * - ``env.train.skip_intermediate_renders`` / ``env.eval.skip_intermediate_renders``
         - 开启 ``env.train.video_cfg.save_video=true`` 或 ``env.eval.video_cfg.save_video=true`` 录制视频时，需将其设为 ``false``。
 
    调整 GPU 分配见 :doc:`Placement </rst_source/concepts/placement>`，恢复已保存的训练见 :doc:`断点续训 </rst_source/guides/resume>`。
+
+.. dropdown:: 常见问题
+
+   - **启动时报找不到 ``dex2bench_dataset/textures``**：``BENCH2DEX_ASSETS_PATH`` 须指向包含 ``dex2bench_dataset/`` 的父目录，而不是 ``dex2bench_dataset/`` 本身。
+   - **开启 offload 时报 rollout 步数不足**：启用 ``enable_offload=true`` 时，``max_steps_per_rollout_epoch`` 必须覆盖完整回合（``max_episode_steps``）且 ``auto_reset=false``，快速验证时不要在开启 offload 的前提下缩短该步数上限。
+   - **录制视频为空或缺失**：开启视频录制时，须将 ``env.train.skip_intermediate_renders`` 或 ``env.eval.skip_intermediate_renders`` 设为 ``false``。
 
 可视化与结果
 ------------
@@ -304,7 +316,7 @@ Task22 同步 PPO 从预热权重加载并新建优化器，在固定白底场�
 Task64 四通道评测与并行吞吐
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-在 NVIDIA A800 80 GB GPU 上测试官方 ``2000`` 步 π₀.₅ checkpoint 在 ``64_sports_ball_cup_sort``\ （双臂 Panda 与 Allegro 灵巧手）上的 RL 前评测一致性与端到端物理步吞吐。成功率取 4 卡 16 环境 3 次运行、每通道 50 回合的均值，吞吐对比官方单卡单环境实现：
+下表给出官方 ``2000`` 步预训练 π₀.₅ checkpoint 在 ``64_sports_ball_cup_sort``\ （Bench2Dex ``fd90dcc``，NVIDIA A800 80 GB GPU）上的评测结果与端到端物理步吞吐。成功率取 4 卡 16 环境 3 次运行、每通道 50 回合的均值（整体均值与官方接近，为 21.33% 对比 21.50%，单通道存在方差）；吞吐按每通道 64 回合统计，对比官方单卡单环境实现（每通道 50 回合，``inv`` 为 33 回合续跑段）：
 
 .. list-table::
    :header-rows: 1

@@ -474,11 +474,9 @@ class AccumulatorOutput(TrajectoryOutput):
     ) -> None:
         """Resolve and retain one joined chunk without inspecting its fields."""
         spec = self._geometry.spec(chunk.key.env_rank)
-        bootstrap_non_reset_truncations = spec.cfg.get(
-            "bootstrap_non_reset_truncations", False
-        )
+        bootstrap_type = self._cfg.algorithm.get("bootstrap_type", "standard")
         previous_dones = None
-        if bootstrap_non_reset_truncations and not spec.cfg.auto_reset:
+        if bootstrap_type == "standard_non_reset" and not spec.cfg.auto_reset:
             previous = (
                 chunk.env.initial_transition
                 if chunk.key.chunk_id == 0
@@ -490,10 +488,9 @@ class AccumulatorOutput(TrajectoryOutput):
             reward_weight=self._reward_weight,
             reward_scale=self._env_algorithm_cfgs[spec.name].get("reward_scale", 1.0),
             auto_reset=spec.cfg.auto_reset,
-            bootstrap_type=self._cfg.algorithm.get("bootstrap_type", "standard"),
+            bootstrap_type=bootstrap_type,
             gamma=self._env_algorithm_cfgs[spec.name].get("gamma", 1.0),
             previous_dones=previous_dones,
-            bootstrap_non_reset_truncations=bootstrap_non_reset_truncations,
         )
         step = TrajectoryStep.from_parts(
             chunk.policy,

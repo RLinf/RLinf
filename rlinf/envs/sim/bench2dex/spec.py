@@ -21,35 +21,12 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import yaml
 from omegaconf import DictConfig, OmegaConf
 
 from .evaluation import normalize_profile
-
-
-@dataclass(frozen=True)
-class JointPositionTargets:
-    """Absolute joint targets with per-environment names, shaped [B,J] or [B,C,J]."""
-
-    joint_positions: np.ndarray
-    joint_names: list[list[str]]
-    joint_layout: Literal["active", "full"]
-
-    def __post_init__(self) -> None:
-        if self.joint_layout not in ("active", "full"):
-            raise ValueError(
-                f"Expected active or full joint layout, got {self.joint_layout!r}"
-            )
-        shape = self.joint_positions.shape
-        if len(shape) not in (2, 3) or shape[0] != len(self.joint_names):
-            raise ValueError(
-                f"Expected batched joint targets and one name list per env, got {shape}"
-            )
-        if any(len(names) != shape[-1] for names in self.joint_names):
-            raise ValueError(f"Expected {shape[-1]} joint names per environment")
 
 
 @dataclass(frozen=True)
@@ -153,41 +130,16 @@ class Bench2DexSpec:
         return spec
 
 
-def joint_targets_in_runtime_order(
-    actions,
-    *,
-    active_joint_names: tuple[str, ...],
-    full_joint_names: tuple[str, ...],
-) -> tuple[np.ndarray, str]:
-    """Validate absolute joint targets and reorder named commands for execution."""
-    layout = "active"
-    names = active_joint_names
-    if isinstance(actions, JointPositionTargets):
-        if len(actions.joint_names) != 1:
-            raise ValueError("Expected named targets for one simulator environment")
-        layout = actions.joint_layout
-        names = tuple(actions.joint_names[0])
-        values = actions.joint_positions
-        if values.ndim == 3:
-            values = values[0]
-    else:
-        values = actions
-    expected = active_joint_names if layout == "active" else full_joint_names
-    values = np.asarray(values, dtype=np.float32)
-    if (
-        values.ndim != 2
-        or values.shape != (values.shape[0], len(names))
-        or not len(values)
-    ):
+def validate_active_joint_targets(actions, *, action_dim: int) -> np.ndarray:
+    """Validate nonempty finite [C, J] active joint position targets."""
+    values = np.asarray(actions, dtype=np.float32)
+    if values.ndim != 2 or values.shape[1] != action_dim or not len(values):
         raise ValueError(
-            f"Expected nonempty [C,{len(names)}] joint targets, got {values.shape}"
+            f"Expected nonempty [C,{action_dim}] joint targets, got {values.shape}"
         )
-    if len(set(names)) != len(names) or set(names) != set(expected):
-        raise ValueError(f"Expected joint names {expected}, got {names}")
     if not np.isfinite(values).all():
         raise ValueError("Bench2Dex joint targets must be finite")
-    order = [names.index(name) for name in expected]
-    return values[:, order], layout
+    return values
 
 
 @dataclass(frozen=True)

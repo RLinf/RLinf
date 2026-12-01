@@ -1483,9 +1483,9 @@ def test_infer_obs_batch_size_raises_when_unbatched():
 
 @pytest.mark.parametrize("auto_reset", [False, True])
 @pytest.mark.parametrize("has_value", [False, True])
-@pytest.mark.parametrize("bootstrap_non_reset", [False, True])
+@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
 def test_standard_bootstrap_preserves_terminal_and_nonterminal_rewards(
-    auto_reset, has_value, bootstrap_non_reset
+    auto_reset, has_value, bootstrap_type
 ):
     transition = EnvTransition(
         rewards=torch.ones(3, 2),
@@ -1499,21 +1499,20 @@ def test_standard_bootstrap_preserves_terminal_and_nonterminal_rewards(
         reward_weight=1.0,
         reward_scale=1.0,
         auto_reset=auto_reset,
-        bootstrap_type="standard",
+        bootstrap_type=bootstrap_type,
         gamma=0.5,
         previous_dones=torch.zeros(3, 2, dtype=torch.bool),
-        bootstrap_non_reset_truncations=bootstrap_non_reset,
     )
     expected = torch.ones(3, 2)
-    if has_value and (auto_reset or bootstrap_non_reset):
+    if has_value and (auto_reset or bootstrap_type == "standard_non_reset"):
         expected[0, -1] = 3.0
     assert torch.equal(rewards, expected)
     assert torch.equal(transition.rewards, torch.ones(3, 2))
 
 
-@pytest.mark.parametrize("bootstrap_non_reset", [False, True])
+@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
 def test_nonreset_bootstrap_uses_first_terminal_action_and_skips_padding(
-    bootstrap_non_reset,
+    bootstrap_type,
 ):
     truncations = torch.tensor(
         [
@@ -1544,13 +1543,12 @@ def test_nonreset_bootstrap_uses_first_terminal_action_and_skips_padding(
         reward_weight=1.0,
         reward_scale=1.0,
         auto_reset=False,
-        bootstrap_type="standard",
+        bootstrap_type=bootstrap_type,
         gamma=0.5,
         previous_dones=previous,
-        bootstrap_non_reset_truncations=bootstrap_non_reset,
     )
     expected = torch.zeros(4, 4)
-    if bootstrap_non_reset:
+    if bootstrap_type == "standard_non_reset":
         expected[0, 1], expected[1, 0] = 2.0, 3.0
     assert torch.equal(rewards, expected)
 
@@ -1579,7 +1577,6 @@ def test_env_output_preserves_nested_observations():
             "states": torch.full((2, 3), value),
             "depth_images": torch.full((2, 2, 2), value),
             "reset_mask": torch.tensor([False, True]),
-            "extra_obs": {"sensor_metadata": {"frame_index": torch.full((2,), value)}},
             "history": {
                 "main_images": torch.full((2, 3, 2, 2, 3), value),
                 "wrist_images": torch.full((2, 3, 2, 2, 3), value + 1),
@@ -1593,7 +1590,7 @@ def test_env_output_preserves_nested_observations():
 
     for name, original in (("obs", output.obs), ("final_obs", output.final_obs)):
         assert "depth_images" not in payload[name]
-        for key in ("states", "extra_obs", "reset_mask", "history"):
+        for key in ("states", "reset_mask", "history"):
             torch.testing.assert_close(payload[name][key], original[key])
     assert (
         "history" not in EnvOutput(obs={"states": torch.zeros(2, 3)}).to_dict()["obs"]
@@ -1641,9 +1638,6 @@ def test_env_worker_restores_terminal_observations(array_type, later_reset):
     def observation(value):
         return {
             "states": array_type([[value], [value + 1]]),
-            "extra_obs": {
-                "sensor_metadata": {"frame_index": array_type([value, value + 1])}
-            },
             "task_descriptions": [f"task {value}", f"task {value + 1}"],
             "history": {
                 "main_images": array_type([[[value]], [[value + 1]]]),
@@ -1676,10 +1670,7 @@ def test_env_worker_restores_terminal_observations(array_type, later_reset):
     expected["task_descriptions"][1] = second["task_descriptions"][1]
     for key in expected["history"]:
         expected["history"][key][1] = second["history"][key][1]
-    expected["extra_obs"]["sensor_metadata"]["frame_index"][1] = second["extra_obs"][
-        "sensor_metadata"
-    ]["frame_index"][1]
-    for key in ("states", "extra_obs", "history"):
+    for key in ("states", "history"):
         torch.testing.assert_close(merged[key], expected[key])
         torch.testing.assert_close(current[key], original[key])
     assert merged["task_descriptions"] == expected["task_descriptions"]
@@ -2598,18 +2589,17 @@ def test_rollout_materializes_each_epoch_boundary_and_final_value_in_order():
     )
 
 
-@pytest.mark.parametrize("env_type", [None, "bench2dex", "geniesim", "robotwin"])
-def test_nonreset_collector_bootstraps_once_per_episode_after_reset(env_type):
+@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
+def test_nonreset_collector_bootstraps_once_per_episode_after_reset(bootstrap_type):
     cfg = _config(
+        algorithm={"bootstrap_type": bootstrap_type},
         env={
             "train": {
                 "auto_reset": False,
-                "env_type": env_type,
-                "bootstrap_non_reset_truncations": env_type == "bench2dex",
                 "rollout_epoch": 2,
                 "max_steps_per_rollout_epoch": 3,
             }
-        }
+        },
     )
     collector = _make(cfg)
     outputs = []
@@ -2626,7 +2616,7 @@ def test_nonreset_collector_bootstraps_once_per_episode_after_reset(env_type):
             env.bootstrap_values = torch.tensor([[4.0 if chunk == 1 else 9.0]])
             outputs.extend(_collect(collector, _policy(key), env))
     [(_, trajectory)] = outputs
-    terminal_reward = 4.0 if env_type == "bench2dex" else 2.0
+    terminal_reward = 4.0 if bootstrap_type == "standard_non_reset" else 2.0
     assert torch.equal(
         trajectory.rewards[:, 0, 0],
         torch.tensor([1.0, terminal_reward, 0.0, 1.0, terminal_reward, 0.0]),
@@ -2690,11 +2680,11 @@ def test_history_reward_assignment_matches_main_across_chunks():
 
 def test_bench2dex_history_reward_assignment_includes_timeout_bootstrap():
     cfg = _config(
+        algorithm={"bootstrap_type": "standard_non_reset"},
         env={
             "train": {
                 "auto_reset": False,
                 "env_type": "bench2dex",
-                "bootstrap_non_reset_truncations": True,
                 "max_steps_per_rollout_epoch": 2,
             }
         },

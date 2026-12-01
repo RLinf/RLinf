@@ -114,8 +114,7 @@ algorithm
    * - ``algorithm.loss_agg_func``
      - token 损失的聚合方式（例如 ``token-mean``）。
    * - ``algorithm.bootstrap_type``
-     - 在 episode 边界如何对 Q 值进行自举：``standard`` 仅在截断时自举；``always`` 在
-       截断或终止时都自举。
+     - 在 episode 边界如何自举价值：``standard`` 在启用 ``auto_reset`` 时仅对截断自举；``standard_non_reset`` 在关闭 ``auto_reset`` 时也会对首个截断 chunk 自举；``always`` 在截断或终止时都自举。
    * - ``algorithm.kl_beta``
      - 加入奖励的 KL 惩罚权重。
    * - ``algorithm.entropy_bonus``

@@ -275,7 +275,6 @@ class EnvTransition:
         bootstrap_type: str,
         gamma: float,
         previous_dones: torch.Tensor | None = None,
-        bootstrap_non_reset_truncations: bool = False,
     ) -> torch.Tensor | None:
         """Build the reward tensor consumed by trajectory training.
 
@@ -301,13 +300,13 @@ class EnvTransition:
         if bootstrap_values is None or self.dones is None:
             return rewards
 
-        terminal = self.truncations if bootstrap_type == "standard" else self.dones
+        terminal = (
+            self.truncations
+            if bootstrap_type in ("standard", "standard_non_reset")
+            else self.dones
+        )
         if not auto_reset:
-            if (
-                not bootstrap_non_reset_truncations
-                or bootstrap_type != "standard"
-                or terminal is None
-            ):
+            if bootstrap_type != "standard_non_reset" or terminal is None:
                 return rewards
             # Non-reset environments retain done flags in later padding chunks.
             indices = self.dones.long().argmax(dim=-1)
@@ -668,7 +667,6 @@ class EnvPart:
         bootstrap_type: str,
         gamma: float,
         previous_dones: torch.Tensor | None = None,
-        bootstrap_non_reset_truncations: bool = False,
     ) -> torch.Tensor | None:
         """Return the training rewards represented by this environment part."""
         return self.transition.compute_rewards(
@@ -680,7 +678,6 @@ class EnvPart:
             bootstrap_type=bootstrap_type,
             gamma=gamma,
             previous_dones=previous_dones,
-            bootstrap_non_reset_truncations=bootstrap_non_reset_truncations,
         )
 
 
@@ -1812,7 +1809,7 @@ class EnvOutput:
         prepared = {key: obs.get(key) for key in PolicyObsSpec.KEYS}
         if obs.get("active_mask") is not None:
             prepared["active_mask"] = obs["active_mask"]
-        for key in ("extra_obs", "reset_mask", "history"):
+        for key in ("reset_mask", "history"):
             if key in obs:
                 prepared[key] = obs[key]
         task_descriptions = prepared["task_descriptions"]
