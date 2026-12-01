@@ -64,8 +64,15 @@ def register_advantage(
     dynamic: bool = False,
     requires_critic: bool = False,
     requires_group_baseline: bool = False,
-):
-    """Decorator to register an advantage & returns function with metadata."""
+) -> Callable[[Callable], Callable]:
+    """Decorator to register an advantage & returns function with metadata.
+
+    Args:
+        name: Case-insensitive estimator name matched against ``algorithm.adv_type``.
+        dynamic: Whether the estimator operates on multi-turn ``TokenRows`` batches.
+        requires_critic: Whether the estimator runs on the critic-owned path and consumes values.
+        requires_group_baseline: Whether the estimator requires ``algorithm.group_size > 1``.
+    """
 
     def decorator(fn):
         @wraps(fn)

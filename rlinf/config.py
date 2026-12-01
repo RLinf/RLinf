@@ -2563,14 +2563,8 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
         if "sglang" not in cfg.rollout:
             cfg.rollout.sglang = {}
         cfg.rollout.sglang.setdefault("backend_type", "server")
-        if (
-            cfg.algorithm.adv_type != "gae_dynamic"
-            or cfg.algorithm.kl_beta != 0
-            or cfg.algorithm.get("reinpp_kl_beta", 0) != 0
-        ):
-            raise ValueError(
-                "SearchR1 PPO requires gae_dynamic and zero KL reward/loss coefficients."
-            )
+        if cfg.algorithm.kl_beta != 0 or cfg.algorithm.get("reinpp_kl_beta", 0) != 0:
+            raise ValueError("SearchR1 PPO requires zero KL reward/loss coefficients.")
         if cfg.algorithm.group_size != 1:
             raise ValueError("SearchR1 PPO requires algorithm.group_size=1.")
         if cfg.algorithm.get("loss_agg_func", "token-mean") != "token-mean":

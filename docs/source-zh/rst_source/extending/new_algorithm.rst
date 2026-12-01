@@ -54,8 +54,9 @@
 
 调用链路说明：
 
-- ``@register_advantage("centered_reward")`` 按小写名称将函数写入 ``ADV_REGISTRY``。
-- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` 会先预处理输入张量，再调用你的函数并整理为 actor worker 所需的返回格式。具身任务可直接分发到任意已注册的 ``adv_type``；如果用于推理任务，还需在 ``rlinf/algorithms/utils.py`` 的 ``preprocess_reasoning_advantages_inputs()`` 中补充对应分支。
+- ``@register_advantage("centered_reward")`` 按小写名称注册函数及其 ``AdvantageSpec`` 元数据。
+- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` 调度到已注册的函数。具身任务直接分发到任意已注册的 ``adv_type``；单轮稠密推理任务会经过 ``rlinf/algorithms/utils.py`` 中的 ``preprocess_reasoning_advantages_inputs()`` 预处理。
+- 带 ``dynamic=True`` 注册的多轮动态算法直接处理 ``TokenRows``，跳过稠密预处理。
 
 在 YAML 或命令行中启用：
 
@@ -86,6 +87,66 @@
    )
    print("advantages shape:", out["advantages"].shape)
    '
+
+多轮动态 Advantage
+~~~~~~~~~~~~~~~~~~
+
+多轮 Agent 训练使用变长 ``TokenRows`` batch（``agentloop.is_dynamic_rollout_batch: True``）。在 ``@register_advantage`` 上声明元数据标志，配置校验和调度就会自动识别并路由：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - 标志参数
+     - 含义
+   * - ``dynamic=True``
+     - 接收并返回变长 ``TokenRows``\ （一维张量列表），替代稠密二维张量。
+   * - ``requires_critic=True``
+     - 标记运行在 critic 路径并读取 ``values`` 的算法，校验时与 ``critic.use_critic_model`` 匹配。
+   * - ``requires_group_baseline=True``
+     - 配置校验阶段强制要求 ``algorithm.group_size > 1``。
+
+FSDP 与 Megatron 多 Agent worker 会把同一套 batch 字段与配置传入动态 Advantage 函数：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - 参数
+     - 内容
+   * - ``extra_fields``
+     - 来自 ``DynamicRolloutResult.extra_fields_train`` 的每轮训练元数据字典，键名已去掉 ``extra:`` 前缀。
+   * - ``prompt_lengths``
+     - 每轮 prompt token 长度的一维张量，用于恢复单条轨迹内各轮的时间顺序。
+   * - ``is_end``
+     - 标记各轮是否为轨迹终止步的一维布尔张量。
+   * - ``gamma``
+     - 来自 ``algorithm.gamma`` 的折扣因子（默认 ``1.0``）。
+   * - ``algorithm_cfg``
+     - 完整的 ``algorithm`` 配置字典，便于读取自定义 YAML 超参数。
+
+.. code-block:: python
+
+   import torch
+
+   from rlinf.algorithms.registry import register_advantage
+
+
+   @register_advantage("step_weighted", dynamic=True, requires_group_baseline=True)
+   def compute_step_weighted_advantages(
+       rewards: torch.Tensor,
+       loss_mask: list[torch.Tensor],
+       extra_fields: dict[str, torch.Tensor],
+       algorithm_cfg: dict,
+       **kwargs,
+   ) -> tuple[list[torch.Tensor], None]:
+       weight = algorithm_cfg.get("step_advantage_w", 0.5)
+       step_signal = extra_fields["step_signal"].to(rewards.dtype)
+       advantages = [
+           mask.to(rewards.dtype) * (reward + weight * signal)
+           for mask, reward, signal in zip(loss_mask, rewards, step_signal)
+       ]
+       return advantages, None
 
 2. 自定义 Policy Loss 函数
 --------------------------
@@ -164,7 +225,7 @@
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree
 
-      在外部扩展包的 ``register()`` 中导入对应模块，启动前导出 ``RLINF_EXT_MODULE``，确保每个 Ray worker 初始化时自动执行注册装饰器：
+      在外部扩展包的 ``register()`` 中导入对应模块，并在启动前导出 ``RLINF_EXT_MODULE``。RLinf 会在主进程配置校验和每个 Ray worker 启动时各加载一次：
 
       .. code-block:: python
 

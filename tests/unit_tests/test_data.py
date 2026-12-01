@@ -6434,6 +6434,91 @@ def test_validate_searchr1_cfg_loads_out_of_tree_dynamic_advantage(
         sys.modules.pop(module_name, None)
 
 
+def test_validate_searchr1_ppo_accepts_custom_critic_dynamic_advantage(monkeypatch):
+    from types import SimpleNamespace
+
+    import rlinf.config as cfg_mod
+    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+
+    @register_advantage(
+        "test_custom_critic_dynamic",
+        dynamic=True,
+        requires_critic=True,
+    )
+    def _custom_critic_adv(rewards, values, loss_mask, **kwargs):
+        return values, values
+
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        cfg_mod,
+        "ModelParallelComponentPlacement",
+        lambda *_args: SimpleNamespace(
+            is_collocated=True,
+            get_hardware_ranks=lambda _role: [0],
+        ),
+    )
+
+    def _make_cfg(adv_type: str, kl_beta: float = 0.0):
+        return OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "synchronous": True},
+                "reward": {"reward_type": "searchr1"},
+                "agentloop": {
+                    "is_dynamic_rollout_batch": True,
+                    "agentic_tokenizer": "default",
+                },
+                "actor": {
+                    "training_backend": "megatron",
+                    "model": {
+                        "tensor_model_parallel_size": 1,
+                        "pipeline_model_parallel_size": 1,
+                        "context_parallel_size": 1,
+                    },
+                },
+                "critic": {
+                    "use_critic_model": True,
+                    "training_backend": "megatron",
+                    "model": {
+                        "tensor_model_parallel_size": 1,
+                        "pipeline_model_parallel_size": 1,
+                        "context_parallel_size": 1,
+                    },
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "return_logprobs": True,
+                    "sglang": {"tool_call_parser": None},
+                },
+                "algorithm": {
+                    "adv_type": adv_type,
+                    "recompute_logprobs": False,
+                    "kl_beta": kl_beta,
+                    "reinpp_kl_beta": 0.0,
+                    "group_size": 1,
+                    "loss_agg_func": "token-mean",
+                    "use_valid_token_scale": True,
+                    "loss_scales": [],
+                },
+                "data": {},
+            }
+        )
+
+    try:
+        cfg_custom = _make_cfg("test_custom_critic_dynamic")
+        assert cfg_mod.validate_searchr1_cfg(cfg_custom) is cfg_custom
+
+        cfg_upper = _make_cfg("GAE_DYNAMIC")
+        assert cfg_mod.validate_searchr1_cfg(cfg_upper) is cfg_upper
+
+        with pytest.raises(ValueError, match="zero KL"):
+            cfg_mod.validate_searchr1_cfg(
+                _make_cfg("test_custom_critic_dynamic", kl_beta=0.1)
+            )
+    finally:
+        ADV_REGISTRY.pop("test_custom_critic_dynamic", None)
+        ADV_SPECS.pop("test_custom_critic_dynamic", None)
+
+
 def test_dynamic_ppo_targets_survive_group_roundtrip():
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 

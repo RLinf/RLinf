@@ -54,8 +54,9 @@ Implement a function decorated with ``@register_advantage(name)`` in ``rlinf/alg
 
 How the calls fit together:
 
-- ``@register_advantage("centered_reward")`` stores the function under its lowercase name in ``ADV_REGISTRY``.
-- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` preprocesses batch tensors, calls your function, and formats the output for the actor worker. Embodied tasks dispatch directly to any registered ``adv_type``; for reasoning tasks, also add a matching branch in ``preprocess_reasoning_advantages_inputs()`` in ``rlinf/algorithms/utils.py``.
+- ``@register_advantage("centered_reward")`` stores the function and its ``AdvantageSpec`` metadata under its lowercase name.
+- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` dispatches to the registered function. Embodied tasks call any registered ``adv_type`` directly; dense single-turn reasoning tasks preprocess inputs in ``preprocess_reasoning_advantages_inputs()`` in ``rlinf/algorithms/utils.py``.
+- Multi-turn dynamic estimators registered with ``dynamic=True`` operate directly on ``TokenRows`` and bypass that dense preprocessor.
 
 Select it in YAML or on the command line:
 
@@ -86,6 +87,66 @@ Verify locally on CPU without launching Ray:
    )
    print("advantages shape:", out["advantages"].shape)
    '
+
+Multi-Turn Dynamic Advantages
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Multi-turn agent runs use variable-length ``TokenRows`` batches (``agentloop.is_dynamic_rollout_batch: True``). Pass metadata flags to ``@register_advantage`` so RLinf validates the config and routes the estimator automatically:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Flag
+     - Meaning
+   * - ``dynamic=True``
+     - Accepts and returns ``TokenRows`` (lists of 1D tensors) instead of dense 2D tensors.
+   * - ``requires_critic=True``
+     - Marks an estimator that runs on the critic path and reads ``values``; validated against ``critic.use_critic_model``.
+   * - ``requires_group_baseline=True``
+     - Enforces ``algorithm.group_size > 1`` during config validation.
+
+Both FSDP and Megatron multi-agent workers pass the same batch and config fields into dynamic estimators:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 76
+
+   * - Argument
+     - Contents
+   * - ``extra_fields``
+     - Dictionary of per-turn training metadata from ``DynamicRolloutResult.extra_fields_train`` with the ``extra:`` prefix stripped.
+   * - ``prompt_lengths``
+     - 1D tensor of prompt token counts per turn, used to order turns within a trajectory.
+   * - ``is_end``
+     - 1D boolean tensor marking terminal turns.
+   * - ``gamma``
+     - Discount factor from ``algorithm.gamma`` (defaults to ``1.0``).
+   * - ``algorithm_cfg``
+     - Full ``algorithm`` config mapping for reading estimator-specific YAML parameters.
+
+.. code-block:: python
+
+   import torch
+
+   from rlinf.algorithms.registry import register_advantage
+
+
+   @register_advantage("step_weighted", dynamic=True, requires_group_baseline=True)
+   def compute_step_weighted_advantages(
+       rewards: torch.Tensor,
+       loss_mask: list[torch.Tensor],
+       extra_fields: dict[str, torch.Tensor],
+       algorithm_cfg: dict,
+       **kwargs,
+   ) -> tuple[list[torch.Tensor], None]:
+       weight = algorithm_cfg.get("step_advantage_w", 0.5)
+       step_signal = extra_fields["step_signal"].to(rewards.dtype)
+       advantages = [
+           mask.to(rewards.dtype) * (reward + weight * signal)
+           for mask, reward, signal in zip(loss_mask, rewards, step_signal)
+       ]
+       return advantages, None
 
 2. Custom Policy Loss
 ---------------------
@@ -164,7 +225,7 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
    .. tab-item:: Out-of-Tree (External Repo)
       :sync: ext-out-of-tree
 
-      Import your modules inside your external package's ``register()`` hook and export ``RLINF_EXT_MODULE`` before launching so every Ray worker runs the decorators on startup:
+      Import your modules inside your external package's ``register()`` hook and export ``RLINF_EXT_MODULE`` before launching. RLinf loads this module once during driver-side config validation and once when each Ray worker starts:
 
       .. code-block:: python
 
