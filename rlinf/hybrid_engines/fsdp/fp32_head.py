@@ -43,8 +43,9 @@ def _fp32_addmm(total: torch.Tensor, left: torch.Tensor, right: torch.Tensor) ->
 class Fp32HeadLogProbs(torch.autograd.Function):
     """Log-probs at given ids and the entropy of the head logits, one chunk of rows at a time."""
 
-    # 4096 rows is about 3.8 GiB of fp32 logits at Qwen3.8's vocabulary.
-    CHUNK_ROWS = 4096
+    # 1024 rows keeps backward peak logits+grad_logits around ~3.6 GiB
+    # (plus ~5.1 GiB fp32 grad_weight) at Qwen3.8's vocabulary.
+    CHUNK_ROWS = 1024
 
     @staticmethod
     def forward(ctx, hidden_states, weight, ids, temperature):

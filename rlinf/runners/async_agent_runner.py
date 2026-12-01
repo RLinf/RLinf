@@ -455,6 +455,7 @@ class AsyncAgentRunner(AgentRunner):
                             self._rollout_loaded_versions
                         ).wait()
                         self._push_loaded_versions_to_session_servers()
+                    self.rollout_buffer.ack_released_batch().wait()
                     # Called every step: the session server expires its
                     # discard records on this call, and its metrics join
                     # the step's rollout metrics. Every server-side value

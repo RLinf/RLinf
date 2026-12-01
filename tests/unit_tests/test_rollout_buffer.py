@@ -50,6 +50,7 @@ def _cfg(
     max_actor_accept_staleness: int | None = None,
     max_dropped_groups_per_step: int = 1000,
     task_name: str | None = None,
+    persist_dir: str | None = None,
 ):
     algorithm = {
         "group_size": 2,
@@ -81,6 +82,7 @@ def _cfg(
                 "max_inflight_groups": max_inflight_groups,
                 "max_buffered_groups": max_buffered_groups,
                 "max_dropped_groups_per_step": max_dropped_groups_per_step,
+                "persist_dir": persist_dir,
             },
         }
     )
@@ -129,14 +131,29 @@ class _QueueChannel:
 
 
 class _RecordingPayloadChannel:
-    """A payload channel that records the keys it is asked to drop."""
+    """A payload channel that stores keyed payloads and records removals."""
 
     def __init__(self, name="Payload"):
         self.name = name
+        self.items: dict = {}
         self.removed: list = []
+
+    def put_payload(self, key, payload):
+        self.items[key] = payload
+
+    def get(self, key, async_op=False):
+        payload = self.items[key]
+        if not async_op:
+            return payload
+
+        async def _wait():
+            return payload
+
+        return mock.MagicMock(async_wait=_wait)
 
     def remove_key(self, key, async_op=False):
         self.removed.append(key)
+        self.items.pop(key, None)
 
         async def _wait():
             return None
@@ -216,8 +233,9 @@ def _make_worker(
     max_actor_accept_staleness=None,
     max_dropped_groups_per_step=1000,
     task_name=None,
+    persist_dir=None,
 ):
-    """A RolloutBufferWorker with the loop state but no Worker init."""
+    """A RolloutBufferWorker with real loop state and no Ray Worker init."""
     cfg = _cfg(
         rollout_batch_size,
         max_inflight_groups=max_inflight_groups,
@@ -226,22 +244,12 @@ def _make_worker(
         max_actor_accept_staleness=max_actor_accept_staleness,
         max_dropped_groups_per_step=max_dropped_groups_per_step,
         task_name=task_name,
+        persist_dir=persist_dir,
     )
-    worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
-    worker.cfg = cfg
-    worker.buffer = RolloutBuffer(cfg, _ToyDataset(num_samples))
-    # This double holds the parsed flag directly; parsing from cfg is
-    # covered by test_reject_equal_flag_is_parsed_from_repo_shape.
-    worker.reject_equal_reward = reject_equal_reward
-    worker.max_actor_accept_staleness = max_actor_accept_staleness
-    worker.max_dropped_groups_per_step = max_dropped_groups_per_step
-    worker.task_name = task_name
+    with mock.patch.object(Worker, "__init__", return_value=None):
+        worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples))
     worker.log_warning = mock.MagicMock()
     worker.log_info = mock.MagicMock()
-    worker._resident_task = None
-    worker._data_iter = None
-    worker._rollout_channel = None
-    worker._pending_fetch = None
     return worker
 
 
@@ -1562,3 +1570,297 @@ def test_real_length_groups_keep_versions_through_buffer_release():
         assert actual.task_name == "searchr1"
         assert actual.group_metadata().earliest_version == actual.version_start[0]
         assert list(map(len, actual.to_actor_batch()["advantages"])) == [3, 6]
+
+
+class TestDiskPersistence:
+    """Automatic disk persistence and reload of ready rollout groups."""
+
+    @staticmethod
+    def _sample_group_payload(group_id: int, rewards: list[float]):
+        from rlinf.workers.rollout.session_server.payload import (
+            GroupPayload,
+            PayloadPart,
+        )
+
+        return GroupPayload(
+            group_id=group_id,
+            parts=[
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=0,
+                    input_ids=[1, 2],
+                    output_ids=[3, 4],
+                    logprobs=[-0.1, -0.2],
+                    version_start=0,
+                    weight_version=0,
+                    finish_reason={"type": "stop"},
+                ),
+                PayloadPart(
+                    group_id=group_id,
+                    traj_index=0,
+                    turn_index=1,
+                    input_ids=[],
+                    output_ids=[],
+                    logprobs=None,
+                    version_start=0,
+                    weight_version=0,
+                    finish_reason={},
+                    last=True,
+                    rewards=rewards,
+                    verdicts={0: {"kept_lengths": [2]}},
+                ),
+            ],
+        )
+
+    def test_session_server_groups_persist_reload_and_clean_on_ack(self):
+        """Ready SessionServer groups survive a crash and clean up after ack."""
+        from rlinf.data.schema import GroupDelivery
+        from rlinf.workers.rollout.session_server.payload import fetch_group_payload
+
+        async def run():
+            with tempfile.TemporaryDirectory() as persist_dir:
+                # First run buffers 1 of 2 groups, then terminates before training.
+                worker1 = _make_worker(
+                    rollout_batch_size=2,
+                    task_name="embodied_vlm",
+                    persist_dir=persist_dir,
+                )
+                payload_ch1 = _RecordingPayloadChannel()
+                dl_ch1 = _QueueChannel()
+                agent_ch1 = _QueueChannel()
+                rollout_ch1 = _QueueChannel()
+                resident1 = asyncio.create_task(
+                    worker1.run_continuously(
+                        agent_ch1, dl_ch1, rollout_ch1, [payload_ch1]
+                    )
+                )
+                try:
+                    req0 = await asyncio.wait_for(dl_ch1._queue.get(), timeout=5)
+                    gid0 = req0.group_ids[0]
+                    payload_ch1.put_payload(
+                        gid0, self._sample_group_payload(gid0, [1.0, 0.0])
+                    )
+                    agent_ch1.put(_ref_result(gid0, earliest_version=0))
+                    for _ in range(100):
+                        if worker1.buffer._buffered_groups() == 1:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert worker1.buffer._buffered_groups() == 1
+                    assert payload_ch1.removed == [gid0]
+                    files = sorted(os.listdir(persist_dir))
+                    assert len(files) == 1 and files[0].endswith(".pt")
+                finally:
+                    await worker1.stop()
+                    await asyncio.wait_for(resident1, timeout=5)
+
+                # Second run starts fresh on the same persist_dir and reloads group 0.
+                worker2 = _make_worker(
+                    rollout_batch_size=2,
+                    task_name="embodied_vlm",
+                    persist_dir=persist_dir,
+                )
+                await worker2.set_loaded_versions({0: 0})
+                payload_ch2 = _RecordingPayloadChannel()
+                dl_ch2 = _QueueChannel()
+                agent_ch2 = _QueueChannel()
+                rollout_ch2 = _QueueChannel()
+                resident2 = asyncio.create_task(
+                    worker2.run_continuously(
+                        agent_ch2, dl_ch2, rollout_ch2, [payload_ch2]
+                    )
+                )
+                try:
+                    # One new prompt is enough to reach rollout_batch_size=2.
+                    req1 = await asyncio.wait_for(dl_ch2._queue.get(), timeout=5)
+                    gid1 = req1.group_ids[0]
+                    assert gid1 == 1
+                    assert worker2.buffer._buffered_groups() == 1
+                    assert worker2.buffer.inflight_groups() >= 1
+
+                    await worker2.release_batch(version=0)
+                    assert rollout_ch2._queue.empty()
+
+                    payload_ch2.put_payload(
+                        gid1, self._sample_group_payload(gid1, [0.0, 1.0])
+                    )
+                    agent_ch2.put(_ref_result(gid1, earliest_version=0))
+                    deliveries = [
+                        await asyncio.wait_for(rollout_ch2._queue.get(), timeout=5)
+                        for _ in range(2)
+                    ]
+                    assert all(isinstance(d, GroupDelivery) for d in deliveries)
+                    assert [d.group_id for d in deliveries] == [0, 1]
+                    assert all(
+                        d.payload_ref.locator.startswith("file://") for d in deliveries
+                    )
+
+                    # Actor fetches both payloads from disk; files stay until ack.
+                    p0 = fetch_group_payload(deliveries[0].payload_ref, None)
+                    p1 = fetch_group_payload(deliveries[1].payload_ref, None)
+                    assert p0.parts[-1].rewards == [1.0, 0.0]
+                    assert p1.parts[-1].rewards == [0.0, 1.0]
+                    assert len(os.listdir(persist_dir)) == 2
+
+                    await worker2.ack_released_batch()
+                    assert os.listdir(persist_dir) == []
+                finally:
+                    await worker2.stop()
+                    await asyncio.wait_for(resident2, timeout=5)
+
+        asyncio.run(run())
+
+    def test_unacked_batch_reloads_and_dispatches_immediately_after_crash(self):
+        """A full batch dispatched before an actor crash reloads immediately."""
+
+        async def run():
+            with tempfile.TemporaryDirectory() as persist_dir:
+                worker1 = _make_worker(rollout_batch_size=2, persist_dir=persist_dir)
+                payload_ch1 = _RecordingPayloadChannel()
+                dl_ch1 = _QueueChannel()
+                agent_ch1 = _QueueChannel()
+                rollout_ch1 = _QueueChannel()
+                resident1 = asyncio.create_task(
+                    worker1.run_continuously(
+                        agent_ch1, dl_ch1, rollout_ch1, [payload_ch1]
+                    )
+                )
+                try:
+                    for _ in range(2):
+                        req = await asyncio.wait_for(dl_ch1._queue.get(), timeout=5)
+                        gid = req.group_ids[0]
+                        payload_ch1.put_payload(
+                            gid, self._sample_group_payload(gid, [1.0, 0.0])
+                        )
+                        agent_ch1.put(_ref_result(gid, earliest_version=0))
+                    await worker1.release_batch(version=0)
+                    for _ in range(2):
+                        await asyncio.wait_for(rollout_ch1._queue.get(), timeout=5)
+                    # Crash before ack_released_batch: both files remain on disk.
+                    assert len(os.listdir(persist_dir)) == 2
+                finally:
+                    await worker1.stop()
+                    await asyncio.wait_for(resident1, timeout=5)
+
+                worker2 = _make_worker(rollout_batch_size=2, persist_dir=persist_dir)
+                await worker2.set_loaded_versions({0: 0})
+                dl_ch2 = _QueueChannel()
+                agent_ch2 = _QueueChannel()
+                rollout_ch2 = _QueueChannel()
+                resident2 = asyncio.create_task(
+                    worker2.run_continuously(agent_ch2, dl_ch2, rollout_ch2, [])
+                )
+                try:
+                    # Wait for restore to finish, then release immediately with 0 new rollouts.
+                    for _ in range(100):
+                        if worker2.buffer._buffered_groups() == 2:
+                            break
+                        await asyncio.sleep(0.01)
+                    await worker2.release_batch(version=0)
+                    deliveries = [
+                        await asyncio.wait_for(rollout_ch2._queue.get(), timeout=5)
+                        for _ in range(2)
+                    ]
+                    assert [d.group_id for d in deliveries] == [0, 1]
+                finally:
+                    await worker2.stop()
+                    await asyncio.wait_for(resident2, timeout=5)
+
+        asyncio.run(run())
+
+    def test_restore_prunes_stale_equal_reward_corrupt_and_tmp_files(self):
+        """Startup restore keeps only valid fresh groups and cleans bad files."""
+        from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+        def _make_direct(group_id: int, earliest: int, rewards: list[float]):
+            return DynamicRolloutResult(
+                num_sequence=2,
+                group_size=2,
+                idx_to_traj=[0, 1],
+                input_ids=[[1, 2], [1, 2]],
+                prompt_lengths=[1, 1],
+                response_lengths=[1, 1],
+                is_end=[True, True],
+                rewards=rewards,
+                group_id=group_id,
+                task_name="embodied_vlm",
+                version_start=[earliest, earliest],
+                version_end=[earliest, earliest],
+            )
+
+        async def run():
+            with tempfile.TemporaryDirectory() as persist_dir:
+                stale_res = _make_direct(0, earliest=0, rewards=[0.0, 1.0])
+                equal_res = _make_direct(1, earliest=4, rewards=[1.0, 1.0])
+                valid_res = _make_direct(2, earliest=4, rewards=[0.0, 1.0])
+                for idx, res in enumerate([stale_res, equal_res, valid_res]):
+                    torch.save(
+                        {
+                            "format_version": 1,
+                            "kind": "direct_result",
+                            "task_name": "embodied_vlm",
+                            "metadata": res.group_metadata(),
+                            "result": res,
+                        },
+                        os.path.join(
+                            persist_dir, f"group_0000000000000000000{idx}_00000001.pt"
+                        ),
+                    )
+                with open(
+                    os.path.join(persist_dir, "group_00000000000000000003_00000001.pt"),
+                    "wb",
+                ) as f:
+                    f.write(b"corrupt")
+                with open(
+                    os.path.join(
+                        persist_dir, "group_00000000000000000004_00000001.pt.tmp"
+                    ),
+                    "wb",
+                ) as f:
+                    f.write(b"partial")
+
+                worker = _make_worker(
+                    rollout_batch_size=1,
+                    reject_equal_reward=True,
+                    max_actor_accept_staleness=2,
+                    task_name="embodied_vlm",
+                    persist_dir=persist_dir,
+                )
+                await worker.set_loaded_versions({0: 5})
+                dl_ch = _QueueChannel()
+                agent_ch = _QueueChannel()
+                rollout_ch = _QueueChannel()
+                resident = asyncio.create_task(
+                    worker.run_continuously(agent_ch, dl_ch, rollout_ch)
+                )
+                try:
+                    for _ in range(100):
+                        if worker.buffer._buffered_groups() == 1:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert worker.buffer._buffered_groups() == 1
+                    remaining = os.listdir(persist_dir)
+                    assert remaining == ["group_00000000000000000002_00000001.pt"]
+                    # Release-time staleness drop deletes the remaining persisted file.
+                    await worker.release_batch(version=10)
+                    await asyncio.sleep(0.05)
+                    assert worker.buffer._buffered_groups() == 0
+                    assert os.listdir(persist_dir) == []
+                finally:
+                    await worker.stop()
+                    await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())
+
+    def test_checkpoint_skip_count_excludes_restored_groups(self):
+        """Checkpoint skip accounting ignores groups restored from disk."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            worker = _make_worker(rollout_batch_size=2)
+            for idx in range(2):
+                res = _result(group_id=idx, rewards=[0.0, 1.0])
+                worker.buffer.restore_group(res, res.group_metadata(), None)
+            worker.buffer.release_groups()
+            asyncio.run(worker.save_checkpoint(tmp_dir))
+            message = worker.log_info.call_args[0][0]
+            assert "fetched 0 samples" in message
+            assert "skip 0 prompts" in message

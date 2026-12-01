@@ -2728,6 +2728,14 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
                 f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
                 f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
             )
+        persist_dir = cfg.rollout_buffer.get("persist_dir", None)
+        if persist_dir is not None and (
+            not isinstance(persist_dir, str) or not persist_dir.strip()
+        ):
+            raise ValueError(
+                f"rollout_buffer.persist_dir must be a non-empty string or null, "
+                f"found {persist_dir!r}."
+            )
         if (
             max_actor_accept_staleness is not None
             and rollout_batch_size is not None

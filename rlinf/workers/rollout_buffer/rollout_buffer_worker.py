@@ -14,7 +14,9 @@
 
 import asyncio
 import os
+import pickle
 import time
+from dataclasses import replace
 from typing import Any, Optional
 
 import torch
@@ -28,11 +30,20 @@ from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupDelivery,
     GroupMetadata,
+    PayloadRef,
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
 from rlinf.utils.runner_utils import local_mkdir_safe
-from rlinf.workers.rollout.session_server.payload import payload_channel_for
+from rlinf.workers.rollout.session_server.payload import (
+    file_payload_locator_for,
+    file_payload_path_for,
+    payload_channel_for,
+)
+
+_PERSIST_FORMAT_VERSION = 1
+_PERSIST_FILE_PREFIX = "group_"
+_PERSIST_FILE_SUFFIX = ".pt"
 
 
 class RolloutBuffer:
@@ -102,6 +113,12 @@ class RolloutBuffer:
         # Version of the release request waiting for a full batch.
         self.pending_release_version: Optional[int] = None
         self.next_group_id = 0
+        # Groups restored from disk on startup were not fetched from this
+        # process's dataloader; track them separately so checkpoint skip
+        # accounting stays exact.
+        self._restored_group_ids: set[int] = set()
+        self._restored_released = 0
+        self._restored_dropped = 0
         self._build_dataloader(cfg, train_dataset)
 
     def _task(self, task_name: Optional[str]) -> dict[str, Any]:
@@ -293,6 +310,27 @@ class RolloutBuffer:
         self._admission_event.set()
         return group_id
 
+    def restore_group(
+        self, result: Any, metadata: GroupMetadata, task_name: Optional[str]
+    ) -> int:
+        """Insert a ready group reloaded from disk with a fresh local group id.
+
+        Assigns the next local group id so restored groups never collide with
+        newly issued prompts and preserves FIFO release order before new work.
+        """
+        group_id = self.next_group_id
+        self.next_group_id += 1
+        updated_metadata = replace(metadata, group_id=group_id)
+        if result is not None:
+            result.group_id = group_id
+        task = self._task(task_name)
+        task["num_issued_groups"] += 1
+        task["num_finished_groups"] += 1
+        task["buffer"][group_id] = (updated_metadata, result)
+        self._restored_group_ids.add(group_id)
+        self._admission_event.set()
+        return group_id
+
     def drop_group(
         self,
         group_id: int,
@@ -324,6 +362,9 @@ class RolloutBuffer:
         task = self._task(task_name)
         if already_buffered:
             task["buffer"].pop(group_id, None)
+            if group_id in self._restored_group_ids:
+                self._restored_group_ids.discard(group_id)
+                self._restored_dropped += 1
         else:
             task["num_finished_groups"] += 1
         num_dropped = task["num_dropped_groups"]
@@ -393,6 +434,9 @@ class RolloutBuffer:
             entries.append(task["buffer"].pop(group_id))
             task["group_sample_indices"].pop(group_id, None)
             issue_versions.append(task["issue_versions"].pop(group_id, None))
+            if group_id in self._restored_group_ids:
+                self._restored_group_ids.discard(group_id)
+                self._restored_released += 1
         known = [version for version in issue_versions if version is not None]
         if known:
             self._step_batch_issue_versions = len(set(known))
@@ -504,6 +548,14 @@ class RolloutBufferWorker(Worker):
         self._progress_other_dropped = 0
         self._progress_reward_sum = 0.0
         self._progress_reward_count = 0
+        persist_dir = OmegaConf.select(cfg, "rollout_buffer.persist_dir", default=None)
+        self._persist_dir: Optional[str] = (
+            os.path.abspath(persist_dir) if persist_dir else None
+        )
+        self._persist_seq = 0
+        self._persisted_files: dict[int, str] = {}
+        self._dispatched_files: list[str] = []
+        self._restoring = False
 
     def _record_progress(
         self,
@@ -537,6 +589,193 @@ class RolloutBufferWorker(Worker):
                 f"mean_reward={mean_reward:.4f}"
             )
 
+    @staticmethod
+    def _write_record_atomic(path: str, record: dict[str, Any]) -> None:
+        tmp_path = f"{path}.tmp"
+        try:
+            torch.save(record, tmp_path)
+            os.replace(tmp_path, path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
+    @staticmethod
+    def _unlink_if_exists(path: str) -> None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    async def _remove_file(self, path: str) -> None:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._unlink_if_exists, path)
+
+    async def _persist_group(
+        self, result: Any, metadata: GroupMetadata, task_name: Optional[str]
+    ) -> tuple[GroupMetadata, str]:
+        """Persist one accepted group atomically to disk and return its path."""
+        assert self._persist_dir is not None
+        local_mkdir_safe(self._persist_dir)
+        self._persist_seq += 1
+        file_path = os.path.join(
+            self._persist_dir,
+            f"{_PERSIST_FILE_PREFIX}{time.time_ns():020d}_{self._persist_seq:08d}{_PERSIST_FILE_SUFFIX}",
+        )
+        loop = asyncio.get_running_loop()
+        if result is None and metadata.payload_ref is not None:
+            ref = metadata.payload_ref
+            channel = payload_channel_for(ref.locator, self._payload_channels)
+            payload = await channel.get(key=ref.key, async_op=True).async_wait()
+            await channel.remove_key(key=ref.key, async_op=True).async_wait()
+            record = {
+                "format_version": _PERSIST_FORMAT_VERSION,
+                "kind": "group_payload",
+                "task_name": task_name,
+                "metadata": replace(metadata, payload_ref=None),
+                "payload_key": ref.key,
+                "payload": payload,
+            }
+            await loop.run_in_executor(
+                None, self._write_record_atomic, file_path, record
+            )
+            updated_metadata = replace(
+                metadata,
+                payload_ref=PayloadRef(
+                    locator=file_payload_locator_for(file_path), key=ref.key
+                ),
+            )
+            return updated_metadata, file_path
+
+        record = {
+            "format_version": _PERSIST_FORMAT_VERSION,
+            "kind": "direct_result",
+            "task_name": task_name,
+            "metadata": metadata,
+            "result": result,
+        }
+        await loop.run_in_executor(None, self._write_record_atomic, file_path, record)
+        return metadata, file_path
+
+    async def _restore_persisted_groups(self) -> None:
+        """Reload ready groups left in ``persist_dir`` from an interrupted run."""
+        if self._persist_dir is None or not os.path.isdir(self._persist_dir):
+            return
+        loop = asyncio.get_running_loop()
+        entries = sorted(
+            await loop.run_in_executor(None, os.listdir, self._persist_dir)
+        )
+        candidate_files: list[str] = []
+        for name in entries:
+            full_path = os.path.join(self._persist_dir, name)
+            if name.endswith(".tmp"):
+                await self._remove_file(full_path)
+            elif name.startswith(_PERSIST_FILE_PREFIX) and name.endswith(
+                _PERSIST_FILE_SUFFIX
+            ):
+                candidate_files.append(full_path)
+        if not candidate_files:
+            return
+
+        restored = 0
+        skipped_stale = 0
+        skipped_equal_reward = 0
+        skipped_invalid = 0
+        current_version = self.buffer.min_loaded_version()
+
+        for file_path in candidate_files:
+            try:
+                record = await loop.run_in_executor(
+                    None, lambda p=file_path: torch.load(p, weights_only=False)
+                )
+            except (
+                OSError,
+                EOFError,
+                RuntimeError,
+                ValueError,
+                KeyError,
+                pickle.UnpicklingError,
+            ) as exc:
+                self.log_warning(
+                    f"Skipping unreadable persisted rollout buffer file "
+                    f"{file_path}: {exc}"
+                )
+                await self._remove_file(file_path)
+                skipped_invalid += 1
+                continue
+
+            if (
+                not isinstance(record, dict)
+                or record.get("format_version") != _PERSIST_FORMAT_VERSION
+                or not isinstance(record.get("metadata"), GroupMetadata)
+            ):
+                self.log_warning(
+                    f"Skipping persisted rollout buffer file with unsupported "
+                    f"format: {file_path}"
+                )
+                await self._remove_file(file_path)
+                skipped_invalid += 1
+                continue
+
+            metadata: GroupMetadata = record["metadata"]
+            kind = record.get("kind")
+            task_name = record.get("task_name", metadata.task_name)
+
+            if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
+                await self._remove_file(file_path)
+                skipped_equal_reward += 1
+                continue
+
+            if (
+                self.max_actor_accept_staleness is not None
+                and current_version is not None
+                and metadata.earliest_version is not None
+                and abs(current_version - metadata.earliest_version)
+                > self.max_actor_accept_staleness
+            ):
+                await self._remove_file(file_path)
+                skipped_stale += 1
+                continue
+
+            if kind == "group_payload":
+                metadata = replace(
+                    metadata,
+                    payload_ref=PayloadRef(
+                        locator=file_payload_locator_for(file_path),
+                        key=record.get("payload_key", 0),
+                    ),
+                )
+                result = None
+            elif kind == "direct_result":
+                result = record.get("result")
+                if result is None:
+                    self.log_warning(
+                        f"Skipping persisted direct rollout file missing result: "
+                        f"{file_path}"
+                    )
+                    await self._remove_file(file_path)
+                    skipped_invalid += 1
+                    continue
+            else:
+                self.log_warning(
+                    f"Skipping persisted rollout buffer file with unknown kind "
+                    f"{kind!r}: {file_path}"
+                )
+                await self._remove_file(file_path)
+                skipped_invalid += 1
+                continue
+
+            group_id = self.buffer.restore_group(result, metadata, task_name=task_name)
+            self._persisted_files[group_id] = file_path
+            restored += 1
+
+        self.log_info(
+            f"RolloutBuffer restored {restored} ready group(s) from "
+            f"{self._persist_dir} (skipped {skipped_stale} stale, "
+            f"{skipped_equal_reward} equal_reward, {skipped_invalid} invalid; "
+            f"buffered={self.buffer._buffered_groups()}/{self.buffer.rollout_batch_size})."
+        )
+
     async def run_continuously(
         self,
         agent_output_channel: Channel,
@@ -559,20 +798,34 @@ class RolloutBufferWorker(Worker):
         self._resident_task = asyncio.current_task()
         self._rollout_channel = rollout_channel
         self._payload_channels = list(payload_channels or [])
-        admission = asyncio.create_task(self._run_admission(dataloader_channel))
-        receive = asyncio.create_task(
-            self._run_receive(agent_output_channel, rollout_channel)
-        )
+        admission: Optional[asyncio.Task] = None
+        receive: Optional[asyncio.Task] = None
         try:
+            self._restoring = True
+            try:
+                await self._restore_persisted_groups()
+            finally:
+                self._restoring = False
+            if (
+                self.buffer.pending_release_version is not None
+                and self.buffer.can_release()
+            ):
+                await self._dispatch_release(rollout_channel)
+            admission = asyncio.create_task(self._run_admission(dataloader_channel))
+            receive = asyncio.create_task(
+                self._run_receive(agent_output_channel, rollout_channel)
+            )
             await asyncio.gather(admission, receive)
         except asyncio.CancelledError:
             # stop(): in-flight prompts are dropped, the run is ending.
             return
         finally:
             self._resident_task = None
-            for task in (admission, receive):
+            tasks = [task for task in (admission, receive) if task is not None]
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(admission, receive, return_exceptions=True)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _next_batch(self) -> Any:
         """Pull the next dataloader batch without blocking the event loop.
@@ -690,7 +943,22 @@ class RolloutBufferWorker(Worker):
                 )
                 self._record_progress(rewards=metadata.rewards, drop_reason="stale")
                 continue
+            if (
+                self._persist_dir is not None
+                and metadata.group_id is not None
+                and metadata.group_id in self.buffer.group_tasks
+            ):
+                task_name = self.buffer.group_tasks[metadata.group_id]
+                metadata, persisted_path = await self._persist_group(
+                    result, metadata, task_name
+                )
+                self._persisted_files[metadata.group_id] = persisted_path
             self.buffer.record_result(result, metadata)
+            if self._persist_dir is not None:
+                self.log_info(
+                    f"RolloutBuffer persisted ready group {metadata.group_id} "
+                    f"(buffered={self.buffer._buffered_groups()}/{self.buffer.rollout_batch_size})"
+                )
             self._record_progress(rewards=metadata.rewards)
             if (
                 self.buffer.pending_release_version is not None
@@ -728,6 +996,9 @@ class RolloutBufferWorker(Worker):
             self.buffer.pending_release_version = version
             return
         for metadata, result in self.buffer.release_groups():
+            persisted_path = self._persisted_files.pop(metadata.group_id, None)
+            if persisted_path is not None:
+                self._dispatched_files.append(persisted_path)
             if result is None:
                 delivery = GroupDelivery(
                     group_id=metadata.group_id,
@@ -739,19 +1010,25 @@ class RolloutBufferWorker(Worker):
                 await rollout_channel.put(result, async_op=True).async_wait()
 
     async def _release_payload(self, metadata: GroupMetadata) -> None:
-        """Drop a discarded group's payload from its channel.
+        """Drop a discarded group's payload from disk or its channel.
 
         The actor fetches payloads by key, so a group dropped here would
-        never be fetched and its queue would hold the container forever.
-        Metadata without a payload ref (the channel path) owns nothing to
+        never be fetched and its queue or persisted file would leak.
+        Metadata without a payload ref or persisted file owns nothing to
         release. A failed remove_key propagates: nothing else would ever
         detect the leak.
         """
+        persisted_path = self._persisted_files.pop(metadata.group_id, None)
         ref = metadata.payload_ref
-        if ref is None:
-            return
-        channel = payload_channel_for(ref.locator, self._payload_channels)
-        await channel.remove_key(key=ref.key, async_op=True).async_wait()
+        if ref is not None:
+            file_path = file_payload_path_for(ref.locator)
+            if file_path is not None:
+                await self._remove_file(file_path)
+                return
+            channel = payload_channel_for(ref.locator, self._payload_channels)
+            await channel.remove_key(key=ref.key, async_op=True).async_wait()
+        if persisted_path is not None:
+            await self._remove_file(persisted_path)
 
     async def release_batch(self, version: int):
         """Request a training batch of the oldest buffered groups.
@@ -770,8 +1047,21 @@ class RolloutBufferWorker(Worker):
             "rollout channel."
         )
         self.buffer.pending_release_version = version
-        if self.buffer.can_release():
+        if not self._restoring and self.buffer.can_release():
             await self._dispatch_release(self._rollout_channel)
+
+    async def ack_released_batch(self) -> None:
+        """Remove persisted files for batches the actor finished training on.
+
+        Called by the runner only after the training step returns, so an actor
+        crash mid-step leaves those ready groups on disk for automatic reload.
+        """
+        if not self._dispatched_files:
+            return
+        files = self._dispatched_files
+        self._dispatched_files = []
+        for file_path in files:
+            await self._remove_file(file_path)
 
     async def set_loaded_versions(self, versions: dict[int, int]):
         self.buffer.set_loaded_versions(versions)
@@ -796,8 +1086,13 @@ class RolloutBufferWorker(Worker):
         # weight checkpoint, so everything this process took beyond the
         # released groups is skipped (in flight, buffered, or fetched
         # but not yet issued). Dropped groups are subtracted: their
-        # prompts are never re-issued, resume or not.
-        skipped = self.buffer.num_samples_fetched - released - dropped
+        # prompts are never re-issued, resume or not. Groups restored
+        # from disk were not fetched by this process's dataloader.
+        skipped = (
+            self.buffer.num_samples_fetched
+            - (released - self.buffer._restored_released)
+            - (dropped - self.buffer._restored_dropped)
+        )
         self.log_info(
             f"RolloutBuffer checkpoint: fetched "
             f"{self.buffer.num_samples_fetched} samples, {released} "

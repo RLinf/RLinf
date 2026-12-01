@@ -24,9 +24,11 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 """
 
 import asyncio
+import os
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
+import torch
 from ray.exceptions import RayActorError
 
 from rlinf.scheduler.channel import Channel, Collector, register_collector
@@ -53,6 +55,9 @@ __all__ = [
     "create_payload_channels",
     "payload_locator_for",
     "payload_channel_for",
+    "file_payload_locator_for",
+    "file_payload_path_for",
+    "fetch_group_payload",
 ]
 
 
@@ -570,3 +575,56 @@ def payload_channel_for(locator: str, channels: Any) -> Channel:
         if channel.name == name:
             return channel
     raise ValueError(f"no payload channel named {name!r} for locator {locator!r}.")
+
+
+def file_payload_locator_for(path: str) -> str:
+    """Return the locator string naming a persisted payload file on disk."""
+    return f"file://{os.path.abspath(path)}"
+
+
+def file_payload_path_for(locator: str) -> Optional[str]:
+    """Return the filesystem path for a ``file://`` payload locator, else None."""
+    prefix = "file://"
+    if isinstance(locator, str) and locator.startswith(prefix):
+        return locator[len(prefix) :]
+    return None
+
+
+def fetch_group_payload(payload_ref: Any, payload_channels: Any) -> GroupPayload:
+    """Load one delivered group's payload from disk or its payload channel.
+
+    For a ``file://`` locator persisted by ``RolloutBufferWorker``, the file is
+    read without deleting it; the buffer worker owns file cleanup and removes
+    dispatched files only after the training step completes. For a
+    ``channel://`` locator, the group is fetched from the channel and its key
+    is removed immediately so no empty queue remains.
+
+    Args:
+        payload_ref: ``PayloadRef`` naming either a ``file://`` or
+            ``channel://`` payload location.
+        payload_channels: Payload channels passed to the actor, required for
+            ``channel://`` locators.
+
+    Returns:
+        The group's :class:`GroupPayload`.
+    """
+    file_path = file_payload_path_for(payload_ref.locator)
+    if file_path is not None:
+        record = torch.load(file_path, weights_only=False)
+        payload = record["payload"]
+        if not isinstance(payload, GroupPayload):
+            raise TypeError(
+                f"Expected GroupPayload in persisted buffer file {file_path!r}, "
+                f"found {type(payload).__name__}."
+            )
+        return payload
+
+    assert payload_channels is not None, (
+        "a group arrived as a GroupDelivery with a channel locator but this "
+        "actor has no payload channels: run_training must receive them when "
+        "the session server is enabled."
+    )
+    channel = payload_channel_for(payload_ref.locator, payload_channels)
+    payload = channel.get(key=payload_ref.key)
+    channel.remove_key(key=payload_ref.key, async_op=True)
+    return payload

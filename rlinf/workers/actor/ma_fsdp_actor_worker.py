@@ -74,7 +74,7 @@ from rlinf.workers.rollout.session_server.assembly import (
     assemble_group_payload,
     verify_group_assembly,
 )
-from rlinf.workers.rollout.session_server.payload import payload_channel_for
+from rlinf.workers.rollout.session_server.payload import fetch_group_payload
 
 
 class MAFSDPActor(FSDPActor):
@@ -165,17 +165,8 @@ class MAFSDPActor(FSDPActor):
         return result
 
     def _assemble_delivery(self, delivery: GroupDelivery) -> DynamicRolloutResult:
-        """Fetch and assemble one delivered group's payload from its channel."""
-        assert self._payload_channels is not None, (
-            "a group arrived as a GroupDelivery but this actor has no "
-            "payload channels: run_training must receive them when the "
-            "session server is enabled."
-        )
-        channel = payload_channel_for(
-            delivery.payload_ref.locator, self._payload_channels
-        )
-        payload = channel.get(key=delivery.payload_ref.key)
-        channel.remove_key(key=delivery.payload_ref.key, async_op=True)
+        """Fetch and assemble one delivered group's payload from disk or its channel."""
+        payload = fetch_group_payload(delivery.payload_ref, self._payload_channels)
         session_cfg = self.cfg.get("session_server", None)
         merge_turns = bool(
             session_cfg.get("merge_continuous_turns", False)

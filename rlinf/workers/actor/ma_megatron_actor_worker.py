@@ -78,7 +78,7 @@ from rlinf.workers.rollout.session_server.assembly import (
     assemble_group_payload,
     verify_group_assembly,
 )
-from rlinf.workers.rollout.session_server.payload import payload_channel_for
+from rlinf.workers.rollout.session_server.payload import fetch_group_payload
 
 
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
@@ -137,21 +137,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             delivery. With ``session_server.verify_assembly`` on, it is
             checked against the reference data in the last payload part.
         """
-        assert self._payload_channels is not None, (
-            "a group arrived as a GroupDelivery but this actor has no "
-            "payload channels: run_training must receive them when the "
-            "session server is enabled."
-        )
-        channel = payload_channel_for(
-            delivery.payload_ref.locator, self._payload_channels
-        )
-        payload = channel.get(key=delivery.payload_ref.key)
-        # A keyed get leaves an empty queue under the key; without this
-        # removal the payload channel keeps one empty queue per trained
-        # group. The get above has already returned the data, so the removal
-        # cannot overtake it, and a group is delivered once, so no other get
-        # waits on this key.
-        channel.remove_key(key=delivery.payload_ref.key, async_op=True)
+        payload = fetch_group_payload(delivery.payload_ref, self._payload_channels)
         result = assemble_group_payload(
             payload, not self.cfg.algorithm.recompute_logprobs
         )
