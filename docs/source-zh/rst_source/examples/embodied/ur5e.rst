@@ -134,7 +134,7 @@ UR5e 配置与控制
 
       .. code-block:: bash
 
-         python -m toolkits.lerobot.calculate_norm_stats \
+         HF_LEROBOT_HOME="$PWD" python -m toolkits.lerobot.calculate_norm_stats \
            --config-name pi05_ur5e --repo-id data/ur5e_dataset
 
       本例将统计文件写到 ``./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json``。如果换了数据目录，以命令打印的路径为准。
@@ -146,7 +146,7 @@ UR5e 配置与控制
       .. code-block:: bash
 
          bash examples/sft/run_vla_sft.sh realworld_ur5e_sft_openpi_pi05 \
-           data.train_data_paths=./data/ur5e_dataset \
+           data.train_data_paths="$PWD/data/ur5e_dataset" \
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
@@ -175,7 +175,7 @@ UR5e 配置与控制
 
    tensorboard --logdir ./logs
 
-评估录像保存在本次运行的日志目录。可回放录像确认任务完成情况和相机构图。启动器的共用设置见 :ref:`真机评测配置参考 <realworld-eval-configs>`。
+评估录像保存在本次运行的日志目录。可回放录像确认任务完成情况和相机构图。启动器的共用设置见 :ref:`真机评测配置参考 <realworld-eval-config>`。
 
 .. list-table::
    :header-rows: 1

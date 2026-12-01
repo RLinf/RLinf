@@ -122,8 +122,6 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
 .. _realworld-eval-config:
 
-.. _realworld-eval-configs:
-
 .. dropdown:: Evaluation Config Reference
 
    Available configs under ``evaluations/realworld/`` (``realworld`` skips simulator env setup; missing names fall back to eval-ready configs in ``examples/embodiment/config/`` that define ``rollout.model``):

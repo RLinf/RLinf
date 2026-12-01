@@ -177,7 +177,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         python -m toolkits.lerobot.calculate_norm_stats \
+         HF_LEROBOT_HOME="$PWD" python -m toolkits.lerobot.calculate_norm_stats \
            --config-name pi05_ur5e --repo-id data/ur5e_dataset
 
       For this example the statistics file is
@@ -197,7 +197,7 @@ Setup and Run
       .. code-block:: bash
 
          bash examples/sft/run_vla_sft.sh realworld_ur5e_sft_openpi_pi05 \
-           data.train_data_paths=./data/ur5e_dataset \
+           data.train_data_paths="$PWD/data/ur5e_dataset" \
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
@@ -241,7 +241,7 @@ Open TensorBoard to follow training loss. See
 
 Evaluation saves video under the run's log directory. Play it back to
 check the task outcome and camera framing.
-See the :ref:`real-world evaluation configuration reference <realworld-eval-configs>`
+See the :ref:`real-world evaluation configuration reference <realworld-eval-config>`
 for the shared launcher settings.
 
 .. list-table::

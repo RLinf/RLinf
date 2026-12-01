@@ -122,8 +122,6 @@ RealWorld 评测
 
 .. _realworld-eval-config:
 
-.. _realworld-eval-configs:
-
 .. dropdown:: 评测配置参考
 
    ``evaluations/realworld/`` 已有配置如下（``realworld`` 跳过仿真环境初始化；缺省配置仅回退加载 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置）：
