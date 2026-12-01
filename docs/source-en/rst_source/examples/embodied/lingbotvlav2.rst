@@ -149,7 +149,6 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
 
       .. code-block:: bash
 
-         export ROBOT_PLATFORM=ALOHA
          export ROBOTWIN_PATH=$PWD/RoboTwin
          export ROBOTWIN_ASSETS_PATH=$ROBOTWIN_PATH
          bash examples/embodiment/run_embodiment.sh robotwin_click_bell_ppo_lingbotvlav2
@@ -160,20 +159,24 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
 
          bash examples/embodiment/run_embodiment.sh robotwin_click_bell_grpo_lingbotvlav2
 
-      When evaluating a GRPO checkpoint, pass ``rollout.model.add_value_head=false``.
-
       .. dropdown:: Advanced configuration (optional)
 
          - **Resume training**: set ``runner.resume_dir`` in the training config to a saved checkpoint directory.
          - **Flow-SDE PPO & critic warmup**: rollout samples one random denoising step per chunk from the flow-SDE and integrates the rest with the ODE. PPO scores that step over the 14 decoded latent coordinates with ``logprob_type: token_level``, dual-clip ``clip_ratio_c: 3.0``, chunk-level rewards, and ``actor.optim.critic_warmup_steps: 20``.
          - **Mixed precision**: the actor stores trainable action-expert weights in ``fp32`` so small updates do not round away, while FSDP2 computes in ``bf16`` and rollout keeps a ``bf16`` copy.
          - **Log-prob drift guard**: before each update, the actor re-scores every sampled SDE step. ``algorithm.max_recompute_logprob_gap: 1.0e-3`` halts training if the summed log-probability differs between rollout and actor by more than the threshold (logged under ``actor/rollout_train_joint_logprob_gap_max``).
-         - **Standalone evaluation**: follow the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` with ``robotwin_click_bell_lingbotvlav2_eval`` (in a new shell, export the three variables above first). To evaluate a PPO checkpoint instead of the released weights, pass its full weights file:
+         - **Standalone evaluation**: follow the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` with ``robotwin_click_bell_lingbotvlav2_eval``. In a new shell, export ``ROBOTWIN_PATH`` and ``ROBOTWIN_ASSETS_PATH`` first. To evaluate a trained checkpoint, pass its full weights file, and pass ``rollout.model.add_value_head=false`` for a GRPO checkpoint:
 
            .. code-block:: bash
 
+              # PPO checkpoint
               bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
-                runner.ckpt_path=./logs/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+                runner.ckpt_path=./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+
+              # GRPO checkpoint
+              bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+                rollout.model.add_value_head=false \
+                runner.ckpt_path=./logs/<timestamp>-robotwin_click_bell_grpo_lingbotvlav2/robotwin_grpo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
 
 Visualization and Results
 -------------------------
@@ -194,9 +197,8 @@ On RoboTwin ``click_bell``, PPO and GRPO each ran for 100 training steps on four
 Checkpoint evaluation
 ~~~~~~~~~~~~~~~~~~~~~
 
-On four A100 80 GB GPUs, every checkpoint was evaluated on the same 64 fixed
-environment seeds with a limit of 400 steps per trajectory and
-``rollout.model.eval_seed=0``:
+Every checkpoint was evaluated on the same 64 fixed environment seeds with a
+limit of 400 steps per trajectory and ``rollout.model.eval_seed=0``:
 
 .. list-table:: LingbotVLA 2.0 Evaluation Results on RoboTwin (n=64)
    :header-rows: 1
@@ -206,9 +208,11 @@ environment seeds with a limit of 400 steps per trajectory and
      - RLinf-GRPO (Step 100)
      - RLinf-PPO (Step 100)
    * - ``click_bell``
-     - 76.56%
      - **100.00%**
      - **100.00%**
+     - **100.00%**
+
+At this revision, the released checkpoint reaches 100.00% (64/64) with the default 0.01 m camera near plane. At ``env.eval.camera_near=0.1`` the same checkpoint scores 78.13% (50/64): the wrist views lose the gripper fingers, so the lower score comes from the camera setting.
 
 To compare checkpoints, keep environment seeds, worker placement, batch sizes, and
 ``rollout.model.eval_seed`` identical. ``eval_seed`` sets the initial evaluation
