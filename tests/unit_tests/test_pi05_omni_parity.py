@@ -123,22 +123,39 @@ def test_input_digest_follows_tensor_content() -> None:
         ("--reference-output", "error", False),
     ],
 )
-def test_cli_does_not_overwrite_checkpoint(
-    tmp_path: Path, flag: str, expected_status: str, expected_passed: bool
+@pytest.mark.parametrize("input_kind", ["checkpoint", "model_config", "script"])
+def test_cli_does_not_overwrite_inputs(
+    tmp_path: Path,
+    flag: str,
+    expected_status: str,
+    expected_passed: bool,
+    input_kind: str,
 ) -> None:
+    script = tmp_path / "tests/parity_tests/check_pi05_omni.py"
+    script.parent.mkdir(parents=True)
+    script.write_bytes(SCRIPT.read_bytes())
+    model_config = tmp_path / "examples/embodiment/config/model/pi0_5.yaml"
+    model_config.parent.mkdir(parents=True)
+    model_config.write_text("pi05: true\n")
     checkpoint = tmp_path / "model.safetensors"
     checkpoint.write_bytes(b"checkpoint")
+    protected = {
+        "checkpoint": checkpoint,
+        "model_config": model_config,
+        "script": script,
+    }[input_kind]
+    previous_contents = protected.read_bytes()
     report = tmp_path / "report.json"
     report.write_text('{"status":"passed","passed":true}')
     paths = {
         "--output": report,
         "--reference-output": tmp_path / "reference.npz",
     }
-    paths[flag] = checkpoint
+    paths[flag] = protected
     result = subprocess.run(
         [
             sys.executable,
-            SCRIPT,
+            script,
             "reference",
             "--rlinf-batch-atol",
             "0.00001",
@@ -161,7 +178,7 @@ def test_cli_does_not_overwrite_checkpoint(
     )
     assert result.returncode != 0
     assert "must not overwrite an input file" in result.stderr
-    assert checkpoint.read_bytes() == b"checkpoint"
+    assert protected.read_bytes() == previous_contents
     result_report = json.loads(report.read_text())
     assert result_report["status"] == expected_status
     assert result_report["passed"] is expected_passed

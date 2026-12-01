@@ -28,6 +28,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+MODEL_CONFIG = "examples/embodiment/config/model/pi0_5.yaml"
 CASES = ((0, 1960), (100, 1961))
 CAMERAS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
 HORIZON = 10
@@ -147,9 +148,7 @@ def _sample(
             raise ValueError(
                 f"Expected {checkpoint} to be the checkpoint used by RLinf"
             )
-        config = OmegaConf.load(
-            REPO_ROOT / "examples/embodiment/config/model/pi0_5.yaml"
-        )
+        config = OmegaConf.load(REPO_ROOT / MODEL_CONFIG)
         config.model_path = str(checkpoint.parent)
         config.openpi.task = "sft"
         config.num_steps = STEPS
@@ -327,11 +326,7 @@ def _checkout(source: Path, backend: str) -> dict:
 
     if Path(git("rev-parse", "--show-toplevel")).resolve() != source:
         raise ValueError(f"Expected a Git checkout at {source}")
-    model_paths = (
-        ("rlinf", "examples/embodiment/config/model/pi0_5.yaml")
-        if backend == "rlinf"
-        else ("vllm_omni",)
-    )
+    model_paths = ("rlinf", MODEL_CONFIG) if backend == "rlinf" else ("vllm_omni",)
     return {
         "head": git("rev-parse", "HEAD"),
         "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
@@ -432,6 +427,8 @@ def _run(args: argparse.Namespace) -> int:
                 "The JSON report and NPZ reference must have distinct paths"
             )
     inputs = (
+        Path(__file__),
+        REPO_ROOT / MODEL_CONFIG,
         args.checkpoint_dir / "model.safetensors",
         args.tokenizer,
         args.libero_root / "meta/tasks.jsonl",
