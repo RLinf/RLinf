@@ -693,6 +693,9 @@ def test_keyboard_rlt_policy_switch_reward_wrapper_and_composable_stack(monkeypa
         def __init__(self, device=None) -> None:
             self.device = device
 
+        def pop_pressed_keys(self):
+            return []
+
         def poll(self):
             return []
 
@@ -822,12 +825,12 @@ def test_async_sac_worker_respects_train_actor_steps(monkeypatch):
     worker.process_train_metrics = lambda m: m
 
     # Buffer size 200 >= min_buffer_size(100), but < train_actor_steps(500) -> train_actor=False.
-    asyncio.run(worker.run_training())
+    asyncio.run(AsyncEmbodiedSACFSDPPolicy.run_training.__wrapped__(worker))
     assert seen_train_actor == [False]
 
     # Once buffer reaches 500 -> train_actor=True.
     buffer_size[0] = 500
-    asyncio.run(worker.run_training())
+    asyncio.run(AsyncEmbodiedSACFSDPPolicy.run_training.__wrapped__(worker))
     assert seen_train_actor == [False, True]
 
 
@@ -1018,6 +1021,8 @@ def test_env_part_intermediate_obs_split_merge_complete():
     )
 
     completed = merged.complete(
+        next_obs=None,
+        next_rlt_obs=None,
         intermediate_rlt_obs={"z_rl": torch.ones((3, 2, 4))},
     )
     assert completed.intermediate_obs is None
