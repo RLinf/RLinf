@@ -105,7 +105,8 @@ actor:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
     use_orig_params: True
-    gradient_checkpointing: False
+    gradient_checkpointing: True
+    gradient_checkpointing_use_reentrant: False
     wrappers:
       rlt_features:
         module_names: [rlt_module]
