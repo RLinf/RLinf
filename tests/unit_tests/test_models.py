@@ -7381,3 +7381,41 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
     del cfg.actor
     validate_embodied_cfg(cfg)
     assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
+
+
+def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
+    import torch.nn.functional as F
+    import torchvision.transforms.functional as TF
+
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+    from rlinf.models.embodiment.openpi.modules import siglip
+    from rlinf.models.embodiment.openpi.modules.utils import _gelu_glu_eager
+
+    gate = torch.linspace(-3.0, 3.0, 17, dtype=torch.float32)
+    val = torch.linspace(1.0, -1.0, 17, dtype=torch.float32)
+    torch.testing.assert_close(
+        _gelu_glu_eager(gate, val), F.gelu(gate, approximate="tanh") * val
+    )
+
+    mlp = siglip.MlpBlock(dim=4, mlp_dim=8)
+    inp = torch.randn(2, 4)
+    expected = mlp.fc2(F.gelu(mlp.fc1(inp), approximate="tanh"))
+    torch.testing.assert_close(mlp(inp), expected)
+
+    captured = {}
+    orig_rotate = TF.rotate
+
+    def spy_rotate(img, angle, *args, **kwargs):
+        captured["interpolation"] = kwargs.get("interpolation")
+        return orig_rotate(img, angle, *args, **kwargs)
+
+    monkeypatch.setattr(TF, "rotate", spy_rotate)
+    obs = openpi_model.Observation(
+        images={"base_0_rgb": torch.zeros(1, 3, 16, 16)},
+        image_masks={"base_0_rgb": torch.ones(1, dtype=torch.bool)},
+        state=torch.zeros(1, 8),
+    )
+    openpi_model.preprocess_observation(
+        obs, train=True, image_keys=("base_0_rgb",), image_resolution=(16, 16)
+    )
+    assert captured.get("interpolation") == TF.InterpolationMode.BILINEAR
