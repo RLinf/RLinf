@@ -445,14 +445,7 @@ def launch_embodied_sglang_router(
         router_node_group=sglang_cfg.get("router_node_group"),
         required_routes=required_routes,
     )
-    try:
-        rollout_group.set_sglang_router_url(router_url).wait()
-    except BaseException:
-        try:
-            router_group.stop().wait()
-        except Exception:
-            pass
-        raise
+    rollout_group.set_sglang_router_url(router_url).wait()
     return router_group
 
 

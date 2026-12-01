@@ -242,12 +242,9 @@ class Scheduler(_Scheduler):
             self._weights_ready = False
             self._sync_failed = True
             if moved:
-                try:
-                    Worker.torch_platform.current_stream().synchronize()
-                    gc.collect()
-                    Worker.torch_platform.empty_cache()
-                except Exception:
-                    pass
+                Worker.torch_platform.current_stream().synchronize()
+                gc.collect()
+                Worker.torch_platform.empty_cache()
             raise
         finally:
             self._is_offloaded = bool(self._offloaded_modules)
@@ -282,10 +279,7 @@ class Scheduler(_Scheduler):
             self._weights_ready = False
             self._sync_failed = True
             if resumed:
-                try:
-                    Worker.torch_platform.current_stream().synchronize()
-                except Exception:
-                    pass
+                Worker.torch_platform.current_stream().synchronize()
             raise
         finally:
             self._is_offloaded = bool(self._offloaded_modules)

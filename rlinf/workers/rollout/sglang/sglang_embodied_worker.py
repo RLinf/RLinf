@@ -342,22 +342,14 @@ class SGLangEmbodiedWorker(Worker):
         """Offload the embodied SGLang server weights to CPU."""
         if self._backend is None or self._is_offloaded:
             return
-        try:
-            await self._backend.offload(tags=tags)
-        except Exception:
-            self._weights_ready = False
-            raise
+        await self._backend.offload(tags=tags)
         self._is_offloaded = True
 
     async def reload_model(self, tags: Optional[list[str]] = None) -> None:
         """Restore offloaded embodied SGLang server weights back to GPU."""
         if self._backend is None or not self._is_offloaded:
             return
-        try:
-            await self._backend.onload(tags=tags)
-        except Exception:
-            self._weights_ready = False
-            raise
+        await self._backend.onload(tags=tags)
         self._is_offloaded = False
 
     async def evaluate(self, input_channel, output_channel):
@@ -428,15 +420,13 @@ class SGLangEmbodiedWorker(Worker):
         """Stop the server owned by this worker and release its HTTP client."""
         self._weights_ready = False
         self.sglang_server_url = None
-        backend, self._backend = self._backend, None
-        router_client, self._router_client = self._router_client, None
+        if self._backend is not None:
+            await self._backend.async_shutdown()
+            self._backend = None
         self.http_client = None
-        try:
-            if backend is not None:
-                await backend.async_shutdown()
-        finally:
-            if router_client is not None:
-                await router_client.aclose()
+        if self._router_client is not None:
+            await self._router_client.aclose()
+            self._router_client = None
 
     def set_global_step(self, global_step: int) -> None:
         """Record the runner step independently of the serving weight version."""

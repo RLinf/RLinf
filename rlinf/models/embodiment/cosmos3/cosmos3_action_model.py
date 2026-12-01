@@ -156,10 +156,7 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
             for sync_fn in ("sync_expert_biases_to_ema", "sync_router_biases_to_ema"):
                 fn = getattr(model, sync_fn, None)
                 if callable(fn):
-                    try:
-                        fn()
-                    except Exception:  # noqa: BLE001 - best-effort buffer sync
-                        pass
+                    fn()
         beta = model.ema_beta(iteration)
         worker.update_average(net, net_ema, beta=beta)
 

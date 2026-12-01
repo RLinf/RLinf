@@ -2917,16 +2917,11 @@ def test_prepare_sglang_patch_state_reshapes_promoted_scalars():
     assert prepared["weight"].shape == (2, 2)
 
 
-def test_sglang_server_process_terminate_closes_pipe_and_health_uses_control_url(
-    monkeypatch,
-):
-    import multiprocessing as mp
+def test_sglang_server_process_health_uses_control_url(monkeypatch):
     from types import SimpleNamespace
 
     from rlinf.workers.rollout.sglang import process as process_mod
 
-    parent_pipe, child_pipe = mp.Pipe(duplex=False)
-    child_pipe.close()
     proc = process_mod.SGLangServerProcess(
         server_args_kwargs={},
         acquire_free_port=lambda *_: 0,
@@ -2935,12 +2930,6 @@ def test_sglang_server_process_terminate_closes_pipe_and_health_uses_control_url
         advertise_host="10.0.0.5",
         apply_rlinf_patch=False,
     )
-    proc._ready_pipe = parent_pipe
-    proc._server_proc = None
-    proc.terminate()
-    assert proc._ready_pipe is None
-    assert parent_pipe.closed
-
     requested_urls: list[str] = []
     monkeypatch.setattr(
         process_mod.requests,
@@ -3221,80 +3210,6 @@ def test_sglang_router_verify_routes_and_embodied_paths():
     ]
 
 
-@pytest.mark.parametrize("method", ["shutdown", "async_shutdown"])
-@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
-def test_sglang_backend_shutdown_terminates_on_client_error(method, error_type):
-    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
-
-    events = []
-
-    class Client:
-        async def aclose(self):
-            events.append("close")
-            raise error_type("client close failed")
-
-    class Process:
-        def terminate(self):
-            events.append("terminate")
-
-    backend = SGLangServerBackend(
-        {}, None, acquire_free_port=None, log_info=None, log_error=None
-    )
-    backend._client = Client()
-    backend._process = Process()
-    with pytest.raises(error_type, match="client close failed"):
-        if method == "async_shutdown":
-            asyncio.run(backend.async_shutdown())
-        else:
-            backend.shutdown()
-    assert events == ["close", "terminate"]
-    assert backend._client is backend._process is None
-    asyncio.run(backend.async_shutdown())
-    backend.shutdown()
-    assert events == ["close", "terminate"]
-
-
-@pytest.mark.parametrize("failed_client", ["backend", "router"])
-def test_embodied_stop_cleans_both_clients_on_error(failed_client):
-    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
-    from rlinf.workers.rollout.sglang.sglang_embodied_worker import SGLangEmbodiedWorker
-
-    events = []
-
-    class Client:
-        def __init__(self, name):
-            self.name = name
-
-        async def aclose(self):
-            events.append(self.name)
-            if self.name == failed_client:
-                raise RuntimeError(f"{self.name} close failed")
-
-    class Process:
-        def terminate(self):
-            events.append("terminate")
-
-    backend = SGLangServerBackend(
-        {}, None, acquire_free_port=None, log_info=None, log_error=None
-    )
-    backend._client = Client("backend")
-    backend._process = Process()
-    worker = SGLangEmbodiedWorker.__new__(SGLangEmbodiedWorker)
-    worker._backend = backend
-    worker._router_client = Client("router")
-    worker.http_client = backend._client
-    worker._weights_ready = True
-    worker.sglang_server_url = "http://localhost:9000"
-    with pytest.raises(RuntimeError, match=f"{failed_client} close failed"):
-        asyncio.run(worker.stop())
-    assert events == ["backend", "terminate", "router"]
-    assert worker._backend is worker._router_client is worker.http_client is None
-    assert not worker._weights_ready
-    assert worker.sglang_server_url is None
-    asyncio.run(worker.stop())
-    assert events == ["backend", "terminate", "router"]
-
-
 @pytest.mark.parametrize("operation", ["release", "resume"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
@@ -3384,28 +3299,6 @@ def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
             assert scheduler._weights_ready and not scheduler._sync_failed
         assert not scheduler._is_offloaded
         assert first.weight.device.type == second.weight.device.type == "meta"
-
-
-@pytest.mark.parametrize("method", ["offload_model", "reload_model"])
-def test_embodied_worker_offload_failure_marks_weights_unready(method):
-    from rlinf.workers.rollout.sglang.sglang_embodied_worker import SGLangEmbodiedWorker
-
-    class FailingBackend:
-        async def offload(self, tags=None):
-            raise RuntimeError("offload rpc failed")
-
-        async def onload(self, tags=None):
-            raise RuntimeError("onload rpc failed")
-
-    worker = SGLangEmbodiedWorker.__new__(SGLangEmbodiedWorker)
-    worker._backend = FailingBackend()
-    worker._weights_ready = True
-    worker._is_offloaded = method == "reload_model"
-
-    with pytest.raises(RuntimeError, match="rpc failed"):
-        asyncio.run(getattr(worker, method)())
-    assert not worker._weights_ready
-    assert worker._is_offloaded == (method == "reload_model")
 
 
 if __name__ == "__main__":
