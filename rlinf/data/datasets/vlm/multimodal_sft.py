@@ -191,6 +191,88 @@ def _assistant_text_from_message(msg: dict[str, Any]) -> str:
     return str(content)
 
 
+def _extract_turn_supervision_mask(raw: dict[str, Any]) -> Optional[list[bool]]:
+    """Return optional per-assistant-turn supervision mask from top-level or ``metadata``."""
+    mask = raw.get("turn_supervision_mask")
+    if mask is None:
+        meta = raw.get("metadata")
+        if isinstance(meta, dict):
+            mask = meta.get("turn_supervision_mask")
+    if mask is None:
+        return None
+    if isinstance(mask, np.ndarray):
+        mask = mask.tolist()
+    if not isinstance(mask, (list, tuple)):
+        raise ValueError(
+            f"turn_supervision_mask must be a list of booleans, got {type(mask).__name__}."
+        )
+    return [bool(v) for v in mask] if mask else None
+
+
+def _apply_turn_supervision_mask(
+    label_mask: torch.Tensor,
+    turn_mask: list[bool],
+) -> torch.Tensor:
+    """Mask out assistant token spans whose corresponding ``turn_mask`` entry is False.
+
+    ``label_mask`` follows RLinf's convention where ``True`` means masked out
+    (``-100``) and ``False`` means supervised.
+    """
+    if all(turn_mask):
+        return label_mask
+
+    sup_flags = (~label_mask).tolist()
+    spans: list[tuple[int, int]] = []
+    start: Optional[int] = None
+    for idx, is_sup in enumerate(sup_flags):
+        if is_sup and start is None:
+            start = idx
+        elif not is_sup and start is not None:
+            spans.append((start, idx))
+            start = None
+    if start is not None:
+        spans.append((start, len(sup_flags)))
+
+    updated = label_mask.clone()
+    if len(spans) == len(turn_mask):
+        for (s, e), keep in zip(spans, turn_mask):
+            if not keep:
+                updated[s:e] = True
+        return updated
+
+    # Fallback templates without {% generation %} tags only supervise the final turn.
+    if len(spans) == 1 and len(turn_mask) > 1:
+        if not turn_mask[-1]:
+            s, e = spans[0]
+            updated[s:e] = True
+        return updated
+
+    raise ValueError(
+        f"turn_supervision_mask length ({len(turn_mask)}) does not match "
+        f"supervised assistant turn spans ({len(spans)})."
+    )
+
+
+def _messages_need_top_level_images(raw_msgs: list[dict[str, Any]]) -> bool:
+    """Return True if any message relies on the top-level ``images`` queue."""
+    has_inline_image = False
+    for msg in raw_msgs:
+        content = msg.get("content")
+        if isinstance(content, str) and "<image>" in content:
+            return True
+        if isinstance(content, (list, tuple, np.ndarray)):
+            for item in content:
+                if isinstance(item, dict) and (
+                    item.get("type") == "image"
+                    or "image" in item
+                    or "image_url" in item
+                ):
+                    has_inline_image = True
+                    if item.get("image", item.get("image_url")) is None:
+                        return True
+    return not has_inline_image
+
+
 def _supports_kwarg(fn: Any, kwarg: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -198,9 +280,7 @@ def _supports_kwarg(fn: Any, kwarg: str) -> bool:
         return True
     if kwarg in sig.parameters:
         return True
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 @VLMDatasetRegistry.register("multimodal_sft")
@@ -225,9 +305,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
         if self.max_seq_length is not None:
             self.max_seq_length = int(self.max_seq_length)
         self.eval_mode = str(config.actor.get("eval_mode", "generate")).lower()
-        self.trust_remote_code = bool(
-            config.actor.model.get("trust_remote_code", True)
-        )
+        self.trust_remote_code = bool(config.actor.model.get("trust_remote_code", True))
         super().__init__(data_paths, config, tokenizer, eval_dataset)
         if self.max_seq_length is None:
             self.max_seq_length = self.max_prompt_length
@@ -283,8 +361,6 @@ class MultimodalSFTDataset(VLMBaseDataset):
         self, raw: dict[str, Any], record_dir: Optional[str]
     ) -> tuple[list[dict[str, Any]], list[Image.Image]]:
         """Normalize any supported record schema into HF ``messages`` + PIL images."""
-        top_images = self._collect_top_level_images(raw, record_dir)
-        image_queue = list(top_images)
         ordered_images: list[Image.Image] = []
         messages: list[dict[str, Any]] = []
 
@@ -292,6 +368,13 @@ class MultimodalSFTDataset(VLMBaseDataset):
             raw_msgs = raw[self.messages_key]
             if isinstance(raw_msgs, np.ndarray):
                 raw_msgs = raw_msgs.tolist()
+            # Skip decoding top-level images when every inline image item already
+            # specifies its own path/bytes, avoiding duplicate disk I/O.
+            image_queue = (
+                self._collect_top_level_images(raw, record_dir)
+                if _messages_need_top_level_images(raw_msgs)
+                else []
+            )
             has_inline_placeholder = any(
                 (
                     isinstance(m.get("content"), str)
@@ -350,9 +433,14 @@ class MultimodalSFTDataset(VLMBaseDataset):
                     for item in items:
                         if item.get("type") == "image":
                             ordered_images.append(item["image"])
-                    norm_msg["content"] = items if (
-                        role == "user" and any(it.get("type") == "image" for it in items)
-                    ) else content
+                    norm_msg["content"] = (
+                        items
+                        if (
+                            role == "user"
+                            and any(it.get("type") == "image" for it in items)
+                        )
+                        else content
+                    )
                     messages.append(norm_msg)
                 elif isinstance(content, (list, tuple, np.ndarray)):
                     if role == "user":
@@ -390,6 +478,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                     messages.append(norm_msg)
 
         elif self.conversations_key in raw and raw[self.conversations_key] is not None:
+            image_queue = self._collect_top_level_images(raw, record_dir)
             convs = raw[self.conversations_key]
             if isinstance(convs, np.ndarray):
                 convs = convs.tolist()
@@ -438,6 +527,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
 
         else:
             # Simple QA schema: prompt/question (+ optional choices) -> response/answer
+            image_queue = self._collect_top_level_images(raw, record_dir)
             prompt_text = raw.get(self.prompt_key)
             if prompt_text is None:
                 prompt_text = raw.get("prompt", raw.get("question"))
@@ -509,9 +599,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 assistant_msg["reasoning_content"] = str(reasoning)
             messages.append(assistant_msg)
 
-        if self.system_prompt and (
-            not messages or messages[0].get("role") != "system"
-        ):
+        if self.system_prompt and (not messages or messages[0].get("role") != "system"):
             messages.insert(0, {"role": "system", "content": self.system_prompt})
 
         return messages, ordered_images
@@ -547,9 +635,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 if isinstance(out, dict) or hasattr(out, "keys"):
                     return dict(out)
             except (TypeError, ValueError, KeyError) as exc:
-                logger.debug(
-                    "Falling back to two-step processor encoding: %s", exc
-                )
+                logger.debug("Falling back to two-step processor encoding: %s", exc)
 
         rendered = apply_fn(
             messages,
@@ -701,17 +787,19 @@ class MultimodalSFTDataset(VLMBaseDataset):
             return_assistant_mask=True,
         )
         input_ids = encoded.pop("input_ids").reshape(-1).to(dtype=torch.long)
-        attention_mask = (
-            encoded.pop("attention_mask").reshape(-1).to(dtype=torch.long)
-        )
+        attention_mask = encoded.pop("attention_mask").reshape(-1).to(dtype=torch.long)
         assistant_masks = encoded.pop("assistant_masks", None)
 
         if assistant_masks is not None:
             asst_tensor = (
-                assistant_masks
-                if isinstance(assistant_masks, torch.Tensor)
-                else torch.as_tensor(assistant_masks)
-            ).reshape(-1).to(dtype=torch.bool)
+                (
+                    assistant_masks
+                    if isinstance(assistant_masks, torch.Tensor)
+                    else torch.as_tensor(assistant_masks)
+                )
+                .reshape(-1)
+                .to(dtype=torch.bool)
+            )
             if asst_tensor.numel() == input_ids.numel() and bool(asst_tensor.any()):
                 # label_mask=True means masked out (-100); False means supervised.
                 label_mask = ~asst_tensor
@@ -720,15 +808,15 @@ class MultimodalSFTDataset(VLMBaseDataset):
                     messages, images, input_ids
                 )
         else:
-            label_mask = self._compute_fallback_label_mask(
-                messages, images, input_ids
-            )
+            label_mask = self._compute_fallback_label_mask(messages, images, input_ids)
+
+        turn_mask = _extract_turn_supervision_mask(raw)
+        if turn_mask is not None:
+            label_mask = _apply_turn_supervision_mask(label_mask, turn_mask)
 
         multi_modal_inputs = {k: v for k, v in encoded.items() if v is not None}
-        input_ids, attention_mask, label_mask, multi_modal_inputs = (
-            self._safe_truncate(
-                input_ids, attention_mask, label_mask, multi_modal_inputs
-            )
+        input_ids, attention_mask, label_mask, multi_modal_inputs = self._safe_truncate(
+            input_ids, attention_mask, label_mask, multi_modal_inputs
         )
 
         return SftDatasetItem(

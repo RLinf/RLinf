@@ -102,8 +102,12 @@ class _FakeQwen38Processor:
                     ids.extend(r_toks)
                     mm_types.extend([0] * len(r_toks))
                     asst_mask.extend([1] * len(r_toks))
-                text = content if isinstance(content, str) else "".join(
-                    c.get("text", "") for c in content if isinstance(c, dict)
+                text = (
+                    content
+                    if isinstance(content, str)
+                    else "".join(
+                        c.get("text", "") for c in content if isinstance(c, dict)
+                    )
                 )
                 t_toks = self.tokenizer.encode(text) + [self.tokenizer.eos_token_id]
                 ids.extend(t_toks)
@@ -180,7 +184,9 @@ class _FakeQwen38Processor:
         return out
 
 
-def _make_sft_cfg(data_path: str, *, eval_mode: str = "loss", max_seq_length: int = 2048):
+def _make_sft_cfg(
+    data_path: str, *, eval_mode: str = "loss", max_seq_length: int = 2048
+):
     return OmegaConf.create(
         {
             "data": {
@@ -272,7 +278,9 @@ def test_multimodal_sft_dataset_supports_multiturn_sharegpt_and_qa(tmp_path: Pat
     jsonl_path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
 
     cfg = _make_sft_cfg(str(jsonl_path))
-    ds = MultimodalSFTDataset(str(jsonl_path), cfg, _FakeTokenizer(), eval_dataset=False)
+    ds = MultimodalSFTDataset(
+        str(jsonl_path), cfg, _FakeTokenizer(), eval_dataset=False
+    )
     ds._processor = _FakeQwen38Processor(emit_assistant_masks=True)
 
     items = [ds[0], ds[1], ds[2]]
@@ -297,7 +305,9 @@ def test_multimodal_sft_dataset_supports_multiturn_sharegpt_and_qa(tmp_path: Pat
     assert batch["prompt"].shape[0] == 3
     assert batch["attention_mask"].shape == batch["prompt"].shape
     assert batch["label_mask"].shape == batch["prompt"].shape
-    assert batch["multi_modal_inputs"]["mm_token_type_ids"].shape == batch["prompt"].shape
+    assert (
+        batch["multi_modal_inputs"]["mm_token_type_ids"].shape == batch["prompt"].shape
+    )
     assert len(batch["multi_modal_inputs"]["pixel_values"]) == 2
     assert batch["multi_modal_inputs"]["image_grid_thw"].shape == (3, 3)
 
@@ -320,7 +330,9 @@ def test_multimodal_sft_dataset_fallback_mask_when_template_lacks_generation_tag
     )
 
     cfg = _make_sft_cfg(str(jsonl_path))
-    ds = MultimodalSFTDataset(str(jsonl_path), cfg, _FakeTokenizer(), eval_dataset=False)
+    ds = MultimodalSFTDataset(
+        str(jsonl_path), cfg, _FakeTokenizer(), eval_dataset=False
+    )
     ds._processor = _FakeQwen38Processor(emit_assistant_masks=False)
 
     item = ds[0]
@@ -401,7 +413,9 @@ def test_chunked_fp32_head_sft_loss_matches_standard_cross_entropy():
             use_cache=False,
             **kwargs,
         ):
-            hidden_states = self.model(input_ids=input_ids, attention_mask=attention_mask)[0]
+            hidden_states = self.model(
+                input_ids=input_ids, attention_mask=attention_mask
+            )[0]
             slice_idx = (
                 slice(-logits_to_keep, None)
                 if isinstance(logits_to_keep, int)
@@ -466,4 +480,128 @@ def test_chunked_fp32_head_sft_loss_matches_standard_cross_entropy():
         model_ref.named_parameters(), model_chunked.named_parameters()
     ):
         assert n1 == n2
-        assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-5), f"grad mismatch on {n1}"
+        assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-5), (
+            f"grad mismatch on {n1}"
+        )
+
+
+def test_multimodal_sft_dataset_honors_turn_supervision_mask_and_avoids_double_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    img1 = tmp_path / "t0.png"
+    img2 = tmp_path / "t1.png"
+    img3 = tmp_path / "t2.png"
+    for p, color in (
+        (img1, (255, 0, 0)),
+        (img2, (0, 255, 0)),
+        (img3, (0, 0, 255)),
+    ):
+        Image.new("RGB", (16, 16), color=color).save(p)
+
+    # 3-turn recovery episode matching sim_sft_data schema: both top-level images
+    # and inline image paths are present, and turn 1 is masked out via metadata.
+    record = {
+        "messages": [
+            {"role": "system", "content": "Control the robot."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "t0.png"},
+                    {"type": "text", "text": "turn 0"},
+                ],
+            },
+            {"role": "assistant", "content": "<think>approach</think>\nA0"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "t1.png"},
+                    {"type": "text", "text": "turn 1"},
+                ],
+            },
+            {"role": "assistant", "content": "<think>drift</think>\nBAD"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "t2.png"},
+                    {"type": "text", "text": "turn 2"},
+                ],
+            },
+            {"role": "assistant", "content": "<think>recover</think>\nA2"},
+        ],
+        "images": ["t0.png", "t1.png", "t2.png"],
+        "metadata": {"turn_supervision_mask": [True, False, True]},
+    }
+    bad_mask_record = {
+        **record,
+        "metadata": {"turn_supervision_mask": [True, False]},
+    }
+    jsonl_path = tmp_path / "recovery.jsonl"
+    jsonl_path.write_text(
+        json.dumps(record) + "\n" + json.dumps(bad_mask_record) + "\n"
+    )
+
+    open_calls: list[str] = []
+    real_open = Image.open
+
+    def _counting_open(fp, *args, **kwargs):
+        open_calls.append(str(fp))
+        return real_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", _counting_open)
+
+    cfg = _make_sft_cfg(str(jsonl_path))
+    ds = MultimodalSFTDataset(
+        str(jsonl_path), cfg, _FakeTokenizer(), eval_dataset=False
+    )
+    ds._processor = _FakeQwen38Processor(emit_assistant_masks=True)
+
+    item = ds[0]
+    # Each of the 3 inline images is decoded once, not twice via top-level `images`.
+    assert len(open_calls) == 3
+
+    # Extract contiguous supervised spans (label_mask == False): only turns 0 and 2 remain.
+    sup = (~item.label_mask).tolist()
+    spans: list[tuple[int, int]] = []
+    start = None
+    for idx, flag in enumerate(sup):
+        if flag and start is None:
+            start = idx
+        elif not flag and start is not None:
+            spans.append((start, idx))
+            start = None
+    if start is not None:
+        spans.append((start, len(sup)))
+
+    assert len(spans) == 2
+    tok = _FakeTokenizer()
+    expected_turn0_len = len(tok.encode("approach")) + len(tok.encode("A0")) + 1
+    expected_turn2_len = len(tok.encode("recover")) + len(tok.encode("A2")) + 1
+    assert spans[0][1] - spans[0][0] == expected_turn0_len
+    assert spans[1][1] - spans[1][0] == expected_turn2_len
+
+    # Mismatched mask length fails loudly rather than silently misaligning turns.
+    with pytest.raises(ValueError, match="turn_supervision_mask length"):
+        _ = ds[1]
+
+
+def test_qwen3_8_4node_sft_config_composes_cleanly():
+    from hydra import compose, initialize_config_dir
+
+    cfg_dir = str((Path(__file__).resolve().parents[2] / "examples/sft/config"))
+    with initialize_config_dir(version_base="1.1", config_dir=cfg_dir):
+        cfg = compose(config_name="qwen3_8_27b_sft_vlm_4node")
+
+    assert cfg.cluster.num_nodes == 4
+    assert cfg.cluster.component_placement.actor == "all"
+    assert cfg.runner.max_epochs == 3
+    assert cfg.runner.max_steps == -1
+    assert cfg.data.dataset_name == "multimodal_sft"
+    assert cfg.data.max_seq_length == 16384
+    assert cfg.data.max_prompt_length == 16384
+    assert cfg.actor.model.model_type == "qwen3_8"
+    assert cfg.actor.use_fp32_head is True
+    assert cfg.actor.global_batch_size == 32
+    assert cfg.actor.micro_batch_size == 1
+    assert cfg.actor.optim.total_training_steps is None
+    assert cfg.actor.fsdp_config.activation_cpu_offload is True
+    assert cfg.actor.fsdp_config.strategy == "fsdp2"
