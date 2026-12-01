@@ -17,7 +17,7 @@ Overview
    .. grid-item-card:: Algorithm
       :text-align: center
 
-      GRPO · PPO · Async Multi-Turn RL
+      GRPO · PPO · SAO · Async Multi-Turn RL
 
    .. grid-item-card:: Tools
       :text-align: center
@@ -36,6 +36,7 @@ Overview
 .. _searchr1-retriever:
 .. _searchr1-glm:
 .. _searchr1-async:
+.. _searchr1-sao:
 
 Setup and Run
 -------------
@@ -209,13 +210,48 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain). To run with the session server, add ``session_server.enable=true`` (see :doc:`Session Server </rst_source/guides/session_server>`).
 
+      For shared GPUs, use the :ref:`Shared-GPU SAO recipe <searchr1-sao>`.
+
       .. dropdown:: Async metrics, resume, and limitations
 
          **Metrics:** watch ``rollout/buffer/inflight_groups``, ``rollout/buffer/size``, ``rollout/buffer/admission_wait_*`` (inflight limit vs buffer full), ``rollout/data_staleness/mean``, and ``rollout/buffer/dropped_groups``.
 
          **Resume:** checkpoints save the dataloader position to ``data/data.pt`` and skip prompts already issued before saving (192 on the default Qwen config: 128 in-flight/buffered + 64 prefetched).
 
-         **Limitations:** requires Megatron actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+         **Limitations of the two-node GLM recipe:** requires a Megatron actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+
+   .. tab-item:: 5. Shared-GPU SAO
+      :sync: searchr1-sao
+
+      Run SAO on one 8×A100-80G node with SGLang 0.5.12 or later. The actor,
+      critic, and rollout share the GPUs. The actor and critic use
+      TP = PP = CP = 1.
+
+      **1. Install and download**
+
+      Follow Install and Download in the **Qwen2.5-3B** tab. Start the
+      **Local Wiki Retriever** before launching training.
+
+      **2. Launch training**
+
+      Launch SAO from the repository root with the model, training data, and
+      retriever address.
+
+      .. code-block:: bash
+
+         bash examples/agent/searchr1/run_train.sh train_qwen2.5_sao \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr=localhost:8000
+
+      For each training batch, SAO updates the critic twice, uses the updated
+      critic to compute advantages, then updates the actor once. The actor
+      uses the log probabilities recorded during rollout. See the
+      `SAO paper <https://arxiv.org/abs/2607.07508>`__ for the algorithm.
+
+      The critic's learning rate warms up over 10 optimizer updates.
+      In TensorBoard, look for ``critic_update/<index>/critic/*``
+      to see each critic update.
 
 Visualization and Results
 -------------------------
@@ -252,6 +288,12 @@ Inspect reward and step-time curves with ``tensorboard --logdir ./logs``; see :d
      - **2024 tok/s**
      - **1.75× throughput**, staleness 1.3–1.4, reward 0.26–0.42, ``ratio_abs`` 0.053–0.063.
 
+   * - Qwen3-4B (PPO / SAO)
+     - 8×A100-80G
+     - —
+     - —
+     - SAO took 8.11 h and averaged 36.57% exact-match (EM) reward over the last 10 training steps. PPO took 11.11 h and averaged 31.06%.
+
 .. raw:: html
 
    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;">
@@ -260,6 +302,21 @@ Inspect reward and step-time curves with ``tensorboard --logdir ./logs``; see :d
      <div style="flex: 1 1 45%; text-align: center;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/search_r1/glm_searchr1_reward.png" style="width: 100%;"/><p><em>GLM-4.7-Flash trajectory reward (8×A100, 400 updates)</em></p></div>
      <div style="flex: 1 1 45%; text-align: center;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/search_r1/glm_searchr1_async_step_time.png" style="width: 100%;"/><p><em>GLM-4.7-Flash sync vs async step time (2×8 A100)</em></p></div>
    </div>
+
+Compare PPO and SAO
+~~~~~~~~~~~~~~~~~~~
+
+Both Qwen3-4B runs used full-parameter training with seed 1234 and completed
+150 training steps. They used BF16, a 16k context limit, up to 5 tool turns,
+and 1024 trajectories per step. The elapsed time includes checkpoint saves
+and excludes initialization.
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/search_r1/qwen3_4b_searchr1_ppo_sao_reward.png
+   :alt: Qwen3-4B training reward for synchronous PPO and shared-GPU SAO
+   :width: 100%
+
+   Training EM reward by step and elapsed time. Faint lines show individual
+   steps. Dark lines show the mean over the latest 10 steps.
 
 .. dropdown:: Additional training curves and async limit-tuning plots
 
