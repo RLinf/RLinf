@@ -4,6 +4,10 @@ This file tells coding agents how to build, test, and change RLinf so that the r
 
 RLinf is a distributed reinforcement learning framework for embodied and agentic AI. A run starts from one entry script that builds a Ray-backed `Cluster`, places the actor, rollout, env, reward, and agent components on hardware, launches each as a `Worker` group, and hands control to a runner that loops through rollout, reward, advantage, and update. Configuration is Hydra YAML. Training uses FSDP or Megatron; LLM rollout uses SGLang or vLLM. User-facing workflows such as installation, placement, multi-node setup, memory tuning, checkpoint resume, metrics, and evaluation are documented under `docs/source-en/rst_source/` (`start/`, `concepts/`, `guides/`, `extending/`, and `resources/faq.rst`).
 
+## Code lookups
+
+For any question about this codebase, call a Repowise tool first: `get_answer` for how, where, or why questions, `search_codebase` for an identifier, and `get_context` for callers or a file.
+
 ## Working with a human submitter
 
 - A human submits and answers for every change. Push, open or edit PRs and issues, and post review comments only when the user asks for that action and has seen the content.

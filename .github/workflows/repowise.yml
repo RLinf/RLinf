@@ -1,0 +1,131 @@
+name: Repowise
+
+# Uploads measured test coverage and runtime evidence to Repowise through the
+# workflow's OIDC token, so no secret is stored. Coverage feeds the pull request
+# check; evidence ranks the Performance tab on repowise.dev.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rlinf/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "requirements/**"
+      - ".github/workflows/repowise.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "rlinf/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "requirements/**"
+      - ".github/workflows/repowise.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    # Match the repository convention: a pull request opts into CI with the
+    # run-ci label. A push to main and a manual run always measure.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-ci')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets the uploads prove they come from this repository
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create environment and install dependencies
+        run: |
+          pip install uv
+          uv venv --python 3.11.14
+          source .venv/bin/activate
+          UV_TORCH_BACKEND=auto uv sync
+          UV_TORCH_BACKEND=cpu uv pip install gymnasium imageio opencv-python "torchvision==0.26.0"
+          uv pip install "transformers<=5.9.0"
+          uv pip install coverage
+
+      - name: Run pytest with coverage
+        timeout-minutes: 60
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests:$PYTHONPATH
+          # Avoid BLAS/OpenMP thread oversubscription across mp.spawn workers.
+          export OPENBLAS_NUM_THREADS=1
+          export OMP_NUM_THREADS=1
+          export MKL_NUM_THREADS=1
+          source .venv/bin/activate
+          no_ray_files=()
+          ray_files=()
+          for file in tests/unit_tests/test_*.py; do
+              if grep -qE '\bCluster\(|@pytest\.mark\.placement|\bray\.init\b' "$file"; then
+                  ray_files+=("$file")
+              else
+                  no_ray_files+=("$file")
+              fi
+          done
+          # Ray suites run one file per process so `ray stop` cleans up between
+          # them, matching the unit-tests-cpu job. Coverage appends across runs.
+          if [ ${#no_ray_files[@]} -gt 0 ]; then
+              coverage run --source=rlinf -m pytest --junitxml=junit.xml "${no_ray_files[@]}"
+          fi
+          for file in "${ray_files[@]}"; do
+              code=0
+              coverage run -a --source=rlinf -m pytest "$file" || code=$?
+              ray stop
+              [ $code -eq 0 ] || exit $code
+          done
+
+      - name: Write coverage report
+        if: always()
+        run: |
+          source .venv/bin/activate
+          coverage xml -o coverage.xml || echo "::warning::Repowise: no coverage data to write."
+
+      - name: Upload coverage to Repowise
+        if: always()
+        continue-on-error: true
+        env:
+          REPORTS: "coverage.xml"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          shopt -s globstar nullglob
+          files=()
+          for pattern in $REPORTS; do for f in $pattern; do [ -f "$f" ] && files+=(-F "report=@$f"); done; done
+          if [ ${#files[@]} -eq 0 ]; then echo "::warning::Repowise: no coverage report found at: $REPORTS"; exit 0; fi
+          auth=()
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=repowise" | jq -r '.value // empty' || true)
+            [ -n "$token" ] && auth=(-H "Authorization: Bearer $token")
+          fi
+          curl -sS --fail-with-body --max-time 60 "${auth[@]}" "${files[@]}" \
+            -F "repository=$GITHUB_REPOSITORY" -F "head_sha=$HEAD_SHA" -F "pr_number=$PR_NUMBER" \
+            -F "event=$GITHUB_EVENT_NAME" -F "run_url=$RUN_URL" -F "workspace=$GITHUB_WORKSPACE" \
+            https://api.repowise.dev/ci/coverage \
+            || echo "::warning::Repowise: coverage upload failed; see the message above."
+
+      - name: Upload runtime evidence to Repowise
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          EVIDENCE: "junit.xml"
+          WORKLOAD: "pytest unit tests"
+          CLASS: "unit_test"
+          VALUE_KIND: ""
+        run: |
+          shopt -s globstar nullglob
+          files=()
+          for pattern in $EVIDENCE; do for f in $pattern; do [ -f "$f" ] && files+=(-F "evidence=@$f"); done; done
+          if [ ${#files[@]} -eq 0 ]; then echo "::warning::Repowise: no evidence file found at: $EVIDENCE"; exit 0; fi
+          if [ -n "$VALUE_KIND" ]; then files+=(-F "value_kind=$VALUE_KIND"); fi
+          token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=repowise" | jq -r '.value // empty')
+          curl -sS --fail-with-body --max-time 120 -H "Authorization: Bearer $token" "${files[@]}" \
+            -F "repository=$GITHUB_REPOSITORY" -F "commit=$GITHUB_SHA" \
+            -F "workload=$WORKLOAD" -F "class=$CLASS" -F "environment=linux-ci" \
+            -F "checkout_root=$GITHUB_WORKSPACE" \
+            https://api.repowise.dev/ci/evidence \
+            || echo "::warning::Repowise: evidence upload failed; see the message above."
