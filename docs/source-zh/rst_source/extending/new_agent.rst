@@ -31,6 +31,7 @@
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/white_box_agent_flow_zh.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: AgentRunner 完整训练流程中的调用关系，突出 AgentLoopWorker 与 ToolWorker 的自定义接口和 Channel 交互
 
    AgentRunner 训练调用流程与需自定义的 AgentLoopWorker、ToolWorker 接口。

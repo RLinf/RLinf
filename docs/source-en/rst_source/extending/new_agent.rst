@@ -31,6 +31,7 @@ Overall Call Flow
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/white_box_agent_flow_en.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: AgentRunner full training call flow highlighting AgentLoopWorker and ToolWorker interfaces and channels
 
    AgentRunner call flow highlighting the custom AgentLoopWorker and ToolWorker interfaces.

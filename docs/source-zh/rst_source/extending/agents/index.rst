@@ -6,6 +6,7 @@ RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直�
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/agent_extension_overview_zh.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: 沿用 RLinf 三层架构展开新 Agent 接入层：左侧高亮白盒与黑盒两种自定义路径，其余控制面、数据面与训练层保持内置折叠
 
    自定义白盒与黑盒 Agent 在 RLinf 三层运行时中的接入位置。

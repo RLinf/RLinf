@@ -6,6 +6,7 @@ RLinf supports two ways to bring an agent into RL training—pick the path based
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/agent_extension_overview_en.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: Three-band RLinf architecture with the custom agent layer expanded into white-box and black-box paths while built-in buffer, session server, SGLang servers, and actor layers stay simplified
 
    Where custom white-box and black-box agent code plugs into RLinf's shared three-band runtime.

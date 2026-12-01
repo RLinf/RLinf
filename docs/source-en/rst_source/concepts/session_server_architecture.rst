@@ -13,6 +13,7 @@ In RLinf's built-in asynchronous setup, actor training and rollout generation ru
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_en.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: End-to-end session server training architecture showing control plane rollout buffer, rollout and data plane with agent loop, session server, router, SGLang servers, and actor training with weight sync
 
    Control-plane and data-plane flow for multi-turn training with the session server.
@@ -35,6 +36,7 @@ Each task group runs through four phases from session open to actor fetch or loc
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_lifecycle_en.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: Sequence of one multi-turn group through session open, repeated tool-calling turns with async payload writes, session close and metadata commit, and actor fetch or local drop
 
    Lifecycle of one multi-turn group from session open to on-demand actor fetch or local payload cleanup.

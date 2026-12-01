@@ -13,6 +13,7 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_zh.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: RLinf 统一 session server 训练架构：控制面 Rollout Buffer、rollout 采样与数据面，以及 Actor 训练与权重同步
 
    使用 session server 的控制面与数据面端到端训练架构。
@@ -35,6 +36,7 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_lifecycle_zh.svg
    :align: center
    :width: 100%
+   :class: no-dark-invert
    :alt: 单个多轮任务组从打开会话、多轮交互与异步写入、关闭上报到控制面过滤分流与按需拉取的生命周期
 
    单个多轮任务组从打开会话到按引用拉取训练或原地释放缓存的完整生命周期。
