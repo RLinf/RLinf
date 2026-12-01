@@ -15,25 +15,28 @@
 from collections.abc import Callable
 from typing import Any
 
-from rlinf.algorithms.prefix_off_policy.base import PrefixOffPolicyAlgorithm
+from rlinf.algorithms.rlt.learners.base import RLTAlgorithm
+from rlinf.algorithms.rlt.config import (
+    resolve_rlt_algorithm_name,
+)
 
 _ALGORITHM_BUILDERS: dict[
     str,
-    Callable[[Any], PrefixOffPolicyAlgorithm],
+    Callable[[Any], RLTAlgorithm],
 ] = {}
 
 
-def register_prefix_off_policy_algorithm(
+def register_rlt_algorithm(
     name: str,
-) -> Callable[[type[PrefixOffPolicyAlgorithm]], type[PrefixOffPolicyAlgorithm]]:
+) -> Callable[[type[RLTAlgorithm]], type[RLTAlgorithm]]:
     """Register an algorithm component by its config name."""
     normalized_name = str(name).strip().lower()
     if not normalized_name:
         raise ValueError("Prefix off-policy algorithm name must not be empty.")
 
     def decorator(
-        algorithm_cls: type[PrefixOffPolicyAlgorithm],
-    ) -> type[PrefixOffPolicyAlgorithm]:
+        algorithm_cls: type[RLTAlgorithm],
+    ) -> type[RLTAlgorithm]:
         if normalized_name in _ALGORITHM_BUILDERS:
             raise ValueError(
                 f"Prefix off-policy algorithm {normalized_name!r} is registered twice."
@@ -45,16 +48,14 @@ def register_prefix_off_policy_algorithm(
 
 
 def _load_builtin_algorithms() -> None:
-    from rlinf.algorithms.prefix_off_policy import ac as _ac  # noqa: F401
-    from rlinf.algorithms.prefix_off_policy import td3 as _td3  # noqa: F401
+    from rlinf.algorithms.rlt.learners import ac as _ac  # noqa: F401
+    from rlinf.algorithms.rlt.learners import td3 as _td3  # noqa: F401
 
 
-def build_prefix_off_policy_algorithm(cfg: Any) -> PrefixOffPolicyAlgorithm:
-    """Build the algorithm selected by ``algorithm.name``."""
+def build_rlt_algorithm(cfg: Any) -> RLTAlgorithm:
+    """Build the algorithm selected by ``algorithm.loss_type`` / ``algorithm.name``."""
     _load_builtin_algorithms()
-    name = str(cfg.algorithm.get("name", "")).strip().lower()
-    if not name:
-        raise ValueError("algorithm.name is required when loss_type=prefix_off_policy.")
+    name = resolve_rlt_algorithm_name(cfg)
     try:
         builder = _ALGORITHM_BUILDERS[name]
     except KeyError as exc:

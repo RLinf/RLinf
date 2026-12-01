@@ -47,6 +47,8 @@ def main(cfg) -> None:
     actor_placement = component_placement.get_strategy("actor")
     use_training_pipeline = bool(cfg.runner.get("use_training_pipeline", False))
 
+    from rlinf.algorithms.rlt.config import is_rlt_loss
+
     if cfg.algorithm.loss_type == "embodied_sac":
         if use_training_pipeline:
             raise ValueError(
@@ -55,33 +57,17 @@ def main(cfg) -> None:
         from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
 
         actor_worker_cls = EmbodiedSACFSDPPolicy
-    elif cfg.algorithm.loss_type == "rlt_ac":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for rlt_ac."
-            )
-        from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACFSDPPolicy
-
-        actor_worker_cls = RLTACFSDPPolicy
-    elif cfg.algorithm.loss_type == "rlt_td3":
-        if use_training_pipeline:
-            raise ValueError(
-                "runner.use_training_pipeline=True is not supported for rlt_td3."
-            )
-        from rlinf.workers.actor.fsdp_rlt_td3_policy_worker import RLTTD3FSDPPolicy
-
-        actor_worker_cls = RLTTD3FSDPPolicy
-    elif cfg.algorithm.loss_type == "prefix_off_policy":
+    elif is_rlt_loss(cfg.algorithm.loss_type):
         if use_training_pipeline:
             raise ValueError(
                 "runner.use_training_pipeline=True is not supported for "
-                "prefix_off_policy."
+                f"{cfg.algorithm.loss_type}."
             )
-        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyFSDPPolicy,
+        from rlinf.workers.actor.fsdp_rlt_policy_worker import (
+            RLTFSDPPolicy,
         )
 
-        actor_worker_cls = PrefixOffPolicyFSDPPolicy
+        actor_worker_cls = RLTFSDPPolicy
     elif cfg.algorithm.loss_type == "embodied_dagger":
         if use_training_pipeline:
             raise ValueError(

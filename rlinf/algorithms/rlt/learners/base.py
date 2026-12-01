@@ -18,11 +18,14 @@ from typing import Any, Literal, Protocol
 import torch
 import torch.nn.functional as F
 
-from rlinf.algorithms.prefix_off_policy.capabilities import (
-    PrefixAlgorithmRequirements,
+from rlinf.algorithms.rlt.learners.capabilities import (
+    RLTAlgorithmRequirements,
 )
-from rlinf.algorithms.prefix_off_policy.transition import (
-    use_simulator_transition_replay,
+from rlinf.algorithms.rlt.config import (
+    resolve_rlt_algorithm_name,
+)
+from rlinf.algorithms.rlt.data.transition import (
+    resolve_bootstrap_mask_source,
 )
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.mlp_policy.heads import (
@@ -34,7 +37,7 @@ ActorQAggregation = Literal["min", "q1", "mean"]
 ACTOR_Q_AGGREGATIONS: tuple[ActorQAggregation, ...] = ("min", "q1", "mean")
 
 
-class PrefixOffPolicyContext(Protocol):
+class RLTContext(Protocol):
     """Worker-owned state needed by a prefix off-policy algorithm."""
 
     cfg: Any
@@ -48,11 +51,12 @@ class PrefixOffPolicyContext(Protocol):
     ) -> float | torch.Tensor: ...
 
 
-class PrefixOffPolicyAlgorithm(ABC):
+class RLTAlgorithm(ABC):
     """Loss and target-action contract for Prefix off-policy algorithms."""
 
     def __init__(self, cfg: Any) -> None:
         self.cfg = cfg
+        self.algorithm_name = resolve_rlt_algorithm_name(cfg)
         actor_cfg = cfg.actor.model.actor_head
         critic_cfg = cfg.actor.model.critic_head
         self.actor_capabilities = get_prefix_actor_spec(actor_cfg.name).capabilities
@@ -65,7 +69,7 @@ class PrefixOffPolicyAlgorithm(ABC):
         requirements = self.requirements
         if self.actor_capabilities.distribution != requirements.actor_distribution:
             raise ValueError(
-                f"algorithm.name={self.cfg.algorithm.name!r} requires a "
+                f"algorithm.name={self.algorithm_name!r} requires a "
                 f"{requirements.actor_distribution} actor, but "
                 f"actor_head.name={self.cfg.actor.model.actor_head.name!r} is "
                 f"{self.actor_capabilities.distribution}."
@@ -75,12 +79,12 @@ class PrefixOffPolicyAlgorithm(ABC):
             and not self.actor_capabilities.supports_action_noise
         ):
             raise ValueError(
-                f"algorithm.name={self.cfg.algorithm.name!r} requires an actor "
+                f"algorithm.name={self.algorithm_name!r} requires an actor "
                 "that supports action noise."
             )
         if self.num_q_heads < requirements.min_q_heads:
             raise ValueError(
-                f"algorithm.name={self.cfg.algorithm.name!r} requires at least "
+                f"algorithm.name={self.algorithm_name!r} requires at least "
                 f"{requirements.min_q_heads} Q heads, got {self.num_q_heads}."
             )
         critic_agg_q = self.cfg.algorithm.get("agg_q", "min")
@@ -110,7 +114,7 @@ class PrefixOffPolicyAlgorithm(ABC):
         actor_agg_q = str(self.cfg.algorithm.get("actor_agg_q", default))
         if actor_agg_q not in allowed:
             raise ValueError(
-                f"algorithm.name={self.cfg.algorithm.name!r} expects "
+                f"algorithm.name={self.algorithm_name!r} expects "
                 f"algorithm.actor_agg_q in {allowed}, got {actor_agg_q!r}."
             )
         return actor_agg_q
@@ -309,13 +313,13 @@ class PrefixOffPolicyAlgorithm(ABC):
 
     @property
     @abstractmethod
-    def requirements(self) -> PrefixAlgorithmRequirements:
+    def requirements(self) -> RLTAlgorithmRequirements:
         """Return the policy-head capabilities required by this algorithm."""
 
     @abstractmethod
     def target_actions(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         next_obs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Produce the action used by the critic target."""
@@ -323,14 +327,14 @@ class PrefixOffPolicyAlgorithm(ABC):
     @abstractmethod
     def actor_loss(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         batch: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         """Return actor loss, entropy, and metrics for one replay batch."""
 
     def critic_loss(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         batch: dict[str, Any],
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Return chunk-discounted Bellman MSE and critic metrics.
@@ -349,9 +353,7 @@ class PrefixOffPolicyAlgorithm(ABC):
         next_obs = batch["next_obs"]
         actions = batch["actions"]
         rewards = batch["rewards"]
-        done_source = batch["terminations"]
-        if use_simulator_transition_replay(self.cfg):
-            done_source = batch["dones"]
+        done_source = batch[resolve_bootstrap_mask_source(self.cfg)]
         not_done = ~done_source.reshape(done_source.shape[0], -1).bool().any(
             dim=-1,
             keepdim=True,
@@ -409,7 +411,7 @@ class PrefixOffPolicyAlgorithm(ABC):
 
     def _actor_loss(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         batch: dict[str, Any],
         *,
         actor_agg_q: ActorQAggregation,

@@ -18,8 +18,10 @@ from typing import Any, Literal
 
 import torch
 
-from rlinf.algorithms.rlt.expert import predict_expert_actions
-from rlinf.algorithms.rlt.transition import use_simulator_transition_replay
+from rlinf.algorithms.rlt.data.transition import (
+    use_per_step_transition_replay,
+)
+from rlinf.algorithms.rlt.rollout.expert import predict_expert_actions
 
 
 @dataclass(kw_only=True)
@@ -68,32 +70,6 @@ def _flatten_action_chunk(actions: torch.Tensor) -> torch.Tensor:
     return actions.reshape(actions.shape[0], -1)
 
 
-def _normalize_rlt_switch_flags(
-    actions: torch.Tensor,
-    rlt_switch_flags: torch.Tensor | None,
-    *,
-    default: bool,
-) -> torch.Tensor:
-    if rlt_switch_flags is None:
-        rlt_switch_flags = torch.full(
-            (actions.shape[0], actions.shape[1]),
-            bool(default),
-            dtype=torch.bool,
-            device=actions.device,
-        )
-    else:
-        rlt_switch_flags = torch.as_tensor(
-            rlt_switch_flags, device=actions.device
-        ).bool()
-    if rlt_switch_flags.dim() == 1:
-        rlt_switch_flags = rlt_switch_flags[:, None]
-    if rlt_switch_flags.shape[1] > 1:
-        rlt_switch_flags = rlt_switch_flags[:, -1:]
-    if actions.shape[1] > 1:
-        rlt_switch_flags = rlt_switch_flags.expand(-1, actions.shape[1])
-    return rlt_switch_flags.reshape(actions.shape[0], actions.shape[1], 1)
-
-
 def _base_ref_actions(
     ref_chunk: torch.Tensor,
     *,
@@ -108,51 +84,71 @@ def _base_ref_actions(
 
 
 class RLTRoute(ABC):
+    def actor_routing_enabled(self, version: int) -> bool:
+        """Return whether a learned actor switch can take effect now."""
+        del version
+        return True
+
+    def expert_routing_enabled(
+        self,
+        version: int,
+        *,
+        mode: Literal["train", "eval"],
+        expert_model: Any | None,
+    ) -> bool:
+        """Return whether a learned expert request can take effect now."""
+        del version, mode, expert_model
+        return False
+
     @abstractmethod
     def route(self, ctx: RLTRouteContext) -> RLTRouteOutput:
         """Route student actions among actor, reference, and optional expert."""
 
 
-class RealworldRLTRoute(RLTRoute):
-    """Actor/ref routing for realworld RLT (keyboard or env switch flags)."""
+class UnifiedRLTRoute(RLTRoute):
+    """Unified actor/ref/expert routing for both simulation and real-world RLT.
 
-    def route(self, ctx: RLTRouteContext) -> RLTRouteOutput:
-        actions = ctx.student_actions
-        result = ctx.result
-        rlt_switch_flags = _normalize_rlt_switch_flags(
-            actions,
-            ctx.rlt_switch_flags,
-            default=ctx.default_actor_switch,
-        )
-        ref_actions = result["forward_inputs"]["ref_chunk"].to(
-            device=actions.device, dtype=actions.dtype
-        )
-        routed_actions = torch.where(
-            rlt_switch_flags,
-            actions,
-            ref_actions[:, : actions.shape[1], : actions.shape[2]],
-        ).contiguous()
-        result["forward_inputs"]["action"] = routed_actions.reshape(
-            routed_actions.shape[0], -1
-        ).contiguous()
-        result["forward_inputs"]["record_transition"] = rlt_switch_flags.reshape(
-            actions.shape[0], -1
-        )[:, :1].to(torch.bool)
-        result["forward_inputs"]["actor_switch"] = result["forward_inputs"][
-            "record_transition"
-        ]
-        return RLTRouteOutput(actions=routed_actions, result=result)
+    Applies identical warmup gating, critical-phase switching, optional expert
+    takeover, and transition recording semantics regardless of environment type:
+    - During warmup (``version < warmup_updates`` when schedule is enabled),
+      rollout executes base VLA ``ref_chunk`` even inside the critical phase,
+      while keeping ``record_transition`` active so the replay buffer is safely
+      pre-filled with competent VLA behavior (Algorithm 1, line 9 of RLT).
+    - Once online (``ready_for_online``), ``critical_phase`` routes control to
+      the trainable actor unless an expert/human intervention takes over.
+    """
 
-
-class SimulatorRLTRoute(RLTRoute):
-    """Actor/ref/expert routing for ManiSkill RLT with schedule warmup."""
-
-    def __init__(self, *, use_schedule: bool, warmup_updates: int):
+    def __init__(
+        self,
+        *,
+        use_schedule: bool,
+        warmup_updates: int,
+        default_critical_phase: bool = False,
+        record_only_critical_phase: bool = True,
+    ):
         self.use_schedule = use_schedule
         self.warmup_updates = warmup_updates
+        self.default_critical_phase = bool(default_critical_phase)
+        self.record_only_critical_phase = bool(record_only_critical_phase)
 
     def _ready_for_online(self, version: int) -> bool:
         return not self.use_schedule or int(version) >= self.warmup_updates
+
+    def actor_routing_enabled(self, version: int) -> bool:
+        return self._ready_for_online(version)
+
+    def expert_routing_enabled(
+        self,
+        version: int,
+        *,
+        mode: Literal["train", "eval"],
+        expert_model: Any | None,
+    ) -> bool:
+        return (
+            self._ready_for_online(version)
+            and mode == "train"
+            and expert_model is not None
+        )
 
     def route(self, ctx: RLTRouteContext) -> RLTRouteOutput:
         actions = ctx.student_actions
@@ -160,11 +156,12 @@ class SimulatorRLTRoute(RLTRoute):
         batch_size, chunk_len, action_dim = actions.shape
         ready_for_online = self._ready_for_online(ctx.version)
 
+        default_switch = self.default_critical_phase or ctx.default_actor_switch
         critical_phase = _last_info_bool(
             ctx.rlt_switch_flags,
             batch_size=batch_size,
             device=actions.device,
-            default=False,
+            default=default_switch,
         )
         actor_switch = critical_phase
         if self.use_schedule:
@@ -208,11 +205,6 @@ class SimulatorRLTRoute(RLTRoute):
         )
         forward_inputs = result["forward_inputs"]
         if expert_takeover.any():
-            if ctx.expert_model is None:
-                raise RuntimeError(
-                    "ManiSkill RLT expert takeover was requested, but expert_model "
-                    "is not configured."
-                )
             expert_actions = predict_expert_actions(
                 ctx.expert_model,
                 ctx.env_obs,
@@ -236,19 +228,37 @@ class SimulatorRLTRoute(RLTRoute):
             )
             forward_inputs["ref_chunk"] = ref_actions.reshape_as(ref_chunk)
 
+        record_transition = (
+            critical_phase
+            if self.record_only_critical_phase
+            else torch.ones((batch_size,), dtype=torch.bool, device=actions.device)
+        )
         forward_inputs["action"] = _flatten_action_chunk(routed_actions).detach()
-        forward_inputs["record_transition"] = critical_phase[:, None]
+        forward_inputs["record_transition"] = record_transition[:, None]
         forward_inputs["actor_switch"] = (actor_switch & ~expert_takeover)[:, None]
         forward_inputs["intervention_requested"] = requested_expert_takeover[:, None]
         result["intervene_flags"] = intervene_flags
         return RLTRouteOutput(actions=routed_actions, result=result)
 
 
+SimulatorRLTRoute = UnifiedRLTRoute
+
+
 def build_rlt_route(cfg: Any) -> RLTRoute:
-    if use_simulator_transition_replay(cfg):
-        schedule_cfg = cfg.algorithm.get("rlt_schedule", {}) or {}
-        return SimulatorRLTRoute(
-            use_schedule=bool(schedule_cfg.get("enable", False)),
-            warmup_updates=int(schedule_cfg.get("warmup_post_collect_updates", 0)),
+    algo_cfg = cfg.get("algorithm", {}) or {}
+    schedule_cfg = algo_cfg.get("rlt_schedule", {}) or {}
+    use_schedule = bool(schedule_cfg.get("enable", False))
+    warmup_updates = int(schedule_cfg.get("warmup_post_collect_updates", 0))
+    default_critical_phase = bool(algo_cfg.get("default_critical_phase", False))
+    record_only_critical_phase = bool(
+        algo_cfg.get(
+            "record_only_critical_phase",
+            use_per_step_transition_replay(cfg),
         )
-    return RealworldRLTRoute()
+    )
+    return UnifiedRLTRoute(
+        use_schedule=use_schedule,
+        warmup_updates=warmup_updates,
+        default_critical_phase=default_critical_phase,
+        record_only_critical_phase=record_only_critical_phase,
+    )

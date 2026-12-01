@@ -21,8 +21,8 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
-from rlinf.algorithms.rlt.rlt_steam_phase_head import SteamPhaseHead
-from rlinf.algorithms.rlt.routing_gate import (
+from rlinf.algorithms.rlt.gates.steam_phase_head import SteamPhaseHead
+from rlinf.algorithms.rlt.gates.base import (
     RLT_GATE_INFO_KEYS,
     RoutingDecision,
     register_routing_gate,
@@ -701,7 +701,7 @@ class SteamRoutingGate:
                 state.expert_latched | expert_enter_now
             ) & expert_low_progress
         # Preserve the critical-phase signal during learner warmup so those
-        # chunks enter replay. SimulatorPrefixRoute independently prevents actor
+        # chunks enter replay. SimulatorRLTRoute independently prevents actor
         # execution until the warmup updates are complete.
         route_flags = critical_phase_active
         route_expert_flags = (

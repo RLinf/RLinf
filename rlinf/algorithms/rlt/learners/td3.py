@@ -17,24 +17,24 @@ from typing import Any
 
 import torch
 
-from rlinf.algorithms.prefix_off_policy.base import (
-    PrefixOffPolicyAlgorithm,
-    PrefixOffPolicyContext,
+from rlinf.algorithms.rlt.learners.base import (
+    RLTAlgorithm,
+    RLTContext,
 )
-from rlinf.algorithms.prefix_off_policy.capabilities import (
-    PrefixAlgorithmRequirements,
+from rlinf.algorithms.rlt.learners.capabilities import (
+    RLTAlgorithmRequirements,
 )
-from rlinf.algorithms.prefix_off_policy.registry import (
-    register_prefix_off_policy_algorithm,
+from rlinf.algorithms.rlt.learners.registry import (
+    register_rlt_algorithm,
 )
 from rlinf.models.embodiment.base_policy import ForwardType
 
 
-@register_prefix_off_policy_algorithm("td3")
-class PrefixTD3Algorithm(PrefixOffPolicyAlgorithm):
+@register_rlt_algorithm("td3")
+class RLTTD3Algorithm(RLTAlgorithm):
     """RLT fixed-variance policy learning with TD3 critics and delayed updates."""
 
-    requirements = PrefixAlgorithmRequirements(
+    requirements = RLTAlgorithmRequirements(
         actor_distribution="deterministic",
         requires_action_noise=True,
         delayed_policy_updates=True,
@@ -81,7 +81,7 @@ class PrefixTD3Algorithm(PrefixOffPolicyAlgorithm):
 
     def actor_loss(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         batch: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         """Return the actor objective using shared BC and weight schedules."""
@@ -99,7 +99,7 @@ class PrefixTD3Algorithm(PrefixOffPolicyAlgorithm):
 
     def target_actions(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         next_obs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Return target-actor actions with clipped target policy smoothing."""
@@ -113,5 +113,11 @@ class PrefixTD3Algorithm(PrefixOffPolicyAlgorithm):
             noise = (torch.randn_like(actions) * self.target_policy_noise).clamp(
                 -self.target_noise_clip, self.target_noise_clip
             )
-            actions = (actions + noise).clamp(-1.0, 1.0)
+            actor_head = getattr(context.target_model, "actor_head", None)
+            if actor_head is None and hasattr(context.target_model, "module"):
+                actor_head = getattr(context.target_model.module, "actor_head", None)
+            if actor_head is not None and hasattr(actor_head, "bound_actions"):
+                actions = actor_head.bound_actions(actions + noise)
+            else:
+                actions = (actions + noise).clamp(-1.0, 1.0)
         return actions

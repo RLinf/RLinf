@@ -17,11 +17,17 @@ from typing import Any
 
 import torch
 
-from rlinf.algorithms.prefix_off_policy.transition import (
-    use_simulator_transition_replay,
+from rlinf.algorithms.rlt.data.subsampling import (
+    expand_env_subsampled_transitions,
+)
+from rlinf.algorithms.rlt.data.transition import (
+    RLT_SUBSTEP_PREFIX,
+    resolve_chunk_subsample_stride,
+    use_per_step_transition_replay,
 )
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.envs.layout import EnvLayout
+from rlinf.models.embodiment.prefix_features import PREFIX_OBS_KEYS
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import (
     collect_trajectory_replay_metrics,
@@ -37,7 +43,7 @@ class ReplayIngestResult:
     completed_episodes: int
 
 
-class PrefixReplayService:
+class RLTReplayService:
     """Convert Prefix rollout trajectories into learner replay entries."""
 
     def __init__(self, cfg: Any, *, trace_writer: Any | None = None) -> None:
@@ -83,7 +89,7 @@ class PrefixReplayService:
         collect_trajectory_replay_metrics(
             trajectories, reducer=self._accumulate_metric_totals
         )
-        if use_simulator_transition_replay(self.cfg):
+        if use_per_step_transition_replay(self.cfg):
             replay_trajectories: list[Trajectory] = []
             completed_episodes = 0
             for trajectory in trajectories:
@@ -140,7 +146,7 @@ class PrefixReplayService:
         ):
             if totals[denominator] > 0:
                 metrics[f"replay/{name}"] = totals[numerator] / totals[denominator]
-        if use_simulator_transition_replay(self.cfg):
+        if use_per_step_transition_replay(self.cfg):
             metrics["replay/transition_count"] = totals["transition_count"]
         return metrics
 
@@ -225,11 +231,15 @@ class PrefixReplayService:
         self,
         tensor_dict: dict[str, object],
         index: int,
+        *,
+        exclude_prefixes: tuple[str, ...] = (),
     ) -> dict[str, torch.Tensor]:
         return {
             key: self._row_tensor(value, index)
             for key, value in tensor_dict.items()
-            if isinstance(value, torch.Tensor) and index < value.shape[0]
+            if isinstance(value, torch.Tensor)
+            and index < value.shape[0]
+            and not any(key.startswith(prefix) for prefix in exclude_prefixes)
         }
 
     def _prefix_obs_from_flat_dict(
@@ -296,6 +306,29 @@ class PrefixReplayService:
         env_cfg = EnvLayout.env_cfgs(self.cfg.env.train, "env.train")[env_path]
         auto_reset = bool(env_cfg.get("auto_reset", False))
 
+        chunk_len = int(rewards.shape[-1]) if rewards.dim() >= 2 else 1
+        subsample_stride = resolve_chunk_subsample_stride(
+            self.cfg, chunk_len=chunk_len
+        )
+        forward_inputs_flat = flat.get("forward_inputs")
+        has_substeps = (
+            subsample_stride is not None
+            and isinstance(forward_inputs_flat, dict)
+            and all(
+                f"{RLT_SUBSTEP_PREFIX}{key}" in forward_inputs_flat
+                for key in PREFIX_OBS_KEYS
+            )
+        )
+        if has_substeps:
+            assert subsample_stride is not None
+            return self._subsampled_replay_trajectories(
+                trajectory=trajectory,
+                flat=flat,
+                stride=subsample_stride,
+                chunk_len=chunk_len,
+                auto_reset=auto_reset,
+            )
+
         for env_index in range(batch_size):
             for step_index in range(trajectory_length):
                 index = step_index * batch_size + env_index
@@ -320,7 +353,9 @@ class PrefixReplayService:
                 forward_inputs = flat.get("forward_inputs")
                 if isinstance(forward_inputs, dict):
                     transition.forward_inputs = self._row_tensor_dict(
-                        forward_inputs, index
+                        forward_inputs,
+                        index,
+                        exclude_prefixes=(RLT_SUBSTEP_PREFIX,),
                     )
 
                 curr_obs = self._prefix_obs_from_flat_dict(flat, "curr_obs", index)
@@ -331,43 +366,23 @@ class PrefixReplayService:
                     )
                 transition.curr_obs = curr_obs
 
-                done_index = min(
-                    step_index + 1,
-                    int(trajectory.dones.shape[0]) - 1
-                    if isinstance(trajectory.dones, torch.Tensor)
-                    else trajectory_length - 1,
-                )
-                for done_field in ("dones", "terminations", "truncations"):
-                    done_value = getattr(trajectory, done_field, None)
-                    if (
-                        isinstance(done_value, torch.Tensor)
-                        and done_index < done_value.shape[0]
-                        and env_index < done_value.shape[1]
-                    ):
-                        setattr(
-                            transition,
-                            done_field,
-                            self._step_env_tensor(
-                                done_value,
-                                done_index,
-                                env_index,
-                            ),
-                        )
-
+                # ``_flatten_trajectory`` already strips the initial done slot
+                # for every rollout epoch, so ``transition.dones/terminations/
+                # truncations`` from ``flat`` are action-aligned for any
+                # ``rollout_epoch >= 1``.
                 is_done = bool(
                     isinstance(transition.dones, torch.Tensor)
                     and transition.dones.reshape(-1).to(torch.bool).any()
                 )
-                next_obs = (
-                    curr_obs
-                    if is_done
-                    else self._prefix_obs_from_flat_dict(flat, "next_obs", index)
-                )
+                next_obs = self._prefix_obs_from_flat_dict(flat, "next_obs", index)
                 if next_obs is None:
-                    raise ValueError(
-                        "Prefix transition replay requires next_obs for non-terminal "
-                        f"transitions, got row index {index}."
-                    )
+                    if is_done:
+                        next_obs = curr_obs
+                    else:
+                        raise ValueError(
+                            "Prefix transition replay requires next_obs for "
+                            f"non-terminal transitions, got row index {index}."
+                        )
                 transition.next_obs = next_obs
 
                 replay_trajectories.append(transition)
@@ -376,6 +391,96 @@ class PrefixReplayService:
                     if not auto_reset:
                         break
 
+        return replay_trajectories, completed_episodes
+
+    def _subsampled_replay_trajectories(
+        self,
+        *,
+        trajectory: Trajectory,
+        flat: dict[str, Any],
+        stride: int,
+        chunk_len: int,
+        auto_reset: bool,
+    ) -> tuple[list[Trajectory], int]:
+        actions_flat = flat["actions"]
+        rewards_flat = flat["rewards"].reshape(-1, chunk_len)
+        dones_flat = flat.get("dones")
+        terms_flat = flat.get("terminations")
+        truncs_flat = flat.get("truncations")
+        intv_flat = flat.get("intervene_flags")
+        curr_obs_flat = flat["curr_obs"]
+        next_obs_flat = flat["next_obs"]
+        forward_inputs_flat = flat["forward_inputs"]
+
+        trajectory_length = int(trajectory.actions.shape[0])
+        batch_size = int(trajectory.actions.shape[1])
+        action_dim = int(actions_flat.reshape(actions_flat.shape[0], chunk_len, -1).shape[-1])
+        actions_3d = actions_flat.reshape(-1, chunk_len, action_dim)
+
+        def _done_like(tensor: torch.Tensor | None) -> torch.Tensor:
+            if isinstance(tensor, torch.Tensor):
+                return tensor.reshape(-1, chunk_len).to(torch.bool)
+            return torch.zeros_like(rewards_flat, dtype=torch.bool)
+
+        dones_2d = _done_like(dones_flat)
+        terms_2d = _done_like(terms_flat)
+        truncs_2d = _done_like(truncs_flat)
+        intv_2d = (
+            intv_flat.reshape(-1, chunk_len, action_dim).to(torch.bool).any(dim=-1)
+            if isinstance(intv_flat, torch.Tensor)
+            else None
+        )
+
+        replay_trajectories: list[Trajectory] = []
+        completed_episodes = 0
+        for env_index in range(batch_size):
+            indices = [
+                step_index * batch_size + env_index
+                for step_index in range(trajectory_length)
+                if step_index * batch_size + env_index < actions_3d.shape[0]
+            ]
+            if not indices:
+                continue
+            idx_tensor = torch.tensor(indices, dtype=torch.long)
+            curr_seq = [
+                {key: curr_obs_flat[key][idx] for key in PREFIX_OBS_KEYS}
+                for idx in indices
+            ]
+            next_seq = [
+                {key: next_obs_flat[key][idx] for key in PREFIX_OBS_KEYS}
+                for idx in indices
+            ]
+            substep_seq = [
+                {
+                    key: forward_inputs_flat[f"{RLT_SUBSTEP_PREFIX}{key}"][idx]
+                    for key in PREFIX_OBS_KEYS
+                }
+                for idx in indices
+            ]
+            record_flags = [
+                self._flat_record_transition(flat, idx) for idx in indices
+            ]
+            env_transitions, env_completed = expand_env_subsampled_transitions(
+                curr_obs_seq=curr_seq,
+                next_obs_seq=next_seq,
+                substep_obs_seq=substep_seq,
+                actions_seq=actions_3d[idx_tensor],
+                rewards_seq=rewards_flat[idx_tensor],
+                terminations_seq=terms_2d[idx_tensor],
+                truncations_seq=truncs_2d[idx_tensor],
+                dones_seq=dones_2d[idx_tensor],
+                intervene_flags_seq=(
+                    intv_2d[idx_tensor] if intv_2d is not None else None
+                ),
+                record_flags=record_flags,
+                stride=stride,
+                chunk_len=chunk_len,
+                auto_reset=auto_reset,
+                model_weights_id=trajectory.model_weights_id,
+                env_name=trajectory.env_name,
+            )
+            replay_trajectories.extend(env_transitions)
+            completed_episodes += env_completed
         return replay_trajectories, completed_episodes
 
     def _record_transition_metrics(self, trajectories: list[Trajectory]) -> None:

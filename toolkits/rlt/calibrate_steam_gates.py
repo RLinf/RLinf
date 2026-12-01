@@ -35,7 +35,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from rlinf.algorithms.rlt.rlt_steam_phase_head import (
+from rlinf.algorithms.rlt.gates.steam_phase_head import (
     RLT_PHASE_FEATURE_KEY,
     SteamPhaseHead,
 )

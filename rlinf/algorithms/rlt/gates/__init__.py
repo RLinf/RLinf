@@ -12,15 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
-from typing import Literal
+"""Critical-phase routing gates and STEAM calibration utilities."""
 
+from rlinf.algorithms.rlt.gates.base import (
+    RoutingDecision,
+    RoutingGate,
+    build_routing_gate,
+    register_routing_gate,
+)
+from rlinf.algorithms.rlt.gates.steam_phase_head import (
+    RLT_PHASE_FEATURE_KEY,
+    SteamPhaseHead,
+)
+from rlinf.algorithms.rlt.gates.steam_trace import RLTGateTraceWriter
 
-@dataclass(frozen=True)
-class PrefixAlgorithmRequirements:
-    """Head capabilities and update constraints required by an algorithm."""
-
-    actor_distribution: Literal["stochastic", "deterministic"]
-    min_q_heads: int = 2
-    requires_action_noise: bool = False
-    delayed_policy_updates: bool = False
+__all__ = [
+    "RLTGateTraceWriter",
+    "RLT_PHASE_FEATURE_KEY",
+    "RoutingDecision",
+    "RoutingGate",
+    "SteamPhaseHead",
+    "build_routing_gate",
+    "register_routing_gate",
+]

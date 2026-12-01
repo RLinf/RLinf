@@ -55,7 +55,7 @@ Compatibility and Constraints
    * - Feature / setting
      - Compatibility with training pipeline mode
    * - Algorithm and loss
-     - ``algorithm.adv_type`` must be ``gae`` and ``algorithm.recompute_logprobs`` must be ``False``. Only PPO and GRPO-style embodied FSDP actor losses are supported; ``embodied_sac``, ``rlt_ac``, ``rlt_td3``, ``embodied_dagger``, ``embodied_nft``, ``embodied_refl``, and ``embodied_art`` are unsupported.
+     - ``algorithm.adv_type`` must be ``gae`` and ``algorithm.recompute_logprobs`` must be ``False``. Only PPO and GRPO-style embodied FSDP actor losses are supported; ``embodied_sac``, ``rlt_*`` / ``flex_rlt_*`` / ``prefix_off_policy``, ``embodied_dagger``, ``embodied_nft``, ``embodied_refl``, and ``embodied_art`` are unsupported.
    * - Model constraints
      - Some policies (such as ``molmoact2`` and Psi0 SIMPLE) require ``rollout.pipeline_stage_num: 1``.
    * - :doc:`Heterogeneous envs <hetero_envs>`

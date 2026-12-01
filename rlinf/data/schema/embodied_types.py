@@ -526,6 +526,12 @@ class EnvPart:
     requires_inference: bool = False
     # RLT features for the next state (z_rl, proprio, ref_chunk); leaves [B, ...].
     next_rlt_obs: dict[str, Any] | None = None
+    # Optional stride-sampled intermediate raw observations within this chunk
+    # (list of length K, each an obs dict with leaves [B, ...]). Populated only
+    # when algorithm.chunk_subsample_stride is enabled; cleared before Actor.
+    intermediate_obs: list[dict[str, Any]] | None = None
+    # Optional extracted prefix features for intermediate substeps; leaves [B, K, ...].
+    intermediate_rlt_obs: dict[str, Any] | None = None
     # Value used for truncation bootstrap, float [B, 1], derived from final values.
     bootstrap_values: torch.Tensor | None = None
     # Full terminal value output, usually float [B, 1], appended at epoch end.
@@ -539,6 +545,14 @@ class EnvPart:
             self.next_obs = put_tensor_device(self.next_obs, "cpu")
         if self.next_rlt_obs is not None:
             self.next_rlt_obs = put_tensor_device(self.next_rlt_obs, "cpu")
+        if self.intermediate_obs is not None:
+            self.intermediate_obs = [
+                put_tensor_device(obs, "cpu") for obs in self.intermediate_obs
+            ]
+        if self.intermediate_rlt_obs is not None:
+            self.intermediate_rlt_obs = put_tensor_device(
+                self.intermediate_rlt_obs, "cpu"
+            )
         if self.bootstrap_values is not None:
             self.bootstrap_values = self.bootstrap_values.cpu().contiguous()
         if self.final_prev_values is not None:
@@ -549,6 +563,7 @@ class EnvPart:
         *,
         next_obs: dict[str, Any] | None,
         next_rlt_obs: dict[str, Any] | None,
+        intermediate_rlt_obs: dict[str, Any] | None = None,
         final_prev_values: torch.Tensor | None = None,
     ) -> "EnvPart":
         """Return the Actor-ready part after resolving rollout-owned fields."""
@@ -562,6 +577,8 @@ class EnvPart:
             requires_inference=False,
             next_obs=next_obs,
             next_rlt_obs=next_rlt_obs,
+            intermediate_obs=None,
+            intermediate_rlt_obs=intermediate_rlt_obs,
             bootstrap_values=(
                 final_prev_values[:, :1] if final_prev_values is not None else None
             ),
@@ -575,6 +592,19 @@ class EnvPart:
         transitions = self.transition.split(split_sizes)
         next_observations = split_batch_value(self.next_obs, split_sizes)
         next_rlt_observations = split_batch_value(self.next_rlt_obs, split_sizes)
+        if self.intermediate_obs is not None:
+            per_substep_shards = [
+                split_batch_value(obs, split_sizes) for obs in self.intermediate_obs
+            ]
+            intermediate_observations = [
+                [per_substep_shards[k][index] for k in range(len(self.intermediate_obs))]
+                for index in range(len(split_sizes))
+            ]
+        else:
+            intermediate_observations = [None] * len(split_sizes)
+        intermediate_rlt_observations = split_batch_value(
+            self.intermediate_rlt_obs, split_sizes
+        )
         bootstrap_values = split_batch_value(self.bootstrap_values, split_sizes)
         final_prev_values = split_batch_value(self.final_prev_values, split_sizes)
         initial_transitions = (
@@ -589,6 +619,8 @@ class EnvPart:
                 next_obs=next_observations[index],
                 requires_inference=self.requires_inference,
                 next_rlt_obs=next_rlt_observations[index],
+                intermediate_obs=intermediate_observations[index],
+                intermediate_rlt_obs=intermediate_rlt_observations[index],
                 bootstrap_values=bootstrap_values[index],
                 final_prev_values=final_prev_values[index],
                 initial_transition=initial_transitions[index],
@@ -614,6 +646,20 @@ class EnvPart:
         has_initial = [transition is not None for transition in initial_transitions]
         if any(has_initial) and not all(has_initial):
             raise ValueError(f"Incomplete initial-state fragments for {source.key}.")
+        has_intermediate_obs = [
+            fragment.intermediate_obs is not None for fragment in fragments
+        ]
+        if any(has_intermediate_obs) and not all(has_intermediate_obs):
+            raise ValueError(f"Incomplete intermediate_obs fragments for {source.key}.")
+        merged_intermediate_obs = None
+        if all(has_intermediate_obs):
+            num_substeps = len(fragments[0].intermediate_obs)  # type: ignore[arg-type]
+            merged_intermediate_obs = [
+                merge_batch_values(
+                    [fragment.intermediate_obs[k] for fragment in fragments]  # type: ignore[index]
+                )
+                for k in range(num_substeps)
+            ]
         return cls(
             sources=full_sources,
             transition=EnvTransition.merge(
@@ -623,6 +669,10 @@ class EnvPart:
             requires_inference=fragments[0].requires_inference,
             next_rlt_obs=merge_batch_values(
                 [fragment.next_rlt_obs for fragment in fragments]
+            ),
+            intermediate_obs=merged_intermediate_obs,
+            intermediate_rlt_obs=merge_batch_values(
+                [fragment.intermediate_rlt_obs for fragment in fragments]
             ),
             bootstrap_values=merge_batch_values(
                 [fragment.bootstrap_values for fragment in fragments]
@@ -744,7 +794,7 @@ class TrajectoryStep:
         rewards: torch.Tensor | None,
         collect_prev_infos: bool,
         collect_transitions: bool,
-        enable_prefix: bool,
+        enable_rlt: bool,
         include_final_value: bool,
     ) -> "TrajectoryStep":
         """Resolve one joined policy/env pair into self-contained step data.
@@ -806,7 +856,7 @@ class TrajectoryStep:
             policy,
             env,
             collect_transitions=collect_transitions,
-            enable_prefix=enable_prefix,
+            enable_rlt=enable_rlt,
         )
         return step
 
@@ -859,24 +909,30 @@ class TrajectoryStep:
         env: EnvPart,
         *,
         collect_transitions: bool,
-        enable_prefix: bool,
+        enable_rlt: bool,
     ) -> None:
         """Extract the transition representation required by the algorithm."""
-        if enable_prefix:
-            from rlinf.algorithms.prefix_off_policy.transition import (
-                apply_prefix_interventions,
+        if enable_rlt:
+            from rlinf.algorithms.rlt.data.transition import (
+                RLT_SUBSTEP_PREFIX,
+                apply_rlt_interventions,
                 extract_prefix_obs_from_forward_inputs,
             )
 
             if env.next_rlt_obs is None:
                 raise ValueError("RLT transitions require next-state features.")
             current_obs = extract_prefix_obs_from_forward_inputs(self.forward_inputs)
-            apply_prefix_interventions(
+            apply_rlt_interventions(
                 current_obs,
                 env.transition.intervene_actions,
                 env.transition.intervene_flags,
             )
             next_obs = env.next_rlt_obs
+            if env.intermediate_rlt_obs is not None:
+                for key, value in env.intermediate_rlt_obs.items():
+                    self.forward_inputs[f"{RLT_SUBSTEP_PREFIX}{key}"] = (
+                        put_tensor_device(value, "cpu")
+                    )
         elif collect_transitions:
             if env.next_obs is None:
                 raise ValueError("Raw transitions require a next observation.")

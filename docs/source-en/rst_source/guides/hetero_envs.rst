@@ -148,4 +148,4 @@ Supported Scope
 - Rollout backend: ``rollout.rollout_backend: huggingface``.
 - Per-env ``unnorm_key``: OpenVLA-OFT only.
 - NFT: requires ``policy_obs`` and ``algorithm.env_weighting: sample``, without per-env ``loss_weight``.
-- Single-env only features: ``runner.use_training_pipeline``, online LeRobot collection for DAgger, DiffusionART, ``reward.use_reward_model``, ``smooth_intervene``, and ``runner.rtc``. RLT simulator replay requires all train environments to be ``maniskill_rlt``.
+- Single-env only features: ``runner.use_training_pipeline``, online LeRobot collection for DAgger, DiffusionART, ``reward.use_reward_model``, ``smooth_intervene``, and ``runner.rtc``. RLT per-step transition replay applies uniformly to both ``maniskill_rlt`` and real-world policy-switch environments when enabled.

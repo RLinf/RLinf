@@ -96,15 +96,26 @@ class OpenPiPrefixMixin:
         )["actions"]
 
         raw_proprio = self._select_configured_state(env_obs["states"])
-        if "maniskill" in self.config_name.lower():
+        proprio_source = getattr(self.rlt_cfg, "proprio_source", "normalized")
+        if proprio_source == "normalized":
             state_dim = (
                 raw_proprio.shape[-1]
                 if hasattr(raw_proprio, "shape")
                 else np.asarray(raw_proprio).shape[-1]
             )
+            if observation.state.shape[-1] < state_dim:
+                raise ValueError(
+                    f"OpenPI normalized state width {observation.state.shape[-1]} "
+                    f"is smaller than selected proprio width {state_dim}."
+                )
             proprio = observation.state[..., :state_dim]
-        else:
+        elif proprio_source == "raw":
             proprio = raw_proprio
+        else:
+            raise ValueError(
+                f"Unsupported prefix.proprio_source={proprio_source!r}; "
+                "expected 'normalized' or 'raw'."
+            )
         if not torch.is_tensor(proprio):
             proprio = torch.as_tensor(proprio)
 

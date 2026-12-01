@@ -1443,7 +1443,7 @@ def test_off_policy_targets_discount_each_sample_with_its_envs_gamma():
 
 
 def test_off_policy_bf16_gamma_exponentiates_in_fp32_before_casting():
-    from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACLossMixin
+    from rlinf.algorithms.rlt.learners.base import RLTAlgorithm
 
     actor = _embodied_actor(
         OmegaConf.create({"envs": {"a": _embodied_env(2), "b": _embodied_env(2)}})
@@ -1463,10 +1463,10 @@ def test_off_policy_bf16_gamma_exponentiates_in_fp32_before_casting():
     assert discount[0].item() == pytest.approx(expected_a.item())
     assert discount[0].item() < 1.0
 
-    rlt = object.__new__(RLTACLossMixin)
-    rlt.torch_dtype = torch.bfloat16
     rewards = torch.ones((2, 8), dtype=torch.bfloat16)
-    discounted = rlt._discounted_chunk_rewards(rewards, gamma)
+    discounted = RLTAlgorithm._discounted_chunk_rewards(
+        rewards, torch.bfloat16, gamma
+    )
     expected_r0 = sum(0.999**k for k in range(8))
     assert discounted.dtype == torch.bfloat16
     assert abs(discounted[0].item() - expected_r0) < 0.05
@@ -2118,19 +2118,19 @@ def _prefix_async_uneven_replay(rank, rendezvous):
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
-    from rlinf.algorithms.prefix_off_policy.schedule import PrefixUpdateSchedule
+    from rlinf.algorithms.rlt.data.replay import RLTReplayService
+    from rlinf.algorithms.rlt.data.schedule import RLTUpdateSchedule
     from rlinf.data.schema.embodied_types import Trajectory
     from rlinf.data.storage.replay import TrajectoryReplayBuffer
-    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-        AsyncPrefixOffPolicyFSDPPolicy,
+    from rlinf.workers.actor.fsdp_rlt_policy_worker import (
+        AsyncRLTFSDPPolicy,
     )
 
     cfg = OmegaConf.create({"algorithm": {}, "env": {"train": {}}})
-    worker = object.__new__(AsyncPrefixOffPolicyFSDPPolicy)
-    worker.replay_service = PrefixReplayService(cfg)
+    worker = object.__new__(AsyncRLTFSDPPolicy)
+    worker.replay_service = RLTReplayService(cfg)
     worker.replay_service.bind_buffers(TrajectoryReplayBuffer(), None)
-    worker.update_schedule = PrefixUpdateSchedule(cfg)
+    worker.update_schedule = RLTUpdateSchedule(cfg)
     worker._recv_queue = queue.Queue()
     dist.init_process_group(
         "gloo",

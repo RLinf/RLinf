@@ -38,6 +38,7 @@ class OpenPiPytorchRLTConfig:
     rlt_use_mask: bool = False
     prefix_image_only: bool = True
     prefix_pool: str | None = None
+    proprio_source: str = "normalized"
 
 
 # Former OpenPI-level pooling fields and the ``prefix`` field replacing each.
@@ -79,6 +80,15 @@ def build_rlt_config(model_cfg: Any, *, parent_cfg: Any) -> OpenPiPytorchRLTConf
     image_only = OmegaConf.select(
         parent_cfg, "prefix.image_only", default=legacy_image_only
     )
+    raw_proprio_source = OmegaConf.select(
+        parent_cfg, "prefix.proprio_source", default="normalized"
+    )
+    proprio_source = str(raw_proprio_source).strip().lower()
+    if proprio_source not in ("normalized", "raw"):
+        raise ValueError(
+            "prefix.proprio_source must be 'normalized' or 'raw', "
+            f"got {raw_proprio_source!r}."
+        )
 
     return OpenPiPytorchRLTConfig(
         use_rlt=use_rlt,
@@ -97,4 +107,5 @@ def build_rlt_config(model_cfg: Any, *, parent_cfg: Any) -> OpenPiPytorchRLTConf
             use_rlt=use_rlt,
             prefix_pool=str(prefix_pool) if prefix_pool is not None else None,
         ),
+        proprio_source=proprio_source,
     )

@@ -148,4 +148,4 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
 - Rollout 后端： ``rollout.rollout_backend: huggingface`` 。
 - 分环境 ``unnorm_key`` ：仅支持 OpenVLA-OFT。
 - NFT：需配置 ``policy_obs`` 与 ``algorithm.env_weighting: sample`` ，不支持分环境 ``loss_weight`` 。
-- 目前仅支持单环境的特性： ``runner.use_training_pipeline`` 、DAgger 在线 LeRobot 采集、DiffusionART、 ``reward.use_reward_model`` 、 ``smooth_intervene`` 、 ``runner.rtc`` ；RLT 仿真 replay 要求全部训练环境为 ``maniskill_rlt`` 。
+- 目前仅支持单环境的特性： ``runner.use_training_pipeline`` 、DAgger 在线 LeRobot 采集、DiffusionART、 ``reward.use_reward_model`` 、 ``smooth_intervene`` 、 ``runner.rtc`` ；RLT 逐 transition replay 统一支持 ``maniskill_rlt`` 与真机 policy-switch 环境。

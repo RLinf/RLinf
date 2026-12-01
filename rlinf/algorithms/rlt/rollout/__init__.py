@@ -12,22 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.algorithms.prefix_off_policy.base import (
-    PrefixOffPolicyAlgorithm,
-    PrefixOffPolicyContext,
+"""RLT rollout runtime, actor/reference/expert routing, and expert inference."""
+
+from rlinf.algorithms.rlt.rollout.expert import predict_expert_actions
+from rlinf.algorithms.rlt.rollout.route import (
+    RLTRoute,
+    RLTRouteContext,
+    RLTRouteOutput,
+    UnifiedRLTRoute,
+    build_rlt_route,
 )
-from rlinf.algorithms.prefix_off_policy.capabilities import (
-    PrefixAlgorithmRequirements,
-)
-from rlinf.algorithms.prefix_off_policy.registry import (
-    build_prefix_off_policy_algorithm,
-    register_prefix_off_policy_algorithm,
-)
+from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
 
 __all__ = [
-    "PrefixOffPolicyAlgorithm",
-    "PrefixOffPolicyContext",
-    "PrefixAlgorithmRequirements",
-    "build_prefix_off_policy_algorithm",
-    "register_prefix_off_policy_algorithm",
+    "RLTRolloutRuntime",
+    "RLTRoute",
+    "RLTRouteContext",
+    "RLTRouteOutput",
+    "UnifiedRLTRoute",
+    "build_rlt_route",
+    "predict_expert_actions",
 ]

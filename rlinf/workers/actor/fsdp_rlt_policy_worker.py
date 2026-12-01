@@ -17,12 +17,12 @@ from typing import Any
 
 import torch
 
-from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
-from rlinf.algorithms.prefix_off_policy.config import is_gate_trace_enabled
-from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
-from rlinf.algorithms.prefix_off_policy.schedule import (
-    PrefixUpdatePlan,
-    PrefixUpdateSchedule,
+from rlinf.algorithms.rlt import build_rlt_algorithm
+from rlinf.algorithms.rlt.config import is_gate_trace_enabled
+from rlinf.algorithms.rlt.data.replay import RLTReplayService
+from rlinf.algorithms.rlt.data.schedule import (
+    RLTUpdatePlan,
+    RLTUpdateSchedule,
 )
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.scheduler import Worker
@@ -34,20 +34,20 @@ from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
 from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
 
 
-class PrefixOffPolicyRuntime:
+class RLTPolicyRuntime:
     """Connect prefix algorithm components to the shared SAC/FSDP runtime."""
 
-    def _init_prefix_runtime(self, cfg: Any) -> None:
-        self.algorithm_component = build_prefix_off_policy_algorithm(cfg)
+    def _init_rlt_runtime(self, cfg: Any) -> None:
+        self.algorithm_component = build_rlt_algorithm(cfg)
         trace_writer = None
         if is_gate_trace_enabled(cfg):
-            from rlinf.algorithms.rlt.rlt_steam_gate_trace import RLTGateTraceWriter
+            from rlinf.algorithms.rlt.gates.steam_trace import RLTGateTraceWriter
 
             trace_writer = RLTGateTraceWriter(
                 cfg.algorithm.rlt_gate_calibration, rank=self._rank
             )
-        self.replay_service = PrefixReplayService(cfg, trace_writer=trace_writer)
-        self.update_schedule = PrefixUpdateSchedule(cfg)
+        self.replay_service = RLTReplayService(cfg, trace_writer=trace_writer)
+        self.update_schedule = RLTUpdateSchedule(cfg)
 
     def get_rollout_sync_version(self) -> int:
         """Return the model version that controls online actor routing."""
@@ -115,7 +115,7 @@ class PrefixOffPolicyRuntime:
             completed_episodes=result.completed_episodes,
         )
 
-    def _plan_updates(self) -> PrefixUpdatePlan:
+    def _plan_updates(self) -> RLTUpdatePlan:
         demo_size = 0 if self.demo_buffer is None else self.demo_buffer.total_samples
         return self.update_schedule.plan(
             update_step=self.update_step,
@@ -141,7 +141,7 @@ class PrefixOffPolicyRuntime:
         self,
         *,
         metrics: dict[str, Any],
-        plan: PrefixUpdatePlan,
+        plan: RLTUpdatePlan,
         critic_updates_run: int,
         actor_updates_run: int,
     ) -> dict[str, Any]:
@@ -156,7 +156,7 @@ class PrefixOffPolicyRuntime:
         self._synchronize_after_training()
         return mean_metrics
 
-    def _finish_idle_training(self, plan: PrefixUpdatePlan) -> dict[str, Any]:
+    def _finish_idle_training(self, plan: RLTUpdatePlan) -> dict[str, Any]:
         mean_metrics = self.process_train_metrics(plan.metrics)
         self._synchronize_after_training()
         return mean_metrics
@@ -167,12 +167,12 @@ class PrefixOffPolicyRuntime:
         self.torch_platform.empty_cache()
 
 
-class PrefixOffPolicyFSDPPolicy(PrefixOffPolicyRuntime, EmbodiedSACFSDPPolicy):
+class RLTFSDPPolicy(RLTPolicyRuntime, EmbodiedSACFSDPPolicy):
     """Synchronous FSDP worker for registered prefix off-policy algorithms."""
 
     def __init__(self, cfg):
         super().__init__(cfg)
-        self._init_prefix_runtime(cfg)
+        self._init_rlt_runtime(cfg)
 
     @Worker.timer("actor/recv_traj")
     async def recv_rollout_trajectories(self, input_channel) -> None:
@@ -217,15 +217,15 @@ class PrefixOffPolicyFSDPPolicy(PrefixOffPolicyRuntime, EmbodiedSACFSDPPolicy):
         )
 
 
-class AsyncPrefixOffPolicyFSDPPolicy(
-    PrefixOffPolicyRuntime,
+class AsyncRLTFSDPPolicy(
+    RLTPolicyRuntime,
     AsyncEmbodiedSACFSDPPolicy,
 ):
     """Asynchronous FSDP worker for registered prefix off-policy algorithms."""
 
     def __init__(self, cfg):
         super().__init__(cfg)
-        self._init_prefix_runtime(cfg)
+        self._init_rlt_runtime(cfg)
 
     def _drain_received_trajectories(
         self,
@@ -257,7 +257,8 @@ class AsyncPrefixOffPolicyFSDPPolicy(
         self._drain_received_trajectories(max_trajectories=max_trajectories)
         plan = self._plan_updates()
         if plan.updates <= 0:
-            return self._finish_idle_training(plan)
+            self._synchronize_after_training()
+            return {}
 
         self._prepare_scheduled_training()
         metrics: dict[str, Any] = {}

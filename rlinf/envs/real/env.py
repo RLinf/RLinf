@@ -411,7 +411,34 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
         self._notify_action_chunk_begin()
+        chunk_done = False
+        last_obs = None
+        last_infos: EnvInfos | None = None
         for i in range(chunk_size):
+            if chunk_done:
+                assert last_obs is not None and last_infos is not None
+                obs_list.append(copy.deepcopy(last_obs))
+                infos_list.append(copy.deepcopy(last_infos))
+                if raw_chunk_intervene_actions:
+                    raw_chunk_intervene_actions.append(
+                        torch.zeros_like(raw_chunk_intervene_actions[-1])
+                    )
+                    raw_chunk_intervene_flag.append(
+                        torch.zeros_like(raw_chunk_intervene_flag[-1])
+                    )
+                if raw_chunk_rlt_switch_flags:
+                    raw_chunk_rlt_switch_flags.append(
+                        torch.zeros_like(raw_chunk_rlt_switch_flags[-1])
+                    )
+                chunk_rewards.append(torch.zeros_like(chunk_rewards[-1]))
+                raw_chunk_terminations.append(
+                    torch.zeros_like(raw_chunk_terminations[-1])
+                )
+                raw_chunk_truncations.append(
+                    torch.zeros_like(raw_chunk_truncations[-1])
+                )
+                continue
+
             actions = chunk_actions[:, i]
             extracted_obs, step_reward, terminations, truncations, infos = self.step(
                 actions, auto_reset=False
@@ -427,6 +454,10 @@ class RealWorldEnv(gym.Env):
             chunk_rewards.append(step_reward)
             raw_chunk_terminations.append(terminations)
             raw_chunk_truncations.append(truncations)
+            last_obs = extracted_obs
+            last_infos = infos
+            if bool(torch.logical_or(terminations, truncations).any()):
+                chunk_done = True
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(

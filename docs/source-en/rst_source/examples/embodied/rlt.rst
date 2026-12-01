@@ -161,22 +161,27 @@ Keep ``repo_id``, ``config_name``, and normalization stats consistent with the S
             use_rlt: True
             rlt_alpha: 1.0
             rlt_prefix_seq_len: 1024
-            rlt_image_only: False
             rlt_use_mask: True
+          prefix:
+            pool: rlt_token
+            image_only: false
 
 .. note::
 
-   The ManiSkill joint example does not rely on manual ``state_indices``
-   slicing. The ``pi05_rlt_maniskill_joint`` dataconfig maps the LeRobot
-   ``state`` field into OpenPI ``observation.state``. Stage 2 rollout also uses
-   the processed OpenPI ``observation.state`` as ``proprio``. Stage 1, Stage 2,
-   and OpenPI normalization therefore see the same state semantics.
+   Both real-world and ManiSkill Stage 2 rollouts default to
+   ``prefix.proprio_source: normalized``, using the processed OpenPI
+   ``observation.state`` as ``proprio`` so Stage 1, Stage 2, and OpenPI
+   normalization share the same state semantics. Set
+   ``prefix.proprio_source: raw`` only when a custom setup explicitly expects
+   unnormalized raw proprioception.
 
 Stage 2: Train the Actor-Critic Policy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Stage 2 freezes the Stage 1 feature model and trains only the compact RLT MLP
-actor and critic.
+actor and critic through the unified RLT / FlexRLT off-policy stack
+(``loss_type: rlt_ac`` / ``rlt_td3`` / ``flex_rlt_*``, shared across both
+ManiSkill simulation and real-robot environments).
 
 .. note::
 
@@ -185,15 +190,22 @@ actor and critic.
 During rollout:
 
 1. The environment returns raw observations and task metadata.
-2. ``rollout.rlt_feature_model`` runs the frozen Stage 1 model and converts the
-   raw observation into:
+2. ``rollout.prefix_feature_model`` runs the frozen Stage 1 model and converts
+   the raw observation into:
 
    - ``z_rl``: the compact RLT representation.
    - ``proprio``: the selected robot or simulator state.
    - ``ref_chunk``: the VLA reference action chunk.
 
 3. The Stage 2 actor consumes ``ref_chunk``, ``z_rl``, and ``proprio``.
-4. The replay buffer stores RLT transitions:
+4. During warmup (before ``algorithm.rlt_schedule`` reaches
+   ``ready_for_online``), the unified route keeps executing the base VLA
+   ``ref_chunk`` inside the critical phase while recording critical-phase
+   transitions into the replay buffer. Once warmup finishes, the Stage 2 actor
+   takes over inside the critical phase.
+5. The replay buffer stores RLT transitions (and, when
+   ``algorithm.chunk_subsample_stride > 1``, expands overlapping stride-sampled
+   action chunks inside each episode without crossing episode boundaries):
 
 .. code-block:: text
 
@@ -201,10 +213,14 @@ During rollout:
    action   = action actually sent to the environment
    next_obs = {next_z_rl, next_proprio, next_ref_chunk}
 
-For the provided real-robot config, ``keyboard_reward_wrapper:
-rlt_policy_switch`` adds an ``rlt_switch_flags`` flag. Before the operator presses
-``b``, the executed action is the VLA ``ref_chunk``; after ``b`` is pressed,
-the executed action switches to the Stage 2 actor.
+For real-robot configs, ``keyboard_reward_wrapper: rlt_policy_switch`` (or
+``rlt_policy_switch_reward`` when combining phase switching with sparse keyboard
+success/failure rewards on a single keyboard/foot-pedal device) emits
+``rlt_switch_flags``. Before the operator presses ``b``, the executed action is
+the VLA ``ref_chunk``; after ``b`` is pressed (and after warmup completes), the
+executed action switches to the Stage 2 actor. With
+``algorithm.record_only_critical_phase: True``, only critical-phase transitions
+are written to the replay buffer.
 
 For the ManiSkill joint config, ``env.*.rlt_policy_switch`` automatically triggers the critical phase (switching from the VLA ``ref_chunk`` to the Stage 2 actor) and, when enabled, requests expert takeover at whole-chunk granularity based on task progress.
 
@@ -217,7 +233,8 @@ value:
    target_q = discounted_chunk_reward + gamma ** chunk_horizon * Q_target(next_obs, next_action)
 
 If the episode terminates and ``bootstrap_type`` is ``standard``, the bootstrap
-term is removed.
+term is removed (controlled by ``algorithm.bootstrap_mask_source``:
+``terminations`` vs ``dones``).
 
 .. dropdown:: Advanced configuration (optional)
 
@@ -227,8 +244,16 @@ term is removed.
 
       algorithm:
         loss_type: rlt_ac
+        record_only_critical_phase: True
+        bootstrap_mask_source: terminations
+        chunk_subsample_stride: 2
+        rlt_schedule:
+          enable: True
+          warmup_min_size: 200
+          warmup_post_collect_updates: 500
+          train_every_transitions: 1
         q_weight: 0.1
-        bc_weight: 5
+        bc_weight: 5.0
         reference_dropout_prob: 0.5
         gamma: 0.96
         entropy_tuning:
@@ -237,7 +262,7 @@ term is removed.
 
       rollout:
         collect_transitions: True
-        rlt_feature_model:
+        prefix_feature_model:
           model_type: "openpi"
           precision: bf16
           is_lora: False
@@ -249,39 +274,49 @@ term is removed.
           openpi_data:
             repo_id: "realworld_peg_insertion_rlt_stage1"
             norm_stats_path: /path/to/lerobot_dataset/norm_stats.json
+          prefix:
+            pool: rlt_token
+            image_only: false
+            proprio_source: normalized
           openpi:
             task: eval
             config_name: "pi05_franka_state"
             num_images_in_input: 1
             action_horizon: 20
             action_chunk: ${actor.model.ref_num_action_chunks}
-            action_env_dim: ${rollout.rlt_feature_model.action_dim}
-            num_steps: ${rollout.rlt_feature_model.num_steps}
+            action_env_dim: ${rollout.prefix_feature_model.action_dim}
+            num_steps: 4
             model_action_dim: 32
             paligemma_variant: "gemma_2b"
             action_expert_variant: "gemma_300m"
             max_token_len: 200
             discrete_state_input: True
-            state_indices: []      # keep the full raw state, e.g. 19D
+            state_indices: []      # keep the full 19D state
             use_rlt: True
             rlt_prefix_seq_len: 1024
-            rlt_image_only: False
             rlt_use_mask: True
 
       actor:
         model:
-          model_type: "rlt_mlp_policy"
+          model_type: "prefix_policy"
           precision: fp32
-          add_value_head: False
-          add_q_head: True
-          q_head_type: "default"
-          fixed_std: 0.002
           is_lora: False
           z_dim: 2048
           proprio_dim: 19
           action_dim: 7
           num_action_chunks: 10
           ref_num_action_chunks: 20
+          actor_head:
+            name: fixed_std_mlp
+            hidden_dims: [256, 256]
+            activation: relu
+            fixed_std: 0.002
+            action_bound: none
+          critic_head:
+            name: multi_q_mlp
+            hidden_dims: [256, 256]
+            activation: relu
+            num_q_heads: 2
 
       env:
         train:
@@ -327,8 +362,8 @@ The LeRobot shard is ``logs/<timestamp>/lerobot_dataset/rank_0/id_0/``,
 which directly contains ``data/`` and ``meta/``. After collection, place that
 shard on the training node and compute
 normalization statistics for the RLT OpenPI dataconfig. ``repo_id`` should
-match ``actor.openpi_data.repo_id`` and
-``rollout.rlt_feature_model.openpi_data.repo_id`` in the Stage 1 / Stage 2
+match ``actor.model.openpi_data.repo_id`` and
+``rollout.prefix_feature_model.openpi_data.repo_id`` in the Stage 1 / Stage 2
 configs:
 
 .. code-block:: bash
@@ -368,7 +403,7 @@ The saved checkpoint directory should look like:
 
    logs/<run-name>/checkpoints/global_step_<step>/actor
 
-Use this ``actor`` directory as ``rollout.rlt_feature_model.model_path`` in Stage 2. Do not put the Stage 1 checkpoint under ``actor.model.model_path``; that field does not load the Stage 1 feature model.
+Use this ``actor`` directory as ``rollout.prefix_feature_model.model_path`` in Stage 2. Do not put the Stage 1 checkpoint under ``actor.model.model_path``; that field does not load the Stage 1 feature model.
 
 Stage 2: Run RLT Actor-Critic
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -378,7 +413,7 @@ Set the Stage 1 checkpoint path, robot IP, and target pose in ``examples/embodim
 .. code-block:: yaml
 
    rollout:
-     rlt_feature_model:
+     prefix_feature_model:
        model_path: /path/to/stage1/checkpoint/actor
        openpi_data:
          repo_id: "realworld_peg_insertion_rlt_stage1"
@@ -394,7 +429,7 @@ Set the Stage 1 checkpoint path, robot IP, and target pose in ``examples/embodim
 
    bash examples/embodiment/run_realworld_async.sh realworld_rlt_stage2_ac_mlp
 
-The default keyboard module implements the key phase switch used by RLT: press ``b`` to enter the Stage 2 actor-controlled phase. Other behavior can be customized in the real-robot policy-switch wrapper.
+The default keyboard module implements the key phase switch used by RLT: press ``b`` to enter the critical phase (during warmup the base VLA continues executing while critical-phase transitions are recorded; after warmup the Stage 2 actor takes over). Use ``keyboard_reward_wrapper: rlt_policy_switch_reward`` when you want the same keyboard/foot-pedal device to also record sparse episode rewards (``c`` for ``+1`` success, ``a`` for ``0`` failure).
 
 Dual Franka Stage 2
 ~~~~~~~~~~~~~~~~~~~
@@ -406,14 +441,16 @@ recipe: 7-dimensional actions and one camera. This file is 20-dimensional
 tcp_rot6d. The arms execute 10 steps; the Stage 1 reference horizon is 20.
 
 Replace the arm IPs, camera serials, gripper paths, ``TASK_DESCRIPTION``, and
-target poses. Point ``rollout.rlt_feature_model.model_path`` at the dual-arm
+target poses. Point ``rollout.prefix_feature_model.model_path`` at the dual-arm
 Stage 1 checkpoint and set ``openpi_data.repo_id`` to that checkpoint's dataset
 id. Leave ``keyboard_device`` null and export ``RLINF_KEYBOARD_DEVICE``, or set
 the evdev path under both ``env.train`` and ``env.eval``. Keep
 ``hold_current_when_inactive: False``. After the Pico grip is released, that
 arm holds the last teleop command until the current action chunk ends, then
-returns to the policy. USB-keyboard ``b`` switches the rollout from the Stage 1
-policy to the Stage 2 actor. Pico A/B/X/Y stay gripper buttons.
+returns to the policy. With ``keyboard_reward_wrapper: rlt_policy_switch_reward``,
+USB-keyboard ``b`` enters the critical phase, ``c`` marks success (``+1``) and
+terminates the episode, and ``a`` marks failure (``0``) and terminates. Pico
+A/B/X/Y stay gripper buttons.
 
 .. code-block:: bash
 
@@ -488,7 +525,7 @@ You can download the reference dataset `RLinf/rlt-maniskill-PegInsertionSide-v1-
 
 .. warning::
 
-   The Stage 1 checkpoint, Stage 2 ``rollout.rlt_feature_model``, and OpenPI assets must use the same ``norm_stats.json``. If the SFT base policy and Stage 2 load stats from different ``repo_id`` directories, the scale of VLA reference actions shifts. Set ``openpi_data.norm_stats_path`` to that ``norm_stats.json`` when you need an explicit path.
+   The Stage 1 checkpoint, Stage 2 ``rollout.prefix_feature_model``, and OpenPI assets must use the same ``norm_stats.json``. If the SFT base policy and Stage 2 load stats from different ``repo_id`` directories, the scale of VLA reference actions shifts. Set ``openpi_data.norm_stats_path`` to that ``norm_stats.json`` when you need an explicit path.
 
 Stage 1: Jointly Train the ManiSkill OpenPI + RLT Feature Model
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -520,7 +557,7 @@ The saved FSDP checkpoint usually looks like:
 
    logs/<run-name>/checkpoints/global_step_<step>/actor
 
-Point this ``actor`` directory directly at ``rollout.rlt_feature_model.model_path`` in Stage 2.
+Point this ``actor`` directory directly at ``rollout.prefix_feature_model.model_path`` in Stage 2.
 
 Stage 2: Run ManiSkill RLT Actor-Critic
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -530,7 +567,7 @@ Set the Stage 1 checkpoint and ``norm_stats.json`` paths in ``examples/embodimen
 .. code-block:: yaml
 
    rollout:
-     rlt_feature_model:
+     prefix_feature_model:
        model_path: /path/to/maniskill_rlt_stage1_sft_openpi_pi05/checkpoints/global_step_step/actor
        openpi_data:
          norm_stats_path: ./lerobot_root/maniskill_peginsertionside_joint/norm_stats.json
@@ -549,7 +586,7 @@ To run the TD3-MLP variant, apply the same Stage 1 checkpoint settings to ``mani
 
 This variant is configured for ManiSkill simulation. It keeps the frozen Stage 1 features and transition replay path, while replacing the Stage 2 policy and update objective with a direct TD3 actor and twin-Q critic.
 
-This config starts actor, rollout, and ManiSkill env workers. The rollout side freezes ``rollout.rlt_feature_model`` and only synchronizes the Stage 2 MLP actor. Before ``ready_for_online``, the ManiSkill route executes the VLA ``ref_chunk``. After ``algorithm.rlt_schedule.warmup_post_collect_updates``, the actor can take over in the automatic critical phase.
+This config starts actor, rollout, and ManiSkill env workers. The rollout side freezes ``rollout.prefix_feature_model`` and only synchronizes the Stage 2 MLP actor. Before ``ready_for_online``, the unified route executes the VLA ``ref_chunk``. After ``algorithm.rlt_schedule.warmup_post_collect_updates``, the actor can take over in the automatic critical phase.
 
 Tune ManiSkill Critical Phase and Intervention
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -638,13 +675,13 @@ The ManiSkill expert takeover path is disabled by default. Enable it when you wa
 Replay Buffer and Monitoring
 ----------------------------
 
-For ``loss_type: rlt_ac``, the replay buffer stores extracted RLT features ``{z_rl, proprio, ref_chunk}`` and the actually executed action chunk rather than raw images. Both pre-switch VLA reference steps and post-switch actor steps enter the same buffer. ``sample_window_size`` sets the recent transition sampling window independently of ``max_steps_per_rollout_epoch``.
+For ``loss_type: rlt_ac`` / ``rlt_td3`` / ``flex_rlt_*`` (and the compatible ``prefix_off_policy`` alias), the replay buffer stores extracted RLT features ``{z_rl, proprio, ref_chunk}`` and the actually executed action chunk rather than raw images. When ``algorithm.record_only_critical_phase: True`` (the default for both ManiSkill and real-world RLT configs), only critical-phase transitions (both base VLA steps during warmup and actor/intervened steps online) enter the buffer; set it to ``False`` to record full episodes. ``sample_window_size`` sets the recent transition sampling window independently of ``max_steps_per_rollout_epoch``.
 
 Monitor runs in TensorBoard (``tensorboard --logdir ./logs``); see :doc:`Training metrics <../../reference/metrics>` for full metric definitions. Key RLT signals:
 
 - **Stage 1 SFT:** ``vla_loss`` (OpenPI action loss) and ``rlt_loss`` (RLT token loss).
 - **Stage 2 RL:** ``env/success_once``, ``eval/success_once``, ``critic/critic_loss``, ``actor/actor_loss``, ``actor/bc_loss``, and ``train/replay_buffer/size``.
-- **ManiSkill diagnostics:** ``train/replay/actor_switch_rate``, ``train/replay/intervention_rate``, and ``train/rlt/ready_for_online``.
+- **RLT routing & schedule diagnostics:** ``train/replay/actor_switch_rate``, ``train/replay/intervention_rate``, and ``train/rlt/ready_for_online``.
 
 Experimental Results
 --------------------
@@ -661,6 +698,7 @@ Practical Notes
 ---------------
 
 - Keep ``repo_id``, ``config_name``, ``action_dim``, ``proprio_dim``, ``ref_num_action_chunks``, ``z_dim``, and ``norm_stats.json`` identical across Stage 1 and Stage 2. Prefer setting ``openpi_data.norm_stats_path`` explicitly.
-- In Stage 2, set ``rollout.rlt_feature_model.model_path`` to the Stage 1 FSDP ``actor`` directory (for example ``.../checkpoints/global_step_<step>/actor``) without converting it to a bare ``model.safetensors``, because the RLT token module lives in the full wrapper checkpoint.
+- In Stage 2, set ``rollout.prefix_feature_model.model_path`` to the Stage 1 FSDP ``actor`` directory (for example ``.../checkpoints/global_step_<step>/actor``) without converting it to a bare ``model.safetensors``, because the RLT token module lives in the full wrapper checkpoint.
 - In Stage 2, do not point ``actor.model.model_path`` to the Stage 1 checkpoint — keep ``actor.model.model_path: null`` for scratch Stage 2 MLP training, and use ``runner.resume_dir`` or ``runner.ckpt_path`` to resume or load Stage 2 MLP weights.
-- Use ``keyboard_reward_wrapper: rlt_policy_switch`` only for operator-controlled real-robot switching; ManiSkill uses ``env.*.rlt_policy_switch`` instead.
+- Use ``keyboard_reward_wrapper: rlt_policy_switch`` (when automatic rewards exist) or ``rlt_policy_switch_reward`` (when combining phase switching with sparse keyboard rewards on one device) for real-robot switching; ManiSkill uses ``env.*.rlt_policy_switch`` instead.
+- Real-world configs default to ``algorithm.chunk_subsample_stride: 2`` (matching RLT Sec. V overlapping chunk subsampling); set it to ``1`` if you want to minimize rollout VLA forward passes on latency-sensitive setups.

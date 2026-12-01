@@ -81,23 +81,45 @@ runner:
   ckpt_path: null
 
 algorithm:
-  update_epoch: 8
+  update_epoch: 5
+  rlt_schedule:
+    enable: True
+    max_updates_per_train_step: 200
+    # Warmup fills the replay buffer with base VLA critical-phase rollouts
+    # before handing control to the Stage2 actor (RLT Algorithm 1, line 9).
+    warmup_min_size: 200
+    warmup_post_collect_updates: 500
+    train_every_episodes: 0
+    train_every_transitions: 1
   group_size: 1
   agg_q: min
   actor_agg_q: q1
   enable_drq: False
-  q_head_type: ${actor.model.q_head_type}
 
   adv_type: embodied_sac
   loss_type: rlt_ac
   loss_agg_func: "token-mean"
 
+  # Only store and train on critical-phase transitions (aligned with simulation
+  # and RLT Sec. V), with stride-2 overlapping chunk subsampling.
+  record_only_critical_phase: True
+  bootstrap_mask_source: terminations
+  chunk_subsample_stride: 2
+
   # RLT Stage2 actor loss: -q_weight * Q + bc_weight * BC.
   q_weight: 0.1
-  bc_weight: 5
+  bc_weight: 5.0
 
   # Reference-action dropout on the actor input, as in RLT Stage2.
   reference_dropout_prob: 0.5
+  actor_weight_schedule:
+    enable: True
+    warmup_updates: 500
+    ramp_updates: 2000
+    warmup_bc_weight: 7.0
+    warmup_q_weight: 0.05
+    online_bc_weight: 2.5
+    online_q_weight: 0.45
 
   bootstrap_type: standard
   gamma: 0.96
@@ -114,15 +136,16 @@ algorithm:
 
   replay_buffer:
     enable_cache: True
-    cache_size: 200
-    min_buffer_size: 2
-    sample_window_size: 200
+    cache_size: 10000
+    min_buffer_size: 200
+    sample_window_size: 20000
+    max_num_samples: 20000
     auto_save: False
 
   target_update_freq: 1
   target_update_type: all
-  train_actor_steps: 2
-  critic_actor_ratio: 4
+  train_actor_steps: 200
+  critic_actor_ratio: 2
   critic_subsample_size: 0
   backup_entropy: False
 
@@ -135,11 +158,15 @@ env:
     auto_reset: True
     ignore_terminations: False
     main_image_key: left_wrist_0_rgb
-    # USB keyboard b switches the rollout from the Stage1 policy to the Stage2 actor.
+    # USB keyboard/pedal controls:
+    #   b: switch rollout from Stage1 VLA to Stage2 actor (critical phase)
+    #   c: terminate episode as success (+1 sparse reward)
+    #   a: terminate episode as failure (0 sparse reward)
+    # Switch to `rlt_policy_switch` if using automatic target_ee_pose rewards.
     # Pico A/B/X/Y stay gripper buttons.
     # Leave null to use RLINF_KEYBOARD_DEVICE.
     keyboard_device: null  # Replace: /dev/input/by-id/usb-...-event-kbd
-    keyboard_reward_wrapper: rlt_policy_switch
+    keyboard_reward_wrapper: rlt_policy_switch_reward
     max_episode_steps: 10000
     max_steps_per_rollout_epoch: 10000
     teleop:
@@ -257,16 +284,21 @@ rollout:
   # Keep model_path null for scratch Stage2 training; do not set it to Stage1.
   # To resume/load Stage2 weights, use runner.resume_dir or runner.ckpt_path.
   model:
-    model_path: null
+    model_type: ${actor.model.model_type}
+    model_path: ""
     precision: ${actor.model.precision}
     action_dim: ${actor.model.action_dim}
     num_action_chunks: ${actor.model.num_action_chunks}
     ref_num_action_chunks: ${actor.model.ref_num_action_chunks}
+    z_dim: ${actor.model.z_dim}
+    proprio_dim: ${actor.model.proprio_dim}
+    actor_head: ${actor.model.actor_head}
+    critic_head: ${actor.model.critic_head}
+    is_lora: False
 
   # Frozen Stage1 pi0.5 + RLT token transformer.
-  # This is the actual Stage1 model path. Rollout uses it to convert raw env
-  # observations into the Stage2 obs dict: z_rl, proprio, ref_chunk.
-  rlt_feature_model:
+  # Rollout uses it to convert raw env observations into {z_rl, proprio, ref_chunk}.
+  prefix_feature_model:
     model_type: "openpi"
     precision: bf16
     is_lora: False
@@ -279,6 +311,10 @@ rollout:
     openpi_data:
       # Must match the repo_id used to compute Stage1 OpenPI norm stats.
       repo_id: STAGE1_REPO_ID  # Replace
+    prefix:
+      pool: rlt_token
+      image_only: false
+      proprio_source: normalized
     openpi:
       task: eval
       config_name: "pi05_dualfranka_tcp_rot6d"
@@ -288,7 +324,7 @@ rollout:
       # action_chunk / num_action_chunks, which is the env-executed (RLT) window.
       action_horizon: 20
       action_chunk: ${actor.model.ref_num_action_chunks}
-      action_env_dim: ${rollout.rlt_feature_model.action_dim}
+      action_env_dim: ${rollout.prefix_feature_model.action_dim}
       num_steps: 4
       model_action_dim: 32
       paligemma_variant: "gemma_2b"
@@ -302,7 +338,6 @@ rollout:
       joint_logprob: True
       use_rlt: True
       rlt_prefix_seq_len: 1024
-      rlt_image_only: False
       rlt_use_mask: True
 
   enable_torch_compile: True
@@ -320,15 +355,11 @@ actor:
   # Stage2 head only. Keep model_path null for scratch training; resume/load
   # uses runner.resume_dir or runner.ckpt_path, not the Stage1 OpenPI ckpt.
   model:
-    model_type: "rlt_mlp_policy"
+    model_type: "prefix_policy"
     model_path: null
 
     # RLT AC defaults to fp32 for Q-learning and target-update stability.
     precision: fp32
-    add_value_head: False
-    add_q_head: True
-    q_head_type: "default"
-    fixed_std: 0.002
     is_lora: False
 
     # RLT Stage2 MLP input/output shape.
@@ -337,6 +368,19 @@ actor:
     action_dim: 20
     num_action_chunks: 10
     ref_num_action_chunks: 20
+    actor_head:
+      name: fixed_std_mlp
+      hidden_dims: [256, 256]
+      activation: relu
+      fixed_std: 0.002
+      # Unbounded Gaussian output (RLT Eq. 4) so rot6d/TCP actions are not
+      # saturated by tanh or clamped to [-1, 1].
+      action_bound: none
+    critic_head:
+      name: multi_q_mlp
+      hidden_dims: [256, 256]
+      num_q_heads: 2
+      activation: relu
 
   optim:
     clip_grad: 10.0

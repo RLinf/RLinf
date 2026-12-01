@@ -62,6 +62,10 @@ class PrefixActorHead(nn.Module, ABC):
 
     capabilities: ActorHeadCapabilities
 
+    def bound_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        """Apply this head's configured action bounding (identity by default)."""
+        return actions
+
     @abstractmethod
     def forward(
         self,
@@ -226,6 +230,90 @@ def build_prefix_critic(
     return get_prefix_critic_spec(name).builder(state_dim, action_dim, cfg)
 
 
+ActionBoundMode = Literal["none", "clamp", "tanh"]
+ACTION_BOUND_MODES: tuple[ActionBoundMode, ...] = ("none", "clamp", "tanh")
+
+
+class _ActionBound(nn.Module):
+    """Configurable output bounding for continuous action chunks.
+
+    Supports:
+    - ``"none"``: unbounded Gaussian/direct actions (matches RLT paper Eq. 4).
+    - ``"clamp"``: elementwise clamp to ``[action_low, action_high]`` (scalar
+      or per-step-action-dim vector broadcast across the chunk).
+    - ``"tanh"``: smooth squashing to ``(-1, 1)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        mode: str,
+        action_dim: int,
+        action_low: Any = None,
+        action_high: Any = None,
+    ) -> None:
+        super().__init__()
+        normalized = str(mode).strip().lower()
+        if normalized not in ACTION_BOUND_MODES:
+            raise ValueError(
+                f"actor_head.action_bound must be one of {ACTION_BOUND_MODES}, "
+                f"got {mode!r}."
+            )
+        self.mode: ActionBoundMode = normalized  # type: ignore[assignment]
+        self._has_bounds = False
+        if self.mode == "clamp":
+            low = -1.0 if action_low is None else action_low
+            high = 1.0 if action_high is None else action_high
+            low_t = self._broadcast_bound(low, action_dim, name="action_low")
+            high_t = self._broadcast_bound(high, action_dim, name="action_high")
+            if bool((low_t > high_t).any()):
+                raise ValueError(
+                    "actor_head.action_low must be <= actor_head.action_high."
+                )
+            self.register_buffer("_low", low_t, persistent=False)
+            self.register_buffer("_high", high_t, persistent=False)
+            self._has_bounds = True
+
+    @staticmethod
+    def _broadcast_bound(value: Any, flat_action_dim: int, *, name: str) -> torch.Tensor:
+        tensor = torch.as_tensor(value, dtype=torch.float32)
+        if tensor.ndim == 0:
+            return tensor.reshape(1, 1)
+        flat = tensor.reshape(-1)
+        if flat.numel() == flat_action_dim:
+            return flat.unsqueeze(0)
+        if flat_action_dim % flat.numel() == 0:
+            repeats = flat_action_dim // flat.numel()
+            return flat.repeat(repeats).unsqueeze(0)
+        raise ValueError(
+            f"actor_head.{name} length {flat.numel()} does not divide flat "
+            f"action_dim={flat_action_dim}."
+        )
+
+    def forward(self, actions: torch.Tensor) -> torch.Tensor:
+        if self.mode == "none":
+            return actions
+        if self.mode == "tanh":
+            return torch.tanh(actions)
+        low = self._low.to(device=actions.device, dtype=actions.dtype)
+        high = self._high.to(device=actions.device, dtype=actions.dtype)
+        return torch.clamp(actions, min=low, max=high)
+
+
+def _build_action_bound(
+    cfg: Any,
+    *,
+    action_dim: int,
+    default_mode: ActionBoundMode,
+) -> _ActionBound:
+    return _ActionBound(
+        mode=cfg.get("action_bound", default_mode),
+        action_dim=int(action_dim),
+        action_low=cfg.get("action_low", None),
+        action_high=cfg.get("action_high", None),
+    )
+
+
 def _hidden_dims(cfg: Any, default: list[int]) -> list[int]:
     return [int(dim) for dim in cfg.get("hidden_dims", default)]
 
@@ -268,6 +356,12 @@ class FixedStdMLPActor(PrefixActorHead):
         self.fixed_std = float(cfg.get("fixed_std", 0.002))
         if self.fixed_std <= 0.0:
             raise ValueError(f"fixed_std must be positive, got {self.fixed_std}.")
+        self.action_bound = _build_action_bound(
+            cfg, action_dim=action_dim, default_mode="tanh"
+        )
+
+    def bound_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        return self.action_bound(actions)
 
     def _features(
         self,
@@ -276,12 +370,19 @@ class FixedStdMLPActor(PrefixActorHead):
     ) -> torch.Tensor:
         return self.backbone(torch.cat([state, reference], dim=-1))
 
-    def mean_action(
+    def _raw_mean_action(
         self,
         state: torch.Tensor,
         reference: torch.Tensor,
     ) -> torch.Tensor:
         return self.actor_mean(self._features(state, reference))
+
+    def mean_action(
+        self,
+        state: torch.Tensor,
+        reference: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.bound_actions(self._raw_mean_action(state, reference))
 
     def forward(
         self,
@@ -299,11 +400,11 @@ class FixedStdMLPActor(PrefixActorHead):
                 reference,
                 float(reference_dropout_prob or 0.0),
             )
-        action_mean = self.mean_action(state, reference)
+        action_mean = self._raw_mean_action(state, reference)
         action_std = torch.full_like(action_mean, self.fixed_std)
         distribution = Normal(action_mean, action_std)
         raw_action = action_mean if deterministic else distribution.rsample()
-        return torch.tanh(raw_action), distribution.log_prob(raw_action)
+        return self.bound_actions(raw_action), distribution.log_prob(raw_action)
 
 
 class DeterministicMLPActor(PrefixActorHead):
@@ -332,13 +433,19 @@ class DeterministicMLPActor(PrefixActorHead):
         )
         self.mlp = nn.Sequential(*layers)
         self.noise_sigma = float(cfg.get("noise_sigma", 0.1))
+        self.action_bound = _build_action_bound(
+            cfg, action_dim=action_dim, default_mode="clamp"
+        )
+
+    def bound_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        return self.action_bound(actions)
 
     def mean_action(
         self,
         state: torch.Tensor,
         reference: torch.Tensor,
     ) -> torch.Tensor:
-        return self.mlp(torch.cat([state, reference], dim=-1)).clamp(-1.0, 1.0)
+        return self.bound_actions(self.mlp(torch.cat([state, reference], dim=-1)))
 
     def forward(
         self,
@@ -358,7 +465,7 @@ class DeterministicMLPActor(PrefixActorHead):
         )
         if add_noise and self.noise_sigma > 0.0:
             action = action + torch.randn_like(action) * self.noise_sigma
-        action = action.clamp(-1.0, 1.0)
+        action = self.bound_actions(action)
         return action, torch.zeros_like(action)
 
 

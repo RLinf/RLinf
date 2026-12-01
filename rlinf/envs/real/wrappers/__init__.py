@@ -24,6 +24,7 @@ from rlinf.envs.real.wrappers.episode import (
     KeyboardEvalControlWrapper,
     KeyboardRewardDoneMultiStageWrapper,
     KeyboardRewardDoneWrapper,
+    KeyboardRLTPolicySwitchRewardWrapper,
     KeyboardRLTPolicySwitchWrapper,
     KeyboardStartEndWrapper,
 )
@@ -50,6 +51,7 @@ KEYBOARD_MODES: dict[str, type] = {
     "start_end": KeyboardStartEndWrapper,
     "eval_control": KeyboardEvalControlWrapper,
     "rlt_policy_switch": KeyboardRLTPolicySwitchWrapper,
+    "rlt_policy_switch_reward": KeyboardRLTPolicySwitchRewardWrapper,
 }
 
 
@@ -126,10 +128,18 @@ class WrapperStack:
         return device.strip() or None
 
     def _apply_keyboard_reward(self) -> None:
-        """Let an operator score the episode from the keyboard."""
+        """Let an operator score or switch the episode from the keyboard.
+
+        Accepts either a single mode name or a sequence of mode names so
+        orthogonal episode wrappers can be composed cleanly.
+        """
         mode = self.cfg.get("keyboard_reward_wrapper", None)
-        if mode and not getattr(self.inner.config, "is_dummy", False):
-            self.env = KEYBOARD_MODES[mode](self.env, device=self._keyboard_device())
+        if not mode or getattr(self.inner.config, "is_dummy", False):
+            return
+        modes = [mode] if isinstance(mode, str) else list(mode)
+        device = self._keyboard_device()
+        for entry in modes:
+            self.env = KEYBOARD_MODES[str(entry)](self.env, device=device)
 
     def _apply_episode(self) -> None:
         """Apply environment-specific episode-control wrappers."""

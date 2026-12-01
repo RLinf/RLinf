@@ -45,6 +45,8 @@ def main(cfg) -> None:
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
 
+    from rlinf.algorithms.rlt.config import is_rlt_loss
+
     if cfg.algorithm.loss_type == "embodied_sac":
         from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
         from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
@@ -53,20 +55,14 @@ def main(cfg) -> None:
 
         runner_cls = AsyncEmbodiedRunner
         actor_worker_cls = AsyncEmbodiedSACFSDPPolicy
-    elif cfg.algorithm.loss_type == "rlt_ac":
+    elif is_rlt_loss(cfg.algorithm.loss_type):
         from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
-        from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import AsyncRLTACFSDPPolicy
-
-        runner_cls = AsyncEmbodiedRunner
-        actor_worker_cls = AsyncRLTACFSDPPolicy
-    elif cfg.algorithm.loss_type == "prefix_off_policy":
-        from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
-        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            AsyncPrefixOffPolicyFSDPPolicy,
+        from rlinf.workers.actor.fsdp_rlt_policy_worker import (
+            AsyncRLTFSDPPolicy,
         )
 
         runner_cls = AsyncEmbodiedRunner
-        actor_worker_cls = AsyncPrefixOffPolicyFSDPPolicy
+        actor_worker_cls = AsyncRLTFSDPPolicy
     elif cfg.algorithm.loss_type == "embodied_dagger":
         from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
         from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (

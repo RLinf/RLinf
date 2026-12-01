@@ -146,17 +146,19 @@ OpenPI 模型会暴露 VLA prefix hidden states。RLT token transformer 读取�
             use_rlt: True
             rlt_alpha: 1.0
             rlt_prefix_seq_len: 1024
-            rlt_image_only: False
             rlt_use_mask: True
+          prefix:
+            pool: rlt_token
+            image_only: false
 
 .. note::
 
-   ManiSkill joint 示例不依赖 ``state_indices`` 手工切片。``pi05_rlt_maniskill_joint`` dataconfig 将 LeRobot 数据中的 ``state`` 映射到 OpenPI ``observation.state``；Stage 2 rollout 也使用 OpenPI 处理后的 ``observation.state`` 作为 ``proprio``。这样 Stage 1、Stage 2 和 OpenPI normalization 看到的是同一种状态语义。
+   真机与 ManiSkill 的 Stage 2 rollout 现默认均采用 ``prefix.proprio_source: normalized``，使用 OpenPI 处理后的 ``observation.state`` 作为 ``proprio``，保证 Stage 1、Stage 2 与 OpenPI normalization 的状态语义一致。仅在自定义流程明确需要未归一化原始状态时，再将 ``prefix.proprio_source`` 设为 ``raw``。
 
 Stage 2：训练 Actor-Critic 策略
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Stage 2 冻结 Stage 1 特征模型，只训练轻量级 RLT MLP actor 和 critic。
+Stage 2 冻结 Stage 1 特征模型，通过真机与仿真统一的 RLT / FlexRLT off-policy 栈（``loss_type: rlt_ac`` / ``rlt_td3`` / ``flex_rlt_*``），只训练轻量级 RLT MLP actor 和 critic。
 
 .. note::
 
@@ -165,14 +167,15 @@ Stage 2 冻结 Stage 1 特征模型，只训练轻量级 RLT MLP actor 和 criti
 rollout 时：
 
 1. 环境返回原始观测和任务元信息。
-2. ``rollout.rlt_feature_model`` 运行冻结的 Stage 1 模型，将原始观测转换为：
+2. ``rollout.prefix_feature_model`` 运行冻结的 Stage 1 模型，将原始观测转换为：
 
    - ``z_rl``：紧凑的 RLT 表示。
    - ``proprio``：选中的机器人或仿真状态。
    - ``ref_chunk``：VLA reference action chunk。
 
 3. Stage 2 actor 的输入是 ``ref_chunk``、``z_rl`` 和 ``proprio``。
-4. replay buffer 存储 RLT transition：
+4. 在 warmup 阶段（``algorithm.rlt_schedule`` 达到 ``ready_for_online`` 之前），统一路由在 critical phase 中继续执行 base VLA 的 ``ref_chunk``，同时把 critical phase transition 写入 replay buffer；warmup 完成后再将 critical phase 控制权交给 Stage 2 actor。
+5. replay buffer 存储 RLT transition（当 ``algorithm.chunk_subsample_stride > 1`` 时，会在同一 episode 内部按步长展开重叠的 action chunk，且绝不跨 episode 边界）：
 
 .. code-block:: text
 
@@ -180,7 +183,7 @@ rollout 时：
    action   = 实际发送给环境的动作
    next_obs = {next_z_rl, next_proprio, next_ref_chunk}
 
-Franka 真机配置中，``keyboard_reward_wrapper: rlt_policy_switch`` 控制阶段切换：操作员按下 ``b`` 前执行 VLA 的 ``ref_chunk``，按下 ``b`` 后切换到 Stage 2 actor。
+Franka 真机配置中，``keyboard_reward_wrapper: rlt_policy_switch``（或单键盘/脚踏板同时处理阶段切换与稀疏奖惩的 ``rlt_policy_switch_reward``）输出 ``rlt_switch_flags``：操作员按下 ``b`` 前执行 VLA 的 ``ref_chunk``，按下 ``b`` 且 warmup 完成后切换到 Stage 2 actor。开启 ``algorithm.record_only_critical_phase: True`` 时，仅将 critical phase 的 transition 写入 replay buffer。
 
 ManiSkill joint 配置中，``env.*.rlt_policy_switch`` 根据任务进展在整 chunk 粒度自动进入 critical phase（从 VLA ``ref_chunk`` 切换到 Stage 2 actor），并在启用 expert takeover 时请求专家接管。
 
@@ -190,7 +193,7 @@ critic 使用 chunked rewards 上的 TD target。一个 action chunk 内的奖�
 
    target_q = discounted_chunk_reward + gamma ** chunk_horizon * Q_target(next_obs, next_action)
 
-如果 episode 已终止，并且 ``bootstrap_type`` 为 ``standard``，则不会加入 bootstrap 项。
+如果 episode 已终止，并且 ``bootstrap_type`` 为 ``standard``，则不会加入 bootstrap 项（由 ``algorithm.bootstrap_mask_source`` 控制采用 ``terminations`` 或 ``dones``）。
 
 .. dropdown:: 进阶配置（可选）
 
@@ -200,8 +203,16 @@ critic 使用 chunked rewards 上的 TD target。一个 action chunk 内的奖�
 
       algorithm:
         loss_type: rlt_ac
+        record_only_critical_phase: True
+        bootstrap_mask_source: terminations
+        chunk_subsample_stride: 2
+        rlt_schedule:
+          enable: True
+          warmup_min_size: 200
+          warmup_post_collect_updates: 500
+          train_every_transitions: 1
         q_weight: 0.1
-        bc_weight: 5
+        bc_weight: 5.0
         reference_dropout_prob: 0.5
         gamma: 0.96
         entropy_tuning:
@@ -210,7 +221,7 @@ critic 使用 chunked rewards 上的 TD target。一个 action chunk 内的奖�
 
       rollout:
         collect_transitions: True
-        rlt_feature_model:
+        prefix_feature_model:
           model_type: "openpi"
           precision: bf16
           is_lora: False
@@ -222,39 +233,49 @@ critic 使用 chunked rewards 上的 TD target。一个 action chunk 内的奖�
           openpi_data:
             repo_id: "realworld_peg_insertion_rlt_stage1"
             norm_stats_path: /path/to/lerobot_dataset/norm_stats.json
+          prefix:
+            pool: rlt_token
+            image_only: false
+            proprio_source: normalized
           openpi:
             task: eval
             config_name: "pi05_franka_state"
             num_images_in_input: 1
             action_horizon: 20
             action_chunk: ${actor.model.ref_num_action_chunks}
-            action_env_dim: ${rollout.rlt_feature_model.action_dim}
-            num_steps: ${rollout.rlt_feature_model.num_steps}
+            action_env_dim: ${rollout.prefix_feature_model.action_dim}
+            num_steps: 4
             model_action_dim: 32
             paligemma_variant: "gemma_2b"
             action_expert_variant: "gemma_300m"
             max_token_len: 200
             discrete_state_input: True
-            state_indices: []      # 保留完整 raw state；例如 19D state
+            state_indices: []      # 保留完整 19D state
             use_rlt: True
             rlt_prefix_seq_len: 1024
-            rlt_image_only: False
             rlt_use_mask: True
 
       actor:
         model:
-          model_type: "rlt_mlp_policy"
+          model_type: "prefix_policy"
           precision: fp32
-          add_value_head: False
-          add_q_head: True
-          q_head_type: "default"
-          fixed_std: 0.002
           is_lora: False
           z_dim: 2048
           proprio_dim: 19
           action_dim: 7
           num_action_chunks: 10
           ref_num_action_chunks: 20
+          actor_head:
+            name: fixed_std_mlp
+            hidden_dims: [256, 256]
+            activation: relu
+            fixed_std: 0.002
+            action_bound: none
+          critic_head:
+            name: multi_q_mlp
+            hidden_dims: [256, 256]
+            activation: relu
+            num_q_heads: 2
 
       env:
         train:
@@ -289,7 +310,7 @@ Stage 1 需要 LeRobot 格式的 Franka 示范数据，数据目录应直接包�
 
    bash examples/embodiment/collect_data.sh realworld_collect_data
 
-LeRobot shard 位于 ``logs/<timestamp>/lerobot_dataset/rank_0/id_0/``，其中直接包含 ``data/`` 和 ``meta/``。采集完成后，将该 shard 放到训练节点，并为当前 RLT OpenPI dataconfig 计算归一化统计。``repo_id`` 需要与 Stage 1 / Stage 2 配置中的 ``actor.openpi_data.repo_id`` 和 ``rollout.rlt_feature_model.openpi_data.repo_id`` 保持一致：
+LeRobot shard 位于 ``logs/<timestamp>/lerobot_dataset/rank_0/id_0/``，其中直接包含 ``data/`` 和 ``meta/``。采集完成后，将该 shard 放到训练节点，并为当前 RLT OpenPI dataconfig 计算归一化统计。``repo_id`` 需要与 Stage 1 / Stage 2 配置中的 ``actor.model.openpi_data.repo_id`` 和 ``rollout.prefix_feature_model.openpi_data.repo_id`` 保持一致：
 
 .. code-block:: bash
 
@@ -328,7 +349,7 @@ Stage 1：训练 RLT 特征模型
 
    logs/<run-name>/checkpoints/global_step_<step>/actor
 
-Stage 2 中需要将这个 ``actor`` 目录填到 ``rollout.rlt_feature_model.model_path``。不要把 Stage 1 checkpoint 填到 ``actor.model.model_path``，该字段不负责加载 Stage 1 特征模型。
+Stage 2 中需要将这个 ``actor`` 目录填到 ``rollout.prefix_feature_model.model_path``。不要把 Stage 1 checkpoint 填到 ``actor.model.model_path``，该字段不负责加载 Stage 1 特征模型。
 
 Stage 2：运行 RLT Actor-Critic
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -338,7 +359,7 @@ Stage 2：运行 RLT Actor-Critic
 .. code-block:: yaml
 
    rollout:
-     rlt_feature_model:
+     prefix_feature_model:
        model_path: /path/to/stage1/checkpoint/actor
        openpi_data:
          repo_id: "realworld_peg_insertion_rlt_stage1"
@@ -354,14 +375,14 @@ Stage 2：运行 RLT Actor-Critic
 
    bash examples/embodiment/run_realworld_async.sh realworld_rlt_stage2_ac_mlp
 
-当前默认键盘模块实现了 RLT 的关键阶段切换：按 ``b`` 进入 Stage 2 actor 控制阶段。其他功能可在真机 policy-switch wrapper 中按任务定制。
+当前默认键盘模块实现了 RLT 的关键阶段切换：按 ``b`` 进入 critical phase（warmup 期间继续执行 base VLA 并收集 critical phase 数据，warmup 结束后切换为 Stage 2 actor 控制）。如需在同一键盘/三踏板设备上同时标记稀疏回合奖惩（``c`` 表示成功 ``+1`` 并终止，``a`` 表示失败 ``0`` 并终止），可使用 ``keyboard_reward_wrapper: rlt_policy_switch_reward``。
 
 双臂 Franka Stage 2
 ~~~~~~~~~~~~~~~~~~~
 
 两台机械臂和 GPU 在同一台主机上，并且冻结的 Stage 1 checkpoint 是 ``pi05_dualfranka_tcp_rot6d`` 时，使用 ``examples/embodiment/config/realworld_dual_franka_rlt_stage2_ac_mlp.yaml``。上面那份单臂配置是插销任务：7 维动作、一路相机。这份配置是 20 维 tcp_rot6d。机械臂执行 10 步，Stage 1 的参考 horizon 是 20。
 
-替换机械臂 IP、相机 serial、夹爪路径、``TASK_DESCRIPTION`` 和目标位姿。把 ``rollout.rlt_feature_model.model_path`` 指到双臂 Stage 1 checkpoint，并把 ``openpi_data.repo_id`` 设成该 checkpoint 的数据集 id。``keyboard_device`` 留空并导出 ``RLINF_KEYBOARD_DEVICE``，或者在 ``env.train`` 和 ``env.eval`` 里都写上 evdev 路径。保持 ``hold_current_when_inactive: False``。松开 grip 后，该臂先保持最后一条遥操作指令，当前 action chunk 结束后才交回 policy。USB 键盘 ``b`` 把 rollout 从 Stage 1 policy 切到 Stage 2 actor。Pico 的 A/B/X/Y 仍是夹爪按键。
+替换机械臂 IP、相机 serial、夹爪路径、``TASK_DESCRIPTION`` 和目标位姿。把 ``rollout.prefix_feature_model.model_path`` 指到双臂 Stage 1 checkpoint，并把 ``openpi_data.repo_id`` 设成该 checkpoint 的数据集 id。``keyboard_device`` 留空并导出 ``RLINF_KEYBOARD_DEVICE``，或者在 ``env.train`` 和 ``env.eval`` 里都写上 evdev 路径。保持 ``hold_current_when_inactive: False``。松开 grip 后，该臂先保持最后一条遥操作指令，当前 action chunk 结束后才交回 policy。使用 ``keyboard_reward_wrapper: rlt_policy_switch_reward`` 时，USB 键盘 ``b`` 进入 critical phase，``c`` 标记成功（``+1``）并终止回合，``a`` 标记失败（``0``）并终止回合。Pico 的 A/B/X/Y 仍是夹爪按键。
 
 .. code-block:: bash
 
@@ -431,7 +452,7 @@ Stage 1 和 Stage 2 的 OpenPI feature model 使用 ``pi05_rlt_maniskill_joint``
 
 .. warning::
 
-   Stage 1 checkpoint、Stage 2 ``rollout.rlt_feature_model`` 和 OpenPI assets 必须使用同一套 ``norm_stats.json``。如果 SFT 基座和 Stage 2 加载了不同 ``repo_id`` 下的 norm stats，VLA reference action 的尺度会发生偏移。可通过 ``openpi_data.norm_stats_path`` 显式指定上述 ``norm_stats.json`` 路径。
+   Stage 1 checkpoint、Stage 2 ``rollout.prefix_feature_model`` 和 OpenPI assets 必须使用同一套 ``norm_stats.json``。如果 SFT 基座和 Stage 2 加载了不同 ``repo_id`` 下的 norm stats，VLA reference action 的尺度会发生偏移。可通过 ``openpi_data.norm_stats_path`` 显式指定上述 ``norm_stats.json`` 路径。
 
 Stage 1：联合训练 ManiSkill OpenPI + RLT 特征模型
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -463,7 +484,7 @@ Stage 1：联合训练 ManiSkill OpenPI + RLT 特征模型
 
    logs/<run-name>/checkpoints/global_step_<step>/actor
 
-Stage 2 中将这个 ``actor`` 目录直接填到 ``rollout.rlt_feature_model.model_path``。
+Stage 2 中将这个 ``actor`` 目录直接填到 ``rollout.prefix_feature_model.model_path``。
 
 Stage 2：运行 ManiSkill RLT Actor-Critic
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -473,7 +494,7 @@ Stage 2：运行 ManiSkill RLT Actor-Critic
 .. code-block:: yaml
 
    rollout:
-     rlt_feature_model:
+     prefix_feature_model:
        model_path: /path/to/maniskill_rlt_stage1_sft_openpi_pi05/checkpoints/global_step_step/actor
        openpi_data:
          norm_stats_path: ./lerobot_root/maniskill_peginsertionside_joint/norm_stats.json
@@ -492,7 +513,7 @@ Stage 2：运行 ManiSkill RLT Actor-Critic
 
 该变体面向 ManiSkill 仿真配置，保留冻结的 Stage 1 特征和 transition replay 路径，将 Stage 2 策略和更新目标替换为直接 TD3 actor 与 twin-Q critic。
 
-这个配置会启动 actor、rollout 和 ManiSkill env。rollout 侧冻结 ``rollout.rlt_feature_model``，只同步和执行 Stage 2 MLP actor。ManiSkill route 在 ``ready_for_online`` 之前执行 VLA ``ref_chunk``；达到 ``algorithm.rlt_schedule.warmup_post_collect_updates`` 后，允许 actor 在自动 critical phase 中接管。
+这个配置会启动 actor、rollout 和 ManiSkill env。rollout 侧冻结 ``rollout.prefix_feature_model``，只同步和执行 Stage 2 MLP actor。统一路由在 ``ready_for_online`` 之前执行 VLA ``ref_chunk``；达到 ``algorithm.rlt_schedule.warmup_post_collect_updates`` 后，允许 actor 在自动 critical phase 中接管。
 
 调节 ManiSkill Critical Phase 和 Intervention
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -581,13 +602,13 @@ ManiSkill expert takeover 默认关闭。需要在 critical phase 中用更强�
 Replay Buffer 与监控指标
 ------------------------
 
-使用 ``loss_type: rlt_ac`` 时，replay buffer 存储提取出的 RLT 特征 ``{z_rl, proprio, ref_chunk}`` 和实际执行的 action chunk，不存储原始图像。切换前的 VLA reference step 与切换后的 actor step 都会进入同一个 replay buffer。``sample_window_size`` 控制近期采样窗口大小，与 ``max_steps_per_rollout_epoch`` 独立。
+使用 ``loss_type: rlt_ac`` / ``rlt_td3`` / ``flex_rlt_*``（及兼容别名 ``prefix_off_policy``）时，replay buffer 存储提取出的 RLT 特征 ``{z_rl, proprio, ref_chunk}`` 和实际执行的 action chunk，不存储原始图像。开启 ``algorithm.record_only_critical_phase: True``（ManiSkill 与真机 RLT 默认配置）时，仅 critical phase 内的 transition（含 warmup 期的 base VLA 步与上线后的 actor/干预步）会进入 replay buffer；设为 ``False`` 则记录完整回合。``sample_window_size`` 控制近期采样窗口大小，与 ``max_steps_per_rollout_epoch`` 独立。
 
 使用 TensorBoard（``tensorboard --logdir ./logs``）查看日志，完整指标定义见 :doc:`训练指标 <../../reference/metrics>`。核心 RLT 信号：
 
 - **Stage 1 SFT**：``vla_loss``\ （OpenPI 动作预测损失）与 ``rlt_loss``\ （RLT token 损失）。
 - **Stage 2 RL**：``env/success_once``、``eval/success_once``、``critic/critic_loss``、``actor/actor_loss``、``actor/bc_loss`` 与 ``train/replay_buffer/size``。
-- **ManiSkill 诊断**：``train/replay/actor_switch_rate``、``train/replay/intervention_rate`` 与 ``train/rlt/ready_for_online``。
+- **RLT 路由与调度诊断**：``train/replay/actor_switch_rate``、``train/replay/intervention_rate`` 与 ``train/rlt/ready_for_online``。
 
 实验结果
 --------
@@ -604,6 +625,7 @@ Replay Buffer 与监控指标
 --------
 
 - Stage 1 和 Stage 2 的 ``repo_id``、``config_name``、``action_dim``、``proprio_dim``、``ref_num_action_chunks``、``z_dim`` 与 ``norm_stats.json`` 必须一致，推荐显式设置 ``openpi_data.norm_stats_path``。
-- Stage 2 中将 ``rollout.rlt_feature_model.model_path`` 指向 Stage 1 FSDP checkpoint 下的 ``actor`` 目录（例如 ``.../checkpoints/global_step_<step>/actor``），不要转成裸 ``model.safetensors``，因为 RLT token 模块保存在完整 wrapper checkpoint 中。
+- Stage 2 中将 ``rollout.prefix_feature_model.model_path`` 指向 Stage 1 FSDP checkpoint 下的 ``actor`` 目录（例如 ``.../checkpoints/global_step_<step>/actor``），不要转成裸 ``model.safetensors``，因为 RLT token 模块保存在完整 wrapper checkpoint 中。
 - Stage 2 中不要将 ``actor.model.model_path`` 指向 Stage 1 checkpoint：从头训练 Stage 2 MLP 时保持 ``actor.model.model_path: null``，恢复或加载 Stage 2 MLP 权重使用 ``runner.resume_dir`` 或 ``runner.ckpt_path``。
-- ``keyboard_reward_wrapper: rlt_policy_switch`` 仅用于真机按键切换；ManiSkill 仿真使用 ``env.*.rlt_policy_switch``。
+- 真机按键切换使用 ``keyboard_reward_wrapper: rlt_policy_switch``（已有自动奖励时）或 ``rlt_policy_switch_reward``（单键盘/三踏板同时做阶段切换与稀疏奖惩标注时）；ManiSkill 仿真使用 ``env.*.rlt_policy_switch``。
+- 真机配置默认启用 ``algorithm.chunk_subsample_stride: 2``（对齐论文 Sec. V 重叠 chunk 采样）；若真机对 rollout 推理延迟敏感，可将其设为 ``1`` 关闭中间帧特征提取。

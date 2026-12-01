@@ -21,14 +21,14 @@ from rlinf.utils.distributed import all_reduce_dict
 
 
 @dataclass(frozen=True)
-class PrefixUpdatePlan:
+class RLTUpdatePlan:
     """Update count and metrics for one learner scheduling decision."""
 
     updates: int
     metrics: dict[str, float]
 
 
-class PrefixUpdateSchedule:
+class RLTUpdateSchedule:
     """Track replay progress and derive Prefix learner update budgets."""
 
     def __init__(self, cfg: Any) -> None:
@@ -68,11 +68,11 @@ class PrefixUpdateSchedule:
         replay_size: int,
         demo_size: int,
         replay_metrics: dict[str, float] | None = None,
-    ) -> PrefixUpdatePlan:
+    ) -> RLTUpdatePlan:
         """Compute the number of learner updates currently due."""
         if not self.enabled:
             raise RuntimeError(
-                "PrefixUpdateSchedule.plan() requires an enabled schedule."
+                "RLTUpdateSchedule.plan() requires an enabled schedule."
             )
 
         replay_cfg = self.cfg.algorithm.replay_buffer
@@ -175,7 +175,7 @@ class PrefixUpdateSchedule:
             ),
         }
         metrics.update(replay_metrics or {})
-        return PrefixUpdatePlan(updates=updates_to_run, metrics=metrics)
+        return RLTUpdatePlan(updates=updates_to_run, metrics=metrics)
 
     def finish_updates(self, updates_run: int) -> None:
         """Consume update budget and reset per-train ingestion counters."""

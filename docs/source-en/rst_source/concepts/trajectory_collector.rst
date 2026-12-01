@@ -184,10 +184,13 @@ path.
      - ``EnvTransition.intervene_actions`` and ``intervene_flags``
      - Apply it through ``TrajectoryStep.apply_interventions``.
    * - RLT transition feature
-     - ``PolicyOutput.forward_inputs`` and compact ``EnvPart.next_rlt_obs``
+     - ``PolicyOutput.forward_inputs``, compact ``EnvPart.next_rlt_obs``, and
+       optional ``EnvPart.intermediate_rlt_obs``
      - Rollout extracts only ``z_rl``, ``proprio``, and ``ref_chunk`` for the
-       next state. ``TrajectoryStep`` applies executed interventions before
-       retaining the transition.
+       next state (and for stride-sampled intermediate frames when
+       ``algorithm.chunk_subsample_stride > 1``, dropping raw
+       ``EnvPart.intermediate_obs`` before publishing). ``TrajectoryStep``
+       applies executed interventions before retaining the transition.
    * - Pipeline training target
      - Algorithm advantage/loss configuration
      - Compute advantages and returns before Actor-specific micro-batch packing.

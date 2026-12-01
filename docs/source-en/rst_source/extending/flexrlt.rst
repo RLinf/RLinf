@@ -31,9 +31,9 @@ Each FlexRLT layer has its own config field and registration hook; swap only the
      - ``@register_prefix_actor`` / ``@register_prefix_critic``
      - ``rlinf/models/embodiment/mlp_policy/heads.py``
    * - Update rule
-     - ``algorithm.name`` (``loss_type: prefix_off_policy``)
-     - ``@register_prefix_off_policy_algorithm``
-     - ``rlinf/algorithms/prefix_off_policy/``
+     - ``loss_type: rlt_<algo>`` / ``flex_rlt_<algo>`` (or ``prefix_off_policy`` + ``algorithm.name``)
+     - ``@register_rlt_algorithm``
+     - ``rlinf/algorithms/rlt/learners/``
 
 During rollout, the frozen VLA maps raw observations to ``{z_rl, proprio, ref_chunk}``; replay stores those features with the executed action chunk so online updates train only the compact actor and critic heads.
 
@@ -142,19 +142,19 @@ Pick the tab for the component you want to replace (save out-of-tree examples in
    .. tab-item:: 3. Update Rule
       :sync: flexrlt-ext-algo
 
-      Subclass ``PrefixOffPolicyAlgorithm``, declare compatible head ``requirements``, and override ``actor_loss``, ``target_actions``, or ``critic_loss`` (the base ``critic_loss`` handles chunk-discounted Bellman MSE):
+      Subclass ``RLTAlgorithm``, declare compatible head ``requirements``, and override ``actor_loss``, ``target_actions``, or ``critic_loss`` (the base ``critic_loss`` handles chunk-discounted Bellman MSE):
 
       .. code-block:: python
 
-         from rlinf.algorithms.prefix_off_policy import (
-             PrefixAlgorithmRequirements, PrefixOffPolicyAlgorithm,
-             register_prefix_off_policy_algorithm,
+         from rlinf.algorithms.rlt import (
+             RLTAlgorithmRequirements, RLTAlgorithm,
+             register_rlt_algorithm,
          )
          from rlinf.models.embodiment.base_policy import ForwardType
 
-         @register_prefix_off_policy_algorithm("my_algorithm")
-         class MyAlgorithm(PrefixOffPolicyAlgorithm):
-             requirements = PrefixAlgorithmRequirements(
+         @register_rlt_algorithm("my_algorithm")
+         class MyAlgorithm(RLTAlgorithm):
+             requirements = RLTAlgorithmRequirements(
                  actor_distribution="deterministic",
                  requires_action_noise=True,
              )
@@ -183,7 +183,7 @@ Save a child config ``my_flexrlt_custom.yaml`` under ``examples/embodiment/confi
      - _self_
 
    algorithm:
-     name: my_algorithm
+     loss_type: flex_rlt_my_algorithm
    actor:
      model:
        actor_head:
@@ -224,7 +224,7 @@ Reference Details
 
 .. dropdown:: Prefix pooling modes & built-in AC / TD3 rules
 
-   - **Prefix pooling** (set alongside ``openpi``): ``prefix.image_only: true`` (default) selects image tokens; ``prefix.pool`` accepts ``masked_mean`` (default without RLT), ``mean``, ``last``, or ``rlt_token`` (Stage 1 token transformer).
-   - **Built-in ``ac``**: stochastic actor (``fixed_std_mlp``), online next-action bootstrap, ``algorithm.actor_agg_q: q1``.
-   - **Built-in ``td3``**: deterministic actor with action noise (``deterministic_mlp``), target policy smoothing (``target_policy_noise`` default ``0.1``, ``target_noise_clip`` default ``0.5``), coupled actor + target updates every ``critic_actor_ratio`` (default ``2``) critic steps.
+   - **Prefix pooling & proprio** (set alongside ``openpi``): ``prefix.image_only: true`` (default) selects image tokens; ``prefix.pool`` accepts ``masked_mean`` (default without RLT), ``mean``, ``last``, or ``rlt_token`` (Stage 1 token transformer); ``prefix.proprio_source`` selects ``normalized`` (default) or ``raw``.
+   - **Built-in ``ac``** (``loss_type: rlt_ac`` / ``flex_rlt_ac``): stochastic actor (``fixed_std_mlp``, supporting ``action_bound: none | clamp | tanh``), online next-action bootstrap, ``algorithm.actor_agg_q: q1``.
+   - **Built-in ``td3``** (``loss_type: rlt_td3`` / ``flex_rlt_td3``): deterministic actor with action noise (``deterministic_mlp``, supporting ``action_bound: none | clamp | tanh``), target policy smoothing (``target_policy_noise`` default ``0.1``, ``target_noise_clip`` default ``0.5``), coupled actor + target updates every ``critic_actor_ratio`` (default ``2``) critic steps.
    - Both rules use minimum-of-first-two-Q critic targets (``algorithm.agg_q: min``) and ``algorithm.entropy_tuning.alpha_type: fixed_alpha``.

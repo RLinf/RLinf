@@ -55,7 +55,7 @@
    * - 功能 / 配置项
      - 与训练流水线模式的兼容性
    * - 算法与 loss
-     - ``algorithm.adv_type`` 必须设为 ``gae``，且 ``algorithm.recompute_logprobs`` 必须为 ``False``。仅支持 PPO 与 GRPO 类具身 FSDP actor loss，不支持 ``embodied_sac``、``rlt_ac``、``rlt_td3``、``embodied_dagger``、``embodied_nft``、``embodied_refl`` 和 ``embodied_art``。
+     - ``algorithm.adv_type`` 必须设为 ``gae``，且 ``algorithm.recompute_logprobs`` 必须为 ``False``。仅支持 PPO 与 GRPO 类具身 FSDP actor loss，不支持 ``embodied_sac``、``rlt_*`` / ``flex_rlt_*`` / ``prefix_off_policy``、``embodied_dagger``、``embodied_nft``、``embodied_refl`` 和 ``embodied_art``。
    * - 模型约束
      - 部分模型（如 ``molmoact2`` 和 Psi0 SIMPLE）要求 ``rollout.pipeline_stage_num: 1``。
    * - :doc:`异构环境 <hetero_envs>`

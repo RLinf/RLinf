@@ -31,9 +31,9 @@ FlexRLT 的四个层次各自对应独立的配置项与注册入口，按需替
      - ``@register_prefix_actor`` / ``@register_prefix_critic``
      - ``rlinf/models/embodiment/mlp_policy/heads.py``
    * - 更新规则
-     - ``algorithm.name``\ （配合 ``loss_type: prefix_off_policy``）
-     - ``@register_prefix_off_policy_algorithm``
-     - ``rlinf/algorithms/prefix_off_policy/``
+     - ``loss_type: rlt_<algo>`` / ``flex_rlt_<algo>``\ （或 ``prefix_off_policy`` 配合 ``algorithm.name``）
+     - ``@register_rlt_algorithm``
+     - ``rlinf/algorithms/rlt/learners/``
 
 Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk}``；replay 保存这些特征与实际执行的动作块，在线更新只训练轻量 Actor 与 Critic。
 
@@ -142,19 +142,19 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
    .. tab-item:: 3. 更新规则
       :sync: flexrlt-ext-algo
 
-      继承 ``PrefixOffPolicyAlgorithm``，通过 ``requirements`` 声明兼容的网络头能力，并按需覆写 ``actor_loss``、``target_actions`` 或 ``critic_loss``\ （基类 ``critic_loss`` 已处理 chunk 折扣 Bellman MSE）：
+      继承 ``RLTAlgorithm``，通过 ``requirements`` 声明兼容的网络头能力，并按需覆写 ``actor_loss``、``target_actions`` 或 ``critic_loss``\ （基类 ``critic_loss`` 已处理 chunk 折扣 Bellman MSE）：
 
       .. code-block:: python
 
-         from rlinf.algorithms.prefix_off_policy import (
-             PrefixAlgorithmRequirements, PrefixOffPolicyAlgorithm,
-             register_prefix_off_policy_algorithm,
+         from rlinf.algorithms.rlt import (
+             RLTAlgorithmRequirements, RLTAlgorithm,
+             register_rlt_algorithm,
          )
          from rlinf.models.embodiment.base_policy import ForwardType
 
-         @register_prefix_off_policy_algorithm("my_algorithm")
-         class MyAlgorithm(PrefixOffPolicyAlgorithm):
-             requirements = PrefixAlgorithmRequirements(
+         @register_rlt_algorithm("my_algorithm")
+         class MyAlgorithm(RLTAlgorithm):
+             requirements = RLTAlgorithmRequirements(
                  actor_distribution="deterministic",
                  requires_action_noise=True,
              )
@@ -183,7 +183,7 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
      - _self_
 
    algorithm:
-     name: my_algorithm
+     loss_type: flex_rlt_my_algorithm
    actor:
      model:
        actor_head:
@@ -224,7 +224,7 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
 
 .. dropdown:: Prefix 池化方式与内置 AC / TD3 规则
 
-   - **Prefix 池化**\ （与 ``openpi`` 同级配置）：``prefix.image_only: true``\ （默认）仅选图像 token；``prefix.pool`` 支持 ``masked_mean``\ （无 RLT 默认）、``mean``、``last`` 与 ``rlt_token``\ （Stage 1 token transformer）。
-   - **内置 ``ac``**：随机 Actor（``fixed_std_mlp``）、在线下一步动作 bootstrap、``algorithm.actor_agg_q: q1``。
-   - **内置 ``td3``**：确定性带噪 Actor（``deterministic_mlp``）、目标策略平滑（``target_policy_noise`` 默认 ``0.1``，``target_noise_clip`` 默认 ``0.5``），每 ``critic_actor_ratio``\ （默认 ``2``）次 Critic 更新同步更新一次 Actor 与目标网络。
+   - **Prefix 池化与本体状态**\ （与 ``openpi`` 同级配置）：``prefix.image_only: true``\ （默认）仅选图像 token；``prefix.pool`` 支持 ``masked_mean``\ （无 RLT 默认）、``mean``、``last`` 与 ``rlt_token``\ （Stage 1 token transformer）；``prefix.proprio_source`` 支持 ``normalized``\ （默认）或 ``raw``。
+   - **内置 ``ac``**\ （``loss_type: rlt_ac`` / ``flex_rlt_ac``）：随机 Actor（``fixed_std_mlp``，支持 ``action_bound: none | clamp | tanh``）、在线下一步动作 bootstrap、``algorithm.actor_agg_q: q1``。
+   - **内置 ``td3``**\ （``loss_type: rlt_td3`` / ``flex_rlt_td3``）：确定性带噪 Actor（``deterministic_mlp``，支持 ``action_bound: none | clamp | tanh``）、目标策略平滑（``target_policy_noise`` 默认 ``0.1``，``target_noise_clip`` 默认 ``0.5``），每 ``critic_actor_ratio``\ （默认 ``2``）次 Critic 更新同步更新一次 Actor 与目标网络。
    - 两者均取前两个 Q 头的最小值作为 Critic 目标（``algorithm.agg_q: min``），并使用 ``algorithm.entropy_tuning.alpha_type: fixed_alpha``。

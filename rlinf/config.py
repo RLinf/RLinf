@@ -108,10 +108,6 @@ SupportedModel.PSI0 = SupportedModel.register("psi0", force=True)
 SupportedModel.PI0_FAST = SupportedModel.register("pi0_fast", force=True)
 SupportedModel.STARVLA = SupportedModel.register("starvla", force=True)
 SupportedModel.MLP_POLICY = SupportedModel.register("mlp_policy", force=True)
-SupportedModel.RLT_MLP_POLICY = SupportedModel.register("rlt_mlp_policy", force=True)
-SupportedModel.RLT_TD3_MLP_POLICY = SupportedModel.register(
-    "rlt_td3_mlp_policy", force=True
-)
 SupportedModel.PREFIX_POLICY = SupportedModel.register("prefix_policy", force=True)
 SupportedModel.GR00T = SupportedModel.register("gr00t", force=True)
 SupportedModel.DEXBOTIC_PI = SupportedModel.register("dexbotic_pi", force=True)
@@ -1584,10 +1580,12 @@ def validate_embodied_cfg(cfg):
             f"Expected merged_loras[{index}] of the model config to set path, "
             f"got {adapter!r}."
         )
-    if algorithm_cfg.get("loss_type") == "prefix_off_policy":
+    from rlinf.algorithms.rlt.config import is_rlt_loss
+
+    if is_rlt_loss(algorithm_cfg.get("loss_type")):
         observed = get_model_obs_contract(model_type)
         assert observed == ObsContract.PREFIX, (
-            "algorithm.loss_type=prefix_off_policy requires a policy with "
+            f"algorithm.loss_type={algorithm_cfg.get('loss_type')!r} requires a policy with "
             f"obs_contract={ObsContract.PREFIX.value}, but "
             f"model_type={model_type.value!r} declares "
             f"obs_contract={observed.value}."
@@ -1596,12 +1594,20 @@ def validate_embodied_cfg(cfg):
             assert OmegaConf.select(model_cfg, path, default=None), (
                 "prefix_policy requires actor.model." + path
             )
-        from rlinf.algorithms.prefix_off_policy import (
-            build_prefix_off_policy_algorithm,
+        from rlinf.algorithms.rlt import (
+            build_rlt_algorithm,
+        )
+        from rlinf.algorithms.rlt.data.transition import (
+            resolve_bootstrap_mask_source,
+            resolve_chunk_subsample_stride,
         )
 
         if not only_eval:
-            build_prefix_off_policy_algorithm(cfg)
+            build_rlt_algorithm(cfg)
+            resolve_bootstrap_mask_source(cfg)
+            resolve_chunk_subsample_stride(
+                cfg, chunk_len=model_cfg.get("num_action_chunks", None)
+            )
     if model_type == SupportedModel.OPENPI:
         if only_eval and model_cfg.openpi.get("short_memory", False):
             eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
@@ -1801,15 +1807,12 @@ def validate_embodied_cfg(cfg):
         )
         if not only_eval:
             loss_type = algorithm_cfg.get("loss_type")
-            assert loss_type not in {
-                "embodied_dagger",
-                "rlt_ac",
-                "rlt_td3",
-                "prefix_off_policy",
-            }, (
-                "Expected an algorithm.loss_type other than embodied_dagger, rlt_ac, "
-                "rlt_td3, or "
-                f"prefix_off_policy for rollout_backend='phyai', got {loss_type!r}."
+            assert loss_type != "embodied_dagger" and not is_rlt_loss(
+                loss_type
+            ), (
+                "Expected an algorithm.loss_type other than embodied_dagger or "
+                "RLT/FlexRLT prefix_off_policy for rollout_backend='phyai', "
+                f"got {loss_type!r}."
             )
             adv_type = algorithm_cfg.get("adv_type")
             assert adv_type != "opd", (

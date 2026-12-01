@@ -22,14 +22,17 @@ def get_actor_worker(cfg: DictConfig) -> type[Worker]:
         if cfg.runner.get("task_type", None) == "embodied" and cfg.runner.get(
             "use_training_pipeline", False
         ):
+            from rlinf.algorithms.rlt.config import (
+                is_rlt_loss,
+            )
+
             if cfg.algorithm.loss_type in {
                 "embodied_sac",
                 "embodied_dagger",
                 "embodied_nft",
-                "prefix_off_policy",
                 "embodied_refl",
                 "embodied_art",
-            }:
+            } or is_rlt_loss(cfg.algorithm.loss_type):
                 raise ValueError(
                     "runner.use_training_pipeline=True is not supported for "
                     f"loss_type={cfg.algorithm.loss_type}."

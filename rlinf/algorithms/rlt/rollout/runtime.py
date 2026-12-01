@@ -18,14 +18,14 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
-from rlinf.algorithms.prefix_off_policy.config import is_gate_trace_enabled
-from rlinf.algorithms.prefix_off_policy.route import (
-    PrefixRouteContext,
-    build_prefix_route,
+from rlinf.algorithms.rlt.config import is_gate_trace_enabled
+from rlinf.algorithms.rlt.rollout.route import (
+    RLTRouteContext,
+    build_rlt_route,
 )
-from rlinf.algorithms.prefix_off_policy.transition import (
+from rlinf.algorithms.rlt.data.transition import (
     PREFIX_OBS_KEYS,
-    PREFIX_TRANSITION_PREFIX,
+    RLT_TRANSITION_PREFIX,
 )
 from rlinf.data.schema.embodied_types import (
     ActionPayload,
@@ -41,7 +41,7 @@ from rlinf.models.embodiment.prefix_features import (
 )
 
 
-class PrefixRolloutRuntime:
+class RLTRolloutRuntime:
     """Own the frozen feature model, routing, and terminal feature cache."""
 
     def __init__(
@@ -57,14 +57,15 @@ class PrefixRolloutRuntime:
         self.feature_model = feature_model
         self.gate = gate
         self.expert_model = expert_model
-        self.route = build_prefix_route(cfg)
+        self.route = build_rlt_route(cfg)
         self.collect_gate_trace = is_gate_trace_enabled(cfg)
         self._terminal_features = {}
+        self._intermediate_features = {}
 
     @classmethod
     def build(
         cls, cfg: Any, policy_model: Any, *, device: Any
-    ) -> "PrefixRolloutRuntime | None":
+    ) -> "RLTRolloutRuntime | None":
         """Build an optional runtime without changing non-Prefix model configs."""
         from rlinf.algorithms.expert import build_expert_model_config
         from rlinf.models import get_model
@@ -88,7 +89,7 @@ class PrefixRolloutRuntime:
         check_prefix_feature_dim(feature_model, model_cfg.z_dim)
         gate = None
         if gate_cfg is not None and gate_cfg.get("enable", False):
-            from rlinf.algorithms.rlt.routing_gate import build_routing_gate
+            from rlinf.algorithms.rlt.gates.base import build_routing_gate
 
             gate = build_routing_gate(
                 gate_cfg,
@@ -114,6 +115,7 @@ class PrefixRolloutRuntime:
         if self.gate is not None:
             self.gate.reset(mode=mode)
         self._terminal_features.clear()
+        self._intermediate_features.clear()
 
     def to(self, device: Any) -> None:
         """Move every runtime-owned model to ``device``."""
@@ -123,21 +125,38 @@ class PrefixRolloutRuntime:
         if self.gate is not None:
             self.gate.to(device)
         self._terminal_features.clear()
+        self._intermediate_features.clear()
 
     def _features(self, obs: dict) -> dict:
         return extract_prefix_obs(self.feature_model, obs)
 
+    def _extract_intermediate_features(
+        self, intermediate_obs: list[dict[str, Any]]
+    ) -> dict[str, torch.Tensor]:
+        extracted = [self._features(obs) for obs in intermediate_obs]
+        return {
+            key: torch.stack([feat[key] for feat in extracted], dim=1)
+            for key in PREFIX_OBS_KEYS
+        }
+
     @torch.no_grad()
     def prepare_transitions(self, request: PolicyInput) -> None:
-        """Cache post-action features for completed environment steps."""
+        """Cache post-action and intermediate features for completed env steps."""
         self._terminal_features.clear()
+        self._intermediate_features.clear()
         if not request.env_parts:
             return
         observations = split_batch_value(request.obs, request.request_sizes)
         for part, obs in zip(request.env_parts, observations):
-            if part is not None and (part.requires_inference or request.is_last):
+            if part is None:
+                continue
+            if part.requires_inference or request.is_last:
                 self._terminal_features[id(part)] = self._features(
                     part.next_obs if part.next_obs is not None else obs
+                )
+            if part.intermediate_obs:
+                self._intermediate_features[id(part)] = (
+                    self._extract_intermediate_features(part.intermediate_obs)
                 )
 
     def transition_obs(
@@ -153,6 +172,18 @@ class PrefixRolloutRuntime:
         if obs is None:
             raise ValueError("Prefix transition requires a post-action observation.")
         return self._features(obs)
+
+    @torch.no_grad()
+    def intermediate_transition_obs(
+        self, part: EnvPart
+    ) -> dict[str, torch.Tensor] | None:
+        """Return stacked intermediate-step prefix features ``[B, K, ...]`` if present."""
+        cached = self._intermediate_features.pop(id(part), None)
+        if cached is not None:
+            return cached
+        if part.intermediate_obs:
+            return self._extract_intermediate_features(part.intermediate_obs)
+        return None
 
     @torch.no_grad()
     def predict(
@@ -214,7 +245,7 @@ class PrefixRolloutRuntime:
             if self.collect_gate_trace:
                 result["trajectory_infos"] = decision.trajectory_infos
         output = self.route.route(
-            PrefixRouteContext(
+            RLTRouteContext(
                 env_obs=request.obs,
                 rlt_obs=features,
                 student_actions=actions,
@@ -227,7 +258,7 @@ class PrefixRolloutRuntime:
             )
         )
         for key in PREFIX_OBS_KEYS:
-            output.result["forward_inputs"][f"{PREFIX_TRANSITION_PREFIX}{key}"] = (
+            output.result["forward_inputs"][f"{RLT_TRANSITION_PREFIX}{key}"] = (
                 features[key]
             )
         return output.actions, output.result

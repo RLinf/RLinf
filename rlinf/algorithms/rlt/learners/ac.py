@@ -16,24 +16,24 @@ from typing import Any
 
 import torch
 
-from rlinf.algorithms.prefix_off_policy.base import (
-    PrefixOffPolicyAlgorithm,
-    PrefixOffPolicyContext,
+from rlinf.algorithms.rlt.learners.base import (
+    RLTAlgorithm,
+    RLTContext,
 )
-from rlinf.algorithms.prefix_off_policy.capabilities import (
-    PrefixAlgorithmRequirements,
+from rlinf.algorithms.rlt.learners.capabilities import (
+    RLTAlgorithmRequirements,
 )
-from rlinf.algorithms.prefix_off_policy.registry import (
-    register_prefix_off_policy_algorithm,
+from rlinf.algorithms.rlt.learners.registry import (
+    register_rlt_algorithm,
 )
 from rlinf.models.embodiment.base_policy import ForwardType
 
 
-@register_prefix_off_policy_algorithm("ac")
-class PrefixACAlgorithm(PrefixOffPolicyAlgorithm):
+@register_rlt_algorithm("ac")
+class RLTACAlgorithm(RLTAlgorithm):
     """Actor-critic semantics over a configurable prefix policy."""
 
-    requirements = PrefixAlgorithmRequirements(actor_distribution="stochastic")
+    requirements = RLTAlgorithmRequirements(actor_distribution="stochastic")
 
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)
@@ -41,7 +41,7 @@ class PrefixACAlgorithm(PrefixOffPolicyAlgorithm):
 
     def actor_loss(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         batch: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         """Return the actor objective using shared BC and weight schedules."""
@@ -56,7 +56,7 @@ class PrefixACAlgorithm(PrefixOffPolicyAlgorithm):
 
     def target_actions(
         self,
-        context: PrefixOffPolicyContext,
+        context: RLTContext,
         next_obs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
         """Sample next-state actions from the online actor."""

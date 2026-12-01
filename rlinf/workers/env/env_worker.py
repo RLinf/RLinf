@@ -21,9 +21,13 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.algorithms.prefix_off_policy.config import (
+from rlinf.algorithms.rlt.config import (
     is_gate_trace_enabled,
-    is_prefix_off_policy_loss,
+    is_rlt_loss,
+)
+from rlinf.algorithms.rlt.data.subsampling import substep_obs_indices
+from rlinf.algorithms.rlt.data.transition import (
+    resolve_chunk_subsample_stride,
 )
 from rlinf.data.schema.embodied_types import (
     ActionPayload,
@@ -93,12 +97,9 @@ class EnvWorker(Worker):
         self.collect_final_values = self.cfg.rollout.get("collect_final_values", True)
         self.stage_num = self.cfg.rollout.pipeline_stage_num
         loss_type = OmegaConf.select(self.cfg, "algorithm.loss_type", default="")
-        self.enable_prefix = is_prefix_off_policy_loss(loss_type) or loss_type in {
-            "rlt_ac",
-            "rlt_td3",
-        }
+        self.enable_rlt = is_rlt_loss(loss_type)
         # Env-declared diagnostics ride the trajectory only for a trace consumer.
-        self.export_trajectory_infos = self.enable_prefix and is_gate_trace_enabled(
+        self.export_trajectory_infos = self.enable_rlt and is_gate_trace_enabled(
             self.cfg
         )
         self.use_training_pipeline = self.cfg.runner.get("use_training_pipeline", False)
@@ -140,6 +141,13 @@ class EnvWorker(Worker):
         self.only_eval = getattr(self.cfg.runner, "only_eval", False)
         self.model_cfg = (
             self.cfg.rollout.model if self.only_eval else self.cfg.actor.model
+        )
+        self._prefix_subsample_stride = (
+            resolve_chunk_subsample_stride(
+                self.cfg, chunk_len=self.model_cfg.num_action_chunks
+            )
+            if self.enable_rlt and not self.only_eval
+            else None
         )
         train_env_cfg = self.cfg.env.get("train", None)
         eval_env_cfg = self.cfg.env.get("eval", None)
@@ -532,6 +540,20 @@ class EnvWorker(Worker):
                 executed_mask=infos.get("executed_mask"),
             ),
         )
+        intermediate_obs = None
+        if (
+            self._prefix_subsample_stride is not None
+            and isinstance(obs_list, (list, tuple))
+            and len(obs_list) >= self.model_cfg.num_action_chunks
+        ):
+            indices = substep_obs_indices(
+                int(self.model_cfg.num_action_chunks),
+                self._prefix_subsample_stride,
+            )
+            intermediate_obs = [
+                self._train_policy_obs(env_output, obs_list[idx]) for idx in indices
+            ]
+
         chunk_step_payload = {
             "chunk_actions": exec_actions,
             "obs_list": obs_list,
@@ -539,6 +561,7 @@ class EnvWorker(Worker):
             "truncations": chunk_truncations,
             "infos_list": infos_list,
             "valid_action_mask": valid_action_mask,
+            "intermediate_obs": intermediate_obs,
         }
         return env_output, env_info, chunk_step_payload
 
@@ -872,7 +895,7 @@ class EnvWorker(Worker):
                 else None
             ),
         }
-        if self.enable_prefix:
+        if self.enable_rlt:
             data["rlt_switch_flags"] = env_batch.get("rlt_switch_flags", None)
             data["intervene_flags"] = env_batch.get("intervene_flags", None)
             data["dones"] = env_batch.get("dones", None)
@@ -1063,6 +1086,11 @@ class EnvWorker(Worker):
                 if next_obs_override is not None
                 else None
             ),
+            intermediate_obs=(
+                chunk_step_data.get("intermediate_obs")
+                if chunk_step_data is not None
+                else None
+            ),
             requires_inference=needs_terminal,
             # Only chunk zero owns the boundary before the first action.
             initial_transition=initial_transition if chunk_id == 0 else None,
@@ -1104,10 +1132,17 @@ class EnvWorker(Worker):
         for shard in shards:
             shard.obs = compress_obs(shard.obs, self.obs_compression_cfg)
             for env_part in shard.env_parts:
-                if env_part is not None and env_part.next_obs is not None:
+                if env_part is None:
+                    continue
+                if env_part.next_obs is not None:
                     env_part.next_obs = compress_obs(
                         env_part.next_obs, self.obs_compression_cfg
                     )
+                if env_part.intermediate_obs is not None:
+                    env_part.intermediate_obs = [
+                        compress_obs(obs, self.obs_compression_cfg)
+                        for obs in env_part.intermediate_obs
+                    ]
         return shards
 
     def _send_train_bootstrap(

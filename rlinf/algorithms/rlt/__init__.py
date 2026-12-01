@@ -12,34 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""RLT & FlexRLT off-policy algorithm package.
+
+Layout:
+- ``config.py``: loss-type parsing and top-level RLT feature flags.
+- ``learners/``: Stage 2 update rules (``base``, ``ac``, ``td3``, ``registry``, ``capabilities``).
+- ``data/``: transition extraction, replay ingestion, stride subsampling, and update scheduling.
+- ``rollout/``: rollout runtime orchestration, unified sim/real routing, and expert inference.
+- ``gates/``: critical-phase routing gates and STEAM phase head / calibration trace utilities.
+"""
+
 from rlinf.algorithms.expert import build_expert_model_config
-from rlinf.algorithms.rlt.rollout import predict_rlt_actions
-from rlinf.algorithms.rlt.route import (
-    RealworldRLTRoute,
-    RLTRoute,
-    RLTRouteContext,
-    SimulatorRLTRoute,
-    build_rlt_route,
+from rlinf.algorithms.rlt.config import (
+    is_rlt_loss,
+    parse_rlt_loss_type,
+    resolve_rlt_algorithm_name,
 )
-from rlinf.algorithms.rlt.routing_gate import (
+from rlinf.algorithms.rlt.gates.base import (
     RoutingDecision,
     RoutingGate,
     build_routing_gate,
     register_routing_gate,
 )
-from rlinf.algorithms.rlt.transition import use_simulator_transition_replay
+from rlinf.algorithms.rlt.learners.base import RLTAlgorithm, RLTContext
+from rlinf.algorithms.rlt.learners.capabilities import RLTAlgorithmRequirements
+from rlinf.algorithms.rlt.learners.registry import (
+    build_rlt_algorithm,
+    register_rlt_algorithm,
+)
 
 __all__ = [
+    "RLTAlgorithm",
+    "RLTAlgorithmRequirements",
+    "RLTContext",
     "RoutingDecision",
     "RoutingGate",
-    "build_routing_gate",
-    "register_routing_gate",
-    "RLTRoute",
-    "RLTRouteContext",
-    "RealworldRLTRoute",
-    "SimulatorRLTRoute",
     "build_expert_model_config",
-    "build_rlt_route",
-    "predict_rlt_actions",
-    "use_simulator_transition_replay",
+    "build_rlt_algorithm",
+    "build_routing_gate",
+    "is_rlt_loss",
+    "parse_rlt_loss_type",
+    "register_rlt_algorithm",
+    "register_routing_gate",
+    "resolve_rlt_algorithm_name",
 ]

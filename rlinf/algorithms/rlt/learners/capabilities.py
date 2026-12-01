@@ -12,22 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config helpers for the prefix off-policy runtime."""
-
-from typing import Any
-
-from omegaconf import OmegaConf
-
-PREFIX_OFF_POLICY_LOSS_TYPE = "prefix_off_policy"
+from dataclasses import dataclass
+from typing import Literal
 
 
-def is_prefix_off_policy_loss(loss_type: Any) -> bool:
-    """Return whether a config selects the prefix off-policy runtime."""
-    return str(loss_type) == PREFIX_OFF_POLICY_LOSS_TYPE
+@dataclass(frozen=True)
+class RLTAlgorithmRequirements:
+    """Head capabilities and update constraints required by an algorithm."""
 
-
-def is_gate_trace_enabled(cfg: Any) -> bool:
-    """Return whether rollout diagnostics are collected for gate calibration."""
-    return bool(
-        OmegaConf.select(cfg, "algorithm.rlt_gate_calibration.enable", default=False)
-    )
+    actor_distribution: Literal["stochastic", "deterministic"]
+    min_q_heads: int = 2
+    requires_action_noise: bool = False
+    delayed_policy_updates: bool = False

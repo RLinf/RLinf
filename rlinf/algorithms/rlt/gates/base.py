@@ -46,7 +46,7 @@ class RoutingDecision:
         """Return complete trace data in the gate-owned diagnostic namespace."""
         if self.phase_features is None:
             return self.diagnostics
-        from rlinf.algorithms.rlt.rlt_steam_phase_head import RLT_PHASE_FEATURE_KEY
+        from rlinf.algorithms.rlt.gates.steam_phase_head import RLT_PHASE_FEATURE_KEY
 
         return {**self.diagnostics, RLT_PHASE_FEATURE_KEY: self.phase_features}
 
@@ -120,8 +120,8 @@ def register_routing_gate(
 
 
 def _load_builtin_routing_gates() -> None:
-    from rlinf.algorithms.rlt import (
-        rlt_steam_critical_phase_gate as _steam_gate,  # noqa: F401
+    from rlinf.algorithms.rlt.gates import (
+        steam_gate as _steam_gate,  # noqa: F401
     )
 
 

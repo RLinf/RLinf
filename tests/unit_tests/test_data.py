@@ -39,7 +39,7 @@ from PIL import Image
 
 import rlinf.data.datasets.d4rl as d4rl_dataset_module
 import rlinf.utils.obs_compression as obs_compression
-from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
+from rlinf.algorithms.rlt.data.replay import RLTReplayService
 from rlinf.data.datasets.d4rl import D4RLDataset
 from rlinf.data.datasets.reasoning.dataset import ReasoningDataset
 from rlinf.data.datasets.reward_model import RewardDatasetPayload
@@ -265,7 +265,7 @@ def test_rlt_transition_replay_files_each_step_under_its_env():
     def env(auto_reset: bool) -> dict:
         return {"env_type": "maniskill", "total_num_envs": 1, "auto_reset": auto_reset}
 
-    worker = PrefixReplayService(OmegaConf.create({}))
+    worker = RLTReplayService(OmegaConf.create({}))
     worker.cfg = OmegaConf.create(
         {"env": {"train": {"envs": {"once": env(False), "reset": env(True)}}}}
     )
@@ -313,14 +313,14 @@ def test_rlt_transition_replay_files_each_step_under_its_env():
 def test_prefix_schedule_waits_for_every_env_buffer_before_training(
     monkeypatch, tmp_path
 ):
-    from rlinf.algorithms.prefix_off_policy.schedule import PrefixUpdateSchedule
+    from rlinf.algorithms.rlt.data.schedule import RLTUpdateSchedule
     from rlinf.scheduler import Worker
-    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import PrefixOffPolicyRuntime
+    from rlinf.workers.actor.fsdp_rlt_policy_worker import RLTPolicyRuntime
 
     monkeypatch.setattr(
         Worker, "torch_platform", SimpleNamespace(current_device=lambda: "cpu")
     )
-    worker = object.__new__(PrefixOffPolicyRuntime)
+    worker = object.__new__(RLTPolicyRuntime)
     worker.cfg = OmegaConf.create(
         {
             "algorithm": {
@@ -335,12 +335,12 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
             }
         }
     )
-    worker.update_schedule = PrefixUpdateSchedule(worker.cfg)
+    worker.update_schedule = RLTUpdateSchedule(worker.cfg)
     worker.update_schedule.record_ingest(transitions=4, completed_episodes=1)
     worker.demo_buffer = None
     worker.update_step = 0
     worker.cfg.env = {"train": {}}
-    worker.replay_service = PrefixReplayService(worker.cfg)
+    worker.replay_service = RLTReplayService(worker.cfg)
     worker.replay_buffer = EnvReplayBuffer(
         {
             name: TrajectoryReplayBuffer(seed=0, sample_window_size=100)
@@ -1992,7 +1992,7 @@ def test_trajectory_step_owns_intervention_and_transition_conversion():
         rewards=env.transition.rewards,
         collect_prev_infos=True,
         collect_transitions=True,
-        enable_prefix=False,
+        enable_rlt=False,
         include_final_value=True,
     )
 
@@ -2033,7 +2033,7 @@ def test_trajectory_step_preserves_gate_features_with_executed_action_mask(
         rewards=env.transition.rewards,
         collect_prev_infos=collect_prev_infos,
         collect_transitions=False,
-        enable_prefix=False,
+        enable_rlt=False,
         include_final_value=False,
     )
 
@@ -2577,6 +2577,8 @@ def test_history_reward_assignment_matches_main_across_chunks():
     [
         ("rlt_ac", "ac"),
         ("rlt_td3", "td3"),
+        ("flex_rlt_ac", "ac"),
+        ("flex_rlt_td3", "td3"),
         ("prefix_off_policy", "ac"),
         ("prefix_off_policy", "td3"),
     ],
@@ -3546,7 +3548,7 @@ def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(monkeypatch):
     monkeypatch.setattr(scheduler_module, "decoupled_build_recv_plan", lambda **_: plan)
 
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
@@ -3800,7 +3802,7 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
             return _HangingGet(fut)
 
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
@@ -3832,7 +3834,7 @@ def test_dagger_beta_depends_on_each_requests_own_epoch():
     from rlinf.envs.layout import EnvLayout
 
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.expert_model = object()
@@ -3873,7 +3875,7 @@ def test_dagger_beta_depends_on_each_requests_own_epoch():
 
 def test_decoupled_policy_route_round_trip():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.env_decoupled_mode = True
@@ -3951,7 +3953,7 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
     route_key = ("route",)
     plan = SimpleNamespace(entries=[SimpleNamespace(key=route_key)] * 3)
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.batch_router = {"policy": []}
@@ -4099,7 +4101,7 @@ def test_env_evaluate_uses_async_channel_receive():
     env.eval_num_envs_per_stage = 1
     env.eval_batch_size = 1
     env.eval_enable_offload = False
-    env.enable_prefix = False
+    env.enable_rlt = False
     env.eval_assignment = EnvAssignment(
         name=None,
         cfg=OmegaConf.create({"auto_reset": True}),
@@ -4295,7 +4297,7 @@ def _serve_one_source(rollout, *policy_inputs):
 
 def test_rollout_completes_each_epoch_through_policy_inputs():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.cfg = OmegaConf.create({"env": {"train": {"auto_reset": True}}})
@@ -4305,7 +4307,7 @@ def test_rollout_completes_each_epoch_through_policy_inputs():
     rollout.n_train_chunk_steps = 2
     rollout.num_pipeline_stages = 1
     rollout.env_decoupled_mode = False
-    rollout.enable_prefix = False
+    rollout.enable_rlt = False
     rollout.collect_transitions = False
     rollout.expert_model = None
     rollout.enable_dagger = False
@@ -4398,12 +4400,12 @@ def test_rollout_completes_each_epoch_through_policy_inputs():
 
 def test_rollout_runs_one_forward_pass_per_observation_format():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.train_layout = EnvLayout(OmegaConf.create({}), 3, "env.train")
     rollout.collect_transitions = False
-    rollout.enable_prefix = False
+    rollout.enable_rlt = False
     rollout.expert_model = None
     rollout.enable_dagger = False
     rollout._send_actions = Mock()
@@ -4469,12 +4471,12 @@ def _record_predictions(calls: list):
 
 def test_rollout_keeps_envs_with_different_policy_fields_in_separate_forward_passes():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.train_layout = _policy_field_layout("env.train")
     rollout.collect_transitions = False
-    rollout.enable_prefix = False
+    rollout.enable_rlt = False
     rollout.expert_model = None
     rollout.enable_dagger = False
     rollout._send_actions = Mock()
@@ -4507,7 +4509,7 @@ def test_rollout_keeps_envs_with_different_policy_fields_in_separate_forward_pas
 
 def test_rollout_bootstraps_each_env_final_with_its_policy_fields():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="env"))
@@ -4516,9 +4518,9 @@ def test_rollout_bootstraps_each_env_final_with_its_policy_fields():
     rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
     rollout.batch_bootstrap_inference = True
     rollout.value_only_bootstrap = False
-    rollout.enable_prefix = False
+    rollout.enable_rlt = False
     rollout.enable_dagger = False
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.collect_transitions = False
@@ -4560,14 +4562,14 @@ class _StopServing(Exception):
 
 def _eval_rollout(decoupled: bool) -> MultiStepRolloutWorker:
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.eval_layout = _policy_field_layout("env.eval")
     rollout.env_decoupled_mode = decoupled
     rollout.enable_offload = False
-    rollout.enable_prefix = False
-    rollout.prefix_runtime = None
+    rollout.enable_rlt = False
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="env"))
@@ -4708,7 +4710,7 @@ def test_eval_skips_the_rest_of_an_epoch_an_env_worker_ended_early():
 
 def test_rollout_routes_external_input_without_model_inference():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.cfg = OmegaConf.create({"env": {"train": {"auto_reset": True}}})
@@ -4718,7 +4720,7 @@ def test_rollout_routes_external_input_without_model_inference():
     rollout.n_train_chunk_steps = 2
     rollout.num_pipeline_stages = 1
     rollout.env_decoupled_mode = False
-    rollout.enable_prefix = False
+    rollout.enable_rlt = False
     rollout.collect_transitions = False
     rollout.expert_model = None
     rollout.enable_dagger = False
@@ -4946,7 +4948,7 @@ def test_smooth_intervention_holds_at_the_last_commanded_step():
 @pytest.mark.parametrize("early_stop", [False, True])
 def test_rollout_merges_episode_boundaries_and_eval_early_stop(early_stop):
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     dones = torch.tensor([[False, True]])
@@ -4971,10 +4973,10 @@ def test_rollout_merges_episode_boundaries_and_eval_early_stop(early_stop):
 @pytest.mark.parametrize("value_only", [False, True])
 def test_rollout_runs_requested_terminal_inference_without_a_value_head(value_only):
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
-    rollout.enable_prefix = False
+    rollout.enable_rlt = False
     rollout.batch_bootstrap_inference = False
     rollout.value_only_bootstrap = value_only
     rollout.enable_dagger = False
@@ -5012,10 +5014,10 @@ def test_rollout_runs_requested_terminal_inference_without_a_value_head(value_on
 
 def test_rollout_reuses_policy_obs_for_transition_next_obs():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
-    rollout.enable_prefix = False
+    rollout.enable_rlt = False
     rollout.collect_transitions = True
     actor_channel = Mock()
     policy_obs = {"states": torch.ones(1, 4)}
@@ -5036,13 +5038,10 @@ def test_rollout_reuses_policy_obs_for_transition_next_obs():
     assert part.next_rlt_obs is None
 
 
-@pytest.mark.parametrize("prefix", [False, True])
-def test_rollout_keeps_feature_observations_for_rlt_and_prefix(prefix):
+def test_rollout_keeps_feature_observations_for_prefix():
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = not prefix
-    rollout.enable_prefix = prefix
+    rollout.rlt_runtime = None
+    rollout.enable_rlt = True
     rollout.batch_bootstrap_inference = False
     rollout.enable_dagger = False
     rollout.collect_transitions = True
@@ -5079,13 +5078,13 @@ def test_rollout_keeps_feature_observations_for_rlt_and_prefix(prefix):
 @pytest.mark.parametrize("batch_bootstrap", [False, True])
 def test_rollout_terminal_values_preserve_observations_and_routes(batch_bootstrap):
     rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.batch_bootstrap_inference = batch_bootstrap
     rollout.value_only_bootstrap = True
-    rollout.enable_prefix = False
-    rollout.prefix_runtime = None
+    rollout.enable_rlt = False
+    rollout.rlt_runtime = None
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.enable_dagger = False
@@ -5638,12 +5637,12 @@ def test_env_receives_actions_and_feedback_in_both_modes(
 
 
 def test_prefix_replay_rejects_recorded_row_without_current_observation():
-    from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
+    from rlinf.algorithms.rlt.data.replay import RLTReplayService
 
     cfg = OmegaConf.create(
         {"algorithm": {"rlt_transition_replay": True}, "env": {"train": {}}}
     )
-    replay = PrefixReplayService(cfg)
+    replay = RLTReplayService(cfg)
     replay.bind_buffers(TrajectoryReplayBuffer(), None)
     trajectory = Trajectory(
         actions=torch.zeros(1, 1, 2),
@@ -6418,8 +6417,8 @@ def test_rollout_value_only_bootstrap_checks_policy_capability_and_config(monkey
         worker.enable_opd = False
         worker.enable_cuda_graph = False
         worker.enable_offload = False
-        worker.enable_prefix = False
-        worker.prefix_runtime = None
+        worker.enable_rlt = False
+        worker.rlt_runtime = None
         worker.rlt_feature_model = None
         worker.enable_rlt = False
         worker.torch_device_type = "cpu"
@@ -6434,7 +6433,7 @@ def test_rollout_value_only_bootstrap_checks_policy_capability_and_config(monkey
 
     ok_worker = _make_worker(_CustomValuePolicy)
     ok_worker.init_worker()
-    ok_worker.enable_prefix = False
+    ok_worker.enable_rlt = False
     ok_worker.enable_dagger = False
     assert torch.equal(
         ok_worker._predict_bootstrap({"states": torch.zeros(1, 2)})["prev_values"],

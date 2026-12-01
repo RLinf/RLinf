@@ -37,7 +37,7 @@ import torch
 from omegaconf import OmegaConf
 
 from rlinf.algorithms.losses import compute_ppo_critic_loss
-from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
+from rlinf.algorithms.rlt import build_rlt_algorithm
 from rlinf.algorithms.refl_scorers import build_refl_scorer, register_refl_scorer
 from rlinf.config import SupportedModel, validate_embodied_cfg
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
@@ -3467,7 +3467,7 @@ def test_phyai_eval_worker_accepts_a_config_without_algorithm(monkeypatch):
     worker = _build_phyai_worker(monkeypatch, _phyai_cfg(only_eval=True))
 
     assert worker.only_eval
-    assert not worker.enable_prefix
+    assert not worker.enable_rlt
     assert worker.weight_syncer is None
 
 
@@ -4215,15 +4215,20 @@ def test_maniskill_prefix_configs_build_policy_and_losses(
                 "+rollout.model.load_to_device=false",
             ],
         )
+    from rlinf.algorithms.rlt.config import (
+        is_rlt_loss,
+        resolve_rlt_algorithm_name,
+    )
+
     OmegaConf.resolve(cfg)
-    assert cfg.algorithm.name == algorithm_name
-    assert cfg.algorithm.loss_type == "prefix_off_policy"
+    assert is_rlt_loss(cfg.algorithm.loss_type)
+    assert resolve_rlt_algorithm_name(cfg) == algorithm_name
     assert cfg.algorithm.entropy_tuning.alpha_type == "fixed_alpha"
     assert cfg.algorithm.entropy_tuning.initial_alpha == 0.0
     assert cfg.actor.model.actor_head.name == actor_head
     assert cfg.actor.model.critic_head.name == critic_head
 
-    algorithm = build_prefix_off_policy_algorithm(cfg)
+    algorithm = build_rlt_algorithm(cfg)
     model = get_model(cfg.actor.model)
     rollout_model = get_model(cfg.rollout.model)
     rollout_model.load_state_dict(model.state_dict())
@@ -4352,18 +4357,18 @@ def _make_prefix_training_case(algorithm_name, critic_head):
         torch_dtype=torch.float32,
         update_step=3,
     )
-    return build_prefix_off_policy_algorithm(cfg), context, batch
+    return build_rlt_algorithm(cfg), context, batch
 
 
 def test_prefix_algorithm_extends_only_losses_and_target_actions():
-    from rlinf.algorithms.prefix_off_policy import (
-        PrefixAlgorithmRequirements,
-        PrefixOffPolicyAlgorithm,
+    from rlinf.algorithms.rlt import (
+        RLTAlgorithmRequirements,
+        RLTAlgorithm,
     )
     from rlinf.models.embodiment.base_policy import ForwardType
 
-    class ScaledCriticAlgorithm(PrefixOffPolicyAlgorithm):
-        requirements = PrefixAlgorithmRequirements(actor_distribution="stochastic")
+    class ScaledCriticAlgorithm(RLTAlgorithm):
+        requirements = RLTAlgorithmRequirements(actor_distribution="stochastic")
 
         def critic_loss(self, context, batch):
             loss, metrics = super().critic_loss(context, batch)
@@ -4529,8 +4534,8 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         # A second microbatch must not let accumulated critic gradients change clipping.
         second_loss, _, _ = algorithm.actor_loss(context, batch)
         second_loss.backward()
-        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyRuntime,
+        from rlinf.workers.actor.fsdp_rlt_policy_worker import (
+            RLTPolicyRuntime,
         )
 
         actor_params = list(raw_model.actor_head.parameters())
@@ -4539,7 +4544,7 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         for p in raw_model.q_head.parameters():
             p.grad.mul_(1000)
         optimizer = torch.optim.SGD(actor_params, lr=0.01)
-        worker = object.__new__(PrefixOffPolicyRuntime)
+        worker = object.__new__(RLTPolicyRuntime)
         worker.model = context.model
         norm = worker.clip_optimizer_grad_norm(optimizer, max_norm=0.01)
         torch.testing.assert_close(norm, expected_norm)
@@ -4548,11 +4553,11 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         assert all(m.steps.item() == 1 for m in renorms)
 
         from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
-        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyFSDPPolicy,
+        from rlinf.workers.actor.fsdp_rlt_policy_worker import (
+            RLTFSDPPolicy,
         )
 
-        worker = object.__new__(PrefixOffPolicyFSDPPolicy)
+        worker = object.__new__(RLTFSDPPolicy)
         worker.cfg = context.cfg
         from rlinf.data.schema.embodied_trajectory import RolloutGeometry
         from rlinf.envs.layout import EnvLayout
@@ -4641,7 +4646,7 @@ def test_prefix_algorithms_enforce_declared_actor_capabilities(
     _, context, _ = _make_prefix_training_case(algorithm_name, "multi_q_mlp")
     context.cfg.actor.model.actor_head.name = actor_head
     with pytest.raises(ValueError, match=f"requires a {expected_distribution} actor"):
-        build_prefix_off_policy_algorithm(context.cfg)
+        build_rlt_algorithm(context.cfg)
 
 
 @pytest.mark.parametrize(
@@ -4665,7 +4670,7 @@ def test_prefix_algorithms_reject_unsupported_config_at_build(
     _, context, _ = _make_prefix_training_case(algorithm_name, "multi_q_mlp")
     OmegaConf.update(context.cfg, key, value)
     with pytest.raises(ValueError, match=match):
-        build_prefix_off_policy_algorithm(context.cfg)
+        build_rlt_algorithm(context.cfg)
 
 
 def _compose_prefix_config(monkeypatch, config_dir, config_name):
@@ -4769,7 +4774,7 @@ def test_steam_presets_use_each_checkpoint_for_normalization(monkeypatch, config
 
 
 def test_steam_calibration_preset_collects_without_a_phase_head(monkeypatch):
-    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
+    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
 
     cfg = _compose_prefix_config(
         monkeypatch,
@@ -4830,15 +4835,20 @@ def test_prefix_off_policy_loss_requires_prefix_obs_contract():
 
 
 def test_prefix_e2e_config_builds_current_policy_and_algorithm(monkeypatch):
+    from rlinf.algorithms.rlt.config import (
+        is_rlt_loss,
+        resolve_rlt_algorithm_name,
+    )
     from rlinf.models.embodiment.base_policy import ForwardType
 
     cfg = _compose_prefix_config(
         monkeypatch, "tests/e2e_tests/embodied", "maniskill_rlt_stage2_ac_mlp"
     )
-    assert cfg.algorithm.loss_type == "prefix_off_policy"
-    assert cfg.algorithm.name == "ac"
+    assert cfg.algorithm.loss_type == "rlt_ac"
+    assert is_rlt_loss(cfg.algorithm.loss_type)
+    assert resolve_rlt_algorithm_name(cfg) == "ac"
     assert cfg.actor.model.model_type == cfg.rollout.model.model_type == "prefix_policy"
-    algorithm = build_prefix_off_policy_algorithm(cfg)
+    algorithm = build_rlt_algorithm(cfg)
     model = get_model(cfg.actor.model)
     rollout_model = get_model(cfg.rollout.model)
     rollout_model.load_state_dict(model.state_dict())
@@ -4961,7 +4971,7 @@ def _steam_gate_cfg(**overrides):
 
 
 def test_steam_gate_emits_phase_features_only_for_ready_rows():
-    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
+    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
 
     gate = SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg())
 
@@ -5004,7 +5014,7 @@ def test_steam_gate_emits_phase_features_only_for_ready_rows():
 
 
 def test_steam_gate_maps_processor_cameras_to_env_observations():
-    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
+    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
 
     gate = SteamRoutingGate(
         _FakeSteamCritic(), _steam_gate_cfg(cameras={"image": "rgb"})
@@ -5660,7 +5670,7 @@ def test_prefix_actor_reference_dropout_only_enabled_for_positive_probability(
 
     _, context, batch = _make_prefix_training_case(algorithm_name, "multi_q_mlp")
     context.cfg.algorithm.reference_dropout_prob = probability
-    algorithm = build_prefix_off_policy_algorithm(context.cfg)
+    algorithm = build_rlt_algorithm(context.cfg)
     actor_requests = []
 
     def record_request(module, args, kwargs):
@@ -5679,12 +5689,12 @@ def test_prefix_actor_reference_dropout_only_enabled_for_positive_probability(
 
 
 def test_prefix_runtime_synchronizes_through_worker_platform(monkeypatch):
-    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import PrefixOffPolicyRuntime
+    from rlinf.workers.actor.fsdp_rlt_policy_worker import RLTPolicyRuntime
 
     platform = MagicMock(spec=["synchronize", "empty_cache"])
     barrier = MagicMock()
     monkeypatch.setattr(torch.distributed, "barrier", barrier)
-    runtime = PrefixOffPolicyRuntime()
+    runtime = RLTPolicyRuntime()
     runtime.torch_platform = platform
     runtime._synchronize_after_training()
     platform.synchronize.assert_called_once_with()
@@ -5742,7 +5752,7 @@ def test_prefix_td3_target_policy_smoothing(noise_sigma, noise_clip):
     algorithm, context, batch = _make_prefix_training_case("td3", "multi_q_mlp")
     context.cfg.algorithm.target_policy_noise = noise_sigma
     context.cfg.algorithm.target_noise_clip = noise_clip
-    algorithm = build_prefix_off_policy_algorithm(context.cfg)
+    algorithm = build_rlt_algorithm(context.cfg)
     with torch.no_grad():
         for parameter in context.target_model.actor_head.parameters():
             parameter.zero_()
@@ -5846,7 +5856,7 @@ def test_prefix_td3_exploration_adds_noise_before_clamping(raw):
 def test_steam_calibration_training_samples_respect_negative_budget(
     tmp_path, negative_limit, boundary, has_phase, expected_negative
 ):
-    from rlinf.algorithms.rlt.rlt_steam_phase_head import RLT_PHASE_FEATURE_KEY
+    from rlinf.algorithms.rlt.gates.steam_phase_head import RLT_PHASE_FEATURE_KEY
     from toolkits.rlt.calibrate_steam_gates import EpisodeRef, build_training_tensors
 
     trace_path = tmp_path / "trace_0.pt"
@@ -5879,8 +5889,8 @@ def test_steam_calibration_training_samples_respect_negative_budget(
 
 
 def test_steam_gate_uses_head_metadata_and_warns_on_overrides(tmp_path, caplog):
-    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
-    from rlinf.algorithms.rlt.rlt_steam_phase_head import SteamPhaseHead
+    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.rlt.gates.steam_phase_head import SteamPhaseHead
 
     path = tmp_path / "head.pt"
     head = SteamPhaseHead(input_dim=6, hidden_dim=2)
@@ -6767,8 +6777,8 @@ def test_phyai_launcher_parent_watchdog_kills_orphaned_child(tmp_path):
 
 
 def test_steam_gate_preserves_source_state_across_rebatching(tmp_path):
-    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
-    from rlinf.algorithms.rlt.rlt_steam_phase_head import SteamPhaseHead
+    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.rlt.gates.steam_phase_head import SteamPhaseHead
     from rlinf.data.schema.embodied_types import TrajectoryKey, TrajectorySource
 
     head = SteamPhaseHead(input_dim=6, hidden_dim=2)
@@ -8093,19 +8103,22 @@ def test_embodied_preset_configs_compose_cleanly():
         assert overridden.runner.max_epochs == 5
 
 
-def test_prefix_rollout_keeps_realworld_on_existing_rlt_route():
-    from rlinf.algorithms.prefix_off_policy.route import build_prefix_route
+def test_prefix_rollout_supports_realworld_on_unified_route():
+    from rlinf.algorithms.rlt.rollout.route import (
+        UnifiedRLTRoute,
+        build_rlt_route,
+    )
 
     cfg = OmegaConf.create(
         {"runner": {}, "algorithm": {}, "env": {"train": {"env_type": "real"}}}
     )
-    with pytest.raises(ValueError, match="real-world tasks retain the existing rlt_ac"):
-        build_prefix_route(cfg)
+    route = build_rlt_route(cfg)
+    assert isinstance(route, UnifiedRLTRoute)
 
 
 def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
-    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
-    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
+    from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
+    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
     from rlinf.data.schema.embodied_types import ActionPayload
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
@@ -8121,7 +8134,7 @@ def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
     gate = SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg())
     rollout = object.__new__(MultiStepRolloutWorker)
     rollout.version = 0
-    rollout.prefix_runtime = PrefixRolloutRuntime(
+    rollout.rlt_runtime = RLTRolloutRuntime(
         OmegaConf.create(
             {
                 "runner": {},

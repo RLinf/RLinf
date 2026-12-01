@@ -2081,6 +2081,7 @@ def test_every_keyboard_wrapper_shares_the_session(monkeypatch):
         KeyboardEvalControlWrapper,
         KeyboardRewardDoneMultiStageWrapper,
         KeyboardRewardDoneWrapper,
+        KeyboardRLTPolicySwitchRewardWrapper,
         KeyboardRLTPolicySwitchWrapper,
         KeyboardStartEndWrapper,
     )
@@ -2089,6 +2090,7 @@ def test_every_keyboard_wrapper_shares_the_session(monkeypatch):
     for wrapper in (
         KeyboardEvalControlWrapper,
         KeyboardRLTPolicySwitchWrapper,
+        KeyboardRLTPolicySwitchRewardWrapper,
         KeyboardStartEndWrapper,
         KeyboardRewardDoneWrapper,
         KeyboardRewardDoneMultiStageWrapper,

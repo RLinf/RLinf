@@ -24,13 +24,11 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.algorithms.expert import build_expert_model_config
-from rlinf.algorithms.prefix_off_policy.config import is_prefix_off_policy_loss
-from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
-from rlinf.algorithms.prefix_off_policy.transition import (
+from rlinf.algorithms.rlt.config import is_rlt_loss
+from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
+from rlinf.algorithms.rlt.data.transition import (
     extract_prefix_obs_from_forward_inputs,
 )
-from rlinf.algorithms.rlt import build_rlt_route, predict_rlt_actions
-from rlinf.algorithms.rlt.transition import extract_rlt_obs_from_forward_inputs
 from rlinf.config import SupportedModel
 from rlinf.data.schema.embodied_types import (
     ActionPayload,
@@ -113,8 +111,7 @@ class MultiStepRolloutWorker(Worker):
         self.collect_transitions = self.cfg.rollout.get("collect_transitions", False)
         self.enable_dagger = self.algorithm_cfg.get("loss_type") == "embodied_dagger"
         self.enable_opd = self.algorithm_cfg.get("adv_type") == "opd"
-        self.enable_rlt = self.algorithm_cfg.get("loss_type") in {"rlt_ac", "rlt_td3"}
-        self.enable_prefix = is_prefix_off_policy_loss(
+        self.enable_rlt = is_rlt_loss(
             self.algorithm_cfg.get("loss_type")
         )
         self.batch_bootstrap_inference = bool(
@@ -124,9 +121,7 @@ class MultiStepRolloutWorker(Worker):
             self.cfg.rollout.get("value_only_bootstrap", False)
         )
         self.expert_model = None
-        self.prefix_runtime = None
-        self.rlt_feature_model = None
-        self.rlt_route = None
+        self.rlt_runtime = None
 
         self.total_num_train_envs = (
             cfg.env.train.total_num_envs if self.enable_train else 0
@@ -202,10 +197,10 @@ class MultiStepRolloutWorker(Worker):
     @property
     def collect_raw_transition_obs(self) -> bool:
         """Return whether Actor training requires raw transition observations."""
-        return self.collect_transitions and not (self.enable_prefix or self.enable_rlt)
+        return self.collect_transitions and not self.enable_rlt
 
     def init_worker(self):
-        if self.enable_prefix:
+        if self.enable_rlt:
             rollout_model_config = OmegaConf.merge(
                 OmegaConf.to_container(self.model_cfg, resolve=True),
                 OmegaConf.to_container(self.cfg.rollout.model, resolve=True),
@@ -228,28 +223,18 @@ class MultiStepRolloutWorker(Worker):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             self.hf_model.load_state_dict(model_dict)
 
-        self.prefix_runtime = PrefixRolloutRuntime.build(
+        self.rlt_runtime = RLTRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"
         )
-
-        rlt_feature_model_config = OmegaConf.select(
-            self.cfg, "rollout.rlt_feature_model", default=None
-        )
-        if rlt_feature_model_config is not None:
-            self.rlt_feature_model = get_model(copy.deepcopy(rlt_feature_model_config))
-            self.rlt_feature_model.eval()
-            self.rlt_feature_model.requires_grad_(False)
-            self.rlt_route = build_rlt_route(self.cfg)
 
         if (
             self.cfg.rollout.get("expert_model", None)
             and not self.enable_opd
-            and self.prefix_runtime is None
+            and self.rlt_runtime is None
         ):
             expert_model_config = build_expert_model_config(
                 self.cfg,
                 self.model_cfg,
-                rlt_feature_model_config=rlt_feature_model_config,
             )
             self.expert_model = get_model(expert_model_config)
 
@@ -714,8 +699,8 @@ class MultiStepRolloutWorker(Worker):
         policy_kwargs: dict[str, Any] | None = None,
         dagger_beta: float | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        if self.prefix_runtime is not None:
-            if mode == "train" and self.prefix_runtime.gate is not None:
+        if self.rlt_runtime is not None:
+            if mode == "train" and self.rlt_runtime.gate is not None:
                 resets = [
                     source.key.chunk_id == 0
                     and not self.train_layout.spec_of_rank(source.key.env_rank).cfg.get(
@@ -736,21 +721,8 @@ class MultiStepRolloutWorker(Worker):
                             reset_mask[offset : offset + source.size] = True
                         offset += source.size
                     request = replace(request, dones=reset_mask)
-            return self.prefix_runtime.predict(
+            return self.rlt_runtime.predict(
                 request, mode=mode, version=self.version, stage_id=stage_id
-            )
-        if self.rlt_feature_model is not None:
-            return predict_rlt_actions(
-                policy_model=self.hf_model,
-                feature_model=self.rlt_feature_model,
-                rlt_route=self.rlt_route,
-                env_obs=request.obs,
-                final_obs=request.final_obs,
-                mode=mode,
-                version=self.version,
-                rlt_switch_flags=request.rlt_switch_flags,
-                intervene_requested=request.intervene_flags,
-                expert_model=self.expert_model,
             )
         return self.predict(
             request.obs,
@@ -844,8 +816,14 @@ class MultiStepRolloutWorker(Worker):
         """Restore compressed current and transition observations in place."""
         policy_input.obs = decompress_obs(policy_input.obs)
         for env_part in policy_input.env_parts:
-            if env_part is not None and env_part.next_obs is not None:
+            if env_part is None:
+                continue
+            if env_part.next_obs is not None:
                 env_part.next_obs = decompress_obs(env_part.next_obs)
+            if env_part.intermediate_obs is not None:
+                env_part.intermediate_obs = [
+                    decompress_obs(obs) for obs in env_part.intermediate_obs
+                ]
         return policy_input
 
     @classmethod
@@ -886,10 +864,9 @@ class MultiStepRolloutWorker(Worker):
     ) -> dict[str, Any]:
         if self.model_cfg.model_type == SupportedModel.PSI0.value or (
             self.value_only_bootstrap
-            and not (self.enable_prefix or self.enable_rlt)
+            and not self.enable_rlt
             and not self.enable_dagger
-            and self.prefix_runtime is None
-            and self.rlt_feature_model is None
+            and self.rlt_runtime is None
             and self._can_predict_value_only()
         ):
             return {"prev_values": self.hf_model.predict_value_batch(env_obs)}
@@ -909,10 +886,14 @@ class MultiStepRolloutWorker(Worker):
     ) -> None:
         next_obs = env_part.next_obs if env_part.next_obs is not None else policy_obs
         final_prev_values = None
+        intermediate_rlt_obs = None
         # Terminal inference contributes values or transition features only.
-        if self.prefix_runtime is not None:
-            next_rlt_obs = self.prefix_runtime.transition_obs(
+        if self.rlt_runtime is not None:
+            next_rlt_obs = self.rlt_runtime.transition_obs(
                 env_part, policy_obs, next_rlt_obs
+            )
+            intermediate_rlt_obs = self.rlt_runtime.intermediate_transition_obs(
+                env_part
             )
         elif env_part.requires_inference:
             if next_obs is None:
@@ -925,22 +906,16 @@ class MultiStepRolloutWorker(Worker):
                 else self._predict_bootstrap(next_obs, policy_kwargs)
             )
             values = result.get("prev_values")
-            if (
-                self.enable_rlt
-                and self.model_cfg.model_type != SupportedModel.PSI0.value
-            ):
-                next_rlt_obs = extract_rlt_obs_from_forward_inputs(
-                    result.get("forward_inputs"), transition=True
-                )
             if values is not None:
                 final_prev_values = values.cpu().contiguous()
         # Republish environment-owned data here to keep one Actor-channel writer.
         actor_channel.put(
             env_part.complete(
                 next_obs=(next_obs if self.collect_raw_transition_obs else None),
-                next_rlt_obs=next_rlt_obs
-                if (self.enable_prefix or self.enable_rlt)
-                else None,
+                next_rlt_obs=next_rlt_obs if self.enable_rlt else None,
+                intermediate_rlt_obs=(
+                    intermediate_rlt_obs if self.enable_rlt else None
+                ),
                 final_prev_values=final_prev_values,
             ),
             async_op=True,
@@ -963,18 +938,14 @@ class MultiStepRolloutWorker(Worker):
         if len(policy_input.env_parts) != len(policy_input.request_sizes):
             raise ValueError("Environment parts and request sizes must align.")
 
-        if self.prefix_runtime is not None and policy_input.is_last:
-            self.prefix_runtime.prepare_transitions(policy_input)
+        if self.rlt_runtime is not None and policy_input.is_last:
+            self.rlt_runtime.prepare_transitions(policy_input)
         part_count = len(policy_input.env_parts)
         next_rlt_obs = (
             extract_prefix_obs_from_forward_inputs(forward_inputs, transition=True)
-            if self.enable_prefix and forward_inputs is not None
+            if self.enable_rlt and forward_inputs is not None
             else None
         )
-        if self.enable_rlt and forward_inputs is not None:
-            next_rlt_obs = extract_rlt_obs_from_forward_inputs(
-                forward_inputs, transition=True
-            )
         next_rlt_observations = (
             split_batch_value(next_rlt_obs, policy_input.request_sizes)
             if next_rlt_obs is not None
@@ -996,9 +967,9 @@ class MultiStepRolloutWorker(Worker):
         bootstrap_results = [None] * part_count
         if (
             self.batch_bootstrap_inference
-            and not (self.enable_prefix or self.enable_rlt)
+            and not self.enable_rlt
             and not self.enable_dagger
-            and self.prefix_runtime is None
+            and self.rlt_runtime is None
         ):
             indices = [
                 index
@@ -1100,8 +1071,8 @@ class MultiStepRolloutWorker(Worker):
         diagnostics: dict[str, Any] | None,
     ) -> torch.Tensor | ActionPayload:
         """Build optional runtime feedback without changing plain action transport."""
-        if self.prefix_runtime is not None:
-            return self.prefix_runtime.action_payload(actions, diagnostics)
+        if self.rlt_runtime is not None:
+            return self.rlt_runtime.action_payload(actions, diagnostics)
         return actions.detach().cpu().contiguous()
 
     def _serve_policy_inputs(
@@ -1498,8 +1469,8 @@ class MultiStepRolloutWorker(Worker):
     async def evaluate(self, input_channel: Channel, output_channel: Channel):
         if self.enable_offload:
             self.reload_model()
-        if self.prefix_runtime is not None:
-            self.prefix_runtime.reset("eval")
+        if self.rlt_runtime is not None:
+            self.rlt_runtime.reset("eval")
         if self.env_decoupled_mode:
             while True:
                 (
@@ -1586,7 +1557,7 @@ class MultiStepRolloutWorker(Worker):
                                 )
                                 left[rank] = (left[rank] - 1) // epoch * epoch
                             continue
-                        if self.prefix_runtime is not None:
+                        if self.rlt_runtime is not None:
                             for rank, shard in zip(group, shards):
                                 spec = self.eval_layout.spec_of_rank(rank)
                                 epoch_steps = spec.chunk_steps(
@@ -1687,22 +1658,18 @@ class MultiStepRolloutWorker(Worker):
             self.hf_model.release_cuda_graph()
         with pinned_offload_context():
             self.hf_model.to("cpu")
-            if self.prefix_runtime is not None:
-                self.prefix_runtime.to("cpu")
+            if self.rlt_runtime is not None:
+                self.rlt_runtime.to("cpu")
             if self.expert_model is not None:
                 self.expert_model.to("cpu")
-            if self.rlt_feature_model is not None:
-                self.rlt_feature_model.to("cpu")
         self.torch_platform.empty_cache()
 
     def reload_model(self):
         self.hf_model.to(self.device)
-        if self.prefix_runtime is not None:
-            self.prefix_runtime.to(self.device)
+        if self.rlt_runtime is not None:
+            self.rlt_runtime.to(self.device)
         if self.expert_model is not None:
             self.expert_model.to(self.device)
-        if self.rlt_feature_model is not None:
-            self.rlt_feature_model.to(self.device)
         if self.enable_cuda_graph:
             self.hf_model.capture_cuda_graph(
                 train_batch_size=self.per_node_train_batch_size,
