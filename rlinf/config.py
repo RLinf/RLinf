@@ -1927,18 +1927,6 @@ def validate_embodied_cfg(cfg):
     component_placement = HybridComponentPlacement(cfg, Cluster())
     stage_num = cfg.rollout.pipeline_stage_num
     env_world_size = component_placement.get_world_size("env")
-    if (
-        model_type == SupportedModel.LINGBOTVLAV2
-        and not only_eval
-        and algorithm_cfg.get("recompute_logprobs", False)
-    ):
-        from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
-            validate_batch_shape,
-        )
-
-        validate_batch_shape(
-            cfg, component_placement.get_world_size("rollout"), stage_num
-        )
     if model_type == SupportedModel.PSI0:
         assert component_placement.get_world_size("rollout") == env_world_size, (
             "Psi0 SIMPLE requires equal env and rollout worker counts: "
@@ -2176,6 +2164,16 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (
             "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"
         )
+        if model_type == SupportedModel.LINGBOTVLAV2 and algorithm_cfg.get(
+            "recompute_logprobs", False
+        ):
+            from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+                validate_batch_shape,
+            )
+
+            validate_batch_shape(
+                cfg, component_placement.get_world_size("rollout"), stage_num
+            )
         train_envs_per_stage = (
             cfg.env.train.total_num_envs // env_world_size // stage_num
         )

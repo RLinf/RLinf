@@ -176,11 +176,11 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
            rollout.model.lingbotvlav2.robot_config_path=./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml \
            rollout.model.lingbotvlav2.stats_path=./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
 
-      默认情况下，rollout 与 64 个评测环境共用一张 GPU。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境（详见 :doc:`../../examples/embodied/lingbotvlav2`）。
+      默认配置使用 8 个 rollout worker 和 8 个 env worker，各占一张 GPU，每张 GPU 跑 8 个环境，40 GB 卡即可运行。文档中的结果表使用 4 张卡、每卡 16 个环境，可传入 ``cluster.component_placement.rollout=0-3`` 与 ``cluster.component_placement.env=0-3`` 复现。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境（详见 :doc:`../../examples/embodied/lingbotvlav2`）。
 
 .. note::
 
-   **显存与全种子覆盖：** 默认配置使用 ``total_num_envs: 128`` 与 ``use_fixed_reset_state_ids: True``，每轮约覆盖 150–320 条任务种子中的 128 条。内存或显存受限时可调小 ``env.eval.total_num_envs``\ （或开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True``）；如需覆盖全部种子，将 ``use_fixed_reset_state_ids`` 设为 ``False`` 并配合 ``auto_reset: True`` 与更大的 ``max_steps_per_rollout_epoch``\ （详见 :ref:`评测配置详解 <robotwin-eval-config>`）。
+   **显存与全种子覆盖：** 多数默认配置使用 ``total_num_envs: 128``\ （LingBotVLA 2.0 为 ``64``\ ）与 ``use_fixed_reset_state_ids: True``，每轮覆盖对应数量的任务种子（每个任务 150–320 条）。内存或显存受限时可调小 ``env.eval.total_num_envs``\ （或开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True``）；如需覆盖全部种子，将 ``use_fixed_reset_state_ids`` 设为 ``False`` 并配合 ``auto_reset: True`` 与更大的 ``max_steps_per_rollout_epoch``\ （详见 :ref:`评测配置详解 <robotwin-eval-config>`）。
 
 在 AMD ROCm 上安装需加 ``--platform amd``，并在任务配置中设 ``planner_backend: mplib``\ （详见 :ref:`在不同硬件后端上运行 <robotwin-hardware>`）。``run_eval.sh`` 会将 ``ROBOTWIN_PATH`` 加入 ``PYTHONPATH``，``env.eval.assets_path`` 指向 ``assets/`` 的父目录。RLinf 默认使用 ``0.01 m`` 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视角裁掉夹爪手指（可通过 ``env.eval.camera_near`` 修改，设为 ``null`` 沿用 RoboTwin 默认 ``0.1 m``）。
 
@@ -223,7 +223,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
 .. dropdown:: 评测配置详解
 
-   RoboTwin 评测对 ``eval_seeds.json`` 中预筛选的 **success seeds**\ （22 个任务，每任务 150–320 条种子）各跑一条轨迹，汇总 ``eval/success_once``。启动时全局打乱种子并按 worker 无重叠切分。默认配置（``total_num_envs: 128``、``rollout_epoch: 1``、``use_fixed_reset_state_ids: True``）每轮评测约 128 条轨迹；设置 ``use_fixed_reset_state_ids: False`` 可在 ``auto_reset`` 时自动切换后续种子。
+   RoboTwin 评测对 ``eval_seeds.json`` 中预筛选的 **success seeds**\ （22 个任务，每任务 150–320 条种子）各跑一条轨迹，汇总 ``eval/success_once``。启动时全局打乱种子并按 worker 无重叠切分。默认配置（``total_num_envs: 128``，LingBotVLA 2.0 为 ``64``；``rollout_epoch: 1``、``use_fixed_reset_state_ids: True``）每轮评测对应数量的轨迹；设置 ``use_fixed_reset_state_ids: False`` 可在 ``auto_reset`` 时自动切换后续种子。
 
    **示例任务种子数与步数上限**
 

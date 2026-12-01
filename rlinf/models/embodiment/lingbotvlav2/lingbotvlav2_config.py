@@ -31,7 +31,7 @@ def validate_actor_fsdp(actor_cfg: DictConfig) -> None:
         or torch_dtype_from_precision(param_dtype) != torch.bfloat16
     ):
         raise ValueError(
-            "LingBot-VLA V2 PPO keeps trainable weights in fp32 and computes "
+            "LingBot-VLA V2 keeps trainable weights in fp32 and computes "
             "in bf16; expected actor.model.precision=fp32 and "
             "actor.fsdp_config.mixed_precision.param_dtype=bf16, got "
             f"{actor_cfg.model.precision!r} and {param_dtype!r}."
@@ -52,6 +52,11 @@ def validate_batch_shape(
     both passes must split their batches into chunks of the same size.
     """
     fmb = cfg.actor.model.forward_micro_batch_size
+    if not isinstance(fmb, int) or isinstance(fmb, bool) or fmb < 1:
+        raise ValueError(
+            "Expected a positive int for actor.model.forward_micro_batch_size, "
+            f"got {fmb!r}."
+        )
     rollout_fmb = cfg.rollout.model.get("forward_micro_batch_size", fmb)
     if rollout_fmb != fmb:
         raise ValueError(
@@ -64,7 +69,20 @@ def validate_batch_shape(
             f"actor.model.forward_micro_batch_size ({fmb}), got "
             f"{cfg.actor.micro_batch_size}."
         )
-    envs_per_stage = cfg.env.train.total_num_envs // rollout_world_size // stage_num
+    total_envs = cfg.env.train.total_num_envs
+    divisor = rollout_world_size * stage_num
+    if divisor < 1:
+        raise ValueError(
+            "Expected at least one rollout worker and one pipeline stage, got "
+            f"{rollout_world_size} rollout workers and {stage_num} stages."
+        )
+    if not isinstance(total_envs, int) or total_envs <= 0 or total_envs % divisor:
+        raise ValueError(
+            "Expected env.train.total_num_envs to be a positive multiple of "
+            "rollout workers * rollout.pipeline_stage_num "
+            f"({divisor}), got {total_envs!r}."
+        )
+    envs_per_stage = total_envs // divisor
     if envs_per_stage % fmb != 0:
         raise ValueError(
             "Expected the envs per rollout worker and pipeline stage "

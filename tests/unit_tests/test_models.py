@@ -7400,7 +7400,10 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
 def test_lingbotvlav2_grpo_smoke_config_composes(monkeypatch):
     from hydra import compose, initialize_config_dir
 
-    from rlinf.config import validate_embodied_cfg
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_actor_fsdp,
+        validate_batch_shape,
+    )
 
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("REPO_PATH", str(root))
@@ -7425,26 +7428,33 @@ def test_lingbotvlav2_grpo_smoke_config_composes(monkeypatch):
     assert (
         cfg.env.eval.total_num_envs // 2
     ) % cfg.actor.model.forward_micro_batch_size == 0
-    validate_embodied_cfg(cfg)
+    validate_actor_fsdp(cfg.actor)
+    validate_batch_shape(
+        cfg, rollout_world_size=2, stage_num=cfg.rollout.pipeline_stage_num
+    )
 
 
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
+        ({"actor.model.forward_micro_batch_size": 0}, "positive int"),
+        ({"actor.model.forward_micro_batch_size": -2}, "positive int"),
         ({"actor.model.forward_micro_batch_size": 4}, "micro_batch_size"),
         ({"rollout.model.forward_micro_batch_size": 1}, "rollout.model"),
         (
             {"actor.micro_batch_size": 3, "actor.model.forward_micro_batch_size": 3},
             "envs per rollout worker",
         ),
+        ({"env.train.total_num_envs": 5}, "positive multiple"),
+        ({"env.train.total_num_envs": 1}, "positive multiple"),
     ],
 )
-def test_lingbotvlav2_rejects_rollout_and_replay_batch_shapes_that_differ(
-    monkeypatch, overrides, message
-):
+def test_lingbotvlav2_rejects_invalid_batch_shapes(monkeypatch, overrides, message):
     from hydra import compose, initialize_config_dir
 
-    from rlinf.config import validate_embodied_cfg
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
 
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("REPO_PATH", str(root))
@@ -7459,7 +7469,9 @@ def test_lingbotvlav2_rejects_rollout_and_replay_batch_shapes_that_differ(
         )
     OmegaConf.resolve(cfg)
     with pytest.raises(ValueError, match=message):
-        validate_embodied_cfg(cfg)
+        validate_batch_shape(
+            cfg, rollout_world_size=2, stage_num=cfg.rollout.pipeline_stage_num
+        )
 
 
 def test_lingbotvlav2_names_the_placeholder_path_it_cannot_find(tmp_path):
