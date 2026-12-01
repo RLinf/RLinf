@@ -24,11 +24,7 @@ from uuid import uuid4
 from omegaconf import DictConfig
 
 from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
-from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
-from rlinf.models.embodiment.qwen_vlm.conversation import (
-    render_incremental_user_delta,
-)
-from rlinf.models.embodiment.qwen_vlm.protocol import (
+from rlinf.agents.embodied.protocol import (
     DEFAULT_REASONING_EFFORT,
     LIBERO_SCHEMA,
     ROBODOJO_SCHEMA,
@@ -39,6 +35,8 @@ from rlinf.models.embodiment.qwen_vlm.protocol import (
     parse_action,
     system_prompt,
 )
+from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
+from rlinf.data.multimodal_episode import render_incremental_user_delta
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
     GroupDiscarded,

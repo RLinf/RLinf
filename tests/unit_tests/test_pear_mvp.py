@@ -19,6 +19,11 @@ import numpy as np
 import pytest
 import torch
 
+from rlinf.agents.embodied.protocol import (
+    InvalidAction,
+    action_to_vector,
+    parse_action,
+)
 from rlinf.algorithms.pear_score_centering import score_centering_correction
 from rlinf.algorithms.utils import preprocess_loss_inputs
 from rlinf.envs.sim.libero.vlm_controller import (
@@ -35,15 +40,6 @@ from rlinf.envs.sim.libero.vlm_controller import (
     execute_action as execute_libero_action,
 )
 from rlinf.envs.sim.robodojo.vlm_action import execute_action, validate_action
-from rlinf.models.embodiment.qwen_vlm.policy import (
-    QwenVLMPolicy,
-    response_logprobs_from_logits,
-)
-from rlinf.models.embodiment.qwen_vlm.protocol import (
-    InvalidAction,
-    action_to_vector,
-    parse_action,
-)
 from rlinf.utils.nested_dict_process import pad_stack_list_of_dict_tensor
 from rlinf.utils.utils import preprocess_embodied_batch
 
@@ -153,21 +149,6 @@ def test_pd_grip_and_stall():
     assert execute_libero_action(None, None, native_budget=10)["outcome"] == "parse"
 
 
-def test_replayed_response_logprobs_match_and_mask_prompt_gradients():
-    torch.manual_seed(0)
-    logits = torch.randn(1, 5, 7, requires_grad=True)
-    input_ids = torch.randint(0, 7, (1, 5))
-    response_index = torch.tensor([[3, 4, 0]])
-    logprobs = response_logprobs_from_logits(logits, input_ids, response_index)
-    shifted = torch.log_softmax(logits[:, :-1].float(), dim=-1)
-    assert logprobs[0, 0] == shifted[0, 2, input_ids[0, 3]]
-    assert logprobs[0, 1] == shifted[0, 3, input_ids[0, 4]]
-    assert logprobs[0, 2].item() == 0.0
-    (logprobs * torch.tensor([[1.0, 1.0, 0.0]])).sum().backward()
-    assert torch.count_nonzero(logits.grad[:, :2]) == 0
-    assert torch.count_nonzero(logits.grad[:, 2:4]) > 0
-
-
 def test_token_advantage_overfits_the_rewarded_response():
     torch.manual_seed(0)
     token_logits = torch.nn.Parameter(torch.zeros(2))
@@ -190,19 +171,6 @@ def test_token_advantage_overfits_the_rewarded_response():
     assert torch.softmax(token_logits.detach(), dim=-1)[0] > 0.9
 
 
-def test_response_mask_removes_prompt_and_padding_positions():
-    torch.manual_seed(0)
-    logits = torch.randn(2, 6, 11, requires_grad=True)
-    input_ids = torch.randint(0, 11, (2, 6))
-    response_index = torch.tensor([[4, 5, 0], [3, 4, 5]])
-    logprobs = response_logprobs_from_logits(logits, input_ids, response_index)
-    assert logprobs[0, 2].item() == 0.0
-    logprobs[0, 0].backward()
-    prompt_positions = logits.grad[:, :3]
-    assert prompt_positions is not None
-    assert torch.count_nonzero(logprobs[0, 2]) == 0
-
-
 def test_variable_turn_lengths_stack_without_changing_real_tokens():
     short = {
         "input_ids": torch.tensor([[1, 2, 3]]),
@@ -220,13 +188,6 @@ def test_variable_turn_lengths_stack_without_changing_real_tokens():
     assert stacked["input_ids"][0, 0, 3].item() == 0
     assert stacked["response_mask"][0, 0].tolist() == [True, False, False]
     assert stacked["response_index"][1, 0].tolist() == [2, 3, 0]
-
-
-def test_history_resets_for_the_selected_environment():
-    policy = QwenVLMPolicy.__new__(QwenVLMPolicy)
-    policy._histories = [[{"role": "assistant", "content": "old"}]]
-    policy._reset_histories({"reset_mask": [True]}, 1)
-    assert policy._histories == [[]]
 
 
 def test_episode_advantage_is_broadcast_to_response_tokens():

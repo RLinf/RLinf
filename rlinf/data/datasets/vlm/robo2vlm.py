@@ -128,9 +128,7 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
         self.apply_chat_template = config.data.apply_chat_template
         self.enable_thinking = config.data.get("enable_thinking", None)
         self.reasoning_effort = config.data.get("reasoning_effort", None)
-        self.trust_remote_code = bool(
-            config.actor.model.get("trust_remote_code", True)
-        )
+        self.trust_remote_code = bool(config.actor.model.get("trust_remote_code", True))
 
     def _process_raw_record(self, raw: dict[str, Any], idx: int) -> DatasetItem:
         images = self.get_image_list(raw)

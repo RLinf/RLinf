@@ -338,12 +338,6 @@ class Scheduler(_Scheduler):
             renames.append(("model.language_model.", "model."))
 
         def rename(name: str) -> str:
-            # QwenVLMPolicy keeps the HF module on ``.model``, so FSDP names
-            # are ``model.model.language_model.*`` and ``model.lm_head.*``.
-            # SGLang's loader only strips one ``model.language_model.`` /
-            # ``model.visual.`` prefix and then misses every parameter.
-            if name.startswith("model.model.") or name.startswith("model.lm_head."):
-                name = name[len("model.") :]
             for src, dst in renames:
                 if name.startswith(src):
                     return dst + name[len(src) :]

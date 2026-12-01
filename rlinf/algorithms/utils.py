@@ -368,8 +368,6 @@ def preprocess_loss_inputs(
             loss_mask = token_mask
         if loss_mask_ratio is not None:
             loss_mask_ratio = loss_mask_ratio.unsqueeze(-1)
-        if loss_mask_sum is not None:
-            loss_mask_sum = _squeeze_trailing_singletons(loss_mask_sum).unsqueeze(-1)
 
     elif logprob_type == "token_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz, num_action_chunks, action_dim]

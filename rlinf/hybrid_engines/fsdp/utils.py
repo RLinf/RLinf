@@ -246,7 +246,7 @@ def _pi0_fast_dtype_auto_wrap_policy(
 
 
 def _default_no_split_module_names(module):
-    """HF classes FSDP should wrap, including a policy that holds the model."""
+    """Return HF module class names FSDP should wrap as single units."""
     if hasattr(module, "language_model"):
         names = list(getattr(module.language_model, "_no_split_modules", None) or [])
         visual = getattr(module, "visual", None)
@@ -258,15 +258,6 @@ def _default_no_split_module_names(module):
     names = getattr(module, "_no_split_modules", None)
     if names:
         return list(names)
-
-    # QwenVLMPolicy keeps the HF model on ``.model``. The policy itself has
-    # no ``_no_split_modules``, so without this lookup FSDP flattens the
-    # entire checkpoint into one parameter.
-    inner = getattr(module, "model", None)
-    if isinstance(inner, torch.nn.Module) and inner is not module:
-        inner_names = getattr(inner, "_no_split_modules", None)
-        if inner_names:
-            return list(inner_names)
     return None
 
 

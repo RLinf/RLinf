@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from rlinf.models.embodiment.qwen_vlm.protocol import (
+from rlinf.agents.embodied.protocol import (
     ROBODOJO_SCHEMA,
     check_action,
 )

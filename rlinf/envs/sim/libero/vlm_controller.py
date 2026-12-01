@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-from rlinf.models.embodiment.qwen_vlm.protocol import LIBERO_SCHEMA
+from rlinf.agents.embodied.protocol import LIBERO_SCHEMA
 
 SCHEMA = LIBERO_SCHEMA
 DECIMAL_N = {"x": 1, "y": 1, "z": 1, "roll": 2, "pitch": 2, "yaw": 2, "width": 1}

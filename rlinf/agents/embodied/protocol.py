@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Text protocol for a Qwen VLM policy: prompts, JSON actions, LIBERO schema."""
+"""Text protocol for an embodied VLM policy: prompts, JSON actions, LIBERO schema."""
 
 from __future__ import annotations
 

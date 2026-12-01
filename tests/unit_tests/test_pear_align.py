@@ -26,14 +26,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from rlinf.algorithms.pear_objective import pear_reinforce_loss
-from rlinf.envs.sim.libero.utils import _aggregated_libero_benchmark
-from rlinf.models.embodiment.qwen_vlm.conversation import (
-    IncrementalEpisodeTokens,
-    assistant_positions,
-    render_incremental_user_delta,
-)
-from rlinf.models.embodiment.qwen_vlm.protocol import (
+from rlinf.agents.embodied.protocol import (
     LIBERO_SCHEMA,
     ROBODOJO_SCHEMA,
     build_user_content,
@@ -43,6 +36,13 @@ from rlinf.models.embodiment.qwen_vlm.protocol import (
     native_step_budget,
     reset_wait_steps,
 )
+from rlinf.algorithms.pear_objective import pear_reinforce_loss
+from rlinf.data.multimodal_episode import (
+    IncrementalEpisodeTokens,
+    assistant_positions,
+    render_incremental_user_delta,
+)
+from rlinf.envs.sim.libero.utils import _aggregated_libero_benchmark
 
 
 def _chat_template_path() -> Path:
@@ -199,7 +199,7 @@ def test_assistant_positions_and_incremental_user_delta_preserve_newline():
 
 
 def test_chunked_head_matches_the_full_logits_and_spans_chunks():
-    from rlinf.models.embodiment.qwen_vlm.fp32_head import (
+    from rlinf.hybrid_engines.fsdp.fp32_head import (
         Fp32HeadLogProbs,
         response_logprobs_from_hidden,
     )
@@ -209,6 +209,7 @@ def test_chunked_head_matches_the_full_logits_and_spans_chunks():
     hidden = torch.randn(10, 8, device=device, dtype=torch.float32, requires_grad=True)
     weight = torch.randn(13, 8, device=device, dtype=torch.float32, requires_grad=True)
     ids = torch.randint(0, 13, (10, 1), device=device)
+    orig_chunk_rows = Fp32HeadLogProbs.CHUNK_ROWS
     Fp32HeadLogProbs.CHUNK_ROWS = 3
     try:
         log_probs, entropy = Fp32HeadLogProbs.apply(hidden, weight, ids, 1.0)
@@ -226,7 +227,7 @@ def test_chunked_head_matches_the_full_logits_and_spans_chunks():
         torch.testing.assert_close(hidden.grad, reference_hidden.grad)
         torch.testing.assert_close(weight.grad, reference_weight.grad)
     finally:
-        Fp32HeadLogProbs.CHUNK_ROWS = 4096
+        Fp32HeadLogProbs.CHUNK_ROWS = orig_chunk_rows
 
     sequence = torch.randn(
         1, 6, 8, device=device, dtype=torch.bfloat16, requires_grad=True
@@ -297,7 +298,7 @@ def test_score_centering_loss_adds_advantage_times_correction():
 
 
 def test_fp32_head_returns_target_and_topk_head_logprobs():
-    from rlinf.models.embodiment.qwen_vlm.fp32_head import (
+    from rlinf.hybrid_engines.fsdp.fp32_head import (
         Fp32HeadLogProbs,
         response_logprobs_and_heads_from_hidden,
     )
@@ -308,6 +309,7 @@ def test_fp32_head_returns_target_and_topk_head_logprobs():
     input_ids = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long)
     response_index = torch.tensor([[2, 4, 0]], dtype=torch.long)
     head_ids = torch.tensor([[[3, 7, 9], [5, 0, 2], [0, 1, 2]]], dtype=torch.long)
+    orig_chunk_rows = Fp32HeadLogProbs.CHUNK_ROWS
     Fp32HeadLogProbs.CHUNK_ROWS = 1
     try:
         lp, _ent, head_lp = response_logprobs_and_heads_from_hidden(
@@ -338,7 +340,7 @@ def test_fp32_head_returns_target_and_topk_head_logprobs():
         torch.testing.assert_close(hidden.grad, ref_h.grad)
         torch.testing.assert_close(weight.grad, ref_w.grad)
     finally:
-        Fp32HeadLogProbs.CHUNK_ROWS = 4096
+        Fp32HeadLogProbs.CHUNK_ROWS = orig_chunk_rows
 
 
 def test_incremental_episode_tokens_budget_and_topk_extraction():
@@ -1027,6 +1029,8 @@ def test_disaggregated_pear_configs_compose_and_match_session_server_contract():
         assert cfg.algorithm.loss_type == "pear_reinforce"
         assert cfg.actor.training_backend == "fsdp"
         assert cfg.actor.fsdp_config.strategy == "fsdp2"
+        assert cfg.actor.model.model_type == "qwen3_8"
+        assert cfg.rollout.model.model_type == "qwen3_8"
         assert cfg.reward.reward_type == "embodied_vlm"
         if name == "libero_spatial_grpo_pear_sglang_a100_4node":
             assert cfg.cluster.component_placement.actor == "0-15"

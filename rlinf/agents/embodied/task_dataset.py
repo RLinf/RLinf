@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 from torch.utils.data import Dataset
 
-from rlinf.models.embodiment.qwen_vlm.protocol import mirror_instruction
+from rlinf.agents.embodied.protocol import mirror_instruction
 
 
 @dataclass

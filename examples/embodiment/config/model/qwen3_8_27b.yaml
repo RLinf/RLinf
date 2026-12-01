@@ -1,4 +1,4 @@
-model_type: "qwen_vlm"
+model_type: "qwen3_8"
 model_path: "Qwen/Qwen3.8-27B"
 model_revision: "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
 precision: "bf16"

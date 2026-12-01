@@ -181,7 +181,7 @@ rollout:
     log_level: warn
   model:
     model_path: "/path/to/model/Qwen3.8-27B" # https://huggingface.co/Qwen/Qwen3.8-27B
-    model_type: "qwen_vlm"
+    model_type: "qwen3_8"
     precision: "bf16"
     embodiment: "libero"
     is_lora: False
@@ -200,7 +200,7 @@ actor:
   enable_offload: False
   model:
     model_path: "/path/to/model/Qwen3.8-27B" # https://huggingface.co/Qwen/Qwen3.8-27B
-    model_type: "qwen_vlm"
+    model_type: "qwen3_8"
     precision: "bf16"
     encoder_seq_length: 163840
     embodiment: "libero"

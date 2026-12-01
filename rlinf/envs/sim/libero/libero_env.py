@@ -531,7 +531,7 @@ class LiberoEnv(gym.Env):
                 task_descriptions.append(task.language)
 
         if self.cfg.get("vlm_action_mode", False):
-            from rlinf.models.embodiment.qwen_vlm.protocol import mirror_instruction
+            from rlinf.agents.embodied.protocol import mirror_instruction
 
             task_descriptions = [mirror_instruction(text) for text in task_descriptions]
         self.task_descriptions = task_descriptions
@@ -974,7 +974,7 @@ class LiberoEnv(gym.Env):
         self._reconfigure(reset_state_ids, env_idx)
         # VLM-policy episodes settle for 10 steps. Other LIBERO runs keep 15 unless the
         # config sets num_steps_wait (FastWAM uses 30).
-        from rlinf.models.embodiment.qwen_vlm.protocol import reset_wait_steps
+        from rlinf.agents.embodied.protocol import reset_wait_steps
 
         num_steps_wait = reset_wait_steps(
             bool(self.cfg.get("vlm_action_mode", False)),
@@ -1106,7 +1106,7 @@ class LiberoEnv(gym.Env):
         return str(self.cfg.task_suite_name).lower()
 
     def _vlm_native_budgets(self) -> np.ndarray:
-        from rlinf.models.embodiment.qwen_vlm.protocol import native_step_budget
+        from rlinf.agents.embodied.protocol import native_step_budget
 
         budgets = [
             native_step_budget(self._vlm_suite_name(index))

@@ -29,12 +29,12 @@ from typing import Any, Callable, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
-from rlinf.models.embodiment.qwen_vlm.protocol import (
+from rlinf.agents.embodied.protocol import (
     mirror_instruction,
     native_step_budget,
     reset_wait_steps,
 )
+from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
 from rlinf.scheduler import Channel
 from rlinf.workers.agent.tool_worker import ToolWorker
 

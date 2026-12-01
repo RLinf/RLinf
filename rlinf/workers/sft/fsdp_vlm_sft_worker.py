@@ -35,7 +35,7 @@ _VLM_SFT_SUPPORTED_MODELS = (
     SupportedModel.QWEN3_VL_SFT,
     SupportedModel.QWEN3_VL_MOE_SFT,
     SupportedModel.QWEN3_5_SFT,
-    SupportedModel.QWEN3_8_SFT,
+    SupportedModel.QWEN3_8,
 )
 
 
@@ -45,13 +45,11 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         model_type = SupportedModel(self.cfg.actor.model.model_type)
         is_qwen3_8 = model_type in (
             SupportedModel.QWEN3_5_SFT,
-            SupportedModel.QWEN3_8_SFT,
+            SupportedModel.QWEN3_8,
         )
         self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_qwen3_8))
         self._eval_mode = str(self.cfg.actor.get("eval_mode", "generate")).lower()
-        self._eval_max_new_tokens = int(
-            self.cfg.actor.get("eval_max_new_tokens", 128)
-        )
+        self._eval_max_new_tokens = int(self.cfg.actor.get("eval_max_new_tokens", 128))
 
         fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
         self._activation_cpu_offload = bool(
@@ -60,9 +58,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         self._activation_cpu_offload_pin_memory = bool(
             fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
         )
-        gpu_limit_gb = float(
-            fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0)
-        )
+        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
         self._activation_cpu_offload_gpu_limit_bytes = (
             int(gpu_limit_gb * (1024**3)) if gpu_limit_gb > 0 else 0
         )
@@ -305,7 +301,11 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         captured_hidden: list[torch.Tensor] = []
 
         def _capture_backbone(_module, _args, output):
-            hidden = output[0] if isinstance(output, (tuple, list)) else output.last_hidden_state
+            hidden = (
+                output[0]
+                if isinstance(output, (tuple, list))
+                else output.last_hidden_state
+            )
             captured_hidden.append(hidden)
 
         def _chunked_ce_hook(_module, _args, _output):

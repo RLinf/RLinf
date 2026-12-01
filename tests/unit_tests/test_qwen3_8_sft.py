@@ -219,7 +219,7 @@ def _make_sft_cfg(
 
 
 def test_supported_model_and_extract_answer_support_qwen3_8():
-    assert SupportedModel("qwen3_8") == SupportedModel.QWEN3_8_SFT
+    assert SupportedModel("qwen3_8") == SupportedModel.QWEN3_8
     assert SupportedModel("qwen3_5") == SupportedModel.QWEN3_5_SFT
 
     raw = "<think>\nCheck the mug color.\n</think>\n\nThe answer is: red mug.<|im_end|>"
