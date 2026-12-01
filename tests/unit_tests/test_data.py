@@ -99,7 +99,7 @@ from rlinf.utils.obs_compression import (
 )
 from rlinf.workers.env.async_env_worker import AsyncEnvWorker
 from rlinf.workers.env.env_worker import EnvWorker
-from rlinf.workers.reward.reward_worker import FSDPRewardWorker
+from rlinf.workers.reward.reward_worker import EmbodiedRewardWorker, FSDPRewardWorker
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
     AsyncMultiStepRolloutWorker,
 )
@@ -5332,6 +5332,62 @@ def test_vlm_collate_still_rejects_unknown_mm_keys():
 
     with pytest.raises(ValueError, match="Unsupported multi_modal_input key"):
         collate_fn([sample])
+
+
+# --------------------------------------------------------------------------
+# Reward worker inference offload
+# --------------------------------------------------------------------------
+
+
+class _DeviceStubLinear(torch.nn.Linear):
+    """Tiny linear model that records a logical CUDA residency without a GPU."""
+
+    def __init__(self):
+        super().__init__(2, 2)
+        self.logical_device = torch.device("cpu")
+
+    def to(self, *args, **kwargs):
+        target = args[0] if args else kwargs.get("device")
+        if target in ("cuda:0", torch.device("cuda:0")):
+            self.logical_device = torch.device("cuda:0")
+            return self
+        module = super().to(*args, **kwargs)
+        self.logical_device = next(self.parameters()).device
+        return module
+
+
+def test_embodied_reward_offload_runs_when_inference_raises():
+    model = _DeviceStubLinear()
+    worker = object.__new__(EmbodiedRewardWorker)
+    worker.model = model
+    worker.enable_offload = True
+    worker.device = torch.device("cuda:0")
+    worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="Env"))
+    worker.train_batch_size = worker.local_num_train_envs = 1
+
+    class Receive:
+        async def async_wait(self):
+            return {"last_run": torch.ones(1)}
+
+    worker.recv_from = lambda **kwargs: Receive()
+    worker.send_to = lambda **kwargs: None
+
+    failure = RuntimeError("injected reward inference failure")
+
+    def fail_inference(**kwargs):
+        raise failure
+
+    worker.compute_reward = fail_inference
+    compute_rewards = inspect.unwrap(EmbodiedRewardWorker.compute_rewards)
+    input_channel = Mock()
+    output_channel = Mock()
+
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(compute_rewards(worker, input_channel, output_channel))
+
+    assert exc_info.value is failure
+    assert model.logical_device == torch.device("cpu")
+    assert next(model.parameters()).device == torch.device("cpu")
 
 
 # --------------------------------------------------------------------------
