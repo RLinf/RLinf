@@ -37,9 +37,6 @@
    * - 通过 OpenAI API 接入黑盒 Agent（如 OpenAI SDK、AutoGen）
      - session server ``/v1/chat/completions`` 与 ``run_session_trajectory``
      - :doc:`黑盒 Agent <openai_agent>`
-   * - 将 Agent session server 接入自定义 Runner
-     - ``SessionServerWorker`` / ``create_payload_channels``
-     - :doc:`将 Session Server 接入自定义 Runner <session_server_runner>`
    * - 接入新的 VLA 或具身 RL 策略（FSDP）
      - ``register_model`` 与 ``BasePolicy``
      - :doc:`具身 RL 模型（FSDP） <new_model_fsdp>`

@@ -37,9 +37,6 @@ Which Guide Should I Read?
    * - Connect a black-box agent over OpenAI API (e.g. OpenAI SDK, AutoGen)
      - Session server ``/v1/chat/completions`` + ``run_session_trajectory``
      - :doc:`Black-Box Agent <openai_agent>`
-   * - Connect the agent session server to a custom runner
-     - ``SessionServerWorker`` / ``create_payload_channels``
-     - :doc:`Connect the Session Server to a Runner <session_server_runner>`
    * - New VLA or embodied RL policy (FSDP)
      - ``register_model`` + ``BasePolicy``
      - :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`

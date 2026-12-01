@@ -3,7 +3,7 @@ Session Server Architecture
 
 The session server is RLinf's multi-turn trajectory data plane: it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
 
-Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can use the same HTTP proxy and local payload channels. The built-in configuration (``session_server.enable: true``) wires the session server into the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron actor for multi-turn text and tool-calling agents, which is the end-to-end flow shown below. To connect other actor backends, stateful environments, or a synchronous/custom runner to the same data plane, see :doc:`Connect the Session Server to a Runner <../extending/session_server_runner>`.
+Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can use the same HTTP proxy and local payload channels. The built-in configuration (``session_server.enable: true``) wires the session server into the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron actor for multi-turn text and tool-calling agents, which is the end-to-end flow shown below. To connect other actor backends, stateful environments, or a synchronous/custom runner to the same data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
 
 End-to-End Architecture
 -----------------------
@@ -472,12 +472,42 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Required
      - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and assigns disjoint GPU placements for actor and rollout.
 
-The built-in configuration supports a Megatron actor with multi-turn text and tool-calling agents; other actor backends and stateful environment workflows plug into the same architecture through custom runner or adapter wiring. For the white-box and black-box code interfaces, see :doc:`Add an Agent <../extending/agents/index>`.
+The built-in configuration supports a Megatron actor with multi-turn text and tool-calling agents; see :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
+
+.. _session-server-custom-runner:
+
+Reusing the Data Plane in Other Runners
+---------------------------------------
+
+Supporting a new task leaves the built-in async runner unchanged. To run a different execution loop—such as a synchronous or collocated runner, a custom multi-stage schedule, or a stateful environment workflow with its own runner—wire the session server HTTP proxy and local payload channels directly into that runner.
+
+Any runner that drives the session server maintains two invariants:
+
+1. **Unique group identity.** Every rollout request carries a unique group ID and task name so session servers can key sessions and local payloads per group.
+2. **Complete batches with local cleanup.** When a group is aborted or filtered out (for example, by equal-reward filtering), the runner removes its local payload key and admits a replacement prompt so the actor still receives a full batch.
+
+The runner coordinates the session server across four phases:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 82
+
+   * - Phase
+     - Coordinator Responsibilities
+   * - **1. Launch**
+     - Launch the session server worker groups round-robin across rollout nodes and one shared SGLang router on the first rollout node, then create local payload channels per session server.
+   * - **2. Startup**
+     - After rollout servers are ready, register their URLs with the router, start each session server against the router and payload channels, pass the session server URLs to the agent loop, push initial loaded weight versions after the first sync, and start sampling.
+   * - **3. Per-step loop**
+     - Pass the payload channels to actor training while watching the session server handles so a server crash aborts the run; push updated weight versions after every weight sync and collect session server metrics each step.
+   * - **4. Shutdown**
+     - Stop every session server and wait for in-flight handlers to finish before stopping the shared router.
+
+For a working end-to-end reference, inspect how the Search-R1 entry script (``examples/agent/searchr1/train.py``) launches the session server worker groups and shared router for the built-in async runner. Before full training on a custom runner, enable ``session_server.verify_assembly: true`` for a few steps to confirm field-by-field parity against the direct path and verify that queued local payloads drain without leaking.
 
 Where to Go Next
 ----------------
 
 - **Configure and tune runs:** See :doc:`Agentic Workflows <../guides/agent-workflows/index>` for :doc:`Async Agentic RL <../guides/async_agentic>` and :doc:`Session Server <../guides/session_server>`.
 - **Implement a new agent task:** Follow :doc:`Add an Agent <../extending/agents/index>` to build a white-box agent loop or connect a black-box OpenAI API agent.
-- **Wire into a sync or custom runner:** See :doc:`Connect the Session Server to a Runner <../extending/session_server_runner>`.
 - **Browse end-to-end recipes:** Start from :doc:`Agentic RL <../examples/agentic/agents/index>` for runnable multi-turn agent configurations.

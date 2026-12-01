@@ -247,7 +247,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - 维度
         - 限制说明
       * - Runner 与后端
-        - 仅支持异步 Runner、Megatron Actor、SGLang Server 后端与 Search-R1 Agent；接入自定义 Runner 见 :doc:`/rst_source/extending/session_server_runner`。
+        - 仅支持异步 Runner、Megatron Actor、SGLang Server 后端与 Search-R1 Agent；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
       * - 流式输出
         - 不支持逐 token 流式返回：``stream: true`` 时整轮结果以单个 chunk 返回，随后发送 ``[DONE]``。
       * - Chat 参数
@@ -263,4 +263,4 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 --------
 
 - **接入外部黑盒 Agent：** 参见 :doc:`黑盒 Agent </rst_source/extending/openai_agent>`，将 ``AsyncOpenAI`` 直接指向 ``/sessions/<session id>/v1/chat/completions``。
-- **将 session server 接入自定义 Runner：** 如需在内置异步 Runner 之外的自建 Runner 中编排 session server，参见 :doc:`将 Session Server 接入自定义 Runner </rst_source/extending/session_server_runner>`。
+- **在其他 Runner 中复用数据面：** 如需在内置异步 Runner 之外的自建 Runner 中编排 session server，参见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。

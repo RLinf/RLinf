@@ -247,7 +247,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Area
         - Limitation
       * - Runner & backend
-        - Requires the async runner, Megatron actor, SGLang server backend, and Search-R1 agent. To wire another runner, see :doc:`/rst_source/extending/session_server_runner`.
+        - Requires the async runner, Megatron actor, SGLang server backend, and Search-R1 agent. To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters
@@ -263,4 +263,4 @@ Related Extensions
 ------------------
 
 - **Connect a black-box OpenAI API agent:** See :doc:`Black-Box Agent </rst_source/extending/openai_agent>` to point ``AsyncOpenAI`` at ``/sessions/<session id>/v1/chat/completions``.
-- **Wire session server into a custom runner:** See :doc:`Connect the Session Server to a Runner </rst_source/extending/session_server_runner>` when building a runner other than the built-in async runner.
+- **Reuse the data plane in another runner:** See :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>` when building a runner other than the built-in async runner.

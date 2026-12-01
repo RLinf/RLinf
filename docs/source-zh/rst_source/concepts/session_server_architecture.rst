@@ -3,7 +3,7 @@ Session Server 架构
 
 在 RLinf 中，session server 是多轮轨迹的统一数据面：它通过 HTTP（\ ``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``\ ）代理 SGLang Server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
 
-session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套 HTTP 代理与本地 Payload Channel。内置配置（\ ``session_server.enable: true``\ ）当前接入分离式异步 Runner（\ ``runner.async_mode: true``\ ）与 Megatron Actor，用于多轮文本与工具调用 Agent 训练，下文即按这一端到端流程展开；如需接入其他 Actor 后端、有状态环境或同步/自定义 Runner，请参阅 :doc:`将 Session Server 接入自定义 Runner <../extending/session_server_runner>`。
+session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套 HTTP 代理与本地 Payload Channel。内置配置（\ ``session_server.enable: true``\ ）当前接入分离式异步 Runner（\ ``runner.async_mode: true``\ ）与 Megatron Actor，用于多轮文本与工具调用 Agent 训练，下文即按这一端到端流程展开；如需接入其他 Actor 后端、有状态环境或同步/自定义 Runner，请参阅 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
 
 端到端架构
 ----------
@@ -472,12 +472,42 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
      - 必选
      - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并为 Actor 与 Rollout 分配独立 GPU。
 
-当前内置配置默认支持 Megatron Actor 搭配多轮文本与工具调用 Agent；其他 Actor 后端与有状态环境任务可通过扩展 Runner 或适配层接入同一套数据面。白盒与黑盒两种代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。
+当前内置配置默认支持 Megatron Actor 搭配多轮文本与工具调用 Agent，白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
+
+.. _session-server-custom-runner:
+
+在其他 Runner 中复用数据面
+--------------------------
+
+新增普通多轮任务无需改动内置异步 Runner。如需采用其他执行循环（如同步或共置 Runner、自定义多阶段调度，或拥有独立 Runner 的有状态环境工作流），可以将 session server HTTP 代理与本地 Payload Channel 直接接入目标 Runner。
+
+接入 session server 的自定义 Runner 需满足两项契约：
+
+1. **组标识全局唯一。** 每个采样请求都要携带唯一的组 ID 与任务名，供 session server 按组索引会话与本地 payload。
+2. **完整批次与原地清理。** 某个组中止或被过滤（如奖励完全相同）时，删除其本地 payload key 并补发新任务，确保 Actor 每步仍收到完整训练批次。
+
+Runner 按四个阶段编排 session server 的生命周期：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 82
+
+   * - 阶段
+     - 编排职责
+   * - **1. 启动进程**
+     - 在 rollout 节点上轮询启动 session server Worker 组，在首个 rollout 节点启动共享 SGLang Router，并为每个 session server 创建本地 Payload Channel。
+   * - **2. 初始化服务**
+     - SGLang Server 就绪后将其地址注册进 Router，启动各 session server 并把服务地址传给 Agent Loop；首次权重同步后下发初始权重版本号，再启动采样。
+   * - **3. 每步循环**
+     - 将 Payload Channel 传入 Actor 训练，同时监控 session server 服务句柄以便异常退出时及时终止训练；每次权重同步后刷新权重版本号，每步汇总指标。
+   * - **4. 清理退出**
+     - 先停止全部 session server 并等待在途请求结束，再停止共享 Router。
+
+可参考 Search-R1 入口脚本（\ ``examples/agent/searchr1/train.py``\ ）了解进程启动方式以及内置异步 Runner 的端到端接线。在自定义 Runner 上进入正式训练前，先开启 ``session_server.verify_assembly: true`` 运行数步，确认轨迹逐字段装配与直连路径一致且本地 payload 无堆积。
 
 下一步
 ------
 
 - **开启与调优训练：** 查阅 :doc:`Agentic 工作流 <../guides/agent-workflows/index>` 中的 :doc:`异步 Agent RL <../guides/async_agentic>` 与 :doc:`Session Server <../guides/session_server>`。
 - **编写新任务代码：** 参考 :doc:`新增 Agent <../extending/agents/index>`，实现白盒 Agent Loop 或接入 OpenAI API 黑盒 Agent。
-- **接入同步或自定义 Runner：** 参阅 :doc:`将 Session Server 接入自定义 Runner <../extending/session_server_runner>`。
 - **查看可运行配方：** 前往 :doc:`Agent 训练 <../examples/agentic/agents/index>` 浏览完整多轮 Agent 配置。
