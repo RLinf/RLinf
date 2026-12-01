@@ -45,6 +45,7 @@ runner:
   max_steps: 2
   val_check_interval: -1
   save_interval: -1
+  max_ckpt_to_keep: null
   seq_length: 163840
   enable_dynamic_batch_size: False
   resume_dir: null

@@ -243,6 +243,28 @@ class LiberoEpisodeBackend:
                 pass
 
 
+def _detect_local_egl_device_ids() -> list[int]:
+    """Return physical NVIDIA GPU indices for EGL rendering (even when Ray masks CUDA_VISIBLE_DEVICES)."""
+    device_ids: list[int] = []
+    try:
+        for entry in os.listdir("/dev"):
+            if entry.startswith("nvidia") and entry[6:].isdigit():
+                device_ids.append(int(entry[6:]))
+    except OSError:
+        pass
+    return sorted(device_ids)
+
+
+def _parse_egl_device_ids(raw: Any) -> list[int]:
+    """Parse ``tools.embodied_env.egl_device_ids`` config into a list of GPU indices."""
+    if raw is None:
+        return _detect_local_egl_device_ids()
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        return [int(p) for p in parts]
+    return [int(x) for x in raw]
+
+
 def _libero_slot_worker_main(conn: Any, init_kwargs: dict[str, Any]) -> None:
     """Run one LIBERO backend on a single thread inside an isolated process.
 
@@ -250,6 +272,11 @@ def _libero_slot_worker_main(conn: Any, init_kwargs: dict[str, Any]) -> None:
     isolating each active environment in a dedicated spawned process avoids
     cross-thread ``GLContext.free()`` segfaults and removes GIL contention.
     """
+    init_kwargs = dict(init_kwargs)
+    egl_device_id = init_kwargs.pop("egl_device_id", None)
+    if egl_device_id is not None:
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(egl_device_id)
+        os.environ["EGL_DEVICE_ID"] = str(egl_device_id)
     backend: Optional[LiberoEpisodeBackend] = None
     try:
         while True:
@@ -409,10 +436,16 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self._num_steps_wait = embodied_cfg.get("num_steps_wait", None)
         self._seed = int(embodied_cfg.get("seed", cfg.get("seed", 7)))
         self._max_concurrent_envs = int(embodied_cfg.get("max_concurrent_envs", 32))
+        self._egl_device_ids: list[int] = (
+            _parse_egl_device_ids(embodied_cfg.get("egl_device_ids", None))
+            if os.environ.get("MUJOCO_GL", "egl").lower() == "egl"
+            else []
+        )
         self._backend_factory = backend_factory
 
         self._sessions: dict[str, _ActiveEnvSession] = {}
         self._idle_slots: list[_SubprocessEnvSlot] = []
+        self._slot_counter = 0
         self._slots_lock = threading.Lock()
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._executor: Optional[ThreadPoolExecutor] = None
@@ -429,6 +462,14 @@ class EmbodiedEnvToolWorker(ToolWorker):
             if slot.alive:
                 return slot
             slot.shutdown()
+        with self._slots_lock:
+            slot_idx = self._slot_counter
+            self._slot_counter += 1
+        egl_device_id = (
+            self._egl_device_ids[slot_idx % len(self._egl_device_ids)]
+            if self._egl_device_ids
+            else None
+        )
         return _SubprocessEnvSlot(
             {
                 "camera_height": self._camera_height,
@@ -436,6 +477,7 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 "reset_gripper_open": self._reset_gripper_open,
                 "num_steps_wait": self._num_steps_wait,
                 "seed": self._seed,
+                "egl_device_id": egl_device_id,
             }
         )
 

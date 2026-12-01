@@ -24,6 +24,7 @@ runner:
   max_steps: 1000
   val_check_interval: -1
   save_interval: 200
+  max_ckpt_to_keep: null
   experiment_name: qwen3_8_27b_sft
   output_dir: ../results
   resume_dir: null

@@ -28,7 +28,7 @@ from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
 from rlinf.workers.reward.reward_worker import RewardWorker
@@ -323,6 +323,12 @@ class AsyncAgentRunner(AgentRunner):
         # data (dataloader state of the rollout buffer worker)
         data_save_path = os.path.join(base_output_dir, "data")
         self.rollout_buffer.save_checkpoint(data_save_path).wait()
+
+        cleanup_old_checkpoints(
+            os.path.dirname(base_output_dir),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_steps},
+        )
 
     def _load_buffer_checkpoint(self):
         """Hand the resume directory to the buffer worker.

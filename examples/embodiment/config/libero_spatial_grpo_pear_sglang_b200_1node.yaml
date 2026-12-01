@@ -1,0 +1,109 @@
+# 1-node 8xB200 180GB config for VLM-as-Policy (PEAR) reproduction on
+# LIBERO-Spatial via RLinf's SessionServer + AsyncAgentRunner + MAFSDPActor stack.
+#
+# Note on placement: AsyncAgentRunner requires disaggregated actor/rollout GPUs
+# (colocated placement is not supported by the async SessionServer stack). On a
+# single 8xB200 180GB node (1.44 TB VRAM, 2.0 TiB RAM), single-node disaggregated
+# placement gives 3x TP2 rollout replicas and a 2-GPU FSDP2 actor over NVSwitch:
+#   - actor (FSDP2 + StreamedAdamW, Qwen3.8-27B): global ranks 0-1 (360 GB VRAM)
+#   - rollout (3 x SGLang server TP2): global ranks 2-7 (1080 GB VRAM)
+#   - 3 SessionServer workers and 1 EmbodiedEnvToolWorker on node 0.
+#
+# Launch on the B200 node:
+#   RLINF_TIMEOUT=2880 bash examples/embodiment/run_vlm_policy.sh libero_spatial_grpo_pear_sglang_b200_1node \
+#     actor.model.model_path=/data/guozhen/models/Qwen/Qwen3.8-27B \
+#     rollout.model.model_path=/data/guozhen/models/Qwen/Qwen3.8-27B \
+#     actor.tokenizer.tokenizer_model=/data/guozhen/models/Qwen/Qwen3.8-27B
+
+defaults:
+  - libero_gso_grpo_pear_sglang
+  - _self_
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-1
+    rollout: 2-7
+    reward: 2-7
+
+runner:
+  experiment_name: "libero_spatial_grpo_pear_sglang_b200_1node"
+  logger:
+    experiment_name: "libero_spatial_grpo_pear_sglang_b200_1node"
+  max_epochs: 100
+  max_steps: 200
+  save_interval: 2
+  max_ckpt_to_keep: 1
+  seq_length: 163840
+
+data:
+  # 8 variable groups x 8 trajectories = 64 trajectories per step
+  # (4 groups per actor DP rank across 2 B200 actor GPUs).
+  task_suite_name: libero_spatial
+  rollout_batch_size: 8
+
+algorithm:
+  sampling_params:
+    max_new_tokens: 160000
+
+agentloop:
+  max_turns: 300
+  max_actor_accept_staleness: 4
+
+rollout_buffer:
+  # 30 groups x 8 trajectories = 240 concurrent sessions across 3 TP2 replicas (~80/replica).
+  # Keep max_buffered_groups well above max_inflight_groups + rollout_batch_size so
+  # inflight concurrency never throttles down as buffered approaches 8/8.
+  max_inflight_groups: 30
+  max_buffered_groups: 48
+  max_dropped_groups_per_step: 100000
+  progress_log_interval: 10
+
+session_server:
+  num_servers: 3
+  payload_shards: 2
+  max_pending_payload_bytes: 21474836480
+
+tools:
+  embodied_env:
+    max_concurrent_envs: 260
+    # Spread MuJoCo EGL rendering contexts across the 6 rollout GPUs (~43 envs / ~21 GiB per GPU)
+    # so the 2 actor GPUs (0-1) keep full VRAM headroom for 27B FSDP2 training.
+    egl_device_ids: [2, 3, 4, 5, 6, 7]
+
+rollout:
+  # TP2 gives ~2.46M KV tokens per replica (vs ~0.96M on TP1), preventing KV
+  # retract thrashing on 40k-77k token xhigh trajectories while keeping ~15 GiB
+  # headroom per GPU for distributed EGL contexts.
+  tensor_parallel_size: 2
+  gpu_memory_utilization: 0.78
+  max_running_requests: 80
+  cuda_graph_max_bs: 80
+  sglang:
+    max_mamba_cache_size: 512
+    # Keep use_torch_compile=False: Inductor fails to compile Qwen3.8 Triton GDN RMSNorm kernels on torch 2.14.
+    use_torch_compile: False
+    torch_compile_max_bs: 80
+    reasoning_effort: xhigh
+    response_budget: 160000
+  model:
+    reasoning_effort: xhigh
+    max_new_tokens: 160000
+
+actor:
+  model:
+    encoder_seq_length: 163840
+    reasoning_effort: xhigh
+    max_new_tokens: 160000
+  optim:
+    streamed_adamw: True
+    streamed_adamw_chunk_bytes: 536870912
+  fsdp_config:
+    activation_cpu_offload: True
+    # Use pageable host memory instead of CUDA pinned memory so offloaded
+    # activation buffers are returned to the OS after each micro-batch instead
+    # of accumulating permanently in PyTorch's pinned host allocator pool.
+    activation_cpu_offload_pin_memory: False
+    # Offload all large saved activations to host RAM (0.0 GiB GPU limit)
+    # so 2-GPU actor backward never OOMs on long 80k-160k token trajectories.
+    activation_cpu_offload_gpu_limit_gb: 0.0

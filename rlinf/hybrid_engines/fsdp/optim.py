@@ -14,6 +14,7 @@
 
 import math
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -299,6 +300,89 @@ class StreamedAdamW:
                 if master is not None and self.local(master).device.type != "cpu":
                     return False
         return True
+
+    @contextmanager
+    def preserve_host_state_on_load(self):
+        """Keep loaded optimizer state tensors in CPU FP32 during checkpoint restore.
+
+        ``torch.optim.Optimizer.load_state_dict`` casts floating-point state
+        tensors to ``param.device`` and ``param.dtype`` (moving StreamedAdamW
+        states onto GPU and truncating FP32 moments/masters to BF16). Intercepting
+        ``_process_value_according_to_param_policy`` keeps StreamedAdamW states
+        resident in pinned FP32 host memory with zero GPU allocation.
+        """
+        orig_policy = Optimizer._process_value_according_to_param_policy
+        target_param_ids = {
+            id(p) for g in self.optimizer.param_groups for p in g["params"]
+        }
+
+        def _host_fp32_policy(param, value, param_id, param_groups, key=None):
+            if id(param) not in target_param_ids:
+                return orig_policy(param, value, param_id, param_groups, key)
+            if key == "step":
+                return value.detach().to(device="cpu", dtype=torch.float32)
+            return self._to_host_fp32(value, param)
+
+        Optimizer._process_value_according_to_param_policy = staticmethod(
+            _host_fp32_policy
+        )
+        try:
+            yield
+        finally:
+            Optimizer._process_value_according_to_param_policy = staticmethod(
+                orig_policy
+            )
+
+    def restore_host_state(self) -> None:
+        """Ensure every active parameter's optimizer state resides on CPU in FP32."""
+        for group in self.optimizer.param_groups:
+            for p in group["params"]:
+                if not p.requires_grad:
+                    continue
+                state = self.optimizer.state.get(p)
+                if not state:
+                    state = {
+                        "step": torch.tensor(0.0, dtype=torch.float32),
+                        "exp_avg": self.zeros(p),
+                        "exp_avg_sq": self.zeros(p),
+                    }
+                    if self.local(p).dtype != torch.float32:
+                        state["fp32_master_param"] = self.master_copy(p)
+                    self.optimizer.state[p] = state
+                    continue
+
+                if "step" in state and isinstance(state["step"], torch.Tensor):
+                    state["step"] = (
+                        state["step"].detach().to(device="cpu", dtype=torch.float32)
+                    )
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if key in state and isinstance(state[key], torch.Tensor):
+                        state[key] = self._to_host_fp32(state[key], p)
+                    else:
+                        state[key] = self.zeros(p)
+                if self.local(p).dtype != torch.float32:
+                    master = state.get("fp32_master_param")
+                    if isinstance(master, torch.Tensor):
+                        state["fp32_master_param"] = self._to_host_fp32(master, p)
+                    else:
+                        state["fp32_master_param"] = self.master_copy(p)
+
+    @classmethod
+    def _to_host_fp32(cls, value: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
+        from torch.distributed.tensor import DTensor
+
+        local = cls.local(value)
+        if local.device.type != "cpu" or local.dtype != torch.float32:
+            local = local.detach().to(device="cpu", dtype=torch.float32)
+        else:
+            local = local.detach()
+        if torch.cuda.is_available() and not local.is_pinned():
+            local = local.pin_memory()
+        if isinstance(value, DTensor):
+            return DTensor(local, value._spec, requires_grad=False)
+        if isinstance(param, DTensor):
+            return DTensor(local, param._spec, requires_grad=False)
+        return local
 
     @torch.no_grad()
     def step(self) -> None:

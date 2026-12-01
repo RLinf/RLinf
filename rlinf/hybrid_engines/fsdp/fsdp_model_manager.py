@@ -14,6 +14,7 @@
 
 import os
 import warnings
+from contextlib import nullcontext
 from typing import ContextManager, Optional, Union
 
 import torch
@@ -422,9 +423,19 @@ class FSDPModelManager:
             self.load_optimizer(self.device)
             self.is_optimizer_offloaded = False
 
-        self._strategy.load_checkpoint(
-            self.model, self.optimizer, self.lr_scheduler, load_path
+        streamed_adamw = getattr(self, "_streamed_adamw", None)
+        load_ctx = (
+            streamed_adamw.preserve_host_state_on_load()
+            if streamed_adamw is not None
+            else nullcontext()
         )
+        with load_ctx:
+            self._strategy.load_checkpoint(
+                self.model, self.optimizer, self.lr_scheduler, load_path
+            )
+        if streamed_adamw is not None:
+            streamed_adamw.restore_host_state()
+            self.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
 
