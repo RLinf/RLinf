@@ -71,7 +71,7 @@
        <text x="438" y="109" font-size="10.5" font-weight="600" fill="#6d28d9">init_worker() · run_agentloop_rollout()</text>
 
        <path d="M 914 86 L 914 268 L 812 268 L 812 288" fill="none" stroke="#6d28d9" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-zh)"/>
-       <text x="812" y="261" text-anchor="middle" font-size="10" font-weight="600" fill="#6d28d9">init_worker · start_server · stop_server</text>
+       <text x="906" y="261" text-anchor="end" font-size="10" font-weight="600" fill="#6d28d9">init_worker · start_server · stop_server</text>
 
        <!-- Left Column: Built-in Dataset & Reward/Actor -->
        <rect x="16" y="132" width="136" height="72" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>

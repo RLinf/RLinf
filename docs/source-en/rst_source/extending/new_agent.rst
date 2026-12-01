@@ -71,7 +71,7 @@ Overall Call Flow
        <text x="438" y="109" font-size="10.5" font-weight="600" fill="#6d28d9">init_worker() · run_agentloop_rollout()</text>
 
        <path d="M 914 86 L 914 268 L 812 268 L 812 288" fill="none" stroke="#6d28d9" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-pur-en)"/>
-       <text x="812" y="261" text-anchor="middle" font-size="10" font-weight="600" fill="#6d28d9">init_worker · start_server · stop_server</text>
+       <text x="906" y="261" text-anchor="end" font-size="10" font-weight="600" fill="#6d28d9">init_worker · start_server · stop_server</text>
 
        <!-- Left Column: Built-in Dataset & Reward/Actor -->
        <rect x="16" y="132" width="136" height="72" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -110,7 +110,7 @@ Overall Call Flow
        <!-- Turn 2a: generate_llm_response -->
        <rect x="302" y="234" width="256" height="46" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
        <text x="430" y="253" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#5b21b6">generate_llm_response()</text>
-       <text x="430" y="271" text-anchor="middle" font-size="10.5" fill="#475569">Calls self.generate() · mask = 1</text>
+       <text x="430" y="271" text-anchor="middle" font-size="10" fill="#475569">Calls self.generate() · mask = 1</text>
 
        <!-- Vertical arrow 2a -> 2b -->
        <line x1="430" y1="280" x2="430" y2="298" stroke="#6d28d9" stroke-width="1.5" marker-end="url(#ar-pur-en)"/>
@@ -118,7 +118,7 @@ Overall Call Flow
        <!-- Turn 2b: generate_tool_response -->
        <rect x="302" y="302" width="256" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
        <text x="430" y="321" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#1d4ed8">generate_tool_response()</text>
-       <text x="430" y="339" text-anchor="middle" font-size="10.5" fill="#475569">toolcall_parser() + self.tool_call() · mask = 0</text>
+       <text x="430" y="339" text-anchor="middle" font-size="10" fill="#475569">toolcall_parser() + self.tool_call() · mask = 0</text>
 
        <!-- Step 3: post_process -->
        <rect x="290" y="368" width="280" height="28" rx="7" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1"/>

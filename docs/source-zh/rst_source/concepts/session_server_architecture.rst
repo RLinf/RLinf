@@ -100,8 +100,6 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
        <rect x="118" y="286" width="1048" height="276" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
        <rect x="118" y="286" width="7" height="276" rx="3.5" fill="#7c3aed"/>
        <text x="140" y="308" font-size="12.5" font-weight="700" fill="#5b21b6">采样与数据面</text>
-       <rect x="794" y="293" width="354" height="22" rx="11" fill="#f3e8ff" stroke="#c4b5fd" stroke-width="1"/>
-       <text x="971" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#5b21b6">rollout 节点 · 持续多轮采样与轨迹本地暂存</text>
 
        <!-- LEFT HERO: Agent Loop (任务专属) -->
        <g>
@@ -237,6 +235,10 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
        <path d="M 838 240 L 838 504 L 816 504" fill="none" stroke="#64748b" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ss-flow-zh-slate)"/>
        <rect x="784" y="253" width="108" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
        <text x="838" y="268" text-anchor="middle" font-size="10.5" font-weight="600" fill="#475569">丢弃 → 释放</text>
+
+       <!-- 采样与数据面右侧徽章绘制在丢弃虚线之上，避免虚线遮挡徽章边框与文字 -->
+       <rect x="794" y="293" width="354" height="22" rx="11" fill="#f3e8ff" stroke="#c4b5fd" stroke-width="1"/>
+       <text x="971" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#5b21b6">rollout 节点 · 持续多轮采样与轨迹本地暂存</text>
 
        <!-- 3. Session Server <-> SGLang Router -->
        <line x1="824" y1="344" x2="904" y2="344" stroke="#f8fafc" stroke-width="6"/>

@@ -52,8 +52,8 @@ RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直�
        <text x="1072" y="100" text-anchor="middle" font-size="10.8" font-weight="600" fill="#e2e8f0">框架内置 · 无需改动</text>
 
        <!-- Subtle runner launch indicators -->
-       <line x1="360" y1="116" x2="360" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-zh-slate)"/>
-       <line x1="820" y1="116" x2="820" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-zh-slate)"/>
+       <line x1="310" y1="116" x2="310" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-zh-slate)"/>
+       <line x1="848" y1="116" x2="848" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-zh-slate)"/>
        <line x1="1066" y1="116" x2="1066" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-zh-slate)"/>
 
        <!-- ==================== BAND 1: CONTROL PLANE (内置折叠) ==================== -->
@@ -66,7 +66,7 @@ RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直�
        <rect x="108" y="236" width="1058" height="336" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
        <rect x="108" y="236" width="7" height="336" rx="3.5" fill="#7c3aed"/>
        <text x="128" y="258" font-size="12.5" font-weight="700" fill="#5b21b6">采样与数据面</text>
-       <text x="232" y="258" font-size="11" fill="#64748b">新增 Agent 或任务时，只需编写左侧紫色高亮区块</text>
+       <text x="340" y="258" font-size="11" fill="#64748b">新增 Agent 或任务时，只需编写左侧紫色高亮区块</text>
 
        <!-- LEFT EXPANDED HERO: YOUR AGENT IMPLEMENTATION -->
        <g>
@@ -176,9 +176,9 @@ RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直�
        <!-- ==================== ACCURATE INTER-COMPONENT ARROWS ==================== -->
 
        <!-- Band 1 -> Agent Loop (投放任务组) -->
-       <line x1="360" y1="198" x2="360" y2="266" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-zh-blue)"/>
-       <rect x="304" y="206" width="112" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
-       <text x="360" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">投放任务组</text>
+       <line x1="310" y1="198" x2="310" y2="266" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-zh-blue)"/>
+       <rect x="254" y="206" width="112" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
+       <text x="310" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">投放任务组</text>
 
        <!-- Agent Loop <-> Session Server (共享 HTTP，不与白盒/黑盒硬绑定) -->
        <line x1="666" y1="392" x2="752" y2="392" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#ag-idx-zh-violet)"/>
@@ -193,9 +193,9 @@ RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直�
        <line x1="984" y1="330" x2="944" y2="330" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ag-idx-zh-violet)"/>
 
        <!-- Session Server -> Rollout Buffer (上报元数据) -->
-       <line x1="820" y1="270" x2="820" y2="202" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-zh-blue)"/>
-       <rect x="760" y="206" width="120" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
-       <text x="820" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">上报轻量元数据</text>
+       <line x1="848" y1="270" x2="848" y2="202" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-zh-blue)"/>
+       <rect x="788" y="206" width="120" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
+       <text x="848" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">上报轻量元数据</text>
 
        <!-- Rollout Buffer -> Actor (有效批次，左侧通道) -->
        <path d="M 108 169 L 56 169 L 56 665 L 124 665" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-zh-blue)"/>

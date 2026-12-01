@@ -100,8 +100,6 @@ In RLinf's built-in asynchronous setup, actor training and rollout generation ru
        <rect x="118" y="286" width="1048" height="276" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
        <rect x="118" y="286" width="7" height="276" rx="3.5" fill="#7c3aed"/>
        <text x="140" y="308" font-size="12.5" font-weight="700" fill="#5b21b6">Rollout &amp; Data Plane</text>
-       <rect x="760" y="293" width="388" height="22" rx="11" fill="#f3e8ff" stroke="#c4b5fd" stroke-width="1"/>
-       <text x="954" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#5b21b6">Rollout nodes · continuous multi-turn sampling &amp; local storage</text>
 
        <!-- LEFT HERO: Agent Loop (Task-Specific) -->
        <g>
@@ -151,10 +149,10 @@ In RLinf's built-in asynchronous setup, actor training and rollout generation ru
          <text x="602" y="347" font-size="13" font-weight="700" fill="#0f766e">Session Server</text>
          <text x="812" y="346" text-anchor="end" font-size="10.5" font-weight="600" fill="#0d9488">HTTP &amp; trace</text>
 
-         <text x="602" y="382" font-size="11" fill="#334155">• Exposes /generate &amp; /v1/chat</text>
-         <text x="602" y="404" font-size="11" fill="#334155">• Records tokens, logprobs, version v</text>
-         <text x="602" y="426" font-size="11" fill="#334155">• Replies first, writes async</text>
-         <text x="602" y="448" font-size="11" fill="#334155">• Commits metadata to buffer</text>
+         <text x="602" y="382" font-size="10.6" fill="#334155">• Exposes /generate &amp; /v1/chat</text>
+         <text x="602" y="404" font-size="10.6" fill="#334155">• Records tokens, logprobs, version v</text>
+         <text x="602" y="426" font-size="10.6" fill="#334155">• Replies first, writes async</text>
+         <text x="602" y="448" font-size="10.6" fill="#334155">• Commits metadata to buffer</text>
 
          <rect x="600" y="464" width="212" height="72" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
          <text x="612" y="486" font-size="11.8" font-weight="700" fill="#92400e">Payload Channels (Local)</text>
@@ -237,6 +235,10 @@ In RLinf's built-in asynchronous setup, actor training and rollout generation ru
        <path d="M 838 240 L 838 504 L 816 504" fill="none" stroke="#64748b" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ss-flow-en-slate)"/>
        <rect x="784" y="253" width="108" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.1"/>
        <text x="838" y="268" text-anchor="middle" font-size="10.5" font-weight="600" fill="#475569">Discard → free</text>
+
+       <!-- Band 2 right badge painted above the Discard -> free dashed path so the line tucks cleanly behind it -->
+       <rect x="760" y="293" width="388" height="22" rx="11" fill="#f3e8ff" stroke="#c4b5fd" stroke-width="1"/>
+       <text x="954" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="#5b21b6">Rollout nodes · continuous multi-turn sampling &amp; local storage</text>
 
        <!-- 3. Session Server <-> SGLang Router (clean bridges over x=838) -->
        <line x1="824" y1="344" x2="904" y2="344" stroke="#f8fafc" stroke-width="6"/>

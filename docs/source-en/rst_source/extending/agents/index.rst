@@ -52,8 +52,8 @@ RLinf supports two ways to bring an agent into RL training—pick the path based
        <text x="1066" y="100" text-anchor="middle" font-size="10.8" font-weight="600" fill="#e2e8f0">Built-in · unchanged</text>
 
        <!-- Subtle runner launch indicators -->
-       <line x1="360" y1="116" x2="360" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-en-slate)"/>
-       <line x1="820" y1="116" x2="820" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-en-slate)"/>
+       <line x1="310" y1="116" x2="310" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-en-slate)"/>
+       <line x1="848" y1="116" x2="848" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-en-slate)"/>
        <line x1="1066" y1="116" x2="1066" y2="136" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#ag-idx-en-slate)"/>
 
        <!-- ==================== BAND 1: CONTROL PLANE (Built-in, Compact) ==================== -->
@@ -66,7 +66,7 @@ RLinf supports two ways to bring an agent into RL training—pick the path based
        <rect x="108" y="236" width="1058" height="336" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
        <rect x="108" y="236" width="7" height="336" rx="3.5" fill="#7c3aed"/>
        <text x="128" y="258" font-size="12.5" font-weight="700" fill="#5b21b6">Rollout &amp; Data Plane</text>
-       <text x="276" y="258" font-size="11" fill="#64748b">Only the highlighted left block changes when adding a new agent or task</text>
+       <text x="340" y="258" font-size="11" fill="#64748b">Only the highlighted left block changes when adding a new agent or task</text>
 
        <!-- LEFT EXPANDED HERO: YOUR AGENT IMPLEMENTATION -->
        <g>
@@ -176,9 +176,9 @@ RLinf supports two ways to bring an agent into RL training—pick the path based
        <!-- ==================== ACCURATE INTER-COMPONENT ARROWS ==================== -->
 
        <!-- Band 1 -> Agent Loop (Dispatch groups) -->
-       <line x1="360" y1="198" x2="360" y2="266" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-en-blue)"/>
-       <rect x="294" y="206" width="132" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
-       <text x="360" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">Dispatch groups</text>
+       <line x1="310" y1="198" x2="310" y2="266" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-en-blue)"/>
+       <rect x="244" y="206" width="132" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
+       <text x="310" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">Dispatch groups</text>
 
        <!-- Agent Loop <-> Session Server (Shared HTTP, not bound to path) -->
        <line x1="666" y1="392" x2="752" y2="392" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#ag-idx-en-violet)"/>
@@ -193,9 +193,9 @@ RLinf supports two ways to bring an agent into RL training—pick the path based
        <line x1="984" y1="330" x2="944" y2="330" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ag-idx-en-violet)"/>
 
        <!-- Session Server -> Rollout Buffer (Commit metadata) -->
-       <line x1="820" y1="270" x2="820" y2="202" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-en-blue)"/>
-       <rect x="750" y="206" width="140" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
-       <text x="820" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">Commit metadata</text>
+       <line x1="848" y1="270" x2="848" y2="202" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-en-blue)"/>
+       <rect x="778" y="206" width="140" height="22" rx="11" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
+       <text x="848" y="221" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1d4ed8">Commit metadata</text>
 
        <!-- Rollout Buffer -> Actor (Accepted batch, left lane) -->
        <path d="M 108 169 L 56 169 L 56 665 L 124 665" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#ag-idx-en-blue)"/>
