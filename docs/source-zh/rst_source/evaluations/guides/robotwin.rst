@@ -251,7 +251,6 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
         - LingbotVLA 2.0
-
       * - ``robotwin_adjust_bottle_openwam_eval.yaml``
         - ``adjust_bottle``
         - OpenWAM

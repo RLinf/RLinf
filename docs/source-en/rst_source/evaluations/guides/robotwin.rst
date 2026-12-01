@@ -251,7 +251,6 @@ On AMD ROCm, install with ``--platform amd`` and set ``planner_backend: mplib`` 
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
         - LingbotVLA 2.0
-
       * - ``robotwin_adjust_bottle_openwam_eval.yaml``
         - ``adjust_bottle``
         - OpenWAM

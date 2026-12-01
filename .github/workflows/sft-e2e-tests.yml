@@ -14,9 +14,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model openwam --env libero
 
       - name: OpenWAM LIBERO FSDP SFT test
@@ -42,7 +42,9 @@ jobs:
         if: always()
         run: |
           ray stop || true
-          rm -rf .venv
+          rm -rf .venv ../results
+          find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
+               -prune -exec rm -rf {} + 2>/dev/null || true
 
   sft-dreamzero-droid-wan22-test:
     runs-on: embodied

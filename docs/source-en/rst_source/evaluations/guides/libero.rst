@@ -396,7 +396,6 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
       * - ``libero_mem_openpi_pi05_eval.yaml``
         - LIBERO-Mem (``libero_mem``)
         - π₀.₅ (Short Memory)
-
       * - ``libero_spatial_openwam_eval.yaml``
         - Spatial
         - OpenWAM
@@ -407,7 +406,7 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
         - Goal
         - OpenWAM
       * - ``libero_10_openwam_eval.yaml``
-        - Long
+        - Long (``libero_10``)
         - OpenWAM
 
 .. _apxinf-backend:
