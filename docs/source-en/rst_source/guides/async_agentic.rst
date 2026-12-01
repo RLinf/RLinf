@@ -76,8 +76,7 @@ about each.
 Why It Helps
 ------------
 
-To see what the limits are for, start with what asynchrony changes. In a
-synchronous agent run, the two expensive sides of the loop take turns being
+In a synchronous agent run, the two expensive sides of the loop take turns being
 idle. While the actor trains on a batch of trajectories, the rollout engines
 have nothing to generate. When the actor is done, the engines fill up again,
 and the actor then waits for the slowest trajectory of the batch before it can
@@ -100,8 +99,7 @@ waiting for the other.
 How It Fits Together
 --------------------
 
-Four components take part, and it helps to name them before following the data
-between them:
+Four components take part:
 
 - the **rollout worker**, which runs the SGLang server backend and holds the
   generation engines;
@@ -113,9 +111,8 @@ between them:
 - the **actor**, which trains and then syncs its new weights back to the
   rollout engines.
 
-A prompt's path through them is short. The buffer worker reads it from the
-dataloader, and when the admission limits allow, issues it to the agent loop
-through the ``dataloader_channel``. The agent loop runs the group's
+The buffer worker reads a prompt from the dataloader, and when the admission
+limits allow, issues it to the agent loop through the ``dataloader_channel``. The agent loop runs the group's
 trajectories against the rollout engines and returns the finished group
 through the ``agent_output_channel``. The buffer worker holds finished groups
 in its buffer and, at every step, hands the oldest ``rollout_batch_size`` of
@@ -192,7 +189,6 @@ of 2.09.
 Which Limit Is Binding
 ~~~~~~~~~~~~~~~~~~~~~~
 
-You rarely need to work out the bottleneck by hand.
 ``rollout/buffer/admission_wait_inflight_limit`` and
 ``rollout/buffer/admission_wait_buffer_full`` report the fraction of each step
 during which admission was blocked by each limit. A high
