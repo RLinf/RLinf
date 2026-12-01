@@ -295,7 +295,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
          PYTORCH_ROCM_ARCH=gfx1201 bash requirements/install.sh --platform amd --rocm 10.0 embodied --model openpi --env libero
          source .venv/bin/activate
 
-      π₀.₅ 的 LIBERO 训练已分别在两张 Radeon AI PRO R9700（gfx1201）和两张 Instinct MI300X（gfx942）上验证。为多种架构安装软件包时，用引号括起列表，例如 ``'gfx942;gfx950'``\ 。ROCm 10.0 下的 ManiSkill 和混合架构训练尚未验证。
+      π₀.₅ 的 LIBERO 训练已分别在单张 Radeon PRO W7900（gfx1100）、两张 Radeon AI PRO R9700（gfx1201）和两张 Instinct MI300X（gfx942）上验证。为多种架构安装软件包时，用引号括起列表，例如 ``'gfx942;gfx950'``\ 。ROCm 10.0 下的混合架构训练尚未验证。
 
       **2. 下载模型**
 
@@ -324,6 +324,17 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      使用 ROCm 10.0 时，和上文的 LIBERO 安装一样设置 ``PYTORCH_ROCM_ARCH``\ ：
+
+      .. code-block:: bash
+
+         PYTORCH_ROCM_ARCH=gfx1100 bash requirements/install.sh --platform amd --rocm 10.0 embodied --model openpi --env maniskill_libero
+         source .venv/bin/activate
+
+      ROCm 10.0 的安装已在单张 Radeon PRO W7900（gfx1100）上验证：使用 CPU 仿真和 Vulkan 渲染，完成一次 π₀.₅ PPO 更新。
+
+      在仓库根目录按 :doc:`ManiSkill <maniskill>` 页面的说明下载场景资产。
 
       配置 CPU simulation：
 

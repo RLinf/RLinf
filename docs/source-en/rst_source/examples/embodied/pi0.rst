@@ -299,7 +299,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
          PYTORCH_ROCM_ARCH=gfx1201 bash requirements/install.sh --platform amd --rocm 10.0 embodied --model openpi --env libero
          source .venv/bin/activate
 
-      π₀.₅ on LIBERO was tested separately on two Radeon AI PRO R9700 GPUs (``gfx1201``) and two Instinct MI300X GPUs (``gfx942``). To install packages for several architectures, quote the list, for example ``'gfx942;gfx950'``. ManiSkill and runs combining GPU architectures are untested on ROCm 10.0.
+      π₀.₅ on LIBERO was tested on one Radeon PRO W7900 (``gfx1100``), two Radeon AI PRO R9700 GPUs (``gfx1201``), and two Instinct MI300X GPUs (``gfx942``). To install packages for several architectures, quote the list, for example ``'gfx942;gfx950'``. Runs combining GPU architectures are untested on ROCm 10.0.
 
       **2. Download**
 
@@ -328,6 +328,17 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      For ROCm 10.0, set ``PYTORCH_ROCM_ARCH`` as in the LIBERO install above:
+
+      .. code-block:: bash
+
+         PYTORCH_ROCM_ARCH=gfx1100 bash requirements/install.sh --platform amd --rocm 10.0 embodied --model openpi --env maniskill_libero
+         source .venv/bin/activate
+
+      The ROCm 10.0 install was verified with one π₀.₅ PPO update on one Radeon PRO W7900 (``gfx1100``), using CPU simulation and Vulkan rendering.
+
+      Download the scene assets from the repository root as described in :doc:`ManiSkill <maniskill>`.
 
       Configure CPU simulation:
 
