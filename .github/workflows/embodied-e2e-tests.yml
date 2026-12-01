@@ -1122,8 +1122,6 @@ jobs:
   embodied-openpi-libero-phyai-test:
     runs-on: embodied
     timeout-minutes: 45
-    env:
-      CUDA_VISIBLE_DEVICES: 0,1
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
