@@ -437,12 +437,16 @@ def _run(args: argparse.Namespace) -> int:
         args.libero_root / "meta/tasks.jsonl",
         *(_libero_episode(args.libero_root, episode) for episode, _ in CASES),
     )
-    for path in inputs:
-        if path.resolve() in (output, args.reference_output):
-            raise ValueError(f"Output paths must not overwrite an input file: {path}")
+    input_paths = {path.resolve() for path in inputs}
+    if output in input_paths:
+        raise ValueError(f"Output paths must not overwrite an input file: {output}")
     report = {"mode": args.command, "status": "running", "passed": False}
     _write_report(output, report)
     try:
+        if args.reference_output in input_paths:
+            raise ValueError(
+                f"Output paths must not overwrite an input file: {args.reference_output}"
+            )
         report["script_sha256"] = _sha256(Path(__file__).resolve())
         _run_backends(args, report)
         report["status"] = (

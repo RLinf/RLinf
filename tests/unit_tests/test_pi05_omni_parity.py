@@ -116,12 +116,22 @@ def test_input_digest_follows_tensor_content() -> None:
     assert digest({"actions": actions}) != digest({"actions": actions[::-1]})
 
 
-@pytest.mark.parametrize("flag", ["--output", "--reference-output"])
-def test_cli_does_not_overwrite_checkpoint(tmp_path: Path, flag: str) -> None:
+@pytest.mark.parametrize(
+    ("flag", "expected_status", "expected_passed"),
+    [
+        ("--output", "passed", True),
+        ("--reference-output", "error", False),
+    ],
+)
+def test_cli_does_not_overwrite_checkpoint(
+    tmp_path: Path, flag: str, expected_status: str, expected_passed: bool
+) -> None:
     checkpoint = tmp_path / "model.safetensors"
     checkpoint.write_bytes(b"checkpoint")
+    report = tmp_path / "report.json"
+    report.write_text('{"status":"passed","passed":true}')
     paths = {
-        "--output": tmp_path / "report.json",
+        "--output": report,
         "--reference-output": tmp_path / "reference.npz",
     }
     paths[flag] = checkpoint
@@ -152,6 +162,9 @@ def test_cli_does_not_overwrite_checkpoint(tmp_path: Path, flag: str) -> None:
     assert result.returncode != 0
     assert "must not overwrite an input file" in result.stderr
     assert checkpoint.read_bytes() == b"checkpoint"
+    result_report = json.loads(report.read_text())
+    assert result_report["status"] == expected_status
+    assert result_report["passed"] is expected_passed
 
 
 def test_reference_without_omni_checks_rlinf_order() -> None:
