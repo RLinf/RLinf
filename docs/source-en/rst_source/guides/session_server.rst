@@ -104,16 +104,17 @@ Weight sync and control calls still go straight from each rollout worker to its 
 Choose a Routing Policy
 -----------------------
 
-Set ``rollout.router.policy`` to pick how the router assigns requests to rollout engines:
+Set ``rollout.router.policy`` to control how the router assigns requests to rollout servers. ``cache_aware`` routing does not always balance load well: when tasks share a long system or instruction prefix (such as Search-R1), prefix matching keeps sending new groups to whichever server cached that prefix first, creating a severe hotspot while other servers sit nearly idle.
 
-- ``manual`` (default): picks the least-loaded engine for a group's first request and pins later requests of that group to the same engine. **Use this when prompts share a long prefix**, such as Search-R1.
-- ``cache_aware``: picks the engine whose KV cache best matches the prefix. When all prompts share the same system/instruction prefix, ``cache_aware`` piles new groups onto one engine instead of balancing load:
+- ``manual`` (default): picks the least-loaded server for a group's first request and pins later turns of that group to the same server. **Keep this default whenever prompts share a common prefix.**
+- ``cache_aware``: picks the server whose KV cache best matches the prefix. Use it only when prompts have diverse prefixes across groups.
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/async/session_server_router_load.png
    :align: center
-   :width: 85%
+   :width: 90%
+   :alt: Paired boxplots of running requests per rollout instance comparing balanced manual routing against a severe instance 5 hotspot under cache_aware routing
 
-   Running requests per rollout instance (Qwen2.5-1.5B, 12 instances, 64 × 4 per step). Under ``cache_aware``, instance 5 peaks at 79 while others sit near 4.8; under ``manual``, every instance stays between 6 and 7.5.
+   Per-instance running requests at prefill (Qwen2.5-1.5B, 12 rollout instances, 64 × 4 per step; boxes show P25–P75, diamonds show means, whiskers show min–max). Under ``cache_aware``, shared-prefix matching piles load onto instance 5 (mean 27.5, P75 56, max 79) while the other 11 instances average 4.7–5.6; under ``manual``, load stays balanced across all 12 instances (mean 6.1–7.3, P75 9–12, max 22–29).
 
 With a single rollout instance, the router still works and logs a warning because it only adds a hop.
 

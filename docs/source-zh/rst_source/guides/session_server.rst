@@ -104,16 +104,17 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 选择路由策略
 ------------
 
-通过 ``rollout.router.policy`` 指定 Router 的引擎分配策略：
+通过 ``rollout.router.policy`` 指定 Router 的实例分配策略。``cache_aware`` 并不总是负载均衡的最优选择：如果各任务的 prompt 共享相同的长系统指令前缀（例如 Search-R1），前缀匹配会持续把新任务组发往最先缓存该前缀的单个服务，造成明显热点，而其余服务长期处于低负载。
 
-- ``manual``\ （默认）：为每个组的首轮请求选择负载最低的引擎，同组后续请求固定发往同一引擎。**所有 prompt 共享长前缀时（如 Search-R1）必须选此项。**
-- ``cache_aware``：按 KV cache 前缀匹配选择引擎。若所有 prompt 以相同系统指令开头，新组会集中堆到单个引擎上，导致严重负载不均：
+- ``manual``\ （默认）：为每个组的首轮请求选择负载最低的实例，同组后续轮次固定发往同一实例。**所有 prompt 共享长前缀时应保持此默认项。**
+- ``cache_aware``：按 KV cache 前缀匹配选择实例，仅适合不同任务组前缀差异较大的场景。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/async/session_server_router_load.png
    :align: center
-   :width: 85%
+   :width: 90%
+   :alt: 对比 manual 与 cache_aware 路由策略下 12 个 rollout 实例并发请求分布的配对箱线图，展示 cache_aware 在实例 5 形成严重热点
 
-   各 Rollout 实例的并发请求数（Qwen2.5-1.5B，12 实例，每步 64 × 4）。``cache_aware`` 下实例 5 峰值达 79、其余仅约 4.8；``manual`` 下各实例均保持在 6–7.5。
+   各 rollout 实例在 prefill 时的并发请求数分布（Qwen2.5-1.5B，12 实例，每步 64 × 4；箱体为 P25–P75，菱形为均值，须线为最小值到最大值）。``cache_aware`` 下共享前缀匹配使请求集中堆积到实例 5（均值 27.5、P75 达 56、峰值 79），其余 11 个实例均值仅 4.7–5.6；``manual`` 下 12 个实例负载保持均衡（均值 6.1–7.3、P75 仅 9–12、峰值 22–29）。
 
 仅有单个 Rollout 实例时仍可运行，启动时会提示一条多经过一跳 Router 的 warning。
 
