@@ -9,7 +9,7 @@ DiffusionART
 
 使用 DiffusionART 微调 SD3 或 Wan2.2，通过 OCR 奖励改善图像和视频中的文字渲染。完成 :doc:`共用准备步骤 <video_models>` 后，选择对应配置启动训练。
 
-Pi0 机器人 policy 的训练见 :ref:`LIBERO Object 和 Spatial 配置 <diffusion-art-libero>`。
+OpenPI π₀ 机器人 policy 的训练见 :ref:`LIBERO Object 与 Spatial <diffusion-art-libero>`。
 
 概览
 ----
@@ -27,17 +27,17 @@ Pi0 机器人 policy 的训练见 :ref:`LIBERO Object 和 Spatial 配置 <diffus
    .. grid-item-card:: 模型
       :text-align: center
 
-      SD3 / Wan2.2
+      SD3 / Wan2.2 / OpenPI π₀
 
    .. grid-item-card:: 环境 / 数据
       :text-align: center
 
-      OCR 提示词
+      OCR 提示词 / LIBERO
 
    .. grid-item-card:: 训练
       :text-align: center
 
-      LoRA · FSDP2 · BF16
+      FSDP / FSDP2 · LoRA · BF16
 
 任务
 ~~~~
@@ -301,7 +301,7 @@ ART 使用 ``wan22_ti2v_5b_art_video_ocr`` 配置，NFT 使用 ``wan22_ti2v_5b_n
 LIBERO Object 与 Spatial
 -------------------------
 
-使用 OpenPI Pi0 在完整 LIBERO 轨迹上训练。单任务实验可以先用自然锚点分组建立基线，再用状态聚类比较相近状态下的动作。
+使用 OpenPI π₀ 在完整 LIBERO 轨迹上训练。单任务实验可用自然锚点分组建立基线，或用状态聚类比较相近状态下的动作。
 
 .. list-table:: LIBERO ART 配置
    :header-rows: 1
@@ -323,7 +323,9 @@ LIBERO Object 与 Spatial
 
 **自然锚点**\ （``algorithm.art_grouping=index``）比较从相同初始状态出发的轨迹，用各状态下的参考动作减小后续状态分叉带来的影响。先用这种方式建立基线，可以覆盖更多训练数据。
 
-**状态聚类**\ （``algorithm.art_grouping=cluster``）比较同一任务中相近状态下的动作。后续决策只使用成功入簇的状态，通过 ``actor/cluster_row_frac`` 查看覆盖率。目前支持 ``libero_object``、``libero_spatial`` 和 ``libero_10``。
+**状态聚类**\ （``algorithm.art_grouping=cluster``）比较同一任务中相近状态下的动作。只有成功入簇的状态参与参数更新，可通过 ``actor/cluster_row_frac`` 查看覆盖率。
+
+支持 ``libero_object``、``libero_spatial`` 和 ``libero_10``\ （``libero_10`` 需使用 ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint）。
 
 安装与运行
 ~~~~~~~~~~
@@ -332,23 +334,22 @@ LIBERO Object 与 Spatial
 
 .. tab-set::
 
-   .. tab-item:: OpenPI / LIBERO
+   .. tab-item:: OpenPI π₀
 
-      **1. 安装**
-
-      在 RLinf 仓库根目录运行：
+      **1. 安装环境**
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh embodied --model openpi --env libero && source .venv/bin/activate
 
-      **2. 下载**
+      **2. 下载模型**
 
       .. code-block:: bash
 
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
-      **3. 启动**
+      **3. 启动训练**
 
       用自然锚点分组训练 Object task 0：
 
@@ -363,34 +364,28 @@ LIBERO Object 与 Spatial
 
          bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_cluster_openpi \
            actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
-           env.train.task_id_filter=[6] env.eval.task_id_filter=[6]
+           'env.train.task_id_filter=[6]' 'env.eval.task_id_filter=[6]'
 
       训练其他单任务时，同时修改两个任务过滤器。每 10 轮评估一次，日志保存在 ``logs/<timestamp>-<config>/``。
 
 .. dropdown:: Spatial 全部 10 个任务联合训练
 
-   将以下配置合并到所选 Spatial 配置文件中，再按上面的命令启动。两种分组方式都训练 200 轮。按照当前部署配置，评估预算设为 2,640 个环境步可以覆盖全部 500 个评估状态。
+   两种分组方式都训练 200 轮。由于 ``env.eval.total_num_envs=48`` 且 ``env.eval.max_episode_steps=240``，将 ``env.eval.max_steps_per_rollout_epoch`` 设为 ``2640`` 即可覆盖全部 500 个评估状态（``ceil(500 / 48) * 240 = 2640``）。
 
-   .. code-block:: yaml
+   如需使用状态聚类，将配置名替换为 ``libero_spatial_0_art_cluster_openpi``：
 
-      runner:
-        max_steps: 200
-        max_epochs: 200
-      env:
-        train:
-          task_id_filter: null
-        eval:
-          task_id_filter: null
-          max_steps_per_rollout_epoch: 2640
+   .. code-block:: bash
+
+      bash examples/embodiment/run_embodiment.sh libero_spatial_0_art_openpi \
+        actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+        runner.max_steps=200 runner.max_epochs=200 \
+        env.train.task_id_filter=null env.eval.task_id_filter=null \
+        env.eval.max_steps_per_rollout_epoch=2640
 
 可视化与结果
 ~~~~~~~~~~~~
 
-下表汇总截至 2026 年 11 月 27 日的运行结果，使用 4 张 GPU，actor 配置种子为 42，训练和评估环境的配置种子均为 0。
-
-历史运行涉及不同的开发代码快照，配置种子相同，初始评估值仍有差异。现有日志无法确定差异的原因。:download:`运行索引 <../../_static/diffusion_art_libero_runs.csv>` 列出各次运行、配置种子和已有记录的初始评估。
-
-对每个任务和分组方式，选取最终 ``eval/success_once`` 最高的完整运行；同分时比较第 10–50 轮的评估均值。每项结果都来自同一次完整运行。重复次数只统计轨迹预算相同、采用已执行动作目标的完整运行。单任务每个检查点评估 50 条轨迹。
+以下实验均使用 4 张 NVIDIA A800 80 GB GPU，actor 种子为 42，训练与评估环境种子均为 0。单任务每个 checkpoint 评估 50 条轨迹；多次运行的结果用均值 ± 样本标准差表示。
 
 .. list-table:: 自然锚点单任务成功率
    :header-rows: 1
@@ -400,37 +395,39 @@ LIBERO Object 与 Spatial
      - 第 50 轮
    * - Object 0
      - 3
-     - 100%
+     - 99.3% ± 1.2%
    * - Spatial 0
      - 1
-     - 94%
+     - 94.0%
    * - Spatial 1
      - 1
-     - 100%
+     - 100.0%
    * - Spatial 2
      - 1
-     - 100%
+     - 100.0%
    * - Spatial 3
      - 1
-     - 94%
+     - 94.0%
    * - Spatial 4
      - 1
-     - 88%
+     - 88.0%
    * - Spatial 5
      - 1
-     - 0%
+     - 0.0%
    * - Spatial 6
      - 4
-     - 100%
+     - 97.0% ± 2.6%
    * - Spatial 7
      - 1
-     - 86%
+     - 86.0%
    * - Spatial 8
      - 2
-     - 88%
+     - 86.0% ± 2.8%
    * - Spatial 9
      - 2
-     - 74%
+     - 71.0% ± 4.2%
+
+Spatial 5 的初始 SFT 成功率为 2.0%，在稀疏二值奖励下成功轨迹过少，难以提供稳定更新信号。
 
 .. list-table:: 状态聚类单任务成功率
    :header-rows: 1
@@ -440,18 +437,18 @@ LIBERO Object 与 Spatial
      - 第 50 轮
    * - Spatial 6
      - 2
-     - 96%
+     - 95.0% ± 1.4%
    * - Spatial 7
      - 1
-     - 78%
+     - 78.0%
    * - Spatial 8
      - 1
-     - 86%
+     - 86.0%
    * - Spatial 9
      - 1
-     - 38%
+     - 38.0%
 
-联合训练每次用一个策略学习 Spatial 的全部 10 个任务，共训练 200 轮，每个检查点评估 500 条轨迹。
+联合训练每次用一个 policy 学习 Spatial 的全部 10 个任务，共训练 200 轮，每个 checkpoint 评估 500 条轨迹。
 
 .. list-table:: Spatial 全部 10 个任务联合训练成功率
    :header-rows: 1
@@ -463,8 +460,8 @@ LIBERO Object 与 Spatial
      - 对应轮次
    * - 自然锚点
      - 1
-     - 74%
-     - 75%
+     - 74.0%
+     - 75.0%
      - 190
    * - 状态聚类
      - 1
@@ -472,4 +469,4 @@ LIBERO Object 与 Spatial
      - 77.6%
      - 170
 
-在 TensorBoard 中查看 ``eval/success_once``。聚类的 ``actor/cluster_row_frac`` 表示入簇覆盖率，``actor/cluster_active_frac`` 表示产生非零引导的簇占比。完整指标定义见 :doc:`../reference/metrics`，独立评估流程见 :doc:`LIBERO 评估 <../evaluations/guides/libero>`。
+运行 ``tensorboard --logdir ./logs`` 查看 ``eval/success_once``。状态聚类模式下，``actor/cluster_row_frac`` 表示入簇覆盖率，``actor/cluster_active_frac`` 表示产生非零引导的簇占比。通用训练与评估指标见 :doc:`../reference/metrics`，独立评估流程见 :doc:`LIBERO 评估 <../evaluations/guides/libero>`。
