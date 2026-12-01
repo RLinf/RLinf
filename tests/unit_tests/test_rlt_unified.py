@@ -63,6 +63,11 @@ class _MemoryReplayBuffer:
     def add_trajectories(self, trajectories: list[Trajectory]) -> None:
         self.trajectories.extend(trajectories)
 
+    def _flatten_trajectory(self, trajectory: Trajectory) -> dict:
+        from rlinf.data.storage.replay.buffer import TrajectoryReplayBuffer
+
+        return TrajectoryReplayBuffer._flatten_trajectory(self, trajectory)
+
 
 def _make_prefix_obs(
     val: float,
@@ -204,8 +209,17 @@ def test_transition_replay_and_config_resolvers():
         }
     )
     assert use_per_step_transition_replay(real_cfg) is True
-    assert resolve_bootstrap_mask_source(real_cfg) == "terminations"
-    assert resolve_chunk_subsample_stride(real_cfg, chunk_len=10) == 1
+    assert resolve_bootstrap_mask_source(real_cfg) == "dones"
+    assert resolve_chunk_subsample_stride(real_cfg, chunk_len=10) is None
+
+    non_per_step_cfg = OmegaConf.create(
+        {
+            "algorithm": {"record_only_critical_phase": False},
+            "env": {"train": {"env_type": "real"}},
+        }
+    )
+    assert use_per_step_transition_replay(non_per_step_cfg) is False
+    assert resolve_bootstrap_mask_source(non_per_step_cfg) == "terminations"
 
     maniskill_cfg = OmegaConf.create(
         {
@@ -314,10 +328,12 @@ def test_replay_service_filters_critical_phase_for_realworld_and_aligns_multi_ep
 
 @pytest.mark.parametrize("mask_source", ["terminations", "dones"])
 def test_bootstrap_mask_source_terminations_vs_dones(mask_source: str):
+    from rlinf.models.embodiment.base_policy import ForwardType
+
     cfg = OmegaConf.create(
         {
             "algorithm": {
-                "name": "ac",
+                "loss_type": "rlt_ac",
                 "bootstrap_type": "standard",
                 "bootstrap_mask_source": mask_source,
                 "gamma": 0.9,
@@ -327,11 +343,14 @@ def test_bootstrap_mask_source_terminations_vs_dones(mask_source: str):
                 "bc_weight": 1.0,
                 "reference_dropout_prob": 0.5,
                 "backup_entropy": False,
+                "entropy_tuning": {"alpha_type": "fixed_alpha"},
             },
             "actor": {
                 "model": {
                     "num_action_chunks": 2,
                     "action_dim": 2,
+                    "actor_head": {"name": "fixed_std_mlp"},
+                    "critic_head": {"name": "multi_q_mlp", "num_q_heads": 2},
                 }
             },
             "env": {"train": {"env_type": "real"}},
@@ -339,39 +358,52 @@ def test_bootstrap_mask_source_terminations_vs_dones(mask_source: str):
     )
     algo = RLTACAlgorithm(cfg)
 
-    class _ConstantTargetModel:
-        def predict_action_batch(self, **kwargs):
-            bsz = kwargs["env_obs"]["z_rl"].shape[0]
-            return torch.zeros((bsz, 2, 2)), {
-                "prev_logprobs": torch.zeros((bsz, 4))
-            }
+    class _ConstantModel:
+        def __call__(self, *, forward_type, obs, actions=None, **kwargs):
+            bsz = obs["z_rl"].shape[0]
+            if forward_type == ForwardType.SAC:
+                return torch.zeros((bsz, 4)), torch.zeros((bsz, 4)), None
+            # Return Q = 0.0 on online model so MSE loss directly reflects target_q^2.
+            return torch.zeros((bsz, 2))
 
-        def forward(self, **kwargs):
-            bsz = kwargs["data"]["curr_obs"]["z_rl"].shape[0]
+    class _ConstantTargetModel:
+        def __call__(self, *, forward_type, obs, actions=None, **kwargs):
+            bsz = obs["z_rl"].shape[0]
+            if forward_type == ForwardType.SAC:
+                return torch.zeros((bsz, 4)), torch.zeros((bsz, 4)), None
             return torch.full((bsz, 2), 10.0)
+
+    context = SimpleNamespace(
+        model=_ConstantModel(),
+        target_model=_ConstantTargetModel(),
+        torch_dtype=torch.float32,
+        cfg=cfg,
+    )
 
     # Batch item 0: pure truncation (terminated=False, done=True).
     # Batch item 1: real termination (terminated=True, done=True).
     batch = {
+        "curr_obs": {
+            "z_rl": torch.zeros((2, 4)),
+            "proprio": torch.zeros((2, 3)),
+            "ref_chunk": torch.zeros((2, 4)),
+        },
         "next_obs": {
             "z_rl": torch.zeros((2, 4)),
             "proprio": torch.zeros((2, 3)),
             "ref_chunk": torch.zeros((2, 4)),
         },
+        "actions": torch.zeros((2, 4)),
         "rewards": torch.zeros((2, 2)),
         "terminations": torch.tensor([[False, False], [False, True]]),
         "dones": torch.tensor([[False, True], [False, True]]),
     }
-    target_q = algo.critic_target(
-        _ConstantTargetModel(),
-        batch,
-        dtype=torch.float32,
-        gamma=0.9,
-        alpha=torch.tensor(0.0),
-    )
-    expected_item0 = (0.9**2) * 10.0 if mask_source == "terminations" else 0.0
-    assert target_q[0].item() == pytest.approx(expected_item0, abs=1e-5)
-    assert target_q[1].item() == pytest.approx(0.0, abs=1e-5)
+    loss, _ = algo.critic_loss(context, batch)
+    # With Q_online=0, reward=0, Q_next=10, gamma=0.9, horizon=2:
+    # - mask_source="terminations": item 0 target = 8.1, item 1 target = 0 -> mean MSE = (8.1^2 + 0) / 2
+    # - mask_source="dones": both items masked -> loss = 0.0
+    expected_loss = ((0.9**2 * 10.0) ** 2) / 2.0 if mask_source == "terminations" else 0.0
+    assert loss.item() == pytest.approx(expected_loss, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -387,18 +419,19 @@ def test_fixed_std_actor_action_bound_none_tanh_clamp():
     def _make_head(action_bound: str, **extra) -> FixedStdMLPActor:
         head = FixedStdMLPActor(
             state_dim=6,
-            ref_dim=8,
-            output_dim=4,
-            hidden_dims=[8],
-            fixed_std=0.001,
-            action_bound=action_bound,
-            **extra,
+            reference_dim=8,
+            action_dim=4,
+            cfg={
+                "hidden_dims": [8],
+                "fixed_std": 0.001,
+                "action_bound": action_bound,
+                **extra,
+            },
         )
         # Force final linear bias to [3.0, -3.0, 0.5, 5.0] with zero weights.
         with torch.no_grad():
-            last_linear = head.net[-1]
-            last_linear.weight.zero_()
-            last_linear.bias.copy_(torch.tensor([3.0, -3.0, 0.5, 5.0]))
+            head.actor_mean.weight.zero_()
+            head.actor_mean.bias.copy_(torch.tensor([3.0, -3.0, 0.5, 5.0]))
         return head
 
     unbounded = _make_head("none")
@@ -449,7 +482,7 @@ def test_td3_target_actions_respect_configured_action_bound():
         )
         assert isinstance(policy.actor_head, DeterministicMLPActor)
         with torch.no_grad():
-            last_linear = policy.actor_head.net[-1]
+            last_linear = policy.actor_head.mlp[-1]
             last_linear.weight.zero_()
             last_linear.bias.copy_(torch.tensor([4.0, -4.0, 2.5, -2.5]))
         return policy
@@ -457,14 +490,22 @@ def test_td3_target_actions_respect_configured_action_bound():
     cfg = OmegaConf.create(
         {
             "algorithm": {
-                "name": "td3",
+                "loss_type": "rlt_td3",
                 "target_policy_noise": 0.1,
                 "target_noise_clip": 0.2,
                 "q_weight": 1.0,
                 "bc_weight": 1.0,
                 "reference_dropout_prob": 0.5,
+                "entropy_tuning": {"alpha_type": "fixed_alpha"},
             },
-            "actor": {"model": {"num_action_chunks": 2, "action_dim": 2}},
+            "actor": {
+                "model": {
+                    "num_action_chunks": 2,
+                    "action_dim": 2,
+                    "actor_head": {"name": "deterministic_mlp"},
+                    "critic_head": {"name": "multi_q_mlp", "num_q_heads": 2},
+                }
+            },
         }
     )
     algo = RLTTD3Algorithm(cfg)
@@ -476,13 +517,17 @@ def test_td3_target_actions_respect_configured_action_bound():
 
     # Unbounded TD3 target actions stay around +/-4.0 (NOT clipped to [-1, 1]).
     unbounded_policy = _build_policy("none")
-    act_none, _ = algo.target_actions(unbounded_policy, obs, dtype=torch.float32)
+    act_none = algo.target_actions(
+        SimpleNamespace(target_model=unbounded_policy), obs
+    )
     assert (act_none[:, 0] > 3.5).all()
     assert (act_none[:, 1] < -3.5).all()
 
     # Custom bounded TD3 target actions respect [-3.0, 3.0].
     bounded_policy = _build_policy("clamp", action_low=-3.0, action_high=3.0)
-    act_clamp, _ = algo.target_actions(bounded_policy, obs, dtype=torch.float32)
+    act_clamp = algo.target_actions(
+        SimpleNamespace(target_model=bounded_policy), obs
+    )
     assert (act_clamp <= 3.0).all() and (act_clamp >= -3.0).all()
     assert (act_clamp[:, 0] > 2.5).all()
 
@@ -642,6 +687,22 @@ def test_keyboard_rlt_policy_switch_reward_wrapper_and_composable_stack(monkeypa
         KeyboardRLTPolicySwitchRewardWrapper,
         KeyboardRLTPolicySwitchWrapper,
     )
+    from rlinf.envs.real.wrappers.episode import session as session_mod
+
+    class _FakeKeyboardListener:
+        def __init__(self, device=None) -> None:
+            self.device = device
+
+        def poll(self):
+            return []
+
+        def clear(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(session_mod, "KeyboardListener", _FakeKeyboardListener)
 
     class _DummyGymEnv(gym.Env):
         def __init__(self) -> None:
@@ -746,8 +807,13 @@ def test_async_sac_worker_respects_train_actor_steps(monkeypatch):
     worker.update_step = 0
     worker.model = SimpleNamespace(train=lambda: None)
     buffer_size = [200]
+
+    async def _is_ready_async(threshold):
+        return buffer_size[0] >= threshold
+
     worker.replay_buffer = SimpleNamespace(
-        is_ready=lambda threshold: buffer_size[0] >= threshold
+        is_ready=lambda threshold: buffer_size[0] >= threshold,
+        is_ready_async=_is_ready_async,
     )
     seen_train_actor: list[bool] = []
     worker.update_one_epoch = lambda train_actor: (
@@ -928,9 +994,11 @@ def test_expand_env_subsampled_transitions_mid_chunk_termination_and_interventio
 
 def test_env_part_intermediate_obs_split_merge_complete():
     key_a = TrajectoryKey(0, 0, 0, 0, 0)
-    key_b = TrajectoryKey(0, 1, 0, 0, 0)
     part = EnvPart(
-        sources=[TrajectorySource(key_a, 2), TrajectorySource(key_b, 1)],
+        sources=[
+            TrajectorySource(key_a, 2, offset=0),
+            TrajectorySource(key_a, 1, offset=2),
+        ],
         transition=EnvTransition(rewards=torch.zeros((3, 4))),
         intermediate_obs=[
             {"states": torch.arange(3, dtype=torch.float32).reshape(3, 1)},
