@@ -167,8 +167,6 @@ EMBODIED_MODEL = set(
         SupportedModel.PI0_FAST,
         SupportedModel.STARVLA,
         SupportedModel.MLP_POLICY,
-        SupportedModel.RLT_MLP_POLICY,
-        SupportedModel.RLT_TD3_MLP_POLICY,
         SupportedModel.PREFIX_POLICY,
         SupportedModel.GR00T,
         SupportedModel.DEXBOTIC_PI,
