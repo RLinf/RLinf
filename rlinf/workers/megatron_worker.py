@@ -13,8 +13,9 @@
 # limitations under the License.
 
 import time
+from collections.abc import Iterator
 from functools import partial
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import torch
 import torch.distributed
@@ -446,14 +447,46 @@ class MegatronWorker(MegatronModelManager, Worker):
         else:
             return get_num_microbatches()
 
-    def run_forward_backward(self, batch: dict[str, torch.Tensor], forward_only=True):
+    def _prepare_fwd_bwd_batch(
+        self, batch: dict[str, torch.Tensor] | DynamicActorBatch, forward_only: bool
+    ) -> tuple[dict[str, torch.Tensor] | DynamicActorBatch, Optional[int]]:
+        """Prepare a batch for forward/backward and return its original row count."""
+        return batch, None
+
+    def _get_dynamic_seq_len_effective(
+        self, batch: dict[str, torch.Tensor] | DynamicActorBatch
+    ) -> Optional[torch.Tensor]:
+        """Return per-row effective lengths for dynamic batching, or None."""
+        return None
+
+    def _build_fixed_fwd_bwd_microbatches(
+        self, batch: dict[str, torch.Tensor] | DynamicActorBatch, forward_only: bool
+    ) -> tuple[Iterator, int, int]:
+        """Build microbatch iterator, total length, and count without dynamic batching."""
+        total_seqlen = get_seq_length(batch)
+        num_microbatches = self._get_num_microbatches(batch, forward_only)
+        batch_iter = get_iterator_k_split(batch, num_splits=num_microbatches)
+        return batch_iter, total_seqlen, num_microbatches
+
+    def _postprocess_fwd_bwd_outputs(
+        self, outputs: Any, forward_only: bool, original_row_count: Optional[int]
+    ) -> Any:
+        """Post-process outputs returned by ``_process_fwd_bwd_outputs``."""
+        return outputs
+
+    def run_forward_backward(
+        self,
+        batch: dict[str, torch.Tensor] | DynamicActorBatch,
+        forward_only: bool = True,
+    ):
         """Run the forward and backward pass on the model.
 
         Args:
-            batch (Dict[str, torch.Tensor]): The input batch for the forward pass.
-            forward_only (bool): If True, only run the forward pass without backpropagation.
+            batch: The input batch for the forward pass.
+            forward_only: If True, only run the forward pass without backpropagation.
         """
         clear_memory()
+        batch, original_row_count = self._prepare_fwd_bwd_batch(batch, forward_only)
         if self.enable_dynamic_batch_size:
             # Enable dynamic batch sizing
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
@@ -463,12 +496,13 @@ class MegatronWorker(MegatronModelManager, Worker):
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
                     max_tokens_per_mbs=self.max_tokens_per_mbs,
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
+                    seq_len_effective=self._get_dynamic_seq_len_effective(batch),
                 )
             )
         else:
-            total_seqlen = get_seq_length(batch)
-            num_microbatches = self._get_num_microbatches(batch, forward_only)
-            batch_iter = get_iterator_k_split(batch, num_splits=num_microbatches)
+            batch_iter, total_seqlen, num_microbatches = (
+                self._build_fixed_fwd_bwd_microbatches(batch, forward_only)
+            )
 
         fwd_bwd_function = get_forward_backward_func()
         self.num_microbatches = num_microbatches
@@ -500,7 +534,9 @@ class MegatronWorker(MegatronModelManager, Worker):
 
         outputs = self._process_fwd_bwd_outputs(forward_outputs, forward_only)
 
-        return outputs
+        return self._postprocess_fwd_bwd_outputs(
+            outputs, forward_only, original_row_count
+        )
 
     def run_forward_backward_iterator(
         self, batch_iterator: BatchResizingIterator, forward_only: bool = False
@@ -1430,7 +1466,12 @@ class MegatronWorker(MegatronModelManager, Worker):
 
 
 class DynamicMegatronBatchMixin:
-    """Shared real-length group transport and microbatch scheduling."""
+    """Shared real-length group transport and microbatch scheduling.
+
+    Must be mixed into a ``MegatronWorker`` subclass before the worker base
+    class in the MRO; relies on ``MegatronWorker`` attributes and ``super()``
+    implementations for transport, microbatch scheduling, and output handling.
+    """
 
     def _receive_rollout_result(
         self, channel: Channel
@@ -1511,90 +1552,55 @@ class DynamicMegatronBatchMixin:
             1, (len(batch["input_ids"]) + micro_batch_size - 1) // micro_batch_size
         )
 
-    def run_forward_backward(self, batch: DynamicActorBatch, forward_only=True):
-        """Run the forward and backward pass on the model.
-
-        Args:
-            batch (dict): Real-length token rows and per-sequence metadata.
-            forward_only (bool): If True, only run the forward pass without backpropagation.
-        """
-        clear_memory()
+    def _prepare_fwd_bwd_batch(
+        self, batch: DynamicActorBatch, forward_only: bool
+    ) -> tuple[DynamicActorBatch, Optional[int]]:
+        """Pad inference rows to the virtual-pipeline microbatch group size."""
+        if not forward_only:
+            return batch, None
         row_count = len(batch["input_ids"])
-        if forward_only:
-            vpp_size = parallel_state.get_virtual_pipeline_model_parallel_world_size()
-            divisor = (
-                self.transformer_config.microbatch_group_size_per_vp_stage
-                if vpp_size is not None and vpp_size > 1
-                else 1
-            )
-            batch = pad_actor_batch_rows(
-                batch,
-                divisor,
-                parallel_state.get_data_parallel_group(),
-                self.torch_platform.current_device(),
-            )
-        if self.enable_dynamic_batch_size:
-            alignment = parallel_state.get_tensor_model_parallel_world_size() * (
-                2 * parallel_state.get_context_parallel_world_size()
-                if parallel_state.get_context_parallel_world_size() > 1
-                else 1
-            )
-            batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
-                split_dynamic_batch_size(
-                    batch=batch,
-                    cp_world_size=parallel_state.get_context_parallel_world_size(),
-                    vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
-                    microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
-                    seq_len_effective=(
-                        (
-                            torch.tensor(list(map(len, batch["input_ids"])))
-                            + alignment
-                            - 1
-                        )
-                        // alignment
-                        * alignment
-                    ),
-                )
-            )
-        else:
-            total_seqlen = sum(map(len, batch["input_ids"]))
-            num_microbatches = self._get_num_microbatches(batch, forward_only)
-            batch_iter = get_iterator_k_split(
-                batch, num_splits=num_microbatches, enforce_divisible_batch=False
-            )
-
-        fwd_bwd_function = get_forward_backward_func()
-        self.num_microbatches = num_microbatches
-        self.return_loss = not forward_only
-
-        self.log_debug(f"{total_seqlen=}, {num_microbatches=}")
-
-        if self.use_profiler:
-            self.profiler.start(forward_only=forward_only)
-            forward_backward_record = (
-                self.forward_only_record
-                if forward_only
-                else self.megatron_forward_backward_record
-            )
-            forward_backward_record.start()
-        forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
-            data_iterator=self.make_data_iterator_list(batch_iter),
-            model=self.model,
-            num_microbatches=num_microbatches,
-            forward_only=forward_only,
-            seq_length=total_seqlen,
-            micro_batch_size=1,
-            collect_non_loss_data=forward_only,
+        vpp_size = parallel_state.get_virtual_pipeline_model_parallel_world_size()
+        divisor = (
+            self.transformer_config.microbatch_group_size_per_vp_stage
+            if vpp_size is not None and vpp_size > 1
+            else 1
         )
-        if self.use_profiler:
-            forward_backward_record.stop()
-            self.profiler.stop(forward_only=forward_only)
+        batch = pad_actor_batch_rows(
+            batch,
+            divisor,
+            parallel_state.get_data_parallel_group(),
+            self.torch_platform.current_device(),
+        )
+        return batch, row_count
 
-        outputs = self._process_fwd_bwd_outputs(forward_outputs, forward_only)
+    def _get_dynamic_seq_len_effective(self, batch: DynamicActorBatch) -> torch.Tensor:
+        """Compute per-row lengths rounded up to the TP/CP alignment."""
+        cp_size = parallel_state.get_context_parallel_world_size()
+        alignment = parallel_state.get_tensor_model_parallel_world_size() * (
+            2 * cp_size if cp_size > 1 else 1
+        )
+        return (
+            (torch.tensor(list(map(len, batch["input_ids"]))) + alignment - 1)
+            // alignment
+            * alignment
+        )
 
-        return outputs[:row_count] if forward_only else outputs
+    def _build_fixed_fwd_bwd_microbatches(
+        self, batch: DynamicActorBatch, forward_only: bool
+    ) -> tuple[Iterator, int, int]:
+        """Split real-length rows without requiring divisibility by microbatch count."""
+        total_seqlen = sum(map(len, batch["input_ids"]))
+        num_microbatches = self._get_num_microbatches(batch, forward_only)
+        batch_iter = get_iterator_k_split(
+            batch, num_splits=num_microbatches, enforce_divisible_batch=False
+        )
+        return batch_iter, total_seqlen, num_microbatches
+
+    def _postprocess_fwd_bwd_outputs(
+        self, outputs: Any, forward_only: bool, original_row_count: Optional[int]
+    ) -> Any:
+        """Trim inference outputs back to the unpadded row count."""
+        return outputs[:original_row_count] if forward_only else outputs
 
     def _process_fwd_bwd_outputs(self, forward_outputs, forward_only):
         if not forward_only:
