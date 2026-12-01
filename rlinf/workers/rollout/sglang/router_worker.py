@@ -421,7 +421,7 @@ class SGLangRouterWorker(Worker):
         (already removed / never registered through this worker).
         """
         assert self._router_url is not None, "init_router() has not been called."
-        worker_id = self._registered.pop(server_url, None)
+        worker_id = self._registered.get(server_url)
         if worker_id is None:
             return {}
         self.log_info(
@@ -433,8 +433,10 @@ class SGLangRouterWorker(Worker):
             proxies={"http": None, "https": None},
         )
         if resp.status_code == 404:
+            self._registered.pop(server_url)
             return {}
         resp.raise_for_status()
+        self._registered.pop(server_url)
         return resp.json() if resp.content else {}
 
     # ------------------------------------------------------------------
