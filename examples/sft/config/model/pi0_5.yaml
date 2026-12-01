@@ -5,9 +5,9 @@ model_type: "openpi"
 # YAML. Filesystem paths (model_path, openpi_data.norm_stats_path) also
 # live in the experiment config so this template stays path-free.
 
-# OpenPI default: Gemma / SigLIP in bf16, action heads stay fp32.
-# Use precision: fp32 for FP32 optimizer updates; configure activations and FSDP MP separately.
-precision: null
+# FP32 master weights for optimizer updates; forward activations and FSDP MP
+# are configured via openpi.embed_dtype and hybrid_engines/openpi_fsdp.
+precision: fp32
 
 # LoRA is not used, but the shared model factory reads these keys.
 is_lora: False
@@ -30,6 +30,7 @@ add_value_head: False
 # TrainConfig for config_name (or openpi.action_horizon if set), plus the
 # openpi.* shape fields below; no config.json is read.
 openpi:
+  embed_dtype: bf16
   # Concrete openpi variant: eval / sft / rl. This template feeds SFT
   # experiments, so it defaults to `sft`.
   task: sft

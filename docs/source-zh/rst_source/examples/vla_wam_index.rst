@@ -26,15 +26,15 @@
    * - :doc:`LingbotVLA 1.0 <embodied/lingbotvla>`
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
+   * - :doc:`OpenPI <embodied/openpi_index>`
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · 昆仑芯 XPU · 沐曦 MACA · 壁仞 SUPA
+     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA）
    * - :doc:`OpenVLA <embodied/maniskill>`
      - AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 沐曦 MACA
      - ManiSkill
    * - :doc:`OpenVLA-OFT <embodied/openvla_oft>`
      - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <openvla-oft-hardware>` · 昆仑芯 XPU
      - LIBERO · ManiSkill（AMD、昇腾、MUSA）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :ref:`Wan 世界模型 <wan-hardware>`\ （昇腾、MUSA、ROCm、昆仑芯）
-   * - :doc:`π₀ / π₀.₅ (OpenPI) <embodied/pi0>`
-     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · 昆仑芯 XPU · 沐曦 MACA · 壁仞 SUPA
-     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA）
    * - :doc:`StarVLA (QwenOFT) <embodied/starvla>`
      - :ref:`华为昇腾 CANN <starvla-hardware>`
      - LIBERO
@@ -103,6 +103,14 @@
 
       在 LIBERO 套件上评测官方 MolmoAct2-LIBERO checkpoint。
 
+   .. grid-item-card:: OpenPI
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
+      :img-alt: OpenPI 模型
+      :link: embodied/openpi_index
+      :link-type: doc
+
+      在 LIBERO、ManiSkill、BEHAVIOR-1K、RoboTwin、CALVIN、MetaWorld 与真机上对 π₀ 和 π₀.₅ 做全量 SFT、强化学习（PPO / GRPO）及视觉短期记忆训练。
+
    .. grid-item-card:: OpenVLA-OFT
       :img-top: https://openvla-oft.github.io/static/images/libero_task_performance_results.png
       :img-alt: OpenVLA-OFT 结果
@@ -110,14 +118,6 @@
       :link-type: doc
 
       在 NVIDIA CUDA、AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 上训练 OpenVLA-OFT。
-
-   .. grid-item-card:: π₀ / π₀.₅（OpenPI）
-      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
-      :img-alt: OpenPI π₀ 与 π₀.₅ 模型
-      :link: embodied/pi0
-      :link-type: doc
-
-      在 LIBERO、ManiSkill、RoboTwin、CALVIN 和 MetaWorld 上用 Flow-SDE 或 Flow-Noise PPO 微调 π₀ 和 π₀.₅。
 
    .. grid-item-card:: π₀-FAST
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
@@ -154,8 +154,8 @@
    LingbotVLA <embodied/lingbotvla_index>
    MLP <embodied/mlp>
    MolmoAct2（仅评测） <embodied/molmoact2>
+   OpenPI <embodied/openpi_index>
    OpenVLA-OFT <embodied/openvla_oft>
-   π₀ / π₀.₅ <embodied/pi0>
    π₀-FAST <embodied/pi0_fast>
    Psi0 <embodied/psi0>
    StarVLA <embodied/starvla>

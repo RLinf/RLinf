@@ -22,6 +22,8 @@ workers exchange work.
      - Asynchronous channels for inter-worker data exchange.
    * - :doc:`Trajectory Collector <../trajectory_collector>`
      - Chunk ownership, accumulation, and Actor output for embodied algorithms.
+   * - :doc:`Session Server Architecture <../session_server_architecture>`
+     - Control-plane and data-plane separation for multi-turn agent runs.
    * - :doc:`Collective Communication <../collective>`
      - Collective operations and asynchronous work handles.
 
@@ -34,4 +36,5 @@ workers exchange work.
    Cluster <../cluster>
    Channel <../channel>
    Trajectory Collector <../trajectory_collector>
+   Session Server Architecture <../session_server_architecture>
    Collective Communication <../collective>
