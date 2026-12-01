@@ -31,7 +31,7 @@ OpenWAM 监督微调
 
       1 节点 · 8 张 GPU
 
-**前置条件：**\ 参照 :doc:`安装指南 </rst_source/start/installation>` 配置环境，默认配置需要 8 张至少 80 GB 显存的 GPU。本配置已在 8 张 A800 80 GB 上运行：保留 fp32 主权重，用 bf16 计算，每张 GPU 处理 1 个样本，全局 batch 为 8。
+**前置条件：**\ 参照 :doc:`安装指南 </rst_source/start/installation>` 配置环境，并准备 8 张至少 80 GB 显存的 GPU。本配置已在 8 张 A800 80 GB 上运行：保留 fp32 主权重，用 bf16 计算，每张 GPU 处理 1 个样本，全局 batch 为 8。
 
 安装与运行
 ----------
@@ -78,7 +78,7 @@ OpenWAM 监督微调
 
       .. dropdown:: 调整训练配置
 
-         用 4 张 A100 80 GB 短程训练时，设置 ``cluster.component_placement.actor=0-3`` 和 ``actor.global_batch_size=4``\。全局 batch 应能被 GPU 数量整除，长时间训练前先检查显存占用。
+         8 张 A800 80 GB 可以运行本配置。4 卡运行需要单卡显存更大的 GPU，例如 H200。将 ``cluster.component_placement.actor`` 设为所用 GPU，并确保 ``actor.global_batch_size`` 能被 GPU 数量整除。
 
          缩短训练时，将 ``runner.max_steps`` 和 ``actor.optim.total_training_steps`` 设为相同的目标步数，并将 ``actor.optim.lr_warmup_steps`` 设为小于总步数的值。将这些覆盖参数追加到上面的启动命令即可。
 

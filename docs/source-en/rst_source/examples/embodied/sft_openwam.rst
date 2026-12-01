@@ -31,7 +31,7 @@ This recipe fine-tunes video and action prediction together with FSDP2.
 
       1 node · 8 GPUs
 
-**Prerequisites:** :doc:`Installation </rst_source/start/installation>` and eight GPUs with at least 80 GB each for the default configuration. The recipe runs on 8 × A800 80 GB with bf16 computation, fp32 master weights, one sample per GPU, and a global batch of eight.
+**Prerequisites:** :doc:`Installation </rst_source/start/installation>` and eight GPUs with at least 80 GB each. The recipe runs on 8 × A800 80 GB with bf16 computation, fp32 master weights, one sample per GPU, and a global batch of eight.
 
 Setup and Run
 -------------
@@ -78,7 +78,7 @@ Setup and Run
 
       .. dropdown:: Adjust Training
 
-         For a short run on four A100 80 GB GPUs, set ``cluster.component_placement.actor=0-3`` and ``actor.global_batch_size=4``. Keep the global batch divisible by the GPU count and check memory use before a long run.
+         Eight A800 80 GB GPUs support this recipe. Four-GPU runs need more memory per GPU, such as H200. Set ``cluster.component_placement.actor`` to the selected GPUs and keep ``actor.global_batch_size`` divisible by the GPU count.
 
          For a shorter run, set both ``runner.max_steps`` and ``actor.optim.total_training_steps`` to the desired duration, and choose ``actor.optim.lr_warmup_steps`` below it. Append these overrides to the launch command above.
 
