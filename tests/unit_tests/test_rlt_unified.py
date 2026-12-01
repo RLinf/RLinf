@@ -711,6 +711,7 @@ def test_keyboard_rlt_policy_switch_reward_wrapper_and_composable_stack(monkeypa
         def __init__(self) -> None:
             self.observation_space = spaces.Box(-1.0, 1.0, shape=(2,))
             self.action_space = spaces.Box(-1.0, 1.0, shape=(2,))
+            self.config = SimpleNamespace(is_dummy=False)
 
         def reset(self, *, seed=None, options=None):
             return np.zeros(2, dtype=np.float32), {}
@@ -765,12 +766,13 @@ def test_keyboard_rlt_policy_switch_reward_wrapper_and_composable_stack(monkeypa
     monkeypatch.setattr(
         KeyboardRLTPolicySwitchWrapper, "presses", lambda self: []
     )
-    cfg = SimpleNamespace(
-        keyboard_reward_wrapper=["rlt_policy_switch"],
-        keyboard_device="dummy",
-    )
-    stacked = WrapperStack._apply_keyboard_reward(_DummyGymEnv(), cfg)
-    assert isinstance(stacked, KeyboardRLTPolicySwitchWrapper)
+    cfg = {
+        "keyboard_reward_wrapper": ["rlt_policy_switch"],
+        "keyboard_device": "dummy",
+    }
+    stack = WrapperStack(_DummyGymEnv(), cfg)
+    stack._apply_keyboard_reward()
+    assert isinstance(stack.env, KeyboardRLTPolicySwitchWrapper)
 
 
 # ---------------------------------------------------------------------------
@@ -823,14 +825,19 @@ def test_async_sac_worker_respects_train_actor_steps(monkeypatch):
         seen_train_actor.append(train_actor) or {"loss": 1.0}
     )
     worker.process_train_metrics = lambda m: m
+    worker._drain_received_trajectories = lambda **kw: None
+
+    import inspect
+
+    raw_run_training = inspect.unwrap(AsyncEmbodiedSACFSDPPolicy.run_training)
 
     # Buffer size 200 >= min_buffer_size(100), but < train_actor_steps(500) -> train_actor=False.
-    asyncio.run(AsyncEmbodiedSACFSDPPolicy.run_training.__wrapped__(worker))
+    asyncio.run(raw_run_training(worker))
     assert seen_train_actor == [False]
 
     # Once buffer reaches 500 -> train_actor=True.
     buffer_size[0] = 500
-    asyncio.run(AsyncEmbodiedSACFSDPPolicy.run_training.__wrapped__(worker))
+    asyncio.run(raw_run_training(worker))
     assert seen_train_actor == [False, True]
 
 
