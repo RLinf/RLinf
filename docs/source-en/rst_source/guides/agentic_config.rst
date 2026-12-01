@@ -164,6 +164,8 @@ rollout
 
    * - Parameter
      - Description
+   * - ``rollout.sglang.backend_type``
+     - Rollout runtime mode: ``engine`` (in-process, default) or ``server`` (spawned HTTP subprocess).
    * - ``rollout.sglang.attention_backend``
      - Attention kernel backend (``flashinfer`` or ``triton``).
    * - ``rollout.sglang.decode_log_interval``
@@ -172,6 +174,39 @@ rollout
      - Enable ``torch.compile`` inside SGLang.
    * - ``rollout.sglang.torch_compile_max_bs``
      - Max batch size eligible for ``torch.compile``.
+   * - ``rollout.sglang.env``
+     - Environment variables passed to each ``server`` subprocess as string key-value pairs (quote numeric values such as ``"1"`` in YAML). Only supported in ``server`` mode; you cannot set ``SGLANG_TIMEOUT_KEEP_ALIVE`` when ``session_server.enable`` is ``true``.
+   * - ``rollout.sglang.<option>``
+     - RLinf forwards any other SGLang option directly to SGLang in both ``engine`` and ``server`` modes and validates option names against the installed SGLang version at startup.
+
+You can pass SGLang tuning options and ``server`` subprocess environment variables directly under ``rollout.sglang``:
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      backend_type: server
+      attention_backend: flashinfer
+      # Hybrid Mamba cache tuning (Mamba models only)
+      max_mamba_cache_size: 160
+      mamba_radix_cache_strategy: extra_buffer
+      # Speculative decoding (NEXTN / MTP)
+      speculative_algorithm: NEXTN
+      speculative_eagle_topk: 1
+      speculative_num_steps: 3
+      speculative_num_draft_tokens: 4
+      speculative_attention_mode: decode
+      # Subprocess environment variables (server mode only)
+      env:
+        SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+RLinf rejects runtime-managed fields (such as host, port, and load format), fields already configured under top-level ``rollout`` (such as tensor parallelism, memory utilization, and CUDA graph batch size), and options unsupported by the installed SGLang version at startup.
+
+When you enable speculative decoding in online RL training with weight sync, RLinf enforces three safeguards:
+
+- Any configured speculative acceptance threshold must equal ``1.0`` to keep sampling unbiased.
+- When ``rollout.sync_mtp`` is ``false``, RLinf loads draft weights from the checkpoint while keeping placeholder (dummy) initialization for target weights (falling back to full checkpoint loading on older SGLang versions that do not support separate draft loading).
+- When ``rollout.enforce_eager`` and ``rollout.sync_mtp`` are both ``false``, RLinf backs up draft weights to CPU so unsynced draft weights survive GPU memory offload and resume.
 
 **vLLM backend (``rollout.vllm``):**
 
