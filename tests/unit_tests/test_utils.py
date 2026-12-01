@@ -2080,6 +2080,82 @@ def test_critic_targets_are_fixed_real_length_rows(megatron_cpu, normalize):
         torch.testing.assert_close(batch[target], frozen[target])
 
 
+def test_megatron_actor_forwards_extra_fields_and_algorithm_cfg(megatron_cpu):
+    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+
+    make_worker, _ = megatron_cpu
+    worker = make_worker("actor")
+    worker.cfg.critic = {"use_critic_model": False}
+    worker.cfg.algorithm.update(
+        {
+            "adv_type": "test_megatron_custom_dynamic",
+            "group_size": 2,
+            "step_advantage_w": 0.5,
+        }
+    )
+    worker.kl_penalty_type = "low_var_kl"
+    worker._timer_metrics = {}
+
+    captured = {}
+
+    @register_advantage("test_megatron_custom_dynamic", dynamic=True)
+    def _custom_adv(
+        rewards,
+        loss_mask,
+        extra_fields,
+        prompt_lengths,
+        is_end,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["anchor_state_id"] = extra_fields["anchor_state_id"].cpu()
+        captured["prompt_lengths"] = prompt_lengths.cpu()
+        captured["is_end"] = is_end.cpu()
+        captured["step_advantage_w"] = algorithm_cfg["step_advantage_w"]
+        weight = algorithm_cfg["step_advantage_w"]
+        anchors = extra_fields["anchor_state_id"].to(rewards.dtype)
+        return [
+            mask.to(rewards.dtype) * (reward + weight * anchor)
+            for mask, reward, anchor in zip(loss_mask, rewards, anchors)
+        ], None
+
+    batch = {
+        "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([1, 2, 3, 4])],
+        "response_mask": [
+            torch.tensor([False, True, True]),
+            torch.tensor([False, False, True, True]),
+        ],
+        "rollout_logprobs": [
+            torch.tensor([0.0, -0.5, -0.5]),
+            torch.tensor([0.0, 0.0, -0.25, -0.25]),
+        ],
+        "rewards": torch.tensor([1.0, 2.0]),
+        "idx_to_traj": [0, 1],
+        "prompt_lengths": torch.tensor([1, 2], dtype=torch.int32),
+        "is_end": torch.tensor([False, True]),
+        "extra:anchor_state_id": torch.tensor([2, 6], dtype=torch.int64),
+    }
+    try:
+        batch = worker.compute_advantages_and_returns(batch)
+        torch.testing.assert_close(
+            captured["anchor_state_id"], torch.tensor([2, 6], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            captured["prompt_lengths"], torch.tensor([1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(captured["is_end"], torch.tensor([False, True]))
+        assert captured["step_advantage_w"] == 0.5
+        torch.testing.assert_close(
+            batch["advantages"][0], torch.tensor([0.0, 2.0, 2.0])
+        )
+        torch.testing.assert_close(
+            batch["advantages"][1], torch.tensor([0.0, 0.0, 5.0, 5.0])
+        )
+    finally:
+        ADV_REGISTRY.pop("test_megatron_custom_dynamic", None)
+        ADV_SPECS.pop("test_megatron_custom_dynamic", None)
+
+
 @pytest.mark.parametrize(
     "folding_scale,with_sources",
     [

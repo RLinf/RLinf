@@ -2094,6 +2094,76 @@ def test_multi_turn_fsdp_receive_and_advantages_use_shared_rows(
         dist.destroy_process_group()
 
 
+def test_multi_turn_fsdp_forwards_extra_fields_and_algorithm_cfg():
+    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    captured = {}
+
+    @register_advantage("test_fsdp_custom_dynamic", dynamic=True)
+    def _custom_adv(
+        rewards,
+        loss_mask,
+        extra_fields,
+        prompt_lengths,
+        is_end,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["anchor_state_id"] = extra_fields["anchor_state_id"].cpu()
+        captured["prompt_lengths"] = prompt_lengths.cpu()
+        captured["is_end"] = is_end.cpu()
+        captured["step_advantage_w"] = algorithm_cfg["step_advantage_w"]
+        weight = algorithm_cfg["step_advantage_w"]
+        anchors = extra_fields["anchor_state_id"].to(rewards.dtype)
+        return [
+            mask.to(rewards.dtype) * (reward + weight * anchor)
+            for mask, reward, anchor in zip(loss_mask, rewards, anchors)
+        ], None
+
+    actor = _multi_turn_actor(False)
+    actor.cfg.algorithm.adv_type = "test_fsdp_custom_dynamic"
+    actor.cfg.algorithm.group_size = 2
+    actor.cfg.algorithm.step_advantage_w = 0.25
+    actor.task_type, actor.reinpp_kl_beta, actor.kl_penalty_type = (
+        "reasoning",
+        0.0,
+        "low_var_kl",
+    )
+    actor._timer_metrics = {}
+    result = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=2,
+        idx_to_traj=[0, 1],
+        input_ids=[[1, 2, 3], [1, 2, 3, 4]],
+        prompt_lengths=[1, 2],
+        response_lengths=[2, 2],
+        rewards=[1.0, 2.0],
+        is_end=[False, True],
+        rollout_logprobs=[[-0.5, -0.5], [-0.25, -0.25]],
+        extra_fields_train={"anchor_state_id": [4, 8]},
+    )
+    try:
+        batch = actor.compute_advantages_and_returns(result.to_actor_batch())
+        torch.testing.assert_close(
+            captured["anchor_state_id"], torch.tensor([4, 8], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            captured["prompt_lengths"], torch.tensor([1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(captured["is_end"], torch.tensor([False, True]))
+        assert captured["step_advantage_w"] == 0.25
+        torch.testing.assert_close(
+            batch["advantages"][0], torch.tensor([0.0, 2.0, 2.0])
+        )
+        torch.testing.assert_close(
+            batch["advantages"][1], torch.tensor([0.0, 0.0, 4.0, 4.0])
+        )
+    finally:
+        ADV_REGISTRY.pop("test_fsdp_custom_dynamic", None)
+        ADV_SPECS.pop("test_fsdp_custom_dynamic", None)
+
+
 @pytest.mark.parametrize("dense", [False, True])
 def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult

@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import threading
+import types
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, TextIO
@@ -74,8 +75,11 @@ def without_http_proxies():
             os.environ.pop("no_proxy", None)
 
 
+_LOADED_EXT_MODULES: dict[str, types.ModuleType] = {}
+
+
 def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
-    """Import ``RLINF_EXT_MODULE`` and call ``register()`` when defined."""
+    """Import ``RLINF_EXT_MODULE`` and call ``register()`` once per module."""
     from .cluster import Cluster, ClusterEnvVar
 
     ext_module_name = Cluster.get_sys_env_var(ClusterEnvVar.EXT_MODULE)
@@ -85,6 +89,8 @@ def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
     log = logger or logging.getLogger(__name__)
     try:
         ext_module = importlib.import_module(ext_module_name)
+        if _LOADED_EXT_MODULES.get(ext_module_name) is ext_module:
+            return
         if hasattr(ext_module, "register"):
             ext_module.register()
             log.debug(
@@ -96,6 +102,7 @@ def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
                 "Extension module '%s' has no register() function",
                 ext_module_name,
             )
+        _LOADED_EXT_MODULES[ext_module_name] = ext_module
     except ImportError as e:
         log.warning(
             "Failed to import extension module '%s': %s",

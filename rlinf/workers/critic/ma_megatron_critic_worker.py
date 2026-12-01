@@ -18,6 +18,7 @@ from megatron.training.training import unwrap_model
 from omegaconf import DictConfig
 
 from rlinf.algorithms.registry import calculate_adv_and_returns
+from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 from rlinf.data.schema.actor_batch import DynamicActorBatch
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.hybrid_engines.megatron.utils import (
@@ -138,17 +139,12 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         if batch.get("advantages") is not None:
             return batch
         advantages, returns = calculate_adv_and_returns(
-            task_type=self.cfg.runner.task_type,
-            adv_type=self.cfg.algorithm.adv_type,
-            rewards=batch["rewards"],
-            values=batch["values"],
-            loss_mask=batch["response_mask"],
-            idx_to_traj=batch["idx_to_traj"],
-            prompt_lengths=batch["prompt_lengths"],
-            group_size=self.cfg.algorithm.group_size,
-            gamma=self.cfg.algorithm.gamma,
-            gae_lambda=self.cfg.algorithm.gae_lambda,
-            normalize_advantages=False,
+            **build_dynamic_advantage_kwargs(
+                batch,
+                self.cfg.algorithm,
+                task_type=self.cfg.runner.task_type,
+                normalize_advantages=False,
+            )
         )
         if self.cfg.algorithm.normalize_advantages:
             stats = masked_stats(

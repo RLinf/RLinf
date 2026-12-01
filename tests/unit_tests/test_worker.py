@@ -305,6 +305,20 @@ class TestLoadUserExtensions:
                 worker._load_user_extensions()
                 mock_module.register.assert_called_once()
 
+    def test_extension_module_register_is_idempotent_for_same_module(self):
+        """Verify repeated loading of the same extension module registers once."""
+        worker = self._create_mock_worker()
+        mock_module = types.ModuleType("mock_ext_module_idempotent")
+        mock_module.register = mock.Mock()
+
+        with mock.patch.dict(
+            os.environ, {"RLINF_EXT_MODULE": "mock_ext_module_idempotent"}
+        ):
+            with mock.patch("importlib.import_module", return_value=mock_module):
+                worker._load_user_extensions()
+                worker._load_user_extensions()
+                mock_module.register.assert_called_once()
+
 
 if __name__ == "__main__":
     pytest.main(["-v", __file__])

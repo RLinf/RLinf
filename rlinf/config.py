@@ -30,7 +30,7 @@ from omegaconf.dictconfig import DictConfig
 import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs import SupportedEnvType
 from rlinf.envs.layout import EnvLayout, EnvSpec
-from rlinf.scheduler.cluster import Cluster
+from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
 from rlinf.utils.placement import (
     HybridComponentPlacement,
@@ -2466,21 +2466,37 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
+def _load_advantage_specs():
+    """Ensure built-in and ``RLINF_EXT_MODULE`` advantage specs are registered."""
+    # Imported lazily to avoid circular imports through rlinf.algorithms ->
+    # rlinf.agents -> rlinf.models -> rlinf.config.
+    import rlinf.algorithms.advantages  # noqa: F401
+    from rlinf.algorithms.registry import ADV_SPECS
+
+    load_user_extension_module()
+    return ADV_SPECS
+
+
 def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
     """Validate SearchR1 multi-agent training requirements before launch."""
-    expected_adv_type = (
-        "gae_dynamic"
-        if OmegaConf.select(cfg, "critic.use_critic_model", default=False)
-        else "grpo_dynamic"
-    )
-    if (
-        OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False)
-        and cfg.algorithm.adv_type != expected_adv_type
-    ):
-        raise ValueError(
-            f"Multi-turn training requires algorithm.adv_type={expected_adv_type!r}, "
-            f"got {cfg.algorithm.adv_type!r}."
+    if OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False):
+        use_critic = bool(
+            OmegaConf.select(cfg, "critic.use_critic_model", default=False)
         )
+        adv_specs = _load_advantage_specs()
+        adv_type = cfg.algorithm.adv_type
+        spec = adv_specs.get(adv_type.lower()) if isinstance(adv_type, str) else None
+        if spec is None or not spec.dynamic or spec.requires_critic != use_critic:
+            expected = sorted(
+                name
+                for name, candidate in adv_specs.items()
+                if candidate.dynamic and candidate.requires_critic == use_critic
+            )
+            raise ValueError(
+                f"Multi-turn training with critic.use_critic_model={use_critic} "
+                f"requires a dynamic advantage estimator in {expected}, "
+                f"got {adv_type!r}."
+            )
     reward_cfg = cfg.get("reward", None)
     if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
         return cfg
@@ -3117,15 +3133,17 @@ def adv_requires_group_baseline(
     """
     if not adv_type:
         return False
-    adv_type = adv_type.lower()
-    if adv_type in ("grpo", "grpo_dynamic"):
-        return True
-    if adv_type == "reinpp":
+    key = adv_type.lower()
+    if key == "reinpp":
         return bool(use_reinpp_baseline)
+    spec = _load_advantage_specs().get(key)
+    if spec is not None:
+        return spec.requires_group_baseline
     return False
 
 
 def validate_cfg(cfg: DictConfig) -> DictConfig:
+    load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
 
     with open_dict(cfg):

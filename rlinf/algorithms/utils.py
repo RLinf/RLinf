@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, Optional
 
 import torch
 
@@ -313,6 +316,92 @@ def postprocess_reasoning_advantages_outputs(
         returns = returns.transpose(0, 1).contiguous()  # [bsz, seq_len]
 
     return advantages, returns
+
+
+def extract_extra_fields(
+    batch: Mapping[str, Any],
+    device: Optional[torch.device | str] = None,
+) -> dict[str, Any]:
+    """Extract ``extra:<name>`` metadata columns from a dynamic actor batch.
+
+    Keys are returned without the ``extra:`` prefix so custom advantage
+    estimators receive a namespaced dict that cannot collide with core kwargs.
+    """
+    extra_fields: dict[str, Any] = {}
+    for key, value in batch.items():
+        if not key.startswith("extra:"):
+            continue
+        name = key.removeprefix("extra:")
+        if device is not None and torch.is_tensor(value):
+            extra_fields[name] = value.to(device)
+        else:
+            extra_fields[name] = value
+    return extra_fields
+
+
+def build_dynamic_advantage_kwargs(
+    batch: Mapping[str, Any],
+    algorithm_cfg: Mapping[str, Any],
+    *,
+    task_type: str,
+    device: Optional[torch.device | str] = None,
+    kl_beta: float = 0.0,
+    kl_penalty_type: Optional[str] = None,
+    sequence_length: Optional[int] = None,
+    normalize_advantages: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Build ``calculate_adv_and_returns`` kwargs for dynamic multi-turn batches.
+
+    Forwards core ``DynamicActorBatch`` fields, namespaced ``extra:*`` metadata
+    (under ``extra_fields``), and ``algorithm_cfg`` so built-in and out-of-tree
+    dynamic estimators receive a consistent contract across FSDP and Megatron.
+    """
+
+    def _to_device(value: Any) -> Any:
+        if device is None or value is None:
+            return value
+        if torch.is_tensor(value):
+            return value.to(device)
+        if isinstance(value, list):
+            return [row.to(device) if torch.is_tensor(row) else row for row in value]
+        return value
+
+    logprob = batch.get("recomputed_logprobs")
+    if logprob is None:
+        logprob = batch.get("rollout_logprobs")
+
+    kwargs: dict[str, Any] = {
+        "task_type": task_type,
+        "adv_type": algorithm_cfg["adv_type"],
+        "rewards": _to_device(batch["rewards"]),
+        "loss_mask": _to_device(batch["response_mask"]),
+        "num_sequence": len(batch["response_mask"]),
+        "group_size": algorithm_cfg["group_size"],
+        "idx_to_traj": batch["idx_to_traj"],
+        "gamma": algorithm_cfg.get("gamma", 1.0),
+        "kl_beta": kl_beta,
+        "kl_penalty_type": kl_penalty_type,
+        "logprob": _to_device(logprob),
+        "ref_logprob": _to_device(batch.get("ref_logprobs")),
+        "use_reinpp_baseline": algorithm_cfg.get("use_reinpp_baseline", False),
+        "extra_fields": extract_extra_fields(batch, device=device),
+        "algorithm_cfg": algorithm_cfg,
+    }
+    if "advantage_mode" in algorithm_cfg:
+        kwargs["advantage_mode"] = algorithm_cfg["advantage_mode"]
+    if "gae_lambda" in algorithm_cfg:
+        kwargs["gae_lambda"] = algorithm_cfg["gae_lambda"]
+    if "prompt_lengths" in batch:
+        kwargs["prompt_lengths"] = _to_device(batch["prompt_lengths"])
+    if "is_end" in batch:
+        kwargs["is_end"] = _to_device(batch["is_end"])
+    if "values" in batch:
+        kwargs["values"] = _to_device(batch["values"])
+    if sequence_length is not None:
+        kwargs["sequence_length"] = sequence_length
+    if normalize_advantages is not None:
+        kwargs["normalize_advantages"] = normalize_advantages
+    return kwargs
 
 
 def preprocess_loss_inputs(

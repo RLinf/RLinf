@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import wraps
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -32,30 +33,71 @@ from rlinf.algorithms.utils import (
 if TYPE_CHECKING:
     from rlinf.data.schema.actor_batch import TokenRows
 
+
+@dataclass(frozen=True)
+class AdvantageSpec:
+    """Declarative metadata for a registered advantage estimator.
+
+    Attributes:
+        fn: Registered advantage callable.
+        dynamic: Whether the estimator operates on multi-turn ``TokenRows``
+            batches instead of dense ``[batch, sequence]`` tensors.
+        requires_critic: Whether the estimator runs on the critic-owned path
+            and consumes value estimates.
+        requires_group_baseline: Whether the estimator draws a within-group
+            baseline and therefore requires ``algorithm.group_size > 1``.
+    """
+
+    fn: Callable
+    dynamic: bool = False
+    requires_critic: bool = False
+    requires_group_baseline: bool = False
+
+
 ADV_REGISTRY: dict[str, Callable] = {}
+ADV_SPECS: dict[str, AdvantageSpec] = {}
 
 
-def register_advantage(name: str):
-    """Decorator to register advantage & returns function."""
+def register_advantage(
+    name: str,
+    *,
+    dynamic: bool = False,
+    requires_critic: bool = False,
+    requires_group_baseline: bool = False,
+):
+    """Decorator to register an advantage & returns function with metadata."""
 
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
             return fn(*args, **kwargs)
 
-        ADV_REGISTRY[name.lower()] = wrapper
+        key = name.lower()
+        ADV_REGISTRY[key] = wrapper
+        ADV_SPECS[key] = AdvantageSpec(
+            fn=wrapper,
+            dynamic=dynamic,
+            requires_critic=requires_critic,
+            requires_group_baseline=requires_group_baseline,
+        )
         return wrapper
 
     return decorator
 
 
+def get_advantage_spec(name: str) -> AdvantageSpec:
+    """Retrieve the registered AdvantageSpec by name."""
+    key = name.lower()
+    if key not in ADV_SPECS:
+        raise ValueError(
+            f"Advantage '{name}' not registered. Available: {list(ADV_SPECS.keys())}"
+        )
+    return ADV_SPECS[key]
+
+
 def get_adv_and_returns(name: str) -> Callable:
     """Retrieve registered advantage function by name."""
-    if name.lower() not in ADV_REGISTRY:
-        raise ValueError(
-            f"Advantage '{name}' not registered. Available: {list(ADV_REGISTRY.keys())}"
-        )
-    return ADV_REGISTRY[name.lower()]
+    return get_advantage_spec(name).fn
 
 
 LOSS_REGISTRY: dict[str, Callable] = {}
@@ -107,7 +149,8 @@ def calculate_adv_and_returns(
     other reasoning algorithms return dense [batch, sequence] tensors.
     """
     adv_type = kwargs["adv_type"]
-    fn = get_adv_and_returns(adv_type)
+    spec = get_advantage_spec(adv_type)
+    fn = spec.fn
 
     task_type = kwargs["task_type"]
     if task_type == "embodied":
@@ -126,12 +169,22 @@ def calculate_adv_and_returns(
             )
     else:
         # reasoning tasks
-        if adv_type in ("grpo_dynamic", "gae_dynamic"):
+        loss_mask = kwargs.get("loss_mask")
+        if spec.dynamic:
+            if not isinstance(loss_mask, list):
+                raise TypeError(
+                    f"Dynamic advantage estimator {adv_type!r} expects "
+                    f"TokenRows (list of tensors) for loss_mask, got "
+                    f"{type(loss_mask).__name__}."
+                )
             # Multi-turn actors pass TokenRows and keep absolute token positions.
-            if adv_type == "grpo_dynamic":
-                kwargs["rewards"] = kwargs["rewards"].reshape(-1, 1)
             res = fn(**kwargs)
         else:
+            if isinstance(loss_mask, list):
+                raise TypeError(
+                    f"Non-dynamic advantage estimator {adv_type!r} expects a "
+                    f"dense tensor for loss_mask, got list (TokenRows)."
+                )
             kwargs = preprocess_reasoning_advantages_inputs(**kwargs)
             advantages, returns = fn(**kwargs)
             res = postprocess_reasoning_advantages_outputs(advantages, returns)
