@@ -89,54 +89,43 @@ mjlab（Microduck）强化学习
    * - 提示词
      - 无。
 
-安装
-----
+安装与运行
+----------
 
 .. include:: _setup_common.rst
 
-**Docker 镜像**
+.. tab-set::
 
-构建 ``embodied-mjlab`` 镜像，并启动支持 GPU 的容器：
+   .. tab-item:: MLP
 
-.. code:: bash
+      **1. 安装环境**
 
-   docker build -f docker/Dockerfile \
-       --build-arg BUILD_TARGET=embodied-mjlab \
-       -t rlinf:embodied-mjlab .
-   docker run -it --rm --gpus all \
-       --shm-size 32g --network host --name rlinf \
-       -v .:/workspace/RLinf rlinf:embodied-mjlab
+      在 Python 3.12 虚拟环境中安装 ``mjlab`` 依赖并激活环境：
 
-**自定义环境**
+      .. code-block:: bash
 
-在 Python 3.12 虚拟环境中安装 ``mjlab`` 依赖并激活环境：
+         bash requirements/install.sh --no-flash-attn embodied --env mjlab
+         source .venv/bin/activate
 
-.. code:: bash
+      .. note::
 
-   # 中国大陆用户可添加 --use-mirror。
-   bash requirements/install.sh --no-flash-attn embodied --env mjlab
-   source .venv/bin/activate
+         安装脚本会将 ``pollen-robotics/microduck_rl`` 克隆到虚拟环境中。代码采用 Apache-2.0 协议，3D 机器人网格采用 CC BY-NC-SA 4.0 协议。
 
-.. note::
+      **2. 启动训练**
 
-   安装脚本会将 ``pollen-robotics/microduck_rl`` 克隆到虚拟环境中。代码采用 Apache-2.0 协议，3D 机器人网格采用 CC BY-NC-SA 4.0 协议。
+      在仓库根目录启动平地行走训练：
 
-运行
-----
+      .. code-block:: bash
 
-在仓库根目录启动平地行走训练：
+         bash examples/embodiment/run_embodiment.sh mjlab_microduck_ppo_mlp
 
-.. code:: bash
+      这条命令加载 ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` 和 ``examples/embodiment/config/env/mjlab_microduck.yaml``\ ，默认在单张 GPU 上以 4096 个并行环境训练。
 
-   bash examples/embodiment/run_embodiment.sh mjlab_microduck_ppo_mlp
+      切换到其他 Microduck 任务时，修改 ``examples/embodiment/config/env/mjlab_microduck.yaml`` 中的 ``task_id``\ （例如 ``Mjlab-Velocity-Rough-Backlash-MicroDuck``\ ），再重新运行 ``run_embodiment.sh``\ 。
 
-这条命令加载 ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` 和 ``examples/embodiment/config/env/mjlab_microduck.yaml``\ ，默认在单张 GPU 上以 4096 个并行环境训练。
+      如果要快速验证或显存较小，可以在 ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` 中同步调小 ``env.train.total_num_envs``\ 、\ ``actor.micro_batch_size`` 和 ``actor.global_batch_size``\ 。
 
-切换到其他 Microduck 任务时，修改 ``examples/embodiment/config/env/mjlab_microduck.yaml`` 中的 ``task_id``\ （例如 ``Mjlab-Velocity-Rough-Backlash-MicroDuck``\ ），再重新运行 ``run_embodiment.sh``\ 。
-
-如果要快速冒烟测试或显存较小，可以在 ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` 中同步调小 ``env.train.total_num_envs``\ 、\ ``actor.micro_batch_size`` 和 ``actor.global_batch_size``\ 。
-
-如果要将训练好的 checkpoint 导出为 ONNX 供下游运行时使用，见 ``toolkits/mjlab/README.md``\ 。
+      如果要将训练好的 checkpoint 导出为 ONNX 供下游运行时使用，见 ``toolkits/mjlab/README.md``\ 。
 
 可视化与结果
 ------------
@@ -176,7 +165,7 @@ mjlab（Microduck）强化学习
    bash evaluations/run_eval.sh mjlab mjlab_microduck_ppo_mlp_eval \
        runner.ckpt_path=<train_log_path>/mjlab_microduck_ppo_mlp/checkpoints/global_step_5000/actor/model_state_dict/full_weights.pt
 
-单独评估将结果写入 ``<eval_log_path>``\ （\ ``./logs/<timestamp>-mjlab_microduck_ppo_mlp_eval``\ ），默认开启视频录制（\ ``env.eval.video_cfg.save_video: True``\ ）并保存到 ``<eval_log_path>/video/eval``\ 。追加 ``env.eval.video_cfg.save_video=false`` 可关闭录像，追加 ``env.eval.task_id=<task_id>`` 可评估其他 Microduck 任务，追加 ``env.eval.play_mode=true`` 可从训练扰动配置（平地速度每 3–6 秒随机推力）切换到无头压力测试预设（不打开交互式窗口）：
+单独评估将结果写入 ``./logs/<timestamp>-mjlab_microduck_ppo_mlp_eval``\ ，默认在 ``video/eval`` 子目录录制评估视频。追加 ``env.eval.video_cfg.save_video=false`` 可关闭录像，追加 ``env.eval.task_id=<task_id>`` 可评估其他 Microduck 任务，追加 ``env.eval.play_mode=true`` 可从训练扰动配置（平地速度每 3–6 秒随机推力）切换到无头压力测试预设（不打开交互式窗口）：
 
 - **速度 / 坐起 / 踢球任务**\ （Velocity / SitStand / BallKick）：将随机推力间隔缩短至 0.5–1.0 秒，用于测试抗推稳定性。
 - **崎岖地形任务**\ （\ ``*-Rough-*``\ ）：关闭地形难度课程，使评估直接覆盖完整地形难度。

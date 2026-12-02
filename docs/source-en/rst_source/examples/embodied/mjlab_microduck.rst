@@ -89,54 +89,43 @@ All Microduck policies share the same 61-dimensional actor observation and 14-di
    * - Prompt
      - None.
 
-Installation
-------------
+Setup and Run
+-------------
 
 .. include:: _setup_common.rst
 
-**Docker image**
+.. tab-set::
 
-Build the ``embodied-mjlab`` image and start a container with GPU access:
+   .. tab-item:: MLP
 
-.. code:: bash
+      **1. Install**
 
-   docker build -f docker/Dockerfile \
-       --build-arg BUILD_TARGET=embodied-mjlab \
-       -t rlinf:embodied-mjlab .
-   docker run -it --rm --gpus all \
-       --shm-size 32g --network host --name rlinf \
-       -v .:/workspace/RLinf rlinf:embodied-mjlab
+      Install the ``mjlab`` environment into a Python 3.12 virtual environment and activate it:
 
-**Custom environment**
+      .. code-block:: bash
 
-Install the ``mjlab`` environment into a Python 3.12 virtual environment and activate it:
+         bash requirements/install.sh --no-flash-attn embodied --env mjlab
+         source .venv/bin/activate
 
-.. code:: bash
+      .. note::
 
-   # Mainland China users can add --use-mirror.
-   bash requirements/install.sh --no-flash-attn embodied --env mjlab
-   source .venv/bin/activate
+         The installer clones ``pollen-robotics/microduck_rl`` into the virtual environment. Its code is licensed under Apache-2.0, and its 3D robot meshes under CC BY-NC-SA 4.0.
 
-.. note::
+      **2. Launch**
 
-   The installer clones ``pollen-robotics/microduck_rl`` into the virtual environment. Its code is licensed under Apache-2.0, and its 3D robot meshes under CC BY-NC-SA 4.0.
+      Launch flat-terrain Microduck walking from the repository root:
 
-Run It
-------
+      .. code-block:: bash
 
-Launch flat-terrain Microduck walking from the repository root:
+         bash examples/embodiment/run_embodiment.sh mjlab_microduck_ppo_mlp
 
-.. code:: bash
+      This loads ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` (with environment defaults in ``examples/embodiment/config/env/mjlab_microduck.yaml``) and trains with 4096 parallel environments on one GPU.
 
-   bash examples/embodiment/run_embodiment.sh mjlab_microduck_ppo_mlp
+      To train another task, update ``task_id`` in ``examples/embodiment/config/env/mjlab_microduck.yaml`` (for example ``Mjlab-Velocity-Rough-Backlash-MicroDuck``) and re-run ``run_embodiment.sh``.
 
-This loads ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml`` (with environment defaults in ``examples/embodiment/config/env/mjlab_microduck.yaml``) and trains with 4096 parallel environments on one GPU.
+      For a quick check or a GPU with less memory, lower ``env.train.total_num_envs``, ``actor.micro_batch_size``, and ``actor.global_batch_size`` together in ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml``.
 
-To train another task, update ``task_id`` in ``examples/embodiment/config/env/mjlab_microduck.yaml`` (for example ``Mjlab-Velocity-Rough-Backlash-MicroDuck``) and re-run ``run_embodiment.sh``.
-
-For a quick smoke test or a GPU with less memory, lower ``env.train.total_num_envs``, ``actor.micro_batch_size``, and ``actor.global_batch_size`` together in ``examples/embodiment/config/mjlab_microduck_ppo_mlp.yaml``.
-
-To export a trained checkpoint to ONNX for downstream robot runtimes, see ``toolkits/mjlab/README.md``.
+      To export a trained checkpoint to ONNX for downstream robot runtimes, see ``toolkits/mjlab/README.md``.
 
 Visualization and Results
 -------------------------
@@ -176,7 +165,7 @@ Run standalone evaluation on a saved actor checkpoint with ``evaluations/run_eva
    bash evaluations/run_eval.sh mjlab mjlab_microduck_ppo_mlp_eval \
        runner.ckpt_path=<train_log_path>/mjlab_microduck_ppo_mlp/checkpoints/global_step_5000/actor/model_state_dict/full_weights.pt
 
-Standalone evaluation writes outputs under ``<eval_log_path>`` (``./logs/<timestamp>-mjlab_microduck_ppo_mlp_eval``) and records videos under ``<eval_log_path>/video/eval`` by default (``env.eval.video_cfg.save_video: True``). Append ``env.eval.video_cfg.save_video=false`` to skip rendering, ``env.eval.task_id=<task_id>`` to evaluate another Microduck task, or ``env.eval.play_mode=true`` to switch from the training disturbance preset (3--6 s pushes on flat velocity) to the headless stress-test preset (no interactive viewer):
+Standalone evaluation writes outputs under ``./logs/<timestamp>-mjlab_microduck_ppo_mlp_eval`` and saves videos in its ``video/eval`` subdirectory by default. Override ``env.eval.video_cfg.save_video=false`` to skip rendering, ``env.eval.task_id=<task_id>`` to evaluate another Microduck task, or ``env.eval.play_mode=true`` to switch from the training disturbance preset (3--6 s pushes on flat velocity) to the headless stress-test preset (no interactive viewer):
 
 - **Velocity / SitStand / BallKick:** applies random pushes every 0.5--1.0 s to test push recovery.
 - **Rough terrain** (``*-Rough-*``): disables the difficulty curriculum so evaluation covers the full terrain range.
