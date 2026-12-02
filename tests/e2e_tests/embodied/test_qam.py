@@ -234,3 +234,50 @@ def test_offline_resume_and_evaluation(tmp_path):
         np.testing.assert_allclose(
             fsdp_metrics[tag], native_metrics[tag], atol=2e-5, rtol=2e-5
         )
+
+
+def test_ogbench_record_video_preserves_chunk_order(tmp_path, monkeypatch):
+    import imageio.v2 as imageio
+
+    from rlinf.envs.wrappers.record_video import RecordVideo
+
+    cfg = OmegaConf.create(
+        {
+            "task_name": "antmaze-large-navigate-singletask-task1-v0",
+            "is_eval": True,
+            "auto_reset": False,
+            "early_stop_on_done": False,
+            "seed": 7,
+            "max_steps_per_rollout_epoch": 2,
+            "video_cfg": {
+                "save_video": True,
+                "info_on_video": False,
+                "video_base_dir": str(tmp_path),
+            },
+        }
+    )
+    env = get_env_cls("ogbench", cfg)(cfg, num_envs=2)
+    # Encode env index and actual substep as intensities, robust to MP4 compression.
+    for i, child in enumerate(env.envs):
+
+        def render(index=i):
+            return np.full(
+                (32, 32, 3), 20 + 100 * index + 30 * env.elapsed_steps[index], np.uint8
+            )
+
+        monkeypatch.setattr(child, "render", render)
+    recorder = RecordVideo(env, cfg.video_cfg, fps=8)
+    try:
+        recorder.reset()
+        recorder.chunk_step(torch.zeros(2, 2, 8))
+        recorder.flush_video()
+        frames = imageio.mimread(next(tmp_path.rglob("*.mp4")))
+        assert len(frames) == 3
+        for step, frame in enumerate(frames):
+            np.testing.assert_allclose(
+                [frame[16, 16].mean(), frame[16, 48].mean()],
+                [20 + 30 * step, 120 + 30 * step],
+                atol=4,
+            )
+    finally:
+        recorder.close()
