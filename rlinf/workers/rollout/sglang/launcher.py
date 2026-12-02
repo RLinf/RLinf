@@ -108,8 +108,7 @@ def launch_router_for_workers(
     """Launch a ``SGLangRouterWorker`` and attach a worker group's servers to it.
 
     Returns:
-        ``(router_group, router_url)``. Rolls back ``router_group`` if
-        initialization, route verification, or server registration fails.
+        ``(router_group, router_url)``.
     """
     router_ps = placement_strategy or NodePlacementStrategy(
         node_ranks=[router_node_rank],
@@ -123,19 +122,12 @@ def launch_router_for_workers(
         name=router_group_name,
         placement_strategy=router_ps,
     )
-    try:
-        router_url = attach_workers_to_router(
-            router_group,
-            worker_group,
-            init_router=True,
-            required_routes=required_routes,
-        )
-    except BaseException:
-        try:
-            router_group.stop().wait()
-        except Exception:
-            pass
-        raise
+    router_url = attach_workers_to_router(
+        router_group,
+        worker_group,
+        init_router=True,
+        required_routes=required_routes,
+    )
     return router_group, router_url
 
 
