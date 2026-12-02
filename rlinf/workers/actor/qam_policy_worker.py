@@ -141,11 +141,37 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
         torch.manual_seed(rank_seed)
         np.random.seed(rank_seed)
         self.generator = torch.Generator(device=self.device).manual_seed(rank_seed)
-        self.dataset = OGBenchDataset.from_task(
-            self.cfg.data.task_name,
-            rank_seed,
-            self.cfg.data.get("dataset_dir", None),
-        )
+
+        def load_dataset():
+            return OGBenchDataset.from_task(
+                self.cfg.data.task_name, rank_seed, self.cfg.data.get("dataset_dir")
+            )
+
+        if self._world_size == 1:
+            self.dataset = load_dataset()
+        else:
+            # The actor rendezvous creates WORLD with all actor ranks. The FSDP
+            # gradient group can span only one dimension of a hybrid mesh.
+            if (
+                dist.get_world_size() != self._world_size
+                or dist.get_rank() != self._rank
+            ):
+                raise RuntimeError(
+                    "QAM dataset preparation requires the full actor group"
+                )
+            status = [None]
+            if self._rank == 0:
+                try:
+                    self.dataset = load_dataset()
+                except Exception as exc:
+                    status[0] = f"{type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(status, src=0)
+            if status[0] is not None:
+                raise RuntimeError(
+                    f"OGBench dataset preparation failed on actor rank 0: {status[0]}"
+                )
+            if self._rank != 0:
+                self.dataset = load_dataset()
 
         model_cfg = self.cfg.actor.model
         obs_dim = self.dataset.data["observations"].shape[-1]
@@ -334,7 +360,41 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
     def load_checkpoint(self, path):
         path = Path(path)
         fsdp_path = path / "qam_model"
-        if self._use_fsdp_wrap and fsdp_path.exists():
+        mode = "FSDP" if self._use_fsdp_wrap else "native"
+        metadata = path / (
+            f"state_rank_{self._rank}.pt"
+            if self._use_fsdp_wrap
+            else f"seed_{self.seed}.pt"
+        )
+        required = [metadata]
+        if self._use_fsdp_wrap:
+            required.append(
+                fsdp_path
+                / "local_shard_checkpoint"
+                / f"checkpoint_rank_{self._rank}.pt"
+            )
+        error = None
+        try:
+            missing = [str(file) for file in required if not file.is_file()]
+            if missing:
+                raise FileNotFoundError(", ".join(missing))
+            state = torch.load(metadata, map_location="cpu", weights_only=False)
+            if state["seed"] != self.seed:
+                raise ValueError(
+                    f"{metadata}: expected seed {self.seed}, found {state['seed']}"
+                )
+        except Exception as exc:
+            error = f"rank {self._rank}: {type(exc).__name__}: {exc}"
+        errors = [error]
+        if self._world_size > 1:
+            errors = [None] * self._world_size
+            dist.all_gather_object(errors, error)
+        if any(errors):
+            raise RuntimeError(
+                f"Invalid {mode} checkpoint at {path}: "
+                + "; ".join(filter(None, errors))
+            )
+        if self._use_fsdp_wrap:
             self._strategy.load_checkpoint(
                 model=self.model,
                 optimizers=[self.optimizer],
@@ -342,21 +402,9 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
                 load_path=str(fsdp_path),
                 checkpoint_format="local_shard",
             )
-            state = torch.load(
-                path / f"state_rank_{self._rank}.pt",
-                map_location="cpu",
-                weights_only=False,
-            )
         else:
-            state = torch.load(
-                path / f"seed_{self.seed}.pt",
-                map_location="cpu",
-                weights_only=False,
-            )
             self.model.load_state_dict(state["model"], strict=True)
             self.optimizer.load_state_dict(state["optimizer"])
-        if state["seed"] != self.seed:
-            raise ValueError("Checkpoint seed mismatch")
         self.generator.set_state(state["generator"].cpu())
         self.dataset.load_state_dict(state["replay"])
         self.global_step = int(state["step"])

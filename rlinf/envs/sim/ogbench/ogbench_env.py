@@ -48,7 +48,8 @@ class OGBenchEnv(gym.Env):
             )
         import ogbench
 
-        kwargs = {"render_mode": "rgb_array"} if cfg.video_cfg.save_video else {}
+        self.save_video = cfg.video_cfg.save_video
+        kwargs = {"render_mode": "rgb_array"} if self.save_video else {}
         self.envs = [
             ogbench.make_env_and_datasets(cfg.task_name, env_only=True, **kwargs)
             for _ in range(num_envs)
@@ -96,7 +97,10 @@ class OGBenchEnv(gym.Env):
         return self._observation(), {}
 
     def _observation(self) -> dict[str, torch.Tensor]:
-        return {"states": torch.as_tensor(self.last_obs.copy(), dtype=torch.float32)}
+        obs = {"states": torch.as_tensor(self.last_obs.copy(), dtype=torch.float32)}
+        if self.save_video:
+            obs["rgb"] = torch.from_numpy(np.stack([env.render() for env in self.envs]))
+        return obs
 
     @contextmanager
     def _numpy_rng(self, index: int):
