@@ -153,7 +153,7 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
          export ROBOTWIN_ASSETS_PATH=$ROBOTWIN_PATH
          bash examples/embodiment/run_embodiment.sh robotwin_click_bell_ppo_lingbotvlav2
 
-      To train with GRPO, use the same environment and run
+      To train with GRPO, use the same environment and run:
 
       .. code-block:: bash
 
@@ -183,7 +183,7 @@ Visualization and Results
 
 Launch TensorBoard with ``tensorboard --logdir ./logs --port 6006`` and watch ``env/success_once``. Pass ``env.eval.video_cfg.save_video=True`` to record evaluation videos; see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends.
 
-Training curves
+Training Curves
 ~~~~~~~~~~~~~~~
 
 On RoboTwin ``click_bell``, PPO and GRPO each ran for 100 training steps on four H20 GPUs.
@@ -194,7 +194,7 @@ On RoboTwin ``click_bell``, PPO and GRPO each ran for 100 training steps on four
    Training success rate (``env/success_once``) by TensorBoard step for GRPO (green)
    and PPO (blue). Light lines show the recorded values and dark lines show the smoothed curves.
 
-Checkpoint evaluation
+Checkpoint Evaluation
 ~~~~~~~~~~~~~~~~~~~~~
 
 Every checkpoint was evaluated on the same 64 fixed environment seeds with a
