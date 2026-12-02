@@ -69,7 +69,7 @@ def sdpa_attention_enabled() -> bool:
 def _gelu_glu_eager(
     gate_input: torch.Tensor, value_input: torch.Tensor
 ) -> torch.Tensor:
-    return F.gelu(gate_input) * value_input
+    return F.gelu(gate_input, approximate="tanh") * value_input
 
 
 _gelu_glu_compiled = torch.compile(_gelu_glu_eager)

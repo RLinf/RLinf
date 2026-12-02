@@ -1,7 +1,7 @@
 异步 Agent RL
 =============
 
-本页先说明如何在 RLinf 里打开异步 agentic RL、哪些配置可能需要改，再解释底下的机制：rollout 与训练怎样重叠，两个准入上限各管什么，训练数据会旧到什么程度。如果只需要一份能直接跑的配置，先看 :doc:`Search-R1（异步训练） </rst_source/examples/agentic/searchr1/index>`；等到要改某个默认值、想知道该改哪个以及为什么时，再回到这里。
+本页先说明如何在 RLinf 里打开异步 Agent RL、哪些配置可能需要改，再解释底下的机制：rollout 与训练怎样重叠，两个准入上限各管什么，训练数据会旧到什么程度。如果只需要一份能直接跑的配置，先看 :doc:`Search-R1（异步训练） </rst_source/examples/agentic/searchr1/index>`；等到要改某个默认值、想知道该改哪个以及为什么时，再回到这里。
 
 如何开启
 --------
@@ -58,7 +58,7 @@
 异步为什么快
 ------------
 
-要理解这两个上限，先看异步改变了什么。同步的 agent 训练里，训练和生成这两个最耗时的环节只能交替运行，总有一边空着：actor 训练一批轨迹时，rollout 引擎没有活干；训练结束后引擎重新满载，actor 又得等这一批里最慢的那条轨迹跑完，才能开始下一步。多轮 agentic rollout 会让情况更糟，一条反复调用工具的轨迹就能把整批拖到最后。
+同步的 agent 训练里，训练和生成这两个最耗时的环节只能交替运行，总有一边空着：actor 训练一批轨迹时，rollout 引擎没有活干；训练结束后引擎重新满载，actor 又得等这一批里最慢的那条轨迹跑完，才能开始下一步。多轮 agentic rollout 会让情况更糟，一条反复调用工具的轨迹就能把整批拖到最后。
 
 异步训练把两边解耦，不再互相等待。prompt 持续送进 rollout 引擎，生成完的轨迹先放进缓冲，actor 每准备好一步，就取走缓冲里最早的 ``rollout_batch_size`` 个组。
 
@@ -67,14 +67,14 @@
 组件如何协作
 ------------
 
-异步训练涉及四个组件，我们先认识它们，再看数据怎么在其间流动：
+异步训练涉及四个组件：
 
 - rollout worker：运行 SGLang server 后端，持有生成引擎；
 - agent loop：驱动每条多轮轨迹，依次发出生成请求、解析工具调用、调用工具、把工具返回拼回对话，直到轨迹结束；
 - buffer worker：持有 dataloader，决定投放哪些 prompt、把哪些已完成的组交给训练；
 - actor：完成训练，再把新权重同步回 rollout 引擎。
 
-一个 prompt 的路径很短。buffer worker 从 dataloader 读出 prompt，准入上限允许时，通过 ``dataloader_channel`` 投放给 agent loop；agent loop 用 rollout 引擎跑完这个组的所有轨迹，再通过 ``agent_output_channel`` 把整组交回；buffer worker 把完成的组放进缓冲，每一步把最早的 ``rollout_batch_size`` 个组交给 actor。
+buffer worker 从 dataloader 读出 prompt，准入上限允许时，通过 ``dataloader_channel`` 投放给 agent loop；agent loop 用 rollout 引擎跑完这个组的所有轨迹，再通过 ``agent_output_channel`` 把整组交回；buffer worker 把完成的组放进缓冲，每一步把最早的 ``rollout_batch_size`` 个组交给 actor。
 
 重叠之所以可控，关键在 buffer worker。dataloader 由它而不是 runner 持有，所以 actor 训练期间它仍能继续投放；它同时统计在途的组和缓冲里的组，所以两边之间积压的数据有上限；它总是先交出最早的组，所以 actor 拿到的数据变旧的速度由上限决定。
 
@@ -104,7 +104,7 @@ buffer worker 只在两个上限同时满足时才投放新 prompt。两个上�
 判断哪个上限在起作用
 ~~~~~~~~~~~~~~~~~~~~
 
-瓶颈在哪一边通常不用自己推算。``rollout/buffer/admission_wait_inflight_limit`` 和 ``rollout/buffer/admission_wait_buffer_full`` 分别给出每一步里投放被两个上限挡住的时间占比。``admission_wait_inflight_limit`` 高，说明引擎已经按允许的上限满载，调高上限之前先看 GPU 利用率；``admission_wait_buffer_full`` 高，说明训练是瓶颈，staleness 由缓冲上限控制。
+``rollout/buffer/admission_wait_inflight_limit`` 和 ``rollout/buffer/admission_wait_buffer_full`` 分别给出每一步里投放被两个上限挡住的时间占比。``admission_wait_inflight_limit`` 高，说明引擎已经按允许的上限满载，调高上限之前先看 GPU 利用率；``admission_wait_buffer_full`` 高，说明训练是瓶颈，staleness 由缓冲上限控制。
 
 Staleness
 ---------
@@ -134,4 +134,4 @@ Staleness
 限制
 ----
 
-异步 agentic RL 目前只支持它所基于的组合：Megatron actor、多轮 agent loop、SGLang server 后端，以及 actor 与 rollout 分离部署的 placement。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。
+异步 Agent RL 目前只支持它所基于的组合：Megatron actor、多轮 agent loop、SGLang server 后端，以及 actor 与 rollout 分离部署的 placement。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。
