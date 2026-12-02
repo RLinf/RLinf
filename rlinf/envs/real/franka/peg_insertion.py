@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -36,6 +37,7 @@ class PegInsertionConfig(FrankaEnvConfig):
     clip_rz_range: float = np.pi / 6
     enable_random_reset: bool = True
     add_gripper_penalty: bool = False
+    reset_gripper_open: bool = False
 
     def __post_init__(self) -> None:
         self.compliance_param = compliance(
@@ -74,9 +76,12 @@ class PegInsertionEnv(FrankaEnv):
 
     def go_to_rest(self, joint_reset: bool = False) -> None:
         """Lift clear of the slot before moving to the base rest pose."""
-        self._end_effector_action(np.array([-1.0]))
+        gripper_cmd = 1.0 if self.config.reset_gripper_open else -1.0
+        gripper_changed = self._end_effector_action(np.array([gripper_cmd]))
         self._franka_state = self._read_robot()
         self._move_action(self._franka_state.tcp_pose)
+        if self.config.reset_gripper_open and gripper_changed:
+            time.sleep(0.5)
         self._franka_state = self._read_robot()
         # Lift clear of the slot before returning to rest.
         reset_pose = copy.deepcopy(self._franka_state.tcp_pose)

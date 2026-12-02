@@ -2312,6 +2312,47 @@ def test_a_task_env_runs_with_its_own_config():
     env.close()
 
 
+@pytest.mark.parametrize(
+    ("reset_gripper_open", "expected_cmd"),
+    [(False, -1.0), (True, 1.0)],
+)
+def test_peg_insertion_go_to_rest_gripper_command(
+    monkeypatch, reset_gripper_open, expected_cmd
+):
+    from types import SimpleNamespace
+
+    from rlinf.envs.real.franka.base import FrankaEnv
+    from rlinf.envs.real.franka.peg_insertion import PegInsertionEnv
+
+    env = _dummy_franka(
+        PegInsertionEnv,
+        target_ee_pose=[0.5, 0.0, 0.1, -3.14, 0.0, 0.0],
+        reset_gripper_open=reset_gripper_open,
+    )
+    ee_cmds = []
+    lifted = []
+    tcp = np.array([0.5, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+    monkeypatch.setattr(
+        env,
+        "_end_effector_action",
+        lambda cmd: ee_cmds.append(float(cmd[0])) or False,
+    )
+    monkeypatch.setattr(env, "_read_robot", lambda: SimpleNamespace(tcp_pose=tcp.copy()))
+    monkeypatch.setattr(env, "_move_action", lambda pose: None)
+    monkeypatch.setattr(
+        env, "_interpolate_move", lambda pose, timeout=1.5: lifted.append(pose.copy())
+    )
+    monkeypatch.setattr(FrankaEnv, "go_to_rest", lambda self, joint_reset=False: None)
+
+    env.go_to_rest(joint_reset=False)
+
+    assert ee_cmds == [expected_cmd]
+    assert len(lifted) == 1
+    assert np.isclose(lifted[0][2], tcp[2] + 0.10)
+    env.close()
+
+
 def test_every_registered_task_builds_through_its_entry_point():
     import gymnasium as gym
 
