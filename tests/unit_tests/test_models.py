@@ -8327,3 +8327,53 @@ def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
         obs, train=True, image_keys=("base_0_rgb",), image_resolution=(16, 16)
     )
     assert captured.get("interpolation") == TF.InterpolationMode.BILINEAR
+
+
+def test_franka_ee_inputs_optional_extra_view_image():
+    from openpi.models import model as _openpi_model
+
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.policies.franka_policy import FrankaEEInputs
+
+    img_main = np.full((16, 16, 3), 11, dtype=np.uint8)
+    img_extra = np.full((1, 16, 16, 3), 22, dtype=np.uint8)
+    state = np.ones(19, dtype=np.float32)
+
+    single = FrankaEEInputs(
+        action_dim=32,
+        model_type=_openpi_model.ModelType.PI05,
+        pad_state=False,
+        use_extra_view_image=False,
+    )
+    out_1 = single({"observation/image": img_main, "observation/state": state})
+    assert bool(out_1["image_mask"]["base_0_rgb"]) is True
+    assert bool(out_1["image_mask"]["left_wrist_0_rgb"]) is False
+    assert bool(out_1["image_mask"]["right_wrist_0_rgb"]) is False
+
+    two_view = FrankaEEInputs(
+        action_dim=32,
+        model_type=_openpi_model.ModelType.PI05,
+        pad_state=False,
+        use_extra_view_image=True,
+    )
+    out_2 = two_view(
+        {
+            "observation/image": img_main,
+            "observation/extra_view_image": img_extra,
+            "observation/state": state,
+        }
+    )
+    assert bool(out_2["image_mask"]["base_0_rgb"]) is True
+    assert bool(out_2["image_mask"]["left_wrist_0_rgb"]) is True
+    assert bool(out_2["image_mask"]["right_wrist_0_rgb"]) is False
+    assert out_2["image"]["left_wrist_0_rgb"].shape == (16, 16, 3)
+    assert int(out_2["image"]["left_wrist_0_rgb"][0, 0, 0]) == 22
+
+    with pytest.raises(KeyError, match="observation/extra_view_image"):
+        two_view({"observation/image": img_main, "observation/state": state})
+
+    cfg = get_openpi_config(
+        "pi05_franka_state",
+        data_kwargs={"use_extra_view_image": True},
+    )
+    assert cfg.data.use_extra_view_image is True

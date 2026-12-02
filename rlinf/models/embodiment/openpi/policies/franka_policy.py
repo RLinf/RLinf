@@ -34,6 +34,8 @@ def make_franka_example() -> dict:
 
 def _parse_image(image) -> np.ndarray:
     image = np.asarray(image)
+    if image.ndim == 4 and image.shape[0] == 1:
+        image = image[0]
     if np.issubdtype(image.dtype, np.floating):
         image = (255 * image).astype(np.uint8)
     if image.shape[0] == 3:
@@ -75,6 +77,7 @@ class FrankaEEInputs(transforms.DataTransformFn):
     # Do not change this for your own dataset.
     model_type: _model.ModelType = _model.ModelType.PI0
     pad_state: bool = True
+    use_extra_view_image: bool = False
 
     def __call__(self, data: dict) -> dict:
         if isinstance(data["observation/state"], np.ndarray):
@@ -87,22 +90,33 @@ class FrankaEEInputs(transforms.DataTransformFn):
             state = transforms.pad_to_dim(state, self.action_dim)
 
         base_image = _parse_image(data["observation/image"])
+        if self.use_extra_view_image:
+            if "observation/extra_view_image" not in data:
+                raise KeyError(
+                    "FrankaEEInputs(use_extra_view_image=True) requires "
+                    "'observation/extra_view_image' in input data."
+                )
+            second_image = _parse_image(data["observation/extra_view_image"])
+            second_mask = np.True_
+        else:
+            second_image = np.zeros_like(base_image)
+            second_mask = np.False_
 
         # We only mask padding for pi0 model, not pi0-FAST.
         if self.model_type in (_model.ModelType.PI0, _model.ModelType.PI05):
             names = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
             images = (
                 base_image,
-                np.zeros_like(base_image),
+                second_image,
                 np.zeros_like(base_image),
             )
-            image_masks = (np.True_, np.False_, np.False_)  # with padding
+            image_masks = (np.True_, second_mask, np.False_)  # with padding
         elif self.model_type == _model.ModelType.PI0_FAST:
             names = ("base_0_rgb", "base_1_rgb", "wrist_0_rgb")
             # We don't mask out padding images for FAST models.
             images = (
                 base_image,
-                np.zeros_like(base_image),
+                second_image,
                 np.zeros_like(base_image),
             )
             image_masks = (np.True_, np.True_, np.True_)  # without padding
