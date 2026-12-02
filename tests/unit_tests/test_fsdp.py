@@ -1971,7 +1971,9 @@ def test_multi_turn_fsdp_actor_backward_matches_real_rows(
         fast_path_zero_loss_mask=False,
     )
     if auxiliary_losses:
-        loss = loss - 0.03 * actor.loss_agg_func(expected["entropy"], mask)
+        loss = loss - 0.03 * actor.loss_agg_func(
+            expected["entropy"] * expected["loss_scales"], mask
+        )
         loss = loss + 0.1 * actor.loss_agg_func(
             kl_penalty(expected["logprobs"], expected["ref_logprobs"], "low_var_kl")
             * expected["loss_scales"],
@@ -2456,3 +2458,273 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+@pytest.fixture
+def multi_turn_training_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu", raising=False)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'training'}", rank=0, world_size=1
+    )
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
+def _multi_turn_training_actor(dynamic=False, aggregation="token-mean", pack=False):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import get_loss_scales
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.utils.utils import get_loss_agg_func
+
+    actor = _multi_turn_actor(dynamic)
+    actor.cfg = OmegaConf.merge(
+        actor.cfg,
+        {
+            "data": {"rollout_batch_size": 1, "max_prompt_length": 8},
+            "actor": {
+                "seed": 7,
+                "micro_batch_size": 2,
+                "optim": {"clip_grad": 100.0},
+                "fsdp_config": {"enable_gradient_accumulation": False},
+            },
+            "algorithm": {
+                "group_size": 2,
+                "adv_type": "grpo_dynamic",
+                "advantage_mode": "trajectory",
+                "loss_type": "actor",
+                "loss_agg_func": aggregation,
+                "loss_scales": ["group_level", "agent_level", "turn_level"],
+                "ratio_clip_eps": 0.2,
+                "entropy_bonus": 0.03,
+                "normalize_advantages": False,
+                "shuffle_rollout": False,
+                "n_minibatches": 1,
+                "recompute_logprobs": False,
+            },
+        },
+    )
+    actor._strategy = FSDP2Strategy(actor.cfg.actor, 1, dist.group.WORLD)
+    actor.task_type = "reasoning"
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._device_lock = nullcontext()
+    actor.enable_offload = actor.enable_dp_load_balance = actor.is_pipeline = False
+    actor.micro_batch_size = 2
+    actor.response_len = 24
+    actor.reinpp_kl_beta = 0.0
+    actor.kl_beta = 0.1
+    actor.kl_penalty_type = "low_var_kl"
+    actor.calculate_entropy = actor.calculate_entropy_loss = True
+    actor.loss_scale_fns = get_loss_scales(actor.cfg.algorithm.loss_scales)
+    actor.loss_agg_func = get_loss_agg_func(aggregation)
+    actor.pack_traj = pack
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor.optimizer = torch.optim.SGD(actor.model.parameters(), lr=0.01, momentum=0.9)
+    actor.lr_scheduler = torch.optim.lr_scheduler.StepLR(actor.optimizer, 1, gamma=0.9)
+    actor.optimizer_steps = actor.critic_warmup_steps = 0
+    actor.ema = None
+    actor.lr_sched_sync_with_optim = True
+    actor.ref_policy_state_dict = None
+    return actor
+
+
+def _multi_turn_training_result(actor, empty=False, reference=True):
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    ids = [[1, 2, 3, 4], [1, 2, 3, 4, 5, 6, 7, 8], [1, 2, 9, 10, 11]]
+    prompts = list(map(len, ids)) if empty else [2, 6, 2]
+    result = DynamicRolloutResult(
+        num_sequence=3,
+        group_size=2,
+        idx_to_traj=[0, 0, 1],
+        input_ids=ids,
+        prompt_lengths=prompts,
+        response_lengths=[len(row) - p for row, p in zip(ids, prompts)],
+        is_end=[False, True, True],
+        rewards=[1.0, 1.0, 0.0],
+        extra_fields_train={"idx_to_sub_traj": [0, 0, 0]},
+    )
+    batch = result.to_actor_batch()
+    with torch.no_grad():
+        current = actor.forward_batch(batch)
+    result.rollout_logprobs = [
+        (row[p:] + 0.12).tolist() for row, p in zip(current, prompts, strict=True)
+    ]
+    if reference:
+        result.ref_logprobs = [row + 0.2 for row in current]
+    return result
+
+
+def _multi_turn_training_channel(result):
+    from rlinf.scheduler import Channel
+    from rlinf.scheduler.channel.channel_worker import LocalChannel
+
+    channel = Channel()
+    channel._initialize("training", None, None, None, local_channel=LocalChannel())
+    channel.put(result)
+    return channel
+
+
+def _multi_turn_independent_objective(actor, result, aggregation):
+    from rlinf.algorithms.utils import kl_penalty
+
+    batch = result.to_actor_batch()
+    probabilities, entropy = actor.forward_batch(batch, True)
+    loss = probabilities[0].sum() * 0.0
+    for index, (logprobs, mask) in enumerate(
+        zip(probabilities, batch["response_mask"], strict=True)
+    ):
+        trajectory = result.idx_to_traj[index]
+        count = sum(
+            other_mask.sum().item()
+            for other, other_mask in zip(
+                result.idx_to_traj, batch["response_mask"], strict=True
+            )
+            if other == trajectory
+        )
+        weight = 1 / (2 * max(count, 1))
+        if aggregation == "seq-mean-token-sum":
+            weight *= mask.sum().item()
+        advantage = (0.5 if trajectory == 0 else -0.5) / (0.5**0.5 + 1e-6)
+        ratio = (logprobs - batch["rollout_logprobs"][index]).exp()
+        clipped = ratio.clamp(0.8, 1.2)
+        policy = -torch.minimum(ratio * advantage, clipped * advantage)
+        kld = kl_penalty(logprobs, batch["ref_logprobs"][index], "low_var_kl")
+        loss = loss + weight * (
+            policy[mask].sum()
+            - 0.03 * entropy[index][mask].sum()
+            + 0.1 * kld[mask].sum()
+        )
+    return loss
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("pack", [False, True])
+@pytest.mark.parametrize(
+    "aggregation", ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
+)
+def test_multi_turn_training_matches_trajectory_objective(
+    multi_turn_training_env, dynamic, pack, aggregation
+):
+    import copy
+
+    actor = _multi_turn_training_actor(dynamic, aggregation, pack)
+    result = _multi_turn_training_result(actor)
+    baseline = _multi_turn_training_actor(False, aggregation)
+    baseline.model = copy.deepcopy(actor.model)
+    loss = _multi_turn_independent_objective(baseline, result, aggregation)
+    loss.backward()
+    expected_gradients = [p.grad.clone() for p in baseline.model.parameters()]
+    with torch.no_grad():
+        expected_parameters = [
+            parameter - 0.01 * gradient
+            for parameter, gradient in zip(
+                baseline.model.parameters(), expected_gradients, strict=True
+            )
+        ]
+    _, metrics = actor.run_training(_multi_turn_training_channel(result))
+    assert len(metrics) == actor.optimizer_steps == 1
+    assert metrics[0]["actor/final_loss"] == pytest.approx(
+        loss.item(), abs=1e-6, rel=1e-5
+    )
+    for actual, gradient, expected in zip(
+        actor.model.parameters(), expected_gradients, expected_parameters, strict=True
+    ):
+        torch.testing.assert_close(actual.grad, gradient, atol=2e-6, rtol=2e-5)
+        torch.testing.assert_close(actual, expected, atol=2e-7, rtol=2e-6)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("scheduler_per_update", [False, True])
+def test_multi_turn_empty_training_preserves_optimizer_and_scheduler(
+    multi_turn_training_env, dynamic, scheduler_per_update
+):
+    import copy
+
+    actor = _multi_turn_training_actor(dynamic, pack=True)
+    actor.lr_sched_sync_with_optim = scheduler_per_update
+    actor.run_training(_multi_turn_training_channel(_multi_turn_training_result(actor)))
+    state = copy.deepcopy(actor.model.state_dict())
+    momentum = [
+        actor.optimizer.state[p]["momentum_buffer"].clone()
+        for p in actor.model.parameters()
+    ]
+    scheduler = copy.deepcopy(actor.lr_scheduler.state_dict())
+    result = _multi_turn_training_result(actor, empty=True)
+    _, metrics = actor.run_training(_multi_turn_training_channel(result))
+    assert metrics == []
+    assert actor.optimizer_steps == 1
+    assert actor.lr_scheduler.state_dict() == scheduler
+    for name, value in actor.model.state_dict().items():
+        torch.testing.assert_close(value, state[name], atol=0, rtol=0)
+    for parameter, expected in zip(actor.model.parameters(), momentum, strict=True):
+        torch.testing.assert_close(
+            actor.optimizer.state[parameter]["momentum_buffer"],
+            expected,
+            atol=0,
+            rtol=0,
+        )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_multi_turn_training_computes_missing_reference_without_replacing_behavior(
+    multi_turn_training_env, dynamic
+):
+    import copy
+
+    from rlinf.utils.utils import retrieve_model_state_dict_in_cpu
+
+    actor = _multi_turn_training_actor(dynamic)
+    actor.ref_policy_state_dict = retrieve_model_state_dict_in_cpu(actor, is_fsdp=True)
+    snapshot = copy.deepcopy(actor.ref_policy_state_dict)
+    reference_model = copy.deepcopy(actor.model)
+    with torch.no_grad():
+        actor.model.projection.weight.add_(
+            0.04 * torch.randn_like(actor.model.projection.weight)
+        )
+    result = _multi_turn_training_result(actor, reference=False)
+    original_behavior = copy.deepcopy(result.rollout_logprobs)
+    baseline = _multi_turn_training_actor(False)
+    baseline.model = reference_model
+    with torch.no_grad():
+        result.ref_logprobs = baseline.forward_batch(result.to_actor_batch())
+    baseline.model = copy.deepcopy(actor.model)
+    loss = _multi_turn_independent_objective(baseline, result, "token-mean")
+    loss.backward()
+    result.ref_logprobs = None
+    _, metrics = actor.run_training(_multi_turn_training_channel(result))
+    assert metrics[0]["actor/kl_loss"] > 0
+    assert result.recomputed_logprobs is None
+    assert result.rollout_logprobs == original_behavior
+    for name, value in actor.ref_policy_state_dict.items():
+        torch.testing.assert_close(value, snapshot[name], atol=0, rtol=0)
+    for actual, expected in zip(
+        actor.model.parameters(), baseline.model.parameters(), strict=True
+    ):
+        torch.testing.assert_close(actual.grad, expected.grad, atol=2e-6, rtol=2e-5)
+
+
+def test_multi_turn_reference_snapshot_owns_cpu_storage(multi_turn_training_env):
+    import copy
+
+    from rlinf.utils.utils import cpu_weight_swap, retrieve_model_state_dict_in_cpu
+
+    actor = _multi_turn_training_actor()
+    snapshot = retrieve_model_state_dict_in_cpu(actor, is_fsdp=True)
+    expected_snapshot = copy.deepcopy(snapshot)
+    with torch.no_grad():
+        for parameter in actor.model.parameters():
+            parameter.add_(1)
+    current = copy.deepcopy(actor.model.state_dict())
+    with cpu_weight_swap(actor, snapshot, is_fsdp=True):
+        for name, value in actor.model.state_dict().items():
+            torch.testing.assert_close(value, expected_snapshot[name], atol=0, rtol=0)
+    for name, value in actor.model.state_dict().items():
+        torch.testing.assert_close(value, current[name], atol=0, rtol=0)
+        torch.testing.assert_close(
+            snapshot[name], expected_snapshot[name], atol=0, rtol=0
+        )
