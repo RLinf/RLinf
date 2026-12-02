@@ -5,6 +5,7 @@ export EMBODIED_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export REPO_PATH="$(dirname "$(dirname "$EMBODIED_PATH")")"
 export PYTHONPATH="${REPO_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 export HYDRA_FULL_ERROR=1
+export PYTHONUNBUFFERED=1
 
 CONFIG_NAME="${1:-realworld_collect_data}"
 if [ "$#" -gt 0 ]; then
@@ -13,7 +14,7 @@ fi
 
 LOG_DIR="${RLINF_LOG_DIR:-${REPO_PATH}/logs/$(date +'%Y%m%d-%H%M%S')-${CONFIG_NAME}}"
 mkdir -p "$LOG_DIR"
-CMD=(python "${EMBODIED_PATH}/collect_real_data.py"
+CMD=(python -u "${EMBODIED_PATH}/collect_real_data.py"
     --config-path "${EMBODIED_PATH}/config" --config-name "$CONFIG_NAME"
     "runner.logger.log_path=$LOG_DIR" "$@")
 echo "Using Python at $(command -v python)"
