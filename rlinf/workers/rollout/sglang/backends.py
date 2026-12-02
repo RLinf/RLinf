@@ -226,8 +226,8 @@ class SGLangServerBackend(RolloutBackend):
         return self._process.poll_child_failure()
 
     async def initialize(self) -> None:
-        # Loopback unless the session server opens the data plane to
-        # other nodes. advertise_host=None lets SGLangServerProcess
+        # Loopback unless exposed to a router (via session_server.enable
+        # or expose_to_router). advertise_host=None lets SGLangServerProcess
         # advertise the node IP (ray.util.get_node_ip_address()).
         session_server_enabled = bool(
             OmegaConf.select(
@@ -259,7 +259,7 @@ class SGLangServerBackend(RolloutBackend):
                     self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
                 )
             }
-        expose_data_plane = session_server_enabled or self._expose_to_router
+        expose_to_router = session_server_enabled or self._expose_to_router
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
@@ -267,8 +267,8 @@ class SGLangServerBackend(RolloutBackend):
             nnodes=self._nnodes,
             node_rank=self._node_rank,
             dist_init_addr=self._dist_init_addr,
-            bind_host="0.0.0.0" if expose_data_plane else "127.0.0.1",
-            advertise_host=None if expose_data_plane else "127.0.0.1",
+            bind_host="0.0.0.0" if expose_to_router else "127.0.0.1",
+            advertise_host=None if expose_to_router else "127.0.0.1",
             apply_rlinf_patch=self._apply_rlinf_patch,
             extra_env=extra_env,
             log_info=self._log_info,

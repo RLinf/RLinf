@@ -32,9 +32,6 @@ from rlinf.utils.placement import (
 if typing.TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
-    from rlinf.scheduler import Cluster
-    from rlinf.scheduler.worker import WorkerGroup
-
 
 COLOR_END = "\033[0m"
 
@@ -311,142 +308,106 @@ def instance_ids_to_entry_process_ranks(dst, placement):
 
 
 SUPPORTED_LLM_ROLLOUT_BACKENDS = ["vllm", "sglang"]
+LLM_ROLLOUT_TASK_TYPES = ("reasoning", "reasoning_eval", "coding_online_rl")
+EMBODIED_ROLLOUT_TASK_TYPES = ("embodied", "embodied_eval")
 
 
-def get_rollout_backend_worker(cfg: DictConfig) -> Worker:
-    rollout_backend = cfg.rollout.get("rollout_backend", None)
-    if rollout_backend is None:
-        raise ValueError(
-            f"rollout_backend must be specified in the config. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
-        )
-    if rollout_backend not in SUPPORTED_LLM_ROLLOUT_BACKENDS:
-        raise ValueError(
-            f"rollout_backend {rollout_backend} is not supported. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
-        )
+def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
+    """Select the rollout worker class for the configured task and backend.
 
-    if rollout_backend == "vllm":
-        from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
+    LLM/agent/reasoning workers accept ``(cfg, component_placement)``;
+    embodied workers accept ``(cfg,)`` (RTC evaluation also requires
+    ``RTCEnvWorker``).
 
-        return VLLMWorker
-    elif rollout_backend == "sglang":
-        serving_mode = cfg.rollout.sglang.get("serving_mode", None)
-        if serving_mode == "embodied":
+    Raises:
+        ValueError: The task type, rollout backend, serving mode, or execution
+            mode is unsupported.
+    """
+    task_type = cfg.runner.get("task_type")
+
+    if task_type in LLM_ROLLOUT_TASK_TYPES:
+        rollout_backend = cfg.rollout.get("rollout_backend", None)
+        if rollout_backend is None:
             raise ValueError(
-                "sglang serving_mode='embodied' uses SGLangEmbodiedWorker via "
-                "get_embodied_rollout_worker(cfg), not get_rollout_backend_worker(cfg)."
+                f"rollout_backend must be specified in the config. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
             )
-        elif serving_mode == "worker_http":
+        if rollout_backend not in SUPPORTED_LLM_ROLLOUT_BACKENDS:
+            raise ValueError(
+                f"rollout_backend {rollout_backend} is not supported. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
+            )
+        if rollout_backend == "vllm":
+            from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
+
+            return VLLMWorker
+        serving_mode = cfg.rollout.sglang.get("serving_mode", None)
+        if serving_mode == "worker_http":
             from rlinf.workers.rollout.sglang.sglang_agent_worker import (
                 SGLangAgentWorkerWithHTTPServer,
             )
 
             return SGLangAgentWorkerWithHTTPServer
-        elif serving_mode is None:
+        if serving_mode is None:
             from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
             return SGLangWorker
-        else:
-            raise ValueError(f"Unsupported sglang serving_mode: {serving_mode}.")
-
-
-def get_embodied_rollout_worker(cfg: DictConfig) -> type[Worker]:
-    """Select a synchronous embodied training or evaluation worker class.
-
-    Args:
-        cfg: Embodied config selecting rollout.rollout_backend explicitly.
-
-    Returns:
-        Worker class accepting cfg as its sole required constructor argument.
-        RTC evaluation requires the caller to also select RTCEnvWorker.
-
-    Raises:
-        ValueError: The task, backend, or execution mode is unsupported.
-    """
-    task_type = cfg.runner.get("task_type")
-    if task_type not in ("embodied", "embodied_eval"):
         raise ValueError(
-            f"Expected an embodied task, got runner.task_type={task_type!r}"
+            f"Unsupported sglang serving_mode {serving_mode!r} for "
+            f"task_type={task_type!r}; expected None or 'worker_http'."
         )
-    only_eval = cfg.runner.get("only_eval", False) or task_type == "embodied_eval"
-    backend = cfg.rollout.get("rollout_backend", "huggingface")
 
-    if cfg.runner.get("rtc", {}).get("enabled", False):
-        if not only_eval or backend != "huggingface":
-            raise ValueError(
-                "RTC requires huggingface embodied evaluation, got "
-                f"backend={backend!r}, only_eval={only_eval}"
+    if task_type in EMBODIED_ROLLOUT_TASK_TYPES:
+        only_eval = cfg.runner.get("only_eval", False) or task_type == "embodied_eval"
+        rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
+
+        if cfg.runner.get("rtc", {}).get("enabled", False):
+            if not only_eval or rollout_backend != "huggingface":
+                raise ValueError(
+                    "RTC requires huggingface embodied evaluation, got "
+                    f"backend={rollout_backend!r}, only_eval={only_eval}"
+                )
+            from rlinf.workers.rollout.hf.rtc_huggingface_worker import (
+                RTCMultiStepRolloutWorker,
             )
-        from rlinf.workers.rollout.hf.rtc_huggingface_worker import (
-            RTCMultiStepRolloutWorker,
-        )
 
-        return RTCMultiStepRolloutWorker
+            return RTCMultiStepRolloutWorker
 
-    if backend == "huggingface":
-        from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
-
-        return MultiStepRolloutWorker
-    if backend == "phyai":
-        from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
-
-        return PhyAIRolloutWorker
-    if backend == "sglang":
-        serving_mode = cfg.rollout.sglang.get("serving_mode")
-        if serving_mode not in (None, "embodied"):
-            raise ValueError(
-                "Expected sglang.serving_mode='embodied' or unset for embodied "
-                f"rollout, got {serving_mode!r}"
+        if rollout_backend == "huggingface":
+            from rlinf.workers.rollout.hf.huggingface_worker import (
+                MultiStepRolloutWorker,
             )
-        from rlinf.workers.rollout.sglang.sglang_embodied_worker import (
-            SGLangEmbodiedWorker,
+
+            return MultiStepRolloutWorker
+        if rollout_backend == "phyai":
+            from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
+
+            return PhyAIRolloutWorker
+        if rollout_backend == "sglang":
+            serving_mode = cfg.rollout.sglang.get("serving_mode")
+            if serving_mode not in (None, "embodied"):
+                raise ValueError(
+                    "Expected sglang.serving_mode='embodied' or unset for embodied "
+                    f"rollout, got {serving_mode!r}"
+                )
+            from rlinf.workers.rollout.sglang.sglang_embodied_worker import (
+                SGLangEmbodiedWorker,
+            )
+
+            return SGLangEmbodiedWorker
+        if rollout_backend == "apxinf":
+            if not only_eval:
+                raise ValueError("Embodied backend 'apxinf' requires evaluation mode")
+            from rlinf.workers.rollout.apxinf import ApxInfRolloutWorker
+
+            return ApxInfRolloutWorker
+        raise ValueError(
+            f"Unsupported embodied rollout backend {rollout_backend!r}; expected huggingface, "
+            "phyai, sglang, or apxinf (evaluation only)"
         )
 
-        return SGLangEmbodiedWorker
-    if backend == "apxinf":
-        if not only_eval:
-            raise ValueError("Embodied backend 'apxinf' requires evaluation mode")
-        from rlinf.workers.rollout.apxinf import ApxInfRolloutWorker
-
-        return ApxInfRolloutWorker
     raise ValueError(
-        f"Unsupported embodied rollout backend {backend!r}; expected huggingface, "
-        "phyai, sglang, or apxinf (evaluation only)"
+        f"Unsupported runner.task_type {task_type!r} for rollout worker; "
+        f"expected one of {LLM_ROLLOUT_TASK_TYPES + EMBODIED_ROLLOUT_TASK_TYPES}"
     )
-
-
-def launch_embodied_sglang_router(
-    cfg: DictConfig,
-    cluster: "Cluster",
-    rollout_group: "WorkerGroup",
-) -> "WorkerGroup | None":
-    """Launch a router for initialized embodied servers and distribute its URL.
-
-    Returns None for other backends or when launch_router is disabled.
-    The caller owns the returned group and must stop it after the run.
-    """
-    if cfg.rollout.get("rollout_backend") != "sglang" or not cfg.rollout.sglang.get(
-        "launch_router", False
-    ):
-        return None
-
-    from omegaconf import OmegaConf
-
-    from rlinf.workers.rollout.sglang import launch_router_for_workers
-
-    sglang_cfg = cfg.rollout.sglang
-    router_cfg = sglang_cfg.get("router") or OmegaConf.create({})
-    required_routes = rollout_group.get_required_router_paths().wait()[0]
-    router_group, router_url = launch_router_for_workers(
-        config=cfg,
-        cluster=cluster,
-        worker_group=rollout_group,
-        router_cfg=router_cfg,
-        router_group_name=sglang_cfg.get("router_group_name", "SGLangRouterGroup"),
-        router_node_group=sglang_cfg.get("router_node_group"),
-        required_routes=required_routes,
-    )
-    rollout_group.set_sglang_router_url(router_url).wait()
-    return router_group
 
 
 class RunningStatusManager:

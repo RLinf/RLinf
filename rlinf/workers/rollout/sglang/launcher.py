@@ -18,8 +18,8 @@ Entrypoints:
 
 * :func:`attach_workers_to_router` — register an existing worker group's
   servers on an existing ``SGLangRouterWorker`` group and return its URL.
-* :func:`launch_router_for_workers` — launch a ``SGLangRouterWorker`` for an
-  existing worker group whose workers own their own servers.
+* :func:`launch_embodied_sglang_router` — launch a ``SGLangRouterWorker`` for
+  initialized embodied rollout servers and distribute its URL.
 * :func:`launch_sglang_router_and_server` — returns the worker-group
   handles.
 * :func:`launch_sglang_api` — same launch, but also resolves the
@@ -42,9 +42,9 @@ Entrypoints:
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import (
     Cluster,
@@ -55,6 +55,9 @@ from rlinf.scheduler.placement import PlacementStrategy
 
 from .router_worker import SGLangRouterWorker
 from .server_worker import SGLangServerWorker
+
+if TYPE_CHECKING:
+    from rlinf.scheduler.worker import WorkerGroup
 
 
 def attach_workers_to_router(
@@ -93,42 +96,44 @@ def attach_workers_to_router(
     return router_group.get_router_url().wait()[0]
 
 
-def launch_router_for_workers(
-    config: DictConfig,
+def launch_embodied_sglang_router(
+    cfg: DictConfig,
     cluster: Cluster,
-    worker_group,
-    router_cfg: DictConfig,
-    *,
-    router_group_name: str = "SGLangRouterGroup",
-    router_node_rank: int = 0,
-    router_node_group: str | Sequence[str] | None = None,
-    placement_strategy: PlacementStrategy | None = None,
-    required_routes: Sequence[str] | None = None,
-) -> tuple["object", str]:
-    """Launch a ``SGLangRouterWorker`` and attach a worker group's servers to it.
+    rollout_group: WorkerGroup,
+) -> WorkerGroup | None:
+    """Launch a router for initialized embodied servers and distribute its URL.
 
-    Returns:
-        ``(router_group, router_url)``.
+    Returns None for other backends or when launch_router is disabled.
+    The caller owns the returned group and must stop it after the run.
     """
-    router_ps = placement_strategy or NodePlacementStrategy(
-        node_ranks=[router_node_rank],
-        node_group_label=router_node_group,
+    if cfg.rollout.get("rollout_backend") != "sglang" or not cfg.rollout.sglang.get(
+        "launch_router", False
+    ):
+        return None
+
+    sglang_cfg = cfg.rollout.sglang
+    router_cfg = sglang_cfg.get("router") or OmegaConf.create({})
+    required_routes = rollout_group.get_required_router_paths().wait()[0]
+    router_ps = NodePlacementStrategy(
+        node_ranks=[0],
+        node_group_label=sglang_cfg.get("router_node_group"),
     )
     router_group = SGLangRouterWorker.create_group(
-        config=config,
+        config=cfg,
         router_cfg=router_cfg,
     ).launch(
         cluster=cluster,
-        name=router_group_name,
+        name=sglang_cfg.get("router_group_name", "SGLangRouterGroup"),
         placement_strategy=router_ps,
     )
     router_url = attach_workers_to_router(
         router_group,
-        worker_group,
+        rollout_group,
         init_router=True,
         required_routes=required_routes,
     )
-    return router_group, router_url
+    rollout_group.set_sglang_router_url(router_url).wait()
+    return router_group
 
 
 def launch_sglang_router_and_server(

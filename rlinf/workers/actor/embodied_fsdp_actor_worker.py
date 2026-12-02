@@ -112,15 +112,13 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         # create weight syncer
         self.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
-        self.weight_syncer = (
-            WeightSyncer.create(OmegaConf.select(cfg, "weight_syncer"))
-            if self.rollout_backend in ("huggingface", "phyai")
-            or (
-                self.rollout_backend == "sglang"
-                and cfg.get("weight_syncer") is not None
-            )
-            else None
-        )
+        weight_syncer_cfg = OmegaConf.select(cfg, "weight_syncer")
+        if self.rollout_backend in ("huggingface", "phyai"):
+            self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
+        elif self.rollout_backend == "sglang" and weight_syncer_cfg is not None:
+            self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
+        else:
+            self.weight_syncer = None
 
         assert (
             self.cfg.actor.global_batch_size

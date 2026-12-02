@@ -35,7 +35,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from rlinf.workers.rollout.sglang.launcher import (
         attach_workers_to_router,
         get_sglang_api_url,
-        launch_router_for_workers,
+        launch_embodied_sglang_router,
         launch_sglang_api,
         launch_sglang_router_and_server,
     )
@@ -64,9 +64,9 @@ _LAZY_ATTRS = {
         "rlinf.workers.rollout.sglang.launcher",
         "get_sglang_api_url",
     ),
-    "launch_router_for_workers": (
+    "launch_embodied_sglang_router": (
         "rlinf.workers.rollout.sglang.launcher",
-        "launch_router_for_workers",
+        "launch_embodied_sglang_router",
     ),
     "launch_sglang_api": (
         "rlinf.workers.rollout.sglang.launcher",
@@ -85,12 +85,16 @@ __all__ = [
     "attach_workers_to_router",
     "get_sglang_api_url",
     "io_struct",
-    "launch_router_for_workers",
+    "launch_embodied_sglang_router",
     "launch_sglang_api",
     "launch_sglang_router_and_server",
 ]
 
 
+# Validate the SGLang installation lazily instead of at package import time so
+# non-rollout environments (e.g., driver, actor, env, or CPU test processes
+# without sglang installed) stay isolated from the rollout runtime. The result
+# is cached in globals() on first access to avoid repeating the version check.
 def __getattr__(name: str) -> Any:
     if name == "sglang_version":
         if package_version is None:

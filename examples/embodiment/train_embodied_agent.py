@@ -25,10 +25,8 @@ from rlinf.scheduler import Cluster
 from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
-from rlinf.workers.rollout.utils import (
-    get_embodied_rollout_worker,
-    launch_embodied_sglang_router,
-)
+from rlinf.workers.rollout.sglang import launch_embodied_sglang_router
+from rlinf.workers.rollout.utils import get_rollout_backend_worker
 
 mp.set_start_method("spawn", force=True)
 
@@ -47,7 +45,7 @@ def main(cfg) -> None:
     )
     component_placement = EmbodiedComponentPlacement(cfg, cluster)
 
-    rollout_worker_cls = get_embodied_rollout_worker(cfg)
+    rollout_worker_cls = get_rollout_backend_worker(cfg)
 
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")

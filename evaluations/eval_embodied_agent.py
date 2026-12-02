@@ -23,10 +23,8 @@ from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
-from rlinf.workers.rollout.utils import (
-    get_embodied_rollout_worker,
-    launch_embodied_sglang_router,
-)
+from rlinf.workers.rollout.sglang import launch_embodied_sglang_router
+from rlinf.workers.rollout.utils import get_rollout_backend_worker
 
 mp.set_start_method("spawn", force=True)
 
@@ -46,7 +44,7 @@ def main(cfg) -> None:
 
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
-    rollout_worker_cls = get_embodied_rollout_worker(cfg)
+    rollout_worker_cls = get_rollout_backend_worker(cfg)
     rollout_group = rollout_worker_cls.create_group(cfg).launch(
         cluster, name=cfg.rollout.group_name, placement_strategy=rollout_placement
     )
