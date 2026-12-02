@@ -151,6 +151,9 @@ class _FakeActorHandle:
         return ("ok", None)
 
 
+_FAKE_NODE_ID = "1" * 56
+
+
 def _patch_ray_actor(monkeypatch, actor: _FakeActorHandle):
     spawned: list[dict] = []
     killed: list[tuple] = []
@@ -183,7 +186,7 @@ def _patch_ray_actor(monkeypatch, actor: _FakeActorHandle):
     monkeypatch.setattr(
         mod.ray,
         "get_runtime_context",
-        lambda: SimpleNamespace(get_node_id=lambda: "node-1"),
+        lambda: SimpleNamespace(get_node_id=lambda: _FAKE_NODE_ID),
     )
     monkeypatch.setattr(mod.ray, "get", fake_get)
     monkeypatch.setattr(mod.ray, "kill", fake_kill)
@@ -209,13 +212,14 @@ def test_robodojo_in_process_mode_uses_direct_vector_env_without_ray(
 
     assets_dir = tmp_path / "assets_root"
     assets_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
     curobo_roots: list[str] = []
     monkeypatch.setattr(
         mod, "_create_curobo_configs", lambda root: curobo_roots.append(root)
     )
 
     env = RoboDojoEnv(
-        _make_cfg(assets_path=str(assets_dir)),
+        _make_cfg(assets_path="assets_root"),
         num_envs=1,
         seed_offset=0,
         total_num_processes=1,
@@ -236,6 +240,38 @@ def test_robodojo_in_process_mode_uses_direct_vector_env_without_ray(
     assert venv.closed_calls == [False]
 
 
+def test_robodojo_close_is_idempotent_when_bridge_close_raises(monkeypatch):
+    class _FailingCloseVectorEnv(_FakeVectorEnv):
+        def close(self, clear_cache=True):
+            super().close(clear_cache)
+            raise RuntimeError("bridge close failed")
+
+    bridge_mod = types.ModuleType("robodojo_runtime.bridge")
+    bridge_mod.VectorEnv = _FailingCloseVectorEnv
+    pkg_mod = types.ModuleType("robodojo_runtime")
+    pkg_mod.bridge = bridge_mod
+    monkeypatch.setitem(sys.modules, "robodojo_runtime", pkg_mod)
+    monkeypatch.setitem(sys.modules, "robodojo_runtime.bridge", bridge_mod)
+    monkeypatch.setattr(mod, "_create_curobo_configs", lambda _root: None)
+
+    env = RoboDojoEnv(
+        _make_cfg(assets_path=None),
+        num_envs=1,
+        seed_offset=0,
+        total_num_processes=1,
+        worker_info=None,
+        record_metrics=False,
+    )
+    venv = env.venv
+
+    with pytest.raises(RuntimeError, match="bridge close failed"):
+        env.close(clear_cache=False)
+    assert env.venv is None
+
+    env.close(clear_cache=True)
+    assert venv.closed_calls == [False]
+
+
 def test_robodojo_worker_mode_uses_remote_vector_env(monkeypatch, tmp_path):
     actor = _FakeActorHandle()
     spawned, killed, ray_state = _patch_ray_actor(monkeypatch, actor)
@@ -243,8 +279,9 @@ def test_robodojo_worker_mode_uses_remote_vector_env(monkeypatch, tmp_path):
 
     assets_dir = tmp_path / "assets_root"
     assets_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
     env = RoboDojoEnv(
-        _make_cfg(assets_path=str(assets_dir)),
+        _make_cfg(assets_path="assets_root"),
         num_envs=1,
         seed_offset=0,
         total_num_processes=1,
@@ -254,6 +291,9 @@ def test_robodojo_worker_mode_uses_remote_vector_env(monkeypatch, tmp_path):
 
     assert isinstance(env.venv, _RemoteVectorEnv)
     assert len(spawned) == 1
+    strategy = spawned[0]["opts"]["scheduling_strategy"]
+    assert strategy.node_id == _FAKE_NODE_ID
+    assert strategy.soft is False
     assert spawned[0]["opts"]["runtime_env"]["env_vars"]["ROBODOJO_ASSETS_ROOT"] == str(
         assets_dir.resolve()
     )
