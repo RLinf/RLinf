@@ -1132,6 +1132,7 @@ def test_rpent_configs_use_trajectory_mean_and_cleanup_after_step() -> None:
     expected_scales = ["group_level", "agent_level", "turn_level"]
     for name in (
         "train_qwen3.5_4b_rpent_grpo.yaml",
+        "train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml",
         "train_qwen3.5_4b_rpent_grpo_48gpu.yaml",
         "train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml",
         "train_qwen3.5_4b_rpent_grpo_a100_libero_sync.yaml",
@@ -1144,6 +1145,19 @@ def test_rpent_configs_use_trajectory_mean_and_cleanup_after_step() -> None:
         assert cfg.algorithm.use_valid_token_scale is False
         assert cfg.actor.multimodal.prefetch_batches == 2
         assert cfg.actor.multimodal.cleanup_after_step is True
+
+    libero_async_path = cfg_dir / "train_qwen3.5_4b_rpent_grpo_40gpu_libero_async.yaml"
+    if libero_async_path.exists():
+        lcfg = OmegaConf.load(libero_async_path)
+        assert lcfg.algorithm.down_sampling.do_down_sampling is True
+        assert lcfg.algorithm.down_sampling.down_sampling_config.reject_equal_reward is True
+        assert lcfg.rollout_buffer.max_buffered_groups == (
+            lcfg.rollout_buffer.max_inflight_groups + lcfg.data.rollout_batch_size
+        )
+        assert (
+            lcfg.env.rpent.libero.sampling_episodes
+            == lcfg.data.sampling_batch_size * lcfg.algorithm.group_size
+        )
 
     async_path = cfg_dir / "train_qwen3.5_4b_rpent_grpo_48gpu_async.yaml"
     if async_path.exists():
