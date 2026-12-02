@@ -17,7 +17,8 @@ import contextvars
 import copy
 import json
 import time
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Optional
@@ -107,7 +108,7 @@ class MultiModalTurnState:
         prompt_ids: Sequence[int],
         *,
         pixel_dtype: Optional["torch.dtype"] = None,
-        image_cache: Optional[dict] = None,
+        image_cache: Optional[MutableMapping] = None,
         vision_markers: tuple[str, str, str] = (
             "<|vision_start|>",
             "<|image_pad|>",
@@ -301,7 +302,7 @@ class AgentLoopWorker(Worker):
         self._idle_seconds = 0.0
         self._idle_window_start = None
         self._idle_since = None
-        self._multimodal_image_cache: dict = {}
+        self._multimodal_image_cache: OrderedDict = OrderedDict()
 
     def init_worker(
         self,

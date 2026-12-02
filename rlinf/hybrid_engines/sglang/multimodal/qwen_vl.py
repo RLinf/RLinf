@@ -18,7 +18,9 @@ import hashlib
 import inspect
 import io
 import os
-from collections.abc import Sequence
+import threading
+from collections import OrderedDict
+from collections.abc import MutableMapping, Sequence
 from typing import Any
 
 import torch
@@ -26,7 +28,8 @@ import torch
 IMAGE_SPANS_PARAM = "rlinf_image_spans"
 EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processors"
 MIN_MULTIMODAL_SGLANG_VERSION = "0.5.12.post1"
-_DEFAULT_IMAGE_CACHE_MAX_ITEMS = 256
+_DEFAULT_IMAGE_CACHE_MAX_ITEMS = 1024
+_IMAGE_CACHE_LOCK = threading.Lock()
 
 
 def qwen_image_processor_policy(
@@ -59,15 +62,26 @@ def process_single_image(
     processor: Any,
     *,
     dtype: torch.dtype | None = None,
-    cache: dict[tuple[str, torch.dtype | None], tuple[torch.Tensor, torch.Tensor, int]]
+    cache: MutableMapping[
+        tuple[str, torch.dtype | None], tuple[torch.Tensor, torch.Tensor, int]
+    ]
     | None = None,
     cache_max_items: int = _DEFAULT_IMAGE_CACHE_MAX_ITEMS,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Preprocess one raw Qwen-VL image into ``(pixel_values, image_grid_thw, num_tokens)``."""
-    digest = hashlib.sha256(image_bytes).hexdigest() if cache is not None else ""
-    cache_key = (digest, dtype)
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
+    use_cache = cache is not None and cache_max_items > 0
+    cache_key = (
+        (hashlib.sha256(image_bytes).hexdigest(), dtype) if use_cache else ("", None)
+    )
+    if use_cache:
+        with _IMAGE_CACHE_LOCK:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                if isinstance(cache, OrderedDict):
+                    cache.move_to_end(cache_key)
+                else:
+                    cache[cache_key] = cache.pop(cache_key)
+                return cached
 
     from PIL import Image
 
@@ -104,10 +118,21 @@ def process_single_image(
     merge_size = int(getattr(image_processor, "merge_size", 2))
     num_tokens = int(image_grid_thw.prod(dim=1).sum().item()) // (merge_size**2)
     result = (pixel_values.contiguous(), image_grid_thw.contiguous(), num_tokens)
-    if cache is not None and cache_max_items > 0:
-        while len(cache) >= cache_max_items:
-            cache.pop(next(iter(cache)))
-        cache[cache_key] = result
+    if use_cache:
+        with _IMAGE_CACHE_LOCK:
+            if cache_key in cache:
+                if isinstance(cache, OrderedDict):
+                    cache.move_to_end(cache_key)
+                else:
+                    cache.pop(cache_key, None)
+                cache[cache_key] = result
+            else:
+                while len(cache) >= cache_max_items and cache:
+                    if isinstance(cache, OrderedDict):
+                        cache.popitem(last=False)
+                    else:
+                        cache.pop(next(iter(cache)), None)
+                cache[cache_key] = result
     return result
 
 

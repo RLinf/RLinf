@@ -15,15 +15,32 @@
 """Qwen-VL span-isolated SGLang processor discovered via SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE."""
 
 import contextvars
+import copy
+import hashlib
+import threading
+from collections import OrderedDict
+from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 
 import torch
 
 from ..qwen_vl import IMAGE_SPANS_PARAM, validate_image_spans
 
+_DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS = 512
+
 _ALIGNED_CPU_PREPROCESS: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "rlinf_aligned_cpu_preprocess", default=False
 )
+
+
+def _struct_or_dataclass_field_names(obj) -> set[str]:
+    """Return mutable field names for a dataclass or msgspec.Struct container."""
+    if is_dataclass(obj):
+        return {f.name for f in dataclass_fields(obj)}
+    struct_fields = getattr(type(obj), "__struct_fields__", None)
+    if struct_fields is not None:
+        return set(struct_fields)
+    return set()
 
 
 def _replace_fields(obj, **changes):
@@ -37,6 +54,78 @@ def _replace_fields(obj, **changes):
     raise TypeError(
         f"Unsupported multimodal container type for replacement: {type(obj).__name__}"
     )
+
+
+def _clone_mm_item(item):
+    """Return an isolated per-request copy so SGLang release_features() cannot mutate cache."""
+    specific = getattr(item, "model_specific_data", None)
+    if isinstance(specific, dict):
+        return _replace_fields(item, model_specific_data=dict(specific))
+    return _replace_fields(item)
+
+
+def _prepare_cached_mm_item(raw_item):
+    """Detach and copy CPU tensors from a single-image item for thread-safe LRU reuse."""
+    feat = getattr(raw_item, "feature", None)
+    offsets = getattr(raw_item, "offsets", None)
+    if (
+        not isinstance(feat, torch.Tensor)
+        or feat.is_cuda
+        or not offsets
+        or len(offsets) != 1
+    ):
+        return None
+    left, right = offsets[0]
+    width = right - left + 1
+    field_names = _struct_or_dataclass_field_names(raw_item)
+    updates = {
+        "feature": feat.detach().cpu().contiguous().clone(),
+        "offsets": [(0, width - 1)],
+    }
+    specific = getattr(raw_item, "model_specific_data", None)
+    if isinstance(specific, dict):
+        updates["model_specific_data"] = {
+            mk: (mv.detach().cpu().clone() if torch.is_tensor(mv) else copy.copy(mv))
+            for mk, mv in specific.items()
+        }
+    if "image_grid_thw" in field_names:
+        grid = getattr(raw_item, "image_grid_thw", None)
+        if torch.is_tensor(grid):
+            updates["image_grid_thw"] = grid.detach().cpu().clone()
+    if "hash" in field_names:
+        updates["hash"] = None
+    if "pad_value" in field_names:
+        updates["pad_value"] = None
+    cached_item = _replace_fields(raw_item, **updates)
+    set_pad_fn = getattr(cached_item, "set_pad_value", None)
+    if callable(set_pad_fn):
+        try:
+            from sglang.srt.environ import envs
+
+            skip_hash = bool(envs.SGLANG_MM_SKIP_COMPUTE_HASH.get())
+        except ImportError:
+            skip_hash = False
+        if not skip_hash:
+            set_pad_fn()
+    return cached_item
+
+
+def _build_template_output(native):
+    """Strip sequence-specific tensors/items from native output to reuse container metadata."""
+    field_names = _struct_or_dataclass_field_names(native)
+    updates = {"input_ids": [], "mm_items": []}
+    for optional_none in (
+        "mrope_positions",
+        "mrope_position_delta",
+        "padded_input_ids",
+        "vision_position_ids",
+        "media_nums_per_sample",
+        "visible_frame_counts",
+        "token_type_ids",
+    ):
+        if optional_none in field_names:
+            updates[optional_none] = None
+    return _replace_fields(native, **updates)
 
 
 try:
@@ -68,6 +157,22 @@ else:
 
         models = _QWEN_MODELS
         gpu_image_decode = False
+
+        def _ensure_item_cache(self):
+            lock = getattr(self, "_aligned_item_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._aligned_item_lock = lock
+                self._aligned_item_cache: OrderedDict[bytes, object] = OrderedDict()
+                self._aligned_template_output = None
+                self._aligned_item_cache_max_items = (
+                    _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
+                )
+            return (
+                lock,
+                self._aligned_item_cache,
+                self._aligned_item_cache_max_items,
+            )
 
         def process_mm_data(
             self, input_text, images=None, videos=None, audios=None, **kwargs
@@ -118,16 +223,97 @@ else:
                 self.IM_TOKEN_ID,
                 self.vision_end_token_id,
             ]
-            token = _ALIGNED_CPU_PREPROCESS.set(True)
-            try:
-                native = await super().process_mm_data_async(
-                    image_data,
-                    self._tokenizer.decode(markers * len(validated)),
-                    request_obj,
-                    **kwargs,
-                )
-            finally:
-                _ALIGNED_CPU_PREPROCESS.reset(token)
+            lock, item_cache, max_items = self._ensure_item_cache()
+            can_cache_all = (
+                bool(image_data)
+                and not kwargs
+                and max_items > 0
+                and all(isinstance(im, (bytes, str)) for im in image_data)
+            )
+            if not can_cache_all:
+                token = _ALIGNED_CPU_PREPROCESS.set(True)
+                try:
+                    native = await super().process_mm_data_async(
+                        image_data,
+                        self._tokenizer.decode(markers * len(validated)),
+                        request_obj,
+                        **kwargs,
+                    )
+                finally:
+                    _ALIGNED_CPU_PREPROCESS.reset(token)
+                return self._place_images(input_text, validated, native)
+
+            keys = [
+                hashlib.sha256(
+                    im if isinstance(im, bytes) else im.encode("utf-8")
+                ).digest()
+                for im in image_data
+            ]
+            resolved: dict[bytes, object] = {}
+            miss_keys: list[bytes] = []
+            miss_images: list[bytes | str] = []
+            seen_miss: set[bytes] = set()
+            with lock:
+                template = self._aligned_template_output
+                for key, raw_im in zip(keys, image_data, strict=True):
+                    cached = item_cache.get(key)
+                    if cached is not None and template is not None:
+                        item_cache.move_to_end(key)
+                        resolved[key] = _clone_mm_item(cached)
+                    elif key not in seen_miss:
+                        seen_miss.add(key)
+                        miss_keys.append(key)
+                        miss_images.append(raw_im)
+                if template is None and not miss_keys:
+                    k0 = keys[0]
+                    miss_keys.append(k0)
+                    miss_images.append(image_data[0])
+
+            miss_native = None
+            if miss_images:
+                token = _ALIGNED_CPU_PREPROCESS.set(True)
+                try:
+                    miss_native = await super().process_mm_data_async(
+                        miss_images,
+                        self._tokenizer.decode(markers * len(miss_images)),
+                        request_obj,
+                        **kwargs,
+                    )
+                finally:
+                    _ALIGNED_CPU_PREPROCESS.reset(token)
+                if len(miss_native.mm_items) != len(miss_keys):
+                    raise ValueError(
+                        f"Processed image count mismatch: prompt has {len(miss_keys)} spans, "
+                        f"SGLang produced {len(miss_native.mm_items)} mm_items."
+                    )
+                new_cached: list[tuple[bytes, object]] = []
+                for key, raw_item in zip(miss_keys, miss_native.mm_items, strict=True):
+                    cacheable = _prepare_cached_mm_item(raw_item)
+                    if cacheable is not None:
+                        new_cached.append((key, cacheable))
+                        resolved[key] = _clone_mm_item(cacheable)
+                    else:
+                        resolved[key] = raw_item
+                if new_cached:
+                    with lock:
+                        if self._aligned_template_output is None:
+                            self._aligned_template_output = _build_template_output(
+                                miss_native
+                            )
+                        template = self._aligned_template_output
+                        for key, cacheable in new_cached:
+                            if key in item_cache:
+                                item_cache.move_to_end(key)
+                            item_cache[key] = cacheable
+                            while len(item_cache) > max_items:
+                                item_cache.popitem(last=False)
+                elif len(miss_keys) == len(image_data) and len(set(keys)) == len(keys):
+                    return self._place_images(input_text, validated, miss_native)
+
+            if template is None:
+                assert miss_native is not None
+                template = _build_template_output(miss_native)
+            native = _replace_fields(template, mm_items=[resolved[key] for key in keys])
             return self._place_images(input_text, validated, native)
 
         def _place_images(self, ids, spans, native):
