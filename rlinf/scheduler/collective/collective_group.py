@@ -2524,45 +2524,60 @@ class CollectiveGroup:
             )
 
         with self._track_payload_time(work=work):
-            packed_views = None
-            if metadata.get("coalesced_cpu", False):
-                packet = torch.empty(sum(wire_sizes), dtype=torch.uint8, device="cpu")
-                self._recv(packet, CollectiveGroup.CPU, comm_id)
-                packed_views = packet.split(wire_sizes)
+            packet_buffer = None
+            try:
+                packed_views = None
+                if metadata.get("coalesced_cpu", False):
+                    total_bytes = sum(wire_sizes)
+                    packet_buffer = self._worker._tensor_buffer_pool.try_acquire(
+                        total_bytes
+                    )
+                    packet = (
+                        packet_buffer.tensor[:total_bytes]
+                        if packet_buffer is not None
+                        else torch.empty(total_bytes, dtype=torch.uint8, device="cpu")
+                    )
+                    self._recv(packet, CollectiveGroup.CPU, comm_id)
+                    packed_views = packet.split(wire_sizes)
 
-            for index, (tensor, wire_numel) in enumerate(
-                zip(cpu_tensors, compressed_numel)
-            ):
-                wire_tensor = packed_views[index] if packed_views is not None else None
-                if wire_numel is None:
-                    if wire_tensor is None:
-                        self._recv(tensor, CollectiveGroup.CPU, comm_id)
-                    else:
-                        tensor.reshape(-1).view(torch.uint8).copy_(wire_tensor)
-                    continue
+                for index, (tensor, wire_numel) in enumerate(
+                    zip(cpu_tensors, compressed_numel)
+                ):
+                    wire_tensor = (
+                        packed_views[index] if packed_views is not None else None
+                    )
+                    if wire_numel is None:
+                        if wire_tensor is None:
+                            self._recv(tensor, CollectiveGroup.CPU, comm_id)
+                        else:
+                            tensor.reshape(-1).view(torch.uint8).copy_(wire_tensor)
+                        continue
 
-                buffer = None
-                decompressor = None
-                try:
-                    if wire_tensor is None:
-                        buffer = self._worker._tensor_buffer_pool.try_acquire(
-                            wire_numel
-                        )
-                        wire_tensor = (
-                            buffer.tensor[:wire_numel]
-                            if buffer is not None
-                            else torch.empty(
-                                wire_numel, dtype=torch.uint8, device="cpu"
+                    buffer = None
+                    decompressor = None
+                    try:
+                        if wire_tensor is None:
+                            buffer = self._worker._tensor_buffer_pool.try_acquire(
+                                wire_numel
                             )
-                        )
-                        self._recv(wire_tensor, CollectiveGroup.CPU, comm_id)
-                    decompressor = codec_provider.acquire_decompressor()
-                    decompressor.decompress_into(wire_tensor, wire_numel, tensor)
-                finally:
-                    if decompressor is not None:
-                        codec_provider.release(decompressor)
-                    if buffer is not None:
-                        buffer.release()
+                            wire_tensor = (
+                                buffer.tensor[:wire_numel]
+                                if buffer is not None
+                                else torch.empty(
+                                    wire_numel, dtype=torch.uint8, device="cpu"
+                                )
+                            )
+                            self._recv(wire_tensor, CollectiveGroup.CPU, comm_id)
+                        decompressor = codec_provider.acquire_decompressor()
+                        decompressor.decompress_into(wire_tensor, wire_numel, tensor)
+                    finally:
+                        if decompressor is not None:
+                            codec_provider.release(decompressor)
+                        if buffer is not None:
+                            buffer.release()
+            finally:
+                if packet_buffer is not None:
+                    packet_buffer.release()
             if has_accel_tensor:
                 check_cuda_device_result = self._check_same_device_with_peer()
                 if check_cuda_device_result == 0:
