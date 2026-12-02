@@ -131,9 +131,18 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
             bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_disaggregated \
               rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
 
-         Set the rollout batch size to a positive multiple of the actor DP size. Keep logprob recomputation and DP load balancing enabled, and ``runner.async_mode: False``.
+         Set the rollout batch size to a positive multiple of the actor DP size. Keep logprob recomputation and DP load balancing enabled, and set ``runner.async_mode: False``.
 
-         Training weights, optimizer states, and logprob inference stay on the actor GPUs. A previous revision ran Qwen2.5-1.5B on 3×A800 80 GB with controlled search. This revision still needs GPU regression testing; the curves below belong to the existing reference runs.
+         Training weights, optimizer states, and logprob inference stay on the actor GPUs. GPU regression testing is pending; the curves below show existing reference runs.
+
+         **Experimental asynchronous FSDP2:** use the same GPU allocation with ``train_qwen2.5_fsdp_async``. It keeps rollout behavior logprobs for training and computes reference logprobs on the actor when KL is enabled. This configuration uses the generate channels; keep the session server disabled.
+
+         .. code-block:: bash
+
+            bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_async \
+              rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
+
+         The example accepts staleness up to one update. Set ``agentloop.max_actor_accept_staleness=0`` for the initial correctness comparison, then compare one-update staleness with the same batch and GPU budget. GPU integration and performance validation are pending. See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for buffer limits and resume behavior.
 
          **Export checkpoints to Hugging Face and evaluate** (uses ``examples/agent/searchr1/config/eval_qwen2.5.yaml``):
 

@@ -275,7 +275,12 @@ class AgentRunner(ReasoningRunner):
 
                         if not self.is_pipeline:
                             agent_metrics = rollout_handle.wait()[0]
-                            offload_handles = [self.rollout.offload_engine()]
+                            offload_handles = []
+                            if (
+                                self.component_placement.is_collocated
+                                or self.component_placement.is_auto
+                            ):
+                                offload_handles.append(self.rollout.offload_engine())
                             for solid_rollout in self.solid_rollouts.values():
                                 offload_handles.append(solid_rollout.offload_engine())
                             for handle in offload_handles:

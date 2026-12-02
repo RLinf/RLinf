@@ -15,6 +15,7 @@
 import asyncio
 import logging
 import os
+import threading
 import time
 import typing
 from typing import Optional, Union
@@ -29,15 +30,17 @@ from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.runner_utils import check_progress
-from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 from rlinf.workers.agent.agent_loop import AgentLoopWorker
 from rlinf.workers.agent.tool_worker import ToolWorker, ToolWorkerInfo
-from rlinf.workers.inference.megatron_inference_worker import MegatronInference
-from rlinf.workers.reward.reward_worker import RewardWorker
 from rlinf.workers.rollout.session_server.payload import create_payload_channels
-from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 if typing.TYPE_CHECKING:
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+    from rlinf.workers.inference.fsdp_inference_worker import FSDPInference
+    from rlinf.workers.inference.megatron_inference_worker import MegatronInference
+    from rlinf.workers.reward.reward_worker import RewardWorker
+
     # Type checking only: the session server worker imports fastapi,
     # uvicorn and SGLang at module level, which a run without the session
     # server (on vLLM, for example) may not have installed.
@@ -45,6 +48,7 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 logging.getLogger().setLevel(logging.INFO)
 
@@ -74,11 +78,11 @@ class AsyncAgentRunner(AgentRunner):
         train_dataset: Dataset,
         val_dataset: Optional[Dataset],
         rollout: Union["SGLangWorker", "VLLMWorker"],
-        inference: Optional[MegatronInference],
-        actor: MegatronActor,
-        reward: Optional[RewardWorker],
+        inference: Optional[Union["FSDPInference", "MegatronInference"]],
+        actor: Union["FSDPActor", "MegatronActor"],
+        reward: Optional["RewardWorker"],
         agent_loop: AgentLoopWorker,
-        rollout_buffer: RolloutBufferWorker,
+        rollout_buffer: "RolloutBufferWorker",
         tool_workers: dict[ToolWorker, ToolWorkerInfo] = {},
         solid_rollouts: dict[str, Union["SGLangWorker", "VLLMWorker"]] = {},
         session_servers: Optional[list["SessionServerWorker"]] = None,
@@ -340,6 +344,7 @@ class AsyncAgentRunner(AgentRunner):
             self._stop_rollouts()
             return
 
+        tqdm.set_lock(threading.RLock())
         global_pbar = tqdm(
             initial=self.global_steps,
             total=self.max_steps,

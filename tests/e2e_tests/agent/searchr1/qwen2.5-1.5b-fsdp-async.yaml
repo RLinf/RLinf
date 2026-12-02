@@ -1,0 +1,43 @@
+defaults:
+  - qwen2.5-1.5b-fsdp-disaggregated
+  - _self_
+
+runner:
+  async_mode: True
+  experiment_name: searchr1-qwen2.5-1.5b-fsdp2-async
+  seq_length: 1024
+  max_tokens_per_mbs: 1536
+  val_check_interval: -1
+
+algorithm:
+  recompute_logprobs: False
+  group_size: 2
+  n_minibatches: 1
+  logprob_forward_micro_batch_size: 2
+
+data:
+  rollout_batch_size: 12
+  max_prompt_length: 512
+  num_workers: 0
+
+agentloop:
+  task_name: searchr1
+  max_actor_accept_staleness: 1
+  max_tool_response_length: 128
+
+actor:
+  fsdp_config:
+    grad_scaler:
+      init_scale: 128
+
+rollout:
+  return_logprobs: True
+  pause_mode: retract
+  max_running_requests: 24
+  cuda_graph_max_bs: 32
+  sglang:
+    backend_type: server
+
+rollout_buffer:
+  max_inflight_groups: 24
+  max_buffered_groups: 48

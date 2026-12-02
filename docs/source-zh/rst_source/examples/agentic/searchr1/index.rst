@@ -133,7 +133,16 @@ Search-R1 强化学习训练
 
          rollout batch 大小须为 actor DP 数量的正整数倍。保持 logprob 重算、DP 负载均衡开启，并设置 ``runner.async_mode: False``。
 
-         训练权重和优化器状态常驻 actor GPU，logprob 推理也使用这些 GPU。此前版本曾用 Qwen2.5-1.5B、3×A800 80 GB 和受控搜索完成实测；当前版本仍需 GPU 回归测试，下方曲线来自已有参考运行。
+         训练权重和优化器状态常驻 actor GPU，logprob 推理也使用这些 GPU。GPU 回归测试尚未完成；下方曲线来自已有参考运行。
+
+         **实验性异步 FSDP2：**\ 使用 ``train_qwen2.5_fsdp_async``，GPU 分配沿用同步分卡示例。训练保留生成时的 behavior logprob；开启 KL 后，actor 补算 reference logprob。此配置使用生成 channel，保持 session server 关闭。
+
+         .. code-block:: bash
+
+            bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_async \
+              rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
+
+         示例允许样本落后一次参数更新。先设置 ``agentloop.max_actor_accept_staleness=0`` 核对正确性，再用相同 batch 和 GPU 预算比较允许落后一次更新的表现。GPU 集成与性能验证尚未完成。buffer 限制和恢复语义见 :doc:`异步 Agentic RL </rst_source/guides/async_agentic>`。
 
          **导出 Hugging Face checkpoint 并评测**\ （评测配置为 ``examples/agent/searchr1/config/eval_qwen2.5.yaml``）：
 

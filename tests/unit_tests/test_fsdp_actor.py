@@ -45,6 +45,7 @@ from rlinf.utils.data_iter_utils import (
 )
 from rlinf.utils.distributed import ScopedTimer, balance_rollout_groups
 from rlinf.utils.metric_logger import MetricLogger
+from rlinf.utils.metric_utils import compute_rollout_staleness_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.timers import Timer
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
@@ -468,7 +469,15 @@ def test_two_rank_dynamic_inference_and_batch_distribution(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "invalid", ["fsdp1", "no_recompute", "dedicated_inference", "uneven_batch"]
+    "invalid",
+    [
+        "fsdp1",
+        "no_behavior",
+        "dedicated_inference",
+        "uneven_batch",
+        "async_recompute",
+        "async_engine",
+    ],
 )
 def test_disaggregated_actor_rejects_unsupported_modes_before_worker_init(invalid):
     from test_placement import create_fake_cluster
@@ -479,12 +488,24 @@ def test_disaggregated_actor_rejects_unsupported_modes_before_worker_init(invali
     if invalid == "fsdp1":
         cfg.actor.fsdp_config.strategy = "fsdp"
         message = "requires FSDP2"
-    elif invalid == "no_recompute":
+    elif invalid == "no_behavior":
         cfg.algorithm.recompute_logprobs = False
-        message = "requires algorithm.recompute_logprobs=True"
+        cfg.rollout.return_logprobs = False
+        message = "requires rollout.return_logprobs=True"
     elif invalid == "uneven_batch":
         cfg.data.rollout_batch_size = 3
         message = "positive multiple"
+    elif invalid in ("async_recompute", "async_engine"):
+        with open_dict(cfg):
+            cfg.runner.async_mode = True
+            cfg.rollout.sglang.backend_type = "server"
+        if invalid == "async_recompute":
+            message = "requires algorithm.recompute_logprobs=False"
+        else:
+            cfg.algorithm.recompute_logprobs = False
+            cfg.rollout.return_logprobs = True
+            cfg.rollout.sglang.backend_type = "engine"
+            message = "requires the SGLang server backend"
     else:
         with open_dict(cfg.cluster.component_placement):
             cfg.cluster.component_placement.inference = 3
@@ -1233,3 +1254,282 @@ def test_cuda_sharded_fsdp_reference_swap_preserves_policy(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def _behavior_reference_update(groups, kl_beta):
+    actor = _actor()
+    actor.cfg.algorithm.recompute_logprobs = False
+    batch = DynamicRolloutResult.merge_batches(
+        [group.to_actor_batch() for group in groups], group_size=2
+    )
+    batch.pop("recomputed_logprobs")
+    if kl_beta:
+        reference = _actor()
+        with torch.no_grad():
+            reference.model.head.weight[0].add_(0.25)
+            batch["ref_logprobs"] = reference.forward_batch(batch)
+    batch = actor.compute_advantages_and_returns(batch)
+    mask = _pad(batch["response_mask"])
+    trajectories = set(batch["idx_to_traj"])
+    batch = DynamicRolloutResult.materialize_actor_batch(batch, 10, 0)
+    weights = torch.zeros_like(batch["advantages"])
+    for traj in trajectories:
+        rows = [i for i, t in enumerate(batch["idx_to_traj"]) if t == traj]
+        weights[rows] = 1 / (len(trajectories) * mask[rows].sum().clamp_min(1))
+    optimizer = torch.optim.SGD(actor.model.parameters(), lr=0.01, momentum=0.9)
+    logprobs = _forward(actor, batch)
+    ratio = torch.exp(logprobs - batch["rollout_logprobs"])
+    loss = -(ratio * batch["advantages"] * weights * mask).sum()
+    if kl_beta:
+        log_ratio = batch["ref_logprobs"] - logprobs
+        kld = log_ratio.exp() - log_ratio - 1
+        loss = loss + kl_beta * (kld * weights * mask).sum()
+    loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(actor.model.parameters(), 1.0)
+    grads = {name: p.grad.clone() for name, p in actor.model.named_parameters()}
+    optimizer.step()
+    return actor.model.state_dict(), grads, norm, loss.detach()
+
+
+def test_async_runner_import_does_not_load_optional_backends():
+    repo = Path(__file__).resolve().parents[2]
+    script = """
+import sys
+from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+assert AsyncAgentRunner.__name__ == 'AsyncAgentRunner'
+assert not any(name.split('.')[0] in {'megatron', 'sglang', 'vllm'} for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo,
+        env={**os.environ, "PYTHONPATH": str(repo)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _versioned_rollouts():
+    source = _actor()
+    groups = [_rollout(), _rollout(True)]
+    for index, group in enumerate(groups):
+        with torch.no_grad():
+            current = source.forward_batch(group.to_actor_batch())
+        group.rollout_logprobs = [
+            (current[row][start : start + length] - 0.1).tolist()
+            for row, (start, length) in enumerate(
+                zip(group.prompt_lengths, group.response_lengths)
+            )
+        ]
+        group.recomputed_logprobs = [row + 0.6 for row in current]
+        group.version_start = [5, 6, 6] if index == 0 else [6, 6]
+        group.version_end = [6] * group.num_sequence
+    return groups
+
+
+def _versioned_actor(dynamic, kl_beta, world_size):
+    actor = _sharded_actor(dynamic, world_size=world_size)
+    actor.cfg.algorithm.recompute_logprobs = False
+    actor.cfg.runner = {"async_mode": True}
+    actor.kl_beta = kl_beta
+    if kl_beta:
+        actor.ref_policy_state_dict = retrieve_model_state_dict_in_cpu(
+            actor, is_fsdp=True
+        )
+        if dist.get_rank() == 0:
+            actor.ref_policy_state_dict["head.weight"].to_local()[0].add_(0.25)
+    return actor
+
+
+def _run_versioned_step(actor, groups, version):
+    inputs = _local_channel("versioned-input")
+    for index in range(dist.get_rank(), len(groups), dist.get_world_size()):
+        inputs.put(groups[index])
+    result = actor.run_training(inputs, version=version)
+    assert inputs.empty()
+    return result
+
+
+def _assert_versioned_update(actor, result, expected):
+    weights, grads, norm, loss = expected
+    rollout_metrics, training_metrics = result
+    assert rollout_metrics["valid_response_tokens"] == 10
+    assert rollout_metrics["data_staleness/mean"] == 0.5
+    assert rollout_metrics["data_staleness/max"] == 1
+    assert rollout_metrics["cross_version_call_ratio"] == 0.2
+    torch.testing.assert_close(
+        torch.tensor(training_metrics[0]["actor/grad_norm"]), norm.cpu()
+    )
+    torch.testing.assert_close(
+        torch.tensor(training_metrics[0]["actor/final_loss"]), loss.cpu()
+    )
+    for name, parameter in actor.model.named_parameters():
+        torch.testing.assert_close(
+            parameter.full_tensor(), weights[name], atol=1e-6, rtol=1e-5
+        )
+        torch.testing.assert_close(
+            parameter.grad.full_tensor(), grads[name], atol=1e-6, rtol=1e-5
+        )
+
+
+@pytest.mark.skipif(
+    tuple(map(int, torch.__version__.split("+")[0].split(".")[:2])) < (2, 12),
+    reason="CPU FSDP2 requires torch >= 2.12",
+)
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("kl_beta", [0.0, 0.1])
+def test_versioned_actor_update_preserves_behavior_logprobs(
+    actor_group, monkeypatch, dynamic, kl_beta
+):
+    monkeypatch.setattr(Worker, "torch_platform", _CPUPlatform)
+    actor = _versioned_actor(dynamic, kl_beta, world_size=1)
+    groups = _versioned_rollouts()
+    original_groups = copy.deepcopy(groups)
+    expected = _behavior_reference_update(groups, kl_beta)
+    _assert_versioned_update(actor, _run_versioned_step(actor, groups, 6), expected)
+    for group, original in zip(groups, original_groups):
+        assert group.rollout_logprobs == original.rollout_logprobs
+        assert group.version_start == original.version_start
+        assert group.version_end == original.version_end
+        torch.testing.assert_close(
+            group.recomputed_logprobs, original.recomputed_logprobs
+        )
+
+
+def _check_versioned_sharded_training(
+    rank, init_file, checkpoint_dir, dynamic, kl_beta, device="cpu"
+):
+    Worker.torch_device_type = device
+    Worker.torch_platform = torch.cuda if device == "cuda" else _CPUPlatform
+    if device == "cuda":
+        torch.cuda.set_device(rank)
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "nccl" if device == "cuda" else "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        actor = _versioned_actor(dynamic, kl_beta, world_size=2)
+        groups = _versioned_rollouts()
+        if kl_beta:
+            local_group = groups[rank]
+            batch = local_group.to_actor_batch()
+            reference = _actor()
+            with torch.no_grad():
+                reference.model.head.weight[0].add_(0.25)
+                expected_ref = reference.forward_batch(batch)
+                _, actual_ref = actor.inference_step(batch, True, False)
+            for actual, expected_row, mask in zip(
+                actual_ref, expected_ref, batch["response_mask"]
+            ):
+                torch.testing.assert_close(
+                    actual[mask.cpu()], expected_row[mask].cpu(), atol=1e-6, rtol=1e-5
+                )
+        expected = _behavior_reference_update(groups, kl_beta)
+        _assert_versioned_update(actor, _run_versioned_step(actor, groups, 6), expected)
+        assert any(p.to_local().numel() < p.numel() for p in actor.model.parameters())
+        actor.save_checkpoint(checkpoint_dir, 6)
+        _run_versioned_step(actor, groups, 7)
+        uninterrupted = {
+            name: p.full_tensor().clone() for name, p in actor.model.named_parameters()
+        }
+        scheduler = actor.lr_scheduler.state_dict()
+        actor.load_checkpoint(checkpoint_dir)
+        _run_versioned_step(actor, groups, 7)
+        for name, parameter in actor.model.named_parameters():
+            torch.testing.assert_close(
+                parameter.full_tensor(), uninterrupted[name], atol=0, rtol=0
+            )
+        assert actor.lr_scheduler.state_dict() == scheduler
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    tuple(map(int, torch.__version__.split("+")[0].split(".")[:2])) < (2, 12),
+    reason="CPU FSDP2 requires torch >= 2.12",
+)
+@pytest.mark.parametrize("dynamic,kl_beta", [(False, 0.0), (True, 0.1)])
+def test_versioned_sharded_actor_update_and_resume(tmp_path, dynamic, kl_beta):
+    torch.multiprocessing.spawn(
+        _check_versioned_sharded_training,
+        args=(str(tmp_path / "group"), str(tmp_path / "checkpoint"), dynamic, kl_beta),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA GPUs")
+@pytest.mark.parametrize("dynamic,kl_beta", [(False, 0.0), (True, 0.1)])
+def test_cuda_versioned_sharded_actor_update_and_resume(tmp_path, dynamic, kl_beta):
+    torch.multiprocessing.spawn(
+        _check_versioned_sharded_training,
+        args=(
+            str(tmp_path / "group"),
+            str(tmp_path / "checkpoint"),
+            dynamic,
+            kl_beta,
+            "cuda",
+        ),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _check_version_metrics_across_ranks(rank, init_file):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        group = _rollout(bool(rank))
+        group.version_start = [5, 6, 6] if rank == 0 else [6, 6]
+        group.version_end = [6] * group.num_sequence
+        metrics = compute_rollout_staleness_metrics([group], 6, dist.group.WORLD)
+        assert metrics["data_staleness/mean"] == 0.5
+        assert metrics["data_staleness_1/ratio"] == 0.5
+        assert metrics["data_staleness_0/ratio"] == 0.5
+        assert metrics["cross_version_call_ratio"] == 0.2
+        if rank == 1:
+            group.version_start = group.version_end = None
+        assert compute_rollout_staleness_metrics([group], 6, dist.group.WORLD) is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_version_metrics_gather_ranks_and_skip_missing_versions(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_version_metrics_across_ranks,
+        args=(str(tmp_path / "versions"),),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("missing", ["behavior", "version", "payload"])
+def test_async_actor_rejects_missing_behavior_or_training_version(actor_group, missing):
+    actor = _actor()
+    actor.cfg.algorithm.recompute_logprobs = False
+    actor.cfg.runner = {"async_mode": True}
+    actor.is_pipeline = False
+    if missing == "behavior":
+        with pytest.raises(ValueError, match="requires rollout_logprobs"):
+            actor.get_old_logprobs({"recomputed_logprobs": torch.zeros(1, 1)})
+    elif missing == "version":
+        with pytest.raises(ValueError, match="requires a weight version"):
+            actor.run_training(_local_channel("missing-version"))
+    else:
+        with pytest.raises(ValueError, match="requires inline rollout results"):
+            actor.run_training(
+                _local_channel("input"),
+                version=6,
+                payload_channels=[_local_channel("payload")],
+            )

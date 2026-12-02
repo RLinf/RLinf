@@ -926,20 +926,15 @@ class TestSearchr1DisaggregatedValidation:
             Path(__file__).resolve().parents[2] / "examples/agent/searchr1/config"
         )
         with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
-            cfg = compose(config_name="train_qwen2.5_fsdp_disaggregated")
-        with open_dict(cfg):
-            cfg.runner.async_mode = async_mode
-            if async_mode:
-                cfg.rollout.sglang.backend_type = "server"
-                cfg.agentloop.task_name = "searchr1"
+            cfg = compose(
+                config_name=(
+                    "train_qwen2.5_fsdp_async"
+                    if async_mode
+                    else "train_qwen2.5_fsdp_disaggregated"
+                )
+            )
         monkeypatch.setattr(cfg_mod, "Cluster", lambda: create_fake_cluster(1, 3))
-        if async_mode:
-            with pytest.raises(
-                ValueError, match="requires actor.training_backend=megatron"
-            ):
-                cfg_mod.validate_searchr1_cfg(cfg)
-        else:
-            cfg_mod.validate_searchr1_cfg(cfg)
+        cfg_mod.validate_searchr1_cfg(cfg)
 
 
 class TestSearchr1AsyncPauseModeDefaults:
