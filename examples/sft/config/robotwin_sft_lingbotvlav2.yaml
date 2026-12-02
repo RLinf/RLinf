@@ -1,0 +1,62 @@
+defaults:
+  - model/lingbotvlav2@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-7
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: robotwin_sft_lingbotvlav2
+    logger_backends: [tensorboard]
+  max_epochs: -1
+  max_steps: 10000
+  val_check_interval: -1
+  save_interval: 1000
+  resume_dir: null
+
+data:
+  train_data_paths: /path/to/robotwin_train.txt
+  num_workers: 8
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  model:
+    model_path: /path/to/lingbot-vla-v2-6b
+    tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
+    trainability_source: official
+    log_detailed_sft_metrics: false
+    lingbotvlav2:
+      config_path: /path/to/lingbot-vla-v2
+      training_config_path: /path/to/lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml
+      robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+      robot_config_root: /path/to/lingbot-vla-v2/configs/robot_configs
+      stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
+  micro_batch_size: 32
+  global_batch_size: 256
+  seed: 42
+  enable_offload: false
+
+  fsdp_config:
+    strategy: fsdp2
+    gradient_checkpointing: false
+    reshard_after_forward: false
+
+  optim:
+    clip_grad: 1.0
+    total_training_steps: 10000

@@ -19,7 +19,7 @@ import hydra
 import torch.multiprocessing as mp
 from omegaconf.omegaconf import OmegaConf
 
-from rlinf.config import validate_cfg
+from rlinf.config import SupportedModel, validate_cfg
 from rlinf.runners.sft_runner import SFTRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
@@ -42,7 +42,14 @@ def main(cfg) -> None:
     actor_placement = component_placement.get_strategy("actor")
 
     if cfg.actor.training_backend == "fsdp" or cfg.actor.training_backend == "fsdp2":
-        actor_group = FSDPVlaSftWorker.create_group(cfg).launch(
+        recipe_factory = None
+        if cfg.actor.model.model_type == SupportedModel.LINGBOTVLAV2.value:
+            from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
+                LingbotV2SftRecipe,
+            )
+
+            recipe_factory = LingbotV2SftRecipe
+        actor_group = FSDPVlaSftWorker.create_group(cfg, recipe_factory).launch(
             cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
         )
 
