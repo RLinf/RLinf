@@ -2164,6 +2164,71 @@ def test_multi_turn_fsdp_forwards_extra_fields_and_algorithm_cfg():
         ADV_SPECS.pop("test_fsdp_custom_dynamic", None)
 
 
+def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    captured = {}
+
+    @register_advantage("test_fsdp_single_turn_custom", requires_group_baseline=True)
+    def _custom_single_turn(
+        rewards: torch.Tensor,
+        loss_mask: torch.Tensor,
+        group_size: int,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["rewards_shape"] = tuple(rewards.shape)
+        captured["mask_shape"] = tuple(loss_mask.shape)
+        captured["scale"] = algorithm_cfg["custom_scale"]
+        grouped = rewards.reshape(-1, group_size)
+        centered = (grouped - grouped.mean(dim=-1, keepdim=True)).reshape(-1)
+        return (
+            (centered * algorithm_cfg["custom_scale"]).unsqueeze(0).expand_as(loss_mask)
+            * loss_mask.to(rewards.dtype),
+            None,
+        )
+
+    actor = object.__new__(FSDPActor)
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_type": "test_fsdp_single_turn_custom",
+                "group_size": 2,
+                "custom_scale": 1.5,
+            }
+        }
+    )
+    actor.task_type = "reasoning"
+    actor.response_len = 3
+    actor.reinpp_kl_beta = 0.0
+    actor.kl_penalty_type = "low_var_kl"
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor.worker_timer = lambda *_args, **_kwargs: nullcontext()
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    batch = {
+        "rewards": torch.tensor([1.0, 3.0]),
+        "response_mask": torch.tensor(
+            [[False, True, True, False], [False, True, True, True]]
+        ),
+        "rollout_logprobs": torch.zeros((2, 3)),
+    }
+    try:
+        out = actor.compute_advantages_and_returns(batch)
+        assert captured["rewards_shape"] == (2,)
+        assert captured["mask_shape"] == (3, 2)
+        assert captured["scale"] == 1.5
+        expected = torch.tensor([[-1.5, -1.5, 0.0], [1.5, 1.5, 1.5]])
+        torch.testing.assert_close(out["advantages"], expected)
+    finally:
+        ADV_REGISTRY.pop("test_fsdp_single_turn_custom", None)
+        ADV_SPECS.pop("test_fsdp_single_turn_custom", None)
+
+
 @pytest.mark.parametrize("dense", [False, True])
 def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult

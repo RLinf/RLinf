@@ -54,9 +54,10 @@ Implement a function decorated with ``@register_advantage(name)`` in ``rlinf/alg
 
 How the calls fit together:
 
-- ``@register_advantage("centered_reward")`` stores the function and its ``AdvantageSpec`` metadata under its lowercase name.
-- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` dispatches to the registered function. Embodied tasks call any registered ``adv_type`` directly; dense single-turn reasoning tasks preprocess inputs in ``preprocess_reasoning_advantages_inputs()`` in ``rlinf/algorithms/utils.py``.
-- Multi-turn dynamic estimators registered with ``dynamic=True`` operate directly on ``TokenRows`` and bypass that dense preprocessor.
+- ``@register_advantage("centered_reward")`` stores the function and its ``AdvantageSpec`` metadata under its lowercase name. Pass ``requires_group_baseline=True`` when the estimator needs ``algorithm.group_size > 1``.
+- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` dispatches to the registered function. Embodied tasks call any registered ``adv_type`` directly.
+- Single-turn reasoning tasks pass 1D ``rewards`` (shape [bsz]), ``loss_mask`` (shape [seq_len, bsz]), ``group_size``, and ``algorithm_cfg`` to custom registered estimators by default, with no actor wrapper required.
+- Multi-turn dynamic estimators registered with ``dynamic=True`` operate directly on ``TokenRows`` instead of dense tensors.
 
 Select it in YAML or on the command line:
 

@@ -6519,6 +6519,106 @@ def test_validate_searchr1_ppo_accepts_custom_critic_dynamic_advantage(monkeypat
         ADV_SPECS.pop("test_custom_critic_dynamic", None)
 
 
+def test_custom_single_turn_reasoning_advantage_and_struct_cfg_validation(monkeypatch):
+    from types import SimpleNamespace
+
+    import rlinf.config as cfg_mod
+    from rlinf.algorithms.registry import (
+        ADV_REGISTRY,
+        ADV_SPECS,
+        calculate_adv_and_returns,
+        register_advantage,
+    )
+
+    captured = {}
+
+    @register_advantage("test_custom_rloo_like", requires_group_baseline=True)
+    def _custom_rloo(
+        rewards: torch.Tensor,
+        loss_mask: torch.Tensor,
+        group_size: int,
+        algorithm_cfg: dict,
+        **kwargs,
+    ):
+        captured["rewards_shape"] = tuple(rewards.shape)
+        captured["mask_shape"] = tuple(loss_mask.shape)
+        captured["rloo_scale"] = algorithm_cfg["rloo_scale"]
+        grouped = rewards.reshape(-1, group_size)
+        baseline = (grouped.sum(dim=-1, keepdim=True) - grouped) / (group_size - 1)
+        scores = ((grouped - baseline) * algorithm_cfg["rloo_scale"]).reshape(-1)
+        advantages = scores.unsqueeze(0).expand_as(loss_mask) * loss_mask.to(
+            rewards.dtype
+        )
+        return advantages, None
+
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cfg_mod,
+        "HybridComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
+    monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
+    monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
+
+    def _make_reasoning_cfg(group_size: int):
+        return OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "reasoning",
+                    "seq_length": 64,
+                    "logger": {"log_path": "/tmp/rlinf-test", "experiment_name": "exp"},
+                },
+                "cluster": {"num_nodes": 1, "component_placement": {}},
+                "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+                "rollout": {"return_logprobs": True},
+                "actor": {"training_backend": "fsdp"},
+                "algorithm": {
+                    "adv_type": "test_custom_rloo_like",
+                    "group_size": group_size,
+                    "recompute_logprobs": False,
+                    "rloo_scale": 2.0,
+                },
+            }
+        )
+
+    try:
+        validated = cfg_mod.validate_cfg(_make_reasoning_cfg(group_size=2))
+        assert OmegaConf.is_struct(validated)
+        assert validated.algorithm.rloo_scale == 2.0
+
+        with pytest.raises(AssertionError, match="group_size > 1"):
+            cfg_mod.validate_cfg(_make_reasoning_cfg(group_size=1))
+
+        rewards = torch.tensor([1.0, 3.0, 2.0, 6.0])
+        loss_mask = torch.tensor(
+            [
+                [True, True, False],
+                [True, False, False],
+                [True, True, True],
+                [False, True, True],
+            ]
+        )
+        advantages, returns = calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="test_custom_rloo_like",
+            rewards=rewards,
+            loss_mask=loss_mask,
+            group_size=2,
+            algorithm_cfg=validated.algorithm,
+        )
+        assert returns is None
+        assert captured["rewards_shape"] == (4,)
+        assert captured["mask_shape"] == (3, 4)
+        assert captured["rloo_scale"] == 2.0
+        expected_scores = torch.tensor([-4.0, 4.0, -8.0, 8.0])
+        torch.testing.assert_close(
+            advantages, expected_scores[:, None] * loss_mask.float()
+        )
+    finally:
+        ADV_REGISTRY.pop("test_custom_rloo_like", None)
+        ADV_SPECS.pop("test_custom_rloo_like", None)
+
+
 def test_dynamic_ppo_targets_survive_group_roundtrip():
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 

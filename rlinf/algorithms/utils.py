@@ -240,14 +240,15 @@ def preprocess_reasoning_advantages_inputs(
 
     assert rewards.ndim == 1, f"Unsupported reward shape {rewards.shape}"
 
-    if kwargs["adv_type"] == "gae":
+    adv_type = kwargs["adv_type"].lower()
+    if adv_type == "gae":
         expanded_rewards = torch.zeros(
             (seq_len, bsz), dtype=rewards.dtype, device=rewards.device
         )
         expanded_rewards[-1] = rewards  # only last token has reward
         kwargs.update({"rewards": expanded_rewards})
 
-    elif kwargs["adv_type"] == "grpo":
+    elif adv_type == "grpo":
         grouped_rewards = rewards.reshape(-1, kwargs["group_size"]).contiguous()
         kwargs.update(
             {
@@ -255,14 +256,12 @@ def preprocess_reasoning_advantages_inputs(
             }
         )
 
-    elif kwargs["adv_type"] == "reinpp":
+    elif adv_type == "reinpp":
         kwargs.update({"rewards": rewards.unsqueeze(0)})
 
-    elif kwargs["adv_type"] == "raw":
-        kwargs.update({"rewards": rewards})
-
     else:
-        assert False, f"Unsupported adv_type {kwargs['adv_type']}"
+        # "raw" and custom registered reasoning estimators receive 1D rewards [bsz].
+        kwargs.update({"rewards": rewards})
 
     if values is not None:  # [bsz, seq_len]
         assert values.ndim == 2, f"Unsupported values shape {values.shape}"

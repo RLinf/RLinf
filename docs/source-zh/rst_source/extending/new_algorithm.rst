@@ -54,9 +54,10 @@
 
 调用链路说明：
 
-- ``@register_advantage("centered_reward")`` 按小写名称注册函数及其 ``AdvantageSpec`` 元数据。
-- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` 调度到已注册的函数。具身任务直接分发到任意已注册的 ``adv_type``；单轮稠密推理任务会经过 ``rlinf/algorithms/utils.py`` 中的 ``preprocess_reasoning_advantages_inputs()`` 预处理。
-- 带 ``dynamic=True`` 注册的多轮动态算法直接处理 ``TokenRows``，跳过稠密预处理。
+- ``@register_advantage("centered_reward")`` 按小写名称注册函数及其 ``AdvantageSpec`` 元数据；需要组内基线时可传入 ``requires_group_baseline=True``，在配置校验阶段检查 ``algorithm.group_size > 1``。
+- ``calculate_adv_and_returns(adv_type="centered_reward", task_type=..., ...)`` 调度到已注册的函数，具身任务直接分发到任意已注册的 ``adv_type``。
+- 单轮推理任务默认向自定义函数传入一维 ``rewards``\ （形状 [bsz]）、``loss_mask``\ （形状 [seq_len, bsz]）、``group_size`` 和 ``algorithm_cfg``，无需自定义 actor 封装。
+- 带 ``dynamic=True`` 注册的多轮动态算法直接处理变长 ``TokenRows``。
 
 在 YAML 或命令行中启用：
 

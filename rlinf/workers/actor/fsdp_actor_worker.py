@@ -1008,6 +1008,7 @@ class FSDPActor(FSDPModelManager, Worker):
                     use_reinpp_baseline=self.cfg.algorithm.get(
                         "use_reinpp_baseline", False
                     ),
+                    algorithm_cfg=self.cfg.algorithm,
                 )
                 batch["advantages"] = advantages
         return batch
