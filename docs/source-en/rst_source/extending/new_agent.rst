@@ -307,6 +307,47 @@ Call Flow
 
 4. **Hand-off:** After ``post_process()``, the completed group is packed and written to the output channel for Reward and Actor workers.
 
+.. _passing-image-inputs:
+
+Pass Image Inputs (Optional)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In multi-turn visual agent RL, preprocessing images separately during SGLang rollout and Megatron-Bridge training can introduce pixel or image-placeholder token drift and destabilize updates. Having ``AgentLoopWorker`` preprocess images once and expand image-placeholder tokens upfront keeps rollout and training aligned while avoiding redundant re-encoding of earlier images (requires SGLang rollout with Megatron-Bridge; not supported with FSDP or Session Server).
+
+.. dropdown:: Enable multimodal alignment in MultiAgentLoopWorker
+
+   Enable ``rollout.sglang.align_multimodal_inputs: True`` and ``agentloop.is_dynamic_rollout_batch: True`` in your YAML config, then manage text and PNG/JPEG images with ``self.create_multimodal_turn_state(prompt_ids)`` inside ``run_one_query()``:
+
+   .. code-block:: python
+
+      from rlinf.workers.agent.agent_loop import (
+          MultiAgentLoopOutput,
+          MultiAgentLoopWorker,
+      )
+
+
+      class VisionAgentLoopWorker(MultiAgentLoopWorker):
+          async def run_one_query(
+              self, prompt_ids: list[int], **kwargs
+          ) -> MultiAgentLoopOutput:
+              state = self.create_multimodal_turn_state(prompt_ids)
+              rows = []
+              state.append_image(image_bytes)      # inserts image-placeholder tokens and caches pixels
+              state.append_text(user_text)         # or state.append_tokens(token_ids)
+              result = await self.generate(
+                  state.prompt_ids,
+                  sampling_params=sampling_params,
+                  **state.generate_kwargs(),
+              )
+              rows.append(state.record_turn(result))  # appends response tokens to state.prompt_ids
+              return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+   .. warning::
+
+      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params``.
+
+   To verify rollout-training image alignment against a local checkpoint before a full run, execute ``bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=<local_vlm_checkpoint>``.
+
 4. Configure and Launch
 -----------------------
 
@@ -361,43 +402,6 @@ Launch both worker groups in your entry script and pass them to ``AgentRunner`` 
    runner.run()
 
 If the parser lives outside RLinf, export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` before launching so every Ray worker registers it automatically (see :ref:`out-of-tree-extensions`).
-
-.. _passing-image-inputs:
-
-Pass Image Inputs
------------------
-
-In multi-turn visual agent RL training, preprocessing images separately during SGLang inference and Megatron training can introduce pixel or placeholder-token drift, leading to unstable updates. Preprocessing images and expanding placeholders once inside the agent loop lets inference and training share identical visual inputs and token boundaries while avoiding redundant re-encoding of earlier images across turns.
-
-Enable ``rollout.sglang.align_multimodal_inputs: True`` and ``agentloop.is_dynamic_rollout_batch: True`` in your config, then subclass ``MultiAgentLoopWorker`` and use ``self.create_multimodal_turn_state(prompt_ids)`` inside the query loop to manage text and PNG/JPEG bytes:
-
-.. code-block:: python
-
-   from rlinf.workers.agent.agent_loop import (
-       MultiAgentLoopOutput,
-       MultiAgentLoopWorker,
-   )
-
-
-   class VisionAgentLoopWorker(MultiAgentLoopWorker):
-       async def run_one_query(
-           self, prompt_ids: list[int], **kwargs
-       ) -> MultiAgentLoopOutput:
-           state = self.create_multimodal_turn_state(prompt_ids)
-           rows = []
-           state.append_image(image_bytes)      # inserts vision placeholders and caches pixels
-           state.append_text(user_text)         # or state.append_tokens(token_ids)
-           result = await self.generate(
-               state.prompt_ids,
-               sampling_params=sampling_params,
-               **state.generate_kwargs(),
-           )
-           rows.append(state.record_turn(result))  # appends response tokens to state.prompt_ids
-           return MultiAgentLoopOutput(single_turn_outputs=rows)
-
-.. warning::
-
-   Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params``.
 
 Next Steps
 ----------

@@ -158,39 +158,44 @@ else:
         models = _QWEN_MODELS
         gpu_image_decode = False
 
-        def _ensure_item_cache(self):
-            lock = getattr(self, "_aligned_item_lock", None)
-            if lock is None:
-                lock = threading.Lock()
-                self._aligned_item_lock = lock
-                self._aligned_item_cache: OrderedDict[bytes, object] = OrderedDict()
-                self._aligned_template_output = None
-                self._aligned_item_cache_max_items = (
-                    _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
-                )
-            return (
-                lock,
-                self._aligned_item_cache,
-                self._aligned_item_cache_max_items,
-            )
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._init_aligned_state()
+
+        def _init_aligned_state(self) -> None:
+            self._aligned_item_lock = threading.Lock()
+            self._aligned_preprocess_lock = threading.RLock()
+            self._aligned_item_cache: OrderedDict[bytes, object] = OrderedDict()
+            self._aligned_template_output = None
+            self._aligned_item_cache_max_items = _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS
 
         def process_mm_data(
             self, input_text, images=None, videos=None, audios=None, **kwargs
         ):
             if not (_ALIGNED_CPU_PREPROCESS.get() and images):
-                return super().process_mm_data(
-                    input_text, images=images, videos=videos, audios=audios, **kwargs
-                )
+                with self._aligned_preprocess_lock:
+                    return super().process_mm_data(
+                        input_text,
+                        images=images,
+                        videos=videos,
+                        audios=audios,
+                        **kwargs,
+                    )
             # BaseMultimodalProcessor.process_mm_data injects device="cuda" when
             # disable_fast_image_processor is False; keep span-aligned requests on CPU.
-            saved = self.server_args.disable_fast_image_processor
-            self.server_args.disable_fast_image_processor = True
-            try:
-                return super().process_mm_data(
-                    input_text, images=images, videos=videos, audios=audios, **kwargs
-                )
-            finally:
-                self.server_args.disable_fast_image_processor = saved
+            with self._aligned_preprocess_lock:
+                saved = self.server_args.disable_fast_image_processor
+                self.server_args.disable_fast_image_processor = True
+                try:
+                    return super().process_mm_data(
+                        input_text,
+                        images=images,
+                        videos=videos,
+                        audios=audios,
+                        **kwargs,
+                    )
+                finally:
+                    self.server_args.disable_fast_image_processor = saved
 
         async def process_mm_data_async(
             self, image_data, input_text, request_obj, **kwargs
@@ -223,7 +228,9 @@ else:
                 self.IM_TOKEN_ID,
                 self.vision_end_token_id,
             ]
-            lock, item_cache, max_items = self._ensure_item_cache()
+            lock = self._aligned_item_lock
+            item_cache = self._aligned_item_cache
+            max_items = self._aligned_item_cache_max_items
             can_cache_all = (
                 bool(image_data)
                 and not kwargs
