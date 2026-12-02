@@ -194,7 +194,7 @@
 可视化与结果
 ------------
 
-两步验证完成后，日志会显示训练到达第 2 步，并记录 ``env/success_once``\ 、``actor/policy_loss`` 和 ``actor/grad_norm``\ 。
+两步验证完成后，日志会显示训练到达第 2 步，并记录 ``env/success_once``\ 、``train/actor/policy_loss`` 和 ``train/actor/grad_norm``\ 。
 
 在 ``logs/<timestamp>-activevln_r2r_grpo_embodiinfer`` 下查看 ``run_embodiment.log`` 中的控制台输出，或查看 ``tensorboard/`` 中的训练曲线。启动 TensorBoard 查看指标：
 

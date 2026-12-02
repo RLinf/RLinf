@@ -217,7 +217,7 @@ Visualization and Results
 -------------------------
 
 The two-step run prints progress through step 2 and records ``env/success_once``,
-``actor/policy_loss``, and ``actor/grad_norm``.
+``train/actor/policy_loss``, and ``train/actor/grad_norm``.
 
 Under
 ``logs/<timestamp>-activevln_r2r_grpo_embodiinfer``, open ``run_embodiment.log``
