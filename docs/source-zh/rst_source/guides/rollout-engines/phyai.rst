@@ -113,7 +113,7 @@ PPO 以产生数据的 policy 为基准衡量每次更新。如果这个基准�
 环境与硬件要求
 ~~~~~~~~~~~~~~
 
-需要至少一张 NVIDIA GPU，直接使用 :ref:`phyai-installation-zh` 中安装好的虚拟环境即可（已包含模型服务和 Gateway）。
+需要至少一张 NVIDIA GPU，按 :ref:`安装 <phyai-installation-zh>` 一节配好虚拟环境即可（已包含模型服务和 Gateway）。
 
 默认配置会使用当前机器上的全部 GPU，并在第一张 GPU 上启动一组模型服务和 Gateway。如果想为推理服务单独指定一张或多张 GPU，可在 ``cluster.component_placement`` 中配置 ``phyai_server``：每张指定 GPU 启动一组服务，由各 rollout worker 轮询调用。语法见 :doc:`Placement <../../concepts/placement>`。
 
