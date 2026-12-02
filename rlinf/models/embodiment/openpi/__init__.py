@@ -548,10 +548,14 @@ def _install_env_ios(model, cfg) -> None:
 def _install_transforms(model, cfg, config_name: str):
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
         build_openpi_transforms,
+        extract_openpi_model_overrides,
     )
 
     input_transforms, output_transforms = build_openpi_transforms(
-        cfg.model_path, config_name, data_kwargs=_resolve_data_kwargs(cfg)
+        cfg.model_path,
+        config_name,
+        data_kwargs=_resolve_data_kwargs(cfg),
+        model_overrides=extract_openpi_model_overrides(getattr(cfg, "openpi", None)),
     )
     model.setup_transforms(input_transforms, output_transforms)
     return model
