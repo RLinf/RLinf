@@ -3392,6 +3392,69 @@ def test_streaming_keeps_aborted_and_unfinished_takes_but_not_discards(tmp_path)
     assert takes == [(2, False), (2, True), (2, False)]
 
 
+def test_flush_episode_converts_lerobot_off_main_thread(tmp_path):
+    """Non-streaming LeRobot flush hands conversion to the writer thread."""
+    import threading
+
+    env = _OperatorTakes(["start", "rec", "end"])
+    collector = CollectEpisode(
+        env,
+        str(tmp_path),
+        export_format="lerobot_dataset",
+        streaming=False,
+        only_success=False,
+        fps=10,
+    )
+    main_tid = threading.get_ident()
+    convert_tids: list[int] = []
+    written: list[int] = []
+    orig_convert = collector._buffer_to_lerobot_ep
+
+    def tracked_convert(buf, env_idx, is_success):
+        convert_tids.append(threading.get_ident())
+        return orig_convert(buf, env_idx, is_success)
+
+    collector._buffer_to_lerobot_ep = tracked_convert
+    collector._write_lerobot_episode = lambda ep_data: written.append(len(ep_data))
+
+    try:
+        collector.reset()
+        for _ in range(3):
+            collector.step(np.zeros((1, 2)))
+        collector._wait_futures()
+    finally:
+        collector.close()
+
+    assert len(convert_tids) == 1
+    assert convert_tids[0] != main_tid
+    assert written == [2]
+
+
+def test_finalize_lerobot_skips_already_finalized_writer(tmp_path):
+    """Closing after finalize_interval already finalized must not double-finalize."""
+    pytest.importorskip("lerobot")
+
+    env = _OperatorTakes(["start", "rec", "end"])
+    collector = CollectEpisode(
+        env,
+        str(tmp_path),
+        export_format="lerobot_dataset",
+        streaming=False,
+        only_success=False,
+        finalize_interval=1,
+        fps=10,
+    )
+    collector.reset()
+    for _ in range(3):
+        collector.step(np.zeros((1, 2)))
+    # First episode hits finalize_interval=1 and calls writer.finalize(), setting
+    # writer.dataset = None; close() must exit cleanly without RuntimeError.
+    collector.close()
+
+    shard_info = tmp_path / "lerobot_dataset" / "rank_0" / "id_0" / "meta" / "info.json"
+    assert shard_info.is_file()
+
+
 def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
     """Trajectory requests remain lossless across split/compress/merge routing."""
     monkeypatch.setattr(

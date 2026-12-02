@@ -634,9 +634,12 @@ class CollectEpisode(gym.Wrapper):
             return
 
         if self.export_format == "lerobot_dataset":
-            ep_data = self._buffer_to_lerobot_ep(buf, env_idx, is_success)
-            if ep_data is not None:
-                self._submit(self._write_lerobot_episode, ep_data)
+            # Detach the completed buffer so frame conversion and disk I/O run
+            # off the main step/reset thread without racing with the next episode.
+            self._buffers[env_idx] = self._new_buffer()
+            self._submit(
+                self._convert_and_write_lerobot_episode, buf, env_idx, is_success
+            )
         else:
             episode_data = self._copy(
                 {
@@ -1049,6 +1052,13 @@ class CollectEpisode(gym.Wrapper):
             and frame[k].ndim == 3
         }
 
+    def _convert_and_write_lerobot_episode(
+        self, buf: dict, env_idx: int, is_success: bool
+    ) -> None:
+        ep_data = self._buffer_to_lerobot_ep(buf, env_idx, is_success)
+        if ep_data is not None:
+            self._write_lerobot_episode(ep_data)
+
     def _write_lerobot_episode(self, ep_data: dict) -> None:
         with self._lerobot_lock:
             writer = self._ensure_lerobot_writer(ep_data[0])
@@ -1082,7 +1092,7 @@ class CollectEpisode(gym.Wrapper):
         except BaseException as error:
             if primary_error is None:
                 primary_error = error
-        if writer is not None:
+        if writer is not None and getattr(writer, "dataset", None) is not None:
             try:
                 writer.finalize()
             except BaseException as error:
