@@ -25,8 +25,10 @@ from rlinf.scheduler import Cluster
 from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
-from rlinf.workers.rollout.sglang import launch_embodied_sglang_router
-from rlinf.workers.rollout.utils import get_rollout_backend_worker
+from rlinf.workers.rollout.utils import (
+    get_rollout_backend_worker,
+    launch_embodied_session_server,
+)
 
 mp.set_start_method("spawn", force=True)
 
@@ -44,8 +46,6 @@ def main(cfg) -> None:
         cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path
     )
     component_placement = EmbodiedComponentPlacement(cfg, cluster)
-
-    rollout_worker_cls = get_rollout_backend_worker(cfg)
 
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
@@ -146,10 +146,14 @@ def main(cfg) -> None:
 
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
+    rollout_worker_cls = get_rollout_backend_worker(cfg)
     rollout_group = rollout_worker_cls.create_group(cfg).launch(
         cluster,
         name=cfg.rollout.group_name,
         placement_strategy=rollout_placement,
+    )
+    session_server, session_router = launch_embodied_session_server(
+        cfg, cluster, rollout_placement
     )
 
     # Create env worker group
@@ -206,16 +210,13 @@ def main(cfg) -> None:
         rollout=rollout_group,
         env=env_group,
         reward=reward_group,
+        session_server=session_server,
+        session_router=session_router,
     )
 
     runner.init_workers()
-    rollout_router_group = launch_embodied_sglang_router(cfg, cluster, rollout_group)
     runner.run()
 
-    if rollout_router_group is not None:
-        rollout_router_group.stop().wait()
-    if cfg.rollout.get("rollout_backend") == "sglang":
-        rollout_group.stop().wait()
     if reward_group is not None:
         reward_group.stop().wait()
     if router_group is not None:

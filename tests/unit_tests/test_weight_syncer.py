@@ -3125,11 +3125,11 @@ def test_sglang_router_verify_routes_and_embodied_paths():
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from types import SimpleNamespace
 
+    from rlinf.workers.rollout.session_server.embodied_server_worker import (
+        EmbodiedSessionServerWorker,
+    )
     from rlinf.workers.rollout.sglang.launcher import attach_workers_to_router
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
-    from rlinf.workers.rollout.sglang.sglang_embodied_worker import (
-        SGLangEmbodiedWorker,
-    )
 
     registered_routes = {"/v1/actions/generations", "/rollout/generate"}
 
@@ -3157,7 +3157,7 @@ def test_sglang_router_verify_routes_and_embodied_paths():
         server.shutdown()
         server.server_close()
 
-    worker = SGLangEmbodiedWorker.__new__(SGLangEmbodiedWorker)
+    worker = EmbodiedSessionServerWorker.__new__(EmbodiedSessionServerWorker)
     worker.sglang_adapter = SimpleNamespace(
         action_path="/v1/actions/generations",
         rollout_path="/rollout/generate",

@@ -36,9 +36,16 @@ class EmbodiedEvalRunner:
         rollout: "MultiStepRolloutWorker",
         env: "EnvWorker",
         run_timer=None,
+        session_server=None,
+        session_router=None,
     ):
         self.cfg = cfg
         self.rollout = rollout
+        self.session_server = session_server
+        self.session_router = session_router
+        self._rollout_data_worker = (
+            self.session_server if self.session_server is not None else self.rollout
+        )
         self.env = env
 
         # Data channels
@@ -55,10 +62,29 @@ class EmbodiedEvalRunner:
 
     def init_workers(self):
         rollout_handle = self.rollout.init_worker()
+        session_handle = (
+            self.session_server.init_worker()
+            if self.session_server is not None
+            else None
+        )
         env_handle = self.env.init_worker()
 
         rollout_handle.wait()
+        if session_handle is not None:
+            session_handle.wait()
+        if self.session_server is not None:
+            from rlinf.workers.rollout.sglang.launcher import (
+                connect_embodied_session_server,
+            )
+
+            connect_embodied_session_server(
+                self.session_server, self.rollout, self.session_router
+            )
         env_handle.wait()
+        if self.session_server is not None:
+            self.env.set_rollout_group_name(
+                self.session_server.worker_group_name
+            ).wait()
 
     def evaluate(self):
         # Channel direction convention (names follow the receiver, not the sender):
@@ -68,7 +94,7 @@ class EmbodiedEvalRunner:
             input_channel=self.env_channel,
             rollout_channel=self.rollout_channel,
         )
-        rollout_handle: Handle = self.rollout.evaluate(
+        rollout_handle: Handle = self._rollout_data_worker.evaluate(
             input_channel=self.rollout_channel,
             output_channel=self.env_channel,
         )
@@ -92,16 +118,22 @@ class EmbodiedEvalRunner:
 
     def run(self):
         start_time = time.time()
-        eval_metrics = self.evaluate()
-        eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
-        self.logger.info(eval_metrics)
-        self.metric_logger.log(step=0, data=eval_metrics)
-        print_metrics_table(
-            step=0,
-            total_steps=1,
-            start_time=start_time,
-            metrics=eval_metrics,
-            log_path=self.metric_logger.log_path,
-        )
-
-        self.metric_logger.finish()
+        try:
+            eval_metrics = self.evaluate()
+            eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
+            self.logger.info(eval_metrics)
+            self.metric_logger.log(step=0, data=eval_metrics)
+            print_metrics_table(
+                step=0,
+                total_steps=1,
+                start_time=start_time,
+                metrics=eval_metrics,
+                log_path=self.metric_logger.log_path,
+            )
+        finally:
+            if self.session_router is not None:
+                self.session_router.stop().wait()
+            if self.session_server is not None:
+                self.session_server.stop().wait()
+                self.rollout.stop().wait()
+            self.metric_logger.finish()

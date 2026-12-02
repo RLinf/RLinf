@@ -23,8 +23,10 @@ from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
-from rlinf.workers.rollout.sglang import launch_embodied_sglang_router
-from rlinf.workers.rollout.utils import get_rollout_backend_worker
+from rlinf.workers.rollout.utils import (
+    get_rollout_backend_worker,
+    launch_embodied_session_server,
+)
 
 mp.set_start_method("spawn", force=True)
 
@@ -48,6 +50,9 @@ def main(cfg) -> None:
     rollout_group = rollout_worker_cls.create_group(cfg).launch(
         cluster, name=cfg.rollout.group_name, placement_strategy=rollout_placement
     )
+    session_server, session_router = launch_embodied_session_server(
+        cfg, cluster, rollout_placement
+    )
 
     # RTC rollout and environment workers share a separate request protocol.
     env_worker_cls = EnvWorker
@@ -65,16 +70,12 @@ def main(cfg) -> None:
         cfg=cfg,
         rollout=rollout_group,
         env=env_group,
+        session_server=session_server,
+        session_router=session_router,
     )
 
     runner.init_workers()
-    router_group = launch_embodied_sglang_router(cfg, cluster, rollout_group)
     runner.run()
-
-    if router_group is not None:
-        router_group.stop().wait()
-    if cfg.rollout.get("rollout_backend") == "sglang":
-        rollout_group.stop().wait()
 
 
 if __name__ == "__main__":

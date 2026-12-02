@@ -54,7 +54,11 @@ from rlinf.data.datasets.dreamzero.data_transforms import (
 )
 from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
 
-_RLINF_POLICY_CONTEXT_KEYS = ("_rlinf_stage_id", "_rlinf_reset")
+_RLINF_POLICY_CONTEXT_KEYS = (
+    "_rlinf_stage_id",
+    "_rlinf_reset",
+    "_rlinf_session_shard",
+)
 
 
 class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
@@ -319,8 +323,9 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
 
         batch_size = self._infer_batch_size(observation)
         stage_id = self._stage_id(context)
+        shard_id = context.get("_rlinf_session_shard", self.rank)
         session_ids = [
-            f"rlinf-eval-r{self.rank}-stage{stage_id}-slot{i}"
+            f"rlinf-eval-r{self.rank}-s{shard_id}-stage{stage_id}-slot{i}"
             for i in range(batch_size)
         ]
         reset = bool(context.get("_rlinf_reset", False))

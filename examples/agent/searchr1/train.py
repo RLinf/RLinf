@@ -97,8 +97,8 @@ def main(cfg) -> None:
         # Imported here: the session server worker imports fastapi, uvicorn
         # and SGLang at module level, which a run without the session server
         # may not have installed.
-        from rlinf.workers.rollout.session_server.server_worker import (
-            SessionServerWorker,
+        from rlinf.workers.rollout.session_server.agentic_server_worker import (
+            AgenticSessionServerWorker,
         )
         from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
 
@@ -109,7 +109,7 @@ def main(cfg) -> None:
         )
         num_servers = cfg.session_server.num_servers
         session_servers = [
-            SessionServerWorker.create_group(cfg, server_index).launch(
+            AgenticSessionServerWorker.create_group(cfg, server_index).launch(
                 cluster,
                 name=(
                     cfg.session_server.group_name

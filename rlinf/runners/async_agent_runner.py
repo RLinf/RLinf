@@ -41,7 +41,9 @@ if typing.TYPE_CHECKING:
     # Type checking only: the session server worker imports fastapi,
     # uvicorn and SGLang at module level, which a run without the session
     # server (on vLLM, for example) may not have installed.
-    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
+    from rlinf.workers.rollout.session_server.agentic_server_worker import (
+        AgenticSessionServerWorker,
+    )
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
@@ -81,7 +83,7 @@ class AsyncAgentRunner(AgentRunner):
         rollout_buffer: RolloutBufferWorker,
         tool_workers: dict[ToolWorker, ToolWorkerInfo] = {},
         solid_rollouts: dict[str, Union["SGLangWorker", "VLLMWorker"]] = {},
-        session_servers: Optional[list["SessionServerWorker"]] = None,
+        session_servers: Optional[list["AgenticSessionServerWorker"]] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
     ):
         assert placement.is_disaggregated, (

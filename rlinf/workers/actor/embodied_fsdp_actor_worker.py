@@ -94,6 +94,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
         self._env_group_name = cfg.env.group_name
+        self.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
         self._rollout_group_name = cfg.rollout.group_name
         self._component_placement = EmbodiedComponentPlacement(cfg, Cluster())
 
@@ -111,7 +112,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self._build_sft_data_loader()
 
         # create weight syncer
-        self.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
         weight_syncer_cfg = OmegaConf.select(cfg, "weight_syncer")
         if self.rollout_backend in ("huggingface", "phyai"):
             self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)

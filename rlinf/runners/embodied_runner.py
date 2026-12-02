@@ -72,10 +72,21 @@ class EmbodiedRunner:
         env: Union["EnvWorker", "AsyncEnvWorker"],
         reward: Union["EmbodiedRewardWorker"] = None,
         critic=None,
+        session_server=None,
+        session_router=None,
     ):
         self.cfg = cfg
         self.actor = actor
         self.rollout = rollout
+        self.session_server = session_server
+        self.session_router = session_router
+        self._rollout_data_worker = (
+            self.session_server if self.session_server is not None else self.rollout
+        )
+        self._session_rollout_offload = self.session_server is not None and bool(
+            self.cfg.rollout.get("enable_offload", False)
+        )
+        self._session_stopped = False
         self.env = env
         self.critic = critic
         self.reward = reward
@@ -111,7 +122,7 @@ class EmbodiedRunner:
                 collector=select_trajectory_collector(self.cfg),
                 dispatcher=select_trajectory_dispatcher(self.cfg),
                 cfg=self.cfg,
-                producers=[self.rollout],
+                producers=[self._rollout_data_worker],
                 consumers=[self.actor],
             )
         if self.reward is not None:
@@ -182,13 +193,32 @@ class EmbodiedRunner:
     def init_workers(self):
         # create worker in order to decrease the maximum memory usage
         rollout_handle = self.rollout.init_worker()
+        session_handle = (
+            self.session_server.init_worker()
+            if self.session_server is not None
+            else None
+        )
         env_handle = self.env.init_worker()
 
         if self.reward is not None:
             self.reward.init_worker().wait()
 
         rollout_handle.wait()
+        if session_handle is not None:
+            session_handle.wait()
+        if self.session_server is not None:
+            from rlinf.workers.rollout.sglang.launcher import (
+                connect_embodied_session_server,
+            )
+
+            connect_embodied_session_server(
+                self.session_server, self.rollout, self.session_router
+            )
         env_handle.wait()
+        if self.session_server is not None:
+            self.env.set_rollout_group_name(
+                self.session_server.worker_group_name
+            ).wait()
         self.actor.init_worker().wait()
 
         resume_dir = self.cfg.runner.get("resume_dir", None)
@@ -207,19 +237,31 @@ class EmbodiedRunner:
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
         actor_handle: Handle = self.actor.sync_model_to_rollout()
         actor_handle.wait()
-        rollout_handle.wait()
+        versions = rollout_handle.wait()
+        if self.session_server is not None:
+            self.session_server.set_loaded_versions(
+                {idx: int(version) for idx, version in enumerate(versions)}
+            ).wait()
 
     def evaluate(self):
-        env_handle: Handle = self.env.evaluate(
-            input_channel=self.env_channel,
-            rollout_channel=self.rollout_channel,
-        )
-        rollout_handle: Handle = self.rollout.evaluate(
-            input_channel=self.rollout_channel,
-            output_channel=self.env_channel,
-        )
-        env_results = env_handle.wait()
-        rollout_handle.wait()
+        if self._session_rollout_offload:
+            self.rollout.reload_model().wait()
+        try:
+            env_handle: Handle = self.env.evaluate(
+                input_channel=self.env_channel,
+                rollout_channel=self.rollout_channel,
+            )
+            rollout_handle: Handle = self._rollout_data_worker.evaluate(
+                input_channel=self.rollout_channel,
+                output_channel=self.env_channel,
+            )
+            env_results = env_handle.wait()
+            rollout_handle.wait()
+        finally:
+            if self._session_rollout_offload and not self.cfg.runner.get(
+                "only_eval", False
+            ):
+                self.rollout.offload_model().wait()
         eval_metrics_list = [results for results in env_results if results is not None]
         eval_metrics = compute_evaluate_metrics(eval_metrics_list)
         return eval_metrics
@@ -404,6 +446,11 @@ class EmbodiedRunner:
             f"rollout/{k}": v
             for k, v in self._aggregate_numeric_metrics(actor_rollout_metrics).items()
         }
+        if self.session_server is not None:
+            session_metrics_list = self.session_server.get_metrics().wait()
+            rollout_metrics.update(
+                self._aggregate_numeric_metrics(session_metrics_list)
+            )
         training_metrics = {
             f"train/{k}": v
             for k, v in self._aggregate_numeric_metrics(actor_training_metrics).items()
@@ -435,7 +482,7 @@ class EmbodiedRunner:
             metrics_list=rollout_time_metrics_per_rank,
             step=step,
             prefix="time/rollout",
-            worker_group_name=self.rollout.worker_group_name,
+            worker_group_name=self._rollout_data_worker.worker_group_name,
         )
         self._log_ranked_metrics(
             metrics_list=env_time_metrics_per_rank,
@@ -468,6 +515,12 @@ class EmbodiedRunner:
         )
 
     def _finish_run(self) -> None:
+        if self.session_server is not None and not self._session_stopped:
+            self._session_stopped = True
+            if self.session_router is not None:
+                self.session_router.stop().wait()
+            self.session_server.stop().wait()
+            self.rollout.stop().wait()
         self.metric_logger.finish()
 
         self.log_queue.put(None)
@@ -484,12 +537,16 @@ class EmbodiedRunner:
         self.logger.info(f"Opening profiling window at step {step_idx}")
         self.actor.start_profile(step_idx).wait()
         self.rollout.start_profile(step_idx).wait()
+        if self.session_server is not None:
+            self.session_server.start_profile(step_idx).wait()
         self.env.start_profile(step_idx).wait()
 
     def _close_profiling_window(self, step_idx: int) -> None:
         """Dispatch ``stop_profile`` to all compute worker groups."""
         self.actor.stop_profile().wait()
         self.rollout.stop_profile().wait()
+        if self.session_server is not None:
+            self.session_server.stop_profile().wait()
         self.env.stop_profile().wait()
         self.logger.info(f"Closed profiling window at step {step_idx}")
 
@@ -499,10 +556,16 @@ class EmbodiedRunner:
 
         start_step = self.global_step
         start_time = time.time()
+        try:
+            self._run_steps(start_step, start_time)
+        finally:
+            self._finish_run()
+
+    def _run_steps(self, start_step: int, start_time: float) -> None:
         for _step in range(start_step, self.max_steps):
             # set global step
             self.actor.set_global_step(self.global_step).wait()
-            self.rollout.set_global_step(self.global_step).wait()
+            self._rollout_data_worker.set_global_step(self.global_step).wait()
             self.env.set_global_step(self.global_step).wait()
 
             profiled_step = (
@@ -518,28 +581,34 @@ class EmbodiedRunner:
                     if _step == start_step or _step % self.weight_sync_interval == 0:
                         self.update_rollout_weights()
                 with self.timer("generate_rollouts"):
-                    env_handle: Handle = self.env.interact(
-                        input_channel=self.env_channel,
-                        rollout_channel=self.rollout_channel,
-                        reward_channel=self.reward_channel,
-                    )
-                    rollout_handle: Handle = self.rollout.generate(
-                        input_channel=self.rollout_channel,
-                        output_channel=self.env_channel,
-                        actor_channel=self.actor_channel,
-                    )
-                    reward_handle = None
-                    if self.reward is not None:
-                        reward_handle: Handle = self.reward.compute_rewards(
-                            input_channel=self.reward_channel,
-                            output_channel=self.env_channel,
+                    if self._session_rollout_offload:
+                        self.rollout.reload_model().wait()
+                    try:
+                        env_handle: Handle = self.env.interact(
+                            input_channel=self.env_channel,
+                            rollout_channel=self.rollout_channel,
+                            reward_channel=self.reward_channel,
                         )
-                    self.actor.recv_rollout_trajectories(
-                        input_channel=self.actor_channel
-                    ).wait()
-                    rollout_handle.wait()
-                    if self.reward is not None:
-                        reward_handle.wait()
+                        rollout_handle: Handle = self._rollout_data_worker.generate(
+                            input_channel=self.rollout_channel,
+                            output_channel=self.env_channel,
+                            actor_channel=self.actor_channel,
+                        )
+                        reward_handle = None
+                        if self.reward is not None:
+                            reward_handle: Handle = self.reward.compute_rewards(
+                                input_channel=self.reward_channel,
+                                output_channel=self.env_channel,
+                            )
+                        self.actor.recv_rollout_trajectories(
+                            input_channel=self.actor_channel
+                        ).wait()
+                        rollout_handle.wait()
+                        if self.reward is not None:
+                            reward_handle.wait()
+                    finally:
+                        if self._session_rollout_offload:
+                            self.rollout.offload_model().wait()
 
                 # compute advantages and returns.
                 with self.timer("cal_adv_and_returns"):
@@ -579,15 +648,19 @@ class EmbodiedRunner:
                 eval_metrics=eval_metrics,
             )
 
-        self._finish_run()
-
     def run_pipeline(self):
         start_step = self.global_step
         start_time = time.time()
+        try:
+            self._run_pipeline_steps(start_step, start_time)
+        finally:
+            self._finish_run()
+
+    def _run_pipeline_steps(self, start_step: int, start_time: float) -> None:
         for _step in range(start_step, self.max_steps):
             # set global step
             self.actor.set_global_step(self.global_step).wait()
-            self.rollout.set_global_step(self.global_step).wait()
+            self._rollout_data_worker.set_global_step(self.global_step).wait()
             self.env.set_global_step(self.global_step).wait()
 
             profiled_step = (
@@ -602,30 +675,36 @@ class EmbodiedRunner:
                 with self.timer("sync_weights"):
                     if _step == start_step or _step % self.weight_sync_interval == 0:
                         self.update_rollout_weights()
-                env_handle: Handle = self.env.interact(
-                    input_channel=self.env_channel,
-                    rollout_channel=self.rollout_channel,
-                    reward_channel=self.reward_channel,
-                )
-                rollout_handle: Handle = self.rollout.generate(
-                    input_channel=self.rollout_channel,
-                    output_channel=self.env_channel,
-                    actor_channel=self.actor_channel,
-                )
-                reward_handle = None
-                if self.reward is not None:
-                    reward_handle: Handle = self.reward.compute_rewards(
-                        input_channel=self.reward_channel,
-                        output_channel=self.env_channel,
+                if self._session_rollout_offload:
+                    self.rollout.reload_model().wait()
+                try:
+                    env_handle: Handle = self.env.interact(
+                        input_channel=self.env_channel,
+                        rollout_channel=self.rollout_channel,
+                        reward_channel=self.reward_channel,
                     )
-                # actor training.
-                actor_training_handle: Handle = self.actor.run_training(
-                    input_channel=self.actor_channel
-                )
-                with self.timer("generate_rollouts"):
-                    rollout_handle.wait()
+                    rollout_handle: Handle = self._rollout_data_worker.generate(
+                        input_channel=self.rollout_channel,
+                        output_channel=self.env_channel,
+                        actor_channel=self.actor_channel,
+                    )
+                    reward_handle = None
                     if self.reward is not None:
-                        reward_handle.wait()
+                        reward_handle: Handle = self.reward.compute_rewards(
+                            input_channel=self.reward_channel,
+                            output_channel=self.env_channel,
+                        )
+                    # actor training.
+                    actor_training_handle: Handle = self.actor.run_training(
+                        input_channel=self.actor_channel
+                    )
+                    with self.timer("generate_rollouts"):
+                        rollout_handle.wait()
+                        if self.reward is not None:
+                            reward_handle.wait()
+                finally:
+                    if self._session_rollout_offload:
+                        self.rollout.offload_model().wait()
 
                 env_bootstrap_handle: Handle | None = None
                 if self.overlap_env_bootstrap and _step + 1 < self.max_steps:
@@ -658,8 +737,6 @@ class EmbodiedRunner:
                 actor_training_metrics=actor_training_metrics,
                 eval_metrics=eval_metrics,
             )
-
-        self._finish_run()
 
     def _save_checkpoint(self):
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")

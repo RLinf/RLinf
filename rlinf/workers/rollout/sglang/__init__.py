@@ -35,7 +35,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from rlinf.workers.rollout.sglang.launcher import (
         attach_workers_to_router,
         get_sglang_api_url,
-        launch_embodied_sglang_router,
         launch_sglang_api,
         launch_sglang_router_and_server,
     )
@@ -64,10 +63,6 @@ _LAZY_ATTRS = {
         "rlinf.workers.rollout.sglang.launcher",
         "get_sglang_api_url",
     ),
-    "launch_embodied_sglang_router": (
-        "rlinf.workers.rollout.sglang.launcher",
-        "launch_embodied_sglang_router",
-    ),
     "launch_sglang_api": (
         "rlinf.workers.rollout.sglang.launcher",
         "launch_sglang_api",
@@ -85,7 +80,6 @@ __all__ = [
     "attach_workers_to_router",
     "get_sglang_api_url",
     "io_struct",
-    "launch_embodied_sglang_router",
     "launch_sglang_api",
     "launch_sglang_router_and_server",
 ]

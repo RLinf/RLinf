@@ -410,6 +410,17 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
     )
 
 
+def launch_embodied_session_server(cfg: DictConfig, cluster, rollout_placement):
+    """Launch the embodied session server and optional router when required by the backend."""
+    if cfg.rollout.get("rollout_backend") != "sglang":
+        return None, None
+    from rlinf.workers.rollout.sglang.launcher import (
+        launch_sglang_embodied_session_server,
+    )
+
+    return launch_sglang_embodied_session_server(cfg, cluster, rollout_placement)
+
+
 class RunningStatusManager:
     def __init__(self):
         self._running_seq_group: dict[SeqGroupInfo, asyncio.Task] = {}
