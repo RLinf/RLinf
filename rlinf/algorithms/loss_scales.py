@@ -51,10 +51,13 @@ def group_scale(context: dict, batch: DynamicActorBatch) -> DynamicActorBatch:
 
     num_sequence = len(batch["idx_to_traj"])
     dp_world_size = context.get("data_parallel_world_size", 1)
-    # Convert the local dynamic-turn count back to the effective global batch
-    # normalization used by the actor update.
-    group_scale = num_sequence * dp_world_size / context["actor_global_batch_size"]
-    batch["advantages"] = [row * group_scale for row in batch["advantages"]]
+    group_scale = dp_world_size / context["actor_global_batch_size"]
+    if context.get("group_scale_in_loss", False):
+        batch["loss_scales"] = [row * group_scale for row in batch["loss_scales"]]
+    else:
+        batch["advantages"] = [
+            row * num_sequence * group_scale for row in batch["advantages"]
+        ]
     return batch
 
 
@@ -196,7 +199,11 @@ def restore_source_dp_normalization(
     device: torch.device | str,
 ) -> None:
     """Retain source-DP loss weights after group redistribution and folding."""
-    if "group_level" not in context["folding_scale"] or "extra:source_dp" not in batch:
+    if (
+        context.get("group_scale_in_loss", False)
+        or "group_level" not in context["folding_scale"]
+        or "extra:source_dp" not in batch
+    ):
         return
     sources = batch["extra:source_dp"].long()
     counts = torch.bincount(

@@ -303,7 +303,9 @@ class MAFSDPActor(FSDPActor):
         compute_ref_logprobs: bool,
     ):
         """Compute real-length probabilities and retain the balanced group order."""
-        assert not self.is_pipeline, "MAFSDPActor supports collocated inference."
+        assert not self.is_pipeline, (
+            "MAFSDPActor requires actor-side inference without a pipeline."
+        )
         batch, results = self.get_step_batch(input_channel)
         self._load_weight_and_optimizer()
         self.model.eval()
@@ -375,7 +377,7 @@ class MAFSDPActor(FSDPActor):
                 token_counts = loss_mask.sum(dim=-1, keepdim=True)
                 reduction_scale = token_counts.sum() / token_counts.clamp_min(1)
             else:
-                reduction_scale = loss_mask.shape[0]
+                reduction_scale = loss_mask.any(dim=-1).sum()
             loss_scales = loss_scales * reduction_scale * self.gradient_accumulation
         advantages = m_batch["advantages"] * loss_scales
         ref_logprobs = None
@@ -544,7 +546,12 @@ class MAFSDPActor(FSDPActor):
         training_metrics_list = []
         with self.worker_timer():
             for mini_batch in mini_batches:
-                if not mini_batch["input_ids"]:
+                valid_tokens = torch.tensor(
+                    sum(mask.sum().item() for mask in mini_batch["response_mask"]),
+                    device=self.torch_platform.current_device(),
+                )
+                torch.distributed.all_reduce(valid_tokens)
+                if valid_tokens.item() == 0:
                     continue
                 mean_metric_dict = self.training_step(batch=mini_batch)
                 training_metrics_list.append(mean_metric_dict)

@@ -124,6 +124,17 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
             bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp \
               rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
 
+         **Separate training and rollout GPUs:** use ``train_qwen2.5_fsdp_disaggregated`` for synchronous FSDP2 GRPO. The example assigns GPUs 0–1 to training and GPU 2 to rollout; adjust the allocation for your hardware.
+
+         .. code-block:: bash
+
+            bash examples/agent/searchr1/run_train.sh train_qwen2.5_fsdp_disaggregated \
+              rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
+
+         Set the rollout batch size to a positive multiple of the actor DP size. Keep logprob recomputation and DP load balancing enabled, and ``runner.async_mode: False``.
+
+         Training weights, optimizer states, and logprob inference stay on the actor GPUs. A previous revision ran Qwen2.5-1.5B on 3×A800 80 GB with controlled search. This revision still needs GPU regression testing; the curves below belong to the existing reference runs.
+
          **Export checkpoints to Hugging Face and evaluate** (uses ``examples/agent/searchr1/config/eval_qwen2.5.yaml``):
 
          .. code-block:: bash
