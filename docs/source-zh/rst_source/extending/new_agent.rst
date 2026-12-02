@@ -307,6 +307,47 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 4. **收尾并输出：** 调用 ``post_process()`` 完成收尾，整组汇总后写入输出通道，交给下游 Reward 与 Actor 更新参数。
 
+.. _passing-image-inputs:
+
+传入图像输入（可选）
+~~~~~~~~~~~~~~~~~~~~
+
+多轮视觉 Agent RL 中，如果 SGLang rollout 和 Megatron-Bridge 训练各自预处理图像，像素或图像占位 token 一旦不一致就会导致训练不稳定。由 ``AgentLoopWorker`` 统一完成图像预处理并展开图像占位 token，可以让推理和训练复用同一份特征与边界，并避免多轮交互中重复编码历史图像（目前仅支持 SGLang rollout 与 Megatron-Bridge 后端，不支持 FSDP 和 Session Server）。
+
+.. dropdown:: 在 MultiAgentLoopWorker 中开启多模态对齐与传图示例
+
+   在 YAML 配置中开启 ``rollout.sglang.align_multimodal_inputs: True`` 与 ``agentloop.is_dynamic_rollout_batch: True``，并在 ``run_one_query()`` 中使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本与 PNG/JPEG 图像数据：
+
+   .. code-block:: python
+
+      from rlinf.workers.agent.agent_loop import (
+          MultiAgentLoopOutput,
+          MultiAgentLoopWorker,
+      )
+
+
+      class VisionAgentLoopWorker(MultiAgentLoopWorker):
+          async def run_one_query(
+              self, prompt_ids: list[int], **kwargs
+          ) -> MultiAgentLoopOutput:
+              state = self.create_multimodal_turn_state(prompt_ids)
+              rows = []
+              state.append_image(image_bytes)      # 自动插入图像占位 token 并缓存预处理像素
+              state.append_text(user_text)         # 或使用 state.append_tokens(token_ids)
+              result = await self.generate(
+                  state.prompt_ids,
+                  sampling_params=sampling_params,
+                  **state.generate_kwargs(),
+              )
+              rows.append(state.record_turn(result))  # 将回复 token 追加到 state.prompt_ids 供下一轮使用
+              return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+   .. warning::
+
+      Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这些 token，并用 ``sampling_params`` 禁止模型生成它们。
+
+   正式训练前，可运行 ``bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=<local_vlm_checkpoint>`` 对本地模型检查点做快速训推对齐自检。
+
 4. 配置与启动
 -------------
 
@@ -361,43 +402,6 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
    runner.run()
 
 解析器位于外部仓库时，启动前导出 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` 即可在所有 Ray Worker 中自动注册（见 :ref:`out-of-tree-extensions`）。
-
-.. _passing-image-inputs:
-
-传入图像输入
-------------
-
-在多轮视觉 Agent RL 训练中，如果 SGLang 推理和 Megatron 训练各自处理图像，预处理结果或视觉占位 token 稍有差异，就会造成训推输入错位、引发训练不稳定。在 Agent loop 中统一完成图像预处理和占位符展开，可以让推理与训练复用同一份图像特征和 token 边界，并避免多轮交互中重复编码历史图像。
-
-在配置中开启 ``rollout.sglang.align_multimodal_inputs: True`` 与 ``agentloop.is_dynamic_rollout_batch: True``，继承 ``MultiAgentLoopWorker`` 并在查询循环中使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本与 PNG/JPEG 字节：
-
-.. code-block:: python
-
-   from rlinf.workers.agent.agent_loop import (
-       MultiAgentLoopOutput,
-       MultiAgentLoopWorker,
-   )
-
-
-   class VisionAgentLoopWorker(MultiAgentLoopWorker):
-       async def run_one_query(
-           self, prompt_ids: list[int], **kwargs
-       ) -> MultiAgentLoopOutput:
-           state = self.create_multimodal_turn_state(prompt_ids)
-           rows = []
-           state.append_image(image_bytes)      # 自动插入视觉占位 token 并缓存预处理像素
-           state.append_text(user_text)         # 或使用 state.append_tokens(token_ids)
-           result = await self.generate(
-               state.prompt_ids,
-               sampling_params=sampling_params,
-               **state.generate_kwargs(),
-           )
-           rows.append(state.record_turn(result))  # 将回复 token 追加到 state.prompt_ids 供下一轮使用
-           return MultiAgentLoopOutput(single_turn_outputs=rows)
-
-.. warning::
-
-   Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这些 token，并用 ``sampling_params`` 禁止模型生成它们。
 
 下一步
 ------

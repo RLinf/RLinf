@@ -364,6 +364,7 @@ def test_aligned_qwen_vl_processor_offline_and_cross_version_structs(monkeypatch
             return [999, len(input_ids), len(mm_items)]
 
     processor = AlignedQwenVLProcessor.__new__(AlignedQwenVLProcessor)
+    processor._init_aligned_state()
     (
         processor.vision_start_token_id,
         processor.IM_TOKEN_ID,

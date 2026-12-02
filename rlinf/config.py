@@ -3718,6 +3718,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
     _validate_lm_head_chunk_size(cfg)
+    validate_multimodal_learner_cfg(cfg)
     actor_hf_config = None
     actor_hf_path = None
     if OmegaConf.select(
@@ -3827,7 +3828,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
             cfg.critic = validate_fsdp_cfg(cfg.critic)
 
-    validate_multimodal_learner_cfg(cfg)
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)
 
