@@ -166,7 +166,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
          export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
          export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
 
-      Set the judge API credentials as in the offline CUDA tab, then run from the repository root. If you change the judge model, check that its prompt format is compatible.
+      Set the judge API credentials as in the “Offline Validation (GRPO + LLM Judge)” tab, then run from the repository root. If you change the judge model, check that its prompt format is compatible.
 
       .. code-block:: bash
 

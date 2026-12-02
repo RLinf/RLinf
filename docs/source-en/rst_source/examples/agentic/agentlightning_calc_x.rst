@@ -160,7 +160,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 Visualization and Results
 -------------------------
 
-Track reward and training progress in TensorBoard (``tensorboard --logdir ../results``), or see :doc:`Training metrics </rst_source/reference/metrics>` for W&B/SwanLab and metric definitions.
+To view training curves in TensorBoard, run ``tensorboard --logdir ./results`` for the Ascend command above or ``tensorboard --logdir ../results`` for the CUDA commands. See :doc:`Training metrics </rst_source/reference/metrics>` for W&B/SwanLab configuration and metric definitions.
 
 Example metric curves from a ``calc_x`` run (curves vary by config and random seed):
 

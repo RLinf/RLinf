@@ -160,7 +160,7 @@ AgentLightning 强化学习
 可视化与结果
 ------------
 
-运行 ``tensorboard --logdir ../results`` 查看训练曲线；更多指标与 W&B/SwanLab 配置见 :doc:`训练指标 </rst_source/reference/metrics>`。
+查看训练曲线时，上述昇腾命令对应的 TensorBoard 启动命令为 ``tensorboard --logdir ./results``，CUDA 命令则对应 ``tensorboard --logdir ../results``。更多指标定义与 W&B/SwanLab 配置见 :doc:`训练指标 </rst_source/reference/metrics>`。
 
 以下为一次 ``calc_x`` 运行的指标曲线示例（结果会随配置与随机种子变化）：
 

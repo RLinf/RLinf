@@ -166,7 +166,7 @@ Coding Online RL
          export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
          export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
 
-      按 CUDA 离线训练标签页中的说明设置 judge API 地址和密钥，再从仓库根目录启动。如果更换 judge 模型，请确认提示词格式兼容。
+      按“离线验证（GRPO + LLM Judge）”标签页中的说明设置 judge API 地址和密钥，再从仓库根目录启动。如果更换 judge 模型，请确认提示词格式兼容。
 
       .. code-block:: bash
 
