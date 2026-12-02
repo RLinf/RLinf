@@ -236,6 +236,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 mtp_loss_mask=mtp_mask,
                 temperature=self.cfg.algorithm.sampling_params.temperature,
                 packed_seq_params=packed_params,
+                lm_head_chunk_size=self.lm_head_chunk_size,
+                calculate_entropy=(
+                    self.calculate_entropy if self.lm_head_chunk_size else False
+                ),
             )
 
             if unwrap_model(model).post_process:

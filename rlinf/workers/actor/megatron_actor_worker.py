@@ -205,6 +205,10 @@ class MegatronActor(MegatronWorker):
                 mtp_loss_mask=mtp_mask,
                 temperature=self.cfg.algorithm.sampling_params.temperature,
                 padding_seqlen=padding_seqlen,
+                lm_head_chunk_size=self.lm_head_chunk_size,
+                calculate_entropy=(
+                    self.calculate_entropy if self.lm_head_chunk_size else False
+                ),
             )
 
             if not self.return_loss:

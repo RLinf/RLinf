@@ -5912,6 +5912,52 @@ def test_ragged_reasoning_batch_matches_dense_merge(advantage_mode):
     assert folded["response_lengths"].tolist() == [11, 3]
 
 
+def test_pack_traj_batch_merges_turn_ref_logprobs():
+    """Keep earlier turns' ref_logprobs when folding multi-turn rows."""
+    from rlinf.algorithms.utils import kl_penalty, masked_mean
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    full_logprobs = torch.tensor(
+        [0.0, -7.2, -8.5, -6.4, -5.1, -4.9, -9.1, -7.8], dtype=torch.float32
+    )
+    turn0_mask = torch.tensor([False, False, True, True])
+    turn1_mask = torch.tensor([False, False, False, False, False, False, True, True])
+    turn0_lp = full_logprobs[:4].masked_fill(~turn0_mask, 0.0)
+    turn1_lp = full_logprobs.masked_fill(~turn1_mask, 0.0)
+
+    result = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=1,
+        idx_to_traj=[0, 0],
+        input_ids=[[1, 2, 3, 4], [1, 2, 3, 4, 5, 6, 7, 8]],
+        prompt_lengths=[2, 6],
+        response_lengths=[2, 2],
+        is_end=[False, True],
+        rewards=[1.0, 1.0],
+        recomputed_logprobs=[turn0_lp.clone(), turn1_lp.clone()],
+        ref_logprobs=[turn0_lp.clone(), turn1_lp.clone()],
+    )
+    batch = result.to_actor_batch()
+    batch["loss_scales"] = [mask.float() for mask in batch["response_mask"]]
+    packed = DynamicRolloutResult.pack_traj_batch({"folding_scale": []}, batch)
+
+    expected_mask = torch.tensor([False, False, True, True, False, False, True, True])
+    expected_lp = full_logprobs.masked_fill(~expected_mask, 0.0)
+    assert len(packed["ref_logprobs"]) == 1
+    torch.testing.assert_close(packed["response_mask"][0], expected_mask)
+    torch.testing.assert_close(packed["recomputed_logprobs"][0], expected_lp)
+    torch.testing.assert_close(packed["ref_logprobs"][0], expected_lp)
+    kld = kl_penalty(
+        packed["recomputed_logprobs"][0].unsqueeze(0),
+        packed["ref_logprobs"][0].unsqueeze(0),
+        "low_var_kl",
+    )
+    kl_loss = masked_mean(
+        kld * packed["loss_scales"][0].unsqueeze(0), expected_mask.unsqueeze(0)
+    )
+    torch.testing.assert_close(kl_loss, torch.tensor(0.0))
+
+
 @pytest.mark.parametrize(
     ("adv_type", "advantage_mode"),
     [
@@ -6863,3 +6909,152 @@ def test_dataset_factory_import_does_not_require_gym():
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_epoch_aware_openpi_dataloader_advances_distributed_sampler(monkeypatch):
+    import types
+
+    from torch.utils.data import DataLoader, DistributedSampler
+
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.data.datasets.openpi.official_sft_data_loader import (
+        _EpochAwareOpenPIDataLoader,
+    )
+
+    class _IndexDataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, idx):
+            return {"idx": idx, "actions": np.array([float(idx)], dtype=np.float32)}
+
+    class _FakeObservation:
+        @staticmethod
+        def from_dict(d):
+            return d["idx"]
+
+    fake_openpi_model = types.ModuleType("openpi.models.model")
+    fake_openpi_model.Observation = _FakeObservation
+    fake_openpi_models = types.ModuleType("openpi.models")
+    fake_openpi_models.model = fake_openpi_model
+    fake_openpi = types.ModuleType("openpi")
+    fake_openpi.models = fake_openpi_models
+    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
+    monkeypatch.setitem(sys.modules, "openpi.models", fake_openpi_models)
+    monkeypatch.setitem(sys.modules, "openpi.models.model", fake_openpi_model)
+
+    dataset = _IndexDataset()
+    sampler = DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True, seed=0)
+    torch_loader = DataLoader(dataset, batch_size=2, sampler=sampler)
+    inner = types.SimpleNamespace(_data_loader=torch_loader)
+    raw = types.SimpleNamespace(_data_loader=inner, data_config=lambda: "cfg")
+
+    wrapped = _EpochAwareOpenPIDataLoader(raw)
+    assert len(wrapped) == 2
+    assert wrapped.sampler is sampler
+    assert wrapped.dataset is dataset
+    assert wrapped.data_config() == "cfg"
+
+    forward_set_epoch(wrapped, 0)
+    epoch0 = [int(x) for obs, _ in wrapped for x in obs.tolist()]
+    forward_set_epoch(wrapped, 1)
+    epoch1 = [int(x) for obs, _ in wrapped for x in obs.tolist()]
+    assert len(epoch0) == 4 and len(epoch1) == 4
+    assert epoch0 != epoch1
+
+
+def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
+    import dataclasses
+    import types
+
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        apply_openpi_model_overrides,
+        build_openpi_transforms,
+        extract_openpi_model_overrides,
+    )
+
+    @dataclasses.dataclass(frozen=True)
+    class _FakeModelCfg:
+        pi05: bool = True
+        action_horizon: int = 10
+        action_dim: int = 32
+        max_token_len: int = 200
+        discrete_state_input: bool = True
+
+    # 1. Explicit YAML overrides apply to both fields.
+    yaml_openpi = OmegaConf.create(
+        {"discrete_state_input": False, "max_token_len": 128}
+    )
+    overrides = extract_openpi_model_overrides(yaml_openpi)
+    applied = apply_openpi_model_overrides(_FakeModelCfg(), overrides)
+    assert applied.discrete_state_input is False
+    assert applied.max_token_len == 128
+
+    # 2. Generic template default (200 for pi0.5, 48 for pi0) does NOT clobber
+    # non-default TrainConfig.model.max_token_len (e.g. 250 for pi05_dexjoco,
+    # 96 for pi0_robocasa365_pretrain_human300).
+    dexjoco_model = _FakeModelCfg(pi05=True, max_token_len=250)
+    assert (
+        apply_openpi_model_overrides(
+            dexjoco_model, {"max_token_len": 200}
+        ).max_token_len
+        == 250
+    )
+    assert (
+        apply_openpi_model_overrides(
+            dexjoco_model, {"max_token_len": 300}
+        ).max_token_len
+        == 300
+    )
+    robocasa_model = _FakeModelCfg(pi05=False, max_token_len=96)
+    assert (
+        apply_openpi_model_overrides(
+            robocasa_model, {"max_token_len": 48}
+        ).max_token_len
+        == 96
+    )
+
+    # 3. build_openpi_transforms (used by eval/RL/DAgger) forwards overrides to data.create.
+    seen_models = []
+
+    class _FakeDataFactory:
+        def create(self, assets_dirs, model_config):
+            seen_models.append(model_config)
+            return types.SimpleNamespace(
+                norm_stats={"state": {}},
+                use_quantile_norm=False,
+                data_transforms=types.SimpleNamespace(inputs=[], outputs=[]),
+                model_transforms=types.SimpleNamespace(inputs=[], outputs=[]),
+            )
+
+    fake_train_cfg = types.SimpleNamespace(
+        model=_FakeModelCfg(),
+        assets_dirs="assets",
+        data=_FakeDataFactory(),
+    )
+    fake_transforms = types.ModuleType("openpi.transforms")
+    fake_transforms.InjectDefaultPrompt = lambda x: ("inject", x)
+    fake_transforms.Normalize = lambda stats, use_quantiles=False: ("norm", stats)
+    fake_transforms.Unnormalize = lambda stats, use_quantiles=False: ("unnorm", stats)
+    fake_openpi = types.ModuleType("openpi")
+    fake_openpi.__path__ = []
+    fake_openpi.transforms = fake_transforms
+    fake_dataconfig = types.ModuleType("rlinf.models.embodiment.openpi.dataconfig")
+    fake_dataconfig.get_openpi_config = lambda *args, **kwargs: fake_train_cfg
+    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
+    monkeypatch.setitem(sys.modules, "openpi.transforms", fake_transforms)
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.openpi.dataconfig", fake_dataconfig
+    )
+
+    build_openpi_transforms(
+        model_path="/tmp/fake",
+        config_name="pi05_libero",
+        data_kwargs={"norm_stats_path": "/tmp/norm_stats.json"},
+        model_overrides=overrides,
+    )
+    assert len(seen_models) == 1
+    assert seen_models[0].discrete_state_input is False
+    assert seen_models[0].max_token_len == 128

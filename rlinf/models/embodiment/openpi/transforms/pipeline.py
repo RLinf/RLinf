@@ -14,11 +14,64 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, Callable, Sequence
 
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
+
+
+def extract_openpi_model_overrides(openpi_cfg: Any) -> dict[str, Any]:
+    """Extract YAML ``openpi.*`` input overrides shared across SFT and eval."""
+    from omegaconf import OmegaConf
+
+    if openpi_cfg is None:
+        return {}
+    overrides: dict[str, Any] = {}
+    discrete_state_input = OmegaConf.select(
+        openpi_cfg, "discrete_state_input", default=None
+    )
+    if discrete_state_input is not None:
+        overrides["discrete_state_input"] = bool(discrete_state_input)
+    max_token_len = OmegaConf.select(openpi_cfg, "max_token_len", default=None)
+    if max_token_len is not None:
+        overrides["max_token_len"] = int(max_token_len)
+    return overrides
+
+
+def apply_openpi_model_overrides(
+    upstream_model_config: Any,
+    model_overrides: dict[str, Any] | None,
+) -> Any:
+    """Apply YAML ``openpi.*`` overrides onto an OpenPI ``TrainConfig.model``.
+
+    Preserves non-default ``TrainConfig.model.max_token_len`` (for example,
+    96 for ``pi0_robocasa365_pretrain_human300`` or 250 for ``pi05_dexjoco``)
+    when YAML only carries the generic base-template default (48 for π₀, 200
+    for π₀.₅).
+    """
+    if not model_overrides or not dataclasses.is_dataclass(upstream_model_config):
+        return upstream_model_config
+    valid_fields = {f.name for f in dataclasses.fields(upstream_model_config)}
+    filtered: dict[str, Any] = {}
+    for key, value in model_overrides.items():
+        if key not in valid_fields:
+            continue
+        if key == "max_token_len":
+            pi05 = bool(getattr(upstream_model_config, "pi05", False))
+            template_default = 200 if pi05 else 48
+            upstream_len = getattr(upstream_model_config, "max_token_len", None)
+            if (
+                upstream_len is not None
+                and upstream_len != template_default
+                and value == template_default
+            ):
+                continue
+        filtered[key] = value
+    if not filtered:
+        return upstream_model_config
+    return dataclasses.replace(upstream_model_config, **filtered)
 
 
 def split_short_memory_transforms(
@@ -85,6 +138,7 @@ def build_openpi_transforms(
     model_path: str,
     config_name: str,
     data_kwargs: dict[str, Any] | None = None,
+    model_overrides: dict[str, Any] | None = None,
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
 
@@ -105,7 +159,9 @@ def build_openpi_transforms(
     train_config = get_openpi_config(
         config_name, model_path=str(model_path), data_kwargs=data_kwargs
     )
-    upstream_model_config = train_config.model
+    upstream_model_config = apply_openpi_model_overrides(
+        train_config.model, model_overrides
+    )
     data_config = train_config.data.create(
         train_config.assets_dirs, upstream_model_config
     )
