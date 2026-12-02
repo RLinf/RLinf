@@ -225,8 +225,8 @@ class TestControlPlaneUrl:
         assert process.get_server_url() == f"http://{host}:31234"
 
 
-@pytest.mark.parametrize("use_whitelist", [False, True])
-def test_control_authentication_and_remote_peer_policy(use_whitelist):
+@pytest.mark.parametrize("allowed_paths", [None, EMBODIED_WHITELISTED_PATHS])
+def test_add_rlinf_routes_enforces_peer_whitelist(allowed_paths):
     import base64
     import pickle
 
@@ -246,13 +246,8 @@ def test_control_authentication_and_remote_peer_policy(use_whitelist):
         async def abort_generation(self, obj, request):
             return None
 
-    with pytest.raises(ValueError, match="nonempty authentication token"):
-        add_rlinf_routes(FastAPI(), control_token="")
-
     app = FastAPI()
-    if use_whitelist:
-        app.add_middleware(PeerWhitelistMiddleware)
-    add_rlinf_routes(app, control_token="test-secret", manager=Manager())
+    add_rlinf_routes(app, manager=Manager(), allowed_paths=allowed_paths)
 
     async def run():
         for host in ("127.0.0.1", "10.208.10.188"):
@@ -260,18 +255,13 @@ def test_control_authentication_and_remote_peer_policy(use_whitelist):
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://test"
             ) as client:
-                remote_blocked = use_whitelist and host != "127.0.0.1"
+                remote_blocked = host != "127.0.0.1"
                 for method in ("run_task_method", "sync_hf_weight", "abort_generation"):
-                    response = await client.post(
-                        f"/rlinf/{method}", json={"payload_b64": "invalid-pickle"}
-                    )
-                    assert response.status_code == (403 if remote_blocked else 401)
                     response = await client.post(
                         f"/rlinf/{method}",
                         json={
                             "payload_b64": base64.b64encode(pickle.dumps(7)).decode()
                         },
-                        headers={"X-RLinf-Control-Token": "test-secret"},
                     )
                     assert response.status_code == (403 if remote_blocked else 200)
                     if not remote_blocked:
@@ -285,7 +275,7 @@ def test_control_authentication_and_remote_peer_policy(use_whitelist):
     asyncio.run(run())
 
 
-def test_http_client_preserves_headers_and_scopes_control_token():
+def test_http_client_preserves_headers_and_raises_status_error():
     from aiohttp import web
 
     from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
@@ -296,7 +286,6 @@ def test_http_client_preserves_headers_and_scopes_control_token():
                 return web.Response(status=409, text="conflict")
             return web.json_response(
                 {
-                    "token": request.headers.get("X-RLinf-Control-Token"),
                     "routing": request.headers.get("X-Routing-Key"),
                     "version": 7,
                 }
@@ -309,17 +298,12 @@ def test_http_client_preserves_headers_and_scopes_control_token():
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         port = runner.addresses[0][1]
-        client = InferenceHTTPClient(
-            f"http://127.0.0.1:{port}", control_token="test-secret"
-        )
+        client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
         headers = {"X-Routing-Key": "session-1"}
         try:
             for path in ("/rlinf/sync_hf_weight", "/generate"):
                 response = await client.async_post(path, {}, headers=headers)
                 assert response["routing"] == "session-1"
-                assert response["token"] == (
-                    "test-secret" if path.startswith("/rlinf/") else None
-                )
                 assert headers == {"X-Routing-Key": "session-1"}
             assert (await client.async_sync_hf_weight())["version"] == 7
             with pytest.raises(HTTPStatusError) as error:

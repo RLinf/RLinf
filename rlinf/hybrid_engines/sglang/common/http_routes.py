@@ -12,22 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Private pickle-based control routes for SRT and SGLang Diffusion servers.
+"""RLinf control-plane routes mounted onto SRT and SGLang Diffusion FastAPI apps.
 
-Authenticate before unpickling: all control routes can execute untrusted pickle.
-Both SRT and SGLang Diffusion keep control routes on loopback and mount
-``PeerWhitelistMiddleware`` when binding 0.0.0.0 for router/session access.
-HTTP does not encrypt tokens or payloads; trust the server's pickled responses.
+Server-mode rollout drives a sglang HTTP server from the RLinf rollout
+worker over loopback. Three capabilities (``run_task_method`` /
+``sync_hf_weight`` / ``abort_generation``) exist only as Python methods,
+so they need matching HTTP routes mounted before uvicorn starts serving.
+
+Requests carry arbitrary Python objects (worker address, placement,
+config) that the ZMQ path already pickles today, so the body is
+``{"payload_b64": base64(pickle.dumps(obj))}`` and each handler unpickles
+it before forwarding to the runtime control manager.
+
+Security: these routes unpickle the request body — an RCE surface. The
+server binds to 127.0.0.1 unless the router or multi-node data plane needs
+otherwise, and ``PeerWhitelistMiddleware`` installed alongside these
+routes keeps non-local requests off them in that mode.
 """
 
 import base64
 import pickle
-import secrets
+from collections.abc import Collection
 from typing import Any
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Request
 from pydantic import BaseModel
 
+from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
 from rlinf.utils.logging import get_logger
 
 
@@ -72,42 +83,27 @@ async def rlinf_abort_generation(payload: RlinfPayload, request: Request) -> dic
     return {"status": "ok"}
 
 
-def add_rlinf_routes(app, *, control_token: str, manager=None) -> None:
+def add_rlinf_routes(
+    app,
+    *,
+    manager=None,
+    allowed_paths: Collection[str] | None = None,
+) -> None:
     """Mount the three /rlinf/* control routes on a sglang FastAPI app.
 
-    Must be called before uvicorn starts serving the app.
+    Also installs ``PeerWhitelistMiddleware`` guarding them. Must be called
+    before uvicorn starts serving the app.
     """
-    if not control_token:
-        raise ValueError("RLinf control routes require a nonempty authentication token")
-
-    async def authenticate(request: Request) -> None:
-        supplied = request.headers.get("X-RLinf-Control-Token", "")
-        if not secrets.compare_digest(supplied.encode(), control_token.encode()):
-            raise HTTPException(status_code=401, detail="Invalid RLinf control token")
-
-    dependencies = [Depends(authenticate)]
+    app.add_middleware(PeerWhitelistMiddleware, allowed_paths=allowed_paths)
     if manager is not None:
         app.state.rlinf_manager = manager
+    app.add_api_route("/rlinf/run_task_method", rlinf_run_task_method, methods=["POST"])
+    app.add_api_route("/rlinf/sync_hf_weight", rlinf_sync_hf_weight, methods=["POST"])
     app.add_api_route(
-        "/rlinf/run_task_method",
-        rlinf_run_task_method,
-        methods=["POST"],
-        dependencies=dependencies,
-    )
-    app.add_api_route(
-        "/rlinf/sync_hf_weight",
-        rlinf_sync_hf_weight,
-        methods=["POST"],
-        dependencies=dependencies,
-    )
-    app.add_api_route(
-        "/rlinf/abort_generation",
-        rlinf_abort_generation,
-        methods=["POST"],
-        dependencies=dependencies,
+        "/rlinf/abort_generation", rlinf_abort_generation, methods=["POST"]
     )
     get_logger().info(
         "RLinf control routes mounted: /rlinf/run_task_method, "
         "/rlinf/sync_hf_weight, /rlinf/abort_generation "
-        "(token authentication enabled)"
+        "(peer-address whitelist enabled)"
     )

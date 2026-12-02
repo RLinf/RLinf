@@ -149,6 +149,21 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
         if not self.only_eval and self._http_max_retries != 0:
             raise ValueError("SGLang training requires http_max_retries=0")
 
+    async def set_backend_endpoints(
+        self,
+        *,
+        router_url: Optional[str] = None,
+        server_urls: Optional[list[str]] = None,
+        keepalive_timeout: float = 4.0,
+    ) -> None:
+        await super().set_backend_endpoints(
+            router_url=router_url,
+            server_urls=server_urls,
+            keepalive_timeout=keepalive_timeout,
+        )
+        if self._backend_clients and getattr(self, "_rank", None) is not None:
+            self._next_backend_index = self._rank % len(self._backend_clients)
+
     def get_required_router_paths(self) -> list[str]:
         """Return the router HTTP paths required by the active adapter and mode."""
         paths = [self.sglang_adapter.action_path]
@@ -273,6 +288,55 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
         self.record_forward(time.perf_counter() - t0, count=1)
         return actions, info
 
+    async def _build_request(
+        self,
+        env_obs: dict[str, Any],
+        mode: Literal["train", "eval"],
+        request_context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], Any]:
+        """Run adapter encoding off the event loop to overlap CPU work with HTTP I/O."""
+        return await asyncio.to_thread(
+            self.sglang_adapter.build_request_with_context,
+            env_obs,
+            mode,
+            request_context,
+        )
+
+    async def _send_request(
+        self,
+        client,
+        payload: dict[str, Any],
+        state: Any,
+        mode: Literal["train", "eval"],
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Post a prepared adapter payload over HTTP and decode the response."""
+        adapter = self.sglang_adapter
+        training = mode == "train"
+        if training and not adapter.supports_training:
+            raise ValueError(
+                f"{type(adapter).__name__} does not support training rollout"
+            )
+        response = await client.async_post(
+            adapter.rollout_path if training else adapter.action_path,
+            payload,
+            msgpack=(
+                adapter.rollout_request_msgpack
+                if training
+                else adapter.action_request_msgpack
+            ),
+            response_msgpack=(
+                adapter.rollout_response_msgpack
+                if training
+                else adapter.action_response_msgpack
+            ),
+            timeout_s=self._http_timeout_s,
+            max_retries=self._http_max_retries,
+            retry_backoff_s=self._http_retry_backoff_s,
+        )
+        if training:
+            return adapter.parse_rollout_response(response, state)
+        return adapter.parse_response(response, state)
+
     async def _dispatch_prepared_requests(
         self,
         prepared: list[tuple[Any, dict[str, Any], dict[str, Any]]],
@@ -281,20 +345,10 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
         if self._max_concurrent_requests == 1 or len(prepared) == 1:
             outputs = []
             for client, group_obs, request_context in prepared:
-                payload, state = await self.sglang_adapter.async_build_request(
-                    group_obs, mode=mode, request_context=request_context
+                payload, state = await self._build_request(
+                    group_obs, mode, request_context
                 )
-                outputs.append(
-                    await self.sglang_adapter.async_send_request(
-                        client,
-                        payload,
-                        state,
-                        mode=mode,
-                        timeout_s=self._http_timeout_s,
-                        max_retries=self._http_max_retries,
-                        retry_backoff_s=self._http_retry_backoff_s,
-                    )
-                )
+                outputs.append(await self._send_request(client, payload, state, mode))
             return outputs
 
         concurrency = min(self._max_concurrent_requests, len(prepared))
@@ -303,19 +357,11 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
 
         async def _run_request(client, group_obs, request_context):
             async with encode_semaphore:
-                payload, state = await self.sglang_adapter.async_build_request(
-                    group_obs, mode=mode, request_context=request_context
+                payload, state = await self._build_request(
+                    group_obs, mode, request_context
                 )
             async with http_semaphore:
-                return await self.sglang_adapter.async_send_request(
-                    client,
-                    payload,
-                    state,
-                    mode=mode,
-                    timeout_s=self._http_timeout_s,
-                    max_retries=self._http_max_retries,
-                    retry_backoff_s=self._http_retry_backoff_s,
-                )
+                return await self._send_request(client, payload, state, mode)
 
         return await asyncio.gather(
             *(
@@ -327,14 +373,15 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
     async def _request_actions(
         self, client, env_obs: dict[str, Any], mode: Literal["train", "eval"]
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        return await self.sglang_adapter.async_request_actions(
-            client,
-            env_obs,
-            mode=mode,
-            timeout_s=self._http_timeout_s,
-            max_retries=self._http_max_retries,
-            retry_backoff_s=self._http_retry_backoff_s,
+        if mode == "train" and not self.sglang_adapter.supports_training:
+            raise ValueError(
+                f"{type(self.sglang_adapter).__name__} does not support training rollout"
+            )
+        request_context = self.sglang_adapter.prepare_request_context(
+            env_obs, mode=mode
         )
+        payload, state = await self._build_request(env_obs, mode, request_context)
+        return await self._send_request(client, payload, state, mode)
 
     async def evaluate(self, input_channel: Channel, output_channel: Channel) -> None:
         """Channel-based embodied eval loop driven by EmbodiedEvalRunner."""
@@ -377,6 +424,7 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
                         route_key=stage_id,
                         async_op=True,
                         batch_size=self.eval_batch_size,
+                        split_fn=self._split_actions,
                     )
 
                 if eval_epoch_done:

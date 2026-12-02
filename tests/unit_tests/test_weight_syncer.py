@@ -2073,6 +2073,7 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
 
         # Manually set required attributes
         self.worker.cfg = self.cfg
+        self.worker.rollout_group_name = self.cfg.rollout.group_name
         self.worker.train_assignment = EnvAssignment(
             name=None, cfg=self.cfg.env.train, rank=0, world_size=1
         )
@@ -3299,6 +3300,224 @@ def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
             assert scheduler._weights_ready and not scheduler._sync_failed
         assert not scheduler._is_offloaded
         assert first.weight.device.type == second.weight.device.type == "meta"
+
+
+def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
+    from aiohttp import web
+
+    from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
+    from rlinf.workers.rollout.session_server.embodied_server_worker import (
+        EmbodiedSessionServerWorker,
+    )
+
+    assert not hasattr(SGLangEmbodiedAdapter, "async_send_request")
+    assert not hasattr(SGLangEmbodiedAdapter, "async_request_actions")
+    assert not hasattr(SGLangEmbodiedAdapter, "async_build_request")
+
+    class _PureAdapter(SGLangEmbodiedAdapter):
+        action_request_msgpack = False
+        action_response_msgpack = False
+        rollout_request_msgpack = False
+        rollout_response_msgpack = False
+        supports_training = True
+
+        def request_groups(self, env_obs):
+            prompts = env_obs["task_descriptions"]
+            by_prompt: dict[str, list[int]] = {}
+            for idx, prompt in enumerate(prompts):
+                by_prompt.setdefault(prompt, []).append(idx)
+            return list(by_prompt.values())
+
+        def build_request(self, env_obs, mode="eval"):
+            return {
+                "mode": mode,
+                "ids": env_obs["ids"].tolist(),
+                "prompts": env_obs["task_descriptions"],
+            }, {"ids": env_obs["ids"]}
+
+        def parse_response(self, response, state):
+            return torch.tensor(response["actions"], dtype=torch.float32), {
+                "server": torch.tensor(response["server_ids"], dtype=torch.long)
+            }
+
+        def parse_rollout_response(self, response, state):
+            return torch.tensor(response["actions"], dtype=torch.float32), {
+                "prev_logprobs": torch.zeros(len(state["ids"]), 1),
+                "forward_inputs": {"ids": state["ids"]},
+            }
+
+    async def run():
+        servers = []
+        urls = []
+        for server_id in range(2):
+
+            async def _make_handler(request, sid=server_id):
+                body = await request.json()
+                ids = body["ids"]
+                return web.json_response(
+                    {
+                        "actions": [[float(item), float(sid)] for item in ids],
+                        "server_ids": [sid for _ in ids],
+                    }
+                )
+
+            app = web.Application()
+            app.router.add_post("/v1/actions/generations", _make_handler)
+            app.router.add_post("/rollout/generate", _make_handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = runner.addresses[0][1]
+            servers.append(runner)
+            urls.append(f"http://127.0.0.1:{port}")
+
+        worker = EmbodiedSessionServerWorker.__new__(EmbodiedSessionServerWorker)
+        worker._rank = 0
+        worker.only_eval = False
+        worker._loaded_versions = []
+        worker._router_client = None
+        worker._backend_clients = []
+        worker._next_backend_index = 0
+        worker._metrics = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        worker._http_timeout_s = 10.0
+        worker._http_max_retries = 0
+        worker._http_retry_backoff_s = 0.0
+        worker._max_concurrent_requests = 4
+        worker.sglang_adapter = _PureAdapter()
+        try:
+            await worker.set_backend_endpoints(server_urls=urls)
+            obs = {
+                "ids": torch.tensor([10, 20, 30, 40]),
+                "task_descriptions": ["a", "b", "a", "b"],
+            }
+            with pytest.raises(RuntimeError, match="not ready for rollout"):
+                await worker.predict(obs, mode="train")
+
+            await worker.set_loaded_versions({0: 3, 1: 2})
+            assert worker.min_loaded_version() == 2
+
+            actions, info = await worker.predict(obs, mode="train")
+            assert actions[:, 0].tolist() == [10.0, 20.0, 30.0, 40.0]
+            assert sorted(set(actions[:, 1].tolist())) == [0.0, 1.0]
+            assert info["forward_inputs"]["ids"].tolist() == [10, 20, 30, 40]
+
+            metrics = await worker.get_metrics()
+            assert metrics["session_server/forward_count"] == 2
+            assert metrics["session_server/forward_time_total_s"] >= 0.0
+            drained = await worker.get_metrics()
+            assert drained["session_server/forward_count"] == 0
+        finally:
+            await worker.stop()
+            for runner in servers:
+                await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_embodied_runner_coordinates_session_offload_and_shutdown():
+    from types import SimpleNamespace
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    events: list[tuple] = []
+
+    class _Done:
+        def __init__(self, value=None):
+            self._value = value
+
+        def wait(self):
+            return self._value
+
+    class _Rollout:
+        def sync_model_from_actor(self):
+            events.append(("rollout.sync_model_from_actor",))
+            return _Done([5, 5])
+
+        def reload_model(self):
+            events.append(("rollout.reload_model",))
+            return _Done()
+
+        def offload_model(self):
+            events.append(("rollout.offload_model",))
+            return _Done()
+
+        def stop(self):
+            events.append(("rollout.stop",))
+            return _Done()
+
+    class _Actor:
+        def sync_model_to_rollout(self):
+            events.append(("actor.sync_model_to_rollout",))
+            return _Done()
+
+    class _SessionServer:
+        def set_loaded_versions(self, versions):
+            events.append(("session_server.set_loaded_versions", dict(versions)))
+            return _Done()
+
+        def evaluate(self, input_channel, output_channel):
+            del input_channel, output_channel
+            events.append(("session_server.evaluate",))
+            return _Done()
+
+        def stop(self):
+            events.append(("session_server.stop",))
+            return _Done()
+
+    class _SessionRouter:
+        def stop(self):
+            events.append(("session_router.stop",))
+            return _Done()
+
+    class _Env:
+        def evaluate(self, input_channel, rollout_channel):
+            del input_channel, rollout_channel
+            events.append(("env.evaluate",))
+            return _Done([{"success_once": torch.tensor([1.0])}])
+
+    runner = EmbodiedRunner.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create({"runner": {"only_eval": False}})
+    runner.actor = _Actor()
+    runner.rollout = _Rollout()
+    runner.session_server = _SessionServer()
+    runner.session_router = _SessionRouter()
+    runner._rollout_data_worker = runner.session_server
+    runner._session_rollout_offload = True
+    runner._session_stopped = False
+    runner.env = _Env()
+    runner.env_channel = object()
+    runner.rollout_channel = object()
+    runner.metric_logger = SimpleNamespace(
+        finish=lambda: events.append(("log.finish",))
+    )
+    runner.log_queue = SimpleNamespace(
+        put=lambda item: events.append(("log_queue.put", item)),
+        join=lambda: None,
+    )
+    runner.log_thread = SimpleNamespace(join=lambda timeout=1.0: None)
+
+    runner.update_rollout_weights()
+    runner.evaluate()
+    runner._finish_run()
+
+    assert events == [
+        ("rollout.sync_model_from_actor",),
+        ("actor.sync_model_to_rollout",),
+        ("session_server.set_loaded_versions", {0: 5, 1: 5}),
+        ("rollout.reload_model",),
+        ("env.evaluate",),
+        ("session_server.evaluate",),
+        ("rollout.offload_model",),
+        ("session_server.stop",),
+        ("session_router.stop",),
+        ("rollout.stop",),
+        ("log.finish",),
+        ("log_queue.put", None),
+    ]
 
 
 if __name__ == "__main__":

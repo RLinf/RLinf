@@ -57,6 +57,9 @@ if TYPE_CHECKING:
 
 
 class EmbodiedRunner:
+    session_server = None
+    session_router = None
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -517,9 +520,9 @@ class EmbodiedRunner:
     def _finish_run(self) -> None:
         if self.session_server is not None and not self._session_stopped:
             self._session_stopped = True
+            self.session_server.stop().wait()
             if self.session_router is not None:
                 self.session_router.stop().wait()
-            self.session_server.stop().wait()
             self.rollout.stop().wait()
         self.metric_logger.finish()
 

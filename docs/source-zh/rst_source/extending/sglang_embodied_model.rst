@@ -281,7 +281,7 @@ HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一�
    * - ``env.eval.max_steps_per_rollout_epoch``
      - 须能被 ``rollout.model.num_action_chunks`` 整除。
    * - ``rollout.sglang.launch_router``
-     - 仅在适配器支持路由且 router 转发 ``action_path``\ （以及 RL 时的 ``rollout_path``）时开启；多 rollout worker 下不可与 ``rollout.enable_offload: true`` 同时开启。
+     - 仅在适配器支持路由且 router 转发 ``action_path``\ （以及 RL 时的 ``rollout_path``）时开启。
    * - ``rollout.sglang.http_max_retries``
      - RL 训练须保持为 ``0``，避免请求重试时重新采样动作。
    * - Server 与 RL 约束
@@ -315,7 +315,6 @@ RLinf 内置了两套完整的 SGLang 具身适配器可供对照：
 
 .. code-block:: python
 
-   import asyncio
    import numpy as np
    import torch
    from omegaconf import OmegaConf
@@ -325,12 +324,6 @@ RLinf 内置了两套完整的 SGLang 具身适配器可供对照：
        get_sglang_adapter_cls,
        register_sglang_adapter,
    )
-
-
-   class StubClient:
-       async def async_post(self, path, payload, **kwargs):
-           batch = len(payload["input"]["prompt"])
-           return {"data": [{"action": {"values": np.zeros((batch, 16, 7), dtype=np.float32)}}]}
 
 
    class DemoAdapter(SGLangEmbodiedAdapter):
@@ -350,7 +343,10 @@ RLinf 内置了两套完整的 SGLang 具身适配器可供对照：
        OmegaConf.create({"rollout": {"model": {"model_type": "demo_embodied"}}}), rank=0
    )
    obs = {"task_descriptions": ["pick up cup", "place cup"]}
-   actions, info = asyncio.run(adapter.async_request_actions(StubClient(), obs, mode="eval"))
+   payload, state = adapter.build_request(obs, mode="eval")
+   batch = len(payload["input"]["prompt"])
+   stub_response = {"data": [{"action": {"values": np.zeros((batch, 16, 7), dtype=np.float32)}}]}
+   actions, info = adapter.parse_response(stub_response, state)
    assert actions.shape == (2, 16, 7)
 
 通过后，调小 ``env.eval.total_num_envs`` 在 GPU 上跑一次小规模评测：

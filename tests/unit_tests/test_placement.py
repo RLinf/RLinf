@@ -449,41 +449,6 @@ class TestEmbodiedComponentPlacement:
             EmbodiedComponentPlacement(config, create_fake_cluster(1, 4))
 
 
-@pytest.mark.parametrize(
-    "backend,router,offload,dp_size,rejected",
-    [
-        ("sglang", True, True, 1, True),
-        ("sglang", True, True, 4, False),
-        ("sglang", True, False, 1, False),
-        ("sglang", False, True, 1, False),
-        ("huggingface", True, True, 1, False),
-    ],
-)
-def test_embodied_shared_router_offload_validation(
-    backend, router, offload, dp_size, rejected
-):
-    from rlinf.config import validate_embodied_sglang_offload_cfg
-
-    cfg = OmegaConf.create(
-        {
-            "cluster": {"component_placement": {"actor,env,rollout": "0-3"}},
-            "runner": {"only_eval": False},
-            "rollout": {
-                "rollout_backend": backend,
-                "enable_offload": offload,
-                "sglang": {"launch_router": router, "server": {"dp_size": dp_size}},
-            },
-        }
-    )
-    placement = EmbodiedComponentPlacement(cfg, create_fake_cluster(1, 4))
-    count = placement.get_world_size("rollout")
-    if rejected:
-        with pytest.raises(ValueError, match="disable rollout.enable_offload"):
-            validate_embodied_sglang_offload_cfg(cfg, count)
-    else:
-        validate_embodied_sglang_offload_cfg(cfg, count)
-
-
 class TestHybridComponentPlacement:
     def test_parses_gpu_and_node_groups(self):
         config = DictConfig(

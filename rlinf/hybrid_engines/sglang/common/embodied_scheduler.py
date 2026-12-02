@@ -32,7 +32,6 @@ from rlinf.hybrid_engines.sglang.common.io_struct import (
 )
 from rlinf.hybrid_engines.sglang.common.peer_whitelist import (
     EMBODIED_WHITELISTED_PATHS,
-    PeerWhitelistMiddleware,
 )
 from rlinf.hybrid_engines.sglang.common.weight_target import receive_hf_weights
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
@@ -401,16 +400,17 @@ class _SchedulerManager:
         )
 
 
-def create_app(server_args, *, control_token: str):
+def create_app(server_args):
     from sglang.multimodal_gen.runtime.entrypoints.http_server import (
         create_app as native_create_app,
     )
 
     app = native_create_app(server_args)
-    app.add_middleware(
-        PeerWhitelistMiddleware, allowed_paths=EMBODIED_WHITELISTED_PATHS
+    add_rlinf_routes(
+        app,
+        manager=_SchedulerManager(),
+        allowed_paths=EMBODIED_WHITELISTED_PATHS,
     )
-    add_rlinf_routes(app, control_token=control_token, manager=_SchedulerManager())
     return app
 
 

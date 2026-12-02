@@ -121,14 +121,11 @@ class InferenceHTTPClient:
         connect_timeout: float = 10.0,
         max_connections: int = 1024 * 16,
         keepalive_timeout: Optional[float] = None,
-        *,
-        control_token: Optional[str] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
         self.max_connections = max_connections
         self.keepalive_timeout = keepalive_timeout
-        self._control_token = control_token
         self._session: Optional[aiohttp.ClientSession] = None
 
     # ------------------------------------------------------------------
@@ -459,8 +456,6 @@ class InferenceHTTPClient:
         """
         session = self._get_or_create_session()
         request_headers = dict(headers or {})
-        if path.startswith("/rlinf/") and self._control_token is not None:
-            request_headers["X-RLinf-Control-Token"] = self._control_token
 
         request_kwargs: dict[str, Any]
         if msgpack:

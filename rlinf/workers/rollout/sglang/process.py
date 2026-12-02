@@ -18,11 +18,9 @@ from __future__ import annotations
 import inspect
 import multiprocessing as mp
 import os
-import secrets
 import signal
 import threading
 import time
-from functools import partial
 from typing import Callable, Optional
 
 import requests
@@ -87,7 +85,6 @@ def _run_sglang_server(
     extra_env: Optional[dict[str, str]] = None,
     *,
     parent_pid: int,
-    control_token: str,
 ) -> None:
     """Child-process entrypoint: launches a single sglang HTTP server.
 
@@ -155,9 +152,7 @@ def _run_sglang_server(
                 dispatch_launch(
                     server_args,
                     run_scheduler_process_func=embodied_scheduler.run_scheduler_process,
-                    app_factory=partial(
-                        embodied_scheduler.create_app, control_token=control_token
-                    ),
+                    app_factory=embodied_scheduler.create_app,
                 )
             else:
                 dispatch_launch(server_args)
@@ -198,15 +193,8 @@ def _run_sglang_server(
                 from sglang.srt.entrypoints import http_server as sgl_http_server
 
                 from rlinf.hybrid_engines.sglang.common import http_routes
-                from rlinf.hybrid_engines.sglang.common.peer_whitelist import (
-                    PeerWhitelistMiddleware,
-                )
 
-                sgl_http_server.app.add_middleware(PeerWhitelistMiddleware)
-
-                http_routes.add_rlinf_routes(
-                    sgl_http_server.app, control_token=control_token
-                )
+                http_routes.add_rlinf_routes(sgl_http_server.app)
                 launch_kwargs["run_scheduler_process_func"] = (
                     sgl_scheduler.run_scheduler_process
                 )
@@ -315,18 +303,12 @@ class SGLangServerProcess:
         self._advertise_host = advertise_host
         self._apply_rlinf_patch = apply_rlinf_patch
         self._extra_env = dict(extra_env) if extra_env else None
-        self._control_token = secrets.token_urlsafe(32)
         self._log_info = log_info
         self._log_error = log_error
 
         self._server_proc: Optional[mp.Process] = None
         self._server_port: Optional[int] = None
         self._ready_pipe = None
-
-    @property
-    def control_token(self) -> str:
-        """Authentication token for the owning worker's direct control client."""
-        return self._control_token
 
     def start(self) -> None:
         """Spawn the sglang server subprocess and establish readiness.
@@ -397,7 +379,6 @@ class SGLangServerProcess:
                 "dist_init_addr": self._dist_init_addr,
                 "extra_env": self._extra_env,
                 "parent_pid": os.getpid(),
-                "control_token": self._control_token,
             },
             daemon=False,
         )

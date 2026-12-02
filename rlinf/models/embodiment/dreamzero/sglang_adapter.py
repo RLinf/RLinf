@@ -24,7 +24,7 @@ worker:
 1. convert RLinf env observations to DreamZero modality keys;
 2. run DreamZero dataset transforms and metadata-based normalization;
 3. build the request for the SGLang ``/v1/actions/generations`` action endpoint
-   (the HTTP POST itself is performed by ``SGLangEmbodiedWorker``);
+   (the HTTP POST itself is performed by ``EmbodiedSessionServerWorker``);
 4. invert normalized actions back to environment-scale action chunks.
 
 For a Libero batch of size ``B`` and action horizon ``H``, the main shape flow is
@@ -71,7 +71,7 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
       payload (plus a state handed back to :meth:`parse_response`);
     - :meth:`parse_response` turns the server response into action chunks.
 
-    The HTTP round-trip itself is performed by :class:`SGLangEmbodiedWorker`,
+    The HTTP round-trip itself is performed by :class:`EmbodiedSessionServerWorker`,
     which posts :attr:`action_path`.
     """
 

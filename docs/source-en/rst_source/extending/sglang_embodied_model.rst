@@ -281,7 +281,7 @@ Configuration rules:
    * - ``env.eval.max_steps_per_rollout_epoch``
      - Must be divisible by ``rollout.model.num_action_chunks``.
    * - ``rollout.sglang.launch_router``
-     - Keep ``false`` unless the adapter supports routing and the router forwards ``action_path`` (and ``rollout_path`` for RL). Do not combine with ``rollout.enable_offload: true`` across multiple rollout workers.
+     - Keep ``false`` unless the adapter supports routing and the router forwards ``action_path`` (and ``rollout_path`` for RL).
    * - ``rollout.sglang.http_max_retries``
      - Must be ``0`` during RL training so rollouts never silently resample on retry.
    * - Server and RL constraints
@@ -315,7 +315,6 @@ Before launching a GPU server, verify registration, request encoding, and respon
 
 .. code-block:: python
 
-   import asyncio
    import numpy as np
    import torch
    from omegaconf import OmegaConf
@@ -325,12 +324,6 @@ Before launching a GPU server, verify registration, request encoding, and respon
        get_sglang_adapter_cls,
        register_sglang_adapter,
    )
-
-
-   class StubClient:
-       async def async_post(self, path, payload, **kwargs):
-           batch = len(payload["input"]["prompt"])
-           return {"data": [{"action": {"values": np.zeros((batch, 16, 7), dtype=np.float32)}}]}
 
 
    class DemoAdapter(SGLangEmbodiedAdapter):
@@ -350,7 +343,10 @@ Before launching a GPU server, verify registration, request encoding, and respon
        OmegaConf.create({"rollout": {"model": {"model_type": "demo_embodied"}}}), rank=0
    )
    obs = {"task_descriptions": ["pick up cup", "place cup"]}
-   actions, info = asyncio.run(adapter.async_request_actions(StubClient(), obs, mode="eval"))
+   payload, state = adapter.build_request(obs, mode="eval")
+   batch = len(payload["input"]["prompt"])
+   stub_response = {"data": [{"action": {"values": np.zeros((batch, 16, 7), dtype=np.float32)}}]}
+   actions, info = adapter.parse_response(stub_response, state)
    assert actions.shape == (2, 16, 7)
 
 Then run a small GPU evaluation check by reducing ``env.eval.total_num_envs``:

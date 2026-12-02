@@ -24,7 +24,6 @@ An adapter whose server cannot batch every env together also defines
 ``request_groups(env_obs)``; the worker then sends one request per group.
 """
 
-import asyncio
 from typing import Any, Callable
 
 import torch
@@ -103,56 +102,6 @@ class SGLangEmbodiedAdapter:
         """Build a request using any pre-drawn deterministic context."""
         del request_context
         return self.build_request(env_obs, mode=mode)
-
-    async def async_build_request(
-        self,
-        env_obs: dict[str, Any],
-        mode: str = "eval",
-        *,
-        request_context: dict[str, Any] | None = None,
-    ):
-        """Build a request off the event loop so CPU image encoding overlaps HTTP I/O."""
-        return await asyncio.to_thread(
-            self.build_request_with_context, env_obs, mode, request_context
-        )
-
-    async def async_request_actions(self, client, env_obs, mode="eval", **http_options):
-        """Build, asynchronously send, and parse one model request."""
-        if mode == "train" and not self.supports_training:
-            raise ValueError(f"{type(self).__name__} does not support training rollout")
-        request_context = self.prepare_request_context(env_obs, mode=mode)
-        payload, state = await self.async_build_request(
-            env_obs, mode=mode, request_context=request_context
-        )
-        return await self.async_send_request(
-            client, payload, state, mode=mode, **http_options
-        )
-
-    async def async_send_request(
-        self, client, payload, state, mode="eval", **http_options
-    ):
-        """Asynchronously send a prepared request and parse its response."""
-        if mode == "train" and not self.supports_training:
-            raise ValueError(f"{type(self).__name__} does not support training rollout")
-        training = mode == "train"
-        response = await client.async_post(
-            self.rollout_path if training else self.action_path,
-            payload,
-            msgpack=(
-                self.rollout_request_msgpack
-                if training
-                else self.action_request_msgpack
-            ),
-            response_msgpack=(
-                self.rollout_response_msgpack
-                if training
-                else self.action_response_msgpack
-            ),
-            **http_options,
-        )
-        if training:
-            return self.parse_rollout_response(response, state)
-        return self.parse_response(response, state)
 
 
 def select_env_rows(env_obs: dict[str, Any], indices: list[int]) -> dict[str, Any]:

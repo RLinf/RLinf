@@ -131,9 +131,10 @@ class EmbodiedEvalRunner:
                 log_path=self.metric_logger.log_path,
             )
         finally:
+            if self.session_server is not None:
+                self.session_server.stop().wait()
             if self.session_router is not None:
                 self.session_router.stop().wait()
             if self.session_server is not None:
-                self.session_server.stop().wait()
                 self.rollout.stop().wait()
             self.metric_logger.finish()

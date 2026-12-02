@@ -297,9 +297,6 @@ class SGLangServerBackend(RolloutBackend):
         self._client = InferenceHTTPClient(
             self._process.get_control_url(),
             keepalive_timeout=4.0,
-            control_token=self._process.control_token
-            if self._apply_rlinf_patch
-            else None,
         )
         if self._apply_rlinf_patch:
             await self._client.async_run_task_method(

@@ -1463,27 +1463,13 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
         raise ValueError("SGLang patch sync requires resident serving weights")
 
 
-def validate_embodied_sglang_offload_cfg(
-    cfg: DictConfig, rollout_world_size: int
-) -> None:
-    """Require resident servers when multiple workers share a rollout router."""
-    if (
-        cfg.rollout.get("rollout_backend") == "sglang"
-        and cfg.rollout.sglang.get("launch_router", False)
-        and cfg.rollout.get("enable_offload", False)
-        and rollout_world_size > 1
-    ):
-        raise ValueError(
-            "Embodied SGLang cannot combine launch_router=true and "
-            f"enable_offload=true with {rollout_world_size} rollout workers; "
-            "disable rollout.enable_offload or rollout.sglang.launch_router"
-        )
-
-
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
-    if cfg.rollout.rollout_backend == "sglang":
+    if (
+        cfg.rollout.rollout_backend == "sglang"
+        and cfg.rollout.get("sglang") is not None
+    ):
         with open_dict(cfg.rollout.sglang):
             cfg.rollout.sglang.backend_type = cfg.rollout.sglang.get(
                 "backend_type", "server"
@@ -1875,9 +1861,6 @@ def validate_embodied_cfg(cfg):
 
     # process num-envs
     component_placement = EmbodiedComponentPlacement(cfg, Cluster())
-    validate_embodied_sglang_offload_cfg(
-        cfg, component_placement.get_world_size("rollout")
-    )
     stage_num = cfg.rollout.pipeline_stage_num
     env_world_size = component_placement.get_world_size("env")
     if model_type == SupportedModel.PSI0:

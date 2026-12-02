@@ -67,7 +67,7 @@ class EnvWorker(Worker):
         Worker.__init__(self)
 
         self.cfg = cfg
-        self._rollout_group_name = self.cfg.rollout.group_name
+        self.rollout_group_name = self.cfg.rollout.group_name
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
         self.should_stop = False
@@ -977,7 +977,7 @@ class EnvWorker(Worker):
             else stage_id
         )
         self.send_to(
-            group_name=self._rollout_group_name,
+            group_name=self.rollout_group_name,
             channel=rollout_channel,
             data=policy_input,
             mode="train",
@@ -1225,7 +1225,7 @@ class EnvWorker(Worker):
             tag = "train_policy" if self.env_decoupled_mode else "policy"
             batch_size = self.train_batch_size
         return await self.recv_from(
-            group_name=self._rollout_group_name,
+            group_name=self.rollout_group_name,
             channel=input_channel,
             tag=tag,
             route_key=stage_id if not self.env_decoupled_mode else None,
@@ -1344,7 +1344,8 @@ class EnvWorker(Worker):
         return {**env_metrics, **self.train_assignment.scoped(env_metrics)}
 
     def set_rollout_group_name(self, group_name: str) -> None:
-        self._rollout_group_name = group_name
+        """Redirect policy channel traffic to a session server group."""
+        self.rollout_group_name = group_name
 
     @Worker.timer("interact")
     async def interact(
@@ -1389,7 +1390,7 @@ class EnvWorker(Worker):
                     )
                     env_batch = env_output.to_dict()
                     self.send_to(
-                        group_name=self._rollout_group_name,
+                        group_name=self.rollout_group_name,
                         channel=rollout_channel,
                         data=self._build_rollout_input_data(env_batch),
                         split_fn=self._obs_split_fn,
@@ -1403,7 +1404,7 @@ class EnvWorker(Worker):
             for eval_step in range(self.n_eval_chunk_steps):
                 for stage_id in range(self.stage_num):
                     action_payload = self.recv_from(
-                        group_name=self._rollout_group_name,
+                        group_name=self.rollout_group_name,
                         channel=input_channel,
                         tag="eval_rollout_results",
                         route_key=stage_id if not self.env_decoupled_mode else None,
@@ -1437,7 +1438,7 @@ class EnvWorker(Worker):
                         env_batch = self._build_rollout_input_data(env_output.to_dict())
                         env_batch["eval_epoch_done"] = True
                         self.send_to(
-                            group_name=self._rollout_group_name,
+                            group_name=self.rollout_group_name,
                             channel=rollout_channel,
                             data=env_batch,
                             split_fn=self._obs_split_fn,
@@ -1460,7 +1461,7 @@ class EnvWorker(Worker):
                             continue
                     env_batch = env_output.to_dict()
                     self.send_to(
-                        group_name=self._rollout_group_name,
+                        group_name=self.rollout_group_name,
                         channel=rollout_channel,
                         data=self._build_rollout_input_data(env_batch),
                         split_fn=self._obs_split_fn,
