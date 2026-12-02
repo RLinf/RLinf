@@ -86,9 +86,7 @@ def test_cleanup_preserves_protected_keep_steps(tmp_path: Path):
         _make_step_dir(tmp_path, step)
 
     # Protect step 4 (e.g., resumed from step 2 and just saved step 4).
-    deleted = cleanup_old_checkpoints(
-        str(tmp_path), max_ckpt_to_keep=2, keep_steps={4}
-    )
+    deleted = cleanup_old_checkpoints(str(tmp_path), max_ckpt_to_keep=2, keep_steps={4})
     assert sorted(os.path.basename(p) for p in deleted) == [
         "global_step_2",
         "global_step_6",

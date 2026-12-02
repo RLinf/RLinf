@@ -93,9 +93,7 @@ def test_preserve_host_state_restores_policy_and_ignores_other_optimizers():
         assert opt_other.state[p_other]["exp_avg"].dtype == torch.bfloat16
 
     # Policy must be restored after exiting the context manager.
-    assert (
-        torch.optim.Optimizer._process_value_according_to_param_policy is orig_policy
-    )
+    assert torch.optim.Optimizer._process_value_according_to_param_policy is orig_policy
 
 
 def test_restore_host_state_moves_gpu_or_bf16_state_back_to_cpu_fp32():

@@ -47,7 +47,6 @@ from rlinf.hybrid_engines.fsdp.optim import (
     validate_adam_mixed_precision,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-from rlinf.hybrid_engines.fsdp.ulysses import build_ulysses_sp_groups
 from rlinf.hybrid_engines.fsdp.utils import (
     create_device_mesh,
     get_lr_scheduler,
@@ -126,8 +125,6 @@ class FSDPModelManager:
             world_size, sharding_strategy=mesh_sharding
         )
         self._dp_group = gradient_reduction_group(self._device_mesh)
-        sp_size = int(self._cfg.fsdp_config.get("ulysses_sp_size", 1))
-        self._sp_group, self._sp_size = build_ulysses_sp_groups(world_size, sp_size)
         self._streamed_adamw: StreamedAdamW | None = None
 
         self._strategy = FSDPStrategyBase.create(
@@ -350,8 +347,6 @@ class FSDPModelManager:
         self.ema = FSDPEMA.from_config(
             self.model, self._cfg.get("optim"), logger=self._logger
         )
-        if self._sp_group is not None and hasattr(self.model, "set_ulysses_sp_group"):
-            self.model.set_ulysses_sp_group(self._sp_group)
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
         )

@@ -205,8 +205,6 @@ actor:
     precision: "bf16"
     encoder_seq_length: 163840
     embodiment: "libero"
-    action_dim: 8
-    num_action_chunks: 1
     add_value_head: False
     is_lora: False
     reasoning_effort: xhigh

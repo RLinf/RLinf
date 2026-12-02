@@ -133,12 +133,6 @@ class MAFSDPActor(FSDPActor):
         self._activation_cpu_offload_gpu_limit_bytes = int(
             max(gpu_limit_gb, 0.0) * (1024**3)
         )
-        if self._sp_size > 1:
-            raise NotImplementedError(
-                "MAFSDPActor does not support actor.fsdp_config.ulysses_sp_size > 1 "
-                f"(got {self._sp_size}): Qwen3.8 hybrid Gated DeltaNet + "
-                "FullAttention requires sequence-parallel kernels."
-            )
 
     def _activation_offload_context(self):
         return activation_cpu_offload_context(

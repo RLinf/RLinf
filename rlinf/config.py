@@ -1688,8 +1688,8 @@ def validate_embodied_cfg(cfg):
             SupportedModel.OPENPI,
             SupportedModel.LINGBOTVLAV2,
         ], (
-            "algorithm.recompute_logprobs supports openvla, openvla_oft, "
-            "openpi, and lingbotvlav2, "
+            f"algorithm.recompute_logprobs supports "
+            f"{[SupportedModel.OPENVLA.value, SupportedModel.OPENVLA_OFT.value, SupportedModel.OPENPI.value, SupportedModel.LINGBOTVLAV2.value]}, "
             f"got '{model_cfg.model_type}'."
         )
         assert algorithm_cfg.get("adv_type", None) != "opd", (

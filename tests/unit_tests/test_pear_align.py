@@ -39,7 +39,6 @@ from rlinf.agents.embodied.protocol import (
 from rlinf.algorithms.pear_objective import pear_reinforce_loss
 from rlinf.data.multimodal_episode import (
     IncrementalEpisodeTokens,
-    assistant_positions,
     render_incremental_user_delta,
 )
 from rlinf.envs.sim.libero.utils import _aggregated_libero_benchmark
@@ -113,9 +112,8 @@ def test_libero_instruction_budget_and_reset_match_pear():
     assert native_step_budget("libero_object") == 280
     assert native_step_budget("libero_goal") == 300
     assert native_step_budget("libero_10") == 520
-    assert reset_wait_steps(True) == 10
-    assert reset_wait_steps(False) == 15
-    assert reset_wait_steps(True, 7) == 7
+    assert reset_wait_steps() == 10
+    assert reset_wait_steps(7) == 7
 
 
 def test_gso_benchmark_keeps_each_suite_budget():
@@ -146,10 +144,7 @@ def test_gso_benchmark_keeps_each_suite_budget():
     ]
 
 
-def test_assistant_positions_and_incremental_user_delta_preserve_newline():
-    sequence = [1, 2, 10, 11, 3, 4, 20, 21]
-    assert assistant_positions(sequence, [[10, 11], [20, 21]]) == [2, 3, 6, 7]
-
+def test_incremental_user_delta_preserves_newline():
     class _ChatMLProcessor:
         eos_token = "<|im_end|>"
 
@@ -417,25 +412,12 @@ def test_incremental_episode_tokens_budget_and_topk_extraction():
     assert sample["sampler_head_log_probs"].shape == (4, 2)
 
 
-def test_fsdp2_fp32_module_matching_and_ulysses_window():
-    from rlinf.hybrid_engines.fsdp.ulysses import local_response_window
+def test_fsdp2_fp32_module_matching():
     from rlinf.hybrid_engines.fsdp.utils import _matches_fp32_module
 
     assert _matches_fp32_module("model.visual", ("model.visual",))
     assert _matches_fp32_module("model.model.visual.blocks.0", ("model.visual",))
     assert not _matches_fp32_module("model.language_model.layers.0", ("model.visual",))
-
-    response_index = torch.tensor([[2, 4, 6, 8, 0]])
-    local_pos_r0, owns_r0 = local_response_window(
-        response_index, local_seq_len=4, sp_rank=0
-    )
-    local_pos_r1, owns_r1 = local_response_window(
-        response_index, local_seq_len=4, sp_rank=1
-    )
-    assert owns_r0.tolist() == [[True, True, False, False, False]]
-    assert local_pos_r0[0, :2].tolist() == [1, 3]
-    assert owns_r1.tolist() == [[False, False, True, True, False]]
-    assert local_pos_r1[0, 2:4].tolist() == [1, 3]
 
 
 def test_embodied_task_dataset_encodes_specs_for_collate():

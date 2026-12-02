@@ -154,7 +154,7 @@ class LiberoEpisodeBackend:
         init_states = suite.get_task_init_states(task_id)
         self._env.set_init_state(init_states[trial_id])
 
-        wait_steps = reset_wait_steps(True, self._num_steps_wait)
+        wait_steps = reset_wait_steps(self._num_steps_wait)
         zero_action = np.zeros(7, dtype=np.float64)
         if self._reset_gripper_open:
             zero_action[-1] = -1.0

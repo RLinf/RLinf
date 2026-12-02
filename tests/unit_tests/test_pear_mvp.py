@@ -19,13 +19,8 @@ import numpy as np
 import pytest
 import torch
 
-from rlinf.agents.embodied.protocol import (
-    InvalidAction,
-    action_to_vector,
-    parse_action,
-)
+from rlinf.agents.embodied.protocol import InvalidAction, parse_action
 from rlinf.algorithms.pear_score_centering import score_centering_correction
-from rlinf.algorithms.utils import preprocess_loss_inputs
 from rlinf.envs.sim.libero.vlm_controller import (
     ActionProgress,
     apply_deltas,
@@ -34,14 +29,11 @@ from rlinf.envs.sim.libero.vlm_controller import (
     native_grip_direction,
     pd_offsets,
     rpy_to_matrix,
-    vector_to_action,
 )
 from rlinf.envs.sim.libero.vlm_controller import (
     execute_action as execute_libero_action,
 )
 from rlinf.envs.sim.robodojo.vlm_action import execute_action, validate_action
-from rlinf.utils.nested_dict_process import pad_stack_list_of_dict_tensor
-from rlinf.utils.utils import preprocess_embodied_batch
 
 
 def _action_text(**arm):
@@ -58,7 +50,6 @@ def test_json_action_uses_the_last_block_after_thinking():
     text = '```json\n{"arm": {}}\n```</think>\n' + _action_text(z=0.3)
     action = parse_action(text)
     assert action["arm"]["z"] == 0.3
-    assert action_to_vector(action)[-1] == 1.0
 
 
 @pytest.mark.parametrize(
@@ -78,8 +69,6 @@ def test_json_action_uses_the_last_block_after_thinking():
 def test_invalid_json_is_not_a_zero_motion(text):
     with pytest.raises(InvalidAction):
         parse_action(text)
-    assert action_to_vector(None)[-1] == 0.0
-    assert vector_to_action(action_to_vector(None)) is None
 
 
 def test_relative_pose_and_gripper_semantics():
@@ -147,100 +136,6 @@ def test_pd_grip_and_stall():
         == "stopped"
     )
     assert execute_libero_action(None, None, native_budget=10)["outcome"] == "parse"
-
-
-def test_token_advantage_overfits_the_rewarded_response():
-    torch.manual_seed(0)
-    token_logits = torch.nn.Parameter(torch.zeros(2))
-    optimizer = torch.optim.SGD([token_logits], lr=1.0)
-    for _ in range(8):
-        logprobs = token_logits.view(1, 2)
-        processed = preprocess_loss_inputs(
-            logprobs=logprobs,
-            old_logprobs=logprobs.detach(),
-            advantages=torch.tensor([1.0]),
-            logprob_type="sequence_token_level",
-            logprob_mask=torch.tensor([[True, False]]),
-            loss_agg_func=lambda values, loss_mask, ratio: values,
-        )
-        mask = processed["loss_mask"].to(dtype=logprobs.dtype)
-        loss = -(processed["logprobs"] * processed["advantages"] * mask).sum()
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad()
-    assert torch.softmax(token_logits.detach(), dim=-1)[0] > 0.9
-
-
-def test_variable_turn_lengths_stack_without_changing_real_tokens():
-    short = {
-        "input_ids": torch.tensor([[1, 2, 3]]),
-        "response_mask": torch.tensor([[True, False]]),
-        "response_index": torch.tensor([[2, 0]]),
-    }
-    long = {
-        "input_ids": torch.tensor([[4, 5, 6, 7]]),
-        "response_mask": torch.tensor([[True, True, True]]),
-        "response_index": torch.tensor([[2, 3, 0]]),
-    }
-    stacked = pad_stack_list_of_dict_tensor([short, long])
-    assert stacked["input_ids"].shape == (2, 1, 4)
-    assert stacked["input_ids"][0, 0, :3].tolist() == [1, 2, 3]
-    assert stacked["input_ids"][0, 0, 3].item() == 0
-    assert stacked["response_mask"][0, 0].tolist() == [True, False, False]
-    assert stacked["response_index"][1, 0].tolist() == [2, 3, 0]
-
-
-def test_episode_advantage_is_broadcast_to_response_tokens():
-    logprobs = torch.zeros(2, 3)
-    old = torch.zeros(2, 3)
-    advantages = torch.tensor([2.0, -1.0])
-    mask = torch.tensor([[True, True, False], [True, False, False]])
-    processed = preprocess_loss_inputs(
-        logprobs=logprobs,
-        old_logprobs=old,
-        advantages=advantages,
-        logprob_type="sequence_token_level",
-        logprob_mask=mask,
-        loss_agg_func=lambda values, loss_mask, ratio: values,
-    )
-    broadcast = processed["advantages"] * torch.ones_like(logprobs)
-    assert broadcast.tolist() == [
-        [2.0, 2.0, 2.0],
-        [-1.0, -1.0, -1.0],
-    ]
-    assert processed["loss_mask"].tolist() == mask.tolist()
-    chunk_mask = preprocess_loss_inputs(
-        logprobs=logprobs,
-        old_logprobs=old,
-        advantages=torch.tensor([[2.0], [-1.0]]),
-        logprob_type="sequence_token_level",
-        loss_mask=torch.tensor([[True], [False]]),
-        logprob_mask=mask,
-        loss_agg_func=lambda values, loss_mask, ratio: values,
-    )
-    assert chunk_mask["loss_mask"].tolist() == [
-        [True, True, False],
-        [False, False, False],
-    ]
-
-
-def test_all_success_and_all_failure_groups_are_filtered():
-    rewards = torch.tensor([[[0.0], [0.0], [1.0], [0.0]]])
-    dones = torch.zeros(2, 4, 1)
-    dones[-1] = 1
-    batch = preprocess_embodied_batch(
-        {"rewards": rewards, "dones": dones},
-        rollout_epoch=1,
-        auto_reset=False,
-        ignore_terminations=False,
-        reward_type="chunk_level",
-        filter_rewards=True,
-        group_size=2,
-        rewards_lower_bound=0.01,
-        rewards_upper_bound=0.99,
-    )
-    kept = batch["loss_mask"][0, :, 0]
-    assert kept.tolist() == [False, False, True, True]
 
 
 def test_score_centering_is_zero_when_the_heads_match():

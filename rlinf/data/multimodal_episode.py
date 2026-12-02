@@ -28,33 +28,6 @@ from typing import Any
 import torch
 
 
-def find_subsequence(haystack: list[int], needle: list[int], start: int = 0) -> int:
-    """Return the next index of ``needle`` in ``haystack``, or -1."""
-    if not needle or start < 0:
-        return -1
-    limit = len(haystack) - len(needle) + 1
-    for index in range(start, limit):
-        if haystack[index : index + len(needle)] == needle:
-            return index
-    return -1
-
-
-def assistant_positions(sequence: list[int], responses: list[list[int]]) -> list[int]:
-    """Return token positions of each assistant response inside ``sequence``.
-
-    Prefer :class:`IncrementalEpisodeTokens` for live multi-turn rollouts.
-    """
-    positions: list[int] = []
-    cursor = 0
-    for response in responses:
-        found = find_subsequence(sequence, response, cursor)
-        if found < 0:
-            continue
-        positions.extend(range(found, found + len(response)))
-        cursor = found + len(response)
-    return positions
-
-
 def render_incremental_user_delta(
     processor: Any,
     user_message: dict[str, Any],

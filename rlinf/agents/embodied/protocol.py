@@ -78,11 +78,11 @@ def chat_template_kwargs(
     return {"enable_thinking": True, "reasoning_effort": reasoning_effort}
 
 
-def reset_wait_steps(vlm_action_mode: bool, configured: Any = None) -> int:
-    """VLM-policy episodes settle for 10 steps. Other LIBERO runs keep 15."""
+def reset_wait_steps(configured: Any = None) -> int:
+    """Return the settling step count after a LIBERO reset (default 10)."""
     if configured is not None:
         return int(configured)
-    return 10 if vlm_action_mode else 15
+    return 10
 
 
 def native_step_budget(suite: str) -> int:
@@ -259,27 +259,3 @@ def parse_action(
     action = extract_json_block(text)
     check_action(action, schema)
     return action
-
-
-def action_to_vector(
-    action: dict[str, Any] | None,
-    schema: dict[str, tuple[str, ...]] | None = None,
-) -> list[float]:
-    """Flatten an action and append 1, or zeros and 0 when it is invalid.
-
-    The trailing flag is not a simulator command. Zero means the environment
-    must terminate the episode instead of executing a zero motion.
-    """
-    schema = LIBERO_SCHEMA if schema is None else schema
-    width = sum(len(quantities) for quantities in schema.values()) + 1
-    if action is None:
-        return [0.0] * width
-    try:
-        check_action(action, schema)
-    except InvalidAction:
-        return [0.0] * width
-    values: list[float] = []
-    for part, quantities in schema.items():
-        values.extend(float(action[part][name]) for name in quantities)
-    values.append(1.0)
-    return values

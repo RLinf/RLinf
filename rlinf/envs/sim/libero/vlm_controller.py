@@ -55,18 +55,6 @@ STALL_STEP_N = 6
 MAX_ACTION_STEP_N = 100
 
 
-def vector_to_action(row: np.ndarray) -> dict[str, dict[str, float]] | None:
-    """Return a LIBERO action, or None when the trailing validity flag is off."""
-    values = np.asarray(row, dtype=np.float64).reshape(-1)
-    if values.shape[0] != 8 or not np.isfinite(values).all() or values[-1] < 0.5:
-        return None
-    arm = values[:6]
-    return {
-        "arm": {name: float(arm[index]) for index, name in enumerate(SCHEMA["arm"])},
-        "gripper": {"width": float(values[6])},
-    }
-
-
 def apply_deltas(
     measured: dict[str, float], action: dict[str, dict[str, float]]
 ) -> dict[str, float]:
