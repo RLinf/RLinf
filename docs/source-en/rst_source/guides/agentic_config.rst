@@ -468,7 +468,7 @@ actor
    * - ``actor.model.use_cpu_initialization``
      - Initialize weights on CPU to reduce GPU spikes.
    * - ``actor.model.lm_head_chunk_size``
-     - Number of tokens per LM head projection chunk to reduce peak GPU memory during actor scoring and training (for example, ``256`` or CLI ``+actor.model.lm_head_chunk_size=256``; ``0`` disables). Supported on Megatron RL tasks (both single-turn reasoning and multi-turn agent workloads) with ``algorithm.entropy_bonus=0``; unsupported on FSDP, SFT, or critic models.
+     - Tokens per LM head chunk to lower peak GPU memory during actor log-prob and training passes (positive integer, e.g., ``256``, or CLI ``++actor.model.lm_head_chunk_size=256``; ``0`` disables). Megatron RL actors only (single-turn reasoning and multi-turn agents); requires ``algorithm.entropy_bonus=0``.
 
 **Optimizer**
 
