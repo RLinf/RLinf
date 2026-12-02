@@ -91,6 +91,7 @@ FROM base-image-platform-${PLATFORM} AS base-image-embodied-geniesim
 FROM base-image-platform-${PLATFORM} AS base-image-embodied-simple
 FROM base-image-platform-${PLATFORM} AS base-image-embodied-ogbench
 FROM base-image-platform-${PLATFORM} AS base-image-embodied-franka
+FROM base-image-platform-${PLATFORM} AS base-image-embodied-supermimic
 
 
 ##################################################################################################
@@ -584,6 +585,17 @@ FROM embodied-common-image AS embodied-ogbench-image
 RUN bash requirements/install.sh ${INSTALL_MIRROR_OPTION} --platform ${RLINF_PLATFORM} embodied --venv ogbench --env ogbench
 
 RUN echo "source ${UV_PATH}/ogbench/bin/activate" >> ~/.bashrc
+
+##################################################################################################
+# Embodied: SuperMimic
+##################################################################################################
+FROM embodied-common-image AS embodied-supermimic-image
+
+# Install the SuperMimic env (MuJoCo Warp G1, no VLA model)
+RUN bash requirements/install.sh ${INSTALL_MIRROR_OPTION} --platform ${RLINF_PLATFORM} embodied --venv supermimic --env supermimic
+
+# Set default env
+RUN echo "source ${UV_PATH}/supermimic/bin/activate" >> ~/.bashrc
 
 ##################################################################################################
 # Embodied: DexJoCo

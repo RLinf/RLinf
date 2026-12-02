@@ -14,9 +14,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model openvla --env maniskill_libero
 
       - name: ManiSkill SAC test
@@ -76,8 +76,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh maniskill_ppo_openvla
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-ogbench-qam-test:
     runs-on: embodied
@@ -127,7 +128,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env d4rl
@@ -149,8 +149,9 @@ jobs:
           bash tests/e2e_tests/embodied/run_offline.sh d4rl_iql_mujoco egl actor.use_fsdp_wrap=true
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-cnn-realworld-sac-test:
     runs-on: embodied
@@ -162,9 +163,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model openvla --env maniskill_libero
 
       - name: Franka SAC dummy test
@@ -208,8 +209,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_mock_sac_cnn
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-mlp-realworld-dosw1-sac-test:
     runs-on: embodied
@@ -221,7 +223,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env dosw1
@@ -243,8 +244,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh dosw1_mock_sac_mlp_pick
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-realworld-franka-mock-test:
     runs-on: embodied
@@ -256,7 +258,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env franka
@@ -287,8 +288,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh realworld_collect_dataset_mock
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-mlp-realworld-so101-mock-sac-test:
     runs-on: embodied
@@ -300,7 +302,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env so101
@@ -314,8 +315,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh so101_mock_sac_mlp_reach
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-realworld-dual-yam-collect-data-mock-test:
     runs-on: embodied
@@ -327,9 +329,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export I2RT_PATH=/workspace/dataset/i2rt
           bash requirements/install.sh embodied --model openpi --env yam
 
       - name: Dual-YAM data collection mock-robot test
@@ -355,7 +357,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-mlp-realworld-piper-mock-sac-test:
     runs-on: embodied
@@ -367,7 +369,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env piper
@@ -381,8 +382,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh piper_mock_sac_mlp_reach
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-mlp-frankasim-test:
     runs-on: embodied
@@ -394,7 +396,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export SERL_PATH=/workspace/dataset/serl
@@ -417,8 +418,9 @@ jobs:
           bash tests/e2e_tests/embodied/run_async.sh frankasim_sac_cnn_async
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-mlp-ppo-genesis-cubepick-test:
     runs-on: embodied
@@ -430,7 +432,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env genesis
@@ -444,8 +445,125 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh genesis_cubepick_ppo_mlp
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
+
+  embodied-supermimic-g1-mimic-test:
+    runs-on: embodied
+    env:
+      SUPERMIMIC_MOTION_PATH: /workspace/results/g1_mimic_supermimic_clips
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create embodied environment (supermimic)
+        run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          bash requirements/install.sh embodied --env supermimic
+
+      - name: SuperMimic unit tests with mjlab
+        timeout-minutes: 10
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          export MUJOCO_GL=egl
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_supermimic.py
+
+      - name: Write a standing G1 clip
+        run: |
+          rm -rf /workspace/results/g1_mimic_supermimic*
+          export PYTHONPATH=$(pwd)
+          export MUJOCO_GL=egl
+          source .venv/bin/activate
+          python - <<'EOF'
+          import os
+
+          import torch
+
+          from rlinf.envs.sim.g1_mimic.constants import G1_JOINT_NAMES, JOINT_POS
+          from rlinf.envs.sim.g1_mimic.kinematics.g1_fk import asset_default_state
+
+          pose = asset_default_state()
+          os.makedirs(os.environ["SUPERMIMIC_MOTION_PATH"], exist_ok=True)
+          clip = {
+              "fps": 50.0,
+              "joint_names": list(G1_JOINT_NAMES),
+              "q0": pose[JOINT_POS],
+              "state": pose.repeat(64, 1),
+          }
+          torch.save(clip, os.path.join(os.environ["SUPERMIMIC_MOTION_PATH"], "clip_000.pt"))
+          EOF
+
+      - name: SuperMimic training test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh g1_mimic_supermimic
+
+      - name: SuperMimic resume test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh g1_mimic_supermimic \
+            runner.max_epochs=7 \
+            runner.resume_dir=/workspace/results/g1_mimic_supermimic/ci-test/checkpoints/global_step_5
+
+      - name: Check the resumed training state
+        run: |
+          source .venv/bin/activate
+          python - <<'EOF'
+          import json
+          import os
+          import re
+
+          log_root = "/workspace/results/g1_mimic_supermimic"
+          root = os.path.join(log_root, "ci-test/checkpoints")
+
+          def read(step, *parts):
+              with open(os.path.join(root, f"global_step_{step}", *parts)) as file:
+                  return json.load(file)
+
+          before = read(5, "actor", "supermimic_counters.json")["optimizer_steps"]
+          after = read(7, "actor", "supermimic_counters.json")["optimizer_steps"]
+          for phase, steps in before.items():
+              assert steps > 0 and steps % 5 == 0, (phase, before)
+              assert after[phase] == steps // 5 * 7, (phase, before, after)
+          env_steps = [read(step, "runner_state.json")["env_steps"] for step in (5, 7)]
+          assert env_steps[1] > env_steps[0] > 0, env_steps
+          with open(os.path.join(log_root, "metrics.log")) as file:
+              metrics = file.read()
+          logged = [int(n) for n in re.findall(r"Global Step:\s+(\d+)/7\b", metrics)]
+          assert logged and min(logged) > 5 and max(logged) == 7, logged
+          EOF
+
+      - name: SuperMimic MaxCoord test on two GPUs
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh g1_mimic_supermimic_maxcoord
+
+      - name: SuperMimic evaluation test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/evaluations/run.sh g1_mimic_supermimic_eval
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv /workspace/results/g1_mimic_supermimic* ../results
 
   embodied-mlp-ppo-mujoco-warp-test:
     runs-on: embodied
@@ -457,7 +575,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env mujoco_warp
@@ -473,7 +590,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-cnn-ppo-dexjoco-test:
     runs-on: embodied
@@ -485,9 +602,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export DEXJOCO_PATH=/workspace/dataset/dexjoco
           bash requirements/install.sh embodied --env dexjoco
 
       - name: DexJoCo PPO CNN test
@@ -501,7 +618,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-dexjoco-test:
     runs-on: embodied
@@ -513,9 +630,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export DEXJOCO_PATH=/workspace/dataset/dexjoco
           bash requirements/install.sh embodied --model openpi --env dexjoco
 
       - name: DexJoCo PPO OpenPI Pi05 test
@@ -529,7 +646,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openvlaoft-maniskill-libero-hetero-test:
     runs-on: embodied
@@ -541,9 +658,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model openvla-oft --env maniskill_libero
 
       - name: ManiSkill + Libero-Goal heterogeneous env GRPO test
@@ -558,7 +675,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-libero-rocm-test:
     runs-on: rocm
@@ -570,9 +687,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh --platform amd embodied --model openpi --env libero
 
       - name: LIBERO-10 PPO OpenPI Pi05 test
@@ -586,8 +703,9 @@ jobs:
           ray stop
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-gr00t-libero-rocm-test:
     runs-on: rocm
@@ -599,10 +717,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh --platform amd embodied --model gr00t --env libero
 
       - name: Libero-Spatial PPO test
@@ -615,8 +733,9 @@ jobs:
           ray stop
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-maniskill-libero-musa-test:
     runs-on: musa
@@ -654,8 +773,9 @@ jobs:
           ray stop
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-gr00t-libero-musa-test:
     runs-on: musa
@@ -682,8 +802,9 @@ jobs:
           ray stop
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-reward-model-maniskill-test:
     runs-on: embodied
@@ -695,9 +816,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --env maniskill_libero --model qwen3_vl --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1
 
       - name: ManiSkill VLM Trend Reward PPO test (managed SGLang)
@@ -717,8 +838,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh maniskill_ppo_mlp_resnet_reward
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openvlaoft-robotwin-test:
     runs-on: embodied
@@ -730,7 +852,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --model openvla-oft --env robotwin
@@ -758,8 +879,9 @@ jobs:
           bash tests/e2e_tests/evaluations/run.sh robotwin_place_empty_cup_openvlaoft_eval
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-behavior-test:
     runs-on: embodied
@@ -771,7 +893,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export BEHAVIOR_PATH=/workspace/dataset/BEHAVIOR-1K
@@ -799,9 +920,9 @@ jobs:
           bash tests/e2e_tests/evaluations/run.sh behavior_openpi_eval
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
-          rm -rf /tmp/tmp*
+          rm -rf .venv ../results
 
   embodied-gr00t-maniskill-libero-test:
     runs-on: embodied
@@ -813,10 +934,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model gr00t --env maniskill_libero
 
       - name: Libero-Spatial PPO test
@@ -828,8 +949,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-gr00t-libero-ascend-test:
     runs-on: ascend
@@ -841,6 +963,7 @@ jobs:
         run: |
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
           export DECORD_PATH=/workspace/dataset/decord
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
           bash requirements/install.sh --platform ascend embodied --model gr00t --env libero
 
@@ -867,6 +990,7 @@ jobs:
 
       - name: Create Ascend embodied environment
         run: |
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
           bash requirements/install.sh --platform ascend embodied --model openpi --env libero
 
@@ -896,7 +1020,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ISAAC_LAB_PATH=/workspace/dataset/IsaacLab
@@ -913,9 +1036,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh isaaclab_ppo_gr00t
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
-          rm -rf /tmp/tmp*
+          rm -rf .venv ../results
 
   embodied-openpi-isaaclab-test:
     runs-on: embodied
@@ -927,7 +1050,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ISAAC_LAB_PATH=/workspace/dataset/IsaacLab
@@ -943,9 +1065,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh isaaclab_ppo_openpi_pi05
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
-          rm -rf /tmp/tmp*
+          rm -rf .venv ../results
           
   embodied-openpi-maniskill-libero-test:
     runs-on: embodied
@@ -957,14 +1079,15 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model openpi --env maniskill_libero
 
       - name: ManiSkill PPO OpenPI Pi05 training pipeline test
         timeout-minutes: 20
         run: |
+          unset PYTHONPATH
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           cp -r /workspace/dataset/maniskill_assets/assets ${REPO_PATH}/rlinf/envs/sim/maniskill/
@@ -1030,14 +1153,13 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh maniskill_rlt_stage2_ac_mlp
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-libero-phyai-test:
     runs-on: embodied
     timeout-minutes: 90
-    env:
-      CUDA_VISIBLE_DEVICES: 0,1
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -1047,10 +1169,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           rm -rf "$GITHUB_WORKSPACE/.venv"
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh \
             --python 3.12 \
             --venv .venv \
@@ -1080,7 +1202,7 @@ jobs:
         run: |
           source .venv/bin/activate 2>/dev/null || true
           ray stop --force || true
-          rm -rf "$GITHUB_WORKSPACE/.venv"
+          rm -rf "$GITHUB_WORKSPACE/.venv" ../results
 
   embodied-openpi-maniskill-gsenv-test:
     runs-on: embodied
@@ -1092,9 +1214,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model openpi --env maniskill_libero
 
           source .venv/bin/activate
@@ -1116,8 +1238,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh gsenv_ppo_openpi_pi05
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-metaworld-test:
     runs-on: embodied
@@ -1129,7 +1252,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --model openpi --env metaworld
@@ -1143,8 +1265,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh metaworld_50_ppo_openpi
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-calvin-test:
     runs-on: embodied
@@ -1156,7 +1279,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export CALVIN_PATH=/workspace/dataset/calvin
@@ -1171,8 +1293,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh calvin_ppo_openpi
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-robocasa-test:
     runs-on: embodied
@@ -1184,7 +1307,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOCASA_PATH=/workspace/dataset/robocasa
@@ -1199,8 +1321,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh robocasa_closedrawer_ppo_openpi
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-roboverse-test:
     runs-on: embodied
@@ -1212,9 +1335,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export ROBOVERSE_PATH=/workspace/dataset/roboverse
+          export PYROKI_PATH=/workspace/dataset/pyroki
           bash requirements/install.sh embodied --model openpi --env roboverse
 
       - name: RoboVerse PPO OpenPI test
@@ -1225,11 +1349,11 @@ jobs:
           cp -r /workspace/dataset/roboverse_data .
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh roboverse_ppo_openpi_pi05
-          mv roboverse_data .venv/roboverse/
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv roboverse_data ../results
 
   embodied-openpi-robocasa365-test:
     runs-on: embodied
@@ -1241,7 +1365,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOCASA_PATH=/workspace/dataset/robocasa365
@@ -1260,8 +1383,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh robocasa365_ppo_openpi
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-robodojo-test:
     runs-on: embodied
@@ -1273,10 +1397,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBODOJO_ASSETS_ROOT=/workspace/dataset/robodojo
+          export ROBODOJO_ISAACLAB_PATH=/workspace/dataset/robodojo-isaaclab
           bash requirements/install.sh embodied --model openpi --env robodojo
 
       - name: RoboDojo OpenPI Pi05 eval test
@@ -1289,9 +1413,9 @@ jobs:
           bash tests/e2e_tests/evaluations/run.sh robodojo_put_bottles_into_dustbin_pi05_eval
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
-          rm -rf /tmp/tmp*
+          rm -rf .venv ../results
 
   embodied-dexbotic-maniskill-libero-test:
     runs-on: embodied
@@ -1303,10 +1427,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export DEXBOTIC_PATH=/workspace/dataset/dexbotic
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model dexbotic --env maniskill_libero
 
       - name: Libero-Spatial PPO Dexbotic test
@@ -1318,8 +1442,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_dexbotic_pi0
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-starvla-maniskill-libero-test:
     runs-on: embodied
@@ -1331,10 +1456,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export STARVLA_PATH=/workspace/dataset/starVLA-v1.6
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model starvla --env maniskill_libero
 
       - name: Libero-10 GRPO test
@@ -1346,8 +1471,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_10_grpo_starvla
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-starvla-libero-ascend-test:
     runs-on: ascend
@@ -1359,6 +1485,7 @@ jobs:
         run: |
           export STARVLA_PATH=/workspace/dataset/starVLA-v1.6
           export DECORD_PATH=/workspace/dataset/decord
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
           bash requirements/install.sh --platform ascend embodied --model starvla --env libero
 
@@ -1387,7 +1514,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export OPENSORA_PATH=/workspace/dataset/opensora
@@ -1402,8 +1528,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh opensora_libero_spatial_grpo_openvlaoft
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openvlaoft-wan-test:
     runs-on: embodied
@@ -1415,7 +1542,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export WAN_PATH=/workspace/dataset/wan
@@ -1430,8 +1556,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh wan_libero_spatial_grpo_openvlaoft
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-lingbotvla-robotwin-test:
     runs-on: embodied
@@ -1443,7 +1570,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOTWIN_PATH=/workspace/dataset/RoboTwin
@@ -1463,8 +1589,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh robotwin_grpo_lingbotvla
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openvlaoft-liberopro-test:
     runs-on: embodied
@@ -1476,10 +1603,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export LIBERO_PRO_PATH=/workspace/dataset/LIBERO-PRO
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          export LIBERO_PRO_ASSET_PATH=/workspace/dataset/LIBERO-PRO/liberopro/liberopro/assets
           bash requirements/install.sh embodied --model openvla-oft --env liberopro
 
       - name: LIBERO-Pro GRPO test
@@ -1492,8 +1619,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh liberopro_10_grpo_openvlaoft
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openvlaoft-liberoplus-test:
     runs-on: embodied
@@ -1505,10 +1633,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export LIBERO_PLUS_PATH=/workspace/dataset/LIBERO-PLUS
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          export LIBERO_PLUS_ASSET_PATH=/workspace/dataset/LIBERO-PLUS/liberoplus/liberoplus/assets
           bash requirements/install.sh embodied --model openvla-oft --env liberoplus
 
       - name: LIBERO-Plus GRPO test
@@ -1521,8 +1649,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh liberoplus_10_grpo_openvlaoft
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-evo1-libero-test:
     runs-on: embodied
@@ -1534,10 +1663,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export EVO1_PATH=/workspace/dataset/Evo-1
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model evo1 --env libero
 
       - name: LIBERO Evo-1 GRPO test
@@ -1551,8 +1680,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_grpo_evo1
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-abot-m0-libero-test:
     runs-on: embodied
@@ -1564,17 +1694,12 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export ABOT_PATH=/workspace/dataset/ABot-Manipulation
+          export VGGT_PATH=/workspace/dataset/vggt
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model abot_m0 --env maniskill_libero
-
-      - name: Patch ABot-M0 VGGT path
-        run: |
-          source .venv/bin/activate
-          ABOT_PATH=$(python -c "import ABot; import os; print(os.path.dirname(ABot.__file__))")
-          sed -i "s|VGGT.from_pretrained('facebook/VGGT-1B')|VGGT.from_pretrained('/workspace/dataset/VGGT-1B')|" \
-            "${ABOT_PATH}/model/framework/ABot_M0.py"
 
       - name: LIBERO ABot-M0 PPO test
         timeout-minutes: 30
@@ -1583,11 +1708,13 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           export LIBERO_TYPE=standard
+          export VGGT_MODEL_PATH=/workspace/dataset/VGGT-1B
           bash tests/e2e_tests/embodied/run.sh libero_10_ppo_abot_m0
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-abot-m0-liberoplus-test:
     runs-on: embodied
@@ -1599,18 +1726,13 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export LIBERO_PLUS_PATH=/workspace/dataset/LIBERO-PLUS
+          export ABOT_PATH=/workspace/dataset/ABot-Manipulation
+          export VGGT_PATH=/workspace/dataset/vggt
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          export LIBERO_PLUS_ASSET_PATH=/workspace/dataset/LIBERO-PLUS/liberoplus/liberoplus/assets
           bash requirements/install.sh embodied --model abot_m0 --env liberoplus
-
-      - name: Patch ABot-M0 VGGT path
-        run: |
-          source .venv/bin/activate
-          ABOT_PATH=$(python -c "import ABot; import os; print(os.path.dirname(ABot.__file__))")
-          sed -i "s|VGGT.from_pretrained('facebook/VGGT-1B')|VGGT.from_pretrained('/workspace/dataset/VGGT-1B')|" \
-            "${ABOT_PATH}/model/framework/ABot_M0.py"
 
       - name: LIBERO-Plus ABot-M0 PPO test
         timeout-minutes: 30
@@ -1619,11 +1741,13 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           export LIBERO_TYPE=plus
+          export VGGT_MODEL_PATH=/workspace/dataset/VGGT-1B
           bash tests/e2e_tests/embodied/run.sh liberoplus_10_ppo_abot_m0
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-embodichain-test:
     runs-on: embodied
@@ -1635,7 +1759,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --env embodichain
@@ -1653,8 +1776,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh embodichain_ppo_cart_pole
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-gr00t_n1d6-libero-test:
     runs-on: embodied
@@ -1666,10 +1790,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T-1.6/
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model gr00t_n1d6 --env maniskill_libero
 
       - name: Libero-Spatial PPO test
@@ -1681,8 +1805,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t_n1d6
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-gr00t_n1d7-libero-test:
     runs-on: embodied
@@ -1694,10 +1819,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T-1.7/
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero
 
       - name: Libero-Spatial PPO test
@@ -1709,8 +1834,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t_n1d7
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-polaris-test:
     runs-on: embodied
@@ -1722,7 +1848,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export POLARIS_PATH=/workspace/dataset/polaris
@@ -1739,8 +1864,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh polaris_tapeintocontainer_ppo_openpi_pi05
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-openpi-robolab-eval-test:
     runs-on: embodied
@@ -1757,11 +1883,9 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          # isaacsim-kernel finds the Isaac Sim root with realpath(__file__); a
-          # symlinked install resolves into the uv cache, where the extensions
-          # from sibling wheels are missing. Keep uv's default link mode.
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export ROBOLAB_PATH=/workspace/dataset/RoboLab
           bash requirements/install.sh embodied --model openpi --env robolab
 
       - name: RoboLab OpenPI Pi05 evaluation
@@ -1785,7 +1909,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-molmoact2-libero-eval-test:
     runs-on: embodied
@@ -1797,10 +1921,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MOLMOACT2_LEROBOT_PATH=/workspace/dataset/lerobot-molmoact2
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model molmoact2 --env libero
 
       - name: LIBERO MolmoAct2 evaluation test
@@ -1814,8 +1938,9 @@ jobs:
           bash tests/e2e_tests/embodied/run_eval.sh libero_10_molmoact2_eval
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-pi0-fast-libero-test:
     runs-on: embodied
@@ -1827,10 +1952,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export UV_TORCH_BACKEND=cu128
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh embodied --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn
 
@@ -1848,7 +1973,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-lingbotvlav2-robotwin-test:
     runs-on: embodied
@@ -1860,7 +1985,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOTWIN_PATH=/workspace/dataset/RoboTwin
@@ -1881,8 +2005,9 @@ jobs:
           bash tests/e2e_tests/embodied/run.sh robotwin_ppo_lingbotvlav2
 
       - name: Clean up
+        if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
 
   embodied-psi0-simple-test:
     runs-on: embodied
@@ -1895,10 +2020,10 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export SIMPLE_PATH=/workspace/dataset/psi0_simple/SIMPLE
+          export PSI0_PATH=/workspace/dataset/psi0_simple/Psi0
           bash requirements/install.sh embodied --model psi0 --env simple
 
       - name: SIMPLE OpenOven Psi0 PPO test
@@ -1922,4 +2047,4 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results
