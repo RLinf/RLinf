@@ -813,11 +813,13 @@ class Cluster:
         if cfg_python_path is not None:
             python_interpreter_path = cfg_python_path
         if interpreter_override is not None:
-            if self._num_nodes == 1 and not os.path.isfile(interpreter_override):
-                raise FileNotFoundError(
-                    f"python_interpreter_path {interpreter_override} for worker "
-                    f"{worker_name} does not exist."
-                )
+            if self._num_nodes == 1:
+                interpreter_override = os.path.abspath(interpreter_override)
+                if not os.path.isfile(interpreter_override):
+                    raise FileNotFoundError(
+                        f"python_interpreter_path {interpreter_override} for worker "
+                        f"{worker_name} does not exist."
+                    )
             python_interpreter_path = interpreter_override
 
         _profiling_cfg = (

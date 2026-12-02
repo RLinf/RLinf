@@ -4795,10 +4795,13 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
         prev_logprobs: torch.Tensor,
         *,
         enable_online_lerobot: bool = False,
+        env_name: str | None = None,
+        model_action_dim: int = 7,
+        model_envs: dict | None = None,
     ):
         worker = object.__new__(EnvWorker)
         worker.train_assignment = SimpleNamespace(
-            name=None,
+            name=env_name,
             cfg=OmegaConf.create(
                 {
                     "env_type": "libero",
@@ -4807,16 +4810,16 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
                 }
             ),
         )
-        worker.model_cfg = OmegaConf.create(
-            {
-                "model_type": model_type,
-                "num_action_chunks": 4,
-                "action_dim": 7,
-            }
-        )
+        model_cfg = {
+            "model_type": model_type,
+            "num_action_chunks": 4,
+            "action_dim": model_action_dim,
+        }
+        if model_envs is not None:
+            model_cfg["envs"] = model_envs
+        worker.model_cfg = OmegaConf.create(model_cfg)
         worker.enable_online_lerobot = enable_online_lerobot
         worker.use_external_reward_model = False
-        worker._env_action_dim = lambda name: 7
         worker.env_list = [
             SimpleNamespace(
                 chunk_step=lambda actions: (
@@ -4882,6 +4885,29 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
     assert torch.equal(out_psi0.transition.executed_mask, mask)
     assert step_psi0.prev_logprobs[0].sum().item() == -14.0
     assert step_psi0.prev_logprobs[1].sum().item() == -28.0
+
+    # 4. Heterogeneous model.envs.<name>.action_dim overrides the shared model action_dim.
+    het_worker = object.__new__(EnvWorker)
+    het_worker.model_cfg = OmegaConf.create(
+        {
+            "model_type": "openpi",
+            "action_dim": 14,
+            "envs": {"libero": {"action_dim": 7}, "robodojo": {"action_dim": 14}},
+        }
+    )
+    assert het_worker._env_action_dim("libero") == 7
+    assert het_worker._env_action_dim("robodojo") == 14
+    assert het_worker._env_action_dim("other") == 14
+    assert het_worker._env_action_dim(None) == 14
+    out_het, _, _ = _run(
+        "openpi",
+        {"valid_action_mask": mask},
+        torch.full((2, 4, 7), -1.0),
+        env_name="libero",
+        model_action_dim=14,
+        model_envs={"libero": {"action_dim": 7}},
+    )
+    assert out_het.transition.executed_mask is None
 
 
 def test_eval_receives_envs_with_different_policy_fields_separately():

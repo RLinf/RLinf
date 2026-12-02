@@ -8,7 +8,7 @@ RoboLab 训练与评测
 
    RoboLab (`NVlabs/RoboLab <https://github.com/NVlabs/RoboLab>`__).
 
-RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务，覆盖程序性、关系性和视觉能力，以及三个难度等级。RLinf 支持使用 OpenPI π₀.₅ policy 在 DROID joint-position 任务上开展 PPO 训练和评估。
+RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务，覆盖程序性、关系性和视觉能力，以及三个难度等级。RLinf 支持在 DROID joint-position 任务上用 OpenPI π₀.₅ 训练（PPO）和评测。
 
 概览
 ----
@@ -129,18 +129,18 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
          bash evaluations/run_eval.sh robolab robolab_pi05_droid_jointpos \
            rollout.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
-      日志与 TensorBoard 事件写入 ``logs/<timestamp>-<config_name>/`` 。
+      日志与 TensorBoard 事件写入 ``logs/<timestamp>-<config_name>/``。
 
-导出全部 120 个任务、配置任务步数上限以及运行完整 benchmark 的步骤见 :doc:`评估指南 <../../evaluations/guides/robolab>` 。
+导出全部 120 个任务、配置任务步数上限以及运行完整 benchmark 的步骤见 :doc:`评估指南 <../../evaluations/guides/robolab>`。
 
 .. warning::
 
-   保持 ``env.train.enable_offload: false`` 。RoboLab 不支持在 rollout 与训练之间挂起并恢复运行中的 Isaac Sim 环境。
+   保持 ``env.train.enable_offload: false``。RoboLab 不支持在 rollout 与训练之间挂起并恢复运行中的 Isaac Sim 环境。
 
 可视化与结果
 ------------
 
-PPO 训练期间在终端或 TensorBoard（``tensorboard --logdir ./logs --port 6006``\ ）中查看 ``env/success_once`` 和 ``env/return`` ，验证与评估期间查看 ``eval/success_once`` 和 ``eval/score`` 。训练指标定义见 :doc:`训练指标 <../../reference/metrics>` 。下面列出同一组 120 个任务、每任务 10 回合的基准评估结果；评估指标与日志说明见 :doc:`评估指南 <../../evaluations/guides/robolab>` 。
+PPO 训练期间在终端或 TensorBoard（``tensorboard --logdir ./logs --port 6006``）中查看 ``env/success_once`` 和 ``env/return``，验证与评估期间查看 ``eval/success_once`` 和 ``eval/score``。训练指标定义见 :doc:`训练指标 <../../reference/metrics>`。下面列出同一组 120 个任务、每任务 10 回合的基准评估结果；评估指标与日志说明见 :doc:`评估指南 <../../evaluations/guides/robolab>`。
 
 
 .. list-table::

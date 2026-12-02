@@ -151,6 +151,46 @@ def test_one_rank_keeps_a_single_interpreter_across_train_and_eval():
     with pytest.raises(ValueError, match="two interpreters"):
         resolve_env_worker_interpreter(cfg, 1, 2)
 
+    # Setting python_interpreter_path on only a subset of envs fails fast.
+    partial_cfg = OmegaConf.create(
+        {
+            "runner": {"only_eval": False, "val_check_interval": -1},
+            "env": {
+                "train": {
+                    "envs": {
+                        "libero": _env(
+                            "libero",
+                            1,
+                            num_workers=1,
+                            python_interpreter_path="/opt/venv/libero/bin/python",
+                        ),
+                        "robodojo": _env("robodojo", 1, num_workers=1),
+                    }
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="Set it on every env, or on none"):
+        resolve_env_worker_interpreter(partial_cfg, 0, 2)
+
+    # Setting python_interpreter_path on train but omitting it on eval fails fast.
+    one_sided_cfg = OmegaConf.create(
+        {
+            "runner": {"only_eval": False, "val_check_interval": 1},
+            "env": {
+                "train": env,
+                "eval": {
+                    "envs": {
+                        "libero": _env("libero", 1, num_workers=1),
+                        "robodojo": _env("robodojo", 1, num_workers=1),
+                    }
+                },
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="only one of them sets"):
+        resolve_env_worker_interpreter(one_sided_cfg, 0, 2)
+
 
 def test_listed_envs_get_contiguous_worker_blocks_sized_by_their_share():
     mode_cfg = _hetero_mode(libero=_env("libero", 48), maniskill=_env("maniskill", 16))
@@ -1453,6 +1493,32 @@ def test_hetero_model_envs_config_validation(monkeypatch):
     with pytest.raises(AssertionError, match="NFT training requires"):
         validate_model_envs(nft_cfg, nft_cfg.actor.model)
 
+    # OpenPI eval task also supports model.envs.
+    eval_task_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    with open_dict(eval_task_cfg):
+        eval_task_cfg.actor.model.openpi.task = "eval"
+    validate_model_envs(eval_task_cfg, eval_task_cfg.actor.model)
+
+    # Unsupported OpenPI tasks, short_memory=True, and unknown keys fail fast.
+    for bad_task in ("dagger", "dsrl", "sft", None):
+        bad_task_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        with open_dict(bad_task_cfg):
+            bad_task_cfg.actor.model.openpi.task = bad_task
+        with pytest.raises(AssertionError, match="OpenPI task 'rl' or 'eval'"):
+            validate_model_envs(bad_task_cfg, bad_task_cfg.actor.model)
+
+    short_mem_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    with open_dict(short_mem_cfg):
+        short_mem_cfg.actor.model.openpi.short_memory = True
+    with pytest.raises(AssertionError, match=r"openpi\.short_memory=True"):
+        validate_model_envs(short_mem_cfg, short_mem_cfg.actor.model)
+
+    typo_key_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    with open_dict(typo_key_cfg):
+        typo_key_cfg.actor.model.envs.libero.norm_stat_path = "/tmp/stats.json"
+    with pytest.raises(AssertionError, match="norm_stat_path"):
+        validate_model_envs(typo_key_cfg, typo_key_cfg.actor.model)
+
     # Models that have not registered per-env validation fail fast.
     unsupported_cfg = OmegaConf.create(
         {
@@ -1467,3 +1533,48 @@ def test_hetero_model_envs_config_validation(monkeypatch):
     )
     with pytest.raises(ValueError, match="not supported by model_type='openvla'"):
         validate_model_envs(unsupported_cfg, unsupported_cfg.actor.model)
+
+
+@pytest.mark.parametrize(
+    ("config_name", "env_type"),
+    [
+        ("robodojo_put_bottles_into_dustbin_ppo_openpi_pi05", "robodojo"),
+        ("robolab_banana_in_bowl_ppo_openpi_pi05", "robolab"),
+    ],
+)
+def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, env_type):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = root / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setattr(config_module, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        config_module,
+        "HybridComponentPlacement",
+        lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
+    )
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(config_name=config_name)
+
+    validate_embodied_cfg(cfg)
+
+    train_offload_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    train_offload_cfg.env.train.enable_offload = True
+    with pytest.raises(
+        AssertionError, match=f"enable_offload must be false for {env_type}"
+    ):
+        validate_embodied_cfg(train_offload_cfg)
+
+    eval_offload_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    eval_offload_cfg.env.eval.enable_offload = True
+    with pytest.raises(
+        AssertionError, match=f"enable_offload must be false for {env_type}"
+    ):
+        validate_embodied_cfg(eval_offload_cfg)

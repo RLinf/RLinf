@@ -146,11 +146,11 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
            robodojo_put_bottles_into_dustbin_pi05_eval \
            rollout.model.model_path="$ROBODOJO_ASSETS_ROOT/ckpt/RoboDojo/Pi_05_robodojo_arx_x5"
 
-      日志与 TensorBoard 事件写入 ``logs/<timestamp>-<config_name>/`` 。
+      日志与 TensorBoard 事件写入 ``logs/<timestamp>-<config_name>/``。
 
       .. warning::
 
-         保持 ``env.train.enable_offload: false`` 。RoboDojo 不支持在 rollout 与训练之间挂起并恢复运行中的仿真器。
+         保持 ``env.train.enable_offload: false``。RoboDojo 不支持在 rollout 与训练之间挂起并恢复运行中的仿真器。
 
    .. tab-item:: 仅安装环境
       :sync: env-only
@@ -231,7 +231,7 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
 可视化与结果
 ----------------------------------------
 
-执行 ``tensorboard --logdir ./logs --port 6006`` 启动 TensorBoard，查看 ``env/success_once``\ （PPO 训练）和 ``eval/success_once``\ （验证与评估）。传入 ``env.eval.video_cfg.save_video=True`` 可保存评估视频，完整指标定义见 :doc:`训练指标 <../../reference/metrics>` 。
+执行 ``tensorboard --logdir ./logs --port 6006`` 启动 TensorBoard，查看 ``env/success_once``\ （PPO 训练）和 ``eval/success_once``\ （验证与评估）。传入 ``env.eval.video_cfg.save_video=True`` 可保存评估视频，完整指标定义见 :doc:`训练指标 <../../reference/metrics>`。
 
 .. dropdown:: 常见问题
 

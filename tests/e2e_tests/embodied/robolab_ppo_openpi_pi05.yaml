@@ -114,8 +114,6 @@ actor:
       task: rl
       config_name: pi05_droid_robolab
       num_images_in_input: 2
-      action_chunk: 15
-      action_env_dim: 8
       model_action_dim: 32
       value_after_vlm: true
       torch_compile: false

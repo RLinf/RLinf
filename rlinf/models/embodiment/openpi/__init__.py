@@ -447,10 +447,34 @@ def _resolve_data_kwargs(cfg):
     return data_kwargs
 
 
+_OPENPI_ENV_FIELDS = frozenset(
+    {
+        "config_name",
+        "action_dim",
+        "norm_stats_path",
+        "adapt_to_pi",
+        "extra_delta_transform",
+    }
+)
+
+
 def validate_env_cfg(model_cfg: Any, env_name: str, env_model_cfg: Any) -> None:
     """Validate one ``model.envs.<env_name>`` entry for OpenPI."""
     from omegaconf import OmegaConf
 
+    raw_task = OmegaConf.select(model_cfg, "openpi.task", default="sft")
+    task = str(raw_task).lower() if raw_task is not None else "sft"
+    assert task in ("rl", "eval"), (
+        f"model.envs is only supported for OpenPI task 'rl' or 'eval', got {task!r}."
+    )
+    assert not bool(
+        OmegaConf.select(model_cfg, "openpi.short_memory", default=False)
+    ), "model.envs is not supported with openpi.short_memory=True."
+    unknown = {str(k) for k in env_model_cfg.keys()} - _OPENPI_ENV_FIELDS
+    assert not unknown, (
+        f"model.envs.{env_name} may set {sorted(_OPENPI_ENV_FIELDS)}, "
+        f"got {sorted(unknown)}."
+    )
     config_name = env_model_cfg.get("config_name")
     assert isinstance(config_name, str) and config_name.strip(), (
         f"model.envs.{env_name}.config_name must be a non-empty string, "
@@ -500,16 +524,17 @@ def _install_env_ios(model, cfg) -> None:
         build_openpi_transforms,
     )
 
-    if not isinstance(model, EnvIO):
-        return
     envs = OmegaConf.select(cfg, "envs", default=None)
     if not envs:
+        return
+    for name, spec in envs.items():
+        validate_env_cfg(cfg, str(name), spec)
+    if not isinstance(model, EnvIO):
         return
     shared = _shared_openpi_model_config(model)
     data_fields = ("adapt_to_pi", "extra_delta_transform")
     for name, spec in envs.items():
         env_name = str(name)
-        validate_env_cfg(cfg, env_name, spec)
         config_name = str(spec["config_name"])
         action_env_dim = int(spec["action_dim"])
         if action_env_dim > int(model.action_dim):

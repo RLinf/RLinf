@@ -65,7 +65,7 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
 
 ``num_workers`` 须全部显式配置，或全部省略。显式配置时，各环境的 ``num_workers`` 之和必须等于 ``env`` placement 的 worker 数，``total_num_envs`` 须能被 ``num_workers`` 整除，且每个 worker 承载的环境数相同。
 
-``python_interpreter_path`` 在每个启用的环境布局中须全配或全不配：要么为 ``env.train.envs`` 下的所有环境都指定解释器路径，要么全部省略以使用节点默认 Python。开启验证或评估时，``env.eval.envs`` 遵循相同规则。同一 env rank 上的 train 与 eval 共用同一个进程，因此两者的 ``python_interpreter_path`` 必须一致（或同时省略）。每个解释器都需要能导入 ``rlinf``、Ray 以及对应的仿真器。
+``python_interpreter_path`` 在每个启用的环境布局中须全配或全不配：要么为 ``env.train.envs`` 下的所有环境都指定解释器路径，要么全部省略以使用节点默认 Python。开启验证或评估时，``env.eval.envs`` 遵循相同规则。同一 env rank 上的 train 与 eval 共用同一个进程，因此两者的 ``python_interpreter_path`` 必须一致（或同时省略）。每个解释器都需要能导入 ``rlinf``、Ray 以及对应的仿真器，且各虚拟环境应安装相同版本的 Ray，避免 worker 启动时报错。
 
 在分给自己的 worker 上，一份环境配置的行为与它单独运行时相同：随机种子和重置状态只在它自己的 worker 之间划分， ``override_cfgs`` 列表也是每个 worker 对应一项。
 
@@ -185,16 +185,16 @@ OpenVLA-OFT GRPO（ManiSkill 与 LIBERO）
 5. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-maniskill_libero_grpo_openvlaoft/`` ）中确认同时出现 ``env/libero_10/success_once`` （初始约 0.2）、 ``env/maniskill/success_once`` （初始约 0.09）和汇总的 ``env/success_once`` 。eval 和 rollout 指标采用同样的 ``<group>/<name>/<metric>`` 命名，视频保存在 ``<video_base_dir>/seed_<n>/<name>/`` 。如需查看各环境耗时，可设置 ``runner.per_worker_log: True`` 并查看 ``time/env/interact`` 。
 
 OpenPI 三仿真器 PPO
-~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~
 
 ``libero_robodojo_robolab_ppo_openpi_pi05`` 配置用 PPO 同时在三个仿真器上训练同一个共享的 OpenPI π₀.₅ policy。三个环境分别使用各自的相机布局、状态维度、动作维度（7、14、8）和独立 Python 环境。
 
 前置条件：
 
 - **硬件**：4 张 GPU（GPU 0–2 分别运行 LIBERO、RoboDojo 和 RoboLab 的 env worker，GPU 3 运行 actor 与 rollout）。
-- **资产与权重**：RoboDojo 场景资产（见 :doc:`../examples/embodied/robodojo` ）、一份共享的 OpenPI π₀.₅ checkpoint（例如 ``RLinf/RLinf-Pi05-LIBERO-SFT`` ），以及各仿真器对应的 ``norm_stats.json`` 。
+- **资产与权重**：RoboDojo 场景资产（见 :doc:`../examples/embodied/robodojo`）、一份共享的 OpenPI π₀.₅ checkpoint（例如 ``RLinf/RLinf-Pi05-LIBERO-SFT``），以及各仿真器对应的 ``norm_stats.json``\ （LIBERO 来自 ``RLinf-Pi05-LIBERO-SFT``，RoboDojo 来自 :doc:`../examples/embodied/robodojo` 转换后的 checkpoint，RoboLab 来自 :doc:`../examples/embodied/robolab` 的 ``RLinf/RLinf-Pi05-RoboLab-droid-jointpos``）。
 
-1. 将三个仿真器安装到独立虚拟环境（各仿真器的额外前置条件见 :doc:`../examples/embodied/robodojo` 与 :doc:`../examples/embodied/robolab` ）：
+1. 将三个仿真器安装到独立虚拟环境（各仿真器的额外前置条件见 :doc:`../examples/embodied/robodojo` 与 :doc:`../examples/embodied/robolab`）：
 
    .. code-block:: bash
 
@@ -202,27 +202,30 @@ OpenPI 三仿真器 PPO
       bash requirements/install.sh embodied --model openpi --env robodojo --venv .venv-robodojo
       bash requirements/install.sh embodied --model openpi --env robolab --venv .venv-robolab
 
-2. 编辑 ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` ，填写本地路径：
+2. 在 ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` 中填写本地路径（或启动时通过 Hydra CLI 覆盖）：
 
-   - ``env.train.envs.<name>.python_interpreter_path`` ：分别指向 ``libero`` 、 ``robodojo`` 和 ``robolab`` 的 Python 解释器（开启验证时， ``env.eval.envs.<name>.python_interpreter_path`` 需填写相同路径）。
-   - ``env.train.envs.robodojo.assets_path`` ：指向 RoboDojo ``Assets/`` 的父目录（开启验证时同步设置 ``env.eval.envs.robodojo.assets_path`` ）。
-   - ``actor.model.model_path`` ：指向共享的 OpenPI π₀.₅ checkpoint 目录（ ``rollout.model.model_path`` 自动复用该值）。
-   - ``actor.model.envs.<name>.norm_stats_path`` ：分别为 ``libero`` 、 ``robodojo`` 和 ``robolab`` 指定归一化统计文件。正式训练前，将 RoboDojo 和 RoboLab 指向各自对应的 ``norm_stats.json`` ，保证状态与动作尺度一致。
+   - ``env.train.envs.<name>.python_interpreter_path``：分别指向 ``libero``、``robodojo`` 和 ``robolab`` 的 Python 解释器。建议使用绝对路径（单节点下也支持仓库相对路径）；开启验证时，``env.eval.envs.<name>.python_interpreter_path`` 需填写相同路径。
+   - ``ROBODOJO_ASSETS_ROOT``：启动前导出指向 RoboDojo ``Assets/`` 父目录的环境变量，做法与 :doc:`../examples/embodied/robodojo` 一致。
+   - ``actor.model.model_path``：指向共享的 OpenPI π₀.₅ checkpoint 目录（``rollout.model.model_path`` 自动复用该值）。
+   - ``actor.model.envs.<name>.norm_stats_path``：为各仿真器指定归一化统计文件。正式训练前，将 RoboDojo 和 RoboLab 指向各自对应的 ``norm_stats.json``，保证状态与动作尺度一致。
 
-3. 默认预设面向快速验证；正式训练前按以下方式调整训练与 rollout 配置：
-
-   - 调大 ``runner.max_epochs`` 、 ``runner.val_check_interval`` 、 ``runner.save_interval`` 和 ``actor.model.num_steps`` 。
-   - 调大各环境的 ``max_episode_steps`` 与 ``max_steps_per_rollout_epoch`` ，每个 rollout 步数保持为 ``actor.model.num_action_chunks`` 的整数倍。
-   - 确保所有环境的 chunk transition 总数（各环境 ``total_num_envs * rollout_epoch * (max_steps_per_rollout_epoch / num_action_chunks)`` 之和）能被 ``actor.global_batch_size`` 整除。例如每个仿真器 2 个环境、rollout epoch 为 1、动作块长度为 10 时，160 / 160 / 80 的 rollout 步数产生 32 + 32 + 16 = 80 个样本，可被 5 整除。
-   - 关闭各环境的 ``video_cfg.save_video`` 以加快长程训练速度。
-
-4. 激活任意一个 OpenPI 虚拟环境（例如 ``source .venv-libero/bin/activate`` ），在仓库根目录启动训练：
+3. 激活任意一个 OpenPI 虚拟环境（例如 ``source .venv-libero/bin/activate``），在仓库根目录启动训练：
 
    .. code-block:: bash
 
+      export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
       bash examples/embodiment/run_embodiment.sh libero_robodojo_robolab_ppo_openpi_pi05
 
-5. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-libero_robodojo_robolab_ppo_openpi_pi05/`` ）中查看 ``env/libero/success_once`` 、 ``env/robodojo/success_once`` 和 ``env/robolab/success_once`` 。
+4. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-libero_robodojo_robolab_ppo_openpi_pi05/``）中查看 ``env/libero/success_once``、``env/robodojo/success_once`` 和 ``env/robolab/success_once``。
+
+.. dropdown:: 调整为完整训练
+
+   默认预设面向快速验证，正式训练前按以下方式调整训练与 rollout 配置：
+
+   - 调大 ``runner.max_epochs``、``runner.val_check_interval``、``runner.save_interval`` 和 ``actor.model.num_steps``。
+   - 调大各环境的 ``max_episode_steps`` 与 ``max_steps_per_rollout_epoch``，每个 rollout 步数保持为 ``actor.model.num_action_chunks`` 的整数倍。
+   - 确保所有环境的 chunk transition 总数（各环境 ``total_num_envs * rollout_epoch * (max_steps_per_rollout_epoch / num_action_chunks)`` 之和）能被 ``actor.global_batch_size`` 整除。例如每个仿真器 2 个环境、rollout epoch 为 1、动作块长度为 10 时，160 / 160 / 80 的 rollout 步数产生 32 + 32 + 16 = 80 个样本，可被 5 整除。
+   - 关闭各环境的 ``video_cfg.save_video`` 以加快长程训练速度。
 
 支持范围
 --------

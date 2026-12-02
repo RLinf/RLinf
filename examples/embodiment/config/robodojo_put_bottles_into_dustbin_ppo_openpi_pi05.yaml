@@ -29,7 +29,7 @@ runner:
   max_epochs: 200
   max_steps: -1
   only_eval: false
-  val_check_interval: 10
+  val_check_interval: -1
   save_interval: 20
   resume_dir: null
   ckpt_path: null
@@ -75,6 +75,7 @@ env:
     seeds_path: null
     task_config:
       random: true
+      save_dir: ${runner.logger.log_path}/robodojo_train
   eval:
     rollout_epoch: 1
     total_num_envs: 1
@@ -86,8 +87,11 @@ env:
     max_episode_steps: 700
     state_action_order: aloha
     seeds_path: ${oc.env:REPO_PATH}/rlinf/envs/sim/robodojo/seeds/eval_seeds.json
+    video_cfg:
+      video_base_dir: ${runner.logger.log_path}/video/eval
     task_config:
       random: false
+      save_dir: ${runner.logger.log_path}/robodojo_eval
 
 rollout:
   group_name: RolloutGroup
@@ -119,7 +123,6 @@ actor:
       task: rl
       config_name: pi05_aloha_robotwin
       num_images_in_input: 3
-      action_env_dim: 14
       model_action_dim: 32
       value_after_vlm: true
       torch_compile: false

@@ -1648,8 +1648,24 @@ def test_openpi_env_io_reads_history():
     )
 
 
-def test_openpi_env_io_dispatches_per_env_pipelines_by_env_name():
-    pytest.importorskip("openpi")
+def test_openpi_env_io_dispatches_per_env_pipelines_by_env_name(monkeypatch):
+    if importlib.util.find_spec("openpi") is None:
+        openpi_pkg = ModuleType("openpi")
+        transforms_mod = ModuleType("openpi.transforms")
+
+        def _compose(fns):
+            def _apply(sample):
+                for fn in fns:
+                    sample = fn(sample)
+                return sample
+
+            return _apply
+
+        transforms_mod.compose = _compose
+        openpi_pkg.transforms = transforms_mod
+        monkeypatch.setitem(sys.modules, "openpi", openpi_pkg)
+        monkeypatch.setitem(sys.modules, "openpi.transforms", transforms_mod)
+
     from rlinf.models.embodiment.openpi.env_io import EnvIO
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
