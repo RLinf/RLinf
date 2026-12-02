@@ -306,14 +306,14 @@ The logged elapsed time for all 50 steps, including checkpoint saving, is **9.59
 
 The following four runs compare HF and SGLang with both FP32 options enabled, plus two SGLang ablations that disable either FP32 master weights or FP32 EMA while keeping the other enabled. Each curve shows the first 50 steps on the same 4× A800 setup, with a micro batch size of 16 and a global batch size of 1024. Faint lines show raw training-rollout success rates; bold lines show a trailing 5-step mean.
 
-.. figure:: /_static/images/cosmos3/nft_50step_time_success.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3/nft_50step_time_success.png
    :width: 100%
    :align: center
    :alt: Training success rate versus elapsed time for HF, SGLang, and two FP32 ablations.
 
    Success rate versus elapsed training time. Time includes checkpoint saving and excludes worker and model initialization.
 
-.. figure:: /_static/images/cosmos3/nft_50step_step_success.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3/nft_50step_step_success.png
    :width: 100%
    :align: center
    :alt: Training success rate versus step for HF, SGLang, and two FP32 ablations.

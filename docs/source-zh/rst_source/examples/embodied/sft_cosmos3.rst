@@ -306,14 +306,14 @@ Cosmos3-Edge Diffusion-NFT 训练重点关注以下指标：
 
 下面四组实验对比了同时开启 FP32 master weights 和 FP32 EMA 的 HF、SGLang，以及分别只关闭其中一项的两组 SGLang 消融实验。实验均使用相同的 4 张 A800，micro batch size 为 16，global batch size 为 1024，曲线统一取前 50 步。浅线表示训练 rollout 成功率的原始值，粗线表示最近 5 步的移动平均。
 
-.. figure:: /_static/images/cosmos3/nft_50step_time_success.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3/nft_50step_time_success.png
    :width: 100%
    :align: center
    :alt: HF、SGLang 及两组 FP32 消融实验的训练成功率随时间变化曲线。
 
    成功率随累计训练时间的变化。时间包含 checkpoint 保存耗时，不含 worker 和模型初始化。
 
-.. figure:: /_static/images/cosmos3/nft_50step_step_success.png
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3/nft_50step_step_success.png
    :width: 100%
    :align: center
    :alt: HF、SGLang 及两组 FP32 消融实验的训练成功率随步数变化曲线。
