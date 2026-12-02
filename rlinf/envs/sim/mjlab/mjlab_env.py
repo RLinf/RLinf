@@ -207,7 +207,12 @@ class MjlabEnv(gym.Env):
                 f"found groups {sorted(obs_dict.keys())}."
             )
         wrapped: dict[str, Any] = {"states": obs_dict[self.actor_obs_key].clone()}
-        if self.critic_obs_key is not None and self.critic_obs_key in obs_dict:
+        if self.critic_obs_key is not None:
+            if self.critic_obs_key not in obs_dict:
+                raise KeyError(
+                    f"Expected critic observation group {self.critic_obs_key!r}, "
+                    f"found groups {sorted(obs_dict.keys())}."
+                )
             wrapped["critic_states"] = obs_dict[self.critic_obs_key].clone()
         if self._save_video:
             frame = self.env.render()

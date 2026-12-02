@@ -30,21 +30,18 @@ class EmpiricalNormalization(nn.Module):
     Args:
         shape: Feature dimension of the observation vector.
         eps: Floor added to the standard deviation to avoid division by zero.
-        until: Optional sample count cap after which statistics freeze.
     """
 
     def __init__(
         self,
         shape: int,
         eps: float = 1e-2,
-        until: int | None = None,
     ) -> None:
         super().__init__()
         if shape < 1:
             raise ValueError(f"shape must be positive, got {shape}.")
         self.shape = int(shape)
         self.eps = float(eps)
-        self.until = until
         self.register_buffer("_mean", torch.zeros(1, self.shape, dtype=torch.float32))
         self.register_buffer("_var", torch.ones(1, self.shape, dtype=torch.float32))
         self.register_buffer("_std", torch.ones(1, self.shape, dtype=torch.float32))
@@ -70,8 +67,6 @@ class EmpiricalNormalization(nn.Module):
         When distributed training is initialized, batch moments are all-reduced
         across data-parallel ranks so every worker keeps identical statistics.
         """
-        if self.until is not None and int(self.count.item()) >= self.until:
-            return
         flat = (
             x.detach()
             .reshape(-1, self.shape)

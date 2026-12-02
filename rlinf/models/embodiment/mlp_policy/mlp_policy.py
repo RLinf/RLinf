@@ -62,6 +62,7 @@ class MLPPolicy(nn.Module, BasePolicy):
 
         self.value_granularity = value_granularity
         self.obs_normalization = bool(obs_normalization)
+        self.has_value_head = bool(add_value_head)
 
         assert add_value_head + add_q_head <= 1
         output_dim = (
@@ -79,7 +80,7 @@ class MLPPolicy(nn.Module, BasePolicy):
             else nn.Identity()
         )
 
-        if add_value_head:
+        if self.has_value_head:
             self.value_head = ValueHead(
                 self.critic_obs_dim,
                 hidden_sizes=critic_hidden_sizes,
@@ -279,7 +280,7 @@ class MLPPolicy(nn.Module, BasePolicy):
             entropy = probs.entropy()
             output_dict.update(entropy=entropy)
         if compute_values:
-            if getattr(self, "value_head", None):
+            if self.has_value_head:
                 values = self.value_head(self._encode_critic_obs(states, critic_states))
                 output_dict.update(values=values)
             else:
@@ -337,7 +338,7 @@ class MLPPolicy(nn.Module, BasePolicy):
             action = raw_action
 
         chunk_actions = action.reshape(-1, self.num_action_chunks, self.action_dim)
-        if hasattr(self, "value_head") and calculate_values:
+        if self.has_value_head and calculate_values:
             chunk_values = self.value_head(
                 self._encode_critic_obs(states, critic_states)
             )
@@ -348,12 +349,12 @@ class MLPPolicy(nn.Module, BasePolicy):
 
     def supports_value_only_bootstrap(self) -> bool:
         """Return whether this policy instance has a value head for bootstrap."""
-        return hasattr(self, "value_head")
+        return self.has_value_head
 
     @torch.inference_mode()
     def predict_value_batch(self, env_obs):
         """Compute value estimates without sampling actions."""
-        if not hasattr(self, "value_head"):
+        if not self.has_value_head:
             raise NotImplementedError(
                 "MLPPolicy.predict_value_batch requires add_value_head=True."
             )
@@ -442,7 +443,7 @@ class MLPPolicy(nn.Module, BasePolicy):
             ),
         }
         external_inputs = {"states"}
-        if calculate_values and hasattr(self, "value_head"):
+        if calculate_values and self.has_value_head:
             inputs["critic_states"] = torch.zeros(
                 (batch_size, self.critic_obs_dim), device=device, dtype=dtype
             )
@@ -534,7 +535,7 @@ class MLPPolicy(nn.Module, BasePolicy):
                 )
             graph_name = f"action_generation_{self.independent_std}_{self.final_tanh}_{mode}_{calculate_values}"
             inputs = {"states": states}
-            if calculate_values and hasattr(self, "value_head"):
+            if calculate_values and self.has_value_head:
                 inputs["critic_states"] = (
                     states if critic_states is None else critic_states
                 )

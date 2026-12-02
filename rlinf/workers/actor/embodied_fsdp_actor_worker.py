@@ -935,7 +935,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         self.model.train()
         self._order_training_batch()
-        self._update_obs_normalizers()
 
         metrics = {}
         if self.cfg.algorithm.get("recompute_logprobs", False):
@@ -981,6 +980,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 if len(lr_list) > 1:
                     data["critic/lr"] = lr_list[1]
                 append_to_dict(metrics, data)
+        # Update normalizers after training so PPO ratios match rollout stats.
+        self._update_obs_normalizers()
         # put LR scheduler step here
         self.lr_scheduler.step()
         self.optimizer.zero_grad()

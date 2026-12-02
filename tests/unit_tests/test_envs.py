@@ -936,3 +936,17 @@ def test_mjlab_env_preserves_terminal_obs_and_logs_with_auto_reset(monkeypatch):
     with pytest.raises(ValueError, match="auto_reset=True"):
         no_reset_env.chunk_step(torch.zeros(2, 2, 14))
     no_reset_env.close()
+
+    missing_critic_env = MjlabEnv(
+        cfg=OmegaConf.merge(cfg, {"critic_obs_key": "missing_critic"}), num_envs=2
+    )
+    with pytest.raises(KeyError, match="Expected critic observation group"):
+        missing_critic_env.reset()
+    missing_critic_env.close()
+
+    no_critic_env = MjlabEnv(
+        cfg=OmegaConf.merge(cfg, {"critic_obs_key": None}), num_envs=2
+    )
+    obs_no_critic, _ = no_critic_env.reset()
+    assert "critic_states" not in obs_no_critic
+    no_critic_env.close()
