@@ -106,7 +106,7 @@
    * - ``--env``\ （:doc:`真机 <../examples/real_world_index>`）
      - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``lekiwi``、``piper``、``so101``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
    * - ``--engine``
-     - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
+     - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）、``duort``\ （``embodied`` 搭配 ``--model openpi``，见 :doc:`../guides/rollout-engines/duort`）
    * - ``--platform``
      - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``\ （Intel XPU 使用 PyTorch XPU 环境，暂未通过 ``--platform`` 选项安装，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
 

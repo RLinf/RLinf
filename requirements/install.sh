@@ -134,10 +134,11 @@ USE_MIRRORS=0
 # a proxy that is fast on its network. It only takes effect with --use-mirror,
 # where it defaults to https://gh-proxy.com/ (see setup_mirror).
 GITHUB_PREFIX="${GITHUB_PREFIX:-}"
+USER_TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-}"
 NO_ROOT=0
 NO_INSTALL_RLINF_CMD="--no-install-project"
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
-SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
+SUPPORTED_ENGINES=("sglang" "vllm" "phyai" "duort")
 SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "openwam" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
 SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
 
@@ -168,7 +169,7 @@ Common options:
                            +rocm<version> wheel on https://download.pytorch.org/whl/torch/,
                            unless the model or environment selects its own recipe.
     --engine <name>        Rollout engine: sglang or vllm for target=agentic (default: sglang),
-                           or phyai for target=embodied (requires --model openpi --env libero).
+                           or phyai / duort for target=embodied.
                            One venv holds one engine -- they pin the
                            same kernel libraries to different versions, so run install.sh
                            twice with different --venv to get both.
@@ -386,27 +387,34 @@ validate_engine() {
     [ -z "$ENGINE" ] && return 0
 
     if [ "$TARGET" = "embodied" ]; then
-        if [ "$ENGINE" != "phyai" ]; then
-            echo "target=embodied supports only --engine phyai." >&2
-            exit 1
-        fi
-        if [ "$MODEL" != "openpi" ] || [ "$ENV_NAME" != "libero" ]; then
-            echo "--engine phyai currently requires --model openpi --env libero." >&2
+        if [ "$ENGINE" != "phyai" ] && [ "$ENGINE" != "duort" ]; then
+            echo "target=embodied supports only --engine phyai or --engine duort." >&2
             exit 1
         fi
         if [ "$PLATFORM" != "nvidia" ]; then
-            echo "--engine phyai currently requires --platform nvidia." >&2
+            echo "--engine ${ENGINE} currently requires --platform nvidia." >&2
             exit 1
         fi
-        local py_major py_minor _py_patch
-        IFS='.' read -r py_major py_minor _py_patch <<< "$PYTHON_VERSION"
-        if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 12 ]; }; then
-            echo "--engine phyai requires Python >=3.12 (got ${PYTHON_VERSION})." >&2
-            exit 1
+        if [ "$ENGINE" = "phyai" ]; then
+            if [ "$MODEL" != "openpi" ] || [ "$ENV_NAME" != "libero" ]; then
+                echo "--engine phyai currently requires --model openpi --env libero." >&2
+                exit 1
+            fi
+            local py_major py_minor _py_patch
+            IFS='.' read -r py_major py_minor _py_patch <<< "$PYTHON_VERSION"
+            if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 12 ]; }; then
+                echo "--engine phyai requires Python >=3.12 (got ${PYTHON_VERSION})." >&2
+                exit 1
+            fi
+        elif [ "$ENGINE" = "duort" ]; then
+            if [ "$MODEL" != "openpi" ]; then
+                echo "--engine duort currently requires --model openpi." >&2
+                exit 1
+            fi
         fi
     elif [ "$TARGET" = "agentic" ]; then
-        if [ "$ENGINE" = "phyai" ]; then
-            echo "--engine phyai is supported only with target=embodied." >&2
+        if [ "$ENGINE" = "phyai" ] || [ "$ENGINE" = "duort" ]; then
+            echo "--engine ${ENGINE} is supported only with target=embodied." >&2
             exit 1
         fi
     else
@@ -2973,6 +2981,36 @@ print(
 PYEOF
 }
 
+install_duort_runtime() {
+    local torch_before duort_spec
+    torch_before="$(python -c 'import torch; print(torch.__version__)')"
+    detect_cuda_major_minor >/dev/null
+    duort_spec="${DUORT_PIP_SPEC:-git+${GITHUB_PREFIX}https://github.com/duort-project/duort.git@e32023bc2527a5367001001b76c11afa01be7f59}"
+    uv pip install --no-config "setuptools>=77.0.3,<82" wheel ninja
+    TORCH_CUDA_ARCH_LIST="${USER_TORCH_CUDA_ARCH_LIST:-8.0;8.6;8.9;9.0;10.0;12.0+PTX}" \
+        uv pip install --no-config --no-deps --no-build-isolation "$duort_spec"
+    python - "$torch_before" <<'PYEOF'
+import sys
+from importlib.metadata import version
+
+import duort._duort_C as _duort_C
+import torch
+from duort import Engine
+from duort.rl import RolloutEngine, flow_sde_sigmas
+
+expected_torch = sys.argv[1]
+if torch.__version__ != expected_torch:
+    raise SystemExit(
+        f"DuoRT installation changed Torch: {expected_torch} -> {torch.__version__}."
+    )
+assert all((_duort_C, Engine, RolloutEngine, flow_sde_sigmas))
+print(
+    "[install.sh] DuoRT import smoke passed; "
+    f"duort={version('duort')}, torch={torch.__version__}."
+)
+PYEOF
+}
+
 install_psi0_model() {
     case "$ENV_NAME" in
         simple)
@@ -5148,6 +5186,8 @@ main() {
             esac
             if [ "$ENGINE" = "phyai" ]; then
                 install_phyai_runtime
+            elif [ "$ENGINE" = "duort" ]; then
+                install_duort_runtime
             fi
             ;;
         agentic)

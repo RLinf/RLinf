@@ -1177,6 +1177,53 @@ jobs:
           ray stop --force || true
           rm -rf "$GITHUB_WORKSPACE/.venv" ../results
 
+  embodied-openpi-libero-duort-test:
+    runs-on: embodied
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create DuoRT environment
+        timeout-minutes: 20
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          rm -rf "$GITHUB_WORKSPACE/.venv"
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          bash requirements/install.sh \
+            --python 3.12 \
+            --venv .venv \
+            --install-rlinf \
+            embodied \
+            --model openpi \
+            --env libero \
+            --engine duort
+
+      - name: DuoRT rollout worker unit tests
+        timeout-minutes: 5
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_models.py -k duort
+
+      - name: Libero-Spatial PPO OpenPI Pi05 DuoRT test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_openpi_pi05_duort_ci
+
+      - name: Clean up
+        if: always()
+        run: |
+          source .venv/bin/activate 2>/dev/null || true
+          ray stop --force || true
+          rm -rf "$GITHUB_WORKSPACE/.venv" ../results
+
   embodied-openpi-maniskill-gsenv-test:
     runs-on: embodied
     steps:

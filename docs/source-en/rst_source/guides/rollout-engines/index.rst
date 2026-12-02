@@ -1,7 +1,7 @@
 Rollout Backends
 ================
 
-Pick these guides when selecting or tuning a rollout engine: switching SGLang and vLLM versions, running a standalone SGLang router/server, calling inference over HTTP, or accelerating embodied VLA rollouts with PhyAI and ApxInf.
+Pick these guides when selecting or tuning a rollout engine: switching SGLang and vLLM versions, running a standalone SGLang router/server, calling inference over HTTP, or accelerating embodied VLA rollouts with PhyAI, DuoRT, and ApxInf.
 
 .. grid:: 1 2 3 3
    :gutter: 2
@@ -30,6 +30,12 @@ Pick these guides when selecting or tuning a rollout engine: switching SGLang an
 
       Accelerate π₀.₅ policy inference on LIBERO with PhyAI for PPO training or standalone HTTP evaluation.
 
+   .. grid-item-card:: DuoRT Rollout Backend
+      :link: duort
+      :link-type: doc
+
+      Accelerate VLA rollouts with DuoRT's decoupled Slow-Fast CUDA-Graph engine for PPO training with in-place weight updates and asynchronous RTC evaluation.
+
    .. grid-item-card:: ApxInf Rollout Backend
       :link: ../apxinf
       :link-type: doc
@@ -43,4 +49,5 @@ Pick these guides when selecting or tuning a rollout engine: switching SGLang an
    SGLang Server & Routing <../sglang_server>
    Inference HTTP Client <../inference_http_client>
    PhyAI Rollout Backend <phyai>
+   DuoRT Rollout Backend <duort>
    ApxInf Rollout Backend <../apxinf>
