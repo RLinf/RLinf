@@ -198,7 +198,8 @@ def test_robodojo_in_process_mode_uses_direct_vector_env_without_ray(
     monkeypatch, tmp_path
 ):
     _install_fake_robodojo_runtime(monkeypatch)
-    monkeypatch.delenv("ROBODOJO_ASSETS_ROOT", raising=False)
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "")
+    monkeypatch.delenv("ROBODOJO_ASSETS_ROOT")
     monkeypatch.setattr(
         mod.ray,
         "get",
@@ -274,7 +275,7 @@ def test_robodojo_close_is_idempotent_when_bridge_close_raises(monkeypatch):
 
 def test_robodojo_worker_mode_uses_remote_vector_env(monkeypatch, tmp_path):
     actor = _FakeActorHandle()
-    spawned, killed, ray_state = _patch_ray_actor(monkeypatch, actor)
+    spawned, killed, _ray_state = _patch_ray_actor(monkeypatch, actor)
     monkeypatch.setattr(mod, "_create_curobo_configs", lambda _root: None)
 
     assets_dir = tmp_path / "assets_root"
@@ -311,12 +312,13 @@ def test_robodojo_worker_mode_uses_remote_vector_env(monkeypatch, tmp_path):
 
     # Closing after Ray shuts down must be a safe no-op.
     actor2 = _FakeActorHandle()
-    _patch_ray_actor(monkeypatch, actor2)
+    _spawned2, killed2, ray_state2 = _patch_ray_actor(monkeypatch, actor2)
     remote = _RemoteVectorEnv({}, 1, [0], {})
     actor2.calls.clear()
-    monkeypatch.setattr(mod.ray, "is_initialized", lambda: False)
+    ray_state2["initialized"] = False
     remote.close(clear_cache=True)
     assert actor2.calls == []
+    assert killed2 == []
 
 
 def test_remote_vector_env_kills_actor_when_ready_fails(monkeypatch):
