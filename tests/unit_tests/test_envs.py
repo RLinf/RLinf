@@ -1401,6 +1401,195 @@ def test_robodojo_init_env_defaults_eula(monkeypatch):
     assert captured["runtime_env"]["env_vars"]["OMNI_KIT_ACCEPT_EULA"] == "YES"
 
 
+def test_robodojo_lean_task_config_and_combined_reset_rpc(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robodojo import robodojo_env
+
+    captured_task_cfgs = []
+
+    class FakeOptions:
+        def remote(self, task_config, n_envs, env_seeds):
+            del n_envs, env_seeds
+            captured_task_cfgs.append(task_config)
+            return SimpleNamespace(ready=SimpleNamespace(remote=lambda: None))
+
+    monkeypatch.setattr(
+        robodojo_env.RoboDojoProcess, "options", lambda **kw: FakeOptions()
+    )
+    monkeypatch.setattr(
+        robodojo_env.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "a" * 56),
+    )
+    monkeypatch.setattr(robodojo_env.ray, "get", lambda value: value)
+
+    env = object.__new__(robodojo_env.RoboDojoEnv)
+    env.cfg = OmegaConf.create(
+        {"task_config": {"task_name": "t", "include_depth": True}}
+    )
+    env.num_envs = 1
+    env.reset_state_ids = torch.tensor([0])
+    env._init_env()
+    assert captured_task_cfgs[0]["include_depth"] is True
+    assert captured_task_cfgs[0]["include_camera_calibration"] is False
+    assert captured_task_cfgs[0]["include_vision_dict"] is False
+    assert captured_task_cfgs[0]["lazy_planner"] is True
+
+    # Combined reset_and_get_obs uses 1 RPC, uint8 fast path matches exact pixels,
+    # and read-only Plasma buffers trigger no PyTorch writability warnings.
+    import warnings
+
+    img = np.arange(4 * 4 * 3, dtype=np.uint8).reshape(4, 4, 3).copy()
+    img.setflags(write=False)
+    state = np.ones(14, dtype=np.float32)
+    state.setflags(write=False)
+    calls = []
+    env.center_crop = False
+    env._state_perm = None
+    env.record_metrics = False
+    env._elapsed_steps = torch.zeros(1, dtype=torch.long)
+    env.prev_step_reward = torch.zeros(1)
+    env._done = torch.zeros(1, dtype=torch.bool)
+    env._process = SimpleNamespace(
+        reset_and_get_obs=SimpleNamespace(
+            remote=lambda **kw: (
+                calls.append(("reset_and_get_obs", kw))
+                or [
+                    {
+                        "full_image": img,
+                        "state": state,
+                        "instruction": "task",
+                    }
+                ]
+            )
+        ),
+        get_obs=SimpleNamespace(remote=lambda: pytest.fail("should not call get_obs")),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        obs, info = env.reset()
+    assert not [w for w in caught if "not writable" in str(w.message)]
+    assert len(calls) == 1
+    assert info == {}
+    assert torch.equal(obs["main_images"][0], torch.from_numpy(img.copy()))
+
+
+def test_robodojo_reset_retries_only_failed_slots(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robodojo import robodojo_env
+
+    class FakePartialResetError(RuntimeError):
+        def __init__(self, message, failed_indices):
+            super().__init__(message)
+            self.failed_indices = list(failed_indices)
+
+    monkeypatch.setattr(robodojo_env.ray, "get", lambda value: value)
+
+    env = object.__new__(robodojo_env.RoboDojoEnv)
+    env.num_envs = 3
+    env.group_size = 1
+    env.num_group = 3
+    env.use_fixed_reset_state_ids = False
+    env.success_seeds = torch.tensor([10, 11, 12, 20, 21, 22])
+    env._current_seed_index = 3
+    env.reset_state_ids = torch.tensor([10, 11, 12])
+    env.center_crop = False
+    env._state_perm = None
+    env.record_metrics = False
+    env._elapsed_steps = torch.ones(3, dtype=torch.long)
+    env.prev_step_reward = torch.ones(3)
+    env._done = torch.ones(3, dtype=torch.bool)
+
+    img = np.zeros((2, 2, 3), dtype=np.uint8)
+    raw = [
+        {"full_image": img, "state": np.zeros(14, dtype=np.float32), "instruction": "t"}
+        for _ in range(3)
+    ]
+    calls = []
+
+    def fake_reset_and_get_obs(*, env_idx, env_seeds):
+        calls.append((env_idx, list(env_seeds)))
+        if len(calls) == 1:
+            raise FakePartialResetError("UnStableError: slot 1 drifted", [1])
+        return raw
+
+    env._process = SimpleNamespace(
+        reset_and_get_obs=SimpleNamespace(remote=fake_reset_and_get_obs)
+    )
+    obs, info = env.reset()
+    assert info == {}
+    assert obs["main_images"].shape == (3, 2, 2, 3)
+    # First call resets all slots; retry resets only slot 1 with only slot 1's seed redrawn.
+    assert calls == [(None, [10, 11, 12]), ([1], [10, 21, 12])]
+    assert torch.equal(env._elapsed_steps, torch.zeros(3, dtype=torch.long))
+
+
+def test_robodojo_cohort_rejects_auto_reset_and_forwards_config(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
+
+    base_cfg = {
+        "seed": 0,
+        "group_size": 1,
+        "auto_reset": True,
+        "ignore_terminations": False,
+        "use_rel_reward": False,
+        "use_custom_reward": False,
+        "use_fixed_reset_state_ids": False,
+        "task_config": {
+            "task_name": "put_bottles_into_dustbin",
+            "random": True,
+            "cohort_size": 8,
+            "use_fabric": True,
+        },
+    }
+    with pytest.raises(ValueError, match="requires auto_reset=False"):
+        RoboDojoEnv(OmegaConf.create(base_cfg), 8, 0, 1, None, record_metrics=False)
+
+    bad_cfg = OmegaConf.create({**base_cfg, "auto_reset": False})
+    bad_cfg.task_config.cohort_size = 0
+    with pytest.raises(ValueError, match="positive task_config.cohort_size"):
+        RoboDojoEnv(bad_cfg, 8, 0, 1, None, record_metrics=False)
+
+    seen = {}
+
+    class FakeProcess:
+        @staticmethod
+        def options(**kwargs):
+            del kwargs
+
+            class Remote:
+                @staticmethod
+                def remote(task_config, num_envs, seeds):
+                    seen["task_config"] = task_config
+                    seen["num_envs"] = num_envs
+                    seen["seeds"] = seeds
+                    return SimpleNamespace(ready=SimpleNamespace(remote=lambda: None))
+
+            return Remote
+
+    monkeypatch.setattr(
+        "rlinf.envs.sim.robodojo.robodojo_env.RoboDojoProcess", FakeProcess
+    )
+    monkeypatch.setattr(
+        "rlinf.envs.sim.robodojo.robodojo_env.ray.get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "a" * 56),
+    )
+    monkeypatch.setattr(
+        "rlinf.envs.sim.robodojo.robodojo_env.ray.get", lambda value: value
+    )
+
+    ok_cfg = OmegaConf.create({**base_cfg, "auto_reset": False})
+    env = RoboDojoEnv(ok_cfg, 16, 0, 1, None, record_metrics=False)
+    assert env.cohort_size == 8
+    assert seen["num_envs"] == 16
+    assert seen["task_config"]["cohort_size"] == 8
+    assert seen["task_config"]["use_fabric"] is True
+
+
 def test_hetero_model_envs_config_validation(monkeypatch):
     from pathlib import Path
 

@@ -89,6 +89,15 @@ def _is_unstable_scene(exc: BaseException) -> bool:
     return type(exc).__name__ == "UnStableError" or "UnStableError" in str(exc)
 
 
+def _failed_reset_indices(exc: BaseException) -> list[int] | None:
+    """Extract failing slot indices from a bridge PartialResetError or Ray wrapper."""
+    for candidate in (exc, getattr(exc, "cause", None), exc.__cause__):
+        indices = getattr(candidate, "failed_indices", None)
+        if indices:
+            return list(indices)
+    return None
+
+
 def _curobo_config_resolves(config: Path) -> bool:
     """Whether a curobo config's asset root and URDF exist on this machine."""
     try:
@@ -158,6 +167,14 @@ class RoboDojoProcess:
 
     def reset(self, env_idx: Any = None, env_seeds: list[int] | None = None) -> None:
         self.venv.reset(env_idx=env_idx, env_seeds=env_seeds)
+
+    def reset_and_get_obs(
+        self, env_idx: Any = None, env_seeds: list[int] | None = None
+    ) -> list[dict]:
+        if hasattr(self.venv, "reset_and_get_obs"):
+            return self.venv.reset_and_get_obs(env_idx=env_idx, env_seeds=env_seeds)
+        self.venv.reset(env_idx=env_idx, env_seeds=env_seeds)
+        return self.venv.get_obs()
 
     def get_obs(self) -> list[dict]:
         return self.venv.get_obs()
@@ -247,6 +264,16 @@ class RoboDojoEnv(gym.Env):
             raise ValueError("num_envs must be positive and divisible by group_size.")
         self.num_group = num_envs // self.group_size
         self.auto_reset = cfg.auto_reset
+        self.cohort_size = int(cfg.task_config.get("cohort_size", 1))
+        if self.cohort_size <= 0:
+            raise ValueError(
+                f"Expected positive task_config.cohort_size, got {self.cohort_size}."
+            )
+        if self.cohort_size > 1 and self.auto_reset:
+            raise ValueError(
+                f"task_config.cohort_size={self.cohort_size} requires auto_reset=False "
+                "because RoboDojo resets all slots in a cohort together."
+            )
         self.ignore_terminations = cfg.ignore_terminations
         self.use_rel_reward = cfg.use_rel_reward
         self.use_custom_reward = cfg.use_custom_reward
@@ -315,6 +342,14 @@ class RoboDojoEnv(gym.Env):
         env_vars.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
         # RLinf assigns GPU visibility independently of Ray GPU resources.
         env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
+        task_config = OmegaConf.to_container(self.cfg.task_config, resolve=True)
+        # RLinf only consumes RGB, joint state, and instruction; skip depth
+        # annotators, calibration matrices, redundant vision payloads, and eager
+        # cuRobo planner construction unless explicitly requested.
+        task_config.setdefault("include_depth", False)
+        task_config.setdefault("include_camera_calibration", False)
+        task_config.setdefault("include_vision_dict", False)
+        task_config.setdefault("lazy_planner", True)
         self._process = RoboDojoProcess.options(
             name=f"RoboDojoProcess-{uuid4().hex}",
             scheduling_strategy=NodeAffinitySchedulingStrategy(
@@ -322,7 +357,7 @@ class RoboDojoEnv(gym.Env):
             ),
             runtime_env={"env_vars": env_vars},
         ).remote(
-            OmegaConf.to_container(self.cfg.task_config, resolve=True),
+            task_config,
             self.num_envs,
             self.reset_state_ids.tolist(),
         )
@@ -397,10 +432,20 @@ class RoboDojoEnv(gym.Env):
 
     def _extract_obs_image(self, raw_obs: list[dict]) -> dict:
         def image_tensor(image: np.ndarray) -> torch.Tensor:
-            image = Image.fromarray(np.asarray(image)).convert("RGB")
+            array = np.asarray(image)
+            if (
+                not self.center_crop
+                and array.dtype == np.uint8
+                and array.ndim == 3
+                and array.shape[2] == 3
+            ):
+                if not array.flags.writeable or not array.flags.c_contiguous:
+                    array = np.array(array, copy=True)
+                return torch.from_numpy(array)
+            pil_image = Image.fromarray(array).convert("RGB")
             if self.center_crop:
-                image = center_crop_image(image)
-            return torch.from_numpy(np.array(image))
+                pil_image = center_crop_image(pil_image)
+            return torch.from_numpy(np.array(pil_image))
 
         wrists = [
             [
@@ -411,7 +456,10 @@ class RoboDojoEnv(gym.Env):
             for obs in raw_obs
         ]
         states = torch.stack(
-            [torch.as_tensor(obs["state"], dtype=torch.float32) for obs in raw_obs]
+            [
+                torch.from_numpy(np.array(obs["state"], dtype=np.float32, copy=True))
+                for obs in raw_obs
+            ]
         )
         if self._state_perm is not None:
             states = states[..., self._state_perm]
@@ -431,9 +479,14 @@ class RoboDojoEnv(gym.Env):
     ) -> tuple[dict, dict]:
         """Reset selected slots and return all slots' observations and empty infos."""
         seeds = self.reset_state_ids.tolist() if env_seeds is None else list(env_seeds)
+        pending_idx = env_idx
         for attempt in range(UNSTABLE_RESET_ATTEMPTS):
             try:
-                ray.get(self._process.reset.remote(env_idx=env_idx, env_seeds=seeds))
+                raw_obs = ray.get(
+                    self._process.reset_and_get_obs.remote(
+                        env_idx=pending_idx, env_seeds=seeds
+                    )
+                )
                 break
             except Exception as exc:
                 if (
@@ -441,13 +494,17 @@ class RoboDojoEnv(gym.Env):
                     or attempt == UNSTABLE_RESET_ATTEMPTS - 1
                 ):
                     raise
+                failed_idx = _failed_reset_indices(exc)
+                if failed_idx is not None:
+                    pending_idx = failed_idx
                 # A saved layout failed the runtime's settle check. Draw the
-                # next layout when this call owns the seeds; otherwise replay
-                # the requested ones, since the check is not deterministic.
+                # next layout only for failed slots when this call owns the
+                # seeds; otherwise replay the requested ones, since the check is
+                # not deterministic.
                 if env_seeds is None:
-                    self.update_reset_state_ids(env_idx)
+                    self.update_reset_state_ids(pending_idx)
                     seeds = self.reset_state_ids.tolist()
-        observations = self._extract_obs_image(ray.get(self._process.get_obs.remote()))
+        observations = self._extract_obs_image(raw_obs)
         self._reset_metrics(env_idx)
         self._is_start = False
         return observations, {}

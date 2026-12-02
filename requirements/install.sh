@@ -4449,6 +4449,7 @@ install_robodojo_env() {
         "$VENV_DIR/robodojo-isaaclab" \
         "https://github.com/yuechen0614/IsaacLab.git")
     if [ "$use_external_isaaclab" -eq 0 ]; then
+        git -C "$isaaclab_dir" checkout -- source/isaaclab/isaaclab/sim/views/xform_prim_view.py 2>/dev/null || true
         if ! git -C "$isaaclab_dir" cat-file -e "${isaaclab_ref}^{commit}" 2>/dev/null; then
             git -C "$isaaclab_dir" fetch --depth 1 origin "$isaaclab_ref"
         fi
@@ -4457,6 +4458,37 @@ install_robodojo_env() {
         echo "ROBODOJO_ISAACLAB_PATH=$isaaclab_dir is not the RoboDojo-validated IsaacLab commit ${isaaclab_ref}; check it out or unset ROBODOJO_ISAACLAB_PATH." >&2
         exit 1
     fi
+
+    # Backport IsaacLab PR #9152 (issue #8672): key Fabric view-index attributes
+    # on a deterministic prim-path digest instead of abs(hash(self)) so repeated
+    # cohort resets reuse Fabric bucket types instead of leaking them.
+    python - "$isaaclab_dir/source/isaaclab/isaaclab/sim/views/xform_prim_view.py" "$use_external_isaaclab" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+use_external = sys.argv[2] == "1"
+text = path.read_text(encoding="utf-8")
+old = '        self._view_index_attr = f"isaaclab:view_index:{abs(hash(self))}"'
+new = (
+    '        path_digest = hashlib.sha256("\\0".join(self.prim_paths).encode("utf-8")).hexdigest()[:16]\n'
+    '        self._view_index_attr = f"isaaclab:view_index:{path_digest}"'
+)
+if old in text:
+    updated = text.replace(old, new, 1)
+    if "\nimport hashlib\n" not in updated:
+        updated = updated.replace("\nimport logging\n", "\nimport hashlib\nimport logging\n", 1)
+    try:
+        path.write_text(updated, encoding="utf-8")
+    except PermissionError:
+        if not use_external:
+            raise
+        print(
+            f"[install.sh] WARNING: {path} is read-only; apply IsaacLab PR #9152 to enable use_fabric=True.",
+            file=sys.stderr,
+        )
+PY
+
     uv pip install --no-config --no-deps --no-build-isolation \
         -e "$isaaclab_dir/source/isaaclab" \
         -e "$isaaclab_dir/source/isaaclab_assets" \
