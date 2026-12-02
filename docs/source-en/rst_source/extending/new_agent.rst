@@ -309,10 +309,10 @@ Call Flow
 
 .. _passing-image-inputs:
 
-Pass Image Inputs (Optional)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Image Inputs (Optional)
+~~~~~~~~~~~~~~~~~~~~~~~
 
-In multi-turn visual agent RL, preprocessing images separately during SGLang rollout and Megatron-Bridge training can introduce pixel or image-placeholder token drift and destabilize updates. Having ``AgentLoopWorker`` preprocess images once and expand image-placeholder tokens upfront keeps rollout and training aligned while avoiding redundant re-encoding of earlier images (requires SGLang rollout with Megatron-Bridge; not supported with FSDP or Session Server).
+In multi-turn visual agent RL, preprocessing images separately during SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training can introduce pixel or image-placeholder token drift and destabilize updates. Having ``MultiAgentLoopWorker`` preprocess images once and expand image-placeholder tokens upfront keeps rollout and training aligned while avoiding redundant re-encoding of earlier images (requires SGLang rollout with Megatron-Bridge; not supported with FSDP or Session Server).
 
 .. dropdown:: Enable multimodal alignment in MultiAgentLoopWorker
 
@@ -344,9 +344,14 @@ In multi-turn visual agent RL, preprocessing images separately during SGLang rol
 
    .. warning::
 
-      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params``.
+      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]``.
 
-   To verify rollout-training image alignment against a local checkpoint before a full run, execute ``bash examples/agent/qwen35/run_image_alignment.sh rollout.model.model_path=<local_vlm_checkpoint>``.
+   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint (uses 2 GPUs for rollout plus Actor/Critic updates, or 1 GPU for rollout-only checks; exits ``0`` and prints actor/critic update summaries on success):
+
+   .. code-block:: bash
+
+      bash examples/agent/qwen35/run_image_alignment.sh \
+          rollout.model.model_path=/path/to/Qwen3.5-4B
 
 4. Configure and Launch
 -----------------------
