@@ -4012,12 +4012,11 @@ install_calvin_env() {
     uv pip install git+${GITHUB_PREFIX}https://github.com/RLinf/pyfasthash.git --no-build-isolation
     uv pip install -e ${calvin_dir}/calvin_env/tacto
     uv pip install -e ${calvin_dir}/calvin_env
-    uv pip install -e ${calvin_dir}/calvin_models
-    # calvin_models depends on sentence-transformers, which upgrades
-    # huggingface_hub to 1.x and transformers to 5.x. Restore the embodied
-    # pins so a calvin-only env still imports. OpenPI replaces this again
-    # after uninstalling stock transformers (different distribution name).
-    uv pip install "huggingface-hub>=0.34.0,<1.0" "transformers<=4.57.6"
+    # calvin_models depends on unpinned sentence-transformers; constrain
+    # huggingface-hub and transformers in the same resolve so uv does not pull
+    # transformers 5.x and kernels (which requires huggingface-hub>=1.x).
+    # OpenPI still replaces stock transformers afterwards.
+    uv pip install -e ${calvin_dir}/calvin_models "huggingface-hub>=0.34.0,<1.0" "transformers>=4.51,<=4.57.6"
     uv pip install --upgrade hydra-core==1.3.2
 }
 

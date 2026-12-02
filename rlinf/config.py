@@ -3214,6 +3214,36 @@ def adv_requires_group_baseline(
     return False
 
 
+def _validate_lm_head_chunk_size(cfg: DictConfig) -> None:
+    chunk_size = OmegaConf.select(cfg, "actor.model.lm_head_chunk_size", default=0)
+    if chunk_size is None:
+        chunk_size = 0
+    if type(chunk_size) is not int or chunk_size < 0:
+        raise ValueError("actor.model.lm_head_chunk_size must be a nonnegative integer")
+    if chunk_size:
+        task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+        training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+        if training_backend != "megatron" or task_type not in (
+            "reasoning",
+            "coding_online_rl",
+        ):
+            raise ValueError(
+                "actor.model.lm_head_chunk_size is supported only for Megatron RL "
+                f"tasks, got training_backend={training_backend!r}, "
+                f"task_type={task_type!r}"
+            )
+        if OmegaConf.select(cfg, "algorithm.entropy_bonus", default=0) != 0:
+            raise ValueError("Chunked LM head supports entropy for logging only")
+
+    critic_chunk_size = OmegaConf.select(
+        cfg, "critic.model.lm_head_chunk_size", default=0
+    )
+    if critic_chunk_size is not None and critic_chunk_size != 0:
+        raise ValueError(
+            "critic.model.lm_head_chunk_size is not supported for critic models"
+        )
+
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     OmegaConf.set_struct(cfg, True)
 
@@ -3259,6 +3289,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
+    _validate_lm_head_chunk_size(cfg)
     actor_hf_config = None
     if OmegaConf.select(
         cfg, "actor.training_backend"
