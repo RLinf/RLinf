@@ -480,3 +480,148 @@ def test_sglang_worker_generate_and_send_multimodal():
         assert calls[-1][0] == [b"raw"]
 
     asyncio.run(scenario())
+
+
+def test_process_single_image_threadsafe_lru_eviction():
+    import hashlib
+    from collections import OrderedDict
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image
+
+    from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+
+    class FakeImageProc:
+        patch_size, merge_size = 14, 2
+        size = {"shortest_edge": 56 * 56, "longest_edge": 100000}
+
+        def __call__(self, images, **kwargs):
+            return {
+                "pixel_values": torch.ones((4, 8), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            }
+
+    def png_bytes(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    img_a = png_bytes((10, 0, 0))
+    img_b = png_bytes((0, 20, 0))
+    img_c = png_bytes((0, 0, 30))
+    ip = FakeImageProc()
+    for cache_cls in (OrderedDict, dict):
+        cache = cache_cls()
+        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
+        process_single_image(img_b, ip, cache=cache, cache_max_items=2)
+        # Touching A refreshes its recency so inserting C must evict B, not A.
+        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
+        process_single_image(img_c, ip, cache=cache, cache_max_items=2)
+        keys_hex = [k[0] for k in cache]
+        assert hashlib.sha256(img_a).hexdigest() in keys_hex
+        assert hashlib.sha256(img_b).hexdigest() not in keys_hex
+        assert hashlib.sha256(img_c).hexdigest() in keys_hex
+
+    # Multi-threaded stress test: 16 threads contending on eviction must never raise.
+    pool_imgs = [
+        png_bytes((i * 11 % 255, i * 23 % 255, i * 37 % 255)) for i in range(24)
+    ]
+    shared_cache: OrderedDict = OrderedDict()
+
+    def _hammer(tid: int) -> None:
+        for step in range(64):
+            raw = pool_imgs[(tid * 7 + step) % len(pool_imgs)]
+            px, grid, ntok = process_single_image(
+                raw, ip, dtype=torch.bfloat16, cache=shared_cache, cache_max_items=8
+            )
+            assert (
+                px.dtype == torch.bfloat16
+                and ntok == 1
+                and grid.tolist() == [[1, 2, 2]]
+            )
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for fut in [pool.submit(_hammer, tid) for tid in range(16)]:
+            fut.result()
+    assert len(shared_cache) <= 8
+
+
+def test_aligned_qwen_processor_per_image_lru_cache(qwen_image_processor, monkeypatch):
+    from PIL import Image
+
+    from rlinf.hybrid_engines.sglang.multimodal import IMAGE_SPANS_PARAM
+    from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+
+    processor, hf, config = qwen_image_processor
+    start, pad, end = (
+        config.vision_start_token_id,
+        config.image_token_id,
+        config.vision_end_token_id,
+    )
+
+    def png_bytes(w, h, base):
+        img = Image.new("RGB", (w, h), base)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    img1 = png_bytes(96, 128, (30, 80, 140))
+    img2 = png_bytes(128, 96, (170, 50, 20))
+    px1, gr1, w1 = process_single_image(img1, hf)
+    px2, gr2, w2 = process_single_image(img2, hf)
+
+    call_img_counts = []
+    orig_hf_call = processor._processor.__call__
+
+    def spy_call(*args, **kwargs):
+        call_img_counts.append(len(kwargs.get("images") or []))
+        kwargs.pop("device", None)
+        return orig_hf_call(*args, **kwargs)
+
+    monkeypatch.setattr(processor._processor, "__call__", spy_call)
+
+    def build_prompt(specs):
+        ids, spans = [10, 11], []
+        for w in specs:
+            s = len(ids) + 1
+            ids.extend([start, *([pad] * w), end, 12])
+            spans.append([s, s + w])
+        return ids, spans
+
+    def make_req(spans):
+        return SimpleNamespace(
+            video_data=None,
+            audio_data=None,
+            rid="req",
+            sampling_params={"custom_params": {IMAGE_SPANS_PARAM: spans}},
+        )
+
+    ids1, sp1 = build_prompt([w1])
+    out1 = asyncio.run(processor.process_mm_data_async([img1], ids1, make_req(sp1)))
+    assert call_img_counts == [1]
+    assert [it.offsets for it in out1.mm_items] == [[(sp1[0][0], sp1[0][1] - 1)]]
+
+    # Simulate SGLang Scheduler.release_features() clearing outgoing request tensors.
+    out1.mm_items[0].feature = None
+
+    ids2, sp2 = build_prompt([w1, w2])
+    out2 = asyncio.run(
+        processor.process_mm_data_async([img1, img2], ids2, make_req(sp2))
+    )
+    # Turn 2 only misses on img2, so HuggingFace processor saw [1, 1] images total.
+    assert call_img_counts == [1, 1]
+    assert [it.offsets for it in out2.mm_items] == [[(s, e - 1)] for s, e in sp2]
+    assert torch.equal(out2.mm_items[0].feature.cpu(), px1)
+    assert torch.equal(out2.mm_items[1].feature.cpu(), px2)
+
+    # Turn 3 hits both cached images with shifted spans and zero HF preprocessing calls.
+    ids3, sp3 = build_prompt([w1, w2])
+    ids3 = [99, 98, *ids3]
+    sp3 = [[s + 2, e + 2] for s, e in sp3]
+    out3 = asyncio.run(
+        processor.process_mm_data_async([img1, img2], ids3, make_req(sp3))
+    )
+    assert call_img_counts == [1, 1]
+    assert [it.offsets for it in out3.mm_items] == [[(s, e - 1)] for s, e in sp3]
+    assert torch.equal(out3.mm_items[0].image_grid_thw.cpu(), gr1)
+    assert torch.equal(out3.mm_items[1].image_grid_thw.cpu(), gr2)

@@ -66,13 +66,15 @@ class _QueueChannel:
 
 def _make_worker() -> AgentLoopWorker:
     """An AgentLoopWorker with the loop state but no Worker init."""
+    from collections import OrderedDict
+
     worker = AgentLoopWorker.__new__(AgentLoopWorker)
     worker.session_server_client = None
     worker._agentloop_task = None
     worker._agent_metric_channel = None
     worker._producer_error = None
     worker._inflight_groups = set()
-    worker._multimodal_image_cache = {}
+    worker._multimodal_image_cache = OrderedDict()
     worker.log_error = mock.MagicMock()
     return worker
 
