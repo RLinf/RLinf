@@ -60,7 +60,7 @@ rollout:
     gateway_url: null
     max_batch_size: 8
     checkpoint_dir: /workspace/dataset/pi05_libero_finetuned_v044  # https://huggingface.co/lerobot/pi05_libero_finetuned_v044
-    tokenizer_dir: /workspace/dataset/paligemma-3b-pt-224  # https://huggingface.co/google/paligemma-3b-pt-224
+    tokenizer_dir: /workspace/dataset/pi0_fast/paligemma-3b-pt-224  # https://huggingface.co/google/paligemma-3b-pt-224
     log_dir: ${runner.logger.log_path}/phyai
     http_timeout_s: 120
     http_max_retries: 0
