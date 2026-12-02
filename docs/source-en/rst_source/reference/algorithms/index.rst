@@ -40,6 +40,12 @@ Algorithm Decision Matrix
      - No
      - No
      - :doc:`LIBERO <../../examples/embodied/libero>` (``examples/embodiment/config/libero_10_grpo_openpi.yaml``), :doc:`Math Reasoning <../../examples/agentic/math_reasoning/reasoning>` (``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron.yaml``)
+   * - :doc:`GSPO <gspo>`
+     - Sequence-level clipping
+     - Reasoning
+     - No
+     - No
+     - ``examples/reasoning/config/math/qwen2.5-1.5b-gspo-fsdp.yaml``
    * - :doc:`IQL <iql>`
      - Offline RL
      - Embodied (D4RL)
@@ -84,6 +90,7 @@ Algorithm Decision Matrix
    CrossQ <crossq>
    DAPO <dapo>
    GRPO <grpo>
+   GSPO <gspo>
    IQL <iql>
    PPO <ppo>
    REINFORCE++ <reinforce>

@@ -40,6 +40,12 @@
      - 否
      - 否
      - :doc:`LIBERO <../../examples/embodied/libero>`\ （``examples/embodiment/config/libero_10_grpo_openpi.yaml``）、:doc:`数学推理 <../../examples/agentic/math_reasoning/reasoning>`\ （``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron.yaml``）
+   * - :doc:`GSPO <gspo>`
+     - 序列级裁剪
+     - 推理
+     - 否
+     - 否
+     - ``examples/reasoning/config/math/qwen2.5-1.5b-gspo-fsdp.yaml``
    * - :doc:`IQL <iql>`
      - 离线 RL
      - 具身（D4RL）
@@ -84,6 +90,7 @@
    CrossQ <crossq>
    DAPO <dapo>
    GRPO <grpo>
+   GSPO <gspo>
    IQL <iql>
    PPO <ppo>
    REINFORCE++ <reinforce>
