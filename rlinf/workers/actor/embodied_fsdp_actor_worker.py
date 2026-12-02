@@ -132,7 +132,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         # create weight syncer
         weight_syncer_cfg = OmegaConf.select(cfg, "weight_syncer")
-        if self.rollout_backend in ("huggingface", "phyai"):
+        if self.rollout_backend in ("huggingface", "phyai", "duort"):
             self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
         elif self.rollout_backend == "sglang" and weight_syncer_cfg is not None:
             self.weight_syncer = WeightSyncer.create(weight_syncer_cfg)
@@ -307,7 +307,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     cpu_offload=True,
                     version=publication_version,
                 )
-        elif self.rollout_backend in ("huggingface", "phyai"):
+        elif self.rollout_backend in ("huggingface", "phyai", "duort"):
 
             async def send_func(data):
                 if not self._is_weight_sender:
@@ -349,7 +349,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         else:
             raise ValueError(
                 "Embodied weight synchronization supports 'sglang', 'huggingface', "
-                "and 'phyai', "
+                "'phyai', and 'duort', "
                 f"got rollout_backend={self.rollout_backend!r}"
             )
 

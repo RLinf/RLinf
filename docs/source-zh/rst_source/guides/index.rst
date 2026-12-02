@@ -26,7 +26,7 @@
      - 异步 Agent RL 准入与 staleness 调优、session server 数据面、OpenAI chat 接口
      - :doc:`Agentic 工作流 <agent-workflows/index>`
    * - 切换或部署独立推理引擎
-     - SGLang / vLLM 版本、SGLang 服务与路由、HTTP 推理客户端、PhyAI、ApxInf
+     - SGLang / vLLM 版本、SGLang 服务与路由、HTTP 推理客户端、PhyAI、DuoRT、ApxInf
      - :doc:`Rollout 后端与服务 <rollout-engines/index>`
 
 .. grid:: 1 2 2 2
@@ -60,6 +60,6 @@
       :link: rollout-engines/index
       :link-type: doc
 
-      管理 SGLang 与 vLLM 版本、部署独立推理服务，或启用 PhyAI / ApxInf 具身推理后端。
+      管理 SGLang 与 vLLM 版本、部署独立推理服务，或启用 PhyAI、DuoRT、ApxInf 具身推理后端。
 
 如果是真机遥操作、数据采集或真机多机启动，请前往 :doc:`真机通用流程 <../examples/real_world_workflows_index>`。

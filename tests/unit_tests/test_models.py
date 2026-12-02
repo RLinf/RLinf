@@ -93,6 +93,11 @@ from rlinf.utils.env_helpers.delay_sampler import (
     GaussianDelaySampler,
     UniformDelaySampler,
 )
+from rlinf.workers.rollout.duort import (
+    DuoRTRolloutWorker,
+    RTCDuoRTRolloutWorker,
+    duort_rollout_worker,
+)
 from rlinf.workers.rollout.embodied_http_worker import EmbodiedRolloutRouterWorker
 from rlinf.workers.rollout.phyai import phyai_rollout_worker
 from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
@@ -14023,3 +14028,421 @@ def test_standalone_openpi_eval_policy_without_external_openpi(tmp_path, monkeyp
     assert dummy_model.seen_sample_kwargs == {"num_steps": 5}
     assert out["actions"].shape == (train_cfg.model.action_horizon, 7)
     assert "prompt" in obs
+
+
+def _duort_cfg(
+    *,
+    only_eval: bool = False,
+    openpi: dict | None = None,
+    duort: dict | None = None,
+    add_value_head: bool = True,
+):
+    model = {
+        "model_type": "openpi",
+        "model_path": "/checkpoint",
+        "precision": "bf16",
+        "num_action_chunks": 5,
+        "action_dim": 7,
+        "num_steps": 3,
+        "add_value_head": add_value_head,
+        "openpi": {
+            "config_name": "pi05_libero",
+            "action_horizon": 10,
+            "model_action_dim": 32,
+            "max_token_len": 200,
+            "num_images_in_input": 2,
+            "value_after_vlm": True,
+            "noise_method": "flow_sde",
+            "noise_level": 0.3,
+            "joint_logprob": False,
+            **(openpi or {}),
+        },
+    }
+    env = {
+        "env_type": "libero",
+        "rollout_epoch": 1,
+        "total_num_envs": 2,
+        "max_steps_per_rollout_epoch": 10,
+    }
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "task_type": "embodied_eval" if only_eval else "embodied",
+                "only_eval": only_eval,
+                "val_check_interval": -1,
+                "ckpt_path": None,
+                "rtc": {"enabled": False},
+            },
+            "env": {"group_name": "EnvGroup", "train": env, "eval": dict(env)},
+            "actor": {"group_name": "ActorGroup", "model": model},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "rollout_backend": "duort",
+                "pipeline_stage_num": 1,
+                "collect_transitions": False,
+                "model": dict(model),
+                "duort": {"fast_precision": "bf16", **(duort or {})},
+            },
+            "weight_syncer": {
+                "type": "bucket",
+                "bucket": {
+                    "bucket_size": 1 << 20,
+                    "bucket_dtype": None,
+                    "bucket_device": "cpu",
+                },
+            },
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+    return cfg
+
+
+class _FakeDuoRTEngine:
+    def __init__(self, hidden_dim: int = 2048):
+        self.calls: list[tuple[str, dict]] = []
+        self.tx_events: list[object] = []
+        self.committed_weights: dict[str, torch.Tensor] = {}
+        self._staged: dict[str, torch.Tensor] = {}
+        self.hidden_dim = hidden_dim
+
+    def infer_batch(self, slow_obs, fast_obs=None, **kwargs):
+        self.calls.append(("infer_batch", {"slow_obs": slow_obs, **kwargs}))
+        return torch.full((slow_obs.shape[0], 10, 32), 0.5, dtype=torch.float32)
+
+    def rollout_batch(self, slow_obs, fast_obs=None, **kwargs):
+        self.calls.append(("rollout_batch", {"slow_obs": slow_obs, **kwargs}))
+        b = slow_obs.shape[0]
+        latent = torch.arange(b * 10 * 32, dtype=torch.float32).view(b, 10, 32) / 100.0
+        return SimpleNamespace(
+            actions=latent[:, :, :7],
+            latent_actions=latent,
+            chains=torch.arange(b * 4 * 10 * 32, dtype=torch.float32).view(
+                b, 4, 10, 32
+            ),
+            transition_logprobs=torch.arange(b * 3 * 10 * 32, dtype=torch.float32).view(
+                b, 3, 10, 32
+            ),
+        )
+
+    def read_pooled_hidden(self, stream_ids=None, *, cpu=False):
+        del cpu
+        n = len(stream_ids) if stream_ids is not None else 2
+        return torch.full((n, self.hidden_dim), 0.25, dtype=torch.float32)
+
+    def begin_weight_update(self):
+        self.tx_events.append("begin")
+        self._staged.clear()
+
+    def update_weights(self, state_dict):
+        self.tx_events.append(("update", dict(state_dict)))
+        self._staged.update(state_dict)
+        return len(state_dict)
+
+    def finish_weight_update(self, *, strict=True):
+        self.tx_events.append(("finish", strict))
+        if not self._staged:
+            raise ValueError("Cannot apply an empty weight dictionary")
+        self.committed_weights.update(self._staged)
+        n = len(self._staged)
+        self._staged.clear()
+        return n
+
+    def abort_weight_update(self):
+        self.tx_events.append("abort")
+        self._staged.clear()
+
+    def pause(self):
+        self.tx_events.append("pause")
+
+    def resume(self):
+        self.tx_events.append("resume")
+
+    def stop(self):
+        self.tx_events.append("stop")
+
+
+def _build_duort_worker(monkeypatch, cfg, cls=DuoRTRolloutWorker, placement=None):
+    from rlinf.models.embodiment.modules.value_head import ValueHead
+    from rlinf.scheduler.hardware import AcceleratorType
+
+    def init_scheduler_side(worker):
+        worker._rank = 0
+        worker._world_size = 1
+        worker._group_name = "RolloutGroup"
+        worker.global_accelerator_ids = [0]
+        worker._logger = logging.getLogger("duort-test")
+        worker._stacklevel = 1
+        worker._timer_metrics = {}
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+
+    monkeypatch.setattr(Worker, "__init__", init_scheduler_side)
+    monkeypatch.setattr(duort_rollout_worker, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        duort_rollout_worker, "HybridComponentPlacement", _OneGpuPlacement
+    )
+    worker = cls(cfg, placement=placement)
+    engine = _FakeDuoRTEngine()
+    worker._engine = engine
+    worker._rollout = None if cfg.runner.only_eval else engine
+    worker._engine_device = torch.device("cpu")
+    worker._input_transform_fn = _phyai_input_transform
+    worker._output_transform_fn = _phyai_output_transform
+    worker._openpi_config_name = "pi05_libero"
+    worker._num_images = 2
+    worker._model_action_horizon = 10
+    worker._model_action_dim = 32
+    worker._num_steps = 3
+    worker._max_batch_size = 2
+    if cfg.actor.model.add_value_head and not cfg.runner.only_eval:
+        worker._value_head = ValueHead(
+            input_dim=2048,
+            hidden_sizes=(1024, 512, 256),
+            output_dim=1,
+            activation="relu",
+            bias_last=True,
+        )
+    worker._weight_target = duort_rollout_worker._DuoRTWeightTarget(
+        engine, worker._value_head
+    )
+    return worker, engine
+
+
+def test_duort_train_predict_and_rtc_replan(monkeypatch):
+    from rlinf.data.schema.embodied_types import RTCRequest
+    from rlinf.workers.rollout.utils import get_rollout_backend_worker
+
+    train_cfg = _duort_cfg()
+    assert get_rollout_backend_worker(train_cfg) is DuoRTRolloutWorker
+    rtc_cfg = _duort_cfg(only_eval=True, duort={"rtc_async_slow": True})
+    rtc_cfg.runner.rtc.enabled = True
+    assert get_rollout_backend_worker(rtc_cfg) is RTCDuoRTRolloutWorker
+
+    bad_rtc_cfg = _duort_cfg(only_eval=False)
+    bad_rtc_cfg.runner.rtc.enabled = True
+    with pytest.raises(ValueError, match="RTC requires huggingface or duort"):
+        get_rollout_backend_worker(bad_rtc_cfg)
+
+    explicit_placement = _OneGpuPlacement(train_cfg, None)
+    worker, engine = _build_duort_worker(
+        monkeypatch, train_cfg, placement=explicit_placement
+    )
+    assert worker.placement is explicit_placement
+    actions, result = worker.predict(_phyai_env_obs(batch_size=2), mode="train")
+    assert actions.shape == (2, 5, 7)
+    assert result["prev_logprobs"].shape == (2, 5, 7)
+    assert result["prev_values"].shape == (2, 1)
+    fi = result["forward_inputs"]
+    assert fi["chains"].shape == (2, 4, 10, 32)
+    assert fi["denoise_inds"].shape == (2, 3)
+    assert fi["obs_state"].shape == (2, 32)
+    for img_key in IMAGE_KEYS:
+        assert f"obs_image__{img_key}" in fi
+        assert f"obs_image_mask__{img_key}" in fi
+
+    call_kind, kwargs = engine.calls[-1]
+    assert call_kind == "rollout_batch"
+    assert kwargs["slow_obs"].shape == (2, 2, 3, 224, 224)
+    assert float(kwargs["slow_obs"].min()) >= 0.0
+    assert float(kwargs["slow_obs"].max()) <= 1.0
+    assert [len(p) for p in kwargs["prompts"]] == [4, 5]
+    chosen = int(fi["denoise_inds"][0, 0].item())
+    assert float(kwargs["sigmas"][0, chosen].item()) > 0.0
+
+    # Micro-batches transparently when batch_size exceeds max_batch_size
+    worker._max_batch_size = 1
+    mb_actions, mb_res = worker.predict(_phyai_env_obs(batch_size=2), mode="train")
+    assert mb_actions.shape == (2, 5, 7)
+    assert mb_res["prev_values"].shape == (2, 1)
+    assert len(engine.calls) == 3
+
+    rtc_worker, rtc_engine = _build_duort_worker(
+        monkeypatch,
+        _duort_cfg(only_eval=True, duort={"rtc_async_slow": True}),
+        cls=RTCDuoRTRolloutWorker,
+    )
+    for req_type, expected_wait in (("bootstrap", True), ("replan", False)):
+        resp = rtc_worker._predict_rtc(
+            RTCRequest(
+                request_type=req_type,
+                obs=_phyai_env_obs(batch_size=1),
+                chunk_id=1,
+                executed_horizon=2,
+                predicted_delay_steps=1,
+            )
+        )
+        assert resp.actions.shape == (1, 5, 7)
+        assert rtc_engine.calls[-1][1]["wait_slow"] is expected_wait
+
+
+def test_duort_weight_sync_commit_and_rollback(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    import safetensors.torch
+
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    actor = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    actor.cfg = _duort_cfg()
+    actor.enable_offload = False
+    actor.rollout_backend = "duort"
+    actor.version = 11
+    actor.get_rollout_state_dict = lambda: {
+        "model.action_in_proj.weight": torch.ones((4, 4))
+    }
+    actor.weight_syncer = SimpleNamespace(
+        sender_initialized=lambda: True, sync=AsyncMock()
+    )
+    asyncio.run(
+        inspect.unwrap(EmbodiedFSDPActor.sync_model_to_rollout)(
+            actor, publication_version=5
+        )
+    )
+    assert actor.weight_syncer.sync.await_args.kwargs["policy_step"] == 11
+    assert actor.weight_syncer.sync.await_args.kwargs["version"] == 5
+
+    worker, engine = _build_duort_worker(monkeypatch, _duort_cfg())
+    worker.torch_platform = None
+    assert worker._value_head is not None
+    orig_bias = worker._value_head.mlp[0].bias.detach().clone()
+
+    vh_bucket = {
+        f"model.value_head.{k}": torch.full_like(v, 0.75)
+        for k, v in worker._value_head.state_dict().items()
+    }
+    _broadcast_buckets(
+        monkeypatch,
+        worker,
+        [
+            {
+                **_bucket_header(total_buckets=2, policy_step=3, version=5),
+                "model.action_in_proj.weight": torch.full((4, 4), 1.25),
+                "model.llm.embedder.embedding.weight": torch.full((6, 4), 2.0),
+            },
+            vh_bucket,
+        ],
+    )
+    applied = asyncio.run(
+        inspect.unwrap(DuoRTRolloutWorker.sync_model_from_actor)(worker)
+    )
+    assert applied == 5
+    assert worker.version == 5
+    assert worker.policy_step == 3
+    assert "paligemma_with_expert.paligemma.lm_head.weight" in engine.committed_weights
+    torch.testing.assert_close(
+        worker._value_head.mlp[0].bias, torch.full_like(orig_bias, 0.75)
+    )
+
+    # Policy commit failure leaves ValueHead untouched (atomic across both targets)
+    _broadcast_buckets(
+        monkeypatch,
+        worker,
+        [
+            {
+                **_bucket_header(total_buckets=1, policy_step=4, version=6),
+                **{
+                    f"model.value_head.{k}": torch.full_like(v, -5.0)
+                    for k, v in worker._value_head.state_dict().items()
+                },
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="empty weight dictionary"):
+        asyncio.run(inspect.unwrap(DuoRTRolloutWorker.sync_model_from_actor)(worker))
+    assert worker.version == 5
+    assert worker.policy_step == 3
+    torch.testing.assert_close(
+        worker._value_head.mlp[0].bias, torch.full_like(orig_bias, 0.75)
+    )
+
+    _broadcast_buckets(
+        monkeypatch,
+        worker,
+        [
+            {
+                **_bucket_header(total_buckets=2, policy_step=5, version=7),
+                "model.action_in_proj.weight": torch.full((4, 4), -99.0),
+            },
+            RuntimeError("simulated transport failure"),
+        ],
+    )
+    with pytest.raises(RuntimeError, match="simulated transport failure"):
+        asyncio.run(inspect.unwrap(DuoRTRolloutWorker.sync_model_from_actor)(worker))
+    assert worker.version == 5
+    assert worker.policy_step == 3
+    assert engine.tx_events[-1] == "abort"
+    torch.testing.assert_close(
+        engine.committed_weights["action_in_proj.weight"], torch.full((4, 4), 1.25)
+    )
+
+    ckpt_dir = tmp_path / "openpi_ckpt"
+    ckpt_dir.mkdir()
+    safetensors.torch.save_file(
+        {"llm.embedder.embedding.weight": torch.ones((6, 4), dtype=torch.bfloat16)},
+        str(ckpt_dir / "model.safetensors"),
+    )
+    policy_sd, vh_sd = duort_rollout_worker._split_openpi_state(
+        duort_rollout_worker._load_openpi_checkpoint_dict(str(ckpt_dir))
+    )
+    assert "paligemma_with_expert.paligemma.lm_head.weight" in policy_sd
+    assert vh_sd == {}
+
+
+def test_duort_configs_and_flow_sde_parity(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    repo_root = Path(__file__).resolve().parents[2]
+    config_dir = repo_root / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(config_name="libero_spatial_ppo_openpi_pi05_duort")
+    validate_embodied_cfg(cfg)
+
+    cfg_task = copy.deepcopy(cfg)
+    OmegaConf.update(cfg_task, "actor.model.openpi.task", "cfg", force_add=True)
+    with pytest.raises(AssertionError, match="rollout_backend='duort'"):
+        validate_embodied_cfg(cfg_task)
+
+    OmegaConf.update(cfg, "weight_syncer.type", "patch")
+    with pytest.raises(AssertionError, match="weight_syncer.type='bucket'"):
+        validate_embodied_cfg(cfg)
+
+    monkeypatch.setenv("REPO_PATH", str(repo_root))
+    with initialize_config_dir(
+        config_dir=str(repo_root / "tests/e2e_tests/embodied"), version_base=None
+    ):
+        ci_cfg = compose(config_name="libero_spatial_ppo_openpi_pi05_duort_ci")
+    ci_cfg.cluster.component_placement = {
+        "actor": "all",
+        "env": "all",
+        "rollout": "all",
+    }
+    validate_embodied_cfg(ci_cfg)
+
+    if importlib.util.find_spec("duort") is not None:
+        from duort import rl as duort_rl
+
+        from rlinf.models.embodiment.openpi.sampling import rl_sampler
+
+        torch.manual_seed(0)
+        b, h, d, num_steps, noise_level = 4, 10, 32, 5, 0.35
+        x_t = torch.randn((b, h, d))
+        v_t = torch.randn((b, h, d))
+        eps = torch.randn((b, h, d))
+        sigmas = duort_rl.flow_sde_sigmas(num_steps, noise_level).expand(b, -1)
+        for step in range(num_steps):
+            idx_t = torch.full((b,), step, dtype=torch.long)
+            ref_mean, ref_std = rl_sampler.sample_mean_var(
+                x_t,
+                v_t,
+                idx_t,
+                noise_method="flow_sde",
+                noise_level=noise_level,
+                num_steps=num_steps,
+            )
+            ref_next = ref_mean + ref_std * eps
+            ref_lp = rl_sampler.gaussian_logprob(ref_next, ref_mean, ref_std)
+            got_next, got_lp = duort_rl.flow_sde_euler_step(
+                x_t, v_t, step, num_steps, sigmas[:, step], eps, noise_at_one=True
+            )
+            torch.testing.assert_close(got_next, ref_next, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(got_lp, ref_lp, atol=1e-5, rtol=1e-5)

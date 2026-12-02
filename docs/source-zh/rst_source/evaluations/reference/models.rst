@@ -53,7 +53,7 @@
 推理后端
 --------
 
-评测支持通过 ``rollout.rollout_backend`` 切换四种推理后端：
+评测支持通过 ``rollout.rollout_backend`` 切换五种推理后端：
 
 .. list-table::
    :header-rows: 1
@@ -69,6 +69,8 @@
      - 进程内 Rust/CUDA 低延迟推理后端，支持 OpenPI π₀.₅ 在 LIBERO 上评测（``libero_10_apxinf_pi05_eval``，见 :doc:`../../guides/apxinf`）。
    * - ``phyai``
      - 面向 OpenPI π₀.₅ 的 PhyAI 加速 rollout 后端（安装时传入 ``--engine phyai``，见 :doc:`../../guides/rollout-engines/phyai`）。
+   * - ``duort``
+     - 面向 OpenPI π₀.₅ 的进程内 CUDA Graph rollout 后端，支持同步评测与异步 RTC 评测（安装时传入 ``--engine duort``，见 :doc:`../../guides/rollout-engines/duort`）。
 
 模型路径设置
 ------------

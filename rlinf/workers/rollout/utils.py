@@ -368,11 +368,15 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
         rollout_backend = rollout_cfg.get("rollout_backend", "huggingface")
 
         if (runner_cfg.get("rtc") or {}).get("enabled", False):
-            if not only_eval or rollout_backend != "huggingface":
+            if not only_eval or rollout_backend not in ("huggingface", "duort"):
                 raise ValueError(
-                    "RTC requires huggingface embodied evaluation, got "
+                    "RTC requires huggingface or duort embodied evaluation, got "
                     f"backend={rollout_backend!r}, only_eval={only_eval}"
                 )
+            if rollout_backend == "duort":
+                from rlinf.workers.rollout.duort import RTCDuoRTRolloutWorker
+
+                return RTCDuoRTRolloutWorker
             from rlinf.workers.rollout.hf.rtc_huggingface_worker import (
                 RTCMultiStepRolloutWorker,
             )
@@ -432,6 +436,10 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
             from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
             return SGLangWorker
+        if rollout_backend == "duort":
+            from rlinf.workers.rollout.duort import DuoRTRolloutWorker
+
+            return DuoRTRolloutWorker
         if rollout_backend == "apxinf":
             if not only_eval:
                 raise ValueError("Embodied backend 'apxinf' requires evaluation mode")
@@ -440,7 +448,7 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
             return ApxInfRolloutWorker
         raise ValueError(
             f"Unsupported embodied rollout backend {rollout_backend!r}; expected huggingface, "
-            "phyai, sglang, or apxinf (evaluation only)"
+            "phyai, duort, sglang, or apxinf (evaluation only)"
         )
 
     raise ValueError(
