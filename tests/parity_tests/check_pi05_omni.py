@@ -115,18 +115,25 @@ def _libero_inputs(dataset: Path, tokenizer_path: Path) -> dict[str, np.ndarray]
 
 
 def _sample(
-    backend: str, source: Path, checkpoint: Path, inputs: Path, output: Path
+    backend: str,
+    source: Path,
+    checkpoint: Path,
+    inputs: Path,
+    output: Path,
+    *,
+    rlinf_pytorch_numerics: bool = False,
 ) -> None:
     import torch
     import transformers
 
     if not torch.cuda.is_available():
-        raise RuntimeError("The Pi0.5 parity check requires a CUDA device")
+        raise RuntimeError("The Pi0.5 parity check requires a CUDA or ROCm GPU")
     runtime = {
         "python": sys.version.split()[0],
         "torch": str(torch.__version__),
         "transformers": transformers.__version__,
         "cuda": torch.version.cuda,
+        "hip": torch.version.hip,
         "gpu": torch.cuda.get_device_name(),
     }
     if backend == "rlinf":
@@ -155,7 +162,10 @@ def _sample(
         config.openpi.action_horizon = HORIZON
         config.openpi.discrete_state_input = False
         config.openpi.torch_compile = False
+        if rlinf_pytorch_numerics:
+            config.openpi.pytorch_numerics = True
         model = get_model(config, torch_dtype=torch.float32).eval().to("cuda")
+        runtime["pytorch_numerics"] = model._config.pytorch_numerics
 
         def predict(values: dict[str, torch.Tensor]) -> torch.Tensor:
             images = values["images"].unbind(1)
@@ -378,6 +388,11 @@ def _run_backends(args: argparse.Namespace, report: dict) -> None:
                     checkpoint,
                     inputs,
                     path,
+                    *(
+                        ["--rlinf-pytorch-numerics"]
+                        if backend == "rlinf" and args.rlinf_pytorch_numerics
+                        else []
+                    ),
                 ],
                 env=env,
                 cwd=source,
@@ -496,10 +511,24 @@ def _main() -> int:
     sample.add_argument("inputs", type=Path)
     sample.add_argument("output", type=Path)
 
+    for command in (run, reference, sample):
+        command.add_argument(
+            "--rlinf-pytorch-numerics",
+            action="store_true",
+            help="use native OpenPI PyTorch numerics for the RLinf sampler",
+        )
+
     args = parser.parse_args()
     if args.command != "sample":
         return _run(args)
-    _sample(args.backend, args.source, args.checkpoint, args.inputs, args.output)
+    _sample(
+        args.backend,
+        args.source,
+        args.checkpoint,
+        args.inputs,
+        args.output,
+        rlinf_pytorch_numerics=args.rlinf_pytorch_numerics,
+    )
     return 0
 
 

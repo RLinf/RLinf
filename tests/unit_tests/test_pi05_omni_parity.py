@@ -217,3 +217,89 @@ def test_unexpected_failure_has_error_status(
     assert result["status"] == "error"
     assert not result["passed"]
     assert result["error"] == "'batch'"
+
+
+@pytest.mark.parametrize(
+    ("command", "native"),
+    [("run", True), ("run", False), ("reference", True), ("reference", False)],
+)
+def test_numerics_mode_reaches_rlinf_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, native: bool
+) -> None:
+    main = PARITY["_main"]
+    actions = _actions()
+    workers = {}
+
+    def gpu_sample(
+        backend, source, checkpoint, inputs, output, *, rlinf_pytorch_numerics
+    ):
+        workers[backend] = rlinf_pytorch_numerics
+        runtime = (
+            {"pytorch_numerics": rlinf_pytorch_numerics} if backend == "rlinf" else {}
+        )
+        np.savez(
+            output,
+            singles=actions,
+            batch=actions,
+            swapped=actions[::-1],
+            runtime=json.dumps(runtime),
+        )
+
+    def run_worker(argv, **kwargs):
+        with monkeypatch.context() as worker:
+            worker.setattr(sys, "argv", list(map(str, argv[1:])))
+            assert main() == 0
+
+    # Exercise both CLI parsers in process and substitute the GPU sampler.
+    monkeypatch.setitem(main.__globals__, "_sample", gpu_sample)
+    monkeypatch.setitem(
+        main.__globals__, "_libero_inputs", lambda *_: {"noise": actions}
+    )
+    monkeypatch.setitem(main.__globals__, "_checkout", lambda *_: {})
+    monkeypatch.setattr(subprocess, "run", run_worker)
+    for filename in ("model.safetensors", "tokenizer.model"):
+        (tmp_path / filename).touch()
+    argv = [
+        str(SCRIPT),
+        command,
+        "--libero-root",
+        str(tmp_path),
+        "--checkpoint-dir",
+        str(tmp_path),
+        "--tokenizer",
+        str(tmp_path / "tokenizer.model"),
+        "--output",
+        str(tmp_path / "report.json"),
+        "--reference-output",
+        str(tmp_path / "ref.npz"),
+        "--rlinf-batch-atol",
+        "0",
+        "--reorder-atol",
+        "0",
+    ]
+    if command == "run":
+        argv.extend(
+            [
+                "--omni-src",
+                str(tmp_path),
+                "--omni-python",
+                sys.executable,
+                "--omni-batch-atol",
+                "0",
+                "--atol",
+                "0",
+            ]
+        )
+    if native:
+        argv.append("--rlinf-pytorch-numerics")
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 0
+    assert workers == (
+        {"rlinf": native, "omni": False} if command == "run" else {"rlinf": native}
+    )
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["runtime"]["rlinf"]["pytorch_numerics"] is native
+    with np.load(tmp_path / "ref.npz", allow_pickle=False) as bundle:
+        assert (
+            json.loads(str(bundle["metadata"]))["rlinf"]["pytorch_numerics"] is native
+        )
