@@ -98,13 +98,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     updates, and broadcasts updated parameters to rollout workers.
     """
 
-    # Class-level default for unit tests built with ``object.__new__``.
-    _pool_env_names: list[str | None] = []
-
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
+        self._pool_env_names: list[str | None] = []
         self._env_group_name = cfg.env.group_name
         self._rollout_group_name = cfg.rollout.group_name
         self._component_placement = HybridComponentPlacement(cfg, Cluster())
@@ -614,10 +612,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         """
         micro_batch_size = self.cfg.actor.micro_batch_size
         offsets = [0] * len(self.rollout_batches)
-        pool_env_names = (
-            self._pool_env_names
-            if len(self._pool_env_names) == len(self.rollout_batches)
-            else [None] * len(self.rollout_batches)
+        assert len(self._pool_env_names) == len(self.rollout_batches), (
+            f"Expected {len(self.rollout_batches)} pool env names to match "
+            f"rollout_batches, got {len(self._pool_env_names)}."
         )
         for takes in self._global_batch_plan:
             entries: list[tuple[str | None, dict[str, Any]]] = []
@@ -629,7 +626,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self.rollout_batches[pool_index], slice(start, start + rows)
                 )
                 offsets[pool_index] += rows
-                env_name = pool_env_names[pool_index]
+                env_name = self._pool_env_names[pool_index]
                 entries.extend(
                     (env_name, chunk)
                     for chunk in split_dict_to_chunk(
@@ -637,15 +634,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     )
                 )
             yield entries
-
-    def _global_batches(self) -> Iterator[list[dict[str, Any]]]:
-        """Yield each planned global batch as its micro-batches.
-
-        A micro-batch holds rows of one pool, so it never mixes observation
-        formats or per-env model I/O profiles.
-        """
-        for entries in self._global_batch_entries():
-            yield [batch for _, batch in entries]
 
     def _build_env_replay_buffer(
         self,
@@ -965,13 +953,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self._order_training_batch()
 
         metrics = {}
-        pool_env_names = (
-            self._pool_env_names
-            if len(self._pool_env_names) == len(self.rollout_batches)
-            else [None] * len(self.rollout_batches)
-        )
         if self.cfg.algorithm.get("recompute_logprobs", False):
-            for pool, env_name in zip(self.rollout_batches, pool_env_names):
+            for pool, env_name in zip(
+                self.rollout_batches, self._pool_env_names, strict=True
+            ):
                 append_to_dict(
                     metrics, self.recompute_prev_logprobs(pool, env_name=env_name)
                 )

@@ -231,7 +231,7 @@ actor:
         # pipelines do not inherit the checkpoint assets on their own, so
         # leaving this unset feeds raw state in and sends normalized
         # actions to the controller.
-        norm_stats_path: ${actor.model.model_path}/physical-intelligence/libero/norm_stats.json
+        norm_stats_path: ${...model_path}/physical-intelligence/libero/norm_stats.json
       robodojo:
         config_name: pi05_aloha_robotwin
         action_dim: 14

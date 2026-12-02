@@ -231,7 +231,18 @@ class WorkerGroup(Generic[WorkerClsType]):
             if p.rank == 0
         )
         self._world_size = len(placements)
-        for placement in placements:
+        # Resolve per-rank interpreters before spawning actors so an invalid
+        # interpreter config fails without leaking earlier ranks.
+        interpreters = [
+            self._worker_cls.python_interpreter_for_rank(
+                placement.rank,
+                len(placements),
+                *self._worker_cls_args,
+                **self._worker_cls_kwargs,
+            )
+            for placement in placements
+        ]
+        for placement, interpreter in zip(placements, interpreters):
             worker_name = WorkerAddress.from_parent_name_rank(
                 self._worker_group_name, placement.rank
             ).get_name()
@@ -272,12 +283,6 @@ class WorkerGroup(Generic[WorkerClsType]):
                 )
             )
 
-            interpreter = self._worker_cls.python_interpreter_for_rank(
-                placement.rank,
-                len(placements),
-                *self._worker_cls_args,
-                **self._worker_cls_kwargs,
-            )
             worker = self._cluster.allocate(
                 cls=self._worker_cls,
                 worker_name=worker_name,

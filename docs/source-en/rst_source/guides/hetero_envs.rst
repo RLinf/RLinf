@@ -63,9 +63,9 @@ Workers on one node can host different simulators in separate Python environment
            num_workers: 2
            python_interpreter_path: /opt/venv/libero/bin/python
 
-Either every environment sets ``num_workers`` or none do. When set, their sum equals the ``env`` placement, ``total_num_envs`` is divisible by ``num_workers``, and every worker hosts the same number of environments.
+Either every environment sets ``num_workers`` or none do. When set, their sum equals the number of workers in the ``env`` placement, ``total_num_envs`` is divisible by ``num_workers``, and every worker hosts the same number of environments.
 
-Interpreter overrides are all-or-none within each active layout: set ``python_interpreter_path`` on every environment under ``env.train.envs``, or omit it on all of them to use the node's default Python. The same rule applies to ``env.eval.envs`` when validation or evaluation is enabled. Because train and eval on the same env rank share one process, both must set the same ``python_interpreter_path`` (or neither sets one). Each interpreter must be able to import ``rlinf``, Ray, and its simulator, and all virtual environments should install the same Ray version to avoid worker startup mismatch errors.
+Set ``python_interpreter_path`` on every environment under ``env.train.envs``, or omit it on all of them to use the node's default Python. The same rule applies to ``env.eval.envs`` when validation or evaluation is enabled. Because train and eval on the same env rank share one process, both must set the same ``python_interpreter_path`` (or neither sets one). Each interpreter needs ``rlinf``, Ray, and its simulator installed, and all virtual environments should use the same Ray version to avoid worker startup errors.
 
 On its workers, an env configuration behaves as if it ran alone: seeds and reset
 states are split among its own workers, and an ``override_cfgs`` list has one
@@ -194,7 +194,7 @@ The ``libero_robodojo_robolab_ppo_openpi_pi05`` config trains one shared OpenPI 
 Prerequisites:
 
 - **Hardware**: 4 GPUs (GPUs 0–2 host the LIBERO, RoboDojo, and RoboLab env workers; GPU 3 hosts actor and rollout).
-- **Assets and checkpoints**: RoboDojo scene assets (see :doc:`../examples/embodied/robodojo`), one shared OpenPI π₀.₅ checkpoint such as ``RLinf/RLinf-Pi05-LIBERO-SFT``, and each simulator's ``norm_stats.json`` (from ``RLinf-Pi05-LIBERO-SFT`` for LIBERO, the converted RoboDojo checkpoint in :doc:`../examples/embodied/robodojo`, and ``RLinf/RLinf-Pi05-RoboLab-droid-jointpos`` in :doc:`../examples/embodied/robolab`).
+- **Assets and checkpoints**: RoboDojo scene assets (see :doc:`../examples/embodied/robodojo`), one shared OpenPI π₀.₅ checkpoint such as ``RLinf/RLinf-Pi05-LIBERO-SFT`` (see :doc:`../examples/embodied/pi0`), and each simulator's ``norm_stats.json`` (from ``RLinf-Pi05-LIBERO-SFT`` for LIBERO, the converted RoboDojo checkpoint in :doc:`../examples/embodied/robodojo`, and ``RLinf/RLinf-Pi05-RoboLab-droid-jointpos`` in :doc:`../examples/embodied/robolab`).
 
 1. Install the three simulator environments into separate venvs (see :doc:`../examples/embodied/robodojo` and :doc:`../examples/embodied/robolab` for simulator-specific prerequisites):
 
@@ -207,11 +207,10 @@ Prerequisites:
 2. Set your local paths in ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` (or pass them as Hydra CLI overrides on launch):
 
    - ``env.train.envs.<name>.python_interpreter_path``: Python binaries for ``libero``, ``robodojo``, and ``robolab``. Use absolute paths (or repo-relative paths on single-node runs) and set ``env.eval.envs.<name>.python_interpreter_path`` to the same paths when validation is enabled.
-   - ``ROBODOJO_ASSETS_ROOT``: export the parent directory of RoboDojo's ``Assets/`` before launching, as in :doc:`../examples/embodied/robodojo`.
    - ``actor.model.model_path``: path to the shared OpenPI π₀.₅ checkpoint (``rollout.model.model_path`` inherits it).
    - ``actor.model.envs.<name>.norm_stats_path``: normalization stats for each simulator. Point RoboDojo and RoboLab at their own ``norm_stats.json`` before full training so their states and actions use the right scale.
 
-3. Activate one of the OpenPI environments (for example ``source .venv-libero/bin/activate``) and launch training from the repository root:
+3. Activate one of the OpenPI environments (for example ``source .venv-libero/bin/activate``), export ``ROBODOJO_ASSETS_ROOT`` pointing to the parent directory of RoboDojo's ``Assets/``, and launch training from the repository root:
 
    .. code-block:: bash
 
@@ -224,9 +223,9 @@ Prerequisites:
 
    The preset is sized for a quick verification run. Before a full training run:
 
-   - Raise ``runner.max_epochs``, ``runner.val_check_interval``, ``runner.save_interval``, and ``actor.model.num_steps``.
+   - Raise ``runner.max_epochs`` and ``actor.model.num_steps``, and set positive ``runner.val_check_interval`` and ``runner.save_interval`` values to enable validation and checkpointing.
    - Raise per-env ``max_episode_steps`` and ``max_steps_per_rollout_epoch``, keeping each rollout horizon a multiple of ``actor.model.num_action_chunks``.
-   - Keep total chunk transitions across all environments — summing ``total_num_envs * rollout_epoch * (max_steps_per_rollout_epoch / num_action_chunks)`` — divisible by ``actor.global_batch_size``. For example, with 2 envs per simulator, 1 rollout epoch, and 10 action chunks, rollout horizons of 160 / 160 / 80 yield 32 + 32 + 16 = 80 transitions, divisible by a global batch size of 5.
+   - Keep total chunk transitions across all environments — summing ``total_num_envs * rollout_epoch * (max_steps_per_rollout_epoch / num_action_chunks)`` — divisible by ``actor.global_batch_size``. For example, with 2 envs per simulator, 1 rollout epoch, and an action chunk length of 10, rollout horizons of 160 / 160 / 80 yield 32 + 32 + 16 = 80 transitions, divisible by a global batch size of 5.
    - Disable ``video_cfg.save_video`` on each environment to speed up long runs.
 
 Supported Scope

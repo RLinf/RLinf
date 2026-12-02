@@ -495,20 +495,22 @@ def validate_env_cfg(model_cfg: Any, env_name: str, env_model_cfg: Any) -> None:
     )
 
 
-def _shared_openpi_model_config(model):
-    """Official OpenPI model config matching the network this process loaded."""
-    import openpi.models.pi0_config as pi0_config
-
-    cfg = model._config
-    return pi0_config.Pi0Config(
-        pi05=bool(model.pi05),
-        action_dim=int(model.action_dim),
-        action_horizon=int(model.action_horizon),
-        max_token_len=int(cfg.max_token_len),
-        paligemma_variant=cfg.paligemma_variant,
-        action_expert_variant=cfg.action_expert_variant,
-        discrete_state_input=bool(cfg.discrete_state_input),
+def _shared_openpi_model_overrides(model, cfg) -> dict[str, Any]:
+    """Model overrides aligning each per-env pipeline with the shared network."""
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        extract_openpi_model_overrides,
     )
+
+    model_cfg = model._config
+    overrides: dict[str, Any] = {
+        "pi05": bool(model.pi05),
+        "action_dim": int(model.action_dim),
+        "action_horizon": int(model.action_horizon),
+        "paligemma_variant": model_cfg.paligemma_variant,
+        "action_expert_variant": model_cfg.action_expert_variant,
+    }
+    overrides.update(extract_openpi_model_overrides(getattr(cfg, "openpi", None)))
+    return overrides
 
 
 def _install_env_ios(model, cfg) -> None:
@@ -519,7 +521,6 @@ def _install_env_ios(model, cfg) -> None:
     """
     from omegaconf import OmegaConf
 
-    from rlinf.models.embodiment.openpi.env_io import EnvIO
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
         build_openpi_transforms,
     )
@@ -529,19 +530,12 @@ def _install_env_ios(model, cfg) -> None:
         return
     for name, spec in envs.items():
         validate_env_cfg(cfg, str(name), spec)
-    if not isinstance(model, EnvIO):
-        return
-    shared = _shared_openpi_model_config(model)
+    shared_overrides = _shared_openpi_model_overrides(model, cfg)
     data_fields = ("adapt_to_pi", "extra_delta_transform")
     for name, spec in envs.items():
         env_name = str(name)
         config_name = str(spec["config_name"])
         action_env_dim = int(spec["action_dim"])
-        if action_env_dim > int(model.action_dim):
-            raise ValueError(
-                f"model.envs.{env_name}.action_dim ({action_env_dim}) exceeds "
-                f"the network action dim {int(model.action_dim)}."
-            )
         data_kwargs = {}
         norm_stats_path = spec.get("norm_stats_path")
         if norm_stats_path:
@@ -553,7 +547,7 @@ def _install_env_ios(model, cfg) -> None:
             str(cfg.get("model_path") or ""),
             config_name,
             data_kwargs=data_kwargs or None,
-            model_config=shared,
+            model_overrides=shared_overrides,
             use_model_path_assets=False,
         )
         model.register_env_io(

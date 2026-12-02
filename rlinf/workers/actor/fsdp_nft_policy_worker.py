@@ -220,7 +220,10 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             "envs across multiple actor.model.envs profiles."
         )
         self.rollout_batch = self.rollout_batches[0]
-        self._nft_env_name = self._pool_env_names[0] if self._pool_env_names else None
+        assert len(self._pool_env_names) == 1, (
+            f"Expected 1 pool env name for NFT training, got {len(self._pool_env_names)}."
+        )
+        self._nft_env_name = self._pool_env_names[0]
         with torch.no_grad():
             self._precompute_nft_training_inputs()
 

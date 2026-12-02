@@ -357,6 +357,7 @@ class RoboDojoEnv(gym.Env):
 
     def _init_metrics(self) -> None:
         self.success_once = torch.zeros(self.num_envs, dtype=torch.bool)
+        self.success_at_end = torch.zeros(self.num_envs, dtype=torch.bool)
         self.returns = torch.zeros(self.num_envs)
 
     def _reset_metrics(self, env_idx: Any = None) -> None:
@@ -366,6 +367,7 @@ class RoboDojoEnv(gym.Env):
         self._done[index] = False
         if self.record_metrics:
             self.success_once[index] = False
+            self.success_at_end[index] = False
             self.returns[index] = 0
 
     def _record_metrics(
@@ -392,7 +394,13 @@ class RoboDojoEnv(gym.Env):
             self.success_once |= success
             episode["success_once"] = self.success_once.clone()
             if self.ignore_terminations:
-                episode["success_at_end"] = infos["success"].clone()
+                if active_mask is None:
+                    self.success_at_end = infos["success"].clone()
+                else:
+                    self.success_at_end = torch.where(
+                        active_mask, infos["success"], self.success_at_end
+                    )
+                episode["success_at_end"] = self.success_at_end.clone()
         infos["episode"] = episode
 
     def _extract_obs_image(self, raw_obs: list[dict]) -> dict:
@@ -457,6 +465,7 @@ class RoboDojoEnv(gym.Env):
         actions: torch.Tensor | np.ndarray | dict,
         auto_reset: bool = True,
         active_mask: torch.Tensor | None = None,
+        reward_active_mask: torch.Tensor | None = None,
     ) -> tuple[dict, torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         """Submit (N, A) or (N, H, A) actions and return aggregate chunk results."""
         if isinstance(actions, dict):
@@ -486,6 +495,11 @@ class RoboDojoEnv(gym.Env):
             if active_mask is None
             else active_mask.to(dtype=torch.bool).reshape(self.num_envs)
         )
+        reward_active = (
+            active
+            if reward_active_mask is None
+            else reward_active_mask.to(dtype=torch.bool).reshape(self.num_envs)
+        )
         terminated = (
             torch.as_tensor(terminated, dtype=torch.bool).reshape(self.num_envs).clone()
         )
@@ -496,15 +510,16 @@ class RoboDojoEnv(gym.Env):
         if self.use_custom_reward:
             current = self.cfg.reward_coef * terminated.float()
             reward = current - self.prev_step_reward if self.use_rel_reward else current
+            if reward_active is not None:
+                reward = torch.where(reward_active, reward, torch.zeros_like(reward))
             if active is not None:
-                reward = torch.where(active, reward, torch.zeros_like(reward))
                 self.prev_step_reward = torch.where(
                     active, current, self.prev_step_reward
                 )
             else:
                 self.prev_step_reward = current
-        elif active is not None:
-            reward = torch.where(active, reward, torch.zeros_like(reward))
+        elif reward_active is not None:
+            reward = torch.where(reward_active, reward, torch.zeros_like(reward))
         if not self.ignore_terminations and "executed_steps" in infos:
             step_delta = torch.as_tensor(
                 infos["executed_steps"], dtype=torch.long
@@ -573,21 +588,53 @@ class RoboDojoEnv(gym.Env):
             terminated = torch.zeros(self.num_envs, dtype=torch.bool)
             truncated = torch.zeros(self.num_envs, dtype=torch.bool)
             already_done = self._done.clone()
+            custom_reward_paid = torch.zeros(self.num_envs, dtype=torch.bool)
+            latch_custom_reward = (
+                self.use_custom_reward
+                and not self.use_rel_reward
+                and self.ignore_terminations
+            )
+            terminal_obs: dict[str, Any] | None = None
             executed_action_count = None
             infos = {}
             for index in range(chunk_actions.shape[1]):
                 if already_done.all() and obs_list:
                     break
                 active = ~already_done
+                step_kwargs: dict[str, Any] = {
+                    "auto_reset": False,
+                    "active_mask": active,
+                }
+                if latch_custom_reward:
+                    step_kwargs["reward_active_mask"] = active & ~custom_reward_paid
                 obs, reward_t, terminated_t, truncated_t, infos = self.step(
                     chunk_actions[:, index : index + 1],
-                    auto_reset=False,
-                    active_mask=active,
+                    **step_kwargs,
                 )
                 obs_list.append(obs)
-                reward = reward + torch.where(
-                    active, reward_t, torch.zeros_like(reward_t)
+                reward_mask = (
+                    active & ~custom_reward_paid if latch_custom_reward else active
                 )
+                reward = reward + torch.where(
+                    reward_mask, reward_t, torch.zeros_like(reward_t)
+                )
+                if latch_custom_reward:
+                    custom_reward_paid = custom_reward_paid | (reward_t != 0)
+                newly_done = (terminated_t | truncated_t) & active
+                if self.auto_reset and newly_done.any():
+                    if terminal_obs is None:
+                        terminal_obs = {
+                            k: (v.clone() if isinstance(v, torch.Tensor) else list(v))
+                            for k, v in obs.items()
+                        }
+                    else:
+                        done_ids = newly_done.nonzero(as_tuple=True)[0].tolist()
+                        for k, v in obs.items():
+                            if isinstance(v, torch.Tensor):
+                                terminal_obs[k][newly_done] = v[newly_done]
+                            else:
+                                for idx in done_ids:
+                                    terminal_obs[k][idx] = v[idx]
                 terminated = terminated | (terminated_t & active)
                 truncated = truncated | (truncated_t & active)
                 executed_t = infos.pop("executed_steps", None)
@@ -605,6 +652,7 @@ class RoboDojoEnv(gym.Env):
             self._done = already_done
         else:
             obs_list = None
+            terminal_obs = None
             step_kwargs = {"auto_reset": False}
             if self._done.any():
                 step_kwargs["active_mask"] = ~self._done
@@ -615,9 +663,12 @@ class RoboDojoEnv(gym.Env):
             self._done = self._done | terminated | truncated
         dones = terminated | truncated
         if self.auto_reset and dones.any():
-            obs, infos = self._auto_reset(
-                dones, obs if obs_list is None else obs_list[-1], infos
+            final_obs = (
+                terminal_obs
+                if terminal_obs is not None
+                else (obs if obs_list is None else obs_list[-1])
             )
+            obs, infos = self._auto_reset(dones, final_obs, infos)
             if obs_list is not None:
                 obs_list[-1] = obs
         shape = (self.num_envs, chunk_actions.shape[1])
@@ -633,7 +684,13 @@ class RoboDojoEnv(gym.Env):
             )
         if obs_list is None:
             obs_list = [obs]
-        return obs_list, rewards, terminations, truncations, [infos]
+        return (
+            obs_list,
+            rewards,
+            terminations,
+            truncations,
+            [{}] * (len(obs_list) - 1) + [infos],
+        )
 
     def update_reset_state_ids(self, env_idx: list[int] | None = None) -> None:
         """Select grouped seeds, preserving unselected slots and fixed reset IDs."""

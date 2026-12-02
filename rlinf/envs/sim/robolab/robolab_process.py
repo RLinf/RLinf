@@ -50,6 +50,7 @@ class RoboLabProcess:
         self.app = None
         self.env = None
         self._closed = False
+        self.episode_open = False
         try:
             self.app = AppLauncher(
                 headless=True,
@@ -121,7 +122,7 @@ class RoboLabProcess:
         }
 
     def _finish_episode(self) -> None:
-        if getattr(self, "episode_open", False):
+        if self.episode_open:
             self._end_episode(self.env)
             self.episode_open = False
 
@@ -326,6 +327,8 @@ class RoboLabProcess:
         if self.enable_subtask:
             episode["score"] = self.score.copy()
         if did_auto_reset:
+            rewards[newly_finished, :] = 0.0
+            rewards[newly_finished, -1] = self.success[newly_finished]
             terminations[newly_finished, :] = False
             truncations[newly_finished, :] = False
             terminations[newly_finished, -1] = self.success[newly_finished].astype(bool)

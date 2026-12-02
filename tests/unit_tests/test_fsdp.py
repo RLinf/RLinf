@@ -1611,8 +1611,8 @@ def test_unmixed_global_batches_hold_one_env_in_an_order_all_ranks_share():
         actor._order_training_batch()
 
         markers = [
-            torch.cat([batch["advantages"] for batch in micro_batches]).unique()
-            for micro_batches in actor._global_batches()
+            torch.cat([batch["advantages"] for _, batch in micro_batches]).unique()
+            for micro_batches in actor._global_batch_entries()
         ]
         assert all(len(marker) == 1 for marker in markers)
         env_orders.append([marker.item() for marker in markers])
@@ -1635,7 +1635,9 @@ def test_envs_with_different_policy_inputs_train_in_separate_micro_batches():
 
     actor.rollout_batches = actor._merge_env_batches()
     actor._order_training_batch()
-    global_batches = list(actor._global_batches())
+    global_batches = [
+        [batch for _, batch in entries] for entries in actor._global_batch_entries()
+    ]
 
     assert len(actor.rollout_batches) == 2
     # 8 samples make 2 global batches of 4, each taking 2 samples of each format.

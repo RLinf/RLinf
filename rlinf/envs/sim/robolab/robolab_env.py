@@ -164,7 +164,7 @@ class RoboLabEnv:
             raise
 
     def _kill_process(self) -> None:
-        process, self._process = getattr(self, "_process", None), None
+        process, self._process = self._process, None
         if process is not None and ray.is_initialized():
             try:
                 ray.kill(process, no_restart=True)
@@ -238,7 +238,7 @@ class RoboLabEnv:
             torch.from_numpy(np.array(result["rewards"], copy=True)),
             torch.from_numpy(np.array(result["terminations"], copy=True)),
             torch.from_numpy(np.array(result["truncations"], copy=True)),
-            [info],
+            [{}] * (len(observations) - 1) + [info],
         )
 
     def step(self, actions: np.ndarray | torch.Tensor) -> tuple:
@@ -282,10 +282,10 @@ class RoboLabEnv:
 
     def close(self):
         """Close and reap the owned RoboLab Ray actor."""
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         self._closed = True
-        process, self._process = getattr(self, "_process", None), None
+        process, self._process = self._process, None
         if process is not None and ray.is_initialized():
             try:
                 ray.get(process.close.remote(), timeout=30)

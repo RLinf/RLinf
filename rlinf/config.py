@@ -29,7 +29,7 @@ from omegaconf.dictconfig import DictConfig
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs import SupportedEnvType
-from rlinf.envs.layout import EnvLayout, EnvSpec
+from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
 from rlinf.scheduler.cluster import Cluster
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
 from rlinf.utils.placement import (
@@ -1381,36 +1381,43 @@ def validate_model_envs(cfg: DictConfig, model_cfg: DictConfig) -> None:
     assert isinstance(model_envs, DictConfig) and len(model_envs) > 0, (
         f"model.envs must map env names to per-env model configs, got {model_envs!r}."
     )
+    only_eval = bool(
+        OmegaConf.select(cfg, "runner.only_eval", default=False)
+        or OmegaConf.select(cfg, "runner.task_type", default=None) == "embodied_eval"
+    )
+    active_modes = ("eval",) if only_eval else ("train", "eval")
     env_names: list[str] = []
-    for mode in ("train", "eval"):
+    for mode in active_modes:
         mode_cfg = OmegaConf.select(cfg, f"env.{mode}", default=None)
         if mode_cfg is not None and EnvLayout.is_heterogeneous(mode_cfg):
             for name in mode_cfg[EnvLayout.ENVS_KEY]:
                 name_str = str(name)
                 if name_str not in env_names:
                     env_names.append(name_str)
-    assert env_names, (
-        "model.envs requires heterogeneous env configs under env.train.envs or "
-        "env.eval.envs."
-    )
+    if only_eval:
+        assert env_names, (
+            "model.envs requires heterogeneous env configs under env.eval.envs."
+        )
+    else:
+        assert env_names, (
+            "model.envs requires heterogeneous env configs under env.train.envs or "
+            "env.eval.envs."
+        )
 
     from rlinf.models import validate_model_env_cfg
 
     for name, env_model_cfg in model_envs.items():
         name_str = str(name)
         assert name_str in env_names, (
-            f"model.envs.{name_str} must name an env under env.train.envs or "
-            f"env.eval.envs ({env_names}), got {name_str!r}."
+            f"model.envs.{name_str} must name an env under "
+            f"{' or '.join(f'env.{mode}.envs' for mode in active_modes)} "
+            f"({env_names}), got {name_str!r}."
         )
         assert isinstance(env_model_cfg, DictConfig), (
             f"model.envs.{name_str} must be a mapping, got {env_model_cfg!r}."
         )
         validate_model_env_cfg(model_cfg, name_str, env_model_cfg)
 
-    only_eval = bool(
-        OmegaConf.select(cfg, "runner.only_eval", default=False)
-        or OmegaConf.select(cfg, "runner.task_type", default=None) == "embodied_eval"
-    )
     if (
         not only_eval
         and OmegaConf.select(cfg, "algorithm.loss_type", default=None) == "embodied_nft"
@@ -1630,6 +1637,11 @@ def validate_embodied_cfg(cfg):
     if only_eval:
         validate_only_eval_rollout_model(cfg.rollout.model)
     else:
+        assert OmegaConf.select(cfg, "rollout.model.envs", default=None) is None, (
+            "Set per-env model profiles under actor.model.envs during training; "
+            "rollout.model.envs is only read when runner.only_eval=True or "
+            "runner.task_type='embodied_eval'."
+        )
         _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
     model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
     algorithm_cfg = cfg.get("algorithm", {}) or {}
@@ -2269,6 +2281,8 @@ def validate_embodied_cfg(cfg):
             stage_num=stage_num,
             actor_world_size=component_placement.get_world_size("actor"),
         )
+    for rank in range(env_world_size):
+        resolve_env_worker_interpreter(cfg, rank, env_world_size)
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)
         assert weight_sync_interval > 0, "weight_sync_interval must be greater than 0"

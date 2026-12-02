@@ -8,7 +8,7 @@ RoboLab 训练与评测
 
    RoboLab (`NVlabs/RoboLab <https://github.com/NVlabs/RoboLab>`__).
 
-RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务，覆盖程序性、关系性和视觉能力，以及三个难度等级。RLinf 支持在 DROID joint-position 任务上用 OpenPI π₀.₅ 训练（PPO）和评测。
+RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务，覆盖程序性、关系性和视觉能力，以及三个难度等级。RLinf 支持在 DROID joint-position 任务上用 PPO 训练并评测 OpenPI π₀.₅ policy。
 
 概览
 ----

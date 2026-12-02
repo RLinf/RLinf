@@ -39,6 +39,8 @@ class EnvIOSpec:
 
     config_name: str
     action_env_dim: int
+    input_transform: Any
+    output_transform: Any
 
 
 class EnvIO:
@@ -50,32 +52,19 @@ class EnvIO:
 
     _input_transform_fn = None
     _output_transform_fn = None
-    _io_pipelines: dict[str, tuple[Any, Any]] | None = None
     _env_io_specs: dict[str, EnvIOSpec] | None = None
 
     def setup_transforms(
         self,
         transforms: Sequence,
         output_transforms: Sequence,
-        *,
-        env_name: str | None = None,
     ) -> None:
-        """Install one openpi.transforms input/output pipeline.
-
-        ``env_name`` selects a per-env profile from ``model.envs``. The unnamed
-        call installs the default pipeline of ``config_name`` used when a batch
-        does not name a per-env profile.
-        """
+        """Install the default openpi.transforms input/output pipeline."""
         from openpi.transforms import compose
 
-        pipeline = (compose(transforms), compose(output_transforms))
-        if self._io_pipelines is None:
-            self._io_pipelines = {}
-        key = self.config_name if env_name is None else env_name
-        self._io_pipelines[key] = pipeline
-        if self._input_transform_fn is None or env_name is None:
-            self._input_transform_fn, self._output_transform_fn = pipeline
-        if env_name is None and self._config.short_memory:
+        self._input_transform_fn = compose(transforms)
+        self._output_transform_fn = compose(output_transforms)
+        if self._config.short_memory:
             self._frame_transform, self._sample_transform = (
                 split_short_memory_transforms(transforms)
             )
@@ -90,12 +79,17 @@ class EnvIO:
         output_transforms: Sequence,
     ) -> None:
         """Install the transforms one env uses on this shared network."""
-        self.setup_transforms(transforms, output_transforms, env_name=env_name)
+        from openpi.transforms import compose
+
+        input_fn = compose(transforms)
+        output_fn = compose(output_transforms)
         if self._env_io_specs is None:
             self._env_io_specs = {}
         self._env_io_specs[env_name] = EnvIOSpec(
             config_name=config_name,
             action_env_dim=int(action_env_dim),
+            input_transform=input_fn,
+            output_transform=output_fn,
         )
 
     def _io_pipeline(self, env_name: str | None):
@@ -103,13 +97,8 @@ class EnvIO:
         self._ensure_transforms()
         if not env_name:
             return self._input_transform_fn, self._output_transform_fn
-        pipelines = self._io_pipelines or {}
-        if env_name not in pipelines:
-            raise KeyError(
-                f"OpenPI env I/O {env_name!r} is not installed. Known pipelines: "
-                f"{sorted(pipelines)}."
-            )
-        return pipelines[env_name]
+        spec = self._env_io(env_name)
+        return spec.input_transform, spec.output_transform
 
     def _env_io(self, env_name: str | None) -> EnvIOSpec | None:
         """Return the registered spec of ``env_name``, or None for the default I/O."""
@@ -156,12 +145,10 @@ class EnvIO:
     def input_transform(
         self, obs: dict, transpose: bool = False, *, env_name: str | None = None
     ) -> dict:
-        self._ensure_transforms()
         transform, _ = self._io_pipeline(env_name)
         return apply_input_transform(transform, obs, transpose=transpose)
 
     def output_transform(self, outputs: dict, *, env_name: str | None = None) -> dict:
-        self._ensure_transforms()
         _, transform = self._io_pipeline(env_name)
         return apply_output_transform(
             transform,

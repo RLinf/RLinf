@@ -111,8 +111,8 @@ def register_model(
     model_builder: ModelBuilder,
     category: str = "embodied",
     force: bool = False,
-    validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
     obs_contract: ObsContract = ObsContract.STATE,
+    validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
 ):
     """Register a model builder (and optional per-env config validator) for cfg.model_type.
 

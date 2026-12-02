@@ -462,7 +462,9 @@ def resolve_env_worker_interpreter(
     same interpreter. ``None`` keeps the interpreter of the node.
     """
     runner = cfg.get("runner") or {}
-    only_eval = bool(runner.get("only_eval", False))
+    only_eval = bool(
+        runner.get("only_eval", False) or runner.get("task_type") == "embodied_eval"
+    )
     eval_on = only_eval or int(runner.get("val_check_interval", -1) or -1) > 0
     chosen: list[str | None] = []
     if not only_eval and (cfg.get("env") or {}).get("train") is not None:

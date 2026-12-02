@@ -191,6 +191,22 @@ def test_one_rank_keeps_a_single_interpreter_across_train_and_eval():
     with pytest.raises(ValueError, match="only one of them sets"):
         resolve_env_worker_interpreter(one_sided_cfg, 0, 2)
 
+    # task_type="embodied_eval" resolves env.eval even when only_eval=False and val_check_interval=-1.
+    eval_task_cfg = OmegaConf.create(
+        {
+            "runner": {
+                "task_type": "embodied_eval",
+                "only_eval": False,
+                "val_check_interval": -1,
+            },
+            "env": {"eval": env},
+        }
+    )
+    assert (
+        resolve_env_worker_interpreter(eval_task_cfg, 1, 2)
+        == "/opt/venv/robodojo/bin/python"
+    )
+
 
 def test_listed_envs_get_contiguous_worker_blocks_sized_by_their_share():
     mode_cfg = _hetero_mode(libero=_env("libero", 48), maniskill=_env("maniskill", 16))
@@ -1098,6 +1114,17 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
         ("set_episode_index", 1, [0]),
     ]
 
+    # Training (auto_reset=True) mid-chunk success folds rewards alongside terminations onto -1.
+    train_success_proc, _ = _make_process(
+        auto_reset=True, max_steps=10, finish_on_step=2
+    )
+    train_success_res = train_success_proc.chunk_step(
+        np.zeros((1, 4, 8), dtype=np.float32)
+    )
+    assert train_success_res["rewards"].tolist() == [[0.0, 0.0, 0.0, 1.0]]
+    assert train_success_res["terminations"].tolist() == [[False, False, False, True]]
+    assert not train_success_res["truncations"].any()
+
     # Multi-env mid-chunk timeout: slot 0 times out at step 2 while slot 1 stays active to step 4.
     # Slot 0 is frozen immediately and final_observation keeps its step-2 snapshot, not step-4 obs.
     def _multi_raw_obs(values: list[float]) -> dict:
@@ -1304,14 +1331,15 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
 
     # Stopped stepping once both slots finished (slot 0 at step 2, slot 1 at step 3).
     assert calls["n"] == 3
-    assert len(obs_list) == 3
+    assert len(obs_list) == len(infos) == 3
+    assert infos[:-1] == [{}, {}]
     assert rewards[:, -1].tolist() == [1.0, 0.0]
     assert terminations[:, -1].tolist() == [True, False]
     assert truncations[:, -1].tolist() == [False, True]
-    assert infos[0]["episode"]["return"].tolist() == [1.0, 0.0]
-    assert infos[0]["episode"]["episode_len"].tolist() == [2, 3]
-    assert "executed_mask" not in infos[0]
-    assert infos[0]["valid_action_mask"].tolist() == [
+    assert infos[-1]["episode"]["return"].tolist() == [1.0, 0.0]
+    assert infos[-1]["episode"]["episode_len"].tolist() == [2, 3]
+    assert "executed_mask" not in infos[-1]
+    assert infos[-1]["valid_action_mask"].tolist() == [
         [True, True, False, False, False],
         [True, True, True, False, False],
     ]
@@ -1321,12 +1349,48 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     obs_list2, rewards2, terminations2, truncations2, infos2 = env.chunk_step(
         np.zeros((2, 5, 14), dtype=np.float32)
     )
-    assert len(obs_list2) == 1
+    assert len(obs_list2) == len(infos2) == 1
     assert rewards2[:, -1].tolist() == [0.0, 0.0]
     assert terminations2[:, -1].tolist() == [False, False]
     assert truncations2[:, -1].tolist() == [False, False]
-    assert infos2[0]["episode"]["return"].tolist() == [1.0, 0.0]
-    assert infos2[0]["episode"]["episode_len"].tolist() == [2, 3]
+    assert infos2[-1]["episode"]["return"].tolist() == [1.0, 0.0]
+    assert infos2[-1]["episode"]["episode_len"].tolist() == [2, 3]
+
+    # save_video=True with ignore_terminations=True and use_rel_reward=False must not
+    # re-add reward_coef across remaining sub-steps of a latched-terminal chunk.
+    ignore_env = object.__new__(RoboDojoEnv)
+    ignore_env.num_envs = 2
+    ignore_env.auto_reset = False
+    ignore_env.ignore_terminations = True
+    ignore_env.use_custom_reward = True
+    ignore_env.use_rel_reward = False
+    ignore_env.record_metrics = True
+    ignore_env._action_perm = None
+    ignore_env._state_perm = None
+    ignore_env.center_crop = False
+    ignore_env.cfg = OmegaConf.create(
+        {
+            "reward_coef": 1.0,
+            "max_episode_steps": 5,
+            "video_cfg": {"save_video": True},
+            "is_eval": True,
+        }
+    )
+    ignore_env._elapsed_steps = torch.zeros(2, dtype=torch.long)
+    ignore_env.prev_step_reward = torch.zeros(2)
+    ignore_env._done = torch.zeros(2, dtype=torch.bool)
+    ignore_env._init_metrics()
+    calls["n"] = 0
+    ignore_env._process = FakeProcess()
+    obs_ign, rew_ign, term_ign, trunc_ign, infos_ign = ignore_env.chunk_step(
+        np.zeros((2, 5, 14), dtype=np.float32)
+    )
+    assert len(obs_ign) == len(infos_ign) == 5
+    assert rew_ign[:, -1].tolist() == [1.0, 0.0]
+    assert not term_ign.any()
+    assert trunc_ign[:, -1].tolist() == [True, True]
+    assert infos_ign[-1]["episode"]["return"].tolist() == [1.0, 0.0]
+    assert infos_ign[-1]["episode"]["success_at_end"].tolist() == [True, False]
 
 
 def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatch):
@@ -1518,6 +1582,14 @@ def test_hetero_model_envs_config_validation(monkeypatch):
         typo_key_cfg.actor.model.envs.libero.norm_stat_path = "/tmp/stats.json"
     with pytest.raises(AssertionError, match="norm_stat_path"):
         validate_model_envs(typo_key_cfg, typo_key_cfg.actor.model)
+
+    # only_eval validates model.envs strictly against env.eval.envs, not unused env.train.envs.
+    only_eval_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    with open_dict(only_eval_cfg):
+        only_eval_cfg.runner.only_eval = True
+        del only_eval_cfg.env.eval.envs["robolab"]
+    with pytest.raises(AssertionError, match=r"env\.eval\.envs"):
+        validate_model_envs(only_eval_cfg, only_eval_cfg.actor.model)
 
     # Models that have not registered per-env validation fail fast.
     unsupported_cfg = OmegaConf.create(
