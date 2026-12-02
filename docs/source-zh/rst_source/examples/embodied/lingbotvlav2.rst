@@ -145,7 +145,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
          export ROBOTWIN_ASSETS_PATH=$ROBOTWIN_PATH
          bash examples/embodiment/run_embodiment.sh robotwin_click_bell_ppo_lingbotvlav2
 
-      使用相同环境启动 GRPO 训练
+      使用相同环境启动 GRPO 训练：
 
       .. code-block:: bash
 
@@ -188,7 +188,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
 Checkpoint 评测
 ~~~~~~~~~~~~~~~~~~
 
-所有 checkpoint 使用相同的 64 个固定环境 seeds 评测，每条轨迹最多 400 步，``rollout.model.eval_seed=0``：
+所有 checkpoint 使用相同的 64 个固定环境种子评测，每条轨迹最多 400 步，``rollout.model.eval_seed=0``：
 
 .. list-table:: LingbotVLA 2.0 在 RoboTwin 任务上的评测结果（n=64）
    :header-rows: 1
@@ -204,4 +204,4 @@ Checkpoint 评测
 
 在当前版本下，官方权重在默认的 0.01 m 相机近裁剪面下达到 100.00%（64/64）。将 ``env.eval.camera_near`` 设为 0.1 时，同一权重的成功率为 78.13%（50/64）：腕部视角看不到夹爪手指，分数差异来自相机设置。
 
-比较 checkpoint 时，保持环境 seeds、worker 放置、batch size 和 ``rollout.model.eval_seed`` 一致。评测的初始噪声由 ``eval_seed`` 决定，不受模型初始化影响。
+比较 checkpoint 时，保持环境种子、worker placement、batch size 和 ``rollout.model.eval_seed`` 一致。评测的初始噪声由 ``eval_seed`` 决定，不受模型初始化影响。
