@@ -63,6 +63,11 @@ def stack_camera_frames(
         raise ValueError(
             f"camera_keys must be non-empty and unique, got {list(camera_keys)}."
         )
+    missing = [key for key in camera_keys if key not in frames]
+    if missing:
+        raise KeyError(
+            f"Missing camera frames {missing}; available keys: {sorted(frames)}."
+        )
     images = [np.asarray(frames[key]) for key in camera_keys]
     for key, image in zip(camera_keys, images, strict=True):
         if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
