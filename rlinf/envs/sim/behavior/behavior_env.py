@@ -14,6 +14,7 @@
 
 import gc
 import json
+import math
 import os
 import time
 from typing import ClassVar
@@ -57,6 +58,16 @@ def _preload_numba_llvmlite() -> None:
             pass
 
 
+def _world_aabb(bounds):
+    lo, hi = (value.tolist() for value in bounds)
+    if len(lo) == len(hi) == 3 and all(
+        math.isfinite(a) and math.isfinite(b) and a <= b
+        for a, b in zip(lo, hi, strict=True)
+    ):
+        return {"min": lo, "max": hi}
+    return None
+
+
 @ray.remote(num_cpus=1)
 class BehaviorProcess:
     def __init__(
@@ -78,6 +89,7 @@ class BehaviorProcess:
             throw_on_missing=True,
         )
         omni_cfg_dict["env"]["num_envs"] = num_envs
+        self._static_collision_boxes = {}
         self.env = Environment(configs=omni_cfg_dict)
         apply_runtime_renderer_settings()
         wrapper_name = OmegaConf.select(omni_cfg, "env.env_wrapper")
@@ -96,9 +108,42 @@ class BehaviorProcess:
     def get_activity_name(self):
         return self.instance_loader.activity_name
 
+    def _static_collision_aabbs(self, obj):
+        """Return all per-mesh bounds for a rigid static assembly, if available."""
+        position, orientation = obj.get_position_orientation()
+        signature = (*position.tolist(), *orientation.tolist(), *obj.scale.tolist())
+        cached = self._static_collision_boxes.get(obj)
+        if cached is None or cached[0] != signature:
+            meshes = [
+                mesh
+                for link in obj.links.values()
+                for mesh in link.collision_meshes.values()
+            ]
+            try:
+                boxes = (
+                    [_world_aabb(mesh.aabb) for mesh in meshes]
+                    if len(meshes) > 1
+                    else []
+                )
+            except (AttributeError, RuntimeError, ValueError):
+                boxes = []
+            cached = (signature, boxes if boxes and all(boxes) else None)
+            self._static_collision_boxes[obj] = cached
+        return cached[1]
+
     def get_scene_state(self, env_idx: int):
-        """Read scene geometry, robot state and cameras in one actor call."""
-        from omnigibson.object_states import Open, ToggledOn
+        """Read same-step observations and BDDL entity bindings without advancing physics.
+
+        Object and part poses use robot-base metres and xyzw quaternions.
+        World-frame fields use the same units and order. AABB corners and the
+        optional oriented box of a movable task object describe its collision
+        geometry. OBB extents are full lengths along its local axes. For a
+        rigid static assembly, collision_aabbs_world contains the complete
+        set of readable per-mesh bounds, or is absent if unavailable.
+        A missing binding is unbound. A bound entity lacking a readable pose
+        is unreadable, including particle systems without a rigid pose.
+        """
+        from omnigibson.object_states import AABB, Open, ToggledOn
         from omnigibson.utils.transform_utils import relative_pose_transform
 
         scene = self.env.scenes[env_idx]
@@ -109,17 +154,72 @@ class BehaviorProcess:
             pos, quat = relative_pose_transform(*prim.get_position_orientation(), *base)
             return [round(x, 5) for x in (*pos.tolist(), *quat.tolist())]
 
+        # Scope names distinguish different task entities of the same category.
+        task = self.env.task
+        scope = task.object_scopes[env_idx]
+        task_objects = []
+        scoped_names = set()
+        for key in dict.fromkeys((*task.object_instance_to_category, *scope)):
+            entity = scope.get(key)
+            name = getattr(entity, "name", None)
+            task_objects.append(
+                {
+                    "task_key": key,
+                    "object_name": name,
+                    "category": getattr(entity, "category", None),
+                    "status": "unbound" if entity is None else "unreadable",
+                }
+            )
+            if name is not None:
+                scoped_names.add(name)
+
         objects = {}
         for obj in scene.objects:
             if obj is robot:
                 continue
-            entry = {"category": obj.category, "pose": pose(obj)}
+            try:
+                relative_pose = pose(obj)
+            except (RuntimeError, ValueError):
+                if obj.name not in scoped_names:
+                    raise
+                continue
+            if not all(math.isfinite(x) for x in relative_pose):
+                continue
+            entry = {"category": obj.category, "pose": relative_pose}
             parts = {
                 name: {"type": link.meta_link_type, "pose": pose(link)}
                 for name, link in obj.links.items()
                 if link.is_meta_link
             }
             states = getattr(obj, "states", {}) or {}
+            if AABB in states:
+                bounds = _world_aabb(states[AABB].get_value())
+                if bounds is not None:
+                    entry["aabb_world"] = bounds
+                    if obj.fixed_base and obj.n_joints == 0:
+                        components = self._static_collision_aabbs(obj)
+                        if components:
+                            entry["collision_aabbs_world"] = components
+            # Query the SDK's collision-mesh OBB only for movable task objects.
+            if obj.name in scoped_names and not obj.fixed_base:
+                try:
+                    center, quat, extents, _ = obj.get_base_aligned_bbox()
+                except (AttributeError, RuntimeError, ValueError):
+                    pass  # Some non-rigid or collisionless objects have no OBB.
+                else:
+                    center, quat, extents = (
+                        center.tolist(),
+                        quat.tolist(),
+                        extents.tolist(),
+                    )
+                    if all(
+                        math.isfinite(x) for x in (*center, *quat, *extents)
+                    ) and all(x > 0 for x in extents):
+                        entry["obb_world"] = {
+                            "center": center,
+                            "extents": extents,
+                            "orientation": quat,
+                        }
             if Open in states:
                 entry["open"] = bool(states[Open].get_value())
             if ToggledOn in states:
@@ -134,9 +234,18 @@ class BehaviorProcess:
                 entry["parts"] = parts
             objects[obj.name] = entry
 
+        for binding in task_objects:
+            if (
+                binding["object_name"] in objects
+                or scope.get(binding["task_key"]) is robot
+            ):
+                binding["status"] = "bound"
+
         obs, _ = self.env.get_obs(env_indices=[env_idx])
         self._restore_legacy_base_velocity(obs, [env_idx])
         return obs, {
+            "base_pose_world": [*base[0].tolist(), *base[1].tolist()],
+            "task_objects": task_objects,
             "objects": objects,
             "scene_step": int(self.env.episode_steps[env_idx]),
         }

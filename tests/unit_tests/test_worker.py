@@ -364,6 +364,111 @@ def test_behavior_online_sampling_requires_one_scene_per_process(behavior_proces
     assert pool.env_reset_slice(1, 1)[0] == [(1, 0)]
 
 
+def test_behavior_scene_state_reports_task_bindings_and_world_geometry(monkeypatch):
+    from rlinf.envs.sim.behavior.behavior_env import BehaviorProcess
+
+    state_types = ModuleType("omnigibson.object_states")
+    state_types.AABB, state_types.Open, state_types.ToggledOn = (
+        object(),
+        object(),
+        object(),
+    )
+    transforms = ModuleType("omnigibson.utils.transform_utils")
+    transforms.relative_pose_transform = lambda pos, orn, base, _: (pos - base, orn)
+    monkeypatch.setitem(sys.modules, "omnigibson.object_states", state_types)
+    monkeypatch.setitem(sys.modules, "omnigibson.utils.transform_utils", transforms)
+
+    quat = torch.tensor([0.0, 0.0, 0.0, 1.0])
+
+    class Entity(SimpleNamespace):
+        __eq__ = object.__eq__
+        __hash__ = object.__hash__
+
+    def entity(name, category, point, fixed):
+        return Entity(
+            name=name,
+            category=category,
+            fixed_base=fixed,
+            n_joints=0,
+            scale=torch.ones(3),
+            links={},
+            states={},
+            get_position_orientation=lambda: (torch.tensor(point), quat),
+        )
+
+    robot = entity("agent", "robot", [1.0, 2.0, 0.0], False)
+    can = entity("soda_1", "soda", [2.0, 2.0, 0.5], False)
+    center = torch.tensor([2.0, 2.0, 0.55])
+    extents = torch.tensor([0.06, 0.06, 0.1])
+    can.get_base_aligned_bbox = mock.Mock(return_value=(center, quat, extents, None))
+    can.states[state_types.AABB] = mock.Mock()
+    can.states[state_types.AABB].get_value.return_value = (
+        center - extents / 2,
+        center + extents / 2,
+    )
+    table = entity("table_1", "table", [1.0, 2.0, 0.3], True)
+    table.states[state_types.AABB] = can.states[state_types.AABB]
+
+    def collision_box(lo, hi):
+        return SimpleNamespace(aabb=(torch.tensor(lo), torch.tensor(hi)))
+
+    table.links["body"] = SimpleNamespace(
+        is_meta_link=False,
+        collision_meshes={
+            "left": collision_box([0, 0, 0], [1, 1, 1]),
+            "right": collision_box([4, 0, 0], [5, 1, 1]),
+        },
+    )
+    scope = {
+        "agent": robot,
+        "can": can,
+        "support": table,
+        "missing": None,
+        "system": SimpleNamespace(name="material"),
+    }
+    task = SimpleNamespace(
+        get_agent=lambda env, idx: robot,
+        object_scopes=[scope],
+        object_instance_to_category={k: k for k in [*scope, "future"]},
+    )
+    worker = BehaviorProcess.__ray_metadata__.modified_class.__new__(
+        BehaviorProcess.__ray_metadata__.modified_class
+    )
+    worker._static_collision_boxes = {}
+    worker.use_legacy_proprio = False
+    worker.env = SimpleNamespace(
+        task=task,
+        scenes=[SimpleNamespace(objects=[robot, table, can])],
+        episode_steps=[42],
+        get_obs=mock.Mock(return_value=(["obs"], {})),
+    )
+    obs, scene = worker.get_scene_state(0)
+
+    assert obs == ["obs"] and scene["scene_step"] == 42
+    assert scene["base_pose_world"] == [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    assert {r["task_key"]: r["status"] for r in scene["task_objects"]} == {
+        "agent": "bound",
+        "can": "bound",
+        "support": "bound",
+        "missing": "unbound",
+        "system": "unreadable",
+        "future": "unbound",
+    }
+    record = scene["objects"]["soda_1"]
+    assert record["pose"] == [1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0]
+    assert record["obb_world"] == {
+        "center": center.tolist(),
+        "orientation": quat.tolist(),
+        "extents": extents.tolist(),
+    }
+    assert record["aabb_world"]["min"] == (center - extents / 2).tolist()
+    assert scene["objects"]["table_1"]["collision_aabbs_world"] == [
+        {"min": [0, 0, 0], "max": [1, 1, 1]},
+        {"min": [4, 0, 0], "max": [5, 1, 1]},
+    ]
+    worker.env.get_obs.assert_called_once_with(env_indices=[0])
+
+
 @pytest.mark.parametrize("skip_intermediate_renders", [False, True])
 def test_behavior_process_forwards_indexed_actions(skip_intermediate_renders):
     from rlinf.envs.sim.behavior.behavior_env import BehaviorProcess
