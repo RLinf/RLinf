@@ -603,5 +603,208 @@ def test_qwen3_8_4node_sft_config_composes_cleanly():
     assert cfg.actor.global_batch_size == 32
     assert cfg.actor.micro_batch_size == 1
     assert cfg.actor.optim.total_training_steps is None
-    assert cfg.actor.fsdp_config.activation_cpu_offload is True
+    assert cfg.actor.fsdp_config.activation_cpu_offload is False
     assert cfg.actor.fsdp_config.strategy == "fsdp2"
+
+
+def test_fp32_head_logprobs_entropy_only_and_none_grads():
+    from rlinf.hybrid_engines.fsdp.fp32_head import Fp32HeadLogProbs
+
+    torch.manual_seed(7)
+    num_tokens, hidden_dim, vocab = 10, 12, 23
+    temperature = 1.25
+    ids = torch.randint(0, vocab, (num_tokens, 3))
+
+    # 1. Entropy-only backward (grad_log_probs is None).
+    h_ref = torch.randn(num_tokens, hidden_dim, requires_grad=True)
+    w_ref = torch.randn(vocab, hidden_dim, requires_grad=True)
+    h_chunk = h_ref.detach().clone().requires_grad_(True)
+    w_chunk = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits = (h_ref @ w_ref.t()) / temperature
+    ref_log_p = torch.log_softmax(ref_logits, dim=-1)
+    ref_entropy = -(ref_log_p.exp() * ref_log_p).sum(-1)
+    ref_entropy.sum().backward()
+
+    _, chunk_entropy = Fp32HeadLogProbs.apply(h_chunk, w_chunk, ids, temperature)
+    assert torch.allclose(chunk_entropy, ref_entropy, atol=1e-5, rtol=1e-5)
+    chunk_entropy.sum().backward()
+
+    assert torch.allclose(h_chunk.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. Combined log_probs + entropy backward.
+    h_ref2 = h_ref.detach().clone().requires_grad_(True)
+    w_ref2 = w_ref.detach().clone().requires_grad_(True)
+    h_chunk2 = h_ref.detach().clone().requires_grad_(True)
+    w_chunk2 = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits2 = (h_ref2 @ w_ref2.t()) / temperature
+    ref_log_p2 = torch.log_softmax(ref_logits2, dim=-1)
+    ref_gathered = ref_log_p2.gather(1, ids)
+    ref_ent2 = -(ref_log_p2.exp() * ref_log_p2).sum(-1)
+    (ref_gathered.sum() * 0.7 + ref_ent2.sum() * 0.3).backward()
+
+    chunk_lp2, chunk_ent2 = Fp32HeadLogProbs.apply(h_chunk2, w_chunk2, ids, temperature)
+    assert torch.allclose(chunk_lp2, ref_gathered, atol=1e-5, rtol=1e-5)
+    (chunk_lp2.sum() * 0.7 + chunk_ent2.sum() * 0.3).backward()
+
+    assert torch.allclose(h_chunk2.grad, h_ref2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk2.grad, w_ref2.grad, atol=1e-5, rtol=1e-5)
+
+    # 3. Both grad_log_probs and grad_entropy None returns all None without error.
+    assert Fp32HeadLogProbs.backward(None, None, None) == (None, None, None, None)
+
+
+def test_chunked_fp32_head_all_masked_microbatch_keeps_lm_head_in_autograd():
+    from contextlib import nullcontext
+
+    from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
+
+    torch.manual_seed(11)
+    vocab, hidden = 19, 8
+
+    class _MiniLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding(vocab, hidden)
+            self.proj = torch.nn.Linear(hidden, hidden, bias=False)
+            self.lm_head = torch.nn.Linear(hidden, vocab, bias=False)
+
+            class _Backbone(torch.nn.Module):
+                def __init__(self, emb, proj):
+                    super().__init__()
+                    self.emb = emb
+                    self.proj = proj
+
+                def forward(self, input_ids, attention_mask=None):
+                    return (self.proj(self.emb(input_ids)),)
+
+            self.model = _Backbone(self.emb, self.proj)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            logits_to_keep=0,
+            return_dict=True,
+            use_cache=False,
+            **kwargs,
+        ):
+            hidden_states = self.model(input_ids=input_ids)[0]
+            slice_idx = (
+                slice(-logits_to_keep, None)
+                if isinstance(logits_to_keep, int)
+                else logits_to_keep
+            )
+            logits = self.lm_head(hidden_states[:, slice_idx, :])
+            return (logits,) if not return_dict else SimpleNamespace(logits=logits)
+
+    model = _MiniLM()
+    w = object.__new__(FSDPVlmSftWorker)
+    w.model = model
+    w.device = torch.device("cpu")
+    w.amp_context = nullcontext()
+    w._use_fp32_head = True
+    w._activation_cpu_offload = False
+    w._activation_cpu_offload_pin_memory = False
+    w._activation_cpu_offload_gpu_limit_bytes = 0
+
+    batch = {
+        "prompt": torch.tensor([[1, 2, 3, 4]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+        "label_mask": torch.tensor([[True, True, True, True]]),
+        "multi_modal_inputs": {},
+    }
+    loss, _ = w.get_train_model_output(batch)
+    assert float(loss.item()) == 0.0
+    loss.backward()
+    assert model.lm_head.weight.grad is not None
+    assert torch.count_nonzero(model.lm_head.weight.grad) == 0
+
+
+def test_multimodal_sft_safe_truncate_skips_vision_without_mm_token_type_ids():
+    ds = object.__new__(MultimodalSFTDataset)
+    ds.max_seq_length = 4
+
+    ids = torch.arange(8, dtype=torch.long)
+    attn = torch.ones(8, dtype=torch.long)
+    lmask = torch.zeros(8, dtype=torch.bool)
+
+    # Visual inputs present without mm_token_type_ids -> must not slice blindly.
+    out_ids, out_attn, out_lmask, _ = ds._safe_truncate(
+        ids, attn, lmask, {"pixel_values": torch.zeros(2, 3)}
+    )
+    assert out_ids.numel() == 8
+    assert out_attn.numel() == 8
+    assert out_lmask.numel() == 8
+
+    # Text-only sample without visual inputs -> safely truncated to max_seq_length.
+    t_ids, t_attn, t_lmask, _ = ds._safe_truncate(ids, attn, lmask, {})
+    assert t_ids.numel() == 4
+    assert t_attn.numel() == 4
+    assert t_lmask.numel() == 4
+
+
+def test_multimodal_sft_eager_multifile_resolves_relative_image_paths(tmp_path: Path):
+    dir_a = tmp_path / "split_a"
+    dir_b = tmp_path / "split_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    Image.new("RGB", (8, 8), color=(255, 0, 0)).save(dir_a / "a.png")
+    Image.new("RGB", (8, 8), color=(0, 255, 0)).save(dir_b / "b.png")
+
+    file_a = dir_a / "a.jsonl"
+    file_b = dir_b / "b.jsonl"
+    file_a.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": "a.png"},
+                            {"type": "text", "text": "q_a"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "ans_a"},
+                ]
+            }
+        )
+        + "\n"
+    )
+    file_b.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": "b.png"},
+                            {"type": "text", "text": "q_b"},
+                        ],
+                    },
+                    {"role": "assistant", "content": "ans_b"},
+                ]
+            }
+        )
+        + "\n"
+    )
+
+    cfg = _make_sft_cfg([str(file_a), str(file_b)])
+    cfg.data.lazy_loading = False
+    cfg.data.image_root = None
+
+    ds = MultimodalSFTDataset(
+        [str(file_a), str(file_b)], cfg, _FakeTokenizer(), eval_dataset=False
+    )
+    ds._processor = _FakeQwen38Processor(emit_assistant_masks=True)
+
+    assert len(ds) == 2
+    item0 = ds[0]
+    item1 = ds[1]
+    assert item0.prompt.numel() > 0
+    assert item1.prompt.numel() > 0

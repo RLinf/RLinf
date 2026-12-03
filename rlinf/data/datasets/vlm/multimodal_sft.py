@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import os
 import re
 from io import BytesIO
@@ -306,9 +307,43 @@ class MultimodalSFTDataset(VLMBaseDataset):
             self.max_seq_length = int(self.max_seq_length)
         self.eval_mode = str(config.actor.get("eval_mode", "generate")).lower()
         self.trust_remote_code = bool(config.actor.model.get("trust_remote_code", True))
+        self._record_dirs: list[Optional[str]] = []
         super().__init__(data_paths, config, tokenizer, eval_dataset)
         if self.max_seq_length is None:
             self.max_seq_length = self.max_prompt_length
+
+    def _eager_load_all(self) -> None:
+        merged: list[dict[str, Any]] = []
+        record_dirs: list[Optional[str]] = []
+        for path in self.data_paths:
+            fmt = os.path.splitext(path)[1].lower()
+            rec_dir = os.path.dirname(path) if path else None
+            loaded: list[dict[str, Any]] = []
+            if fmt == ".jsonl":
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = [json.loads(line) for line in f if line.strip()]
+            elif fmt == ".json":
+                with open(path, "r", encoding="utf-8") as f:
+                    content = json.load(f)
+                    loaded = content if isinstance(content, list) else [content]
+            elif fmt == ".parquet":
+                try:
+                    import pandas as pd
+
+                    loaded = pd.read_parquet(path).to_dict(orient="records")
+                except Exception as e:
+                    raise RuntimeError(
+                        f"Failed to load parquet eagerly: {path}: {e}"
+                    ) from e
+            else:
+                logger.warning(
+                    "Unsupported format %s for path %s, skipping.", fmt, path
+                )
+            merged.extend(loaded)
+            record_dirs.extend([rec_dir] * len(loaded))
+        self._records = merged
+        self._record_dirs = record_dirs
+        self._indices = [("", "eager", i) for i in range(len(self._records))]
 
     def __getitem__(self, idx: int) -> SftDatasetItem:
         record_dir: Optional[str] = None
@@ -318,7 +353,9 @@ class MultimodalSFTDataset(VLMBaseDataset):
             raw = self._load_single_lazy(path, fmt, key)
         else:
             raw = self._records[idx]
-            if len(self.data_paths) == 1:
+            if idx < len(self._record_dirs):
+                record_dir = self._record_dirs[idx]
+            elif len(self.data_paths) == 1:
                 record_dir = os.path.dirname(self.data_paths[0])
         return self._process_raw_record(raw, idx, record_dir=record_dir)
 
@@ -712,6 +749,18 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 )
                 return input_ids, attention_mask, label_mask, multi_modal_inputs
             multi_modal_inputs["mm_token_type_ids"] = flat_mm[: self.max_seq_length]
+        elif (
+            multi_modal_inputs.get("pixel_values") is not None
+            or multi_modal_inputs.get("pixel_values_videos") is not None
+        ):
+            logger.warning(
+                "Sample length %d exceeds max_seq_length %d with visual inputs "
+                "present but no mm_token_type_ids; skipping truncation to "
+                "preserve vision token alignment.",
+                int(input_ids.numel()),
+                self.max_seq_length,
+            )
+            return input_ids, attention_mask, label_mask, multi_modal_inputs
 
         return (
             input_ids[: self.max_seq_length],

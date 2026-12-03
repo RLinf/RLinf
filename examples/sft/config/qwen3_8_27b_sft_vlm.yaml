@@ -24,7 +24,6 @@ runner:
   max_steps: 1000
   val_check_interval: -1
   save_interval: 200
-  max_ckpt_to_keep: null
   experiment_name: qwen3_8_27b_sft
   output_dir: ../results
   resume_dir: null
@@ -87,8 +86,6 @@ actor:
     lr_scheduler: "cosine"
     total_training_steps: ${runner.max_steps}
     lr_warmup_steps: 50
-    streamed_adamw: True
-    streamed_adamw_chunk_bytes: 536870912
 
   fsdp_config:
     strategy: "fsdp2"
@@ -104,6 +101,3 @@ actor:
       param_dtype: bf16
       reduce_dtype: fp32
       buffer_dtype: fp32
-      fp32_modules: ["model.visual"]
-      fp32_modules_tf32: True
-      fp32_residual: True

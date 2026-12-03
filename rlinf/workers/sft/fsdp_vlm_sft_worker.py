@@ -326,7 +326,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         def _chunked_ce_hook(_module, _args, _output):
             hidden = captured_hidden.pop()
             if not bool(valid.any()):
-                return hidden.sum() * 0.0
+                return hidden.sum() * 0.0 + lm_head.weight.sum() * 0.0
             shift_hidden = hidden[:, :-1, :]
             lm_weight = lm_head.weight
             selected_hidden = shift_hidden[valid].to(dtype=lm_weight.dtype)

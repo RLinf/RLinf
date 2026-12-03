@@ -37,7 +37,3 @@ actor:
     # Null lets FSDPSftWorker derive total_training_steps from max_epochs * steps_per_epoch.
     total_training_steps: null
     lr_warmup_steps: 10
-
-  fsdp_config:
-    # Offload activations to host RAM to keep peak VRAM safe on 34-image / 15.4K-token episodes.
-    activation_cpu_offload: True
