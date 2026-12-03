@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Actor and critic heads for :class:`PrefixPolicy`, with a name registry.
+"""Actor and critic heads for :class:`FlexRLTMLPPolicy`, with a name registry.
 
 A head receives the flat policy state and either a reference action chunk
 (actor) or the executed action chunk (critic). ``capabilities`` declares what

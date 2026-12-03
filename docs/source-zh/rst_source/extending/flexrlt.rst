@@ -23,13 +23,17 @@ FlexRLT 的四个层次各自对应独立的配置项与注册入口，按需替
      - ``register_model(..., category="embodied")`` + ``PrefixFeatureModel``
      - ``rlinf/models/embodiment/prefix_features.py``
    * - 可训练 Policy
-     - ``actor.model.model_type``
+     - ``actor.model.model_type``\ （``flex_rlt_policy``）
      - ``register_model(..., obs_contract=ObsContract.PREFIX)``
-     - ``rlinf/models/embodiment/mlp_policy/prefix_mlp_policy.py``
+     - ``rlinf/models/embodiment/mlp_policy/flex_rlt_mlp_policy.py``
    * - Actor / Critic 网络头
      - ``actor.model.actor_head.name``、``critic_head.name``
      - ``@register_prefix_actor`` / ``@register_prefix_critic``
      - ``rlinf/models/embodiment/mlp_policy/heads.py``
+   * - 路由门控
+     - ``algorithm.rlt_routing_gate.name``
+     - ``@register_routing_gate``
+     - ``rlinf/algorithms/flex_rlt/gates/``
    * - 更新规则
      - ``loss_type: rlt_<algo>`` / ``flex_rlt_<algo>``\ （或 ``prefix_off_policy`` 配合 ``algorithm.name``）
      - ``@register_rlt_algorithm``
@@ -203,7 +207,7 @@ Rollout 期间，冻结 VLA 把原始观测编码为 ``{z_rl, proprio, ref_chunk
 
 .. dropdown:: 自定义 Policy 契约（``ObsContract.PREFIX``）
 
-   如需整体替换 ``prefix_policy``\ （例如改用循环网络 Actor），需注册继承 ``BasePolicy`` 且声明 ``obs_contract=ObsContract.PREFIX`` 的类，并满足：
+   如需整体替换 ``flex_rlt_policy``\ （例如改用循环网络 Actor），需注册继承 ``BasePolicy`` 且声明 ``obs_contract=ObsContract.PREFIX`` 的类，并满足：
 
    .. list-table::
       :header-rows: 1

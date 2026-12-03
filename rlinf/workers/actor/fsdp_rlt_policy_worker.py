@@ -41,7 +41,7 @@ class RLTPolicyRuntime:
         self.algorithm_component = build_rlt_algorithm(cfg)
         trace_writer = None
         if is_gate_trace_enabled(cfg):
-            from rlinf.algorithms.rlt.gates.steam_trace import RLTGateTraceWriter
+            from rlinf.algorithms.flex_rlt.gates.steam_trace import RLTGateTraceWriter
 
             trace_writer = RLTGateTraceWriter(
                 cfg.algorithm.rlt_gate_calibration, rank=self._rank

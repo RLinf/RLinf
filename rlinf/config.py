@@ -108,7 +108,8 @@ SupportedModel.PSI0 = SupportedModel.register("psi0", force=True)
 SupportedModel.PI0_FAST = SupportedModel.register("pi0_fast", force=True)
 SupportedModel.STARVLA = SupportedModel.register("starvla", force=True)
 SupportedModel.MLP_POLICY = SupportedModel.register("mlp_policy", force=True)
-SupportedModel.PREFIX_POLICY = SupportedModel.register("prefix_policy", force=True)
+SupportedModel.RLT_MLP_POLICY = SupportedModel.register("rlt_mlp_policy", force=True)
+SupportedModel.FLEX_RLT_POLICY = SupportedModel.register("flex_rlt_policy", force=True)
 SupportedModel.GR00T = SupportedModel.register("gr00t", force=True)
 SupportedModel.DEXBOTIC_PI = SupportedModel.register("dexbotic_pi", force=True)
 SupportedModel.DEXBOTIC_DM0 = SupportedModel.register("dexbotic_dm0", force=True)
@@ -147,7 +148,8 @@ SupportedModel.SUPERMIMIC = SupportedModel.register("supermimic", force=True)
 # Policies whose training entry point reads a contract other than ``obs["states"]``.
 # ``register_model`` fills this for out-of-tree models through ``obs_contract``.
 MODEL_OBS_CONTRACT: dict[SupportedModel, ObsContract] = {
-    SupportedModel.PREFIX_POLICY: ObsContract.PREFIX,
+    SupportedModel.RLT_MLP_POLICY: ObsContract.PREFIX,
+    SupportedModel.FLEX_RLT_POLICY: ObsContract.PREFIX,
 }
 
 
@@ -167,7 +169,8 @@ EMBODIED_MODEL = set(
         SupportedModel.PI0_FAST,
         SupportedModel.STARVLA,
         SupportedModel.MLP_POLICY,
-        SupportedModel.PREFIX_POLICY,
+        SupportedModel.RLT_MLP_POLICY,
+        SupportedModel.FLEX_RLT_POLICY,
         SupportedModel.GR00T,
         SupportedModel.DEXBOTIC_PI,
         SupportedModel.DEXBOTIC_DM0,
@@ -1588,10 +1591,11 @@ def validate_embodied_cfg(cfg):
             f"model_type={model_type.value!r} declares "
             f"obs_contract={observed.value}."
         )
-        for path in ("actor_head.name", "critic_head.name"):
-            assert OmegaConf.select(model_cfg, path, default=None), (
-                "prefix_policy requires actor.model." + path
-            )
+        if model_type == SupportedModel.FLEX_RLT_POLICY:
+            for path in ("actor_head.name", "critic_head.name"):
+                assert OmegaConf.select(model_cfg, path, default=None), (
+                    f"{model_type.value} requires actor.model." + path
+                )
         from rlinf.algorithms.rlt import (
             build_rlt_algorithm,
         )

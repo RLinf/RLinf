@@ -14,17 +14,17 @@
 
 """Critical-phase routing gates and STEAM calibration utilities."""
 
-from rlinf.algorithms.rlt.gates.base import (
+from rlinf.algorithms.flex_rlt.gates.base import (
     RoutingDecision,
     RoutingGate,
     build_routing_gate,
     register_routing_gate,
 )
-from rlinf.algorithms.rlt.gates.steam_phase_head import (
+from rlinf.algorithms.flex_rlt.gates.steam_phase_head import (
     RLT_PHASE_FEATURE_KEY,
     SteamPhaseHead,
 )
-from rlinf.algorithms.rlt.gates.steam_trace import RLTGateTraceWriter
+from rlinf.algorithms.flex_rlt.gates.steam_trace import RLTGateTraceWriter
 
 __all__ = [
     "RLTGateTraceWriter",

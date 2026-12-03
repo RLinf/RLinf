@@ -23,13 +23,17 @@ Each FlexRLT layer has its own config field and registration hook; swap only the
      - ``register_model(..., category="embodied")`` + ``PrefixFeatureModel``
      - ``rlinf/models/embodiment/prefix_features.py``
    * - Trainable policy
-     - ``actor.model.model_type``
+     - ``actor.model.model_type`` (``flex_rlt_policy``)
      - ``register_model(..., obs_contract=ObsContract.PREFIX)``
-     - ``rlinf/models/embodiment/mlp_policy/prefix_mlp_policy.py``
+     - ``rlinf/models/embodiment/mlp_policy/flex_rlt_mlp_policy.py``
    * - Actor & critic heads
      - ``actor.model.actor_head.name``, ``critic_head.name``
      - ``@register_prefix_actor`` / ``@register_prefix_critic``
      - ``rlinf/models/embodiment/mlp_policy/heads.py``
+   * - Routing gate
+     - ``algorithm.rlt_routing_gate.name``
+     - ``@register_routing_gate``
+     - ``rlinf/algorithms/flex_rlt/gates/``
    * - Update rule
      - ``loss_type: rlt_<algo>`` / ``flex_rlt_<algo>`` (or ``prefix_off_policy`` + ``algorithm.name``)
      - ``@register_rlt_algorithm``
@@ -203,7 +207,7 @@ Reference Details
 
 .. dropdown:: Custom policy contract (``ObsContract.PREFIX``)
 
-   To replace ``prefix_policy`` itself (for example with a recurrent actor), register a ``BasePolicy`` subclass with ``obs_contract=ObsContract.PREFIX`` satisfying:
+   To replace ``flex_rlt_policy`` itself (for example with a recurrent actor), register a ``BasePolicy`` subclass with ``obs_contract=ObsContract.PREFIX`` satisfying:
 
    .. list-table::
       :header-rows: 1

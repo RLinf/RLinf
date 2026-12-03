@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MLP actor-critic over prefix features and a reference action chunk.
+"""Pluggable FlexRLT MLP actor-critic over prefix features and reference chunks.
 
 The policy consumes the :class:`~rlinf.models.embodiment.prefix_features.PrefixObs`
-of a frozen model and owns only the heads that are trained online.
+of a frozen model and composes registered actor and critic heads that are
+trained online.
 """
 
 from typing import Any
@@ -32,7 +33,7 @@ from rlinf.models.embodiment.mlp_policy.heads import (
 from rlinf.models.embodiment.prefix_features import get_prefix_feature_dim
 
 
-class PrefixPolicy(nn.Module, BasePolicy):
+class FlexRLTMLPPolicy(nn.Module, BasePolicy):
     """Compose registered actor and critic heads over frozen prefix features."""
 
     def __init__(
@@ -72,7 +73,7 @@ class PrefixPolicy(nn.Module, BasePolicy):
         critic_name = critic_head_cfg.get("name", None)
         if actor_name is None or critic_name is None:
             raise ValueError(
-                "prefix_policy requires actor_head.name and critic_head.name."
+                "flex_rlt_policy requires actor_head.name and critic_head.name."
             )
         self.actor_head = build_prefix_actor(
             actor_name,
@@ -155,11 +156,11 @@ class PrefixPolicy(nn.Module, BasePolicy):
             return self.default_forward(**kwargs)
         raise NotImplementedError(f"Unsupported forward_type: {forward_type}")
 
-    def default_forward(self, **kwargs):
+    def default_forward(self, **kwargs: Any) -> Any:
         """Reject PPO-style forwards, which this policy does not implement."""
         del kwargs
         raise NotImplementedError(
-            "PrefixPolicy does not use PPO-style default_forward."
+            "FlexRLTMLPPolicy does not use PPO-style default_forward."
         )
 
     def _actor_forward_from_processed_tensors(
@@ -189,7 +190,7 @@ class PrefixPolicy(nn.Module, BasePolicy):
         reference_dropout_prob: float | None = None,
         deterministic: bool = False,
         apply_action_noise: bool | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Produce actions and log probabilities for off-policy training."""
         del kwargs
@@ -207,7 +208,7 @@ class PrefixPolicy(nn.Module, BasePolicy):
         self,
         obs: dict[str, torch.Tensor],
         actions: torch.Tensor,
-        shared_feature=None,
+        shared_feature: Any = None,
         detach_encoder: bool = False,
     ) -> torch.Tensor:
         """Evaluate the configured critic on one state-action batch."""
@@ -226,7 +227,7 @@ class PrefixPolicy(nn.Module, BasePolicy):
         actions: torch.Tensor,
         next_obs: dict[str, torch.Tensor] | None = None,
         next_actions: torch.Tensor | None = None,
-        shared_feature=None,
+        shared_feature: Any = None,
         detach_encoder: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate current and next-state Q values through a CrossQ head."""
@@ -254,7 +255,7 @@ class PrefixPolicy(nn.Module, BasePolicy):
             next_q = next_q[0]
         return output, next_q
 
-    def sft_forward(self, data: dict[str, Any], **kwargs) -> torch.Tensor:
+    def sft_forward(self, data: dict[str, Any], **kwargs: Any) -> torch.Tensor:
         """Return per-action behavior-cloning error."""
         del kwargs
         obs = data["obs"] if "obs" in data else data
@@ -270,13 +271,13 @@ class PrefixPolicy(nn.Module, BasePolicy):
     @torch.inference_mode()
     def predict_action_batch(
         self,
-        env_obs,
-        calculate_logprobs=True,
-        calculate_values=True,
-        return_obs=True,
-        mode="train",
-        **kwargs,
-    ):
+        env_obs: dict[str, Any],
+        calculate_logprobs: bool = True,
+        calculate_values: bool = True,
+        return_obs: bool = True,
+        mode: str = "train",
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Predict an action chunk from a compact prefix observation."""
         del calculate_logprobs, calculate_values, kwargs
         obs = self.preprocess_env_obs(env_obs)
@@ -314,18 +315,15 @@ class PrefixPolicy(nn.Module, BasePolicy):
             parameter.requires_grad_(requires_grad)
 
 
-def get_model(cfg: Any, torch_dtype=torch.bfloat16) -> PrefixPolicy:
-    """Build a prefix policy from registered actor and critic heads."""
+def get_model(cfg: Any, torch_dtype: Any = torch.bfloat16) -> FlexRLTMLPPolicy:
+    """Build a :class:`FlexRLTMLPPolicy` from a Hydra model configuration."""
     del torch_dtype
-    return PrefixPolicy(
+    return FlexRLTMLPPolicy(
         prefix_dim=get_prefix_feature_dim(cfg),
         proprio_dim=cfg.proprio_dim,
         action_dim=cfg.action_dim,
         num_action_chunks=cfg.num_action_chunks,
-        ref_num_action_chunks=cfg.get(
-            "ref_num_action_chunks",
-            cfg.num_action_chunks,
-        ),
+        ref_num_action_chunks=cfg.get("ref_num_action_chunks", cfg.num_action_chunks),
         actor_head_cfg=cfg.actor_head,
         critic_head_cfg=cfg.critic_head,
     )

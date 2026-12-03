@@ -353,7 +353,7 @@ actor:
   enable_offload: False
 
   model:
-    model_type: "prefix_policy"
+    model_type: "flex_rlt_policy"
     # RLT TD3 keeps the small Stage2 head in fp32 for Q-learning stability.
     precision: fp32
     policy_setup: "panda-qpos"

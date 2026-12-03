@@ -49,11 +49,11 @@ from rlinf.data.schema.embodied_types import (
     TrajectoryKey,
     TrajectorySource,
 )
+from rlinf.models.embodiment.mlp_policy.flex_rlt_mlp_policy import FlexRLTMLPPolicy
 from rlinf.models.embodiment.mlp_policy.heads import (
     DeterministicMLPActor,
     FixedStdMLPActor,
 )
-from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
 
 
 class _MemoryReplayBuffer:
@@ -517,14 +517,14 @@ def test_prefix_actor_heads_default_to_unbounded_action_bound():
 def test_td3_target_actions_respect_configured_action_bound():
     torch.manual_seed(0)
 
-    def _build_policy(action_bound: str, **extra) -> PrefixPolicy:
+    def _build_policy(action_bound: str, **extra) -> FlexRLTMLPPolicy:
         actor_head_cfg = {
             "name": "deterministic_mlp",
             "hidden_dims": [8],
             "action_bound": action_bound,
             **extra,
         }
-        policy = PrefixPolicy(
+        policy = FlexRLTMLPPolicy(
             prefix_dim=4,
             proprio_dim=2,
             action_dim=2,
@@ -1350,7 +1350,7 @@ def test_realworld_env_chunk_step_preserves_mid_chunk_termination_with_auto_rese
 def test_td3_target_actions_tanh_no_double_squashing():
     """TD3 target policy smoothing must clamp tanh outputs instead of applying tanh twice."""
     torch.manual_seed(0)
-    policy = PrefixPolicy(
+    policy = FlexRLTMLPPolicy(
         prefix_dim=4,
         proprio_dim=2,
         action_dim=2,
@@ -1400,3 +1400,103 @@ def test_td3_target_actions_tanh_no_double_squashing():
     assert (act[:, 0] > 0.95).all()
     assert (act[:, 1] < -0.95).all()
     assert (act.abs() <= 1.0).all()
+
+
+def test_rlt_mlp_policy_restored_with_unbounded_default_and_ac_learner():
+    """RLTMLPPolicy defaults to action_bound='none' (#1998) and works with RLTACAlgorithm."""
+    from rlinf.algorithms.rlt import build_rlt_algorithm
+    from rlinf.models import get_model
+    from rlinf.models.embodiment.mlp_policy.rlt_mlp_policy import RLTMLPPolicy
+
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "loss_type": "rlt_ac",
+                "q_weight": 0.1,
+                "bc_weight": 5.0,
+                "gamma": 0.96,
+                "reference_dropout_prob": 0.5,
+                "entropy_tuning": {"alpha_type": "fixed_alpha"},
+            },
+            "actor": {
+                "model": {
+                    "model_type": "rlt_mlp_policy",
+                    "precision": "fp32",
+                    "is_lora": False,
+                    "load_to_device": False,
+                    "z_dim": 4,
+                    "proprio_dim": 2,
+                    "action_dim": 2,
+                    "num_action_chunks": 2,
+                    "ref_num_action_chunks": 4,
+                    "fixed_std": 0.001,
+                    "add_q_head": True,
+                    "q_head_type": "default",
+                }
+            },
+        }
+    )
+    policy = get_model(cfg.actor.model)
+    assert isinstance(policy, RLTMLPPolicy)
+    assert policy.action_bound.mode == "none"
+
+    target = torch.tensor([3.0, -3.0, 0.5, 5.0])
+    with torch.no_grad():
+        policy.actor_mean.weight.zero_()
+        policy.actor_mean.bias.copy_(target)
+    obs = {
+        "z_rl": torch.zeros((2, 4)),
+        "proprio": torch.zeros((2, 2)),
+        "ref_chunk": torch.zeros((2, 4, 2)),
+    }
+    act, _, _ = policy.sac_forward(obs, deterministic=True)
+    assert torch.allclose(act[0], target)
+
+    # Explicit tanh/clamp bounds still work when requested.
+    cfg_tanh = OmegaConf.merge(cfg, {"actor": {"model": {"action_bound": "tanh"}}})
+    policy_tanh = get_model(cfg_tanh.actor.model)
+    with torch.no_grad():
+        policy_tanh.actor_mean.weight.zero_()
+        policy_tanh.actor_mean.bias.copy_(target)
+    act_tanh, _, _ = policy_tanh.sac_forward(obs, deterministic=True)
+    assert torch.allclose(act_tanh[0], torch.tanh(target))
+
+    # RLTACAlgorithm accepts rlt_mlp_policy without actor_head/critic_head; TD3 rejects it.
+    algo = build_rlt_algorithm(cfg)
+    assert isinstance(algo, RLTACAlgorithm)
+    next_act = algo.target_actions(SimpleNamespace(model=policy), obs)
+    assert next_act.shape == (2, 4)
+
+    cfg_td3 = OmegaConf.merge(cfg, {"algorithm": {"loss_type": "rlt_td3"}})
+    with pytest.raises(ValueError, match="requires a deterministic actor"):
+        build_rlt_algorithm(cfg_td3)
+
+
+def test_flex_rlt_policy_and_package_exports():
+    """FlexRLTMLPPolicy builds via model_type='flex_rlt_policy' and exports via flex_rlt pkg."""
+    import rlinf.algorithms.flex_rlt as flex_rlt
+    from rlinf.models import get_model
+    from rlinf.models.embodiment.mlp_policy.flex_rlt_mlp_policy import (
+        FlexRLTMLPPolicy,
+    )
+
+    assert flex_rlt.FlexRLTMLPPolicy is FlexRLTMLPPolicy
+    assert hasattr(flex_rlt, "build_routing_gate")
+
+    model_cfg = OmegaConf.create(
+        {
+            "model_type": "flex_rlt_policy",
+            "precision": "fp32",
+            "is_lora": False,
+            "load_to_device": False,
+            "z_dim": 4,
+            "proprio_dim": 2,
+            "action_dim": 2,
+            "num_action_chunks": 2,
+            "ref_num_action_chunks": 2,
+            "actor_head": {"name": "fixed_std_mlp", "hidden_dims": [8]},
+            "critic_head": {"name": "multi_q_mlp", "hidden_dims": [8]},
+        }
+    )
+    m = get_model(model_cfg)
+    assert isinstance(m, FlexRLTMLPPolicy)

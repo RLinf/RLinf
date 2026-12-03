@@ -182,8 +182,13 @@ def _register_builtin_models():
 
         return get_model(cfg, torch_dtype)
 
-    def _build_prefix_policy(cfg: DictConfig, torch_dtype):
-        from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import get_model
+    def _build_rlt_mlp_policy(cfg: DictConfig, torch_dtype):
+        from rlinf.models.embodiment.mlp_policy import get_model
+
+        return get_model(cfg, torch_dtype)
+
+    def _build_flex_rlt_policy(cfg: DictConfig, torch_dtype):
+        from rlinf.models.embodiment.mlp_policy.flex_rlt_mlp_policy import get_model
 
         return get_model(cfg, torch_dtype)
 
@@ -337,8 +342,15 @@ def _register_builtin_models():
         force=True,
     )
     register_model(
-        SupportedModel.PREFIX_POLICY.value,
-        _build_prefix_policy,
+        SupportedModel.RLT_MLP_POLICY.value,
+        _build_rlt_mlp_policy,
+        category="embodied",
+        force=True,
+        obs_contract=ObsContract.PREFIX,
+    )
+    register_model(
+        SupportedModel.FLEX_RLT_POLICY.value,
+        _build_flex_rlt_policy,
         category="embodied",
         force=True,
         obs_contract=ObsContract.PREFIX,

@@ -197,7 +197,7 @@ actor:
   enable_offload: False
 
   model:
-    model_type: "prefix_policy"
+    model_type: "flex_rlt_policy"
     # Empty: Stage2 MLP is trained from scratch. Do not point this at Stage1.
     model_path: ""
     precision: fp32

@@ -257,7 +257,7 @@ critic 使用 chunked rewards 上的 TD target。一个 action chunk 内的奖�
 
       actor:
         model:
-          model_type: "prefix_policy"
+          model_type: "rlt_mlp_policy"
           precision: fp32
           is_lora: False
           z_dim: 2048
@@ -265,17 +265,10 @@ critic 使用 chunked rewards 上的 TD target。一个 action chunk 内的奖�
           action_dim: 7
           num_action_chunks: 10
           ref_num_action_chunks: 20
-          actor_head:
-            name: fixed_std_mlp
-            hidden_dims: [256, 256]
-            activation: relu
-            fixed_std: 0.002
-            action_bound: none
-          critic_head:
-            name: multi_q_mlp
-            hidden_dims: [256, 256]
-            activation: relu
-            num_q_heads: 2
+          fixed_std: 0.002
+          action_bound: none
+          add_q_head: True
+          q_head_type: "default"
 
       env:
         train:

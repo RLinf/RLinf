@@ -89,7 +89,7 @@ class RLTRolloutRuntime:
         check_prefix_feature_dim(feature_model, model_cfg.z_dim)
         gate = None
         if gate_cfg is not None and gate_cfg.get("enable", False):
-            from rlinf.algorithms.rlt.gates.base import build_routing_gate
+            from rlinf.algorithms.flex_rlt.gates.base import build_routing_gate
 
             gate = build_routing_gate(
                 gate_cfg,

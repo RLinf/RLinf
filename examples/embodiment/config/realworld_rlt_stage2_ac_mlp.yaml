@@ -195,8 +195,10 @@ rollout:
     ref_num_action_chunks: ${actor.model.ref_num_action_chunks}
     z_dim: ${actor.model.z_dim}
     proprio_dim: ${actor.model.proprio_dim}
-    actor_head: ${actor.model.actor_head}
-    critic_head: ${actor.model.critic_head}
+    fixed_std: ${actor.model.fixed_std}
+    action_bound: ${actor.model.action_bound}
+    add_q_head: ${actor.model.add_q_head}
+    q_head_type: ${actor.model.q_head_type}
     is_lora: False
 
   # Frozen Stage1 pi0.5 + RLT token transformer.
@@ -258,7 +260,7 @@ actor:
   # Stage2 head only. Keep model_path null for scratch training; resume/load
   # uses runner.resume_dir or runner.ckpt_path, not the Stage1 OpenPI ckpt.
   model:
-    model_type: "prefix_policy"
+    model_type: "rlt_mlp_policy"
     model_path: null
 
     # RLT AC defaults to fp32 for Q-learning and target-update stability.
@@ -271,17 +273,10 @@ actor:
     action_dim: 7
     num_action_chunks: 10
     ref_num_action_chunks: 20
-    actor_head:
-      name: fixed_std_mlp
-      hidden_dims: [256, 256]
-      activation: relu
-      fixed_std: 0.002
-      action_bound: none
-    critic_head:
-      name: multi_q_mlp
-      hidden_dims: [256, 256]
-      num_q_heads: 2
-      activation: relu
+    fixed_std: 0.002
+    action_bound: none
+    add_q_head: True
+    q_head_type: "default"
 
   optim:
     clip_grad: 10.0

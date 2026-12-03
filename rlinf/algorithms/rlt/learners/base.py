@@ -29,6 +29,8 @@ from rlinf.algorithms.rlt.learners.capabilities import (
 )
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.mlp_policy.heads import (
+    ActorHeadCapabilities,
+    CriticHeadCapabilities,
     get_prefix_actor_spec,
     get_prefix_critic_spec,
 )
@@ -57,11 +59,31 @@ class RLTAlgorithm(ABC):
     def __init__(self, cfg: Any) -> None:
         self.cfg = cfg
         self.algorithm_name = resolve_rlt_algorithm_name(cfg)
-        actor_cfg = cfg.actor.model.actor_head
-        critic_cfg = cfg.actor.model.critic_head
-        self.actor_capabilities = get_prefix_actor_spec(actor_cfg.name).capabilities
-        self.critic_capabilities = get_prefix_critic_spec(critic_cfg.name).capabilities
-        self.num_q_heads = self.critic_capabilities.num_q_heads(critic_cfg)
+        model_cfg = cfg.actor.model
+        actor_cfg = model_cfg.get("actor_head", None)
+        critic_cfg = model_cfg.get("critic_head", None)
+        if actor_cfg is not None and critic_cfg is not None:
+            self._actor_desc = f"actor_head.name={actor_cfg.name!r}"
+            self.actor_capabilities = get_prefix_actor_spec(actor_cfg.name).capabilities
+            self.critic_capabilities = get_prefix_critic_spec(
+                critic_cfg.name
+            ).capabilities
+            self.num_q_heads = self.critic_capabilities.num_q_heads(critic_cfg)
+        elif str(model_cfg.get("model_type", "")) == "rlt_mlp_policy":
+            self._actor_desc = "model_type='rlt_mlp_policy'"
+            self.actor_capabilities = ActorHeadCapabilities(distribution="stochastic")
+            q_head_type = str(model_cfg.get("q_head_type", "default"))
+            self.critic_capabilities = CriticHeadCapabilities(
+                supports_cross_q=(q_head_type == "crossq"),
+                fixed_num_q_heads=2,
+            )
+            self.num_q_heads = 2
+        else:
+            raise ValueError(
+                "RLT/FlexRLT requires actor.model.actor_head and "
+                "actor.model.critic_head (for flex_rlt_policy), or "
+                "model_type='rlt_mlp_policy'."
+            )
         self.validate_configuration()
 
     def validate_configuration(self) -> None:
@@ -71,7 +93,7 @@ class RLTAlgorithm(ABC):
             raise ValueError(
                 f"algorithm.name={self.algorithm_name!r} requires a "
                 f"{requirements.actor_distribution} actor, but "
-                f"actor_head.name={self.cfg.actor.model.actor_head.name!r} is "
+                f"{self._actor_desc} is "
                 f"{self.actor_capabilities.distribution}."
             )
         if (

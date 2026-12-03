@@ -155,5 +155,5 @@ def get_prefix_feature_dim(model_cfg: Any) -> int:
     """Return the ``z_rl`` width expected by the trainable policy."""
     prefix_dim = int(OmegaConf.select(model_cfg, "z_dim", default=0) or 0)
     if prefix_dim <= 0:
-        raise ValueError("prefix_policy requires actor.model.z_dim > 0.")
+        raise ValueError("flex_rlt_policy requires actor.model.z_dim > 0.")
     return prefix_dim

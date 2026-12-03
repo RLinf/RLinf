@@ -43,7 +43,7 @@ from rlinf.config import SupportedModel, validate_embodied_cfg
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
-from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
+from rlinf.models.embodiment.mlp_policy.flex_rlt_mlp_policy import FlexRLTMLPPolicy
 from rlinf.models.embodiment.modules.rlt_token_transformer import (
     RLTTokenTransformer,
 )
@@ -4232,7 +4232,7 @@ def test_maniskill_prefix_configs_build_policy_and_losses(
     model = get_model(cfg.actor.model)
     rollout_model = get_model(cfg.rollout.model)
     rollout_model.load_state_dict(model.state_dict())
-    assert isinstance(model, PrefixPolicy)
+    assert isinstance(model, FlexRLTMLPPolicy)
     assert algorithm.num_q_heads == num_q_heads
     model_cfg = cfg.actor.model
     obs = {
@@ -4324,7 +4324,7 @@ def _make_prefix_training_case(algorithm_name, critic_head):
             },
         }
     )
-    model = PrefixPolicy(
+    model = FlexRLTMLPPolicy(
         prefix_dim=4,
         proprio_dim=3,
         action_dim=2,
@@ -4774,7 +4774,7 @@ def test_steam_presets_use_each_checkpoint_for_normalization(monkeypatch, config
 
 
 def test_steam_calibration_preset_collects_without_a_phase_head(monkeypatch):
-    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.flex_rlt.gates.steam_gate import SteamRoutingGate
 
     cfg = _compose_prefix_config(
         monkeypatch,
@@ -4829,7 +4829,8 @@ def test_steam_calibration_preset_collects_without_a_phase_head(monkeypatch):
 def test_prefix_off_policy_loss_requires_prefix_obs_contract():
     from rlinf.config import ObsContract, SupportedModel, get_model_obs_contract
 
-    assert get_model_obs_contract(SupportedModel.PREFIX_POLICY) == ObsContract.PREFIX
+    assert get_model_obs_contract(SupportedModel.FLEX_RLT_POLICY) == ObsContract.PREFIX
+    assert get_model_obs_contract(SupportedModel.RLT_MLP_POLICY) == ObsContract.PREFIX
     for model_type in (SupportedModel.MLP_POLICY, SupportedModel.OPENPI):
         assert get_model_obs_contract(model_type) == ObsContract.STATE
 
@@ -4847,7 +4848,9 @@ def test_prefix_e2e_config_builds_current_policy_and_algorithm(monkeypatch):
     assert cfg.algorithm.loss_type == "rlt_ac"
     assert is_rlt_loss(cfg.algorithm.loss_type)
     assert resolve_rlt_algorithm_name(cfg) == "ac"
-    assert cfg.actor.model.model_type == cfg.rollout.model.model_type == "prefix_policy"
+    assert (
+        cfg.actor.model.model_type == cfg.rollout.model.model_type == "flex_rlt_policy"
+    )
     algorithm = build_rlt_algorithm(cfg)
     model = get_model(cfg.actor.model)
     rollout_model = get_model(cfg.rollout.model)
@@ -4971,7 +4974,7 @@ def _steam_gate_cfg(**overrides):
 
 
 def test_steam_gate_emits_phase_features_only_for_ready_rows():
-    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.flex_rlt.gates.steam_gate import SteamRoutingGate
 
     gate = SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg())
 
@@ -5014,7 +5017,7 @@ def test_steam_gate_emits_phase_features_only_for_ready_rows():
 
 
 def test_steam_gate_maps_processor_cameras_to_env_observations():
-    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.flex_rlt.gates.steam_gate import SteamRoutingGate
 
     gate = SteamRoutingGate(
         _FakeSteamCritic(), _steam_gate_cfg(cameras={"image": "rgb"})
@@ -5648,7 +5651,7 @@ def test_prefix_feature_model_protocol_and_policy():
     assert isinstance(feature, PrefixFeatureModel)
     obs = extract_prefix_obs(feature, {"states": torch.zeros(2, 3)})
     assert tuple(obs.keys()) == PREFIX_OBS_KEYS
-    policy = PrefixPolicy(
+    policy = FlexRLTMLPPolicy(
         prefix_dim=feature.z_dim,
         proprio_dim=3,
         action_dim=7,
@@ -5862,7 +5865,7 @@ def test_prefix_td3_exploration_adds_noise_before_clamping(raw):
 def test_steam_calibration_training_samples_respect_negative_budget(
     tmp_path, negative_limit, boundary, has_phase, expected_negative
 ):
-    from rlinf.algorithms.rlt.gates.steam_phase_head import RLT_PHASE_FEATURE_KEY
+    from rlinf.algorithms.flex_rlt.gates.steam_phase_head import RLT_PHASE_FEATURE_KEY
     from toolkits.rlt.calibrate_steam_gates import EpisodeRef, build_training_tensors
 
     trace_path = tmp_path / "trace_0.pt"
@@ -5895,8 +5898,8 @@ def test_steam_calibration_training_samples_respect_negative_budget(
 
 
 def test_steam_gate_uses_head_metadata_and_warns_on_overrides(tmp_path, caplog):
-    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
-    from rlinf.algorithms.rlt.gates.steam_phase_head import SteamPhaseHead
+    from rlinf.algorithms.flex_rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.flex_rlt.gates.steam_phase_head import SteamPhaseHead
 
     path = tmp_path / "head.pt"
     head = SteamPhaseHead(input_dim=6, hidden_dim=2)
@@ -6783,8 +6786,8 @@ def test_phyai_launcher_parent_watchdog_kills_orphaned_child(tmp_path):
 
 
 def test_steam_gate_preserves_source_state_across_rebatching(tmp_path):
-    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
-    from rlinf.algorithms.rlt.gates.steam_phase_head import SteamPhaseHead
+    from rlinf.algorithms.flex_rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.flex_rlt.gates.steam_phase_head import SteamPhaseHead
     from rlinf.data.schema.embodied_types import TrajectoryKey, TrajectorySource
 
     head = SteamPhaseHead(input_dim=6, hidden_dim=2)
@@ -8123,12 +8126,12 @@ def test_prefix_rollout_supports_realworld_on_unified_route():
 
 
 def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
-    from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.flex_rlt.gates.steam_gate import SteamRoutingGate
     from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
     from rlinf.data.schema.embodied_types import ActionPayload
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
-    policy = PrefixPolicy(
+    policy = FlexRLTMLPPolicy(
         prefix_dim=8,
         proprio_dim=3,
         action_dim=7,
@@ -8294,7 +8297,7 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
     cfg.cluster.component_placement = {"env,rollout": "0"}
     del cfg.actor
     validate_embodied_cfg(cfg)
-    assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
+    assert isinstance(get_model(cfg.rollout.model), FlexRLTMLPPolicy)
 
 
 def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
