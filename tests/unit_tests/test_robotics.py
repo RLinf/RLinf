@@ -5185,6 +5185,7 @@ def test_every_shipped_robot_runs_on_faked_sdks():
     from toolkits.realworld_check.check_robot_parts import check
 
     robots = {
+        "UnitreeGo2": {"node_rank": 0, "interface": "mock"},
         "Franka": {"robot_ip": "10.0.0.1", "node_rank": 0},
         "DualFranka": {
             "left_robot_ip": "10.0.0.1",
