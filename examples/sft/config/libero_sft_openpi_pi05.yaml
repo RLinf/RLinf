@@ -33,6 +33,10 @@ data:
   num_workers: 4
 
 actor:
+  performance:
+    sdpa:
+      mode: auto
+      kernels: auto
   group_name: "ActorGroup"
   training_backend: "fsdp"
   micro_batch_size: 32
