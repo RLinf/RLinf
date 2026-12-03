@@ -1500,8 +1500,8 @@ class _PinnedSlab:
         "capacity",
         "offset",
         "active_leases",
-        "ready_event",
-        "needs_sync",
+        "stream_read_events",
+        "pending_events",
     )
 
     def __init__(self, storage: torch.Tensor):
@@ -1509,30 +1509,35 @@ class _PinnedSlab:
         self.capacity = int(storage.numel())
         self.offset = 0
         self.active_leases = 0
-        self.ready_event: Optional[Any] = None
-        self.needs_sync = False
+        self.stream_read_events: dict[Any, Any] = {}
+        self.pending_events: list[Any] = []
 
     def mark_device_read(self, device: torch.device) -> None:
         if device.type == "cpu":
             return
         if not Worker.torch_platform.is_available():
             return
-        if self.ready_event is None:
-            self.ready_event = Worker.torch_platform.Event()
-        self.ready_event.record(Worker.torch_platform.current_stream(device))
-        self.needs_sync = True
+        stream = Worker.torch_platform.current_stream(device)
+        event = self.stream_read_events.get(stream)
+        if event is None:
+            event = Worker.torch_platform.Event()
+            self.stream_read_events[stream] = event
+        event.record(stream)
 
     def mark_event(self, event: Optional[Any]) -> None:
-        if event is None or self.needs_sync:
+        if event is None:
             return
-        self.ready_event = event
-        self.needs_sync = True
+        self.pending_events.append(event)
 
     def wait_ready(self) -> None:
-        if self.needs_sync:
-            if self.ready_event is not None:
-                self.ready_event.synchronize()
-            self.needs_sync = False
+        if self.stream_read_events:
+            for event in self.stream_read_events.values():
+                event.synchronize()
+            self.stream_read_events.clear()
+        if self.pending_events:
+            for event in self.pending_events:
+                event.synchronize()
+            self.pending_events.clear()
 
 
 class _PinnedActivationHandle:
@@ -1591,12 +1596,12 @@ class _PinnedActivationHandle:
         self.cpu_view = None
         self._pack_stream = None
         self._pack_event = None
-        if slab is not None and pack_event is not None:
+        if pool is not None and slab is not None:
             # Guard slab reuse if the autograd graph is freed without unpack()
             # while the async D2H copy from _pack() is still in flight.
+            pool.release_slab_lease(slab, event=pack_event)
+        elif slab is not None and pack_event is not None:
             slab.mark_event(pack_event)
-        if pool is not None and slab is not None:
-            pool.release_slab_lease(slab)
 
     def __del__(self) -> None:
         try:
@@ -1618,6 +1623,19 @@ class _PinnedActivationPool:
     callers fall back transparently to pageable CPU memory.
     """
 
+    @staticmethod
+    def resolve_slab_bytes(
+        max_pool_bytes: int, slab_bytes: Optional[int] = None
+    ) -> int:
+        """Align and clamp ``slab_bytes`` consistently with pool allocation."""
+        resolved_max = max(int(max_pool_bytes), 0)
+        if slab_bytes is None:
+            return _default_pinned_slab_bytes(resolved_max)
+        resolved_slab = max(int(slab_bytes), 0) & ~(_PINNED_SLAB_ALIGNMENT - 1)
+        if resolved_max > 0:
+            resolved_slab = min(resolved_slab, resolved_max)
+        return resolved_slab
+
     def __init__(
         self,
         max_pool_bytes: int,
@@ -1626,13 +1644,7 @@ class _PinnedActivationPool:
         slab_allocator: Optional[Callable[[int], torch.Tensor]] = None,
     ):
         self.max_pool_bytes = max(int(max_pool_bytes), 0)
-        if slab_bytes is None:
-            resolved_slab = _default_pinned_slab_bytes(self.max_pool_bytes)
-        else:
-            resolved_slab = max(int(slab_bytes), 0) & ~(_PINNED_SLAB_ALIGNMENT - 1)
-            if self.max_pool_bytes > 0:
-                resolved_slab = min(resolved_slab, self.max_pool_bytes)
-        self.slab_bytes = resolved_slab
+        self.slab_bytes = self.resolve_slab_bytes(self.max_pool_bytes, slab_bytes)
         self._slab_allocator = slab_allocator or self._default_slab_allocator
         self._lock = threading.Lock()
         self._free_slabs: deque[_PinnedSlab] = deque()
@@ -1721,8 +1733,12 @@ class _PinnedActivationPool:
         cpu_view = slab.storage[start : start + nbytes].view(dtype).view(shape)
         return slab, cpu_view
 
-    def release_slab_lease(self, slab: _PinnedSlab) -> None:
+    def release_slab_lease(
+        self, slab: _PinnedSlab, *, event: Optional[Any] = None
+    ) -> None:
         with self._lock:
+            if event is not None:
+                slab.mark_event(event)
             slab.active_leases -= 1
             if slab.active_leases == 0:
                 slab.offset = 0
@@ -1753,20 +1769,37 @@ def get_pinned_activation_pool(
         if max_pool_bytes is None
         else max(int(max_pool_bytes), 0)
     )
+    resolved_slab = _PinnedActivationPool.resolve_slab_bytes(resolved_max, slab_bytes)
     with _PINNED_POOL_LOCK:
         pool = _GLOBAL_PINNED_ACTIVATION_POOL
-        if pool is None or (
-            pool.allocated_slabs == 0
-            and (
-                pool.max_pool_bytes != resolved_max
-                or (slab_bytes is not None and pool.slab_bytes != int(slab_bytes))
-            )
-        ):
+        if pool is None:
             pool = _PinnedActivationPool(
                 max_pool_bytes=resolved_max,
                 slab_bytes=slab_bytes,
             )
             _GLOBAL_PINNED_ACTIVATION_POOL = pool
+            return pool
+
+        size_mismatch = pool.max_pool_bytes != resolved_max or (
+            slab_bytes is not None and pool.slab_bytes != resolved_slab
+        )
+        if size_mismatch:
+            if pool.allocated_slabs == 0:
+                pool = _PinnedActivationPool(
+                    max_pool_bytes=resolved_max,
+                    slab_bytes=slab_bytes,
+                )
+                _GLOBAL_PINNED_ACTIVATION_POOL = pool
+            else:
+                warnings.warn(
+                    "Ignoring requested pinned activation pool size "
+                    f"(max_pool_bytes={resolved_max}, slab_bytes={resolved_slab}) "
+                    "because the global pool already has "
+                    f"{pool.allocated_slabs} allocated slab(s) with "
+                    f"max_pool_bytes={pool.max_pool_bytes}, "
+                    f"slab_bytes={pool.slab_bytes}.",
+                    stacklevel=2,
+                )
         return pool
 
 
