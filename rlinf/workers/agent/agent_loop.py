@@ -142,28 +142,59 @@ class MultiModalTurnState:
                 f"got {marker_ids!r}."
             )
         self._vision_start, self._image_pad, self._vision_end = marker_ids
+        forbidden_tokens = {self._vision_start, self._image_pad}
+        video_pad_id = getattr(self.processor, "video_token_id", None)
+        if video_pad_id is None and vision_markers == (
+            "<|vision_start|>",
+            "<|image_pad|>",
+            "<|vision_end|>",
+        ):
+            get_vocab = getattr(self.tokenizer, "get_vocab", None)
+            if callable(get_vocab):
+                vocab = get_vocab()
+                if isinstance(vocab, dict):
+                    video_pad_id = vocab.get("<|video_pad|>")
+        if (
+            isinstance(video_pad_id, int)
+            and not isinstance(video_pad_id, bool)
+            and (unk_id is None or video_pad_id != unk_id)
+        ):
+            forbidden_tokens.add(video_pad_id)
+        self._forbidden_literal_tokens: frozenset[int] = frozenset(forbidden_tokens)
+        self._reject_literal_visual_tokens(self.prompt_ids, source="prompt_ids")
+
+    def _reject_literal_visual_tokens(
+        self, token_ids: Sequence[int], *, source: str
+    ) -> None:
+        """Fail fast on literal visual special tokens outside real image spans."""
+        for token_id in token_ids:
+            if token_id in self._forbidden_literal_tokens:
+                raise ValueError(
+                    f"Literal visual special token {token_id} in {source} is not "
+                    "allowed outside real image spans; strip visual special tokens "
+                    "from text and suppress them during sampling."
+                )
 
     def append_text(self, text: str) -> None:
         """Tokenize and append text without adding special tokens."""
         if text:
-            self.prompt_ids.extend(
-                self.tokenizer.encode(text, add_special_tokens=False)
-            )
+            token_ids = self.tokenizer.encode(text, add_special_tokens=False)
+            self._reject_literal_visual_tokens(token_ids, source="append_text")
+            self.prompt_ids.extend(token_ids)
 
     def append_tokens(self, token_ids: Sequence[int]) -> None:
         """Append pre-tokenized token IDs directly to the prompt."""
-        self.prompt_ids.extend(token_ids)
+        tokens = list(token_ids)
+        self._reject_literal_visual_tokens(tokens, source="append_tokens")
+        self.prompt_ids.extend(tokens)
 
-    def append_image(self, image_bytes: bytes) -> int:
-        """Preprocess an image, expand vision placeholders, and return token count."""
-        from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
-
-        pixels, grid_thw, num_tokens = process_single_image(
-            image_bytes,
-            self.processor,
-            dtype=self.pixel_dtype,
-            cache=self.image_cache,
-        )
+    def _append_processed_image(
+        self,
+        image_bytes: bytes,
+        pixels: "torch.Tensor",
+        grid_thw: "torch.Tensor",
+        num_tokens: int,
+    ) -> int:
         self.image_data.append(image_bytes)
         self._image_pixels.append(pixels)
         self._image_grids.append(grid_thw)
@@ -174,6 +205,31 @@ class MultiModalTurnState:
         self.prompt_ids.append(self._vision_end)
         self.image_spans.append([start, end])
         return num_tokens
+
+    def append_image(self, image_bytes: bytes) -> int:
+        """Preprocess an image synchronously, expand placeholders, and return count."""
+        from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+
+        pixels, grid_thw, num_tokens = process_single_image(
+            image_bytes,
+            self.processor,
+            dtype=self.pixel_dtype,
+            cache=self.image_cache,
+        )
+        return self._append_processed_image(image_bytes, pixels, grid_thw, num_tokens)
+
+    async def append_image_async(self, image_bytes: bytes) -> int:
+        """Offload CPU image preprocessing to a worker thread and expand placeholders."""
+        from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+
+        pixels, grid_thw, num_tokens = await asyncio.to_thread(
+            process_single_image,
+            image_bytes,
+            self.processor,
+            dtype=self.pixel_dtype,
+            cache=self.image_cache,
+        )
+        return self._append_processed_image(image_bytes, pixels, grid_thw, num_tokens)
 
     def generate_kwargs(self) -> dict[str, Any]:
         """Return keyword arguments for ``AgentLoopWorker.generate``."""
@@ -198,6 +254,7 @@ class MultiModalTurnState:
 
         turn_prompt_ids = list(self.prompt_ids)
         response_ids = list(result["output_ids"])
+        self._reject_literal_visual_tokens(response_ids, source="record_turn")
         full_len = len(turn_prompt_ids) + len(response_ids)
         mm_inputs = None
         if self.image_data:

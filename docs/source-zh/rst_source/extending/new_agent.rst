@@ -312,7 +312,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 图像输入（可选）
 ~~~~~~~~~~~~~~~~
 
-多轮视觉 Agent RL 中，如果 SGLang rollout 和 :doc:`Megatron-Bridge <mbridge>` 训练各自预处理图像，像素或图像占位 token 一旦不一致就会导致训练不稳定。由 ``MultiAgentLoopWorker`` 统一预处理图像并提前展开图像占位 token，可保持 rollout 与训练一致，并避免多轮交互中重复编码历史图像（仅支持 SGLang rollout 与 Megatron-Bridge 后端，不支持 FSDP 和 Session Server）。
+多轮视觉 Agent RL 中，如果 SGLang rollout 和 :doc:`Megatron-Bridge <mbridge>` 训练使用不一致的图像预处理流程，像素或图像占位 token 出现偏差就会导致训练不稳定。使用 ``MultiAgentLoopWorker`` 提前展开图像占位 token，并与对齐模式下的 SGLang 处理器采用同一套 CPU 预处理策略与每图缓存，可保持 rollout 与训练一致，同时避免多轮交互中重复编码历史图像（仅支持 SGLang rollout 与 Megatron-Bridge 后端，不支持 FSDP 和 Session Server）。
 
 .. dropdown:: 在 MultiAgentLoopWorker 中开启多模态对齐
 
@@ -332,14 +332,16 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
           ) -> MultiAgentLoopOutput:
               state = self.create_multimodal_turn_state(prompt_ids)
               rows = []
-              state.append_image(image_bytes)      # 自动插入图像占位 token 并缓存预处理像素
-              state.append_text(user_text)         # 或使用 state.append_tokens(token_ids)
+              await state.append_image_async(image_bytes)  # 自动插入图像占位 token 并缓存预处理像素
+              state.append_text(user_text)                 # 或使用 state.append_tokens(token_ids)
               result = await self.generate(
                   state.prompt_ids,
                   sampling_params=sampling_params,
                   **state.generate_kwargs(),
               )
-              rows.append(state.record_turn(result))  # 将回复 token 追加到 state.prompt_ids
+              rows.append(
+                  state.record_turn(result, reward_score=reward, is_end=True)
+              )  # 将回复 token 追加到 state.prompt_ids
               return MultiAgentLoopOutput(single_turn_outputs=rows)
 
    .. warning::

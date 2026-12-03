@@ -3063,9 +3063,12 @@ def test_materialize_multimodal_inputs_and_dense_token_inputs():
 
 
 def test_validate_multimodal_learner_cfg():
+    from types import SimpleNamespace
+
     from rlinf.config import (
         rollout_aligns_multimodal_inputs,
         validate_multimodal_learner_cfg,
+        validate_multimodal_model_arch,
         validate_rollout_cfg,
     )
 
@@ -3099,6 +3102,7 @@ def test_validate_multimodal_learner_cfg():
     for updates, error in [
         ({"rollout.sglang.align_multimodal_inputs": False}, None),
         (critic_ok, None),
+        ({"rollout.rollout_backend": "vllm"}, "rollout_backend='sglang'"),
         (
             {"runner.task_type": "embodied", "actor.training_backend": "fsdp"},
             "requires actor to use Megatron",
@@ -3128,6 +3132,29 @@ def test_validate_multimodal_learner_cfg():
                 validate_multimodal_learner_cfg(cfg)
         else:
             validate_multimodal_learner_cfg(cfg)
+
+    for arch in (
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+    ):
+        validate_multimodal_learner_cfg(
+            base, actor_hf_config=SimpleNamespace(architectures=[arch])
+        )
+    with pytest.raises(ValueError, match="only supports architectures"):
+        validate_multimodal_learner_cfg(
+            base,
+            actor_hf_config=SimpleNamespace(
+                architectures=["Qwen2_5_VLForConditionalGeneration"]
+            ),
+        )
+    disabled_cfg = base.copy()
+    OmegaConf.update(
+        disabled_cfg, "rollout.sglang.align_multimodal_inputs", False, force_add=True
+    )
+    validate_multimodal_model_arch(
+        disabled_cfg,
+        SimpleNamespace(architectures=["Qwen2_5_VLForConditionalGeneration"]),
+    )
 
     rollout_cfg = OmegaConf.create(
         {

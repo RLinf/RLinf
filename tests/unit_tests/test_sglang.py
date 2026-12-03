@@ -427,6 +427,54 @@ def test_aligned_qwen_vl_processor_offline_and_cross_version_structs(monkeypatch
     with pytest.raises(ValueError, match="token-ID prompt"):
         asyncio.run(processor.process_mm_data_async([b"img"], "not-ids", req))
 
+    # File paths and URLs must bypass the per-image cache while inline payloads stay cached.
+    import base64
+
+    from PIL import Image
+
+    from rlinf.hybrid_engines.sglang.multimodal.processors.qwen_vl import (
+        _is_inline_cacheable_image,
+    )
+
+    def _encoded(fmt):
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (10, 20, 30)).save(buf, format=fmt)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    png_b64 = _encoded("PNG")
+    jpeg_b64 = _encoded("JPEG")
+    assert jpeg_b64.startswith("/9j/")
+    assert _is_inline_cacheable_image(b"raw")
+    assert _is_inline_cacheable_image(f"data:image/png;base64,{png_b64}")
+    assert _is_inline_cacheable_image(png_b64)
+    assert _is_inline_cacheable_image(jpeg_b64)
+    for non_inline in (
+        "/tmp/obs.png",
+        "./obs.png",
+        "../obs.png",
+        "images/obs.png",
+        "obs.png",
+        "/tmp/frame0",
+        "http://example.com/obs.png",
+        "https://example.com/obs.png",
+        "file:///tmp/obs.png",
+    ):
+        assert not _is_inline_cacheable_image(non_inline)
+
+    path_calls = 0
+
+    async def _count_super_calls(*args, **kwargs):
+        nonlocal path_calls
+        path_calls += 1
+        return native
+
+    monkeypatch.setattr(
+        QwenVLImageProcessor, "process_mm_data_async", _count_super_calls
+    )
+    asyncio.run(processor.process_mm_data_async(["/tmp/obs.png"], ids, req))
+    asyncio.run(processor.process_mm_data_async(["/tmp/obs.png"], ids, req))
+    assert path_calls == 2
+
 
 def test_sglang_worker_generate_and_send_multimodal():
     pytest.importorskip("sglang")

@@ -206,6 +206,56 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
         with pytest.raises(ValueError, match="vision markers"):
             MultiModalTurnState(bad_tok, [1, 2])
 
+    # Literal visual special tokens fail fast across init, append, and record_turn.
+    strict_proc = SimpleNamespace(
+        tokenizer=tokenizer,
+        image_processor=_FakeImageProcessor(),
+        video_token_id=104,
+    )
+    for bad_id in (101, 102, 104):
+        with pytest.raises(ValueError, match="Literal visual special token"):
+            MultiModalTurnState(strict_proc, [1, bad_id])
+    strict_state = MultiModalTurnState(strict_proc, [1, 2])
+    for bad_text in (chr(101), chr(102), chr(104)):
+        with pytest.raises(ValueError, match="append_text"):
+            strict_state.append_text(bad_text)
+    with pytest.raises(ValueError, match="append_tokens"):
+        strict_state.append_tokens([5, 102])
+    with pytest.raises(ValueError, match="record_turn"):
+        strict_state.record_turn({"output_ids": [9, 101]})
+    assert strict_state.prompt_ids == [1, 2]
+
+    # append_image_async offloads CPU image preprocessing off the asyncio event loop.
+    import threading
+
+    seen_threads: list[int] = []
+
+    class _ThreadTrackingImageProcessor(_FakeImageProcessor):
+        def __call__(self, images, return_tensors="pt"):
+            seen_threads.append(threading.get_ident())
+            return super().__call__(images, return_tensors=return_tensors)
+
+    async def _run_async_append():
+        loop_tid = threading.get_ident()
+        async_proc = SimpleNamespace(
+            tokenizer=tokenizer, image_processor=_ThreadTrackingImageProcessor()
+        )
+        async_cache: dict = {}
+        async_state = MultiModalTurnState(
+            async_proc, [1], pixel_dtype=torch.bfloat16, image_cache=async_cache
+        )
+        img_async = make_png(16)
+        count = await async_state.append_image_async(img_async)
+        assert count == 2
+        assert seen_threads and seen_threads[-1] != loop_tid
+        assert async_state.prompt_ids == [1, 101, 102, 102, 103]
+        assert async_state.generate_kwargs() == {
+            "image_data": [img_async],
+            "image_spans": [[2, 4]],
+        }
+
+    asyncio.run(_run_async_append())
+
 
 def test_create_multimodal_turn_state_prefers_actor_precision():
     tokenizer = SimpleNamespace(

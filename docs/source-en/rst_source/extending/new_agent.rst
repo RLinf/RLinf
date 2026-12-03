@@ -312,7 +312,7 @@ Call Flow
 Image Inputs (Optional)
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-In multi-turn visual agent RL, preprocessing images separately during SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training can introduce pixel or image-placeholder token drift and destabilize updates. Having ``MultiAgentLoopWorker`` preprocess images once and expand image-placeholder tokens upfront keeps rollout and training aligned while avoiding redundant re-encoding of earlier images (requires SGLang rollout with Megatron-Bridge; not supported with FSDP or Session Server).
+In multi-turn visual agent RL, preprocessing images with mismatched pipelines during SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training can introduce pixel or image-placeholder token drift and destabilize updates. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront and shares the same CPU preprocessing policy and per-image caching as the aligned SGLang processor, keeping rollout and training consistent while avoiding redundant re-encoding across turns (requires SGLang rollout with Megatron-Bridge; not supported with FSDP or Session Server).
 
 .. dropdown:: Enable multimodal alignment in MultiAgentLoopWorker
 
@@ -332,14 +332,16 @@ In multi-turn visual agent RL, preprocessing images separately during SGLang rol
           ) -> MultiAgentLoopOutput:
               state = self.create_multimodal_turn_state(prompt_ids)
               rows = []
-              state.append_image(image_bytes)      # inserts image-placeholder tokens and caches pixels
-              state.append_text(user_text)         # or state.append_tokens(token_ids)
+              await state.append_image_async(image_bytes)  # inserts image-placeholder tokens and caches pixels
+              state.append_text(user_text)                 # or state.append_tokens(token_ids)
               result = await self.generate(
                   state.prompt_ids,
                   sampling_params=sampling_params,
                   **state.generate_kwargs(),
               )
-              rows.append(state.record_turn(result))  # appends response tokens to state.prompt_ids
+              rows.append(
+                  state.record_turn(result, reward_score=reward, is_end=True)
+              )  # appends response tokens to state.prompt_ids
               return MultiAgentLoopOutput(single_turn_outputs=rows)
 
    .. warning::
