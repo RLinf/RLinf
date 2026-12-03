@@ -355,3 +355,36 @@ def test_lost_start_ack(backend, supports_abort):
             with pytest.raises(RuntimeError, match="restore the receiver"):
                 sync()
             assert len(calls) == 2
+
+
+def test_launcher_stops_workers_after_leader_exit(tmp_path):
+    import socket
+    import sys
+
+    address = str(tmp_path / "worker.sock")
+    worker = (
+        "import signal,socket,sys; s=socket.socket(socket.AF_UNIX); "
+        "s.bind(sys.argv[1]); s.listen(); signal.pause()"
+    )
+    command = [sys.executable, "-c", worker, address]
+    leader = ["python", "-c", f"import subprocess; subprocess.Popen({command!r})"]
+    launcher = ManagedHttpServerLauncher(ManagedServerConfig(command=leader))
+    launcher.start(wait_ready=False)
+    try:
+        launcher._proc.wait(timeout=5)
+        import time
+        from pathlib import Path
+
+        deadline = time.monotonic() + 5
+        while not Path(address).exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with socket.socket(socket.AF_UNIX) as check:
+            check.connect(address)
+        launcher.stop()
+        with (
+            socket.socket(socket.AF_UNIX) as check,
+            pytest.raises(ConnectionRefusedError),
+        ):
+            check.connect(address)
+    finally:
+        launcher.stop()
