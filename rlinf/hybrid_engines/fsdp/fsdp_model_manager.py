@@ -124,7 +124,6 @@ class FSDPModelManager:
             world_size, sharding_strategy=mesh_sharding
         )
         self._dp_group = gradient_reduction_group(self._device_mesh)
-        self._streamed_adamw: StreamedAdamW | None = None
 
         self._strategy = FSDPStrategyBase.create(
             self._cfg, world_size, self._dp_group, self._logger
@@ -340,7 +339,6 @@ class FSDPModelManager:
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
         )
-        self._streamed_adamw = self._maybe_build_streamed_adamw()
 
         self.lr_scheduler = self.build_lr_scheduler(
             optimizer=self.optimizer, optim_config=self._cfg.optim
@@ -407,9 +405,13 @@ class FSDPModelManager:
         self._strategy.load_checkpoint(
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
-        if self._streamed_adamw is not None:
-            self._streamed_adamw.restore_host_state()
-            self.torch_platform.empty_cache()
+        if isinstance(self.optimizer, StreamedAdamW):
+            self.optimizer.restore_host_state()
+            if (
+                Worker.torch_platform is not None
+                and Worker.torch_platform.is_available()
+            ):
+                Worker.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
 
@@ -482,7 +484,7 @@ class FSDPModelManager:
         """
         Offload optimizer states to CPU.
         """
-        if self._streamed_adamw is not None:
+        if isinstance(self.optimizer, StreamedAdamW):
             self.is_optimizer_offloaded = True
             return
         self._strategy.offload_optimizer(self.optimizer)
@@ -495,17 +497,11 @@ class FSDPModelManager:
         Args:
             device_id: the target device id to load optimizer states.
         """
-        if self._streamed_adamw is not None:
+        if isinstance(self.optimizer, StreamedAdamW):
             self.is_optimizer_offloaded = False
             return
         self._strategy.onload_optimizer(self.optimizer, device_id)
         self.is_optimizer_offloaded = False
-
-    def _maybe_build_streamed_adamw(self) -> Optional[StreamedAdamW]:
-        if not self._cfg.optim.get("streamed_adamw", False):
-            return None
-        chunk_bytes = self._cfg.optim.get("streamed_adamw_chunk_bytes", None)
-        return StreamedAdamW(self.optimizer, chunk_bytes=chunk_bytes)
 
     def optimizer_step(self) -> tuple[float, list[float]]:
         """
@@ -525,14 +521,7 @@ class FSDPModelManager:
                 f"[FSDP] Non-finite grad norm {grad_norm} detected. Skipping optimizer step."
             )
         else:
-            if (
-                self._streamed_adamw is not None
-                and not self.grad_scaler.is_enabled()
-                and self._streamed_adamw.is_ready()
-            ):
-                self._streamed_adamw.step()
-            else:
-                self.grad_scaler.step(optimizer=self.optimizer)
+            self.grad_scaler.step(optimizer=self.optimizer)
             if self.ema is not None:
                 self.ema.update(self.model)
 
@@ -542,7 +531,6 @@ class FSDPModelManager:
             lr_list = [0.0 for _ in self.optimizer.param_groups]
             if self.optimizer_steps >= self.critic_warmup_steps:
                 self.optimizer = self.build_optimizer(model=self.model)
-                self._streamed_adamw = self._maybe_build_streamed_adamw()
                 self.critic_warmup_steps = 0
                 self.lr_scheduler = self.build_lr_scheduler(
                     optimizer=self.optimizer,
@@ -709,6 +697,7 @@ class FSDPModelManager:
             and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
             == "no_shard"
             and Worker.torch_device_type == "cuda"
+            and Worker.torch_platform is not None
             and Worker.torch_platform.is_available()
             and not any(p.dim() == 0 for p in all_params)
         )
@@ -718,6 +707,9 @@ class FSDPModelManager:
             weight_decay=weight_decay,
             use_fp32_master_params=use_fp32_master_params,
             streamed_adamw=use_streamed_adamw,
+            streamed_adamw_chunk_bytes=self._cfg.optim.get(
+                "streamed_adamw_chunk_bytes", None
+            ),
             fused=use_fused_adamw,
         )
 

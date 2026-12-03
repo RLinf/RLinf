@@ -789,11 +789,31 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                     "for its FP32 modules."
                 )
 
-        if cfg.get("optim", {}).get("use_fp32_master_params", False):
+        optim_cfg = cfg.get("optim", None) or {}
+        if optim_cfg.get("use_fp32_master_params", False):
             validate_fp32_master_adamw_config(
                 strategy=cfg.fsdp_config.strategy,
                 sharding_strategy=cfg.fsdp_config.sharding_strategy,
             )
+        if optim_cfg.get("streamed_adamw", False):
+            if optim_cfg.get("use_fp32_master_params", False):
+                raise ValueError(
+                    "optim.streamed_adamw=True cannot be combined with "
+                    "optim.use_fp32_master_params=True because StreamedAdamW "
+                    "already maintains host-resident FP32 master weights."
+                )
+            grad_scaler_cfg = cfg.fsdp_config.get("grad_scaler", None) or {}
+            if grad_scaler_cfg.get("enabled", False):
+                raise ValueError(
+                    "optim.streamed_adamw=True cannot be combined with "
+                    "fsdp_config.grad_scaler.enabled=True."
+                )
+            chunk_bytes = optim_cfg.get("streamed_adamw_chunk_bytes", None)
+            if chunk_bytes is not None and int(chunk_bytes) <= 0:
+                raise ValueError(
+                    "optim.streamed_adamw_chunk_bytes must be positive, "
+                    f"got {chunk_bytes}."
+                )
 
     return cfg
 
