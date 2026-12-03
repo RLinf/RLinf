@@ -25,6 +25,7 @@ from typing_extensions import Self
 
 from rlinf.scheduler import Tracer, Worker
 from rlinf.utils.timers import NamedTimer
+from rlinf.utils.utils import get_current_device
 
 if TYPE_CHECKING:
     from rlinf.data.schema.actor_batch import DynamicActorBatch
@@ -102,7 +103,7 @@ def balance_rollout_groups(
     device = (
         "cpu"
         if torch.distributed.get_backend(dp_group) == "gloo"
-        else Worker.torch_platform.current_device()
+        else get_current_device()
     )
     send_sizes = torch.tensor(
         [len(data) for data in payloads], dtype=torch.int64, device=device
@@ -154,7 +155,7 @@ def compute_rollout_metrics_dynamic(
     Returns:
         Tuple of (rollout_metrics dict, total_prompt_lengths tensor, total_decode_lengths tensor)
     """
-    device = Worker.torch_platform.current_device()
+    device = get_current_device()
 
     # Extract basic tensors
     advantages = (
@@ -307,7 +308,7 @@ def compute_rollout_metrics(
     data_parallel_group: Optional[ProcessGroup] = None,
     use_critic: bool = False,
 ):
-    device = Worker.torch_platform.current_device()
+    device = get_current_device()
     advantages = rollout_batch["advantages"].to(device=device)
     mask = rollout_batch["response_mask"][:, -response_len:].to(device=device)
     prompt_lengths = rollout_batch["prompt_lengths"].clone().to(device=device)
@@ -368,7 +369,7 @@ def compute_rollout_metrics(
     adv_min = torch.min(valid_adv).detach().item()
     reduce_tensor = torch.as_tensor(
         [-adv_min, adv_max],
-        device=Worker.torch_platform.current_device(),
+        device=get_current_device(),
         dtype=torch.float32,
     )
     torch.distributed.all_reduce(
@@ -388,7 +389,7 @@ def compute_rollout_metrics(
         min_value = torch.min(values).detach().item()
         reduce_value_tensor = torch.as_tensor(
             [-min_value, max_value],
-            device=torch.cuda.current_device(),
+            device=device,
             dtype=torch.float32,
         )
         torch.distributed.all_reduce(
@@ -470,7 +471,7 @@ class RolloutDataBalance(UserDict):
         dp_group: Optional[ProcessGroup],
         partitioning_tool: Callable,
     ) -> Self:
-        current_device = Worker.torch_platform.current_device()
+        current_device = get_current_device()
 
         # 1. Get local sample count
         current_num_samples = 0
@@ -721,12 +722,12 @@ def rebalance_nd_tensor(tensor, group):
     NOTE: assumes all other (i.e., non-zero) dimensions are equal.
     """
     num_samples = torch.as_tensor(
-        tensor.size(0), dtype=torch.int64, device=Worker.torch_platform.current_device()
+        tensor.size(0), dtype=torch.int64, device=get_current_device()
     )
     batch_num_per_rank = torch.zeros(
         torch.distributed.get_world_size(group),
         dtype=torch.int64,
-        device=Worker.torch_platform.current_device(),
+        device=get_current_device(),
     )
     torch.distributed.all_gather_into_tensor(
         batch_num_per_rank, num_samples, group=group
@@ -740,7 +741,7 @@ def rebalance_nd_tensor(tensor, group):
         B,
         *other_dims,
         dtype=tensor.dtype,
-        device=Worker.torch_platform.current_device(),
+        device=get_current_device(),
     )
 
     # tensor_split is a view we can copy into
@@ -774,7 +775,7 @@ def broadcast_tensor(
     device = (
         "cpu"
         if torch.distributed.get_backend(group) == "gloo"
-        else Worker.torch_platform.current_device()
+        else get_current_device()
     )
     if torch.distributed.get_rank() == src:
         tensor = tensor.to(device)
@@ -842,7 +843,7 @@ def broadcast_tensor_within_dp(tensor: torch.Tensor, dtype: torch.dtype):
 def gather_tensor(tensor, dst, group, dtype=None):
     """Gather any tensor to the dst rank from every other rank in the given group.
     All the ranks that send or receive data must call this function."""
-    tensor = tensor.to(device=Worker.torch_platform.current_device(), dtype=dtype)
+    tensor = tensor.to(device=get_current_device(), dtype=dtype)
     if torch.distributed.get_rank() == dst:
         gather_list = [
             torch.empty_like(tensor)
@@ -860,9 +861,7 @@ def all_reduce_int(
     op: ReduceOp = ReduceOp.MIN,
     group: ProcessGroup = None,
 ):
-    obj_tensor = torch.tensor(
-        [obj], dtype=torch.long, device=Worker.torch_platform.current_device()
-    )
+    obj_tensor = torch.tensor([obj], dtype=torch.long, device=get_current_device())
     torch.distributed.all_reduce(
         obj_tensor,
         op,
@@ -929,7 +928,8 @@ def masked_normalization(
             Normalized x, with the same shape as x.
     """
     dtype = torch.float64 if high_precision else torch.float32
-    x = x.to(dtype=dtype).cuda()
+    target_device = get_current_device()
+    x = x.to(dtype=dtype).to(target_device)
     if not inplace:
         x = x.clone()
     if dim is None:
@@ -939,7 +939,7 @@ def masked_normalization(
             np.prod([x.shape[d] for d in dim]), dtype=dtype, device=x.device
         )
     else:
-        mask = mask.to(dtype=dtype).cuda()
+        mask = mask.to(dtype=dtype).to(target_device)
         assert len(mask.shape) == len(x.shape), (mask.shape, x.shape, dim)
         for i in range(len(x.shape)):
             if i in dim:
@@ -1024,7 +1024,7 @@ def masked_global_mean_var(values, mask, group=None):
     sum_and_count = torch.tensor(
         [values.sum(), mask.sum()],
         dtype=torch.float64,
-        device=Worker.torch_platform.current_device(),
+        device=get_current_device(),
     )
     torch.distributed.all_reduce(sum_and_count, group=group)
     global_sum, global_count = sum_and_count
@@ -1032,7 +1032,7 @@ def masked_global_mean_var(values, mask, group=None):
     variance_summed = (
         (((values - global_mean) ** 2) * mask)
         .sum()
-        .to(device=Worker.torch_platform.current_device(), dtype=torch.float64)
+        .to(device=get_current_device(), dtype=torch.float64)
     )
 
     torch.distributed.all_reduce(variance_summed, group=group)
@@ -1099,7 +1099,7 @@ def all_reduce_dict(
     tensor = torch.as_tensor(
         [dictionary[k] for k in keys],
         dtype=dtype,
-        device=Worker.torch_platform.current_device(),
+        device=get_current_device(),
     )
     torch.distributed.all_reduce(tensor, op=op, group=group)
     return dict(zip(keys, tensor.tolist()))

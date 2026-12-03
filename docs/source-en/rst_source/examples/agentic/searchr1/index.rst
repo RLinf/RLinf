@@ -27,7 +27,7 @@ Overview
    .. grid-item-card:: Hardware
       :text-align: center
 
-      8×H100 · 8×A100 · 2×8 A100
+      8×H100 · 8×A100 · 2×8 A100 · :ref:`Ascend <searchr1-hardware>`
 
 | **What you'll do:** start the local Wiki-2018 retriever → install & download → launch ``run_train.sh`` → monitor reward and step time.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · :doc:`Multi-node guide </rst_source/guides/multi_node>` (2-node runs) · :doc:`Async Agentic RL </rst_source/guides/async_agentic>` (async tuning).
@@ -36,6 +36,8 @@ Overview
 .. _searchr1-retriever:
 .. _searchr1-glm:
 .. _searchr1-async:
+
+.. _searchr1-hardware:
 
 Setup and Run
 -------------
@@ -216,6 +218,45 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
          **Resume:** checkpoints save the dataloader position to ``data/data.pt`` and skip prompts already issued before saving (192 on the default Qwen config: 128 in-flight/buffered + 64 prefetched).
 
          **Limitations:** requires Megatron actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+
+   .. tab-item:: Huawei Ascend CANN (Experimental)
+      :sync: ascend
+
+      **1. Install**
+
+      .. include:: ../_ascend_agentic.rst
+
+      Use one node with 8 Ascend 910B3 NPUs (64 GB each). The verified configuration uses a rollout batch of 32 and runs three training steps; convergence and the default batch of 512 remain unverified.
+
+      **2. Download and Prepare Retrieval**
+
+      Download the model and training data:
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
+         hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
+
+      The bundled retrievers require CUDA. Follow :ref:`the local retriever setup <searchr1-retriever>` on a separate CUDA host, or use an existing endpoint reachable from the Ascend workers. Set its address before launching:
+
+      .. code-block:: bash
+
+         export RETRIEVER_ADDR=your_retriever_host:8000
+
+      **3. Launch**
+
+      Run this three-step check from the repository root:
+
+      .. code-block:: bash
+
+         bash examples/agent/searchr1/run_train_ascend.sh train_qwen2.5_ascend \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr="$RETRIEVER_ADDR" \
+           data.rollout_batch_size=32 runner.max_steps=3 \
+           runner.val_check_interval=-1 runner.save_interval=-1
+
+      A successful check completes three rollout/training steps and six actor updates, with finite reward and gradient-norm metrics. Remove the three-step limit only after checking memory use for your batch size.
 
 Visualization and Results
 -------------------------

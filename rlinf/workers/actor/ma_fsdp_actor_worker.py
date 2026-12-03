@@ -58,6 +58,7 @@ from rlinf.utils.utils import (
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
+    get_current_device,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
@@ -160,7 +161,7 @@ class MAFSDPActor(FSDPActor):
         calculate_entropy: bool = False,
     ) -> TokenRows | tuple[TokenRows, TokenRows]:
         """Return probabilities and optional entropy aligned with each token row."""
-        device = self.torch_platform.current_device()
+        device = get_current_device()
         rows = [row.to(device) for row in m_batch["input_ids"]]
         positions = [row.to(device) for row in m_batch["position_ids"]]
         lengths = list(map(len, rows))
@@ -243,7 +244,7 @@ class MAFSDPActor(FSDPActor):
             batch,
             1,
             torch.distributed.group.WORLD,
-            self.torch_platform.current_device(),
+            get_current_device(),
         )
         size = self.cfg.algorithm.logprob_forward_micro_batch_size
         split_num = max(1, (len(batch["input_ids"]) + size - 1) // size)
@@ -317,7 +318,7 @@ class MAFSDPActor(FSDPActor):
             {"logprobs": logprobs, "entropy": entropy},
             width,
             0,
-            self.torch_platform.current_device(),
+            get_current_device(),
         )
         logprobs, entropy = outputs["logprobs"], outputs["entropy"]
         m_batch = DynamicRolloutResult.materialize_actor_batch(
@@ -336,7 +337,7 @@ class MAFSDPActor(FSDPActor):
             },
             width,
             0,
-            self.torch_platform.current_device(),
+            get_current_device(),
         )
         # batch for backward
         old_logprobs = m_batch.get("recomputed_logprobs")
@@ -372,13 +373,13 @@ class MAFSDPActor(FSDPActor):
             fast_path_zero_loss_mask=True,
         )
 
-        entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        entropy_loss = torch.tensor(0.0, device=get_current_device())
         if self.calculate_entropy:
             entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-        kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        kl_loss = torch.tensor(0.0, device=get_current_device())
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
             kl_loss = self.loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
@@ -482,7 +483,7 @@ class MAFSDPActor(FSDPActor):
             global_batch,
             scale_context,
             torch.distributed.group.WORLD,
-            self.torch_platform.current_device(),
+            get_current_device(),
         )
         for key in list(global_batch.keys()):
             if key == "idx_to_traj" or key.startswith("extra:"):
@@ -494,7 +495,7 @@ class MAFSDPActor(FSDPActor):
             global_batch,
             self.cfg.algorithm.n_minibatches * self.cfg.actor.micro_batch_size,
             torch.distributed.group.WORLD,
-            self.torch_platform.current_device(),
+            get_current_device(),
         )
 
         mini_batches = get_iterator_k_split(
@@ -538,21 +539,16 @@ class MAFSDPActor(FSDPActor):
                     task_type=self.task_type,
                     adv_type=self.cfg.algorithm.adv_type,
                     advantage_mode=self.cfg.algorithm.advantage_mode,
-                    rewards=batch["rewards"].to(self.torch_platform.current_device()),
-                    loss_mask=[
-                        row.to(self.torch_platform.current_device()) for row in mask
-                    ],
+                    rewards=batch["rewards"].to(get_current_device()),
+                    loss_mask=[row.to(get_current_device()) for row in mask],
                     num_sequence=len(batch["input_ids"]),
                     group_size=self.cfg.algorithm.group_size,
                     idx_to_traj=batch["idx_to_traj"],
                     kl_beta=self.reinpp_kl_beta,
                     kl_penalty_type=self.kl_penalty_type,
-                    logprob=[
-                        row.to(self.torch_platform.current_device()) for row in logprob
-                    ],
+                    logprob=[row.to(get_current_device()) for row in logprob],
                     ref_logprob=[
-                        row.to(self.torch_platform.current_device())
-                        for row in batch["ref_logprobs"]
+                        row.to(get_current_device()) for row in batch["ref_logprobs"]
                     ]
                     if "ref_logprobs" in batch
                     else None,

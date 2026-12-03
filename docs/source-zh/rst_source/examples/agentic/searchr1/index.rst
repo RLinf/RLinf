@@ -27,7 +27,7 @@ Search-R1 强化学习训练
    .. grid-item-card:: 硬件
       :text-align: center
 
-      8×H100 · 8×A100 · 2×8 A100
+      8×H100 · 8×A100 · 2×8 A100 · :ref:`昇腾 <searchr1-hardware>`
 
 | **你将完成：** 启动本地 Wiki-2018 检索服务 → 安装并下载模型与数据 → 运行 ``run_train.sh`` → 观察 reward 与步耗时。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · :doc:`多机训练指南 </rst_source/guides/multi_node>`\ （两节点运行） · :doc:`异步 agentic RL </rst_source/guides/async_agentic>`\ （异步调优）。
@@ -36,6 +36,8 @@ Search-R1 强化学习训练
 .. _searchr1-retriever:
 .. _searchr1-glm:
 .. _searchr1-async:
+
+.. _searchr1-hardware:
 
 安装与运行
 ----------
@@ -216,6 +218,45 @@ Search-R1 强化学习训练
          **断点续训：** checkpoint 将 dataloader 进度保存在 ``data/data.pt``，恢复时跳过存档前已投放的 prompt（Qwen 默认配置实测跳过 192 个：在途与缓冲 128 个加预取 64 个）。
 
          **限制：** 需配合 Megatron actor、多轮 agent loop、SGLang server 后端与分离式 placement 使用；直接使用 rollout logprob（``algorithm.recompute_logprobs: False``）；开启 ``reject_equal_reward`` 时需监控 ``dropped_groups``\ （``max_dropped_groups_per_step`` 默认为 10 × batch size）。
+
+   .. tab-item:: 华为昇腾 CANN（实验性）
+      :sync: ascend
+
+      **1. 安装依赖**
+
+      .. include:: ../_ascend_agentic.rst
+
+      准备单机 8 张昇腾 910B3，每张显存 64 GB。已验证的配置使用 32 条样本的 rollout batch，运行 3 个训练步；收敛效果和默认 batch size 512 尚未验证。
+
+      **2. 下载模型与数据，准备检索服务**
+
+      下载训练所需的模型和数据集：
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
+         hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
+
+      仓库自带的检索服务需要 CUDA。请在独立的 CUDA 机器上按 :ref:`本地检索服务说明 <searchr1-retriever>` 部署，或使用 Ascend worker 可以访问的现有服务。启动训练前设置服务地址：
+
+      .. code-block:: bash
+
+         export RETRIEVER_ADDR=your_retriever_host:8000
+
+      **3. 运行训练**
+
+      在仓库根目录运行以下命令，完成 3 步快速验证：
+
+      .. code-block:: bash
+
+         bash examples/agent/searchr1/run_train_ascend.sh train_qwen2.5_ascend \
+           rollout.model.model_path=./Qwen2.5-3B-Instruct \
+           'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+           tools.search.server_addr="$RETRIEVER_ADDR" \
+           data.rollout_batch_size=32 runner.max_steps=3 \
+           runner.val_check_interval=-1 runner.save_interval=-1
+
+      运行应完成 3 个 rollout/训练步和 6 次 actor 更新，且 reward 与梯度范数均为有限值。延长训练前，请先检查当前 batch size 的显存占用。
 
 可视化与结果
 ------------
