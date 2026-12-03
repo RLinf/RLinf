@@ -13,7 +13,12 @@
 # limitations under the License.
 
 
+import base64
 import json
+import os
+import signal
+import socket
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -21,8 +26,17 @@ import pytest
 import requests
 import torch
 from omegaconf import OmegaConf
+from safetensors.torch import load
 
 from rlinf.workers.rollout.vllm import VllmHttpRolloutWorker
+from rlinf.workers.rollout.wte_http_launcher import ManagedServerConfig
+
+
+def _adapter(name):
+    return {
+        "lora_name": name,
+        "peft_config": {"r": 1, "lora_alpha": 1, "target_modules": ["q_proj"]},
+    }
 
 
 def test_external_worker_chat_and_lora_over_http():
@@ -66,14 +80,16 @@ def test_external_worker_chat_and_lora_over_http():
             }
             assert worker.generate_chat(prompt) == {"ok": True}
             out = worker.sync_lora_adapters(
-                [{"lora_name": "a"}], {"a": {"w": torch.ones(2)}}, "http", "v1"
+                [_adapter("a")], {"a": {"w": torch.ones(2)}}, "http", "v1"
             )
             assert out["finish"] == {"ok": True}
             assert calls[0] == ("/v1/chat/completions", prompt)
-            start_path, start_body = calls[1]
+            assert calls[1] == ("/pause?mode=wait&clear_cache=true", {})
+            assert calls[-1] == ("/resume", {})
+            start_path, start_body = calls[2]
             assert start_path == "/start_weight_update"
             assert start_body["update_id"]
-            assert calls[-1] == (
+            assert calls[-2] == (
                 "/finish_weight_update",
                 {"weight_version": "v1", "update_id": start_body["update_id"]},
             )
@@ -85,59 +101,129 @@ def test_external_worker_chat_and_lora_over_http():
             thread.join()
 
 
-def test_managed_worker_replays_committed_adapter_after_restart(tmp_path):
-    import base64
-    import socket
-    import sys
-
-    from safetensors.torch import load
-
-    from rlinf.workers.rollout.wte_http_launcher import ManagedServerConfig
-
+@pytest.fixture
+def managed_server(tmp_path):
     script = tmp_path / "server.py"
     script.write_text("""
-import json, sys
+import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Server(BaseHTTPRequestHandler):
-    adapter = {}
-    def do_GET(self):
-        self.send_response(200)
+    adapters = {}
+    active = None
+    version = None
+    paused = False
+    healthy = True
+
+    def reply(self, status, body):
+        self.send_response(status)
         self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        self.reply(200 if Server.healthy else 503, {})
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if body.get("weight_version") == "reject":
-            self.send_response(409)
-            self.end_headers()
-            return
-        if self.path == "/update_weights":
-            Server.adapter = body["update_info"]
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(json.dumps(Server.adapter).encode())
+        if self.path.startswith("/pause?"):
+            Server.paused = True
+        elif self.path == "/resume":
+            Server.paused = False
+        elif self.path == "/start_weight_update":
+            assert Server.paused
+            Server.active = body.get("lora_adapter", {}).get("lora_name")
+        elif self.path == "/update_weights":
+            Server.adapters[Server.active] = body["update_info"]["safetensors_b64"]
+        elif self.path == "/finish_weight_update":
+            if Server.active == "reject":
+                return self.reply(409, {})
+            if "weight_version" in body:
+                Server.version = body["weight_version"]
+        elif self.path == "/v1/chat/completions":
+            if body.get("fail") and not os.path.exists(sys.argv[2]):
+                open(sys.argv[2], "w").close()
+                Server.healthy = False
+                return self.reply(503, {})
+            return self.reply(503 if Server.paused else 200, {
+                "adapters": Server.adapters, "version": Server.version,
+                "pid": os.getpid(), "devices": os.environ["CUDA_VISIBLE_DEVICES"],
+            })
+        self.reply(200, {})
 
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Server).serve_forever()
 """)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    return ManagedServerConfig(
+        command=[sys.executable, str(script), str(port), str(tmp_path / "failed")],
+        port=port,
+        startup_timeout_s=10,
+    )
+
+
+def test_managed_worker_recovers_committed_adapters(managed_server):
     worker = VllmHttpRolloutWorker(OmegaConf.create({}), standalone=True)
+    weights = {"a": {"w": torch.ones(2)}, "b": {"w": torch.full((2,), 2)}}
     try:
-        worker.init_worker(
-            managed_server=ManagedServerConfig(
-                command=[sys.executable, str(script), str(port)],
-                port=port,
-                startup_timeout_s=10,
-            )
-        )
-        weights = {"a": {"w": torch.ones(2)}}
-        worker.sync_lora_adapters([{"lora_name": "a"}], weights, "http", "v1")
+        worker.init_worker(managed_server=managed_server)
+        with pytest.raises(RuntimeError, match="shutdown"):
+            worker.init_worker(managed_server=managed_server)
+        worker.sync_lora_adapters([_adapter("a")], weights, "http", "v1")
+        worker.sync_lora_adapters([_adapter("a")], weights, "http")
         weights["a"]["w"].zero_()
+        pid = worker.generate_chat({})["pid"]
+        os.kill(pid, signal.SIGKILL)
+        with pytest.raises(requests.RequestException):
+            worker.generate_chat({}, retry_on_ft=False)
+        restored = worker.generate_chat({})
+        assert restored["pid"] != pid
+        assert restored["version"] == "v1"
+        assert torch.equal(
+            load(base64.b64decode(restored["adapters"]["a"]))["w"], torch.ones(2)
+        )
+
+        # B commits before the receiver partially writes and rejects another adapter.
         with pytest.raises(requests.HTTPError):
-            worker.sync_lora_adapters([{"lora_name": "a"}], weights, "http", "reject")
+            worker.sync_lora_adapters(
+                [_adapter("b"), _adapter("reject")],
+                {**weights, "reject": weights["a"]},
+                "http",
+                "v2",
+            )
+        restored = worker.generate_chat({})
+        assert restored["version"] == "v2"
+        assert set(restored["adapters"]) == {"a", "b"}
+        assert torch.equal(
+            load(base64.b64decode(restored["adapters"]["b"]))["w"], weights["b"]["w"]
+        )
+        assert worker.generate_chat({"fail": True})["pid"] != restored["pid"]
+    finally:
         worker.shutdown()
-        reply = worker.generate_chat({"model": "qwen", "messages": []})
-        recovered = load(base64.b64decode(reply["safetensors_b64"]))
-        assert torch.equal(recovered["w"], torch.ones(2))
+    with pytest.raises(RuntimeError, match="init_worker"):
+        worker.generate_chat({})
+    worker.init_worker(managed_server=managed_server)
+    try:
+        assert worker.generate_chat({})["adapters"] == {}
+    finally:
+        worker.shutdown()
+
+
+def test_managed_worker_uses_assigned_devices(managed_server, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,7")
+    worker = VllmHttpRolloutWorker(OmegaConf.create({}), standalone=True)
+    managed_server.gpu_ids = "1"
+    try:
+        worker.init_worker(managed_server=managed_server)
+        assert worker.generate_chat({})["devices"] == "7"
+        assert worker.client.device_index == 1
+    finally:
+        worker.shutdown()
+    managed_server.gpu_ids = "0,1"
+    try:
+        worker.init_worker(managed_server=managed_server)
+        assert worker.generate_chat({})["devices"] == "3,7"
+        with pytest.raises(ValueError, match="single colocated"):
+            worker.sync_full_weights({})
     finally:
         worker.shutdown()
