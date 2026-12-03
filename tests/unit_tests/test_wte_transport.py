@@ -20,6 +20,7 @@ Runs completely without GPUs, live vLLM/vLLM-Omni servers, or ``vllm`` imports.
 from __future__ import annotations
 
 import base64
+import ctypes
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -343,7 +344,10 @@ def test_lost_start_ack(backend, supports_abort, response_status):
         elif backend == "lora":
             client.sync_lora_adapters([{"lora_name": "a"}], {"a": {}}, mode="http")
         else:
-            NcclWteSender.sync_weights(None, {}, [client])
+            sender = object.__new__(NcclWteSender)
+            sender._comm = ctypes.c_void_p(1)
+            sender._clients = (client,)
+            sender.sync_weights({}, [client])
 
     with patch.object(client, "_post", side_effect=post):
         with pytest.raises(
@@ -493,3 +497,120 @@ def test_collective_and_control_requests_trust_same_private_ca(tmp_path, monkeyp
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("tensors", [{}, {"w": torch.ones(1)}])
+def test_sync_rejects_wrong_group_before_any_request(tensors):
+    receiver = MagicMock()
+    sender = object.__new__(NcclWteSender)
+    sender._comm = ctypes.c_void_p()
+    with pytest.raises(RuntimeError, match="init_group"):
+        sender.sync_weights(tensors, [receiver])
+    sender._comm = ctypes.c_void_p(1)
+    sender._clients = (MagicMock(),)
+    with pytest.raises(ValueError, match="Receivers differ"):
+        sender.sync_weights(tensors, [receiver])
+    assert receiver.method_calls == []
+
+
+def test_pause_clears_prefix_cache_by_default():
+    client = WteHttpClient("http://receiver")
+    with patch.object(
+        client._session, "post", return_value=_mock_json_response({})
+    ) as post:
+        client.pause()
+        client.pause(clear_cache=False)
+    assert [call.args[0] for call in post.call_args_list] == [
+        "http://receiver/pause?mode=wait&clear_cache=true",
+        "http://receiver/pause?mode=wait&clear_cache=false",
+    ]
+
+
+def test_launcher_rejects_foreign_listener_before_spawn():
+    import socket
+    import sys
+
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        launcher = ManagedHttpServerLauncher(
+            ManagedServerConfig(
+                command=[sys.executable, "-c", "pass"], port=other.getsockname()[1]
+            )
+        )
+        with pytest.raises(OSError), patch("subprocess.Popen") as spawn:
+            launcher.start()
+        spawn.assert_not_called()
+
+
+def test_launcher_checks_listener_identity_after_spawn():
+    import socket
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    launcher = ManagedHttpServerLauncher(
+        ManagedServerConfig(
+            command=[sys.executable, "-c", "import time; time.sleep(30)"],
+            port=port,
+            startup_timeout_s=0.1,
+        )
+    )
+    launcher.start(wait_ready=False)
+    try:
+        with ThreadingHTTPServer(("127.0.0.1", port), Handler) as other:
+            thread = threading.Thread(target=other.serve_forever)
+            thread.start()
+            try:
+                assert launcher.client.is_healthy()
+                assert not launcher.is_alive()
+                with pytest.raises(TimeoutError):
+                    launcher.wait_ready()
+            finally:
+                other.shutdown()
+                thread.join()
+    finally:
+        launcher.stop()
+
+
+def test_launcher_accepts_child_owned_listener():
+    import socket
+    import sys
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    worker = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"""
+    child = [sys.executable, "-c", worker, str(port)]
+    launcher = ManagedHttpServerLauncher(
+        ManagedServerConfig(
+            command=[
+                sys.executable,
+                "-c",
+                f"import subprocess; subprocess.run({child!r}, check=True)",
+            ],
+            port=port,
+            startup_timeout_s=8,
+        )
+    )
+    try:
+        launcher.start()
+        assert launcher.is_alive()
+    finally:
+        launcher.stop()

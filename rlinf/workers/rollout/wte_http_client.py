@@ -227,7 +227,7 @@ class WteHttpClient:
         q = "?" + "&".join(f"tags={t}" for t in tags) if tags else ""
         return self._post(f"/wake_up{q}")
 
-    def pause(self, mode: str = "wait", clear_cache: bool = False) -> dict[str, Any]:
+    def pause(self, mode: str = "wait", clear_cache: bool = True) -> dict[str, Any]:
         return self._post(
             f"/pause?mode={mode}&clear_cache={'true' if clear_cache else 'false'}"
         )

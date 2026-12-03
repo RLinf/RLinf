@@ -20,10 +20,13 @@ import atexit
 import logging
 import os
 import signal
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+
+import psutil
 
 from rlinf.workers.rollout.wte_http_client import WteHttpClient
 
@@ -58,7 +61,8 @@ class ManagedHttpServerLauncher:
 
     def __init__(self, cfg: ManagedServerConfig) -> None:
         self.cfg = cfg
-        self.base_url = f"http://{cfg.host}:{cfg.port}"
+        host = f"[{cfg.host}]" if ":" in cfg.host else cfg.host
+        self.base_url = f"http://{host}:{cfg.port}"
         self.client = WteHttpClient(self.base_url)
         self._proc: Optional[subprocess.Popen] = None
         self._log_file: Optional[Any] = None
@@ -75,6 +79,42 @@ class ManagedHttpServerLauncher:
         env.update(self.cfg.env)
         return env
 
+    def _addresses(self):
+        return socket.getaddrinfo(self.cfg.host, self.cfg.port, type=socket.SOCK_STREAM)
+
+    def _check_port_available(self) -> None:
+        for family, _, _, _, address in self._addresses():
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(address)
+                probe.listen(1)
+
+    def _owns_listener(self) -> bool:
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        addresses = {(family, addr[0]) for family, _, _, _, addr in self._addresses()}
+        listeners = [
+            conn
+            for conn in psutil.net_connections(kind="tcp")
+            if conn.status == psutil.CONN_LISTEN
+            and conn.laddr.port == self.cfg.port
+            and (
+                (conn.family, conn.laddr.ip) in addresses
+                or conn.laddr.ip == "::"
+                or (
+                    conn.laddr.ip == "0.0.0.0"
+                    and any(f == socket.AF_INET for f, _ in addresses)
+                )
+            )
+        ]
+        try:
+            return bool(listeners) and all(
+                conn.pid is not None and os.getpgid(conn.pid) == self._proc.pid
+                for conn in listeners
+            )
+        except (ProcessLookupError, PermissionError):
+            return False
+
     def start(self, wait_ready: bool = True) -> WteHttpClient:
         if self._proc is not None:
             if self._proc.poll() is None:
@@ -83,6 +123,7 @@ class ManagedHttpServerLauncher:
                 return self.client
             self.stop()
 
+        self._check_port_available()
         stdout_target: Any = subprocess.DEVNULL
         if self.cfg.log_path:
             os.makedirs(os.path.dirname(self.cfg.log_path) or ".", exist_ok=True)
@@ -120,7 +161,7 @@ class ManagedHttpServerLauncher:
                     f"Managed server at {self.base_url} exited prematurely with code "
                     f"{self._proc.returncode} (log: {self.cfg.log_path})"
                 )
-            if self.client.is_healthy(timeout=2.0):
+            if self.is_alive():
                 return
             time.sleep(1.0)
         raise TimeoutError(
@@ -133,6 +174,7 @@ class ManagedHttpServerLauncher:
             self._proc is not None
             and self._proc.poll() is None
             and self.client.is_healthy(timeout=2.0)
+            and self._owns_listener()
         )
 
     def stop(self) -> None:
