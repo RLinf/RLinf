@@ -76,8 +76,12 @@ class ManagedHttpServerLauncher:
         return env
 
     def start(self, wait_ready: bool = True) -> WteHttpClient:
-        if self._proc is not None and self._proc.poll() is None:
-            return self.client
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                if wait_ready:
+                    self.wait_ready()
+                return self.client
+            self.stop()
 
         stdout_target: Any = subprocess.DEVNULL
         if self.cfg.log_path:
@@ -98,7 +102,7 @@ class ManagedHttpServerLauncher:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        self.client._wte_initialized = False
+        self.client = WteHttpClient(self.base_url)
 
         if wait_ready:
             try:
@@ -132,27 +136,27 @@ class ManagedHttpServerLauncher:
         )
 
     def stop(self) -> None:
-        if self._proc is not None:
-            try:
-                if self._proc.poll() is None:
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
-                    try:
-                        self._proc.wait(timeout=10.0)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
-                        self._proc.wait(timeout=5.0)
-            except ProcessLookupError:
-                pass
-            except Exception as exc:
-                logger.warning("ManagedHttpServerLauncher: stop error: %s", exc)
-            finally:
+        proc = self._proc
+        try:
+            if proc is not None:
+                # start_new_session makes the child PID the process group ID.
+                # Workers can outlive the server process that spawned them.
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        proc.poll()  # Reap the leader so an empty group disappears.
+                        os.killpg(proc.pid, 0)
+                        time.sleep(0.05)
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
                 self._proc = None
-        if self._log_file is not None:
-            try:
+        finally:
+            if self._log_file is not None:
                 self._log_file.close()
-            except Exception:
-                pass
-            self._log_file = None
+                self._log_file = None
 
     def ensure_healthy_or_restart(
         self,
