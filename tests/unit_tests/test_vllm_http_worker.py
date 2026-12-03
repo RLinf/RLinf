@@ -51,7 +51,18 @@ def test_external_worker_chat_and_lora_over_http():
             worker.init_worker()
             prompt = {
                 "model": "qwen",
-                "messages": [{"role": "user", "content": "hello"}],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Describe the image."},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "https://example.org/photo.jpg"},
+                            },
+                        ],
+                    }
+                ],
             }
             assert worker.generate_chat(prompt) == {"ok": True}
             out = worker.sync_lora_adapters(
@@ -59,7 +70,13 @@ def test_external_worker_chat_and_lora_over_http():
             )
             assert out["finish"] == {"ok": True}
             assert calls[0] == ("/v1/chat/completions", prompt)
-            assert calls[-1] == ("/finish_weight_update", {"weight_version": "v1"})
+            start_path, start_body = calls[1]
+            assert start_path == "/start_weight_update"
+            assert start_body["update_id"]
+            assert calls[-1] == (
+                "/finish_weight_update",
+                {"weight_version": "v1", "update_id": start_body["update_id"]},
+            )
             with pytest.raises(requests.HTTPError):
                 worker.generate_chat({"model": "unknown"})
             worker.shutdown()
