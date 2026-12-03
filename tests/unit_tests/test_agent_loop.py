@@ -23,17 +23,23 @@ skip when those are absent.
 """
 
 import asyncio
+import contextvars
+import json
 from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import AsyncMock
 
 import pytest
+import torch
 from omegaconf import OmegaConf
 
 from rlinf.data.schema import DiscardedGroup
 from rlinf.workers.agent.agent_loop import (
+    AgentLoopOutput,
     AgentLoopWorker,
     GroupDiscarded,
     MultiAgentLoopWorker,
+    MultiModalTurnState,
 )
 
 
@@ -69,8 +75,181 @@ def _make_worker() -> AgentLoopWorker:
     worker._agent_metric_channel = None
     worker._producer_error = None
     worker._inflight_groups = set()
+    worker._multimodal_image_cache = {}
     worker.log_error = mock.MagicMock()
     return worker
+
+
+def test_agent_loop_sends_multimodal_request_metadata():
+    worker = _make_worker()
+    worker.generate_input_channel = _QueueChannel()
+    worker.generate_output_channel = _QueueChannel()
+    ids, images, spans = [1, 2], [b"image"], [[1, 2]]
+
+    worker.generate_output_channel.put({"output_ids": [3]})
+    asyncio.run(worker.generate(ids, {}, image_data=images, image_spans=spans))
+    request = worker.generate_input_channel.get_nowait()
+    assert request["image_data"] == images
+    assert request["image_spans"] == spans
+
+    calls = []
+
+    class _FakeSessionClient:
+        async def generate(self, group_id, sid, prompt_ids, sampling_params, **kw):
+            calls.append((group_id, sid, prompt_ids, kw))
+            return {"output_ids": [3]}
+
+    worker.session_server_client = _FakeSessionClient()
+    worker._session_binding = contextvars.ContextVar("b", default=None)
+    worker._verify_assembly = False
+    token = worker._session_binding.set(
+        SimpleNamespace(
+            group_id=7,
+            session_id="s1",
+            traj_index=0,
+            record_turn=lambda *a: None,
+        )
+    )
+    try:
+        asyncio.run(worker.generate(ids, {}, image_data=images, image_spans=spans))
+        assert calls[-1] == (7, "s1", ids, {"image_spans": spans, "image_data": images})
+        worker._verify_assembly = True
+        with pytest.raises(ValueError, match="verify_assembly"):
+            asyncio.run(worker.generate(ids, {}, image_spans=spans))
+    finally:
+        worker._session_binding.reset(token)
+
+
+def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
+    import io
+
+    from PIL import Image
+
+    class _FakeImageProcessor:
+        patch_size = 14
+        merge_size = 2
+        size = {"shortest_edge": 56 * 56, "longest_edge": 28 * 28 * 1280}
+        calls = 0
+
+        def __call__(self, images, return_tensors="pt", size=None):
+            _FakeImageProcessor.calls += 1
+            # 16 -> grid (1, 2, 4) -> 2 patches; larger width -> grid (1, 4, 4) -> 4 patches
+            width = images[0].width
+            grid = torch.tensor([[1, 2, 4]] if width <= 16 else [[1, 4, 4]])
+            patches = int(grid.prod().item())
+            return {
+                "pixel_values": torch.full((patches, 3), float(width)),
+                "image_grid_thw": grid,
+            }
+
+    tokenizer = SimpleNamespace(
+        unk_token_id=None,
+        convert_tokens_to_ids=lambda tokens: [101, 102, 103],
+        encode=lambda text, add_special_tokens=False: [ord(ch) for ch in text],
+    )
+    processor = SimpleNamespace(
+        tokenizer=tokenizer, image_processor=_FakeImageProcessor()
+    )
+    cache = {}
+    state = MultiModalTurnState(
+        processor, [1, 2], pixel_dtype=torch.bfloat16, image_cache=cache
+    )
+
+    # Turn 1: pure text before any image arrives.
+    state.append_text("A")
+    assert state.prompt_ids == [1, 2, 65]
+    assert state.generate_kwargs() == {}
+    row1 = state.record_turn(
+        {"output_ids": [20], "logprobs": [-0.1], "version_start": 3, "version_end": 4}
+    )
+    assert row1.prompt_ids == [1, 2, 65]
+    assert row1.response_ids == [20]
+    assert row1.multi_modal_inputs is None
+    assert state.prompt_ids == [1, 2, 65, 20]
+
+    # Turn 2: append image (width=16 -> 2 pad tokens pre-expanded immediately).
+    def make_png(w):
+        buf = io.BytesIO()
+        Image.new("RGB", (w, 16), "red").save(buf, format="PNG")
+        return buf.getvalue()
+
+    img1 = make_png(16)
+    assert state.append_image(img1) == 2
+    state.append_text("B")
+    # Prompt already carries [101, 102, 102, 103] before calling generate().
+    assert state.prompt_ids == [1, 2, 65, 20, 101, 102, 102, 103, 66]
+    assert state.generate_kwargs() == {"image_data": [img1], "image_spans": [[5, 7]]}
+
+    row2 = state.record_turn(
+        {"output_ids": [21], "logprobs": [-0.2], "version_start": 4, "version_end": 5},
+        is_end=True,
+    )
+    expected_types = [0, 0, 0, 0, 0, 1, 1, 0, 0, 0]
+    assert row2.prompt_ids == [1, 2, 65, 20, 101, 102, 102, 103, 66]
+    assert row2.multi_modal_inputs["mm_token_type_ids"].tolist() == expected_types
+    assert row2.multi_modal_inputs["pixel_values"][0].dtype == torch.bfloat16
+
+    # Multi-turn pickle deduplicates shared per-image Tensor references (O(T) bytes).
+    import pickle
+
+    row2_extra = state.record_turn({"output_ids": [22]})
+    shared_px = row2.multi_modal_inputs["pixel_values"][0]
+    assert row2_extra.multi_modal_inputs["pixel_values"][0] is shared_px
+    assert len(pickle.dumps([row1.multi_modal_inputs, row2.multi_modal_inputs])) < 4096
+
+    # Reusing same image in a second trajectory hits cache with zero extra calls.
+    state2 = MultiModalTurnState(
+        processor, [1], pixel_dtype=torch.bfloat16, image_cache=cache
+    )
+    assert state2.append_image(img1) == 2 and _FakeImageProcessor.calls == 1
+    assert state2._image_pixels[0].data_ptr() == shared_px.data_ptr()
+
+    # Custom vision markers work cleanly without hardcoding Qwen-VL tokens.
+    custom_seen = []
+    custom_tok = SimpleNamespace(
+        unk_token_id=None,
+        convert_tokens_to_ids=lambda tokens: custom_seen.extend(tokens) or [7, 8, 9],
+    )
+    custom_proc = SimpleNamespace(
+        tokenizer=custom_tok, image_processor=_FakeImageProcessor()
+    )
+    custom_state = MultiModalTurnState(
+        custom_proc, [1], vision_markers=("<img_s>", "<img_p>", "<img_e>")
+    )
+    assert custom_state.append_image(make_png(32)) == 4
+    assert custom_seen == ["<img_s>", "<img_p>", "<img_e>"]
+    assert custom_state.prompt_ids == [1, 7, 8, 8, 8, 8, 9]
+    for marker_ids, unk_id in (
+        ([101, None, 103], None),
+        ([101, 101, 103], None),
+        ([101, 0, 103], 0),
+    ):
+        bad_tok = SimpleNamespace(
+            unk_token_id=unk_id, convert_tokens_to_ids=lambda _t, ids=marker_ids: ids
+        )
+        with pytest.raises(ValueError, match="vision markers"):
+            MultiModalTurnState(bad_tok, [1, 2])
+
+
+def test_create_multimodal_turn_state_prefers_actor_precision():
+    tokenizer = SimpleNamespace(
+        unk_token_id=None, convert_tokens_to_ids=lambda _t: [101, 102, 103]
+    )
+    worker = _make_worker()
+    worker.__dict__["processor"] = SimpleNamespace(tokenizer=tokenizer)
+
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"precision": "bf16"}},
+            "rollout": {"model": {"precision": "fp16"}},
+        }
+    )
+    state_actor = worker.create_multimodal_turn_state([1, 2])
+    assert state_actor.pixel_dtype == torch.bfloat16
+    assert state_actor.image_cache is worker._multimodal_image_cache
+
+    worker.cfg = OmegaConf.create({"rollout": {"model": {"precision": "fp16"}}})
+    assert worker.create_multimodal_turn_state([1, 2]).pixel_dtype == torch.float16
 
 
 def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
@@ -111,7 +290,7 @@ def _make_group_worker(worker_cls=AgentLoopWorker):
 
 async def _single_query_output(input_ids):
     """One finished single-turn trajectory for the base group method."""
-    return SimpleNamespace(
+    return AgentLoopOutput(
         prompt_ids=[1, 2],
         prompt_text="p",
         response_ids=[3],
@@ -604,8 +783,8 @@ def _single_turn_output(
     version_start: int | None,
     version_end: int | None,
     not_training: bool = False,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> AgentLoopOutput:
+    return AgentLoopOutput(
         prompt_ids=[1, 2],
         response_ids=[3],
         response_logprobs=[0.5],
@@ -638,6 +817,16 @@ class TestGetRolloutResultVersions:
         return worker.get_rollout_result(
             task_results, None, None, None, extra_fields_train={}
         )
+
+    def test_image_payloads_follow_retained_turns(self):
+        text, skipped, image = (_single_turn_output(1, 1) for _ in range(3))
+        skipped.extra_fields["not_training"] = True
+        image.multi_modal_inputs = {
+            "mm_token_type_ids": [0, 1],
+            "pixel_values": [1],
+        }
+        result = self._get_rollout_result([[text, skipped], [image]])
+        assert result.multi_modal_inputs == [None, image.multi_modal_inputs]
 
     def test_versions_written_and_aligned(self):
         result = self._get_rollout_result(
@@ -909,3 +1098,457 @@ class TestTaskNamePassthrough:
             assert seen == [(None, None), (None, None)]
 
         asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("training_backend", "mbridge", "resume_dir", "should_convert"),
+    [
+        ("megatron", True, None, False),
+        ("megatron", False, None, True),
+        ("megatron", False, "/ckpt", False),
+        ("fsdp", False, None, False),
+    ],
+)
+def test_agent_ppo_runner_skips_legacy_critic_convert_for_mbridge(
+    monkeypatch, training_backend, mbridge, resume_dir, should_convert
+):
+    import sys
+
+    from omegaconf import OmegaConf
+
+    from rlinf.runners.agent_ppo_runner import AgentPPORunner
+    from rlinf.runners.agent_runner import AgentRunner
+
+    converted = []
+    monkeypatch.setattr(AgentRunner, "init_rollout_workers", lambda self: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "rlinf.utils.ckpt_convertor.megatron_convertor.convert_hf_to_mg",
+        SimpleNamespace(
+            convert_hf_to_mg=lambda path, cfg: converted.append((path, cfg))
+        ),
+    )
+    runner = AgentPPORunner.__new__(AgentPPORunner)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {"resume_dir": resume_dir},
+            "critic": {
+                "training_backend": training_backend,
+                "megatron": {
+                    "use_hf_ckpt": True,
+                    "mbridge": mbridge,
+                    "ckpt_convertor": {"hf_model_path": "/hf/critic"},
+                },
+            },
+        }
+    )
+    runner.init_rollout_workers()
+    if should_convert:
+        assert len(converted) == 1
+        assert converted[0][0] == "/hf/critic"
+    else:
+        assert converted == []
+
+
+@pytest.mark.parametrize(
+    "terminal,success,reward", [(True, False, 0), (True, True, 1), (False, False, None)]
+)
+def test_rpent_episode_reward_and_slot_release(terminal, success, reward):
+    from rlinf.agents.rpent.launcher import RPentEpisodeError
+    from rlinf.agents.rpent.rpent_agent_loop import RPentAgentLoopWorker
+
+    agent = object.__new__(RPentAgentLoopWorker)
+    agent._env_slots = asyncio.Queue()
+    agent._env_slots.put_nowait(3)
+    agent._episode_launcher = SimpleNamespace(
+        run=AsyncMock(return_value={"terminal": terminal, "success": success})
+    )
+    agent._planner_options = lambda url: {"base_url": url}
+    agent.session_server_client = SimpleNamespace(
+        session_base_url=lambda group_id, session_id: (
+            f"http://session/{group_id}/{session_id}/v1"
+        )
+    )
+    task = {"suite": "libero_goal", "task": 0, "seed": 4}
+    query = agent.run_session_trajectory(
+        SimpleNamespace(group_id=1, session_id="s"), [], [json.dumps(task)]
+    )
+    if reward is None:
+        with pytest.raises(RPentEpisodeError):
+            asyncio.run(query)
+    else:
+        assert asyncio.run(query) == (None, {}, reward)
+    assert agent._env_slots.get_nowait() == 3
+    assert agent._episode_launcher.run.await_args.args[1:] == (
+        task,
+        {"base_url": "http://session/1/s/v1"},
+        3,
+    )
+
+
+def test_rpent_eval_runner_aggregates_suites_and_propagates_errors(tmp_path):
+    from unittest.mock import Mock
+
+    from omegaconf import OmegaConf
+
+    from rlinf.agents.rpent.eval_runner import RPentEvalRunner
+
+    runner = object.__new__(RPentEvalRunner)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {
+                "output_dir": str(tmp_path),
+                "experiment_name": "eval",
+                "max_epochs": 1,
+            }
+        }
+    )
+    runner.max_steps = 1
+    runner.global_steps = 0
+    runner.val_dataloader = ["b0", "b1"]
+    runner._put_batch = Mock()
+    runner._stop_rollouts = Mock()
+    runner.metric_logger = Mock()
+    runner.dataloader_channel = Mock()
+    runner.rollout = SimpleNamespace(
+        get_server_url=lambda: SimpleNamespace(wait=lambda: ["http://127.0.0.1:9000"])
+    )
+    runner.agent_loop = SimpleNamespace(
+        _workers=[0],
+        evaluate_batch=lambda *_: SimpleNamespace(
+            wait=lambda: [
+                [
+                    {"task": {"suite": "libero_goal"}, "success": True},
+                    {"task": {"suite": "libero_object"}, "success": False},
+                ]
+            ]
+        ),
+    )
+    runner.run()
+    runner._stop_rollouts.assert_called_once()
+    assert runner.global_steps == 1
+    runner._put_batch.assert_called_once()
+    runner.metric_logger.log.assert_called_once_with(
+        {
+            "eval/episodes": 2,
+            "eval/success_rate": 0.5,
+            "eval/libero_goal/success_rate": 1.0,
+            "eval/libero_object/success_rate": 0.0,
+        },
+        1,
+    )
+    runner.metric_logger.finish.assert_called_once()
+    saved = json.loads((tmp_path / "eval" / "eval_results.json").read_text())
+    assert saved["summary"]["success_rate"] == 0.5
+    assert saved["summary"]["suites"]["libero_goal"]["success_rate"] == 1.0
+
+    runner._stop_rollouts.reset_mock()
+    runner.metric_logger.finish.reset_mock()
+    runner.global_steps = 0
+    runner.agent_loop = SimpleNamespace(
+        _workers=[0],
+        evaluate_batch=lambda *_: SimpleNamespace(
+            wait=Mock(side_effect=RuntimeError("sim crashed"))
+        ),
+    )
+    with pytest.raises(RuntimeError, match="sim crashed"):
+        runner.run()
+    runner._stop_rollouts.assert_not_called()
+    runner.metric_logger.finish.assert_called_once()
+
+
+def test_rpent_evaluate_batch_unwraps_list_answers():
+    from rlinf.agents.rpent.rpent_agent_loop import RPentAgentLoopWorker
+
+    agent = object.__new__(RPentAgentLoopWorker)
+    agent._rank = 0
+    task = {"suite": "libero_goal", "task": 6, "seed": 15}
+    agent.run_episode = AsyncMock(
+        return_value=({"episode_id": "ep0", "task": task}, {"success": True})
+    )
+    req = SimpleNamespace(answers=[[json.dumps(task)]], n=1)
+    ch = _QueueChannel()
+    ch.put(req)
+    results = asyncio.run(agent.evaluate_batch(ch, ["http://127.0.0.1:9000"]))
+    assert results == [{"episode_id": "ep0", "task": task, "success": True}]
+    agent.run_episode.assert_awaited_once_with(
+        json.dumps(task), "http://127.0.0.1:9000/v1"
+    )
+
+
+def test_rpent_episode_launcher_subprocess_lifecycle_and_egl(tmp_path, monkeypatch):
+    import sys
+
+    from rlinf.agents.rpent.launcher import RPentEpisodeError, RPentEpisodeLauncher
+    from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
+
+    cfg = OmegaConf.create(
+        {
+            "rollout": {"model": {"model_path": "/models/qwen35"}},
+            "agentloop": {"prompt": "simple"},
+            "tools": {
+                "rpent": {
+                    "python": sys.executable,
+                    "sam3_endpoint": "http://127.0.0.1:8101",
+                    "libero_type": "pro",
+                    "max_episode_steps": 100,
+                    "output_dir": str(tmp_path / "episodes"),
+                    "keep_episodes": "failures",
+                    "process_timeout_s": 5.0,
+                    "libero_config_path": "/tmp/libero_cfg",
+                    "max_env_initializations_per_worker": 1,
+                }
+            },
+        }
+    )
+    launcher = RPentEpisodeLauncher(cfg)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(NvidiaGPUManager, "get_egl_device_id", lambda gpu: None)
+    with pytest.raises(ValueError, match="No EGL device"):
+        launcher.environment(3)
+
+    monkeypatch.setattr(
+        NvidiaGPUManager, "get_egl_device_id", lambda gpu: 7 if gpu == 3 else 0
+    )
+    env = launcher.environment(3)
+    assert "CUDA_VISIBLE_DEVICES" not in env
+    assert env["MUJOCO_EGL_DEVICE_ID"] == "7"
+    assert env["EGL_DEVICE_ID"] == "7"
+    assert env["LIBERO_CONFIG_PATH"] == "/tmp/libero_cfg"
+
+    cmd = launcher.command(tmp_path / "ep", 3)
+    assert cmd[cmd.index("--cuda-device") + 1] == "3"
+
+    def _run_script(ep_id, code, timeout_s=5.0):
+        launcher.cfg.tools.rpent.process_timeout_s = timeout_s
+        monkeypatch.setattr(
+            launcher,
+            "command",
+            lambda output, gpu: [sys.executable, "-c", code, str(output)],
+        )
+        return asyncio.run(launcher.run(ep_id, {"suite": "s"}, {}, 3))
+
+    # Exit 0 + success=True -> directory pruned under keep_episodes='failures' + permit released.
+    ok = _run_script(
+        "ep-ok",
+        "import json, pathlib, sys; d=pathlib.Path(sys.argv[1]); "
+        "(d/'states.json').write_text('{}'); "
+        "(d/'outcome.json').write_text(json.dumps({'terminal': True, 'success': True}))",
+    )
+    assert ok == {"terminal": True, "success": True}
+    assert not (tmp_path / "episodes" / "ep-ok").exists()
+    assert launcher._env_initializations._value == 1
+
+    # Exit 75 -> env_setup error + permit released.
+    with pytest.raises(RPentEpisodeError, match=r"\[env_setup\]") as exc_setup:
+        _run_script("ep-75", "import sys; sys.exit(75)")
+    assert exc_setup.value.kind == "env_setup"
+    assert launcher._env_initializations._value == 1
+
+    # Timeout -> process error + child terminated + permit released.
+    with pytest.raises(RPentEpisodeError, match=r"\[process\]") as exc_to:
+        _run_script("ep-to", "import time; time.sleep(10)", timeout_s=0.1)
+    assert exc_to.value.kind == "process"
+    assert launcher._env_initializations._value == 1
+
+    # Immediate exit returning without yielding must still release startup permit in Python 3.12.
+    class _FastExitProcess:
+        returncode = 75
+
+        async def wait(self):
+            return 75
+
+    async def _fast_exec(*args, **kwargs):
+        return _FastExitProcess()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(asyncio, "create_subprocess_exec", _fast_exec)
+        with pytest.raises(RPentEpisodeError, match=r"\[env_setup\]"):
+            asyncio.run(launcher.run("ep-fast-75", {"suite": "s"}, {}, 3))
+    assert launcher._env_initializations._value == 1
+
+
+def test_rpent_worker_options_cancel_and_runner_channels():
+    import subprocess
+    import sys
+
+    from rlinf.agents.rpent.rpent_agent_loop import RPentAgentLoopWorker
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    # AsyncAgentRunner must import cleanly without Megatron, SGLang, or vLLM.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "for m in ('megatron', 'megatron.core', 'sglang', 'vllm'):\n"
+                "    sys.modules[m] = None\n"
+                "from rlinf.runners.async_agent_runner import AsyncAgentRunner\n"
+                "assert AsyncAgentRunner.__name__ == 'AsyncAgentRunner'\n"
+            ),
+        ],
+        check=True,
+        timeout=60,
+    )
+
+    agent = object.__new__(RPentAgentLoopWorker)
+    agent.is_eval = False
+    agent.cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "model": {
+                    "model_path": "/runs/step_150/actor/hf_checkpoint",
+                    "model_type": "qwen3_5",
+                }
+            },
+            "algorithm": {
+                "sampling_params": {
+                    "max_new_tokens": 512,
+                    "temperature": 1.0,
+                    "top_k": -1,
+                }
+            },
+            "agentloop": {
+                "max_turns": 25,
+                "model_request_timeout_s": 180,
+                "episode_timeout_s": 900,
+                "history_compaction": {"max_messages": 32},
+                "prompt": "simple",
+                "chat_template_kwargs": {"enable_thinking": True},
+            },
+        }
+    )
+    opts = agent._planner_options("http://session/1/s/v1")
+    assert opts["model_name"] == "policy"
+    assert opts["sampling_params"] == {"temperature": 1.0, "top_k": -1}
+    assert agent.get_session_policy() == {
+        "ignore_sampling_params": True,
+        "tool_choice_override": "auto",
+    }
+
+    agent.is_eval = True
+    assert agent._planner_options("http://rollout/v1")["model_name"] == "qwen3_5"
+
+    aborted = []
+    agent.session_server_client = SimpleNamespace(
+        abort=AsyncMock(side_effect=lambda gid, reason: aborted.append((gid, reason)))
+    )
+
+    async def cancel_scenario():
+        async def sleeper():
+            await asyncio.sleep(60)
+
+        t = asyncio.create_task(sleeper())
+        agent._running_groups = {2: t}
+        await agent.cancel_groups([2, 3])
+        assert t.cancelled()
+        assert aborted == [(2, "cohort_full"), (3, "cohort_full")]
+
+    asyncio.run(cancel_scenario())
+
+    # Verify MultiAgentLoopWorker sibling cancellation and default session policy.
+    multi = object.__new__(MultiAgentLoopWorker)
+    multi.session_server_client = agent.session_server_client
+    multi.cfg = OmegaConf.create({"session_server": {"verify_assembly": False}})
+    multi._running_groups = {}
+    assert multi.get_session_policy() is None
+    aborted.clear()
+    cancelled = []
+
+    async def query_fn(input_ids, answer, gid, traj_idx, task_name, group_size):
+        if traj_idx == 0:
+            raise RuntimeError("boom")
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(traj_idx)
+            raise
+
+    multi._run_session_query = query_fn
+    with pytest.raises(RuntimeError, match="boom"):
+        asyncio.run(multi._run_session_server_group([1], "a", 2, 7, "rpent"))
+    assert cancelled == [1]
+
+    # Verify AsyncAgentRunner routes run_inference -> run_training over self.inference_channel.
+    runner = object.__new__(AsyncAgentRunner)
+    runner.recompute_logprobs = True
+    runner.compute_ref_logprobs = False
+    runner.rollout_channel = "ROLLOUT_CH"
+    runner.inference_channel = "LOCAL_INFER_CH"
+    runner.global_steps = 4
+    calls = []
+    runner.actor = SimpleNamespace(
+        run_inference=lambda **kw: (
+            calls.append(("inf", kw)) or SimpleNamespace(consume_duration=lambda: 0.1)
+        ),
+        run_training=lambda **kw: (
+            calls.append(("train", kw)) or SimpleNamespace(consume_duration=lambda: 0.2)
+        ),
+    )
+    runner._wait_actor = lambda h, wh: [({"loss": 0.1}, [{"actor/loss": 0.1}])]
+    runner._run_actor_step(["PAYLOAD_CH"], [])
+    assert calls[0] == (
+        "inf",
+        {
+            "input_channel": "ROLLOUT_CH",
+            "output_channel": "LOCAL_INFER_CH",
+            "compute_ref_logprobs": False,
+            "payload_channels": ["PAYLOAD_CH"],
+        },
+    )
+    assert calls[1] == (
+        "train",
+        {
+            "input_channel": "LOCAL_INFER_CH",
+            "version": 4,
+            "payload_channels": ["PAYLOAD_CH"],
+        },
+    )
+
+
+def test_async_agent_runner_prepare_update_cancels_remaining_and_writes_sampling(
+    tmp_path,
+):
+    from unittest.mock import Mock
+
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    runner = object.__new__(AsyncAgentRunner)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {
+                "synchronous": True,
+                "output_dir": str(tmp_path),
+                "experiment_name": "sync-exp",
+            }
+        }
+    )
+    runner.global_steps = 0
+    cohort = {"version": 0, "selected": [0, 1], "remaining": [2]}
+    runner._wait_actor = Mock(side_effect=[[cohort], [[]]])
+    runner.agent_loop = SimpleNamespace(
+        cancel_groups=Mock(return_value=SimpleNamespace(wait=Mock()))
+    )
+    runner.rollout_buffer = SimpleNamespace(
+        admit_cohort=Mock(return_value="admit-handle")
+    )
+    runner._prepare_update("release-handle", [])
+    runner.agent_loop.cancel_groups.assert_called_once_with([2])
+    runner.rollout_buffer.admit_cohort.assert_called_once_with(cohort)
+    written = json.loads(
+        (tmp_path / "sync-exp" / "sampling" / "step-0.json").read_text()
+    )
+    assert written["late_completions"] == []
+
+    # Asynchronous runs skip cohort preparation without touching the actor wait loop.
+    runner.cfg.runner.synchronous = False
+    runner._wait_actor = Mock(side_effect=AssertionError("should not wait in async"))
+    runner._prepare_update("release-handle", [])
+
+    # Base RolloutBufferWorker rejects cohort admission explicitly.
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
+
+    base_buf = object.__new__(RolloutBufferWorker)
+    with pytest.raises(NotImplementedError, match="synchronous cohort admission"):
+        asyncio.run(base_buf.admit_cohort(cohort))

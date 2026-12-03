@@ -103,6 +103,7 @@ rollout
       decode_log_interval: 500000
       use_torch_compile: False
       torch_compile_max_bs: 128
+      align_multimodal_inputs: False
 
     vllm:
       attention_backend: FLASH_ATTN  # [FLASH_ATTN, XFORMERS]
@@ -164,6 +165,8 @@ rollout
      - 在 SGLang 内启用 ``torch.compile``。
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
+   * - ``rollout.sglang.align_multimodal_inputs``
+     - 对齐 SGLang rollout 与 Megatron-Bridge 训练间的图像输入和 token；详见 :ref:`passing-image-inputs`。
 
 **vLLM 后端（``rollout.vllm``）：**
 

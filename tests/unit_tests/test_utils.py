@@ -2507,8 +2507,13 @@ class TestMegatronModelConfig:
         "checkpoint_type,mbridge,mtp_options,error",
         [
             ("qwen3_5", True, {}, None),
-            ("qwen3_5", True, {"load_mtp": False}, None),
-            ("qwen3_5", True, {"load_mtp": True, "mtp_loss_scaling_factor": 0.2}, None),
+            (
+                "qwen3_5",
+                True,
+                {"load_mtp": False, "mtp_loss_scaling_factor": 0.2},
+                None,
+            ),
+            ("qwen3_5", True, {"load_mtp": True}, "Dedicated critic models.*load_mtp"),
             ("qwen3_5", False, {}, "mbridge=True"),
             ("qwen3_5", True, {"load_mtp": "false"}, "load_mtp"),
             (
@@ -2688,6 +2693,68 @@ class TestMegatronModelConfig:
         with pytest.raises(AssertionError, match="model_type must match"):
             validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    @pytest.mark.placement
+    def test_megatron_reasoning_auto_resolves_rollout_actor_critic_model_type(
+        self, tmp_path
+    ):
+        from pathlib import Path
+
+        from hydra import compose, initialize_config_dir
+        from omegaconf import open_dict
+        from transformers import Qwen3_5Config
+
+        from rlinf.config import validate_cfg
+
+        ckpt_dir = tmp_path / "Qwen3.8-27B"
+        hf = Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
+        hf.text_config.vocab_size = 1024
+        hf.save_pretrained(ckpt_dir)
+
+        cfg_dir = Path(__file__).resolve().parents[2] / "examples/agent/qwen35/config"
+        with initialize_config_dir(version_base=None, config_dir=str(cfg_dir)):
+            cfg = compose(
+                config_name="image_alignment",
+                overrides=[f"rollout.model.model_path={ckpt_dir}"],
+            )
+            omitted_cfg = compose(
+                config_name="image_alignment",
+                overrides=[f"rollout.model.model_path={ckpt_dir}"],
+            )
+            bad_cfg = compose(
+                config_name="image_alignment",
+                overrides=[
+                    f"rollout.model.model_path={ckpt_dir}",
+                    "rollout.model.model_type=qwen3_8",
+                ],
+            )
+
+        assert cfg.rollout.model.model_type is None
+        assert cfg.actor.model.model_type is None
+        assert cfg.critic.model.model_type is None
+
+        validated = validate_cfg(cfg)
+        assert (
+            validated.rollout.model.model_type
+            == validated.actor.model.model_type
+            == validated.critic.model.model_type
+            == "qwen3_5"
+        )
+
+        with open_dict(omitted_cfg):
+            del omitted_cfg.rollout.model["model_type"]
+            del omitted_cfg.actor.model["model_type"]
+            del omitted_cfg.critic.model["model_type"]
+        validated_omitted = validate_cfg(omitted_cfg)
+        assert (
+            validated_omitted.rollout.model.model_type
+            == validated_omitted.actor.model.model_type
+            == validated_omitted.critic.model.model_type
+            == "qwen3_5"
+        )
+
+        with pytest.raises(AssertionError, match="omit model_type to auto-detect"):
+            validate_cfg(bad_cfg)
+
     @pytest.mark.parametrize(
         "load_mtp,scale,valid",
         [
@@ -2733,3 +2800,386 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+    def test_build_transformer_config_converts_string_attention_backend(
+        self, monkeypatch
+    ):
+        from megatron.core.model_parallel_config import ModelParallelConfig
+        from megatron.core.transformer.enums import AttnBackend
+        from omegaconf import OmegaConf
+
+        import rlinf.config as cfg_mod
+
+        monkeypatch.setattr(
+            cfg_mod, "_build_model_parallel_config", lambda cfg: ModelParallelConfig()
+        )
+
+        def make_cfg(backend):
+            return OmegaConf.create(
+                {
+                    "num_layers": 2,
+                    "hidden_size": 16,
+                    "num_attention_heads": 2,
+                    "ffn_hidden_size": 32,
+                    "activation": "swiglu",
+                    "attention_backend": backend,
+                }
+            )
+
+        tf_cfg = cfg_mod.build_transformer_config(make_cfg("flash"))
+        assert tf_cfg.attention_backend is AttnBackend.flash
+        with pytest.raises(ValueError, match="Unknown Megatron attention backend"):
+            cfg_mod.build_transformer_config(make_cfg("not_a_backend"))
+
+
+def test_materialize_multimodal_inputs_and_dense_token_inputs():
+    from rlinf.utils.multimodal import (
+        build_mm_token_type_ids,
+        dense_token_inputs,
+        materialize_multimodal_inputs,
+    )
+
+    img_a = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    img_b = torch.arange(8, 16, dtype=torch.float32).reshape(4, 2)
+    grid = torch.tensor([[1, 2, 2]])
+    mm_a = {
+        "pixel_values": img_a,
+        "image_grid_thw": grid,
+        "mm_token_type_ids": torch.tensor([0, 1, 0], dtype=torch.uint8),
+    }
+    mm_ab = {
+        "pixel_values": [img_a, img_b],
+        "image_grid_thw": torch.cat([grid, grid]),
+        "mm_token_type_ids": torch.tensor([0, 1, 0, 1], dtype=torch.uint8),
+    }
+
+    for rows, mm_rows, exp_px, exp_types in [
+        (
+            [torch.tensor([1, 2]), torch.tensor([10, 11, 12, 13])],
+            [None, mm_a],
+            img_a,
+            [[0, 0, 0, 0], [0, 1, 0, 0]],
+        ),
+        (
+            [torch.tensor([20, 21, 22, 23]), torch.tensor([5, 6])],
+            [mm_ab, None],
+            torch.cat([img_a, img_b]),
+            [[0, 1, 0, 1], [0, 0, 0, 0]],
+        ),
+        ([torch.tensor([7, 8, 9])], [None], None, [[0, 0, 0]]),
+    ]:
+        dense = dense_token_inputs({"input_ids": rows, "multi_modal_inputs": mm_rows})
+        res = materialize_multimodal_inputs(
+            dense["multi_modal_inputs"],
+            "cpu",
+            input_ids=dense["input_ids"],
+            attention_mask=dense["attention_mask"],
+            aligned_mode=True,
+        )
+        assert res["mm_token_type_ids"].tolist() == exp_types
+        if exp_px is None:
+            assert "pixel_values" not in res
+        else:
+            assert torch.equal(res["pixel_values"], exp_px)
+
+    with pytest.raises(ValueError, match="requires both input_ids and attention_mask"):
+        materialize_multimodal_inputs([], "cpu", aligned_mode=True)
+    with pytest.raises(ValueError, match="align_multimodal_inputs=True"):
+        materialize_multimodal_inputs([mm_a], "cpu", aligned_mode=False)
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        materialize_multimodal_inputs(
+            [{"pixel_values": torch.ones(1), "image_grid_thw": torch.ones(1, 3)}],
+            "cpu",
+            input_ids=torch.tensor([[1, 2]]),
+            attention_mask=torch.ones(1, 2),
+            aligned_mode=True,
+        )
+    with pytest.raises(ValueError, match="must be 1D"):
+        materialize_multimodal_inputs(
+            [
+                {
+                    "pixel_values": img_a,
+                    "image_grid_thw": grid,
+                    "mm_token_type_ids": torch.zeros((1, 2), dtype=torch.uint8),
+                }
+            ],
+            "cpu",
+            input_ids=torch.tensor([[1, 2]]),
+            attention_mask=torch.ones(1, 2),
+            aligned_mode=True,
+        )
+    with pytest.raises(ValueError, match="strictly inside sequence length"):
+        build_mm_token_type_ids(4, [[0, 2]])
+
+
+def test_validate_multimodal_learner_cfg():
+    from rlinf.config import (
+        rollout_aligns_multimodal_inputs,
+        validate_multimodal_learner_cfg,
+        validate_rollout_cfg,
+    )
+
+    assert rollout_aligns_multimodal_inputs(OmegaConf.create({})) is False
+    base = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {"actor,critic,rollout": "0-1"}},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "session_server": {"enable": False},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"align_multimodal_inputs": True},
+            },
+            "actor": {
+                "training_backend": "megatron",
+                "model": {
+                    "pipeline_model_parallel_size": 2,
+                    "context_parallel_size": 2,
+                },
+                "megatron": {"mbridge": True},
+            },
+            "critic": {"use_critic_model": False, "training_backend": "fsdp"},
+        }
+    )
+    critic_ok = {
+        "critic.use_critic_model": True,
+        "critic.training_backend": "megatron",
+        "critic.model.pipeline_model_parallel_size": 2,
+        "critic.megatron.mbridge": True,
+    }
+    for updates, error in [
+        ({"rollout.sglang.align_multimodal_inputs": False}, None),
+        (critic_ok, None),
+        (
+            {"runner.task_type": "embodied", "actor.training_backend": "fsdp"},
+            "requires actor to use Megatron",
+        ),
+        ({"actor.megatron.mbridge": False}, "megatron.mbridge=True"),
+        (
+            {"agentloop.is_dynamic_rollout_batch": False},
+            "is_dynamic_rollout_batch=True",
+        ),
+        ({"session_server.enable": True}, "session_server.enable=True"),
+        (
+            {
+                "rollout.router.type": None,
+                "session_server.enable": True,
+                "session_server.verify_assembly": True,
+            },
+            "session_server.enable=True",
+        ),
+        ({"critic.use_critic_model": True}, "requires critic to use Megatron"),
+        (
+            {
+                "cluster.component_placement": {
+                    "actor,rollout": "0-1",
+                    "inference": "2-3",
+                }
+            },
+            "dedicated inference placement",
+        ),
+    ]:
+        cfg = base.copy()
+        for key, val in updates.items():
+            OmegaConf.update(cfg, key, val, force_add=True)
+        if error:
+            with pytest.raises(ValueError, match=error):
+                validate_multimodal_learner_cfg(cfg)
+        else:
+            validate_multimodal_learner_cfg(cfg)
+
+    rollout_cfg = OmegaConf.create(
+        {
+            "rollout_backend": "sglang",
+            "return_logprobs": False,
+            "model": {"model_type": "qwen3_5", "model_path": "/m"},
+            "sglang": {"serving_mode": "worker_http", "align_multimodal_inputs": True},
+        }
+    )
+    with pytest.raises(ValueError, match="default SGLang rollout worker"):
+        validate_rollout_cfg(
+            rollout_cfg, OmegaConf.create({"recompute_logprobs": False})
+        )
+
+
+def test_http_client_generate_body_encodes_bytes_and_nested_lists():
+    import base64
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    raw_a, raw_b = b"\x89PNG-a", bytearray(b"\xff\xd8-b")
+    body = InferenceHTTPClient._generate_body(
+        prompt=None,
+        input_ids=[1, 2],
+        sampling_params={"temperature": 0},
+        return_logprob=True,
+        image_data=(raw_a, (raw_b, "already-encoded")),
+    )
+    assert body["image_data"] == [
+        base64.b64encode(raw_a).decode("ascii"),
+        [base64.b64encode(raw_b).decode("ascii"), "already-encoded"],
+    ]
+
+
+def test_validate_multimodal_allows_routerless_unverified_session_server():
+    from rlinf.config import validate_multimodal_learner_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "session_server": {"enable": True, "verify_assembly": False},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "router": {"type": None},
+                "sglang": {"align_multimodal_inputs": True},
+            },
+            "actor": {
+                "training_backend": "megatron",
+                "model": {
+                    "pipeline_model_parallel_size": 1,
+                    "context_parallel_size": 1,
+                },
+                "megatron": {"mbridge": True},
+            },
+        }
+    )
+    validate_multimodal_learner_cfg(cfg)
+
+    with_router = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    with_router.rollout.router.type = "round_robin"
+    with pytest.raises(ValueError, match="rollout.router.type=None"):
+        validate_multimodal_learner_cfg(with_router)
+
+    verified = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    verified.session_server.verify_assembly = True
+    with pytest.raises(ValueError, match="verify_assembly=False"):
+        validate_multimodal_learner_cfg(verified)
+
+
+def test_rpent_real_yaml_configs_pass_and_reject_invalid_settings(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.agents.rpent.config_validation as rpent_val
+    import rlinf.config as rlinf_cfg
+    from rlinf.utils.placement import PlacementMode
+
+    monkeypatch.setenv("RPENT_PYTHON", "/tmp/rpent/python")
+    monkeypatch.setenv("RPENT_MODEL", "/tmp/qwen35")
+    monkeypatch.setenv("LIBERO_CONFIG_PATH", "/tmp/libero_cfg")
+    monkeypatch.setenv("RPENT_TRAIN_DATA", "/tmp/train.jsonl")
+    monkeypatch.setenv("RPENT_EVAL_DATA", "/tmp/eval.jsonl")
+
+    fake_placement = SimpleNamespace(
+        is_disaggregated=True,
+        placement_mode=PlacementMode.DISAGGREGATED,
+        rollout_num_model_instances=1,
+        rollout_nnodes_per_model_instance=1,
+        actor_dp_size=2,
+    )
+    for mod in (rlinf_cfg, rpent_val):
+        monkeypatch.setattr(mod, "Cluster", lambda *args, **kwargs: object())
+        monkeypatch.setattr(
+            mod,
+            "ModelParallelComponentPlacement",
+            lambda *args, **kwargs: fake_placement,
+        )
+
+    config_dir = os.path.abspath("examples/agent/rpent/config")
+    with initialize_config_dir(version_base="1.1", config_dir=config_dir):
+        sync_cfg = compose(config_name="train_qwen3.5_4b_grpo")
+        async_cfg = compose(config_name="train_qwen3.5_4b_async")
+        eval_cfg = compose(config_name="eval_qwen3.5_4b")
+
+    rpent_val.validate_rpent_cfg(sync_cfg)
+    rlinf_cfg.validate_session_server_cfg(sync_cfg)
+    assert sync_cfg.rollout.router.type is None
+    assert sync_cfg.rollout.sglang.align_multimodal_inputs is True
+    assert sync_cfg.session_server.minimum_output_tokens == 256
+    assert sync_cfg.session_server.fold_continuous_turns is True
+    rpent_val.validate_rpent_cfg(async_cfg)
+    rlinf_cfg.validate_session_server_cfg(async_cfg)
+    assert eval_cfg.rollout.sglang.reasoning_parser == "qwen3"
+    rpent_val.validate_rpent_eval_cfg(eval_cfg)
+
+    # Generic black-box agents can enable session_server with agent-reported rewards.
+    generic_ss = OmegaConf.create(
+        {
+            "runner": {"async_mode": True},
+            "reward": {"use_reward_model": False, "reward_type": None},
+            "actor": {"training_backend": "megatron"},
+            "rollout": {
+                "sglang": {"backend_type": "server"},
+                "router": {"type": None},
+            },
+            "session_server": {"enable": True, "fold_continuous_turns": True},
+        }
+    )
+    validated_generic = rlinf_cfg.validate_session_server_cfg(generic_ss)
+    assert validated_generic.session_server.fold_continuous_turns is True
+    assert validated_generic.session_server.minimum_output_tokens == 0
+
+    bad_generic_rm = OmegaConf.create(OmegaConf.to_container(generic_ss, resolve=True))
+    bad_generic_rm.reward.use_reward_model = True
+    with pytest.raises(ValueError, match="use_reward_model=False"):
+        rlinf_cfg.validate_session_server_cfg(bad_generic_rm)
+
+    bad_generic_reward = OmegaConf.create(
+        OmegaConf.to_container(generic_ss, resolve=True)
+    )
+    bad_generic_reward.reward.reward_type = "math"
+    with pytest.raises(ValueError, match="searchr1"):
+        rlinf_cfg.validate_session_server_cfg(bad_generic_reward)
+
+    bad_searchr1_sync = OmegaConf.create(
+        {
+            "runner": {
+                "task_type": "reasoning",
+                "synchronous": True,
+                "async_mode": False,
+            },
+            "reward": {"reward_type": "searchr1"},
+            "algorithm": {"adv_type": "grpo_dynamic"},
+            "agentloop": {"is_dynamic_rollout_batch": False},
+            "session_server": {"enable": True},
+        }
+    )
+    with pytest.raises(ValueError, match="runner.async_mode=True"):
+        rlinf_cfg.validate_searchr1_cfg(bad_searchr1_sync)
+
+    bad_sync = OmegaConf.create(OmegaConf.to_container(sync_cfg, resolve=True))
+    bad_sync.data.sampling_batch_size = 2
+    with pytest.raises(
+        ValueError, match="sampling_batch_size >= data.rollout_batch_size"
+    ):
+        rpent_val.validate_rpent_cfg(bad_sync)
+
+    bad_model = OmegaConf.create(OmegaConf.to_container(sync_cfg, resolve=True))
+    bad_model.rollout.model.model_type = "qwen3"
+    with pytest.raises(ValueError, match="model_type='qwen3_5'"):
+        rpent_val.validate_rpent_cfg(bad_model)
+
+    bad_async = OmegaConf.create(OmegaConf.to_container(async_cfg, resolve=True))
+    bad_async.algorithm.recompute_logprobs = True
+    with pytest.raises(ValueError, match="recompute_logprobs=False"):
+        rpent_val.validate_rpent_cfg(bad_async)
+
+    bad_dp = OmegaConf.create(OmegaConf.to_container(sync_cfg, resolve=True))
+    bad_dp.data.rollout_batch_size = 3
+    with pytest.raises(ValueError, match="divisible by the actor data-parallel size"):
+        rpent_val.validate_rpent_cfg(bad_dp)
+
+    bad_tok = OmegaConf.create(OmegaConf.to_container(sync_cfg, resolve=True))
+    bad_tok.agentloop.agentic_tokenizer = "qwen"
+    with pytest.raises(ValueError, match="agentic_tokenizer='qwen3_5'"):
+        rpent_val.validate_rpent_cfg(bad_tok)
+
+    bad_eval = OmegaConf.create(OmegaConf.to_container(eval_cfg, resolve=True))
+    bad_eval.rollout.sglang.tool_call_parser = "qwen25"
+    with pytest.raises(ValueError, match="tool_call_parser='qwen3_coder'"):
+        rpent_val.validate_rpent_eval_cfg(bad_eval)
+
+    bad_eval_reasoning = OmegaConf.create(
+        OmegaConf.to_container(eval_cfg, resolve=True)
+    )
+    bad_eval_reasoning.rollout.sglang.reasoning_parser = None
+    with pytest.raises(ValueError, match="reasoning_parser='qwen3'"):
+        rpent_val.validate_rpent_eval_cfg(bad_eval_reasoning)

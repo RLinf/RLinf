@@ -325,7 +325,30 @@ def _inherit_rollout_model_path(
                 rollout_model.model_path = actor_model_path
 
 
-def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
+def align_multimodal_inputs_enabled(cfg: DictConfig | dict | None) -> bool:
+    """Read the opt-in flag for aligned multi-turn multimodal rollout/training."""
+    if cfg is None:
+        return False
+    key = "align_multimodal_inputs"
+    enabled = cfg.get(key, False)
+    if type(enabled) is not bool:
+        raise ValueError(f"rollout.sglang.{key} must be a boolean, got {enabled!r}.")
+    return enabled
+
+
+def rollout_aligns_multimodal_inputs(cfg: DictConfig | dict | None) -> bool:
+    """Whether the rollout config enables aligned multi-turn multimodal inputs."""
+    if cfg is None:
+        return False
+    rollout = cfg.get("rollout")
+    if rollout is None:
+        return False
+    if rollout.get("rollout_backend", "sglang") != "sglang":
+        return False
+    return align_multimodal_inputs_enabled(rollout.get("sglang"))
+
+
+def _validate_megatron_mtp_cfg(cfg: DictConfig, role: str = "actor") -> None:
     if cfg.model.get("model_type") != SupportedModel.QWEN3_5.value:
         return
     with open_dict(cfg.model):
@@ -333,7 +356,10 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
         cfg.model.setdefault("mtp_loss_scaling_factor", 0.1)
     load_mtp = cfg.model.load_mtp
     assert isinstance(load_mtp, bool), (
-        f"actor.model.load_mtp must be a boolean, got {load_mtp!r}."
+        f"{role}.model.load_mtp must be a boolean, got {load_mtp!r}."
+    )
+    assert not (role == "critic" and load_mtp), (
+        "Dedicated critic models do not support critic.model.load_mtp=True."
     )
     scale = cfg.model.mtp_loss_scaling_factor
     assert (
@@ -369,6 +395,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        if align_multimodal_inputs_enabled(cfg) and serving_mode is not None:
+            raise ValueError(
+                "Aligned multimodal rollouts require the default SGLang rollout worker, "
+                f"got rollout.sglang.serving_mode={serving_mode!r}."
+            )
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -512,8 +543,8 @@ def _resolve_megatron_model_type(model_cfg: DictConfig, hf_config) -> None:
                 model_cfg.model_type = SupportedModel.QWEN3_5.value
         else:
             assert model_type == SupportedModel.QWEN3_5.value, (
-                f"Qwen3_5ForConditionalGeneration requires model_type='qwen3_5', "
-                f"got {model_type!r}."
+                "Qwen3_5ForConditionalGeneration requires model_type='qwen3_5' "
+                f"(or omit model_type to auto-detect), got {model_type!r}."
             )
     elif model_type == SupportedModel.QWEN3_5.value:
         raise ValueError(
@@ -798,10 +829,10 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
-def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
+def validate_megatron_cfg(cfg: DictConfig, role: str = "actor") -> DictConfig:
     OmegaConf.set_struct(cfg, True)
 
-    _validate_megatron_mtp_cfg(cfg)
+    _validate_megatron_mtp_cfg(cfg, role=role)
     with open_dict(cfg):
         if cfg.model.get("model_type") == SupportedModel.QWEN3_5.value:
             assert cfg.megatron.get("mbridge", False), (
@@ -2485,6 +2516,13 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
     if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
         return cfg
 
+    if OmegaConf.select(
+        cfg, "session_server.enable", default=False
+    ) and not cfg.runner.get("async_mode", False):
+        raise ValueError(
+            "SearchR1 with session_server.enable=True requires runner.async_mode=True."
+        )
+
     with open_dict(cfg.agentloop):
         cfg.agentloop.setdefault("truncate_response", True)
     if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
@@ -2837,6 +2875,20 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        session_cfg.fold_continuous_turns = bool(
+            session_cfg.get("fold_continuous_turns", False)
+        )
+        min_output_tokens = session_cfg.get("minimum_output_tokens", 0)
+        if (
+            isinstance(min_output_tokens, bool)
+            or not isinstance(min_output_tokens, int)
+            or min_output_tokens < 0
+        ):
+            raise ValueError(
+                "session_server.minimum_output_tokens must be a non-negative "
+                f"integer, found {min_output_tokens!r}."
+            )
+        session_cfg.minimum_output_tokens = int(min_output_tokens)
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -2855,16 +2907,29 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
     reward_type = (
         reward_cfg.get("reward_type", None) if reward_cfg is not None else None
     )
-    if reward_type != "searchr1":
+    use_reward_model = (
+        bool(reward_cfg.get("use_reward_model", False))
+        if reward_cfg is not None
+        else False
+    )
+    if use_reward_model or reward_type not in (None, "searchr1"):
         raise ValueError(
-            f"session_server.enable requires reward.reward_type 'searchr1', "
-            f"found {reward_type!r}."
+            "session_server.enable requires reward.reward_type 'searchr1' or "
+            "None (agent-reported session rewards) with "
+            "reward.use_reward_model=False, found "
+            f"reward_type={reward_type!r}, use_reward_model={use_reward_model!r}."
         )
-    if not cfg.runner.get("async_mode", False):
+    async_mode = bool(cfg.runner.get("async_mode", False))
+    synchronous = bool(cfg.runner.get("synchronous", False))
+    if not (async_mode or synchronous) or (async_mode and synchronous):
         raise ValueError(
-            "session_server.enable requires runner.async_mode: only the "
-            "async runner drives the session servers (the synchronous and "
-            "eval runners keep the generate channels)."
+            "session_server.enable requires exactly one of runner.async_mode=True "
+            "or runner.synchronous=True on AsyncAgentRunner."
+        )
+    if OmegaConf.select(cfg, "critic.use_critic_model", default=False):
+        raise ValueError(
+            "session_server.enable requires critic.use_critic_model=False "
+            "(AsyncAgentRunner runs without a critic model)."
         )
     if cfg.actor.training_backend != "megatron":
         raise ValueError(
@@ -2895,7 +2960,8 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout.get("router", None) is None:
             cfg.rollout.router = {}
         router_cfg = cfg.rollout.router
-        router_cfg.type = router_cfg.get("type", "sglang")
+        if "type" not in router_cfg:
+            router_cfg.type = "sglang"
         router_cfg.policy = router_cfg.get("policy", "manual")
         router_cfg.assignment_mode = router_cfg.get("assignment_mode", "min_load")
         router_cfg.disable_retries = bool(router_cfg.get("disable_retries", True))
@@ -2914,13 +2980,53 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         )
         router_cfg.log_level = router_cfg.get("log_level", "warn")
 
-    if cfg.rollout.router.type != "sglang":
+    if cfg.rollout.router.type not in (None, "sglang"):
         raise ValueError(
-            f"session_server.enable requires rollout.router.type 'sglang': "
-            f"the session servers forward generates through a router so a "
-            f"group's requests stay on one engine; found "
-            f"{cfg.rollout.router.type!r}."
+            f"session_server.enable requires rollout.router.type 'sglang' or "
+            f"None, found {cfg.rollout.router.type!r}."
         )
+    for name in ("keep_alive_s", "engine_keep_alive_s"):
+        if not isinstance(cfg.session_server[name], int) or isinstance(
+            cfg.session_server[name], bool
+        ):
+            raise ValueError(
+                f"session_server.{name} must be a whole number of seconds "
+                f"(uvicorn's timeout_keep_alive and sglang's "
+                f"SGLANG_TIMEOUT_KEEP_ALIVE both take ints), found "
+                f"{cfg.session_server[name]!r}."
+            )
+    if cfg.session_server.keep_alive_s <= 1:
+        raise ValueError(
+            f"session_server.keep_alive_s must be > 1, found "
+            f"{cfg.session_server.keep_alive_s}: the session server's HTTP "
+            "clients hold idle connections one second shorter than this, "
+            "and a value of 1 or less leaves them no keepalive window."
+        )
+    if cfg.session_server.num_servers < 1 or cfg.session_server.payload_shards < 1:
+        raise ValueError(
+            f"session_server.num_servers and session_server.payload_shards "
+            f"must both be >= 1, found {cfg.session_server.num_servers} and "
+            f"{cfg.session_server.payload_shards}."
+        )
+    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    if not component_placement.is_disaggregated:
+        raise ValueError(
+            "session_server.enable requires disaggregated placement between actor "
+            f"and rollout, found {component_placement.placement_mode.name}."
+        )
+    if cfg.rollout.router.type is None:
+        if (
+            component_placement.rollout_num_model_instances != 1
+            or component_placement.rollout_nnodes_per_model_instance != 1
+        ):
+            raise ValueError(
+                "session_server.enable with rollout.router.type=None "
+                "requires a single single-node rollout instance; found "
+                f"{component_placement.rollout_num_model_instances} instances "
+                f"with {component_placement.rollout_nnodes_per_model_instance} nodes each."
+            )
+        return cfg
+
     if cfg.rollout.router.policy not in ("manual", "cache_aware"):
         raise ValueError(
             f"rollout.router.policy must be 'manual' or 'cache_aware' when the "
@@ -2958,23 +3064,6 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "auto-scheduler migration moves requests between rollout "
             "instances, which breaks the router's per-group worker pinning."
         )
-    for name in ("keep_alive_s", "engine_keep_alive_s"):
-        if not isinstance(cfg.session_server[name], int) or isinstance(
-            cfg.session_server[name], bool
-        ):
-            raise ValueError(
-                f"session_server.{name} must be a whole number of seconds "
-                f"(uvicorn's timeout_keep_alive and sglang's "
-                f"SGLANG_TIMEOUT_KEEP_ALIVE both take ints), found "
-                f"{cfg.session_server[name]!r}."
-            )
-    if cfg.session_server.keep_alive_s <= 1:
-        raise ValueError(
-            f"session_server.keep_alive_s must be > 1, found "
-            f"{cfg.session_server.keep_alive_s}: the session server's HTTP "
-            "clients hold idle connections one second shorter than this, "
-            "and a value of 1 or less leaves them no keepalive window."
-        )
     # The router's forwarding client holds idle connections for
     # pool_idle_timeout_secs. sglang-router 0.3.x has no such key and
     # hardcodes 50 s (sgl-model-gateway
@@ -2998,13 +3087,6 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "rollout.router.type 'sglang' requires the sglang_router "
             "package; install it in the training environment."
         )
-    if cfg.session_server.num_servers < 1 or cfg.session_server.payload_shards < 1:
-        raise ValueError(
-            f"session_server.num_servers and session_server.payload_shards "
-            f"must both be >= 1, found {cfg.session_server.num_servers} and "
-            f"{cfg.session_server.payload_shards}."
-        )
-    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "
@@ -3155,6 +3237,61 @@ def _validate_lm_head_chunk_size(cfg: DictConfig) -> None:
         )
 
 
+def validate_multimodal_learner_cfg(cfg: DictConfig) -> None:
+    """Validate aligned multimodal rollout and Megatron-Bridge learner constraints."""
+    align_enabled = rollout_aligns_multimodal_inputs(cfg)
+    if not align_enabled:
+        return
+    active_roles = ["actor"]
+    critic_cfg = cfg.get("critic") or {}
+    if critic_cfg.get("use_critic_model", False):
+        active_roles.append("critic")
+
+    for role in active_roles:
+        learner = cfg.get(role) or {}
+        megatron = learner.get("megatron") or {}
+        if learner.get("training_backend") != "megatron" or not megatron.get(
+            "mbridge", False
+        ):
+            raise ValueError(
+                f"rollout.sglang.align_multimodal_inputs=True requires "
+                f"{role} to use Megatron with megatron.mbridge=True."
+            )
+
+    placement = OmegaConf.select(cfg, "cluster.component_placement", default=None) or {}
+    placed_components = {
+        part.strip() for key in placement.keys() for part in str(key).split(",")
+    }
+    dedicated_inference = sorted(
+        placed_components & {"inference", "actor_inference", "critic_inference"}
+    )
+    if dedicated_inference:
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs=True does not support "
+            f"dedicated inference placement ({', '.join(dedicated_inference)}); "
+            "recompute logprobs/values in-place on actor/critic."
+        )
+    if not OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False):
+        raise ValueError(
+            "Aligned multimodal rollouts require agentloop.is_dynamic_rollout_batch=True."
+        )
+    router_cfg = cfg.rollout.get("router", None)
+    routerless_session = (
+        router_cfg is not None
+        and "type" in router_cfg
+        and router_cfg.type is None
+        and not OmegaConf.select(cfg, "session_server.verify_assembly", default=False)
+    )
+    if (
+        OmegaConf.select(cfg, "session_server.enable", default=False)
+        and not routerless_session
+    ):
+        raise ValueError(
+            "Aligned multimodal rollouts with session_server.enable=True require "
+            "rollout.router.type=None and session_server.verify_assembly=False."
+        )
+
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     OmegaConf.set_struct(cfg, True)
 
@@ -3202,6 +3339,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     )
     _validate_lm_head_chunk_size(cfg)
     actor_hf_config = None
+    actor_hf_path = None
     if OmegaConf.select(
         cfg, "actor.training_backend"
     ) == "megatron" and cfg.runner.task_type not in ("embodied_eval", "reasoning_eval"):
@@ -3222,6 +3360,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             actor_hf_path, trust_remote_code=True
         )
         _resolve_megatron_model_type(cfg.actor.model, actor_hf_config)
+        if (
+            cfg.runner.task_type != "sft"
+            and OmegaConf.select(cfg, "rollout.model") is not None
+        ):
+            _resolve_megatron_model_type(cfg.rollout.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
 
     if cfg.runner.task_type == "embodied":
@@ -3237,6 +3380,10 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         cfg = validate_coding_online_rl_cfg(cfg)
     elif cfg.runner.task_type == "reasoning_eval":
         cfg = validate_reasoning_eval_cfg(cfg)
+        if OmegaConf.select(cfg, "tools.rpent") is not None:
+            from rlinf.agents.rpent.config_validation import validate_rpent_eval_cfg
+
+            cfg = validate_rpent_eval_cfg(cfg)
         return cfg
     elif cfg.runner.task_type == "sft":
         cfg = validate_sft_cfg(cfg)
@@ -3285,23 +3432,38 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":
-            from transformers import AutoConfig
+            critic_hf_path = cfg.rollout.model.model_path
+            if actor_hf_config is not None and critic_hf_path == actor_hf_path:
+                critic_hf_config = actor_hf_config
+            else:
+                from transformers import AutoConfig
 
-            critic_hf_config = AutoConfig.from_pretrained(
-                cfg.rollout.model.model_path, trust_remote_code=True
-            )
+                critic_hf_config = AutoConfig.from_pretrained(
+                    critic_hf_path, trust_remote_code=True
+                )
             _resolve_megatron_model_type(cfg.critic.model, critic_hf_config)
-            cfg.critic = validate_megatron_cfg(cfg.critic)
+            cfg.critic = validate_megatron_cfg(cfg.critic, role="critic")
             cfg.critic = validate_model_cfg_by_hf_config(
-                cfg.critic, cfg.rollout.model.model_path, hf_config=critic_hf_config
+                cfg.critic, critic_hf_path, hf_config=critic_hf_config
             )
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
             cfg.critic = validate_fsdp_cfg(cfg.critic)
 
-    if cfg.runner.task_type == "reasoning":
+    validate_multimodal_learner_cfg(cfg)
+    if (
+        cfg.runner.task_type == "reasoning"
+        and OmegaConf.select(cfg, "tools.rpent") is None
+    ):
         cfg = validate_searchr1_cfg(cfg)
 
     cfg = validate_session_server_cfg(cfg)
+    if (
+        cfg.runner.task_type == "reasoning"
+        and OmegaConf.select(cfg, "tools.rpent") is not None
+    ):
+        from rlinf.agents.rpent.config_validation import validate_rpent_cfg
+
+        validate_rpent_cfg(cfg)
     return cfg
 
 
@@ -3503,6 +3665,17 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 model_parallel_config, field.name
             )
 
+    if isinstance(transformer_config_dict.get("attention_backend"), str):
+        from megatron.core.transformer.enums import AttnBackend
+
+        backend = transformer_config_dict["attention_backend"]
+        try:
+            transformer_config_dict["attention_backend"] = AttnBackend[backend]
+        except KeyError as error:
+            valid = ", ".join(AttnBackend.__members__)
+            raise ValueError(
+                f"Unknown Megatron attention backend {backend!r}; expected one of: {valid}."
+            ) from error
     transformer_config = TransformerConfig(**transformer_config_dict)
 
     # pass mcore customization configs directly to mcore

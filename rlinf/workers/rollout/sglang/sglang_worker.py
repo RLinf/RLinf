@@ -23,7 +23,10 @@ from omegaconf import DictConfig, OmegaConf
 from sglang.srt.server_args import ServerArgs
 from transformers import AutoTokenizer
 
-from rlinf.config import torch_dtype_from_precision
+from rlinf.config import (
+    align_multimodal_inputs_enabled,
+    torch_dtype_from_precision,
+)
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, Worker
@@ -33,6 +36,7 @@ from rlinf.scheduler.dynamic_scheduler.utils import (
 )
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.rollout.backend import RlinfContext
+from rlinf.workers.rollout.sglang import sglang_version
 from rlinf.workers.rollout.sglang.backends import make_backend
 from rlinf.workers.rollout.sglang.rendezvous import (
     broadcast_instance_readiness,
@@ -247,6 +251,13 @@ class SGLangWorker(Worker):
                     f"the configured value {value!r} is ignored"
                 )
 
+        if align_multimodal_inputs_enabled(self._cfg_rollout.sglang):
+            from rlinf.hybrid_engines.sglang.multimodal import (
+                ensure_multimodal_processor_env,
+            )
+
+            ensure_multimodal_processor_env(sglang_version)
+
         server_args = ServerArgs(
             model_path=self._cfg_rollout.model.model_path,
             disable_cuda_graph=not use_cudagraph,
@@ -294,6 +305,7 @@ class SGLangWorker(Worker):
             log_level="info",
             max_running_requests=self._cfg_rollout.max_running_requests,
             dist_init_addr=f"127.0.0.1:{str(self.acquire_free_port())}",
+            reasoning_parser=self._cfg_rollout.sglang.get("reasoning_parser", None),
             tool_call_parser=self._cfg_rollout.sglang.get("tool_call_parser", None),
             trust_remote_code=self._cfg_rollout.model.trust_remote_code,
             **version_dependent_args,
@@ -569,7 +581,12 @@ class SGLangWorker(Worker):
         """
         if not self._is_model_instance_entry:
             return
-        await self._backend.sync_weights(pause_mode=self._pause_mode)
+        if self._cfg_rollout.get("record_token_weight_versions", False):
+            await self._backend.sync_weights(
+                pause_mode=self._pause_mode, token_weight_version=version
+            )
+        else:
+            await self._backend.sync_weights(pause_mode=self._pause_mode)
         if version is not None:
             self._weight_version = version
             if self._session_server_enabled:
@@ -804,6 +821,8 @@ class SGLangWorker(Worker):
         channel_key: str,
         prompt_ids: list[int],
         sampling_params: Optional[dict] = None,
+        image_data: Optional[list] = None,
+        image_spans: Optional[list] = None,
     ):
         # Backstop for rollout_serverless's entry-rank gate; return instead
         # of raising because nobody awaits this task.
@@ -820,10 +839,33 @@ class SGLangWorker(Worker):
         # waiting forever.
         try:
             version_start = self._weight_version
+            align_enabled = align_multimodal_inputs_enabled(self._cfg_rollout.sglang)
+            if image_spans is not None:
+                from rlinf.hybrid_engines.sglang.multimodal import IMAGE_SPANS_PARAM
+
+                if not align_enabled:
+                    raise ValueError(
+                        "Span-aligned image requests require "
+                        "rollout.sglang.align_multimodal_inputs=True."
+                    )
+                if not image_data or len(image_data) != len(image_spans):
+                    raise ValueError(
+                        "Span-aligned requests require non-empty image_spans and matching image_data."
+                    )
+                final_sampling_params = copy.deepcopy(final_sampling_params)
+                custom = dict(final_sampling_params.get("custom_params") or {})
+                custom[IMAGE_SPANS_PARAM] = image_spans
+                final_sampling_params["custom_params"] = custom
+            elif image_data and align_enabled:
+                raise ValueError(
+                    "Image requests require image_spans when "
+                    "rollout.sglang.align_multimodal_inputs=True."
+                )
+
             result = await self._backend.async_generate(
                 input_ids=prompt_ids,
                 sampling_params=final_sampling_params,
-                image_data=None,
+                image_data=image_data or None,
                 return_logprob=self._return_logprobs,
             )
             # sglang will trim matched stop in result text, so we should only return output_ids
@@ -877,6 +919,8 @@ class SGLangWorker(Worker):
                     channel_key=rollout_request["channel_key"],
                     prompt_ids=rollout_request["prompt_ids"],
                     sampling_params=rollout_request.get("sampling_params", None),
+                    image_data=rollout_request.get("image_data"),
+                    image_spans=rollout_request.get("image_spans"),
                 )
             )
             self._inflight_generates.add(task)
