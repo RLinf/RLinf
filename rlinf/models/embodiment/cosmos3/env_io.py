@@ -86,11 +86,6 @@ class Cosmos3EnvIO:
                     "Main and wrist cameras must have matching batch sizes."
                 )
             result["observation/wrist_image"] = wrist
-        if "video_sample_id" in env_obs:
-            sample_ids = torch.as_tensor(env_obs["video_sample_id"]).detach().cpu()
-            if sample_ids.dtype != torch.long or sample_ids.shape != (batch_size, 6):
-                raise ValueError("Expected video_sample_id int64 [B,6].")
-            result["video_sample_id"] = sample_ids
         return result
 
     def native_batch(self, replay: dict[str, torch.Tensor]) -> dict[str, Any]:

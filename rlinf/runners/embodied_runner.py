@@ -570,18 +570,6 @@ class EmbodiedRunner:
                     if env_bootstrap_handle is not None:
                         env_bootstrap_handle.wait()
 
-                video_cfg = self.cfg.env.train.get("video_cfg", {})
-                if video_cfg.get("ppo_overlay", False) and video_cfg.get(
-                    "save_video", False
-                ):
-                    env_handle.wait()
-                    with self.timer("annotate_rollout_videos"):
-                        self.env.annotate_ppo_videos(
-                            _step, self.actor._world_size
-                        ).wait()
-                        from rlinf.utils.rollout_video import build_video_catalog
-
-                        build_video_catalog(video_cfg.video_base_dir)
                 self.global_step += 1
                 eval_metrics = self._maybe_eval_and_checkpoint(_step)
 
