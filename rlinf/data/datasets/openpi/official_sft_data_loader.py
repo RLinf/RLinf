@@ -23,9 +23,73 @@ from omegaconf import OmegaConf
 
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
+    apply_openpi_model_overrides,
+    extract_openpi_model_overrides,
     norm_stats_path_from_data_kwargs,
     select_openpi_norm_stats,
 )
+
+
+def _to_tensor_tree(obj: Any) -> Any:
+    import torch
+
+    if isinstance(obj, dict):
+        return {k: _to_tensor_tree(v) for k, v in obj.items()}
+    if isinstance(obj, tuple):
+        return tuple(_to_tensor_tree(v) for v in obj)
+    if isinstance(obj, list):
+        return [_to_tensor_tree(v) for v in obj]
+    return torch.as_tensor(obj)
+
+
+class _EpochAwareOpenPIDataLoader:
+    """Wrap OpenPI's PyTorch DataLoader so multi-GPU epochs advance ``DistributedSampler``.
+
+    Upstream ``openpi.training.data_loader.TorchDataLoader.__iter__`` loops over
+    ``self._data_loader`` infinitely without ever calling ``sampler.set_epoch()``,
+    causing multi-GPU training to repeat epoch 0's permutation on every epoch.
+    Yielding one epoch per ``__iter__`` lets ``FSDPSftWorker`` advance
+    ``_data_epoch`` and invoke ``forward_set_epoch`` cleanly.
+    """
+
+    def __init__(self, openpi_data_loader: Any) -> None:
+        self._wrapped = openpi_data_loader
+        self._data_loader = getattr(openpi_data_loader, "_data_loader", None)
+        self._torch_loader = getattr(
+            self._data_loader, "_data_loader", None
+        ) or getattr(self._data_loader, "torch_loader", None)
+
+    @property
+    def sampler(self) -> Any:
+        return getattr(self._torch_loader, "sampler", None)
+
+    @property
+    def dataset(self) -> Any:
+        return getattr(self._torch_loader, "dataset", None)
+
+    def data_config(self) -> Any:
+        return self._wrapped.data_config()
+
+    def set_epoch(self, epoch: int) -> None:
+        if self.sampler is not None and hasattr(self.sampler, "set_epoch"):
+            self.sampler.set_epoch(epoch)
+
+    def __len__(self) -> int:
+        if self._torch_loader is None:
+            raise TypeError(
+                "Wrapped OpenPI dataloader does not expose an inner torch DataLoader."
+            )
+        return len(self._torch_loader)
+
+    def __iter__(self):
+        if self._torch_loader is None:
+            yield from self._wrapped
+            return
+        import openpi.models.model as openpi_model
+
+        for batch in self._torch_loader:
+            batch = _to_tensor_tree(batch)
+            yield openpi_model.Observation.from_dict(batch), batch["actions"]
 
 
 def build_official_openpi_sft_dataloader(
@@ -37,14 +101,29 @@ def build_official_openpi_sft_dataloader(
 ) -> tuple[Any, Any]:
     """Build the SFT loader provided by OpenPI for a LeRobot dataset."""
     del rank
+    import openpi.training.data_loader as openpi_data_loader
+
+    config = build_official_openpi_sft_config(cfg, world_size, data_paths, eval_dataset)
+    raw_loader = openpi_data_loader.create_data_loader(
+        config, framework="pytorch", shuffle=not eval_dataset
+    )
+    data_loader = _EpochAwareOpenPIDataLoader(raw_loader)
+    return data_loader, data_loader.data_config()
+
+
+def build_official_openpi_sft_config(
+    cfg: Any,
+    world_size: int,
+    data_paths: Any,
+    eval_dataset: bool = False,
+) -> Any:
+    """Resolve the shared model, normalization and dataset configuration."""
     repo_id = resolve_lerobot_repo_id(data_paths)
     if repo_id is None:
         raise ValueError(
             "OpenPI SFT requires data.train_data_paths to be set to a local "
             "dataset path or LeRobot repo id."
         )
-
-    import openpi.training.data_loader as openpi_data_loader
 
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
@@ -73,12 +152,15 @@ def build_official_openpi_sft_dataloader(
         ),
         seed=int(OmegaConf.select(cfg, "actor.seed", default=config.seed)),
     )
+    model_overrides = extract_openpi_model_overrides(
+        OmegaConf.select(model_cfg, "openpi", default=None)
+    )
+    overridden_model = apply_openpi_model_overrides(config.model, model_overrides)
+    if overridden_model is not config.model:
+        config = dataclasses.replace(config, model=overridden_model)
     _validate_openpi_model_shape(model_cfg, config)
 
-    data_loader = openpi_data_loader.create_data_loader(
-        config, framework="pytorch", shuffle=not eval_dataset
-    )
-    return data_loader, data_loader.data_config()
+    return config
 
 
 def get_official_openpi_sft_num_batches(data_loader: Any) -> int:

@@ -26,8 +26,8 @@ from torch.distributed.tensor import DTensor
 
 from rlinf.hybrid_engines.fsdp import FSDPModule
 from rlinf.utils.nested_dict_process import (
-    process_nested_dict_for_train,
     put_tensor_device,
+    select_nested_rows,
     split_dict_to_chunk,
 )
 
@@ -141,13 +141,17 @@ def run_frozen_logprob_probe(worker):
         )
     rollout_batch_size = cfg.env.train.total_num_envs // sizes["rollout"]
     actor_batch_size = cfg.actor.micro_batch_size
+    if len(worker.rollout_batches) != 1 or len(worker._env_rows) != 1:
+        raise ValueError(
+            "The frozen probe requires one environment and observation format."
+        )
+    # The rows are still in trajectory order before actor shuffling.
+    pool = worker.rollout_batches[0]
     raw = {
-        "forward_inputs": worker.rollout_batch["forward_inputs"],
-        "prev_logprobs": worker.rollout_batch["prev_logprobs"],
+        "forward_inputs": pool["forward_inputs"],
+        "prev_logprobs": pool["prev_logprobs"],
     }
-    if raw["prev_logprobs"].shape[1] != rollout_batch_size:
-        raise ValueError("Actor trajectory does not preserve original rollout groups.")
-    count = raw["prev_logprobs"].shape[0] * raw["prev_logprobs"].shape[1]
+    count = raw["prev_logprobs"].shape[0]
     if count % rollout_batch_size or count % actor_batch_size:
         raise ValueError(
             f"{count} samples must divide into batches {rollout_batch_size}/{actor_batch_size}."
@@ -155,12 +159,7 @@ def run_frozen_logprob_probe(worker):
     order = torch.arange(count)
     generator = torch.Generator().manual_seed(cfg.actor.seed + worker._rank)
     permutation = torch.randperm(count, generator=generator)
-    old = (
-        raw["prev_logprobs"]
-        .reshape(count, *raw["prev_logprobs"].shape[2:])
-        .cpu()
-        .clone()
-    )
+    old = raw["prev_logprobs"].cpu().clone()
     logprob_atol = float(probe_cfg.chunk_logprob_atol)
     ratio_atol = float(probe_cfg.ratio_atol)
     if not all(
@@ -188,7 +187,7 @@ def run_frozen_logprob_probe(worker):
         worker.log_info(
             f"[WAM frozen probe] pass={name} batch={batch_size} samples={count}"
         )
-        batch = process_nested_dict_for_train(raw, indices)
+        batch = select_nested_rows(raw, indices)
         collected = {key: [] for key in ("logprobs", "sde_mean", "sde_std")}
         micro_batches = split_dict_to_chunk(batch, count // batch_size)
         for index, micro in enumerate(micro_batches):
@@ -224,9 +223,7 @@ def run_frozen_logprob_probe(worker):
             "[WAM frozen probe] checking one PPO backward; optimizer disabled"
         )
         worker.optimizer.zero_grad()
-        micro = process_nested_dict_for_train(
-            worker.rollout_batch, permutation[:actor_batch_size]
-        )
+        micro = select_nested_rows(pool, permutation[:actor_batch_size])
         try:
             with torch.enable_grad():
                 worker.train_micro_batch(micro_batch=micro, metrics={}, is_last=True)
