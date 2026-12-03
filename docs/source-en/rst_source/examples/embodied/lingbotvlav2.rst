@@ -134,7 +134,7 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
          * - Model defaults (shared with eval)
            - ``examples/embodiment/config/model/lingbotvlav2.yaml``
 
-      Set the asset paths under ``actor.model`` in the PPO or GRPO experiment config and under ``rollout.model`` in the standalone evaluation config:
+      Set the model paths under ``actor.model`` in the PPO or GRPO experiment config. The standalone evaluation config defaults to these download locations; override ``rollout.model`` when the files live elsewhere:
 
       .. code-block:: yaml
 
@@ -145,37 +145,48 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
            robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
            stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
 
-      Export the RoboTwin paths, then start PPO training:
+      Point ``env.train.assets_path`` and ``env.eval.assets_path`` at the RoboTwin checkout (the parent directory of ``assets/``), then start PPO training:
 
       .. code-block:: bash
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
-         export ROBOTWIN_ASSETS_PATH=$ROBOTWIN_PATH
-         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_ppo_lingbotvlav2
+         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_ppo_lingbotvlav2 \
+           env.train.assets_path=$ROBOTWIN_PATH \
+           env.eval.assets_path=$ROBOTWIN_PATH
 
-      To train with GRPO, use the same environment and run:
+      To train with GRPO, use the same arguments and run:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_grpo_lingbotvlav2
+         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_grpo_lingbotvlav2 \
+           env.train.assets_path=$ROBOTWIN_PATH \
+           env.eval.assets_path=$ROBOTWIN_PATH
 
       .. dropdown:: Advanced configuration (optional)
 
          - **Resume training**: set ``runner.resume_dir`` in the training config to a saved checkpoint directory.
          - **Flow-SDE PPO & critic warmup**: rollout samples one random denoising step per chunk from the flow-SDE and integrates the rest with the ODE. PPO scores that step over the 14 decoded latent coordinates with ``logprob_type: token_level``, dual-clip ``clip_ratio_c: 3.0``, chunk-level rewards, and ``actor.optim.critic_warmup_steps: 20``.
          - **Mixed precision**: the actor stores trainable action-expert weights in ``fp32`` so small updates do not round away, while FSDP2 computes in ``bf16`` and rollout keeps a ``bf16`` copy.
+         - **Gradient checkpointing**: the configs keep ``actor.fsdp_config.gradient_checkpointing`` enabled to lower the fp32 6B actor's activation memory; on GPUs with spare memory, set it to ``false`` to trade memory for throughput.
          - **Log-prob drift guard**: before each update, the actor re-scores every sampled SDE step. ``algorithm.max_recompute_logprob_gap: 1.0e-3`` halts training if the summed log-probability differs between rollout and actor by more than the threshold (logged under ``actor/rollout_train_joint_logprob_gap_max``).
-         - **Standalone evaluation**: follow the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` with ``robotwin_click_bell_lingbotvlav2_eval``. In a new shell, export ``ROBOTWIN_PATH`` and ``ROBOTWIN_ASSETS_PATH`` first. To evaluate a trained checkpoint, pass its full weights file, and pass ``rollout.model.add_value_head=false`` for a GRPO checkpoint:
+         - **Standalone evaluation**: use the LingbotVLA 2.0 tab of the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>`, which clones RoboTwin to ``../RoboTwin`` and points the eval config at the files from the download steps. The eval config defaults to eight GPUs, so on the four-GPU host used here add ``cluster.component_placement.rollout=0-3`` and ``cluster.component_placement.env=0-3``. To evaluate a trained checkpoint, pass ``runner.ckpt_path``; for a GRPO checkpoint also pass ``rollout.model.add_value_head=false``:
 
            .. code-block:: bash
 
+              export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
               # PPO checkpoint
               bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+                cluster.component_placement.rollout=0-3 \
+                cluster.component_placement.env=0-3 \
+                env.eval.assets_path=$ROBOTWIN_PATH \
                 runner.ckpt_path=./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
 
               # GRPO checkpoint
               bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+                cluster.component_placement.rollout=0-3 \
+                cluster.component_placement.env=0-3 \
                 rollout.model.add_value_head=false \
+                env.eval.assets_path=$ROBOTWIN_PATH \
                 runner.ckpt_path=./logs/<timestamp>-robotwin_click_bell_grpo_lingbotvlav2/robotwin_grpo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
 
 Visualization and Results

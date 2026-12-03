@@ -50,8 +50,10 @@ env:
     group_size: 1
     use_fixed_reset_state_ids: true
     is_eval: true
-    assets_path: ${oc.env:ROBOTWIN_ASSETS_PATH}
-    seeds_path: ${oc.env:REPO_PATH}/rlinf/envs/sim/robotwin/seeds/eval_seeds.json
+    # Parent directory of RoboTwin's assets/ (override per host).
+    assets_path: "/path/to/robotwin_assets"
+    # null uses the seed lists shipped in rlinf/envs/sim/robotwin/seeds.
+    seeds_path: null
     center_crop: false
     video_cfg:
       save_video: true
@@ -75,8 +77,10 @@ rollout:
   enable_offload: false
   pipeline_stage_num: 1
   model:
-    model_path: /path/to/lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
-    tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
+    # Defaults match the checkpoints and LingbotVLA 2.0 files installed by the
+    # evaluation guide; override them when the files live elsewhere.
+    model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+    tokenizer_path: ./Qwen3-VL-4B-Instruct
     precision: bf16
     forward_micro_batch_size: 1
     # Seeds the initial evaluation noise, so checkpoints are compared on the
@@ -85,6 +89,6 @@ rollout:
     # Retain the value head so RLinf PPO checkpoints reload without key changes.
     add_value_head: true
     lingbotvlav2:
-      training_config_path: /path/to/lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
-      robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-      stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
+      training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+      robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+      stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
