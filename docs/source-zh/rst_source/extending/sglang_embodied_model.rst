@@ -60,10 +60,10 @@ SGLang 具身 rollout 将通用调度与模型特定变换拆分为四层：
 .. code-block:: text
 
    rollout.model.model_type: "<your_model>"
-     └─► EmbodiedSessionServerWorker → YourSGLangAdapter(cfg, rank)
-           ├── build_request(env_obs, mode)   → (payload, state)
-           ├── POST action_path (或 rollout_path) → Router / SGLangEmbodiedWorker 池
-           └── parse_response(resp, state)    → (actions [N, H, D], info)
+     -> EmbodiedSessionServerWorker -> YourSGLangAdapter(cfg, rank)
+        1. build_request(env_obs, mode)        -> (payload, state)
+        2. POST action_path (或 rollout_path)  -> Router / SGLangEmbodiedWorker 池
+        3. parse_response(resp, state)         -> (actions [N, H, D], info)
 
 前置条件
 --------
@@ -118,7 +118,7 @@ SGLang 具身 rollout 将通用调度与模型特定变换拆分为四层：
            self.cfg_rollout = cfg.rollout
            self.model_cfg = cfg.rollout.model
            self.rank = rank
-           # 仅初始化轻量数据变换，不要在此加载模型权重。
+           # 仅初始化轻量数据变换，不要在这里加载模型权重。
 
        def build_request(
            self, env_obs: dict[str, Any], mode: str = "eval"
@@ -142,7 +142,7 @@ SGLang 具身 rollout 将通用调度与模型特定变换拆分为四层：
            actions = torch.as_tensor(raw_actions, dtype=torch.float32)
            return actions, {}
 
-HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一完成。模型子类只需实现以下钩子：
+HTTP 收发由 ``EmbodiedSessionServerWorker`` 经 router 或后端客户端统一完成，``SGLangEmbodiedAdapter`` 子类只做纯数据转换，按需实现以下钩子：
 
 .. list-table::
    :header-rows: 1
@@ -177,7 +177,7 @@ HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一�
 仓内注册
 ~~~~~~~~
 
-在 ``rlinf/models/embodiment/sglang_adapter.py`` 的 ``_register_builtin_sglang_adapters()`` 中注册延迟构建函数，让重依赖仅在命中该 ``model_type`` 时才导入：
+在 ``rlinf/models/embodiment/sglang_adapter.py`` 的 ``_register_builtin_sglang_adapters()`` 中注册延迟构建函数，让重依赖仅在命中对应 ``model_type`` 时才导入：
 
 .. code-block:: python
 
@@ -199,7 +199,7 @@ HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一�
 仓外扩展注册（``RLINF_EXT_MODULE``）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-如果将 RLinf 作为第三方依赖使用，可把注册逻辑放进外部模块的 ``register()`` 函数，并通过 ``RLINF_EXT_MODULE`` 注入。每个 worker 启动时会导入该模块并调用 ``register()``，同时把模型导入延迟到构建函数内：
+如果将 RLinf 作为第三方依赖使用，可把注册逻辑放进外部模块的 ``register()`` 函数，并通过 ``RLINF_EXT_MODULE`` 注入。每个 worker 启动时会导入这个模块并调用 ``register()``，同时把模型导入延迟到构建函数内：
 
 .. code-block:: python
 
@@ -275,7 +275,7 @@ HTTP 收发由 ``SGLangEmbodiedAdapter`` 基类借助 worker 的客户端统一�
    * - ``rollout.sglang.backend_type`` / ``launch_server``
      - 具身 SGLang 必须配置 ``backend_type: server`` 与 ``launch_server: true``。
    * - ``rollout.sglang.server.num_gpus``
-     - 省略该字段。``EmbodiedComponentPlacement`` 会按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导每个 server 占用的 GPU 数，并为每个实例分配一个 worker。
+     - 省略这个字段。``EmbodiedComponentPlacement`` 会按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导每个 server 占用的 GPU 数，并为每个实例分配一个 worker。
    * - ``host``、``port``、``master_port``、``scheduler_port``、``scheduler_ports``
      - 不要在 YAML 中手写。``SGLangServerBackend`` 通过 worker 的端口锁动态分配空闲端口，避免多卡并发冲突。
    * - ``env.eval.max_steps_per_rollout_epoch``
@@ -306,7 +306,7 @@ RLinf 内置了两套完整的 SGLang 具身适配器可供对照：
      - 覆盖评测与 Diffusion-NFT RL rollout，支持按 prompt 拆分 ``request_groups`` 与在线 patch 权重同步。见 :doc:`../evaluations/guides/cosmos3_sglang` 与 :doc:`../examples/embodied/sft_cosmos3`。
    * - DreamZero
      - ``rlinf/models/embodiment/dreamzero/sglang_adapter.py`` · ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``
-     - 仅支持评测（``supports_router = False``），支持按槽位复用会话缓存并通过 msgpack 请求 ``RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers``。见 :doc:`../evaluations/guides/dreamzero_sglang`。
+     - 仅支持评测（``supports_router = False``），按环境槽位复用服务端缓存，用 msgpack 调用 ``RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers``。见 :doc:`../evaluations/guides/dreamzero_sglang`。
 
 本地 CPU 验证
 -------------

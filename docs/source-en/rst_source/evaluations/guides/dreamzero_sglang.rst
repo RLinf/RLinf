@@ -3,14 +3,14 @@ DreamZero SGLang Evaluation
 
 Evaluate DreamZero on LIBERO through the RLinf SGLang embodied backend using an SGLang-native DreamZero Diffusers checkpoint.
 
-Compared with the native evaluation path in :doc:`../../examples/embodied/sft_dreamzero`, this backend runs the DreamZero network in separate SGLang server processes. In RLinf v0.4, the evaluation driver starts the servers and assigns their URLs to rollout workers. The workers apply DreamZero data transforms, send observations over the VLA action API, and denormalize the returned actions before stepping LIBERO.
+Compared with the native evaluation path in :doc:`../../examples/embodied/sft_dreamzero`, this backend runs the DreamZero network in separate SGLang Diffusion server processes. RLinf launches one server per rollout GPU group (derived automatically from ``dp_size * tp_size * sp_degree * cfg_parallel_degree``), runs DreamZero observation transforms on CPU, sends requests over ``/v1/actions/generations``, and denormalizes the returned action chunks before stepping LIBERO.
 
 Install the Test Environment
 ----------------------------
 
-DreamZero SGLang evaluation requires CUDA 13.0 or later.
+DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× 80 GB NVIDIA GPUs (at least one 80 GB GPU; scale GPUs per server with TP, SP, or CFG parallelism).
 
-Create a separate checkout pinned to RLinf v0.4 and install the embodied, LIBERO, and DreamZero dependencies:
+Clone RLinf and install the embodied, LIBERO, and DreamZero dependencies:
 
 .. tab-set::
 
@@ -18,9 +18,8 @@ Create a separate checkout pinned to RLinf v0.4 and install the embodied, LIBERO
 
       .. code-block:: bash
 
-         git clone --branch v0.4 --single-branch https://github.com/RLinf/RLinf.git ./RLinf-dreamzero
+         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero
          cd ./RLinf-dreamzero
-         git describe --tags --exact-match
          bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero
          source .venv-dreamzero/bin/activate
 
@@ -28,29 +27,50 @@ Create a separate checkout pinned to RLinf v0.4 and install the embodied, LIBERO
 
       .. code-block:: bash
 
-         git clone --branch v0.4 --single-branch https://gh-proxy.com/github.com/RLinf/RLinf.git ./RLinf-dreamzero
+         git clone https://gh-proxy.com/github.com/RLinf/RLinf.git ./RLinf-dreamzero
          cd ./RLinf-dreamzero
-         git describe --tags --exact-match
          bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero --use-mirror
          source .venv-dreamzero/bin/activate
 
-The version check should print ``v0.4``.
-
 Clone ``RLinf/dreamzero`` and export ``DREAMZERO_PATH`` if it is not already present in the virtualenv:
 
-.. code-block:: bash
+.. tab-set::
 
-   git clone https://github.com/RLinf/dreamzero.git ../dreamzero
-   export DREAMZERO_PATH="$PWD/../dreamzero"
+   .. tab-item:: Global
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/dreamzero.git ../dreamzero
+         export DREAMZERO_PATH="$PWD/../dreamzero"
+
+   .. tab-item:: China Mirror
+
+      .. code-block:: bash
+
+         git clone https://gh-proxy.com/github.com/RLinf/dreamzero.git ../dreamzero
+         export DREAMZERO_PATH="$PWD/../dreamzero"
 
 DreamZero serving support is tracked in `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_. Clone that branch and install it with the ``diffusion`` extra:
 
-.. code-block:: bash
+.. tab-set::
 
-   git clone https://github.com/sgl-project/sglang.git ../sglang-dreamzero
-   git -C ../sglang-dreamzero fetch origin pull/30679/head:pr-30679
-   git -C ../sglang-dreamzero checkout pr-30679
-   uv pip install -e "../sglang-dreamzero/python[diffusion]"
+   .. tab-item:: Global
+
+      .. code-block:: bash
+
+         git clone https://github.com/sgl-project/sglang.git ../sglang-dreamzero
+         git -C ../sglang-dreamzero fetch origin pull/30679/head:pr-30679
+         git -C ../sglang-dreamzero checkout pr-30679
+         uv pip install -e "../sglang-dreamzero/python[diffusion]"
+
+   .. tab-item:: China Mirror
+
+      .. code-block:: bash
+
+         git clone https://gh-proxy.com/github.com/sgl-project/sglang.git ../sglang-dreamzero
+         git -C ../sglang-dreamzero fetch origin pull/30679/head:pr-30679
+         git -C ../sglang-dreamzero checkout pr-30679
+         uv pip install -e "../sglang-dreamzero/python[diffusion]"
 
 Prepare the Checkpoint
 ----------------------
@@ -128,16 +148,13 @@ Important Config Fields
 Parallel Overrides
 ------------------
 
-CFG parallelism is optional; keep ``cfg_parallel_degree: 1`` to leave it disabled. For this DreamZero configuration, set ``rollout.sglang.server.num_gpus`` to ``tp_size * sp_degree * cfg_parallel_degree``.
+CFG parallelism is optional; keep ``cfg_parallel_degree: 1`` to leave it disabled. RLinf derives GPUs per server instance automatically from ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` and splits your rollout GPUs across matching server instances. Omit ``rollout.sglang.server.num_gpus``, which is not a field in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``.
 
-RLinf v0.4 uses the explicit ``num_gpus`` value first; if omitted, it falls back to the outer ``tensor_parallel_size * pipeline_parallel_size`` and does not account for SP or CFG. The YAML sets ``num_gpus: 1``, so update it when changing parallelism.
-
-For example, use two GPUs for SP with TP and CFG parallelism set to ``1``:
+For example, use two GPUs per server for SP with TP and CFG parallelism set to ``1``:
 
 .. code-block:: bash
 
    bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-     rollout.sglang.server.num_gpus=2 \
      rollout.sglang.server.sp_degree=2 \
      rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 

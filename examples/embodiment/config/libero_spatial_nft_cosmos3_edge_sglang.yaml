@@ -109,6 +109,7 @@ rollout:
       policy: round_robin
       request_timeout_secs: 600
       disable_retries: true
+      disable_health_check: true
     http_timeout_s: 600
     http_max_retries: 0
     seed: ${rollout.model.seed}

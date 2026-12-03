@@ -76,6 +76,7 @@ rollout:
       policy: round_robin
       request_timeout_secs: 600
       disable_retries: true
+      disable_health_check: true
     server:
       model_path: ${rollout.model.model_path}
       backend: sglang

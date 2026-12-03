@@ -23,6 +23,7 @@ parts directly to ``actor_channel``.
 
 import asyncio
 import time
+from contextlib import asynccontextmanager
 from typing import Any, Literal, Optional
 
 import torch
@@ -97,6 +98,41 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
         self._http_max_retries = 5 if self.only_eval else 0
         self._http_retry_backoff_s = 1.0
         self._max_concurrent_requests = 2
+        self._stopping = False
+        self._active_tasks: dict[asyncio.Task, int] = {}
+
+    @asynccontextmanager
+    async def _track_active_task(self):
+        if self._stopping:
+            raise RuntimeError(
+                "EmbodiedSessionServerWorker is stopping; refusing new rollout work"
+            )
+        task = asyncio.current_task()
+        if task is not None:
+            self._active_tasks[task] = self._active_tasks.get(task, 0) + 1
+        try:
+            yield
+        finally:
+            if task is not None:
+                remaining = self._active_tasks.get(task, 0) - 1
+                if remaining > 0:
+                    self._active_tasks[task] = remaining
+                else:
+                    self._active_tasks.pop(task, None)
+
+    async def _on_stop(self) -> None:
+        """Cancel and drain active rollout tasks before closing backend clients."""
+        self._stopping = True
+        current = asyncio.current_task()
+        tasks = [
+            task
+            for task in list(self._active_tasks)
+            if not task.done() and task is not current
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def init_worker(self) -> None:
         """Load the model adapter plugin and validate HTTP serving parameters."""
@@ -208,6 +244,12 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
         self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "eval"
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Encode observations through the adapter, forward over HTTP, and decode."""
+        async with self._track_active_task():
+            return await self._predict(env_obs, mode)
+
+    async def _predict(
+        self, env_obs: dict[str, Any], mode: Literal["train", "eval"] = "eval"
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
         if not self.only_eval and self.min_loaded_version() is None:
             raise RuntimeError(
                 "SGLang serving weights are not ready for rollout; synchronize "
@@ -272,8 +314,11 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
                 request_context = self.sglang_adapter.prepare_request_context(
                     shard_obs, mode=mode
                 )
+                client_idx = (self._rank * num_shards + shard_id) % len(
+                    self._backend_clients
+                )
                 prepared.append(
-                    (self._backend_clients[shard_id], shard_obs, request_context)
+                    (self._backend_clients[client_idx], shard_obs, request_context)
                 )
             outputs = await self._dispatch_prepared_requests(prepared, mode)
             self.record_forward(time.perf_counter() - t0, count=num_shards)
@@ -283,7 +328,7 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
             return actions, info
 
         actions, info = await self._request_actions(
-            self.select_backend_client(0), env_obs, mode
+            self.select_backend_client(self._rank), env_obs, mode
         )
         self.record_forward(time.perf_counter() - t0, count=1)
         return actions, info
@@ -385,6 +430,10 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
 
     async def evaluate(self, input_channel: Channel, output_channel: Channel) -> None:
         """Channel-based embodied eval loop driven by EmbodiedEvalRunner."""
+        async with self._track_active_task():
+            await self._evaluate(input_channel, output_channel)
+
+    async def _evaluate(self, input_channel: Channel, output_channel: Channel) -> None:
         from tqdm import tqdm
 
         for _ in tqdm(
@@ -560,5 +609,8 @@ class EmbodiedSessionServerWorker(SessionServerWorker):
         """Run the synchronous training rollout requested by EmbodiedRunner."""
         if self.only_eval:
             raise RuntimeError("Training rollout requires runner.only_eval=false")
-        for _ in range(self.rollout_epoch):
-            await self.generate_one_epoch(input_channel, output_channel, actor_channel)
+        async with self._track_active_task():
+            for _ in range(self.rollout_epoch):
+                await self.generate_one_epoch(
+                    input_channel, output_channel, actor_channel
+                )

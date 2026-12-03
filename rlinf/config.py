@@ -1463,6 +1463,71 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
         raise ValueError("SGLang patch sync requires resident serving weights")
 
 
+def validate_embodied_sglang_router_cfg(cfg: DictConfig) -> None:
+    """Normalize and validate embodied SGLang engine keep-alive and router settings."""
+    sglang_cfg = cfg.rollout.sglang
+    with open_dict(sglang_cfg):
+        keep_alive = sglang_cfg.get("engine_keep_alive_s", 120)
+        if isinstance(keep_alive, float) and keep_alive.is_integer():
+            keep_alive = int(keep_alive)
+        sglang_cfg.engine_keep_alive_s = keep_alive
+    if (
+        not isinstance(keep_alive, int)
+        or isinstance(keep_alive, bool)
+        or keep_alive <= 0
+    ):
+        raise ValueError(
+            "rollout.sglang.engine_keep_alive_s must be a positive whole number "
+            f"of seconds, found {keep_alive!r}."
+        )
+    if not bool(sglang_cfg.get("launch_router", False)):
+        return
+
+    http_timeout_s = float(
+        sglang_cfg.get("http_timeout_s", sglang_cfg.get("timeout_s", 120.0))
+    )
+    with open_dict(sglang_cfg):
+        if sglang_cfg.get("router", None) is None:
+            sglang_cfg.router = {}
+        router_cfg = sglang_cfg.router
+        router_cfg.policy = router_cfg.get("policy", "round_robin")
+        router_cfg.disable_retries = bool(router_cfg.get("disable_retries", True))
+        router_cfg.disable_health_check = bool(
+            router_cfg.get("disable_health_check", True)
+        )
+        router_cfg.request_timeout_secs = int(
+            router_cfg.get("request_timeout_secs", max(600, math.ceil(http_timeout_s)))
+        )
+        router_cfg.log_level = router_cfg.get("log_level", "warn")
+
+    allowed_policies = ("round_robin", "random", "manual", "cache_aware")
+    if router_cfg.policy not in allowed_policies:
+        raise ValueError(
+            f"rollout.sglang.router.policy must be one of {allowed_policies} "
+            f"when rollout.sglang.launch_router is enabled (the peer-address "
+            f"whitelist blocks /v1/loads), found {router_cfg.policy!r}."
+        )
+    if not router_cfg.disable_health_check:
+        raise ValueError(
+            "rollout.sglang.router.disable_health_check must be true when "
+            "rollout.sglang.launch_router is enabled so periodic /health probes "
+            f"do not hit offloaded engines, found {router_cfg.disable_health_check!r}."
+        )
+    if float(router_cfg.request_timeout_secs) < http_timeout_s:
+        raise ValueError(
+            f"rollout.sglang.router.request_timeout_secs "
+            f"({router_cfg.request_timeout_secs}) must be >= "
+            f"rollout.sglang.http_timeout_s ({http_timeout_s})."
+        )
+    router_pool_idle = float(router_cfg.get("pool_idle_timeout_secs", 50))
+    if keep_alive <= router_pool_idle:
+        raise ValueError(
+            f"rollout.sglang.engine_keep_alive_s ({keep_alive}) must be greater "
+            f"than rollout.sglang.router.pool_idle_timeout_secs ({router_pool_idle}) "
+            "to avoid ECONNRESET on pooled idle connections."
+        )
+
+
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
@@ -1479,6 +1544,7 @@ def validate_embodied_cfg(cfg):
                 "Embodied SGLang requires backend_type='server', got "
                 f"{cfg.rollout.sglang.backend_type!r}"
             )
+        validate_embodied_sglang_router_cfg(cfg)
     only_eval = (
         cfg.runner.get("only_eval", False)
         or cfg.runner.get("task_type") == "embodied_eval"

@@ -3,70 +3,30 @@ Cosmos3 SGLang Evaluation
 
 Evaluate Cosmos3-Nano or Cosmos3-Edge on LIBERO with SGLang Diffusion as the inference backend. RLinf launches SGLang Diffusion server instances across your rollout GPUs according to your configured parallelism (DP, TP, SP, and CFG) and collects task-level LIBERO success rates.
 
-**Workflow Outline**
+Prerequisites and Setup
+-----------------------
 
-1. **Install Environment** — set up ``.venv-sglang`` with LIBERO and the SGLang Diffusion runtime.
-2. **Prepare and Convert Weights** — export an RLinf SFT or Diffusion-NFT checkpoint to ``model_diffusers``.
-3. **Run Evaluation** — launch LIBERO-Spatial evaluation for Cosmos3-Edge or Cosmos3-Nano (LIBERO runs directly in the simulator and needs no training dataset).
-4. **Evaluation Output and Results** — verify log milestones and inspect summary metrics.
-5. **Configuration Parameters** — review model, SGLang parallelism, and LIBERO evaluation settings.
-6. **Troubleshooting and Notes** — fix common runtime issues and find related docs.
-
-Install Environment
--------------------
-
-Install LIBERO, the SGLang 0.5.19 Diffusion runtime (with the pinned ``FxxxxU/sglang@cf565fa`` Cosmos3 extension), and ``cosmos-framework`` into ``.venv-sglang``:
-
-.. code-block:: bash
-
-   unset PYTHONPATH
-   # Add --use-mirror in mainland China.
-   bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang
-   source .venv-sglang/bin/activate
-
-This single environment supports both SGLang evaluation and Cosmos3-Edge Diffusion-NFT RL training, and includes the LIBERO action normalization file at ``.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json``.
+- **Hardware:** 1–8× 80 GB GPUs (1 GPU suffices for a quick check; the full LIBERO-Spatial example uses all available rollout GPUs).
+- **Environment:** Follow :ref:`SGLang RL and Evaluation Environment <cosmos3-sglang-install>` in :doc:`Cosmos3 SFT and NFT Training </rst_source/examples/embodied/sft_cosmos3>` to create ``.venv-sglang`` with LIBERO, the Cosmos3 SGLang Diffusion runtime, and ``cosmos-framework`` (including ``libero_native_frame_wise_relative_rot6d.json``).
+- **Checkpoint:** Export an RLinf SFT or Diffusion-NFT checkpoint to ``model_diffusers`` following :ref:`Export RLinf Checkpoints to Diffusers Format <cosmos3-checkpoint-conversion>`. Once exported, evaluation runs offline because the tokenizer and processor files live inside ``model_diffusers``.
 
 .. note::
 
-   **Lightweight eval-only option:** if you only run SGLang evaluation without Cosmos3 actor training dependencies, omit ``--model cosmos3`` and run ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``.
+   **Lightweight eval-only option:** if you only run SGLang evaluation without Cosmos3 actor training dependencies, omit ``--model cosmos3`` and run ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang`` (add ``--use-mirror`` in mainland China). This skips ``cosmos-framework``, so point ``action_stats_path`` at an existing ``.venv/cosmos-framework/...`` from SFT, or clone the repo manually:
 
-   This mode skips ``cosmos-framework``, so point ``action_stats_path`` at an existing ``.venv/cosmos-framework/...`` from SFT, or clone the repo manually:
+   .. tab-set::
 
-   .. code-block:: bash
+      .. tab-item:: Global
 
-      # Mainland China mirror: https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git
-      git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+         .. code-block:: bash
 
-Prepare and Convert Weights
----------------------------
+            git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
 
-SGLang evaluation loads a Diffusers component directory (``model_diffusers``). If you do not already have the matching Diffusers base model on disk, download it first as the export template:
+      .. tab-item:: China Mirror
 
-.. code-block:: bash
+         .. code-block:: bash
 
-   # In mainland China: export HF_ENDPOINT=https://hf-mirror.com
-   # Cosmos3-Edge template:
-   hf download nvidia/Cosmos3-Edge \
-     --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
-     --local-dir ./assets/Cosmos3-Edge
-   # Or Cosmos3-Nano template:
-   # hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
-
-Export an RLinf SFT or Diffusion-NFT checkpoint into ``model_diffusers``:
-
-.. code-block:: bash
-
-   python -m toolkits.cosmos3.convert_checkpoint \
-     --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
-     --base-model-path ./assets/Cosmos3-Edge \
-     --out ./assets/cosmos3-edge-policy-liberoall-10k
-
-Choose ``--src`` by training stage:
-
-- **SFT checkpoint:** ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. Default exports online weights; pass ``--use-ema-weights`` to export SFT EMA weights instead.
-- **Diffusion-NFT checkpoint:** ``.../checkpoints/global_step_<N>/actor/nft_rollout_state.pt`` (lagged NFT EMA weights used for rollout) or ``.../actor/model_state_dict/full_weights.pt`` (actor online weights). Omit ``--use-ema-weights`` for both files.
-
-The target ``<out>/model_diffusers`` directory must not already exist and must lie outside ``--base-model-path``. Once exported, evaluation runs offline because the tokenizer and processor files live inside ``model_diffusers``.
+            git clone https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
 
 Run Evaluation
 --------------
@@ -83,11 +43,19 @@ Activate ``.venv-sglang`` and set ``rollout.model.model_path`` and ``rollout.mod
        model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
        action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-Launch evaluation from the repository root (you can also pass those two paths as CLI overrides):
+Launch evaluation from the repository root:
 
 .. code-block:: bash
 
    bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+
+Or pass the two paths directly as CLI overrides without editing the YAML:
+
+.. code-block:: bash
+
+   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
+     rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+     rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
 Cosmos3-Nano (LIBERO-Spatial)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

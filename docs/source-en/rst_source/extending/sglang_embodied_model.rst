@@ -60,10 +60,10 @@ Parameters under ``rollout.sglang.server`` pass directly to the SGLang server, a
 .. code-block:: text
 
    rollout.model.model_type: "<your_model>"
-     └─► EmbodiedSessionServerWorker → YourSGLangAdapter(cfg, rank)
-           ├── build_request(env_obs, mode)   → (payload, state)
-           ├── POST action_path (or rollout_path) → Router / SGLangEmbodiedWorker pool
-           └── parse_response(resp, state)    → (actions [N, H, D], info)
+     -> EmbodiedSessionServerWorker -> YourSGLangAdapter(cfg, rank)
+        1. build_request(env_obs, mode)       -> (payload, state)
+        2. POST action_path (or rollout_path) -> Router / SGLangEmbodiedWorker pool
+        3. parse_response(resp, state)        -> (actions [N, H, D], info)
 
 Prerequisites
 -------------
@@ -142,7 +142,7 @@ Create ``rlinf/models/embodiment/<your_model>/sglang_adapter.py`` beside your mo
            actions = torch.as_tensor(raw_actions, dtype=torch.float32)
            return actions, {}
 
-The base class ``SGLangEmbodiedAdapter`` handles HTTP transport over the worker's client. Your subclass implements the model hooks below:
+``EmbodiedSessionServerWorker`` handles HTTP transport over its router or backend clients. Your ``SGLangEmbodiedAdapter`` subclass stays a pure data transform implementing the hooks below:
 
 .. list-table::
    :header-rows: 1

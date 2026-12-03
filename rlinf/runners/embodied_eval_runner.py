@@ -30,6 +30,10 @@ if typing.TYPE_CHECKING:
 
 
 class EmbodiedEvalRunner:
+    session_server = None
+    session_router = None
+    _session_stopped = False
+
     def __init__(
         self,
         cfg: "DictConfig",
@@ -43,6 +47,7 @@ class EmbodiedEvalRunner:
         self.rollout = rollout
         self.session_server = session_server
         self.session_router = session_router
+        self._session_stopped = False
         self._rollout_data_worker = (
             self.session_server if self.session_server is not None else self.rollout
         )
@@ -116,6 +121,15 @@ class EmbodiedEvalRunner:
         eval_metrics.update(rollout_metrics)
         return eval_metrics
 
+    def _finish_run(self) -> None:
+        if self.session_server is not None and not self._session_stopped:
+            self._session_stopped = True
+            self.session_server.stop().wait()
+            if self.session_router is not None:
+                self.session_router.stop().wait()
+            self.rollout.stop().wait()
+        self.metric_logger.finish()
+
     def run(self):
         start_time = time.time()
         try:
@@ -131,10 +145,4 @@ class EmbodiedEvalRunner:
                 log_path=self.metric_logger.log_path,
             )
         finally:
-            if self.session_server is not None:
-                self.session_server.stop().wait()
-            if self.session_router is not None:
-                self.session_router.stop().wait()
-            if self.session_server is not None:
-                self.rollout.stop().wait()
-            self.metric_logger.finish()
+            self._finish_run()

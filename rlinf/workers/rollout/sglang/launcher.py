@@ -128,7 +128,15 @@ def launch_sglang_embodied_session_server(
 
     session_node_group = sglang_cfg.get("session_server_node_group")
     if session_node_group is not None:
-        num_nodes = max(1, int(cfg.cluster.get("num_nodes", 1)))
+        labels = (
+            [session_node_group]
+            if isinstance(session_node_group, str)
+            else [str(label) for label in session_node_group]
+        )
+        group_nodes = sum(
+            len(cluster.get_node_group(label).node_ranks) for label in labels
+        )
+        num_nodes = max(1, group_nodes)
         session_node_ranks = [idx % num_nodes for idx in range(num_session_servers)]
     else:
         session_node_ranks = [
@@ -151,7 +159,14 @@ def launch_sglang_embodied_session_server(
         router_node_rank = 0 if router_node_group is not None else rollout_node_ranks[0]
         session_router = SGLangRouterWorker.create_group(
             config=cfg,
-            router_cfg=sglang_cfg.get("router") or OmegaConf.create({}),
+            router_cfg=sglang_cfg.get("router")
+            or OmegaConf.create(
+                {
+                    "policy": "round_robin",
+                    "disable_retries": True,
+                    "disable_health_check": True,
+                }
+            ),
         ).launch(
             cluster=cluster,
             name=sglang_cfg.get("router_group_name", "SGLangRouterGroup"),

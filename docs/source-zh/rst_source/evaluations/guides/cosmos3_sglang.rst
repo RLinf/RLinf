@@ -3,70 +3,30 @@ Cosmos3 SGLang 评测
 
 使用 SGLang Diffusion 作为推理后端，在 LIBERO 上评测 Cosmos3-Nano 或 Cosmos3-Edge。RLinf 会按配置的并行度（支持 DP、TP、SP 与 CFG 并行）在 rollout GPU 上自动拉起 SGLang Diffusion server，并汇总 LIBERO 任务成功率。
 
-**步骤大纲**
+前置条件与准备
+--------------
 
-1. **安装环境**：配置包含 LIBERO 与 SGLang Diffusion 运行时的 ``.venv-sglang``。
-2. **准备权重与转换**：将 RLinf SFT 或 Diffusion-NFT checkpoint 导出为 ``model_diffusers``。
-3. **启动评测**：运行 Cosmos3-Edge 或 Cosmos3-Nano 的 LIBERO-Spatial 评测（评测直接调用 LIBERO 模拟器，无需准备训练数据集）。
-4. **评测输出与效果**：核对日志关键节点与汇总指标。
-5. **相关参数说明**：快速理解模型、SGLang 并行度与 LIBERO 评测配置项。
-6. **常见问题与注意事项**：排查常见报错，并查阅相关参考文档。
-
-安装环境
---------
-
-使用 ``--model cosmos3`` 与 ``--engine sglang`` 创建 ``.venv-sglang``，一次性安装 LIBERO、SGLang 0.5.19 Diffusion 运行时（含固定版本 ``FxxxxU/sglang@cf565fa`` 的 Cosmos3 扩展）以及 ``cosmos-framework``：
-
-.. code-block:: bash
-
-   unset PYTHONPATH
-   # 国内镜像可添加 --use-mirror
-   bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang
-   source .venv-sglang/bin/activate
-
-这个环境同时支持 SGLang 评测与 Cosmos3-Edge Diffusion-NFT 训练，且已自带 LIBERO 归一化统计文件 ``.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json``。
+- **硬件**：1–8 张 80 GB GPU（单卡即可完成快速验证，完整 LIBERO-Spatial 示例默认使用全部可用 rollout GPU）。
+- **环境**：按 :doc:`Cosmos3 监督微调与 NFT 训练 </rst_source/examples/embodied/sft_cosmos3>` 中的 :ref:`SGLang 训练与评测环境 <cosmos3-sglang-install>` 创建 ``.venv-sglang``，安装 LIBERO、Cosmos3 SGLang Diffusion 运行时及 ``cosmos-framework``\ （内含 ``libero_native_frame_wise_relative_rot6d.json``）。
+- **权重**：按 :ref:`导出为 Diffusers 格式 <cosmos3-checkpoint-conversion>` 将 RLinf SFT 或 Diffusion-NFT checkpoint 导出为 ``model_diffusers``。导出后 tokenizer 与 processor 文件已包含在内，评测可直接离线运行。
 
 .. note::
 
-   **精简纯评测模式**：如果只做 SGLang 评测、不需要 Cosmos3 训练依赖，可省略 ``--model cosmos3``，执行 ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``。
+   **精简纯评测模式**：如果只做 SGLang 评测、不需要 Cosmos3 训练依赖，可省略 ``--model cosmos3``，执行 ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``\ （国内镜像可添加 ``--use-mirror``）。这种模式不会安装 ``cosmos-framework``，需要将 ``action_stats_path`` 指向已有 SFT 环境中的 ``.venv/cosmos-framework/...``，或手动克隆仓库获取归一化统计文件：
 
-   这种模式不会安装 ``cosmos-framework``，需要将 ``action_stats_path`` 指向已有 SFT 环境中的 ``.venv/cosmos-framework/...``，或手动克隆仓库获取归一化统计文件：
+   .. tab-set::
 
-   .. code-block:: bash
+      .. tab-item:: 海外源
 
-      # 国内镜像：https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git
-      git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+         .. code-block:: bash
 
-准备权重与转换
---------------
+            git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
 
-SGLang 评测读取 Diffusers 组件目录 ``model_diffusers``。如果本地还没有对应版本的 Diffusers 基座模型，先下载作为导出模板：
+      .. tab-item:: 国内镜像
 
-.. code-block:: bash
+         .. code-block:: bash
 
-   # 国内镜像可先执行：export HF_ENDPOINT=https://hf-mirror.com
-   # Cosmos3-Edge 模板：
-   hf download nvidia/Cosmos3-Edge \
-     --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
-     --local-dir ./assets/Cosmos3-Edge
-   # 或 Cosmos3-Nano 模板：
-   # hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
-
-将 RLinf SFT 或 Diffusion-NFT checkpoint 导出为 ``model_diffusers``：
-
-.. code-block:: bash
-
-   python -m toolkits.cosmos3.convert_checkpoint \
-     --src ./logs/<时间戳>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
-     --base-model-path ./assets/Cosmos3-Edge \
-     --out ./assets/cosmos3-edge-policy-liberoall-10k
-
-``--src`` 按训练阶段选择：
-
-- **SFT checkpoint**：``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。默认导出在线权重；传入 ``--use-ema-weights`` 可改为导出 SFT EMA 权重。
-- **Diffusion-NFT checkpoint**：``.../checkpoints/global_step_<N>/actor/nft_rollout_state.pt``\ （rollout 使用的滞后 NFT EMA 权重）或 ``.../actor/model_state_dict/full_weights.pt``\ （actor 在线权重）。导出这两个文件都不要加 ``--use-ema-weights``。
-
-输出目录 ``<out>/model_diffusers`` 不能已存在，且必须位于 ``--base-model-path`` 之外。导出完成后，tokenizer 与 processor 文件已包含在 ``model_diffusers`` 内，评测可直接离线运行。
+            git clone https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
 
 启动评测
 --------
@@ -83,11 +43,19 @@ Cosmos3-Edge（LIBERO-Spatial）
        model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
        action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-在仓库根目录启动评测（也可在命令行覆盖这两个路径）：
+在仓库根目录启动评测：
 
 .. code-block:: bash
 
    bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+
+也可以不修改 YAML，直接在命令行覆盖这两个路径：
+
+.. code-block:: bash
+
+   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
+     rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+     rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
 Cosmos3-Nano（LIBERO-Spatial）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
