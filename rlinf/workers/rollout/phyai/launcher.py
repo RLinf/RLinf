@@ -32,6 +32,7 @@ import yaml
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.scheduler import Cluster, PlacementStrategy, Worker
+from rlinf.utils.http_client import no_proxy_env
 from rlinf.utils.logging import get_logger
 
 # Child bootstrap that watches its parent PID in a daemon thread and kills its
@@ -82,7 +83,10 @@ class PhyAIServiceWorker(Worker):
         self._gateway_http_port: Optional[int] = None
         self._gateway_grpc_port: Optional[int] = None
         self._gateway_url: Optional[str] = None
-        self._child_env = os.environ.copy()
+        # Strip HTTP/gRPC proxy variables so the model server and Gateway never
+        # route loopback health probes or inference RPCs through a user proxy.
+        with no_proxy_env():
+            self._child_env = os.environ.copy()
         # RLinf injects distributed-runtime variables (WORLD_SIZE, RANK, ...)
         # into every Worker process. They must not leak into the PhyAI model
         # server or Gateway subprocess: phyai reads WORLD_SIZE to infer the
@@ -217,11 +221,12 @@ class PhyAIServiceWorker(Worker):
         if self._gateway_url is None or self._server_port is None:
             return False
         try:
-            response = requests.get(
-                f"{self._gateway_url}/v1/backends",
-                timeout=2,
-                proxies={"http": None, "https": None},
-            )
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get(
+                    f"{self._gateway_url}/v1/backends",
+                    timeout=2,
+                )
             if response.status_code != 200:
                 return False
             endpoint = f"127.0.0.1:{self._server_port}"
@@ -369,8 +374,18 @@ def _resolve_directory(value, field: str) -> Path:
     return path.resolve()
 
 
-def _format_log_hint(log_path: Optional[Path]) -> str:
-    return f" See {log_path} for details." if log_path is not None else ""
+def _format_log_hint(log_path: Optional[Path], tail_lines: int = 20) -> str:
+    if log_path is None:
+        return ""
+    hint = f" See {log_path} for details."
+    try:
+        lines = log_path.read_text(errors="replace").splitlines()
+    except OSError:
+        return hint
+    if not lines:
+        return hint
+    tail = "\n".join(lines[-tail_lines:])
+    return f"{hint}\n--- tail of {log_path.name} ---\n{tail}"
 
 
 def _wait_for_tcp(
@@ -419,34 +434,34 @@ def _wait_for_gateway(
     server_log_path: Optional[Path] = None,
 ) -> None:
     last_error = None
-    while time.monotonic() < deadline:
-        gateway_code = gateway_proc.poll()
-        if gateway_code is not None:
-            raise RuntimeError(
-                f"PhyAI Gateway exited with code {gateway_code} before becoming ready."
-                f"{_format_log_hint(gateway_log_path)}"
-            )
-        server_code = server_proc.poll()
-        if server_code is not None:
-            raise RuntimeError(
-                "PhyAI model server exited with code "
-                f"{server_code} while waiting for Gateway."
-                f"{_format_log_hint(server_log_path)}"
-            )
-        try:
-            response = requests.get(
-                f"{gateway_url}/v1/backends",
-                timeout=2,
-                proxies={"http": None, "https": None},
-            )
-            if response.status_code == 200:
-                if _backend_is_healthy(
-                    response.json().get("backends", []), model_name, endpoint
-                ):
-                    return
-        except (requests.RequestException, ValueError) as error:
-            last_error = error
-        time.sleep(1)
+    with requests.Session() as session:
+        session.trust_env = False
+        while time.monotonic() < deadline:
+            gateway_code = gateway_proc.poll()
+            if gateway_code is not None:
+                raise RuntimeError(
+                    f"PhyAI Gateway exited with code {gateway_code} before becoming ready."
+                    f"{_format_log_hint(gateway_log_path)}"
+                )
+            server_code = server_proc.poll()
+            if server_code is not None:
+                raise RuntimeError(
+                    "PhyAI model server exited with code "
+                    f"{server_code} while waiting for Gateway."
+                    f"{_format_log_hint(server_log_path)}"
+                )
+            try:
+                response = session.get(f"{gateway_url}/v1/backends", timeout=2)
+                if response.status_code == 200:
+                    backends = response.json().get("backends", [])
+                    if _backend_is_healthy(backends, model_name, endpoint):
+                        return
+                    last_error = f"HTTP 200 with backends={backends!r}"
+                else:
+                    last_error = f"HTTP {response.status_code}: {response.text[:200]!r}"
+            except (requests.RequestException, ValueError) as error:
+                last_error = error
+            time.sleep(1)
     raise RuntimeError(
         f"Timed out waiting for healthy PhyAI Gateway backend at {gateway_url}; "
         f"last error: {last_error!r}.{_format_log_hint(gateway_log_path)}"

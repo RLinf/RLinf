@@ -6580,6 +6580,120 @@ def test_phyai_launcher_health_wait_fails_fast_when_server_exits(monkeypatch):
         )
 
 
+def test_phyai_service_worker_strips_proxy_env_for_subprocesses(monkeypatch):
+    import os
+
+    from rlinf.workers.rollout.phyai.launcher import PhyAIServiceWorker
+
+    def init_scheduler(worker):
+        worker._rank = 0
+        worker._world_size = 1
+        worker._group_name = "PhyAIServiceGroup"
+        worker._logger = logging.getLogger("phyai-launcher-test")
+        worker._stacklevel = 1
+
+    monkeypatch.setattr(Worker, "__init__", init_scheduler)
+    proxy_vars = (
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "grpc_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "GRPC_PROXY",
+    )
+    for var in proxy_vars:
+        monkeypatch.setenv(var, "http://10.10.20.100:1089")
+
+    worker = PhyAIServiceWorker(OmegaConf.create({}))
+
+    for var in proxy_vars:
+        assert var not in worker._child_env
+        assert os.environ[var] == "http://10.10.20.100:1089"
+
+
+def test_phyai_launcher_wait_for_gateway_bypasses_proxies_and_reports_unhealthy(
+    monkeypatch, tmp_path
+):
+    import json
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from rlinf.workers.rollout.phyai.launcher import _wait_for_gateway
+
+    state = {"healthy": True}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(
+                {
+                    "backends": [
+                        {
+                            "model_name": "pi05",
+                            "endpoint": "127.0.0.1:50063",
+                            "healthy": state["healthy"],
+                        }
+                    ]
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for var in (
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ):
+            monkeypatch.setenv(var, "http://127.0.0.1:1")
+
+        alive = SimpleNamespace(poll=lambda: None)
+        _wait_for_gateway(
+            alive,
+            alive,
+            f"http://127.0.0.1:{port}",
+            "pi05",
+            "127.0.0.1:50063",
+            time.monotonic() + 5.0,
+        )
+
+        state["healthy"] = False
+        log_path = tmp_path / "phyai-gateway-0.log"
+        log_path.write_text("gateway line 1\ngateway probe failed\n")
+        with pytest.raises(RuntimeError) as exc_info:
+            _wait_for_gateway(
+                alive,
+                alive,
+                f"http://127.0.0.1:{port}",
+                "pi05",
+                "127.0.0.1:50063",
+                time.monotonic() + 0.2,
+                gateway_log_path=log_path,
+            )
+        message = str(exc_info.value)
+        assert "HTTP 200 with backends=" in message
+        assert "'healthy': False" in message
+        assert "gateway probe failed" in message
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_phyai_launcher_parent_watchdog_kills_orphaned_child(tmp_path):
     import os
     import signal

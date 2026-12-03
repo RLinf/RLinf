@@ -1284,6 +1284,32 @@ def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
     assert np.array_equal(decoded["actions"], response_actions)
 
 
+def test_no_proxy_env_strips_http_and_grpc_proxies_and_restores_them(monkeypatch):
+    from rlinf.utils.http_client import no_proxy_env
+
+    proxy_vars = (
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "grpc_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "GRPC_PROXY",
+    )
+    for var in proxy_vars:
+        monkeypatch.setenv(var, f"http://proxy.invalid/{var}")
+    monkeypatch.setenv("RLINF_UNRELATED_VAR", "keep")
+
+    with no_proxy_env():
+        for var in proxy_vars:
+            assert var not in os.environ
+        assert os.environ["RLINF_UNRELATED_VAR"] == "keep"
+
+    for var in proxy_vars:
+        assert os.environ[var] == f"http://proxy.invalid/{var}"
+
+
 def test_loss_weights_count_every_step_of_an_unmasked_trajectory_and_keep_filters():
     from rlinf.utils.utils import add_loss_weights
 
