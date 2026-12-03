@@ -920,22 +920,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if self.is_optimizer_offloaded:
             self.load_optimizer(self.device)
 
-        ppo_video = (
-            self.cfg.env.train.get("video_cfg", {}).get("ppo_overlay", False)
-            and self.cfg.env.train.video_cfg.save_video
-        )
-        self._ppo_video_rows = [] if ppo_video else None
-        if ppo_video and (
-            self.cfg.actor.model.model_type != "cosmos3"
-            or self.cfg.algorithm.loss_type != "actor_critic"
-            or self.cfg.algorithm.logprob_type != "chunk_level"
-            or self.cfg.algorithm.reward_type != "chunk_level"
-            or self.cfg.algorithm.get("recompute_logprobs", False)
-            or self.cfg.runner.get("use_training_pipeline", False)
-        ):
-            raise ValueError(
-                "PPO video overlay requires synchronous Cosmos3 chunk-level PPO without logprob recomputation."
-            )
         self.model.train()
         self._order_training_batch()
 
@@ -944,8 +928,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             for pool in self.rollout_batches:
                 append_to_dict(metrics, self.recompute_prev_logprobs(pool))
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        for training_epoch in range(update_epoch):
-            self._ppo_video_epoch = training_epoch + 1
+        for _ in range(update_epoch):
             # See PPO paper for details. https://arxiv.org/abs/1707.06347
             for micro_batches in self._global_batches():
                 global_batch_rows = sum(
@@ -973,16 +956,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 if len(lr_list) > 1:
                     data["critic/lr"] = lr_list[1]
                 append_to_dict(metrics, data)
-        if ppo_video:
-            from rlinf.utils.rollout_video import write_video_metrics
-
-            write_video_metrics(
-                self.cfg.runner.logger.log_path,
-                self.version,
-                self._rank,
-                self._ppo_video_rows,
-            )
-            self._ppo_video_rows = None
         # put LR scheduler step here
         self.lr_scheduler.step()
         self.optimizer.zero_grad()
@@ -1126,26 +1099,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self.cfg.algorithm.clip_log_ratio_max
                 )
 
-        sample_metrics = None
-        if getattr(self, "_ppo_video_rows", None) is not None:
-            sample_metrics = {}
-            loss_kwargs["per_sample_metrics"] = sample_metrics
         loss, metrics_data = policy_loss(**loss_kwargs)
-        if sample_metrics is not None:
-            from rlinf.utils.rollout_video import collect_video_metrics
-
-            sample_metrics["raw_advantage"] = returns - prev_values
-            sample_metrics["rollout_value"] = prev_values
-            sample_metrics["reward"] = micro_batch["rewards"].sum(dim=-1)
-            self._ppo_video_rows.extend(
-                collect_video_metrics(
-                    forward_inputs["video_sample_id"],
-                    sample_metrics,
-                    actor_rank=self._rank,
-                    update_epoch=self._ppo_video_epoch,
-                    optimizer_step=self.optimizer_steps + 1,
-                )
-            )
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)

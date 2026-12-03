@@ -54,10 +54,6 @@ else
     export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa
     # LIBERO already runs one simulator per process.
     export LP_NUM_THREADS="${LP_NUM_THREADS:-1}"
-    if ! "$VIRTUAL_ENV/bin/python" -c 'from mujoco.osmesa import GLContext; ctx = GLContext(16, 16); ctx.make_current(); ctx.free()'; then
-        printf '[Cosmos3 PPO] Cannot initialize the OSMesa software renderer.\n' >&2
-        return 1
-    fi
     printf '[Cosmos3 PPO] LIBERO renderer: OSMesa (CPU)\n'
 fi
 export ROBOT_PLATFORM=LIBERO

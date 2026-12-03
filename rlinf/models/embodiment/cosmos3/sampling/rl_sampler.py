@@ -134,15 +134,3 @@ def gaussian_logprob(
         - 0.5 * (residual / safe_sigma) ** 2
     )
     return torch.where(active, score, torch.zeros_like(score))
-
-
-def gaussian_entropy(
-    sigma: torch.Tensor, *, mask: torch.Tensor | None = None
-) -> torch.Tensor:
-    """Return per-coordinate entropy for unmasked stochastic entries."""
-    active = sigma > 0
-    if mask is not None:
-        active = active & mask.to(device=sigma.device, dtype=torch.bool)
-    safe_sigma = torch.where(active, sigma, torch.ones_like(sigma))
-    entropy = 0.5 * math.log(2 * math.pi * math.e) + torch.log(safe_sigma)
-    return torch.where(active, entropy, torch.zeros_like(entropy))
