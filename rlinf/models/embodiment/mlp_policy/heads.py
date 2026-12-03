@@ -356,8 +356,10 @@ class FixedStdMLPActor(PrefixActorHead):
         self.fixed_std = float(cfg.get("fixed_std", 0.002))
         if self.fixed_std <= 0.0:
             raise ValueError(f"fixed_std must be positive, got {self.fixed_std}.")
+        # Default to unbounded outputs so physical action spaces (e.g. rad/m)
+        # match unnormalized Stage-1 ref_chunk actions unless bounded explicitly.
         self.action_bound = _build_action_bound(
-            cfg, action_dim=action_dim, default_mode="tanh"
+            cfg, action_dim=action_dim, default_mode="none"
         )
 
     def bound_actions(self, actions: torch.Tensor) -> torch.Tensor:
@@ -433,8 +435,10 @@ class DeterministicMLPActor(PrefixActorHead):
         )
         self.mlp = nn.Sequential(*layers)
         self.noise_sigma = float(cfg.get("noise_sigma", 0.1))
+        # Default to unbounded outputs so physical action spaces (e.g. rad/m)
+        # match unnormalized Stage-1 ref_chunk actions unless bounded explicitly.
         self.action_bound = _build_action_bound(
-            cfg, action_dim=action_dim, default_mode="clamp"
+            cfg, action_dim=action_dim, default_mode="none"
         )
 
     def bound_actions(self, actions: torch.Tensor) -> torch.Tensor:

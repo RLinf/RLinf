@@ -367,6 +367,7 @@ actor:
       hidden_dims: [256, 256]
       activation: relu
       noise_sigma: 0.1
+      action_bound: clamp
     critic_head:
       name: multi_q_mlp
       hidden_dims: [256, 256]

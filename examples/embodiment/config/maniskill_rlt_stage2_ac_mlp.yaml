@@ -338,6 +338,7 @@ actor:
       hidden_dims: [256, 256, 256]
       activation: tanh
       fixed_std: 0.002
+      action_bound: tanh
     critic_head:
       name: multi_q_mlp
       hidden_dims: [256, 256, 256]

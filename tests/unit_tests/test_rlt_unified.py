@@ -461,6 +461,53 @@ def test_fixed_std_actor_action_bound_none_tanh_clamp():
     assert torch.allclose(mean_clamp[0], torch.tensor([2.0, -1.5, 0.5, 4.0]))
 
 
+def test_prefix_actor_heads_default_to_unbounded_action_bound():
+    """Omitting action_bound must not silently squash physical actions to [-1, 1]."""
+    state = torch.zeros((2, 6))
+    ref = torch.zeros((2, 8))
+    target = torch.tensor([3.0, -3.0, 0.5, 5.0])
+
+    fixed_head = FixedStdMLPActor(
+        state_dim=6,
+        reference_dim=8,
+        action_dim=4,
+        cfg={"hidden_dims": [8], "fixed_std": 0.001},
+    )
+    assert fixed_head.action_bound.mode == "none"
+    with torch.no_grad():
+        fixed_head.actor_mean.weight.zero_()
+        fixed_head.actor_mean.bias.copy_(target)
+    fixed_out, _ = fixed_head(
+        state,
+        ref,
+        deterministic=True,
+        apply_reference_dropout=False,
+        reference_dropout_prob=0.0,
+        apply_action_noise=False,
+    )
+    assert torch.allclose(fixed_out[0], target)
+
+    det_head = DeterministicMLPActor(
+        state_dim=6,
+        reference_dim=8,
+        action_dim=4,
+        cfg={"hidden_dims": [8], "noise_sigma": 0.1},
+    )
+    assert det_head.action_bound.mode == "none"
+    with torch.no_grad():
+        det_head.mlp[-1].weight.zero_()
+        det_head.mlp[-1].bias.copy_(target)
+    det_out, _ = det_head(
+        state,
+        ref,
+        deterministic=True,
+        apply_reference_dropout=False,
+        reference_dropout_prob=0.0,
+        apply_action_noise=False,
+    )
+    assert torch.allclose(det_out[0], target)
+
+
 def test_td3_target_actions_respect_configured_action_bound():
     torch.manual_seed(0)
 
