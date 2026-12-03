@@ -11,6 +11,11 @@ cpu_offload: False            # whether to offload parameters and gradients to C
 offload_pin_memory: False     # whether FSDP2's CPU offload policy should pin memory when cpu_offload is True
 reshard_after_forward: True   # if True, FSDP2 will reshard parameters after forward pass to save memory
 
+# FSDP2 only (PyTorch >= 2.7): module class names whose parameters stay
+# replicated, i.e. excluded from sharding (same string convention as the
+# wrap policy's module_classes_to_wrap).
+ignored_module_classes: []
+
 enable_gradient_accumulation: True  # if True, gradient accumulation will be enabled for FSDP/FSDP2 training, which will enhance training performance but increase memory usage.
 forward_prefetch: False             # if True, FSDP will explicitly prefetches the next upcoming all-gather while executing in the forward pass. only use with static graphs. Overlaps communication with computation to improve performance.
 limit_all_gathers: False            # if True, FSDP will synchronizes CPU threads to limit the number of concurrent all-gathers. Only affects strategies that schedule all-gathers

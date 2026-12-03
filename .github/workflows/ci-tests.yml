@@ -212,6 +212,9 @@ jobs:
               - *shared
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
+              - 'rlinf/workers/sft/fsdp_sft_worker.py'
+              - 'rlinf/workers/sft/encode_overlap.py'
+              - 'rlinf/models/embodiment/fastwam/fastwam_policy.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/prefix_features.py'
               - 'toolkits/rlt/**'
