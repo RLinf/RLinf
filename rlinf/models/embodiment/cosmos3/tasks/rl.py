@@ -243,8 +243,6 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         self,
         forward_inputs: dict[str, torch.Tensor],
         compute_values: bool = True,
-        *,
-        return_sde_params: bool = False,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         """Re-evaluate the cached state/output without resampling the WAM path."""
@@ -271,25 +269,13 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
             )
         score_mask = self._score_mask(context)
         logprobs = rl_sampler.gaussian_logprob(action_next, mean, std, mask=score_mask)
-        scored_actions = (
-            slice(None),
-            slice(self.action_chunk),
-            slice(self.score_dim),
-        )
-        output = {
-            "logprobs": logprobs[scored_actions].contiguous(),
+        return {
+            "logprobs": logprobs[:, : self.action_chunk, : self.score_dim].contiguous(),
             "values": self._value(features)
             if compute_values
             else torch.zeros(state.shape[0], device=state.device),
             "entropy": torch.zeros(state.shape[0], 1, device=state.device),
         }
-        if return_sde_params:
-            output.update(
-                sde_mean=mean[scored_actions],
-                sde_std=std[scored_actions],
-                sde_mask=score_mask[scored_actions],
-            )
-        return output
 
 
 def _read_ppo_checkpoint(checkpoint_path: str) -> dict[str, torch.Tensor]:

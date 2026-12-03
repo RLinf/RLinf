@@ -36,7 +36,6 @@ runner:
   weight_sync_interval: 1
 
 algorithm:
-  freeze_actor_updates: false
   normalize_advantages: true
   kl_penalty: kl
   group_size: 1
