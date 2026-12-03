@@ -318,7 +318,8 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
 
 @pytest.mark.parametrize("backend", ["full", "lora", "nccl"])
 @pytest.mark.parametrize("supports_abort", [True, False])
-def test_lost_start_ack(backend, supports_abort):
+@pytest.mark.parametrize("response_status", [None, 408])
+def test_lost_start_ack(backend, supports_abort, response_status):
     client = WteHttpClient("http://receiver")
     client._wte_initialized = True
     calls = []
@@ -326,6 +327,10 @@ def test_lost_start_ack(backend, supports_abort):
     def post(path, body):
         calls.append((path, body))
         if path == "/start_weight_update":
+            if response_status is not None:
+                response = requests.Response()
+                response.status_code = response_status
+                raise requests.HTTPError("gateway timeout", response=response)
             raise requests.ConnectionError("lost start response")
         assert path == "/abort_weight_update"
         if not supports_abort:
@@ -342,7 +347,7 @@ def test_lost_start_ack(backend, supports_abort):
 
     with patch.object(client, "_post", side_effect=post):
         with pytest.raises(
-            requests.ConnectionError if supports_abort else RuntimeError
+            requests.RequestException if supports_abort else RuntimeError
         ):
             sync()
         assert calls[0][0] == "/start_weight_update"
