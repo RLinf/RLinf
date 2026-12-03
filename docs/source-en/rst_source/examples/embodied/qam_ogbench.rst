@@ -107,6 +107,22 @@ The native single-GPU run makes 1,000,000 updates. It evaluates 50 episodes ever
 Visualization and Results
 -------------------------
 
+.. list-table:: Single-GPU offline AntMaze run
+   :header-rows: 1
+
+   * - Training step
+     - Training seed (1 seed)
+     - Evaluation episodes
+     - GPU
+     - Training commit
+     - eval/success
+   * - 1,000,000
+     - 10001
+     - 50
+     - NVIDIA A800-SXM4-80GB
+     - 53ebde23
+     - 0.9800
+
 Open TensorBoard to compare the independent runs:
 
 .. code-block:: bash

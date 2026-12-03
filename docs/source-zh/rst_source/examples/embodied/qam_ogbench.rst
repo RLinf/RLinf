@@ -107,6 +107,22 @@ QAM 的工作方式
 可视化与结果
 ------------
 
+.. list-table:: AntMaze 单卡离线训练
+   :header-rows: 1
+
+   * - 训练步数
+     - 训练种子（1 个）
+     - 评估回合数
+     - GPU
+     - 训练提交
+     - eval/success
+   * - 1,000,000
+     - 10001
+     - 50
+     - NVIDIA A800-SXM4-80GB
+     - 53ebde23
+     - 0.9800
+
 启动 TensorBoard 查看各次独立运行：
 
 .. code-block:: bash
