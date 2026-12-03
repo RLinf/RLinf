@@ -96,6 +96,51 @@ class BehaviorProcess:
     def get_activity_name(self):
         return self.instance_loader.activity_name
 
+    def get_scene_state(self, env_idx: int):
+        """Read scene geometry, robot state and cameras in one actor call."""
+        from omnigibson.object_states import Open, ToggledOn
+        from omnigibson.utils.transform_utils import relative_pose_transform
+
+        scene = self.env.scenes[env_idx]
+        robot = self.env.task.get_agent(self.env, env_idx)
+        base = robot.get_position_orientation()
+
+        def pose(prim):
+            pos, quat = relative_pose_transform(*prim.get_position_orientation(), *base)
+            return [round(x, 5) for x in (*pos.tolist(), *quat.tolist())]
+
+        objects = {}
+        for obj in scene.objects:
+            if obj is robot:
+                continue
+            entry = {"category": obj.category, "pose": pose(obj)}
+            parts = {
+                name: {"type": link.meta_link_type, "pose": pose(link)}
+                for name, link in obj.links.items()
+                if link.is_meta_link
+            }
+            states = getattr(obj, "states", {}) or {}
+            if Open in states:
+                entry["open"] = bool(states[Open].get_value())
+            if ToggledOn in states:
+                switch = states[ToggledOn]
+                entry["toggled_on"] = bool(switch.get_value())
+                if switch.marker is not None:
+                    parts["toggle_marker"] = {
+                        "type": "toggle_region",
+                        "pose": pose(switch.marker),
+                    }
+            if parts:
+                entry["parts"] = parts
+            objects[obj.name] = entry
+
+        obs, _ = self.env.get_obs(env_indices=[env_idx])
+        self._restore_legacy_base_velocity(obs, [env_idx])
+        return obs, {
+            "objects": objects,
+            "scene_step": int(self.env.episode_steps[env_idx]),
+        }
+
     def _restore_legacy_base_velocity(self, observations, env_indices):
         # 3.9.3 reports robot-frame velocity. Legacy RLinf observations end in raw base joint velocities.
         if not self.use_legacy_proprio:
@@ -155,8 +200,10 @@ class BehaviorProcess:
             )
         return tuple(zip(*results))
 
-    def reset(self, reset_indices=None, get_obs=True):
-        self.instance_loader.prepare_reset(self.env, reset_indices=reset_indices)
+    def reset(self, reset_indices=None, get_obs=True, *, instance_ids=None):
+        self.instance_loader.prepare_reset(
+            self.env, reset_indices=reset_indices, instance_ids=instance_ids
+        )
         result = self.env.reset(env_indices=reset_indices, get_obs=get_obs)
         if not get_obs:
             return None, None
@@ -333,14 +380,23 @@ class BehaviorProcessPool:
             if slice_positions_by_proc[sp]
         ]
 
-    def env_reset_slice(self, global_start: int, num_envs: int):
-        """Reset envs in ``[global_start, global_start + num_envs)``."""
+    def env_reset_slice(self, global_start: int, num_envs: int, *, instance_ids=None):
+        """Reset a slice, optionally with one cached instance ID per row."""
+        if instance_ids is not None and len(instance_ids) != num_envs:
+            raise ValueError("Expected one BEHAVIOR instance ID per environment.")
         if num_envs == 0:
             return [], []
         plan = self._slice_plan(global_start, num_envs)
         refs = [
-            self.env_processes[sp].reset.remote(local_rows)
-            for sp, _positions, local_rows in plan
+            self.env_processes[sp].reset.remote(
+                local_rows,
+                instance_ids=(
+                    None
+                    if instance_ids is None
+                    else [instance_ids[p] for p in positions]
+                ),
+            )
+            for sp, positions, local_rows in plan
         ]
 
         shard_results = ray.get(refs)
@@ -498,9 +554,21 @@ class BehaviorEnv(gym.Env):
         self._ensure_pool()
         self._load_tasks_cfg(self.pool.activity_name)
 
-    def env_reset(self):
+    def env_reset(self, *, instance_ids=None):
         self._ensure_pool()
-        return self.pool.env_reset_slice(self.pool_offset, self.num_envs)
+        return self.pool.env_reset_slice(
+            self.pool_offset, self.num_envs, instance_ids=instance_ids
+        )
+
+    def get_scene_state(self, index: int = 0):
+        """Read one row of this environment's slice without stepping or resetting."""
+        if not 0 <= index < self.num_envs:
+            raise IndexError(index)
+        self._ensure_pool()
+        [(shard, _, rows)] = self.pool._slice_plan(self.pool_offset + index, 1)
+        actor = self.pool.env_processes[shard]
+        obs, scene = ray.get(actor.get_scene_state.remote(rows[0]))
+        return self._wrap_obs(obs), scene
 
     def env_chunk_step(self, chunk_actions: torch.Tensor):
         self._ensure_pool()
@@ -574,10 +642,11 @@ class BehaviorEnv(gym.Env):
     def _calc_step_reward(self, reward):
         return self.reward_coef * reward
 
-    def reset(self):
+    def reset(self, *, instance_ids=None):
+        """Reset this slice, optionally selecting a cached instance per row."""
         if self.enable_offload and self.pool is None:
             self._init_env()
-        raw_obs, infos = self.env_reset()
+        raw_obs, infos = self.env_reset(instance_ids=instance_ids)
         self._steps_since_reset = 0
         obs = self._wrap_obs(raw_obs)
         rewards = torch.zeros(self.num_envs, dtype=bool)
