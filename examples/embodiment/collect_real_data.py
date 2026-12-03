@@ -440,7 +440,7 @@ class DataCollector(Worker):
                 if request_stop is not None:
                     request_stop()
         if self._run_future is not None:
-            await asyncio.shield(self._run_future)
+            await asyncio.wait([self._run_future])
         else:
             self._close_resources()
 

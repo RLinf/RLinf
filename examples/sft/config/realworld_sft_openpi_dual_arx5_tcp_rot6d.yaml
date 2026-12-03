@@ -11,18 +11,6 @@ hydra:
   searchpath:
     - file://${oc.env:EMBODIED_PATH}/config/
 
-# Dual-ARX5 tcp_rot6d SFT on the openpi Pi0.5 path. The custom
-# LeRobot loader handles sampling and collation; model-facing transforms come
-# from the canonical RLinf pi05_dualarx5_tcp_rot6d data config.
-#
-# Replace the path and repository placeholders below before launching. When
-# train_data_paths points directly at a dataset, repo_id may remain empty. When
-# it points at an HF_LEROBOT_HOME-style parent, set repo_id to the dataset's
-# relative repository ID.
-#
-# Norm stats are loaded from actor.model.openpi_data.norm_stats_path
-# and describe the physical 20-dimensional state/actions before model padding.
-
 cluster:
   num_nodes: 1
   component_placement:
@@ -39,11 +27,10 @@ runner:
   max_epochs: -1
   max_steps: 30000
   val_check_interval: -1
-  save_interval: -1
+  save_interval: 1000
 
 data:
   train_data_paths: /path/to/dual_arx5_dataset
-  repo_id: ""
   num_workers: 4
 
 algorithm:
@@ -58,7 +45,7 @@ actor:
   seed: 0
 
   model:
-    precision: null
+    precision: fp32
     # Download JAX base: gs://openpi-assets/checkpoints/pi05_base
     # Convert with jax_to_openpi; model_path must point to the local output
     # directory containing RLinf OpenPI model.safetensors.

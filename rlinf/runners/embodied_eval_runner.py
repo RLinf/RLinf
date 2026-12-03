@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import signal
 import time
 import typing
 
@@ -73,6 +74,10 @@ class EmbodiedEvalRunner:
             output_channel=self.env_channel,
         )
 
+        while not env_handle.done():
+            if rollout_handle.done():
+                rollout_handle.wait()
+            time.sleep(0.05)
         env_results = env_handle.wait()
         env_decoupled_mode = self.cfg.runner.get("enable_decoupled_mode", False)
         if not env_decoupled_mode:
@@ -85,8 +90,16 @@ class EmbodiedEvalRunner:
         else:
             rollout_metrics = {}
 
-        env_metrics_list = [results for results in env_results if results is not None]
-        eval_metrics = compute_evaluate_metrics(env_metrics_list)
+        finalized = self.env.execute_on(0).finalize_eval_results(env_results).wait()[0]
+        if finalized is not None:
+            eval_metrics, out_dir = finalized
+            if out_dir is not None:
+                self.logger.info(f"Wrote evaluation results to {out_dir}")
+        else:
+            env_metrics_list = [
+                results for results in env_results if results is not None
+            ]
+            eval_metrics = compute_evaluate_metrics(env_metrics_list)
         eval_metrics.update(rollout_metrics)
         return eval_metrics
 
@@ -94,8 +107,15 @@ class EmbodiedEvalRunner:
         start_time = time.time()
         try:
             eval_metrics = self.evaluate()
+        except KeyboardInterrupt:
+            self.metric_logger.finish()
+            return
         finally:
-            self.env.close_eval_envs().wait()
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                self.env.close_eval_envs().wait()
+            finally:
+                signal.signal(signal.SIGINT, previous)
         eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
         self.logger.info(eval_metrics)
         self.metric_logger.log(step=0, data=eval_metrics)

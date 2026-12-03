@@ -37,11 +37,7 @@ def _parse_image(image) -> np.ndarray:
 
 
 def _rearrange_state(state: np.ndarray) -> np.ndarray:
-    # RealWorldEnv._wrap_obs concatenates the env state dict in alphabetical
-    # key order, so the rot6d env emits [L_grip, R_grip, L_xyz, L_rot6d,
-    # R_xyz, R_rot6d] (gripper_position < tcp_pose_rot6d). Reorder to
-    # training-time [L_xyz, L_rot6d, L_grip, R_xyz, R_rot6d, R_grip] so
-    # RigidBodyDeltaActions sees state and actions in identical slot order.
+    # Match the per-arm action layout before normalization.
     s = np.asarray(state)[..., :_STATE_SLICE_DIM]
     return np.concatenate(
         [s[..., 2:11], s[..., 0:1], s[..., 11:20], s[..., 1:2]], axis=-1

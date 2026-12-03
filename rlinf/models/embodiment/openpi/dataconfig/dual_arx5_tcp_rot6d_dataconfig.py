@@ -53,7 +53,7 @@ class DualARX5TcpRot6dDataConfig(DataConfigFactory):
                         "observation/extra_view_image-1": "extra_view_image-1",
                         "observation/state": "state",
                         "actions": "actions",
-                        "prompt": "prompt",
+                        "prompt": "task",
                     }
                 )
             ]

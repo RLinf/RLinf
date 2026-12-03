@@ -665,6 +665,8 @@ class DualARX5Env(gym.Env):
         self._steps = 0
         reset_info: dict[str, Any] = {"arx5_reset_degraded": False}
         if self._arms:
+            for arm in self._arms:
+                arm.command_gripper(np.asarray([arm.gripper_open]))
             targets = (
                 self.config.joint_reset_qpos
                 if self.config.joint_reset_qpos is not None

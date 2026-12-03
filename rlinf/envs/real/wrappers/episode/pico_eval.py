@@ -24,34 +24,7 @@ from .pico_control import PicoEpisodeControlWrapper
 
 
 class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
-    """Let an operator pace and score a policy rollout from the Pico buttons.
-
-    The shared evaluation loop owns the episode lifecycle. It resets the
-    environment before the first chunk and, with ``auto_reset``, after every
-    chunk in which an episode ended. This wrapper only decides when an episode
-    may start and how it ends: ``reset`` blocks until the start button is
-    pressed, and the success or failure button ends the episode with reward 1.0
-    or 0.0. Later steps of the action chunk that contained the press are not
-    executed.
-
-    The loop runs ``rollout_epoch * max_steps_per_rollout_epoch`` environment
-    steps in total, so one evaluation can contain any number of episodes. The
-    reset the loop issues after the last chunk has no episode to serve and
-    returns the last observation without moving the robot or waiting for the
-    start button, and restarts the step count.
-
-    When ``teleop`` provides a Pico reader, the wrapper reads button events from
-    it. Otherwise it opens its own button-only reader on ``zmq_addr``, which
-    :meth:`close` releases.
-
-    Args:
-        env: Environment whose ``unwrapped`` object provides ``observe()``.
-        budget_steps: Environment steps in the whole evaluation.
-        zmq_addr: Pico ZMQ endpoint for the wrapper's own reader. ``None``
-            selects the reader's default endpoint.
-        max_stale_s: Age in seconds after which Pico data counts as lost.
-            ``None`` selects the reader's default.
-    """
+    """Gate and score policy episodes within a shared evaluation step budget."""
 
     def __init__(
         self,
@@ -86,12 +59,7 @@ class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
 
     @classmethod
     def from_cfg(cls, env: gym.Env, cfg: Mapping[str, Any]) -> PicoEvalControlWrapper:
-        """Build the wrapper from the ``env.eval`` configuration.
-
-        Raises:
-            ValueError: If a setting contradicts the lifecycle this wrapper
-                relies on. The message names the offending key.
-        """
+        """Build the wrapper from the evaluation configuration."""
         if not cfg.get("auto_reset", True):
             raise ValueError(
                 "pico_reward_wrapper 'eval' requires auto_reset: true so the "
@@ -123,6 +91,8 @@ class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
                 "to provide observe() for a fresh observation after the start button."
             )
         rollout_epoch = cfg.get("rollout_epoch", 1)
+        if not isinstance(rollout_epoch, int) or rollout_epoch <= 0:
+            raise ValueError(f"Expected positive rollout_epoch, got {rollout_epoch!r}.")
         steps_per_epoch = cfg.get("max_steps_per_rollout_epoch", None)
         if steps_per_epoch is None:
             raise ValueError(
@@ -139,10 +109,11 @@ class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
     def reset(
         self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None
     ) -> tuple[Any, dict[str, Any]]:
+        options = dict(options or {})
+        if "eval_budget_steps" in options:
+            self.budget_steps = options.pop("eval_budget_steps")
+            self._steps = self._successes = self._scored = 0
         if self._steps >= self.budget_steps:
-            self._steps = 0
-            self._successes = 0
-            self._scored = 0
             self._recording = False
             self._running = False
             return self._last_obs, {}

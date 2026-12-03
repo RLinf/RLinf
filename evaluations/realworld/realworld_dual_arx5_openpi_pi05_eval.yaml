@@ -85,7 +85,7 @@ rollout:
   collect_transitions: false
   collect_prev_infos: false
   model:
-    # An RLinf SFT checkpoint directory containing actor/model_state_dict/full_weights.pt.
+    # Path to actor/model_state_dict/full_weights.pt from RLinf SFT.
     model_path: ${oc.env:ARX5_SFT_CHECKPOINT}
     precision: bf16
     num_action_chunks: 20
