@@ -148,7 +148,7 @@ Franka 灵巧手数据采集
 
       **4. 采集奖励引导的示教数据**
 
-      按 :doc:`../../guides/realworld_robot` 搭建连接 Franka 控制节点（rank 0）与 GPU 节点（rank 1）的双节点 Ray 集群。在 ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` 中配好机械臂 IP、串口、相机序列号与 ``reward.model.camera_keys``，指定训练好的权重启动示教采集：
+      按 :doc:`../../guides/realworld_robot` 搭建连接 Franka 控制节点（rank 0）与 GPU 节点（rank 1）的双节点 Ray 集群。在 ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` 中配好机械臂 IP、串口、相机序列号与 ``reward.model.camera_keys``，在装有 reward worker 训练依赖的 GPU 节点上，指定训练好的权重启动示教采集：
 
       .. code-block:: bash
 
@@ -157,8 +157,8 @@ Franka 灵巧手数据采集
 
       奖励引导示教采集的关键运行特性如下：
 
-      - **远程多视角奖励推理**：设置 ``reward.use_reward_model: True`` 与 ``reward.standalone_realworld: True`` 后，采集脚本会将 reward worker 放置信息与 ``reward.model.camera_keys`` 注入环境配置，由 GPU 节点通过 Ray 实时评估多视角画面。
-      - **成功判定与手动失败**：连续 ``success_hold_steps``\ （默认 3）步达到 ``reward.reward_threshold``\ （默认 0.9）即判定成功并结束回合。开启 ``right_button_ends_episode: True`` 时，点击 SpaceMouse 右键立即以手动失败终止当前回合。
+      - **远程多视角奖励推理**：设置 ``reward.use_reward_model: True`` 与 ``reward.standalone_realworld: True`` 后，采集脚本会在 GPU 节点上启动奖励模型，只把服务名和 ``reward.model.camera_keys`` 传给环境。Franka 控制节点无需安装训练依赖，由 GPU 节点通过 Ray 实时评估多视角画面。
+      - **成功判定与手动失败**：连续 ``success_hold_steps``\ （默认 3）步达到 ``reward.reward_threshold``\ （默认 0.9）即判定成功并结束回合；成功概率高于阈值的一步才计入。开启 ``right_button_ends_episode: True`` 时，点击 SpaceMouse 右键立即以手动失败终止当前回合。
       - **回合间暂停**：设置 ``runner.pause_between_episodes: True`` 可在每次复位前等待回车，便于整理桌面场景。
 
       .. dropdown:: 进阶配置（可选）

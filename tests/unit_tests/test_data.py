@@ -4274,6 +4274,52 @@ def test_env_worker_injects_reward_camera_keys_to_real_env(monkeypatch):
     assert override_cfg.reward_worker_node_rank == 1
     assert override_cfg.reward_worker_hardware_rank == 3
     assert override_cfg.reward_camera_keys == ["wrist_1", "global"]
+    assert "reward_service_name" not in override_cfg
+
+    worker.cfg.reward.service_name = "reward-service"
+    worker._inject_realworld_reward_cfg(env_cfg)
+    assert env_cfg.override_cfg.reward_service_name == "reward-service"
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_training_driver_launches_the_reward_service(monkeypatch, standalone):
+    import rlinf.utils.realworld_reward as realworld_reward
+
+    cfg = OmegaConf.create(
+        {
+            "reward": {
+                "use_reward_model": True,
+                "standalone_realworld": standalone,
+                "reward_threshold": 0.9,
+                "model": {"camera_keys": ["wrist_1", "global"]},
+            }
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+    placement = Mock()
+    placement.get_strategy.return_value.get_placement.return_value = [
+        SimpleNamespace(cluster_node_rank=1, node_group_label="gpu")
+    ]
+    placement.get_hardware_ranks.return_value = [0]
+    launched = []
+
+    def launch(override_cfg):
+        launched.append(override_cfg)
+        return SimpleNamespace(service_name="reward-service", close=lambda: None)
+
+    monkeypatch.setattr(realworld_reward, "launch_realworld_reward_service", launch)
+
+    owner = realworld_reward.launch_reward_service_for_cfg(cfg, placement, "cluster")
+
+    if not standalone:
+        assert owner is None and launched == []
+        return
+    assert owner.service_name == "reward-service"
+    assert cfg.reward.service_name == "reward-service"
+    assert launched[0]["reward_worker_node_rank"] == 1
+    assert launched[0]["reward_worker_node_group"] == "gpu"
+    assert launched[0]["reward_worker_hardware_rank"] == 0
+    assert launched[0]["reward_worker_cfg"]["reward_threshold"] == 0.9
 
 
 def test_env_evaluate_uses_async_channel_receive():
@@ -8373,6 +8419,50 @@ def test_frame_collector_spacemouse_right(tmp_path):
     assert len(val_payload.images) == 2
     assert train_payload.images[0].shape == (2, 4, 4, 3)
     assert train_payload.metadata["camera_keys"] == ["wrist_1", "global"]
+
+
+def test_data_collector_reward_service_name_fits_a_struct_config(monkeypatch):
+    """The driver writes the service name into Hydra's struct config."""
+    from omegaconf import OmegaConf
+
+    import rlinf.utils.realworld_reward as realworld_reward
+    from examples.embodiment import collect_real_data as crd
+
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "eval": {
+                    "main_image_key": "wrist_1",
+                    "override_cfg": {"max_num_steps": 4},
+                }
+            },
+            "reward": {
+                "use_reward_model": True,
+                "standalone_realworld": True,
+                "model": {"camera_keys": ["wrist_1", "global"]},
+            },
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+    placement = Mock()
+    placement.get_strategy.return_value.get_placement.return_value = [
+        SimpleNamespace(cluster_node_rank=1, node_group_label="reward_gpu")
+    ]
+    placement.get_hardware_ranks.return_value = [0]
+    crd._inject_realworld_reward_cfg(cfg, placement, "cluster")
+    launched = []
+
+    def launch(override_cfg):
+        launched.append(override_cfg.reward_worker_node_rank)
+        return SimpleNamespace(service_name="reward-service", close=lambda: None)
+
+    monkeypatch.setattr(realworld_reward, "launch_realworld_reward_service", launch)
+
+    owner = crd._launch_reward_service(cfg)
+
+    assert launched == [1]
+    assert owner.service_name == "reward-service"
+    assert cfg.env.eval.override_cfg.reward_service_name == "reward-service"
 
 
 def test_data_collector_injects_reward_and_records_executed_action(tmp_path):

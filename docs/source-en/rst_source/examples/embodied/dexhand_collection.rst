@@ -148,7 +148,7 @@ Setup and Run
 
       **4. Collect reward-guided demonstrations**
 
-      Start a two-node Ray cluster linking the Franka control node (rank 0) and the GPU node (rank 1) per :doc:`../../guides/realworld_robot`. Configure ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` with your robot IP, serial ports, camera serials, and ``reward.model.camera_keys``, then launch demonstration collection with the trained checkpoint:
+      Start a two-node Ray cluster linking the Franka control node (rank 0) and the GPU node (rank 1) per :doc:`../../guides/realworld_robot`. Configure ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` with your robot IP, serial ports, camera serials, and ``reward.model.camera_keys``, then launch demonstration collection with the trained checkpoint from the GPU node, where the reward worker's training dependencies are installed:
 
       .. code-block:: bash
 
@@ -157,8 +157,8 @@ Setup and Run
 
       Key runtime behaviors during reward-guided collection:
 
-      - **Remote reward inference**: With ``reward.use_reward_model: True`` and ``reward.standalone_realworld: True``, the collector injects the reward worker placement and ``reward.model.camera_keys`` into the environment config so the GPU node scores multi-view frames over Ray.
-      - **Success confirmation and manual abort**: Reaching ``reward.reward_threshold`` (default 0.9) for ``success_hold_steps`` consecutive steps (default 3) records success and ends the episode. With ``right_button_ends_episode: True``, clicking the SpaceMouse right button ends the episode immediately as a manual failure.
+      - **Remote reward inference**: With ``reward.use_reward_model: True`` and ``reward.standalone_realworld: True``, the collector starts the reward model on the GPU node and passes only its service name and ``reward.model.camera_keys`` to the environment, so the Franka control node needs no training dependencies while the GPU node scores multi-view frames over Ray.
+      - **Success confirmation and manual abort**: Reaching ``reward.reward_threshold`` (default 0.9) for ``success_hold_steps`` consecutive steps (default 3) records success and ends the episode; a step counts when the success probability is above the threshold. With ``right_button_ends_episode: True``, clicking the SpaceMouse right button ends the episode immediately as a manual failure.
       - **Pause between episodes**: Set ``runner.pause_between_episodes: True`` to wait for Enter before resetting for the next episode.
 
       .. dropdown:: Advanced configuration (optional)
