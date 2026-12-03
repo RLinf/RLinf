@@ -12,6 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ._native import VLLM_WORKER_CLS, VLLMExecutor
+    from .vllm_http_worker import VllmHttpRolloutWorker
+
 __all__ = ["VllmHttpRolloutWorker", "VLLMExecutor", "VLLM_WORKER_CLS"]
 
 
