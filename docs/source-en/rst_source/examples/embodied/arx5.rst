@@ -140,32 +140,7 @@ Setup and Run
              --output-dir "$RUN/formatted_samples" \
              --export-mp4 --mp4-fps 30
 
-Results and Troubleshooting
----------------------------
-
-Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 34 66
-
-   * - Symptom
-     - Fix
-   * - OpenCV reports ``Could not open V4L2 camera``
-     - Check ``ls -l /dev/video*`` and ``id -nG``, run ``sudo usermod -aG video "$USER"``, log out and back in, and open a new shell so workers inherit the ``video`` group.
-   * - ``ModuleNotFoundError: No module named 'bimanual'``
-     - Export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"`` before running ``collect_data.sh``.
-   * - Camera view appears rotated or upside down
-     - Set clockwise ``camera_rotations`` (``0`` / ``90`` / ``180`` / ``270``) for that view in ``collect_data_dual_arx5.yaml``.
-   * - CAN interface fails to open or arms stay unresponsive
-     - Re-run ``ARX_CAN_doctor`` from ``ARX5_beta`` and verify ``can1`` and ``can3`` are up and match ``left_can_port`` / ``right_can_port``.
-
-Train and Evaluate OpenPI
--------------------------
-
-.. tab-set::
-
-   .. tab-item:: OpenPI
+   .. tab-item:: 3. Train and Evaluate OpenPI
 
       On the GPU host, install OpenPI and prepare Pi0.5 base weights as described in :doc:`sft_openpi`. Use the merged dataset from collection:
 
@@ -194,3 +169,23 @@ Train and Evaluate OpenPI
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
 
       Press **B** to start, **X** for success, or **A** for failure. The terminal reports the scored success rate. Ctrl+C requests shutdown and waits for the arms to park.
+
+Results and Troubleshooting
+---------------------------
+
+Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Symptom
+     - Fix
+   * - OpenCV reports ``Could not open V4L2 camera``
+     - Check ``ls -l /dev/video*`` and ``id -nG``, run ``sudo usermod -aG video "$USER"``, log out and back in, and open a new shell so workers inherit the ``video`` group.
+   * - ``ModuleNotFoundError: No module named 'bimanual'``
+     - Export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"`` before running ``collect_data.sh``.
+   * - Camera view appears rotated or upside down
+     - Set clockwise ``camera_rotations`` (``0`` / ``90`` / ``180`` / ``270``) for that view in ``collect_data_dual_arx5.yaml``.
+   * - CAN interface fails to open or arms stay unresponsive
+     - Re-run ``ARX_CAN_doctor`` from ``ARX5_beta`` and verify ``can1`` and ``can3`` are up and match ``left_can_port`` / ``right_can_port``.

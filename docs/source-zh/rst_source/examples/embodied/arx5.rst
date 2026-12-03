@@ -8,12 +8,12 @@ ARX X5 数据采集
 
    ARX X5 机械臂。
 
-在一台 Ubuntu 24.04 主机上用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，并合并与预览导出的 LeRobot 数据集。
+在一台 Ubuntu 24.04 主机上用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，合并、预览导出的 LeRobot 数据集。
 
 概览
 ----
 
-本示例在单台 Ubuntu 24.04 主机上同时运行双臂 ARX X5 控制、三路 V4L2 RGB 相机与 PICO 遥操作，将成功回合直接保存为 LeRobot shard。
+本示例在单台 Ubuntu 24.04 主机上同时运行双臂 ARX X5 控制、三路 V4L2 RGB 相机数据读取与 PICO 遥操作，将成功轨迹直接保存为 LeRobot shard。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -54,7 +54,7 @@ ARX X5 数据采集
    * - 奖励
      - 按 PICO ``X`` 以 reward ``1`` 结束并保存回合；按 PICO ``A`` 以 reward ``0`` 结束并丢弃。
    * - 提示词
-     - ``env.eval.override_cfg.task_description`` 写入 LeRobot 回合元数据。
+     - ``env.eval.override_cfg.task_description`` 写入每条轨迹的元数据。
 
 硬件与安全准备
 --------------
@@ -76,7 +76,7 @@ ARX X5 数据采集
 
    .. tab-item:: 1. 安装与硬件检查
 
-      **安装 RLinf 与 ARX5_beta SDK**\ ：安装 ``arx5`` 运行环境（依赖清单见 ``requirements/embodied/envs/arx5.txt``），单独克隆 `ARXroboticsX/ARX5_beta <https://github.com/ARXroboticsX/ARX5_beta>`_\ （其仓库根目录提供 ``bimanual`` 包），并在每次会话中将其加入 ``PYTHONPATH``：
+      **安装 RLinf 与 ARX5_beta SDK**\ ：安装 ``arx5`` 运行环境（依赖清单见 ``requirements/embodied/envs/arx5.txt``），单独克隆 `ARXroboticsX/ARX5_beta <https://github.com/ARXroboticsX/ARX5_beta>`_\ （其仓库根目录提供 ``bimanual`` 包），并在每次新开的终端里将其加入 ``PYTHONPATH``：
 
       .. code-block:: bash
 
@@ -103,7 +103,7 @@ ARX X5 数据采集
 
    .. tab-item:: 2. 采集与合并数据集
 
-      **设置目标回合数、频率与任务描述**\ （编辑 ``examples/embodiment/config/collect_data_dual_arx5.yaml``）：
+      **设置目标轨迹数、采集频率与任务描述**\ （编辑 ``examples/embodiment/config/collect_data_dual_arx5.yaml``）：
 
       .. code-block:: yaml
 
@@ -140,34 +140,9 @@ ARX X5 数据采集
              --output-dir "$RUN/formatted_samples" \
              --export-mp4 --mp4-fps 30
 
-结果与常见问题
---------------
+   .. tab-item:: 3. 训练与评估 OpenPI
 
-合并后的数据集保存在 ``$RUN/lerobot_merged``，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。
-
-.. list-table::
-   :header-rows: 1
-   :widths: 34 66
-
-   * - 现象
-     - 处理方法
-   * - OpenCV 报错 ``Could not open V4L2 camera``
-     - 检查 ``ls -l /dev/video*`` 与 ``id -nG``，执行 ``sudo usermod -aG video "$USER"``，退出并重新登录后在新终端中启动，使 worker 继承 ``video`` 组权限。
-   * - 报错找不到 ``bimanual`` 模块
-     - 在执行 ``collect_data.sh`` 前导出 ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
-   * - 录制画面倒置或侧偏
-     - 在 ``collect_data_dual_arx5.yaml`` 中为对应视角设置顺时针 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）。
-   * - CAN 接口打开失败或机械臂无响应
-     - 重新运行 ``ARX5_beta`` 的 ``ARX_CAN_doctor``，确认 ``can1`` 与 ``can3`` 已启动且与配置中的 ``left_can_port`` / ``right_can_port`` 一致。
-
-训练与评估 OpenPI
---------------------
-
-.. tab-set::
-
-   .. tab-item:: OpenPI
-
-      在 GPU 主机上安装 OpenPI，按 :doc:`sft_openpi` 准备 Pi0.5 基础权重。使用数据采集合并后的数据集：
+      在 GPU 主机上安装 OpenPI，按 :doc:`sft_openpi` 准备 Pi0.5 基础权重。使用采集后合并的数据集：
 
       .. code-block:: bash
 
@@ -182,9 +157,9 @@ ARX X5 数据采集
              actor.model.model_path=./checkpoints/torch/pi05_base \
              actor.model.openpi_data.norm_stats_path="$RUN/lerobot_merged/norm_stats.json"
 
-      将 ``./checkpoints/torch/pi05_base`` 替换为转换后的基础权重目录。训练每 1,000 步保存一次 checkpoint。训练带 state 的 Pi0.5 时设置 ``actor.model.openpi.discrete_state_input=true``，评估时相应设置 ``rollout.model.openpi.discrete_state_input=true``。
+      将 ``./checkpoints/torch/pi05_base`` 替换为转换后的基础权重目录。训练每 1,000 步保存一次 checkpoint。使用离散状态输入时，设置 ``actor.model.openpi.discrete_state_input=true``，评估时相应设置 ``rollout.model.openpi.discrete_state_input=true``。
 
-      在 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中配置真机与 GPU 主机的 CAN 接口、相机路径和 placement。评估前填写训练权重文件、归一化文件和数据采集时的任务描述：
+      在 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中配置真机与 GPU 主机的 CAN 接口、相机路径和 placement。评估前设置训练权重文件路径、归一化文件和数据采集时的任务描述：
 
       .. code-block:: bash
 
@@ -194,3 +169,23 @@ ARX X5 数据采集
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
 
       按 **B** 开始，**X** 标记成功，**A** 标记失败。终端输出已打分回合的成功率。按 Ctrl+C 后，程序等待机械臂回位再退出。
+
+结果与常见问题
+--------------
+
+合并后的数据集保存在 ``$RUN/lerobot_merged``，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - 现象
+     - 处理方法
+   * - OpenCV 报错 ``Could not open V4L2 camera``
+     - 检查 ``ls -l /dev/video*`` 与 ``id -nG``，执行 ``sudo usermod -aG video "$USER"``，退出并重新登录后在新终端中启动，使 worker 继承 ``video`` 组权限。
+   * - 报错找不到 ``bimanual`` 模块
+     - 在执行 ``collect_data.sh`` 前 export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
+   * - 录制画面倒置或侧偏
+     - 在 ``collect_data_dual_arx5.yaml`` 中为对应视角设置顺时针 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）。
+   * - CAN 接口打开失败或机械臂无响应
+     - 重新运行 ``ARX5_beta`` 的 ``ARX_CAN_doctor``，确认 ``can1`` 与 ``can3`` 已启动且与配置中的 ``left_can_port`` / ``right_can_port`` 一致。
