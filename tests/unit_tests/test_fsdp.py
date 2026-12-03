@@ -2456,3 +2456,380 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+def test_host_state_adamw_load_state_dict_keeps_cpu_fp32_precision():
+    from rlinf.hybrid_engines.fsdp.optim import (
+        HostStateAdamW,
+        StreamedAdamW,
+        build_adamw,
+    )
+    from rlinf.scheduler import Worker
+
+    accel_avail = Worker.torch_platform.is_available()
+    device = torch.device(Worker.torch_device_type if accel_avail else "cpu")
+    p = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16, device=device))
+    p_other = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16, device=device))
+    opt = build_adamw([p], eps=1e-8, weight_decay=0.01, streamed_adamw=True)
+    opt_other = torch.optim.AdamW([p_other], lr=1e-6, fused=False, foreach=True)
+    assert isinstance(opt, HostStateAdamW)
+    streamed = StreamedAdamW(opt)
+
+    orig_policy = torch.optim.Optimizer._process_value_according_to_param_policy
+
+    # Values with FP32 precision that BF16 truncation would destroy.
+    expected_m = torch.full((16,), 1.0 + 1e-6, dtype=torch.float32)
+    expected_v = torch.full((16,), 1e-7, dtype=torch.float32)
+    expected_master = torch.full((16,), 2.0 + 1e-6, dtype=torch.float32)
+    sd = {
+        "state": {
+            0: {
+                "step": torch.tensor(8.0, dtype=torch.float32),
+                "exp_avg": expected_m.clone(),
+                "exp_avg_sq": expected_v.clone(),
+                "fp32_master_param": expected_master.clone(),
+            }
+        },
+        "param_groups": opt.state_dict()["param_groups"],
+    }
+
+    opt.load_state_dict(sd)
+    streamed.restore_host_state()
+
+    # Global Optimizer policy must never be mutated.
+    assert torch.optim.Optimizer._process_value_according_to_param_policy is orig_policy
+
+    # Unrelated optimizer still uses PyTorch's default policy.
+    opt_other.load_state_dict(
+        {
+            "state": {
+                0: {
+                    "step": torch.tensor(3.0, dtype=torch.float32),
+                    "exp_avg": torch.ones(16, dtype=torch.float32),
+                    "exp_avg_sq": torch.ones(16, dtype=torch.float32),
+                }
+            },
+            "param_groups": opt_other.state_dict()["param_groups"],
+        }
+    )
+    assert opt_other.state[p_other]["exp_avg"].dtype == torch.bfloat16
+
+    state = opt.state[p]
+    assert state["step"].device.type == "cpu"
+    assert state["step"].dtype == torch.float32
+    assert float(state["step"].item()) == 8.0
+
+    for key, expected in (
+        ("exp_avg", expected_m),
+        ("exp_avg_sq", expected_v),
+        ("fp32_master_param", expected_master),
+    ):
+        tensor = state[key]
+        assert tensor.device.type == "cpu"
+        assert tensor.dtype == torch.float32
+        if accel_avail:
+            assert tensor.is_pinned()
+        assert torch.equal(tensor, expected)
+
+    p.grad = torch.ones_like(p)
+    assert streamed.is_ready()
+
+
+def test_streamed_adamw_restore_host_state_moves_device_bf16_to_cpu_fp32():
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW, build_adamw
+    from rlinf.scheduler import Worker
+
+    accel_avail = Worker.torch_platform.is_available()
+    device = torch.device(Worker.torch_device_type if accel_avail else "cpu")
+    p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16, device=device))
+    opt = build_adamw([p], eps=1e-8, weight_decay=0.01, streamed_adamw=True)
+    streamed = StreamedAdamW(opt)
+
+    opt.state[p] = {
+        "step": torch.tensor(5.0, device=device, dtype=torch.float32),
+        "exp_avg": torch.ones(8, device=device, dtype=torch.bfloat16),
+        "exp_avg_sq": torch.ones(8, device=device, dtype=torch.bfloat16),
+    }
+
+    streamed.restore_host_state()
+
+    state = opt.state[p]
+    assert state["step"].device.type == "cpu"
+    assert state["exp_avg"].device.type == "cpu"
+    assert state["exp_avg"].dtype == torch.float32
+    assert state["exp_avg_sq"].device.type == "cpu"
+    assert state["exp_avg_sq"].dtype == torch.float32
+    assert "fp32_master_param" in state
+    assert state["fp32_master_param"].device.type == "cpu"
+    assert state["fp32_master_param"].dtype == torch.float32
+
+    p.grad = torch.ones_like(p)
+    assert streamed.is_ready()
+
+
+def test_streamed_adamw_step_cpu_fallback_matches_fp32_adamw():
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW, build_adamw
+
+    torch.manual_seed(0)
+    p_bf16 = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    p_fp32 = torch.nn.Parameter(torch.randn(12, dtype=torch.float32))
+    ref_bf16 = torch.nn.Parameter(p_bf16.detach().float().clone())
+    ref_fp32 = torch.nn.Parameter(p_fp32.detach().clone())
+
+    opt = build_adamw(
+        [{"params": [p_bf16, p_fp32], "lr": 1e-3, "betas": (0.9, 0.999)}],
+        eps=1e-8,
+        weight_decay=0.01,
+        streamed_adamw=True,
+    )
+    streamed = StreamedAdamW(opt)
+    ref_opt = torch.optim.AdamW(
+        [{"params": [ref_bf16, ref_fp32], "lr": 1e-3, "betas": (0.9, 0.999)}],
+        eps=1e-8,
+        weight_decay=0.01,
+        fused=False,
+        foreach=True,
+    )
+
+    for _ in range(3):
+        g_bf16 = torch.randn(16, dtype=torch.bfloat16)
+        g_fp32 = torch.randn(12, dtype=torch.float32)
+        p_bf16.grad = g_bf16.clone()
+        p_fp32.grad = g_fp32.clone()
+        ref_bf16.grad = g_bf16.float().clone()
+        ref_fp32.grad = g_fp32.clone()
+
+        streamed.step()
+        ref_opt.step()
+
+    torch.testing.assert_close(
+        opt.state[p_bf16]["fp32_master_param"], ref_bf16.detach(), atol=1e-6, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        p_bf16.detach(), ref_bf16.detach().to(torch.bfloat16), atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(p_fp32.detach(), ref_fp32.detach(), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(
+        opt.state[p_bf16]["exp_avg"],
+        ref_opt.state[ref_bf16]["exp_avg"],
+        atol=1e-6,
+        rtol=1e-5,
+    )
+    torch.testing.assert_close(
+        opt.state[p_bf16]["exp_avg_sq"],
+        ref_opt.state[ref_bf16]["exp_avg_sq"],
+        atol=1e-6,
+        rtol=1e-5,
+    )
+    assert float(opt.state[p_bf16]["step"].item()) == 3.0
+
+
+def test_streamed_adamw_step_accel_multi_chunk_matches_fp32_adamw():
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW, build_adamw
+    from rlinf.scheduler import Worker
+
+    if not Worker.torch_platform.is_available():
+        pytest.skip("Accelerator required to test _step_accel_group multi-chunk path")
+
+    device = torch.device(Worker.torch_device_type)
+    torch.manual_seed(42)
+    # 5 parameters with tiny chunk_bytes forces > SLOTS (3) chunks to exercise pipelining.
+    params = [
+        torch.nn.Parameter(torch.randn(32, dtype=torch.bfloat16, device=device))
+        for _ in range(4)
+    ] + [torch.nn.Parameter(torch.randn(32, dtype=torch.float32, device=device))]
+    ref_params = [torch.nn.Parameter(p.detach().float().clone()) for p in params]
+
+    opt = build_adamw(
+        [{"params": params, "lr": 5e-4, "betas": (0.9, 0.95)}],
+        eps=1e-8,
+        weight_decay=0.02,
+        streamed_adamw=True,
+    )
+    streamed = StreamedAdamW(opt, chunk_bytes=256)
+    assert len(streamed.chunks(params)) > streamed.SLOTS
+
+    ref_opt = torch.optim.AdamW(
+        [{"params": ref_params, "lr": 5e-4, "betas": (0.9, 0.95)}],
+        eps=1e-8,
+        weight_decay=0.02,
+        fused=False,
+        foreach=True,
+    )
+
+    for _ in range(3):
+        for p, rp in zip(params, ref_params, strict=True):
+            g = torch.randn_like(p)
+            p.grad = g.clone()
+            rp.grad = g.float().clone()
+        streamed.step()
+        ref_opt.step()
+
+    for p, rp in zip(params, ref_params, strict=True):
+        if p.dtype == torch.bfloat16:
+            torch.testing.assert_close(
+                opt.state[p]["fp32_master_param"],
+                rp.detach().cpu(),
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            torch.testing.assert_close(
+                p.detach(), rp.detach().to(torch.bfloat16), atol=0.0, rtol=0.0
+            )
+        else:
+            torch.testing.assert_close(p.detach(), rp.detach(), atol=1e-5, rtol=1e-5)
+        assert opt.state[p]["exp_avg"].device.type == "cpu"
+        assert opt.state[p]["exp_avg"].is_pinned()
+        torch.testing.assert_close(
+            opt.state[p]["exp_avg"],
+            ref_opt.state[rp]["exp_avg"].cpu(),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw():
+    from unittest.mock import MagicMock
+
+    pytest.importorskip("transformers")
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW, build_adamw
+    from rlinf.scheduler import Worker
+
+    accel_avail = Worker.torch_platform.is_available()
+    device = torch.device(Worker.torch_device_type if accel_avail else "cpu")
+    p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16, device=device))
+    opt = build_adamw([p], eps=1e-8, weight_decay=0.01, streamed_adamw=True)
+    streamed = StreamedAdamW(opt)
+
+    mgr = FSDPModelManager.__new__(FSDPModelManager)
+    mgr.is_weight_offloaded = False
+    mgr.is_optimizer_offloaded = False
+    mgr.model = torch.nn.Module()
+    mgr.optimizer = opt
+    mgr.lr_scheduler = MagicMock()
+    mgr._streamed_adamw = streamed
+    mgr.ema = None
+    mgr.torch_platform = MagicMock()
+
+    expected_m = torch.full((8,), 1.0 + 1e-6, dtype=torch.float32)
+    sd = {
+        "state": {
+            0: {
+                "step": torch.tensor(8.0, dtype=torch.float32),
+                "exp_avg": expected_m.clone(),
+                "exp_avg_sq": torch.full((8,), 2e-6, dtype=torch.float32),
+                "fp32_master_param": torch.full((8,), 3.0 + 1e-6, dtype=torch.float32),
+            }
+        },
+        "param_groups": opt.state_dict()["param_groups"],
+    }
+
+    mgr._strategy = MagicMock()
+    mgr._strategy.load_checkpoint.side_effect = lambda m, o, s, path: o.load_state_dict(
+        sd
+    )
+
+    mgr.load_checkpoint("/tmp/fake_ckpt")
+
+    assert opt.state[p]["exp_avg"].device.type == "cpu"
+    assert opt.state[p]["exp_avg"].dtype == torch.float32
+    assert torch.equal(opt.state[p]["exp_avg"], expected_m)
+    mgr.torch_platform.empty_cache.assert_called_once()
+
+
+def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
+    from unittest.mock import MagicMock
+
+    pytest.importorskip("transformers")
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW, build_adamw
+
+    model = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+    opt = build_adamw(
+        [{"params": list(model.parameters()), "lr": 1e-3, "betas": (0.9, 0.999)}],
+        eps=1e-8,
+        weight_decay=0.0,
+        streamed_adamw=True,
+    )
+    streamed = StreamedAdamW(opt)
+    for p in model.parameters():
+        p.grad = torch.ones_like(p)
+
+    mgr = FSDPModelManager.__new__(FSDPModelManager)
+    mgr._cfg = OmegaConf.create(
+        {
+            "optim": {
+                "lr": 1e-3,
+                "value_lr": 1e-3,
+                "adam_beta1": 0.9,
+                "adam_beta2": 0.999,
+                "adam_eps": 1e-8,
+                "weight_decay": 0.0,
+                "streamed_adamw": True,
+                "lr_scheduler": "constant",
+                "total_training_steps": 10,
+            },
+            "fsdp_config": {
+                "sharding_strategy": "full_shard",
+                "grad_scaler": {"enabled": False},
+            },
+        }
+    )
+    mgr._logger = MagicMock()
+    mgr.model = model
+    mgr.optimizer = opt
+    mgr._streamed_adamw = streamed
+    mgr.store_requires_grad_param_name = []
+    mgr.optimizer_steps = 0
+    mgr.critic_warmup_steps = 1
+    mgr.ema = MagicMock()
+    mgr._strategy = MagicMock()
+    mgr._strategy.clip_grad_norm_.return_value = 0.5
+    mgr.grad_scaler = MagicMock()
+    mgr.grad_scaler.is_enabled.return_value = False
+
+    mgr.optimizer_step()
+
+    # EMA must update on the StreamedAdamW branch.
+    mgr.ema.update.assert_called_once_with(model)
+    mgr.grad_scaler.step.assert_not_called()
+    # Finishing critic_warmup_steps must rebuild _streamed_adamw against the new optimizer.
+    assert mgr.critic_warmup_steps == 0
+    assert mgr.optimizer is not opt
+    assert mgr._streamed_adamw is not None
+    assert mgr._streamed_adamw.optimizer is mgr.optimizer
+
+
+def test_fsdp_model_manager_streamed_adamw_rejects_conflicting_configs():
+    from unittest.mock import MagicMock
+
+    pytest.importorskip("transformers")
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    model = torch.nn.Linear(4, 4, bias=False)
+
+    for extra_optim, grad_scaler_enabled in (
+        ({"use_fp32_master_params": True}, False),
+        ({"use_fp32_master_params": False}, True),
+    ):
+        mgr = FSDPModelManager.__new__(FSDPModelManager)
+        mgr._cfg = OmegaConf.create(
+            {
+                "optim": {
+                    "lr": 1e-3,
+                    "adam_beta1": 0.9,
+                    "adam_beta2": 0.999,
+                    "streamed_adamw": True,
+                    **extra_optim,
+                },
+                "fsdp_config": {
+                    "sharding_strategy": "full_shard",
+                    "grad_scaler": {"enabled": grad_scaler_enabled},
+                },
+            }
+        )
+        mgr._logger = MagicMock()
+        mgr.store_requires_grad_param_name = []
+        with pytest.raises(ValueError, match="streamed_adamw"):
+            mgr.build_optimizer(model)

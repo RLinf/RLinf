@@ -14,7 +14,6 @@
 
 import math
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -223,21 +222,93 @@ def validate_adam_mixed_precision(
         )
 
 
+class HostStateAdamW(torch.optim.AdamW):
+    """``torch.optim.AdamW`` subclass that keeps loaded states in CPU FP32.
+
+    ``torch.optim.Optimizer.load_state_dict`` casts floating-point state
+    tensors to ``param.device`` and ``param.dtype`` (moving states onto GPU and
+    truncating FP32 moments/masters to BF16). Overriding ``load_state_dict``
+    locally strips and restores the host FP32 state tensors around
+    ``super().load_state_dict(...)``—matching ``FP32MasterAdamW``—without
+    monkey-patching ``Optimizer`` globally.
+    """
+
+    _HOST_FP32_STATE_KEYS = ("exp_avg", "exp_avg_sq", "fp32_master_param")
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Load optimizer state while keeping moment/master tensors in CPU FP32."""
+        saved_groups = state_dict["param_groups"]
+        if len(saved_groups) != len(self.param_groups) or any(
+            len(saved_group["params"]) != len(current_group["params"])
+            for saved_group, current_group in zip(
+                saved_groups, self.param_groups, strict=False
+            )
+        ):
+            raise ValueError(
+                "Cannot load HostStateAdamW state with a different parameter topology."
+            )
+
+        saved_to_current = {
+            param_id: param
+            for saved_group, current_group in zip(
+                saved_groups, self.param_groups, strict=True
+            )
+            for param_id, param in zip(
+                saved_group["params"], current_group["params"], strict=True
+            )
+        }
+        host_fp32_state: dict[torch.Tensor, dict[str, torch.Tensor]] = {}
+        state_without_host = {}
+        for param_id, saved_state in state_dict["state"].items():
+            stripped_state = dict(saved_state)
+            param = saved_to_current.get(param_id)
+            if param is not None:
+                extracted: dict[str, torch.Tensor] = {}
+                step_val = stripped_state.pop("step", None)
+                if isinstance(step_val, torch.Tensor):
+                    extracted["step"] = (
+                        step_val.detach().to(device="cpu", dtype=torch.float32).clone()
+                    )
+                for key in self._HOST_FP32_STATE_KEYS:
+                    value = stripped_state.pop(key, None)
+                    if isinstance(value, torch.Tensor):
+                        extracted[key] = StreamedAdamW._to_host_fp32(
+                            value, param, clone=True
+                        )
+                if extracted:
+                    host_fp32_state[param] = extracted
+            state_without_host[param_id] = stripped_state
+
+        state_for_super = dict(state_dict)
+        state_for_super["state"] = state_without_host
+        super().load_state_dict(state_for_super)
+        for param, saved_state in host_fp32_state.items():
+            self.state[param].update(saved_state)
+
+
 def build_adamw(
     params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
     *,
     eps: float,
     weight_decay: float,
     use_fp32_master_params: bool = False,
+    streamed_adamw: bool = False,
     fused: bool = False,
 ) -> Optimizer:
     """Build the configured AdamW implementation.
 
-    ``fused`` is ignored for ``FP32MasterAdamW``. Native AdamW first tries
-    ``fused=`` and falls back if the build or parameter set does not support it.
+    ``fused`` is ignored for ``FP32MasterAdamW`` and ``streamed_adamw``. Native
+    AdamW first tries ``fused=`` and falls back if the build or parameter set
+    does not support it.
     """
+    if use_fp32_master_params and streamed_adamw:
+        raise ValueError(
+            "use_fp32_master_params=True cannot be combined with streamed_adamw=True."
+        )
     if use_fp32_master_params:
         return FP32MasterAdamW(params, eps=eps, weight_decay=weight_decay)
+    if streamed_adamw:
+        return HostStateAdamW(params, eps=eps, weight_decay=weight_decay, fused=False)
 
     try:
         return torch.optim.AdamW(
@@ -304,38 +375,6 @@ class StreamedAdamW:
                     return False
         return True
 
-    @contextmanager
-    def preserve_host_state_on_load(self):
-        """Keep loaded optimizer state tensors in CPU FP32 during checkpoint restore.
-
-        ``torch.optim.Optimizer.load_state_dict`` casts floating-point state
-        tensors to ``param.device`` and ``param.dtype`` (moving StreamedAdamW
-        states onto GPU and truncating FP32 moments/masters to BF16). Intercepting
-        ``_process_value_according_to_param_policy`` keeps StreamedAdamW states
-        resident in pinned FP32 host memory with zero GPU allocation.
-        """
-        orig_policy = Optimizer._process_value_according_to_param_policy
-        target_param_ids = {
-            id(p) for g in self.optimizer.param_groups for p in g["params"]
-        }
-
-        def _host_fp32_policy(param, value, param_id, param_groups, key=None):
-            if id(param) not in target_param_ids:
-                return orig_policy(param, value, param_id, param_groups, key)
-            if key == "step":
-                return value.detach().to(device="cpu", dtype=torch.float32)
-            return self._to_host_fp32(value, param)
-
-        Optimizer._process_value_according_to_param_policy = staticmethod(
-            _host_fp32_policy
-        )
-        try:
-            yield
-        finally:
-            Optimizer._process_value_according_to_param_policy = staticmethod(
-                orig_policy
-            )
-
     def restore_host_state(self) -> None:
         """Ensure every active parameter's optimizer state resides on CPU in FP32."""
         for group in self.optimizer.param_groups:
@@ -371,12 +410,16 @@ class StreamedAdamW:
                         state["fp32_master_param"] = self.master_copy(p)
 
     @classmethod
-    def _to_host_fp32(cls, value: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
+    def _to_host_fp32(
+        cls, value: torch.Tensor, param: torch.Tensor, *, clone: bool = False
+    ) -> torch.Tensor:
         from torch.distributed.tensor import DTensor
 
         local = cls.local(value)
         if local.device.type != "cpu" or local.dtype != torch.float32:
             local = local.detach().to(device="cpu", dtype=torch.float32)
+        elif clone:
+            local = local.detach().clone()
         else:
             local = local.detach()
         if Worker.torch_platform.is_available() and not local.is_pinned():

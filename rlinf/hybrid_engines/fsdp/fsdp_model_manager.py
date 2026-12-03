@@ -14,7 +14,6 @@
 
 import os
 import warnings
-from contextlib import nullcontext
 from typing import ContextManager, Optional, Union
 
 import torch
@@ -341,11 +340,7 @@ class FSDPModelManager:
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
         )
-        if self._cfg.optim.get("streamed_adamw", False):
-            chunk_bytes = self._cfg.optim.get("streamed_adamw_chunk_bytes", None)
-            self._streamed_adamw = StreamedAdamW(
-                self.optimizer, chunk_bytes=chunk_bytes
-            )
+        self._streamed_adamw = self._maybe_build_streamed_adamw()
 
         self.lr_scheduler = self.build_lr_scheduler(
             optimizer=self.optimizer, optim_config=self._cfg.optim
@@ -409,18 +404,11 @@ class FSDPModelManager:
             self.load_optimizer(self.device)
             self.is_optimizer_offloaded = False
 
-        streamed_adamw = getattr(self, "_streamed_adamw", None)
-        load_ctx = (
-            streamed_adamw.preserve_host_state_on_load()
-            if streamed_adamw is not None
-            else nullcontext()
+        self._strategy.load_checkpoint(
+            self.model, self.optimizer, self.lr_scheduler, load_path
         )
-        with load_ctx:
-            self._strategy.load_checkpoint(
-                self.model, self.optimizer, self.lr_scheduler, load_path
-            )
-        if streamed_adamw is not None:
-            streamed_adamw.restore_host_state()
+        if self._streamed_adamw is not None:
+            self._streamed_adamw.restore_host_state()
             self.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
@@ -494,7 +482,7 @@ class FSDPModelManager:
         """
         Offload optimizer states to CPU.
         """
-        if getattr(self, "_streamed_adamw", None) is not None:
+        if self._streamed_adamw is not None:
             self.is_optimizer_offloaded = True
             return
         self._strategy.offload_optimizer(self.optimizer)
@@ -507,11 +495,17 @@ class FSDPModelManager:
         Args:
             device_id: the target device id to load optimizer states.
         """
-        if getattr(self, "_streamed_adamw", None) is not None:
+        if self._streamed_adamw is not None:
             self.is_optimizer_offloaded = False
             return
         self._strategy.onload_optimizer(self.optimizer, device_id)
         self.is_optimizer_offloaded = False
+
+    def _maybe_build_streamed_adamw(self) -> Optional[StreamedAdamW]:
+        if not self._cfg.optim.get("streamed_adamw", False):
+            return None
+        chunk_bytes = self._cfg.optim.get("streamed_adamw_chunk_bytes", None)
+        return StreamedAdamW(self.optimizer, chunk_bytes=chunk_bytes)
 
     def optimizer_step(self) -> tuple[float, list[float]]:
         """
@@ -530,14 +524,15 @@ class FSDPModelManager:
             self._logger.warning(
                 f"[FSDP] Non-finite grad norm {grad_norm} detected. Skipping optimizer step."
             )
-        elif (
-            getattr(self, "_streamed_adamw", None) is not None
-            and not self.grad_scaler.is_enabled()
-            and self._streamed_adamw.is_ready()
-        ):
-            self._streamed_adamw.step()
         else:
-            self.grad_scaler.step(optimizer=self.optimizer)
+            if (
+                self._streamed_adamw is not None
+                and not self.grad_scaler.is_enabled()
+                and self._streamed_adamw.is_ready()
+            ):
+                self._streamed_adamw.step()
+            else:
+                self.grad_scaler.step(optimizer=self.optimizer)
             if self.ema is not None:
                 self.ema.update(self.model)
 
@@ -547,6 +542,7 @@ class FSDPModelManager:
             lr_list = [0.0 for _ in self.optimizer.param_groups]
             if self.optimizer_steps >= self.critic_warmup_steps:
                 self.optimizer = self.build_optimizer(model=self.model)
+                self._streamed_adamw = self._maybe_build_streamed_adamw()
                 self.critic_warmup_steps = 0
                 self.lr_scheduler = self.build_lr_scheduler(
                     optimizer=self.optimizer,
@@ -682,11 +678,28 @@ class FSDPModelManager:
             )
 
         use_fp32_master_params = self._cfg.optim.get("use_fp32_master_params", False)
+        use_streamed_adamw = bool(self._cfg.optim.get("streamed_adamw", False))
+        if use_streamed_adamw and use_fp32_master_params:
+            raise ValueError(
+                "optim.streamed_adamw=True cannot be combined with "
+                "optim.use_fp32_master_params=True because StreamedAdamW "
+                "already maintains host-resident FP32 master weights."
+            )
+        grad_scaler_cfg = self._cfg.fsdp_config.get("grad_scaler", None)
+        if (
+            use_streamed_adamw
+            and grad_scaler_cfg is not None
+            and grad_scaler_cfg.get("enabled", False)
+        ):
+            raise ValueError(
+                "optim.streamed_adamw=True cannot be combined with "
+                "fsdp_config.grad_scaler.enabled=True."
+            )
         validate_adam_mixed_precision(
-            model, use_fp32_master_params=use_fp32_master_params
+            model,
+            use_fp32_master_params=use_fp32_master_params or use_streamed_adamw,
         )
 
-        use_streamed_adamw = bool(self._cfg.optim.get("streamed_adamw", False))
         # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
         # for NO_SHARD models. Sharded scalar parameters and StreamedAdamW cannot use this path.
         all_params = [p for group in param_groups for p in group["params"]]
@@ -704,6 +717,7 @@ class FSDPModelManager:
             eps=adam_eps,
             weight_decay=weight_decay,
             use_fp32_master_params=use_fp32_master_params,
+            streamed_adamw=use_streamed_adamw,
             fused=use_fused_adamw,
         )
 
