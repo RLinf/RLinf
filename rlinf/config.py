@@ -2617,6 +2617,25 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     """Validate generic async agentic training settings and fill rollout_buffer defaults."""
     if not cfg.runner.get("async_mode", False):
         return cfg
+    if (
+        cfg.runner.get("task_type", None) != "reasoning"
+        and cfg.get("agentloop", None) is None
+    ):
+        return cfg
+
+    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+    if training_backend is not None and training_backend not in ("megatron", "fsdp"):
+        raise ValueError(
+            "Async agent training supports only actor.training_backend "
+            f"'megatron' or 'fsdp', found {training_backend!r}."
+        )
+    if training_backend == "fsdp" and OmegaConf.select(
+        cfg, "algorithm.importance_sampling_fix", default=False
+    ):
+        raise ValueError(
+            "Async agent training with the FSDP multi-agent actor does not "
+            "support algorithm.importance_sampling_fix=True."
+        )
 
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
     if not component_placement.is_disaggregated:

@@ -260,7 +260,9 @@ def compute_dp_staleness_metrics(
             all_records.append(
                 replace(record, group_index=group_index_offset + record.group_index)
             )
-        group_index_offset += len(rank_records)
+        group_index_offset += (
+            max((record.group_index for record in rank_records), default=-1) + 1
+        )
     return compute_staleness_metrics(all_records, version)
 
 

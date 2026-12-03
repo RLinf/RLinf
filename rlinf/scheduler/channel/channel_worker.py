@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..worker import Worker, WorkerAddress
-from .channel import DEFAULT_KEY
+from .channel import DEFAULT_KEY, _QueueEmptySentinel
 from .hooks import (
     ChannelContext,
     iter_collected,
@@ -553,8 +553,7 @@ class ChannelWorker(Worker):
             try:
                 weighted_item: WeightedItem = await self._take(key, consumer, True)
             except asyncio.QueueEmpty:
-                query_id = asyncio.QueueEmpty
-                weighted_item = WeightedItem(weight=0, item=None)
+                weighted_item = WeightedItem(weight=0, item=_QueueEmptySentinel())
         else:
             weighted_item: WeightedItem = await self._take(key, consumer, False)
         send_work = self.send(

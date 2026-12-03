@@ -141,6 +141,7 @@ rollout_buffer:
 
 session_server:
   enable: true
+  verify_assembly: false
 
 
 # Tools configuration for AgentLoop

@@ -1040,39 +1040,43 @@ class TestChannel:
 
         peer = ("chan", 0)
         other_peer = ("chan", 1)
-        # A's recv delivers B's data (arrival order is not get order).
-        recv_a = AsyncFuncWork(lambda: ("data_b", 200))
-        recv_b = AsyncFuncWork(_boom)
-        work_a = AsyncChannelCommWork(recv_a, 100, None, peer=peer)
-        work_b = AsyncChannelCommWork(recv_b, 200, None, peer=peer)
+        try:
+            # A's recv delivers B's data (arrival order is not get order).
+            recv_a = AsyncFuncWork(lambda: ("data_b", 200))
+            recv_b = AsyncFuncWork(_boom)
+            work_a = AsyncChannelCommWork(recv_a, 100, None, peer=peer)
+            work_b = AsyncChannelCommWork(recv_b, 200, None, peer=peer)
 
-        # A's recv delivers B's data; B is done, A still waits.
-        recv_a(None)
-        assert work_b.wait() == "data_b"
+            # A's recv delivers B's data; B is done, A still waits.
+            recv_a(None)
+            assert work_b.wait() == "data_b"
 
-        # B's recv fails: A, whose data never arrived, must fail with the
-        # original error instead of hanging, and the call must return so the
-        # queue thread keeps running.
-        recv_b(None)
-        with pytest.raises(ValueError, match="peer boom"):
-            asyncio.run(asyncio.wait_for(work_a.async_wait(), timeout=5))
-        with pytest.raises(ValueError, match="peer boom"):
-            work_a.wait()
+            # B's recv fails: A, whose data never arrived, must fail with the
+            # original error instead of hanging, and the call must return so the
+            # queue thread keeps running.
+            recv_b(None)
+            with pytest.raises(ValueError, match="peer boom"):
+                asyncio.run(asyncio.wait_for(work_a.async_wait(), timeout=5))
+            with pytest.raises(ValueError, match="peer boom"):
+                work_a.wait()
 
-        # A later get on that peer fails as well: the failed recv may have
-        # lost part of the stream, so the data the peer sends afterwards
-        # cannot be matched to the get it belongs to.
-        recv_d = AsyncFuncWork(_raise_peer_error)
-        work_d = AsyncChannelCommWork(recv_d, 400, None, peer=peer)
-        recv_d(None)
-        with pytest.raises(PeerCommunicationError):
-            work_d.wait()
+            # A later get on that peer fails immediately with the recorded first
+            # failure, even if its recv later raises or arrives with late data.
+            recv_d = AsyncFuncWork(_raise_peer_error)
+            work_d = AsyncChannelCommWork(recv_d, 400, None, peer=peer)
+            recv_d(None)
+            with pytest.raises(ValueError, match="peer boom"):
+                work_d.wait()
 
-        # A get on another peer is unaffected: its data still arrives.
-        recv_c = AsyncFuncWork(lambda: ("data_c", 300))
-        work_c = AsyncChannelCommWork(recv_c, 300, None, peer=other_peer)
-        recv_c(None)
-        assert work_c.wait() == "data_c"
+            # A get on another peer is unaffected: its data still arrives.
+            recv_c = AsyncFuncWork(lambda: ("data_c", 300))
+            work_c = AsyncChannelCommWork(recv_c, 300, None, peer=other_peer)
+            recv_c(None)
+            assert work_c.wait() == "data_c"
+        finally:
+            for p in (peer, other_peer):
+                AsyncChannelCommWork.failed_peers.pop(p, None)
+                AsyncChannelCommWork.channel_data_store.pop(p, None)
 
     def test_done_callback_runs_after_a_failure(self):
         """A callback added with add_done_callback runs whether the work
@@ -2619,39 +2623,121 @@ class TestPeerCommunicationFailure:
             AsyncChannelCommWork.failed_peers.pop(peer, None)
             AsyncChannelCommWork.channel_data_store.pop(peer, None)
 
-    def test_get_nowait_propagates_remote_failure_and_keeps_empty_sentinel(self):
-        """get_nowait surfaces remote send failures while preserving the
-        asyncio.QueueEmpty sentinel when the queue is empty."""
-        peer_name = f"get_nowait_{uuid.uuid4().hex[:8]}"
-        pending_recv = AsyncFuncWork(lambda: ("never", 0))
-        failing_channel = _get_channel(
-            peer_name,
-            recv_factory=lambda: pending_recv,
-            actor_handle=_FailingHandle(RuntimeError("nowait send failed")),
-        )
-        with pytest.raises(RuntimeError, match="nowait send failed"):
-            failing_channel.get_nowait()
+    def test_get_nowait_propagates_remote_failure_and_demuxes_with_async_get(self):
+        """get_nowait routes through AsyncChannelCommWork: failures poison the
+        peer for later calls, empty queues raise asyncio.QueueEmpty via sentinel,
+        and concurrent async gets stay aligned by query_id."""
+        from rlinf.scheduler.channel.channel import _QueueEmptySentinel
 
-        def _empty_recv():
-            work = AsyncFuncWork(lambda: (None, asyncio.QueueEmpty))
-            work(None)
-            return work
+        fail_peer_name = f"get_nowait_fail_{uuid.uuid4().hex[:8]}"
+        fail_peer = (fail_peer_name, 0)
+        ok_peer_name = f"get_nowait_ok_{uuid.uuid4().hex[:8]}"
+        ok_peer = (ok_peer_name, 0)
+        try:
+            pending_recv = AsyncFuncWork(lambda: ("never", 0))
+            failing_channel = _get_channel(
+                fail_peer_name,
+                recv_factory=lambda: pending_recv,
+                actor_handle=_FailingHandle(RuntimeError("nowait send failed")),
+            )
+            with pytest.raises(RuntimeError, match="nowait send failed"):
+                failing_channel.get_nowait()
 
-        empty_channel = _get_channel(
-            peer_name, recv_factory=_empty_recv, actor_handle=_CompletedHandle()
-        )
-        with pytest.raises(asyncio.QueueEmpty):
-            empty_channel.get_nowait()
+            # A subsequent get_nowait on the failed peer short-circuits before
+            # calling the remote actor.
+            called = []
 
-        def _value_recv():
-            work = AsyncFuncWork(lambda: ("payload", 123))
-            work(None)
-            return work
+            class _MustNotBeCalledHandle:
+                def __getattr__(self, name):
+                    def remote(*args, **kwargs):
+                        called.append((name, kwargs))
+                        return _CompletedCall(None)
 
-        ok_channel = _get_channel(
-            peer_name, recv_factory=_value_recv, actor_handle=_CompletedHandle()
-        )
-        assert ok_channel.get_nowait() == "payload"
+                    return SimpleNamespace(remote=remote)
+
+            second_channel = _get_channel(
+                fail_peer_name,
+                recv_factory=lambda: AsyncFuncWork(lambda: ("unused", 0)),
+                actor_handle=_MustNotBeCalledHandle(),
+            )
+            with pytest.raises(RuntimeError, match="nowait send failed"):
+                second_channel.get_nowait()
+            assert called == []
+
+            # Concurrent get(async_op=True) and get_nowait() demux by query_id
+            # even when deliveries arrive out of order (including empty sentinel).
+            seen_query_ids = []
+
+            class _RecordingHandle:
+                def __getattr__(self, name):
+                    def remote(*args, **kwargs):
+                        seen_query_ids.append(kwargs["query_id"])
+                        return _CompletedCall(None)
+
+                    return SimpleNamespace(remote=remote)
+
+            delivered = []
+            recv_works = []
+
+            def _make_recv():
+                idx = len(delivered)
+                work = AsyncFuncWork(lambda i=idx: delivered[i])
+                delivered.append(None)
+                recv_works.append(work)
+                return work
+
+            channel = _get_channel(
+                ok_peer_name,
+                recv_factory=_make_recv,
+                actor_handle=_RecordingHandle(),
+            )
+            async_work = channel.get(async_op=True)
+            assert len(seen_query_ids) == 1
+
+            # Deliver empty sentinel for get_nowait before the async get finishes.
+            delivered_nowait_qids = []
+
+            def _make_empty_recv():
+                idx = len(delivered)
+                work = AsyncFuncWork(lambda i=idx: delivered[i])
+                delivered.append(None)
+                recv_works.append(work)
+                if len(seen_query_ids) >= 2:
+                    qid = seen_query_ids[-1]
+                    delivered_nowait_qids.append(qid)
+                    delivered[idx] = (_QueueEmptySentinel(), qid)
+                    work(None)
+                return work
+
+            channel._current_worker.recv = (
+                lambda name, rank, async_op=True: _make_empty_recv()
+            )
+            with pytest.raises(asyncio.QueueEmpty):
+                channel.get_nowait()
+
+            # Now deliver a normal value for get_nowait, then complete async_work.
+            def _make_value_recv():
+                idx = len(delivered)
+                work = AsyncFuncWork(lambda i=idx: delivered[i])
+                delivered.append(None)
+                recv_works.append(work)
+                qid = seen_query_ids[-1]
+                delivered[idx] = ("nowait_payload", qid)
+                work(None)
+                return work
+
+            channel._current_worker.recv = (
+                lambda name, rank, async_op=True: _make_value_recv()
+            )
+            assert channel.get_nowait() == "nowait_payload"
+
+            delivered[0] = ("async_payload", seen_query_ids[0])
+            recv_works[0](None)
+            assert async_work.wait() == "async_payload"
+        finally:
+            for peer in (fail_peer, ok_peer):
+                AsyncChannelCommWork.failed_peers.pop(peer, None)
+                AsyncChannelCommWork.channel_data_store.pop(peer, None)
 
     def test_sync_and_async_get_match_by_query_id(self):
         """Synchronous and asynchronous gets on the same peer both route

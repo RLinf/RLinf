@@ -711,6 +711,49 @@ class TestSessionServerConfig:
         assert validate_session_server_cfg(matched_cfg).session_server.enable is True
         assert cfg_mod.validate_searchr1_cfg(matched_cfg) is matched_cfg
 
+    def test_validate_async_agent_cfg_scopes_and_checks_actor_backend(self):
+        """validate_async_agent_cfg skips non-agentic runners and rejects
+        unsupported async actor backends even when session_server is off."""
+        import rlinf.config as cfg_mod
+
+        non_agentic = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "rollout": {"rollout_backend": "huggingface"},
+            }
+        )
+        assert cfg_mod.validate_async_agent_cfg(non_agentic) is non_agentic
+
+        bad_backend = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "unknown_backend"},
+                "agentloop": {"task_name": "custom_agent"},
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "sglang": {"backend_type": "server"},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="actor.training_backend"):
+            cfg_mod.validate_async_agent_cfg(bad_backend)
+
+        bad_fsdp_is = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "algorithm": {"importance_sampling_fix": True},
+                "agentloop": {"task_name": "custom_agent"},
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "sglang": {"backend_type": "server"},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="importance_sampling_fix"):
+            cfg_mod.validate_async_agent_cfg(bad_fsdp_is)
+
 
 class TestAssembly:
     def test_assembled_result_matches_get_rollout_result(self):

@@ -13,14 +13,11 @@
 # limitations under the License.
 
 import asyncio
-import threading
 import uuid
-from concurrent.futures import Future as ConcurrentFuture
 from typing import TYPE_CHECKING, Any, Optional
 
 import ray
 import ray.actor
-from torch.futures import Future as TorchFuture
 
 from ..cluster import (
     Cluster,
@@ -43,6 +40,10 @@ if TYPE_CHECKING:
     from .channel_worker import ChannelWorker, LocalChannel
 
 DEFAULT_KEY = "default_queue"
+
+
+class _QueueEmptySentinel:
+    """Wire sentinel returned by ``ChannelWorker.get(nowait=True)`` when empty."""
 
 
 class Channel:
@@ -467,38 +468,6 @@ class Channel:
 
         send_work.add_done_callback(_record)
 
-    @staticmethod
-    def _wait_recv_or_call(
-        async_comm_work: AsyncWork, call_future: ConcurrentFuture
-    ) -> Any:
-        """Wait for a single recv while surfacing remote ChannelWorker failures."""
-        result_future: TorchFuture = TorchFuture()
-        lock = threading.Lock()
-
-        def _on_recv(_future) -> None:
-            try:
-                value = async_comm_work.wait()
-            except Exception as exc:
-                with lock:
-                    if not result_future.done():
-                        result_future.set_exception(exc)
-            else:
-                with lock:
-                    if not result_future.done():
-                        result_future.set_result(value)
-
-        def _on_call(future: ConcurrentFuture) -> None:
-            try:
-                future.result()
-            except Exception as exc:
-                with lock:
-                    if not result_future.done():
-                        result_future.set_exception(exc)
-
-        async_comm_work.add_done_callback(_on_recv)
-        call_future.add_done_callback(_on_call)
-        return result_future.wait()
-
     def put(
         self,
         item: Any,
@@ -731,6 +700,10 @@ class Channel:
         target_actor = self._get_channel_actor(target_rank)
 
         if self._current_worker is not None:
+            peer = (self._channel_name, target_rank)
+            prior_exc = AsyncChannelCommWork.get_peer_failure(peer)
+            if prior_exc is not None:
+                raise prior_exc
             query_id = uuid.uuid4().int
             get_kwargs = {
                 "dst_addr": self._current_worker.worker_address,
@@ -742,8 +715,15 @@ class Channel:
             async_comm_work = self._current_worker.recv(
                 self._channel_name, target_rank, async_op=True
             )
-            data, resp_query_id = self._wait_recv_or_call(async_comm_work, call_future)
-            if resp_query_id == asyncio.QueueEmpty:
+            work = AsyncChannelCommWork(
+                async_comm_work=async_comm_work,
+                query_id=query_id,
+                channel_actor=target_actor,
+                peer=peer,
+                call_future=call_future,
+            )
+            data = work.wait()
+            if isinstance(data, _QueueEmptySentinel):
                 raise asyncio.QueueEmpty
             return data
         else:
