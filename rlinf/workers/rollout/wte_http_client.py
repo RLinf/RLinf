@@ -49,7 +49,9 @@ def _encode_cuda_ipc_handles(
     """
     from torch.multiprocessing.reductions import reduce_tensor
 
-    target_device = torch.device(f"cuda:{device_index}") if device_index is not None else None
+    target_device = (
+        torch.device(f"cuda:{device_index}") if device_index is not None else None
+    )
     names: list[str] = []
     dtype_names: list[str] = []
     shapes: list[list[int]] = []
@@ -76,7 +78,9 @@ def _encode_cuda_ipc_handles(
         "names": names,
         "dtype_names": dtype_names,
         "shapes": shapes,
-        "ipc_handles_pickled": base64.b64encode(pickle.dumps(handle_dicts)).decode("ascii"),
+        "ipc_handles_pickled": base64.b64encode(pickle.dumps(handle_dicts)).decode(
+            "ascii"
+        ),
     }
     return payload, live_tensors
 
@@ -100,6 +104,8 @@ class WteHttpClient:
         nccl_lib_path: Optional[str] = None,
         device_index: int = 0,
     ) -> None:
+        if wte_backend not in ("ipc", "nccl"):
+            raise ValueError(f"Unsupported WTE backend: {wte_backend}")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.wte_backend = wte_backend
@@ -236,7 +242,9 @@ class WteHttpClient:
             else tensors
         )
         dev_idx = self.device_index if device_index is None else device_index
-        ipc_payload, live_tensors = _encode_cuda_ipc_handles(prefixed, device_index=dev_idx)
+        ipc_payload, live_tensors = _encode_cuda_ipc_handles(
+            prefixed, device_index=dev_idx
+        )
         try:
             return self._post("/update_weights", {"update_info": ipc_payload})
         finally:
@@ -305,6 +313,8 @@ class WteHttpClient:
         weight_version: Optional[str] = None,
         chunk_size: int = 64,
     ) -> dict[str, Any]:
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         self.start_weight_update(weight_version=weight_version)
         items = list(tensors.items())
         try:
@@ -312,14 +322,17 @@ class WteHttpClient:
                 self.update_weights(dict(items[i : i + chunk_size]))
             return self.finish_weight_update(weight_version=weight_version)
         except Exception:
-            try:
-                self.finish_weight_update(abort=True)
-            except Exception:
-                try:
-                    self.abort_weight_update()
-                except Exception:
-                    pass
+            self._abort_failed_update()
             raise
+
+    def _abort_failed_update(self) -> None:
+        try:
+            self.finish_weight_update(abort=True)
+        except Exception:
+            try:
+                self.abort_weight_update()
+            except Exception:
+                logger.exception("Could not abort weight update at %s", self.base_url)
 
     def sync_lora_adapters(
         self,
@@ -332,21 +345,32 @@ class WteHttpClient:
         """Sync one or more LoRA adapters via #70513 (mode='ipc') or #70514 (mode='http')."""
         if mode not in ("ipc", "http"):
             raise ValueError(f"Unsupported LoRA sync mode: {mode}")
+        if not lora_adapters:
+            raise ValueError("Expected at least one LoRA adapter")
         results: dict[str, Any] = {}
         for spec in lora_adapters:
             name = spec["lora_name"]
             tdict = adapter_tensors[name]
-            start_res = self._post("/start_weight_update", {"lora_adapter": spec})
             if mode == "ipc":
-                self.update_weights_ipc(tdict)
-            else:
-                self.update_lora_weights_http(tdict)
-            fin_res = self.finish_weight_update(
-                weight_version=weight_version,
-                reset_prefix_cache=reset_prefix_cache,
-            )
+                self.ensure_wte_initialized()
+            start_res = self._post("/start_weight_update", {"lora_adapter": spec})
+            try:
+                if mode == "ipc":
+                    self.update_weights_ipc(tdict)
+                else:
+                    self.update_lora_weights_http(tdict)
+                fin_res = self.finish_weight_update(
+                    weight_version=weight_version,
+                    reset_prefix_cache=reset_prefix_cache,
+                )
+            except Exception:
+                self._abort_failed_update()
+                raise
             results[name] = {"start": start_res, "finish": fin_res}
-        return {"adapters": results, "finish": results[lora_adapters[-1]["lora_name"]]["finish"]}
+        return {
+            "adapters": results,
+            "finish": results[lora_adapters[-1]["lora_name"]]["finish"],
+        }
 
     # ------------------------------------------------------------------
     # Inference helpers
