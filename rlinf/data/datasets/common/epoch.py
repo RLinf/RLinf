@@ -16,8 +16,10 @@ from typing import Any
 
 
 def forward_set_epoch(data_loader: Any, epoch: int) -> None:
-    """Forward ``set_epoch`` to the wrapped sampler and dataset when present."""
-    if hasattr(data_loader, "sampler") and hasattr(data_loader.sampler, "set_epoch"):
+    """Forward ``set_epoch`` to the wrapped loader, sampler, and dataset when present."""
+    if hasattr(data_loader, "set_epoch"):
+        data_loader.set_epoch(epoch)
+    elif hasattr(data_loader, "sampler") and hasattr(data_loader.sampler, "set_epoch"):
         data_loader.sampler.set_epoch(epoch)
     if hasattr(data_loader, "dataset") and hasattr(data_loader.dataset, "set_epoch"):
         data_loader.dataset.set_epoch(epoch)

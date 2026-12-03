@@ -1,7 +1,15 @@
 Add an Agent
 ============
 
-RLinf supports two ways to bring an agent into RL training—pick the path based on whether you want to build the agent inside RLinf or connect an existing one over API.
+RLinf supports two ways to bring an agent into RL training—pick the path based on whether you build the agent inside RLinf or connect an existing one over API. Both paths reuse RLinf's runner, rollout buffer, and session server without changing the distributed runtime (see :doc:`Session Server Architecture <../../concepts/session_server_architecture>`).
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/agent_extension_overview_en.svg
+   :align: center
+   :width: 100%
+   :class: no-dark-invert
+   :alt: Three-band RLinf architecture with the custom agent layer expanded into white-box and black-box paths while built-in buffer, session server, SGLang servers, and actor layers stay simplified
+
+   Where custom white-box and black-box agent code plugs into RLinf's shared three-band runtime.
 
 Choose an Integration Path
 --------------------------
@@ -14,29 +22,11 @@ Choose an Integration Path
      - What It Is & Examples
      - Integration Path
    * - **White-Box Agent**
-     - Multi-turn logic and tool execution live inside RLinf, giving direct control over prompts, tool parsing, and token masks (for example Search-R1 or a custom ``<calc>`` / ``<search>`` tool agent).
+     - Multi-turn logic and tool execution live inside RLinf, giving direct control over prompts, tool parsing, stateful tools (``has_session=True``, such as code sandboxes or environments), and token masks.
      - :doc:`White-Box Agent <../new_agent>`
    * - **Black-Box Agent**
      - An external agent that talks to the model only through the OpenAI Chat API (``/v1/chat/completions``), keeping its own orchestration unchanged (for example an OpenAI SDK, AutoGen, or existing production agent).
      - :doc:`Black-Box Agent <../openai_agent>`
-
-Guides
-------
-
-.. grid:: 1 2 2 2
-   :gutter: 2
-
-   .. grid-item-card:: 1. White-Box Agent
-      :link: ../new_agent
-      :link-type: doc
-
-      Build multi-turn reasoning and tool execution inside RLinf with token-level control (for example Search-R1 or custom tag tools).
-
-   .. grid-item-card:: 2. Black-Box Agent
-      :link: ../openai_agent
-      :link-type: doc
-
-      Connect an existing external agent over RLinf's OpenAI API endpoint (for example OpenAI SDK or AutoGen) without rewriting its logic.
 
 .. toctree::
    :hidden:

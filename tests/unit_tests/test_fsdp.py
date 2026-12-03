@@ -2169,3 +2169,290 @@ def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def _make_ema_model_manager(
+    model: torch.nn.Module,
+    *,
+    ema_decay: float | None = 0.9,
+    ema_device: str = "auto",
+    save_full_model_weights: bool = True,
+):
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    cfg = OmegaConf.create(
+        {
+            "optim": {
+                "ema_decay": ema_decay,
+                "ema_device": ema_device,
+            },
+            "fsdp_config": {
+                "save_full_model_weights": save_full_model_weights,
+            },
+        }
+    )
+    mgr = object.__new__(FSDPModelManager)
+    mgr._cfg = cfg
+    mgr._logger = MagicMock()
+    mgr.device = torch.device("cpu")
+    mgr.model = model
+    mgr.optimizer = torch.optim.SGD(
+        [p for p in model.parameters() if p.requires_grad], lr=0.1
+    )
+    mgr.lr_scheduler = MagicMock()
+    mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
+    mgr.optimizer_steps = 0
+    mgr.critic_warmup_steps = 0
+    mgr.is_weight_offloaded = False
+    mgr.is_optimizer_offloaded = False
+    mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
+
+    strategy = MagicMock()
+    strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = (
+        lambda m, device, onload_grad=False: None
+    )
+    strategy.offload_optimizer.side_effect = lambda opt: None
+    strategy.onload_optimizer.side_effect = lambda opt, device: None
+    strategy.get_model_state_dict.side_effect = (
+        lambda m, cpu_offload, full_state_dict: {
+            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
+        }
+    )
+    strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
+
+    def _fake_save_checkpoint(
+        m, opt, sched, save_path, save_full_model_weights=True, **kwargs
+    ):
+        if save_full_model_weights:
+            sd_dir = os.path.join(save_path, "model_state_dict")
+            os.makedirs(sd_dir, exist_ok=True)
+            torch.save(m.state_dict(), os.path.join(sd_dir, "full_weights.pt"))
+
+    strategy.save_checkpoint.side_effect = _fake_save_checkpoint
+    strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None
+    mgr._strategy = strategy
+    return mgr
+
+
+def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
+    model[1].bias.requires_grad_(False)
+
+    # Validation errors on invalid ema_decay / ema_device.
+    with pytest.raises(ValueError, match="ema_decay"):
+        FSDPEMA(model, decay=1.0)
+    with pytest.raises(ValueError, match="ema_device"):
+        FSDPEMA(model, decay=0.9, device_mode="tpu")
+
+    mgr = _make_ema_model_manager(model, ema_decay=0.9, ema_device="cpu")
+    assert mgr.ema is not None
+    assert "1.bias" not in mgr.ema.params
+    assert all(t.device.type == "cpu" for t in mgr.ema.params.values())
+
+    # optimizer_step updates EMA on finite grad_norm and skips on non-finite.
+    initial_w0 = model[0].weight.detach().clone()
+    model[0].weight.grad = torch.ones_like(model[0].weight)
+    mgr._strategy.clip_grad_norm_.return_value = torch.tensor(float("nan"))
+    mgr.optimizer_step()
+    torch.testing.assert_close(mgr.ema.params["0.weight"], initial_w0)
+
+    mgr._strategy.clip_grad_norm_.return_value = torch.tensor(1.0)
+    mgr.optimizer_step()
+    live_w0 = model[0].weight.detach().clone()
+    expected_ema_w0 = 0.9 * initial_w0 + 0.1 * live_w0
+    torch.testing.assert_close(mgr.ema.params["0.weight"], expected_ema_w0)
+
+    # save_checkpoint handles offload state cleanly and exports EMA full_weights.pt
+    # while preserving raw weights in raw_full_weights.pt.
+    ckpt_dir = tmp_path / "ckpt_step_1"
+    mgr.is_weight_offloaded = True
+    mgr.save_checkpoint(str(ckpt_dir))
+
+    assert mgr.is_weight_offloaded is True
+    torch.testing.assert_close(model[0].weight, live_w0)
+    assert (ckpt_dir / "ema_checkpoint").is_dir()
+    assert list((ckpt_dir / "ema_checkpoint").glob("*.distcp"))
+    sd_dir = ckpt_dir / "model_state_dict"
+    assert (sd_dir / "raw_full_weights.pt").is_file()
+    saved_ema_full = torch.load(sd_dir / "full_weights.pt", weights_only=True)
+    saved_raw_full = torch.load(sd_dir / "raw_full_weights.pt", weights_only=True)
+    torch.testing.assert_close(saved_ema_full["0.weight"], expected_ema_w0)
+    torch.testing.assert_close(saved_raw_full["0.weight"], live_w0)
+
+    # NPU path delegates full_weights save to strategy.save_npu_weight.
+    npu_ckpt = tmp_path / "ckpt_npu"
+    monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    mgr.save_checkpoint(str(npu_ckpt))
+    assert mgr._strategy.save_npu_weight.called
+
+    # load_checkpoint restores exact EMA weights without mutating live weights.
+    with torch.no_grad():
+        model[0].weight.fill_(99.0)
+        mgr.ema.params["0.weight"].zero_()
+    mgr.is_weight_offloaded = False
+    mgr.load_checkpoint(str(ckpt_dir))
+    torch.testing.assert_close(model[0].weight, torch.full_like(model[0].weight, 99.0))
+    torch.testing.assert_close(mgr.ema.params["0.weight"], expected_ema_w0)
+
+    # Missing EMA dir falls back cleanly to re-initializing from live model.
+    mgr.load_checkpoint(str(tmp_path / "no_ema_here"))
+    torch.testing.assert_close(
+        mgr.ema.params["0.weight"], torch.full_like(model[0].weight, 99.0)
+    )
+
+
+def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w0):
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+    )
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(0)
+        base = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 4))
+        base._no_split_modules = ["Linear"]
+        model = apply_fsdp2_to_model(
+            base,
+            {},
+            init_device_mesh("cpu", (world_size,)),
+            MixedPrecisionPolicy(),
+            OffloadPolicy(),
+            reshard_after_forward=True,
+        )
+        ema = FSDPEMA(model, decay=0.5, device_mode="auto")
+
+        if mode == "save":
+            # Set distinct EMA vs live weights.
+            with torch.no_grad():
+                for name, tensor in ema.params.items():
+                    if name == "0.weight":
+                        tensor.fill_(expected_w0)
+            ema.save_checkpoint(
+                model,
+                strategy=None,
+                save_path=ckpt_dir,
+                save_full_model_weights=False,
+            )
+        elif mode == "load":
+            with torch.no_grad():
+                for tensor in ema.params.values():
+                    tensor.zero_()
+            live_before = {
+                k: v.detach().cpu().clone()
+                for k, v in get_model_state_dict(
+                    model=model,
+                    options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+                ).items()
+            }
+            ema.load_checkpoint(model, ckpt_dir)
+            # Live weights must remain unchanged after EMA DCP load.
+            live_after = get_model_state_dict(
+                model=model,
+                options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+            )
+            if rank == 0:
+                torch.testing.assert_close(
+                    live_after["0.weight"], live_before["0.weight"]
+                )
+            # Swap restored EMA into model and verify full resharded EMA tensor.
+            with ema.swap_weights(model):
+                ema_full = {
+                    k: v.detach().cpu().clone()
+                    for k, v in get_model_state_dict(
+                        model=model,
+                        options=StateDictOptions(
+                            full_state_dict=True, cpu_offload=True
+                        ),
+                    ).items()
+                }
+            if rank == 0:
+                torch.testing.assert_close(
+                    ema_full["0.weight"],
+                    torch.full_like(ema_full["0.weight"], expected_w0),
+                )
+        elif mode == "missing":
+            # Must not deadlock when ema_checkpoint/ is absent on multi-rank resume.
+            ema.load_checkpoint(model, ckpt_dir)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
+    ckpt_2_to_1 = str(tmp_path / "ema_reshard_2_to_1")
+    # Save on 2 ranks (FSDP2 sharded DTensor), load on 1 rank (scale-down reshard).
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(2, str(tmp_path / "r_save_2"), ckpt_2_to_1, "save", 3.25),
+        nprocs=2,
+        join=True,
+    )
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(1, str(tmp_path / "r_load_1"), ckpt_2_to_1, "load", 3.25),
+        nprocs=1,
+        join=True,
+    )
+    # Save on 1 rank, load on 2 ranks (scale-up reshard).
+    ckpt_1_to_2 = str(tmp_path / "ema_reshard_1_to_2")
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(1, str(tmp_path / "r_save_1"), ckpt_1_to_2, "save", -1.75),
+        nprocs=1,
+        join=True,
+    )
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(2, str(tmp_path / "r_load_2"), ckpt_1_to_2, "load", -1.75),
+        nprocs=2,
+        join=True,
+    )
+    # Missing-EMA multi-rank resume must not deadlock.
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(2, str(tmp_path / "r_missing"), str(tmp_path / "absent"), "missing", 0.0),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    mgr = object.__new__(FSDPModelManager)
+    mgr._logger = MagicMock()
+    param = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([param], lr=1e-3)
+    optim_cfg = OmegaConf.create(
+        {
+            "warmup_style": "cosine",
+            "lr_warmup_steps": 0,
+            "total_training_steps": 10,
+        }
+    )
+
+    scheduler = mgr.build_lr_scheduler(optimizer=optimizer, optim_config=optim_cfg)
+    assert mgr._logger.warning.called
+    for _ in range(10):
+        optimizer.step()
+        scheduler.step()
+    # Must stay constant (1e-3) instead of silently decaying via cosine.
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
