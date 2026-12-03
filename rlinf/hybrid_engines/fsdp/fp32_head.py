@@ -31,6 +31,7 @@ def _supports_fp32_out_dtype(tensor: torch.Tensor) -> bool:
     """Whether ``torch.mm(..., out_dtype=torch.float32)`` can be attempted."""
     return (
         Worker.torch_device_type == "cuda"
+        and Worker.torch_platform is not None
         and Worker.torch_platform.is_available()
         and tensor.device.type == Worker.torch_device_type
     )
@@ -92,10 +93,15 @@ class Fp32HeadLogProbs(torch.autograd.Function):
     def backward(ctx, grad_log_probs, grad_entropy):
         if grad_log_probs is None and grad_entropy is None:
             return None, None, None, None
+        need_h, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not need_h and not need_w:
+            return None, None, None, None
         hidden_states, weight, ids, log_normalizers, entropy = ctx.saved_tensors
-        grad_hidden_states = torch.empty_like(hidden_states)
-        grad_weight = torch.zeros(
-            weight.shape, dtype=torch.float32, device=weight.device
+        grad_hidden_states = torch.empty_like(hidden_states) if need_h else None
+        grad_weight = (
+            torch.zeros(weight.shape, dtype=torch.float32, device=weight.device)
+            if need_w
+            else None
         )
         grad_log_probs_f32 = (
             grad_log_probs.float() if grad_log_probs is not None else None
@@ -120,12 +126,32 @@ class Fp32HeadLogProbs(torch.autograd.Function):
                         ids[rows, column, None],
                         grad_log_probs_f32[rows, column, None],
                     )
-            grad_logits = grad_logits.div_(ctx.temperature).to(hidden_states.dtype)
-            grad_hidden_states[rows] = grad_logits @ weight
-            _fp32_addmm(grad_weight, grad_logits.t(), hidden_states[rows])
+            grad_logits = grad_logits.div_(ctx.temperature)
+            if hidden_states.dtype == weight.dtype:
+                grad_logits = grad_logits.to(hidden_states.dtype)
+                if need_h:
+                    grad_hidden_states[rows] = grad_logits @ weight
+                if need_w:
+                    _fp32_addmm(grad_weight, grad_logits.t(), hidden_states[rows])
+            else:
+                if need_h:
+                    grad_hidden_states[rows] = (
+                        grad_logits.to(weight.dtype) @ weight
+                    ).to(hidden_states.dtype)
+                if need_w:
+                    _fp32_addmm(
+                        grad_weight,
+                        grad_logits.to(hidden_states.dtype).t(),
+                        hidden_states[rows],
+                    )
             del log_p, probs, grad_logits
 
-        return grad_hidden_states, grad_weight.to(dtype=weight.dtype), None, None
+        return (
+            grad_hidden_states,
+            grad_weight.to(dtype=weight.dtype) if grad_weight is not None else None,
+            None,
+            None,
+        )
 
     @staticmethod
     def chunks(count: int):

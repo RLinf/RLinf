@@ -2456,3 +2456,345 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+def test_supported_model_and_extract_answer_support_qwen3_8():
+    from rlinf.config import SupportedModel
+    from rlinf.workers.sft.utils import vlm_extract_answer
+
+    assert SupportedModel("qwen3_8") == SupportedModel.QWEN3_8
+    assert SupportedModel("qwen3_5") == SupportedModel.QWEN3_5_SFT
+
+    raw = "<think>\nCheck the mug color.\n</think>\n\nThe answer is: red mug.<|im_end|>"
+    assert vlm_extract_answer(raw, "qwen3_8") == "red mug"
+    assert vlm_extract_answer(raw, "qwen3_5") == "red mug"
+
+
+def test_chunked_fp32_head_sft_loss_matches_standard_cross_entropy():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import torch.nn.functional as F
+
+    from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
+
+    torch.manual_seed(0)
+    vocab, hidden = 64, 16
+
+    class _MiniBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(vocab, hidden)
+            self.proj = nn.Linear(hidden, hidden)
+
+        def forward(self, input_ids, attention_mask=None, **kwargs):
+            return (self.proj(self.embed(input_ids)),)
+
+    class _MiniLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _MiniBackbone()
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            labels=None,
+            logits_to_keep=0,
+            return_dict=True,
+            use_cache=False,
+            **kwargs,
+        ):
+            hidden_states = self.model(
+                input_ids=input_ids, attention_mask=attention_mask
+            )[0]
+            slice_idx = (
+                slice(-logits_to_keep, None)
+                if isinstance(logits_to_keep, int)
+                else logits_to_keep
+            )
+            logits = self.lm_head(hidden_states[:, slice_idx, :])
+            loss = None
+            if labels is not None:
+                shift_logits = logits[:, :-1, :].contiguous().float()
+                shift_labels = labels[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, vocab),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                )
+            if not return_dict:
+                return (logits,) if loss is None else (loss, logits)
+            return SimpleNamespace(loss=loss, logits=logits)
+
+    model_ref = _MiniLM()
+    model_chunked = _MiniLM()
+    model_chunked.load_state_dict(model_ref.state_dict())
+
+    batch = {
+        "prompt": torch.tensor([[0, 0, 5, 8, 12, 19, 2], [3, 7, 11, 15, 20, 25, 2]]),
+        "attention_mask": torch.tensor([[0, 0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1]]),
+        "label_mask": torch.tensor(
+            [
+                [True, True, True, True, False, False, False],
+                [True, True, True, False, False, False, False],
+            ]
+        ),
+        "multi_modal_inputs": {},
+    }
+
+    def _make_worker(model, use_fp32_head: bool):
+        w = object.__new__(FSDPVlmSftWorker)
+        w.model = model
+        w.device = torch.device("cpu")
+        w.amp_context = nullcontext()
+        w._use_fp32_head = use_fp32_head
+        w._activation_cpu_offload = False
+        w._activation_cpu_offload_pin_memory = False
+        w._activation_cpu_offload_gpu_limit_bytes = 0
+        w._activation_cpu_offload_pinned_pool_bytes = None
+        w._activation_offload_pool = None
+        return w
+
+    w_ref = _make_worker(model_ref, use_fp32_head=False)
+    w_chunked = _make_worker(model_chunked, use_fp32_head=True)
+
+    loss_ref, _ = w_ref.get_train_model_output(batch)
+    loss_chunked, _ = w_chunked.get_train_model_output(batch)
+    assert torch.allclose(loss_chunked, loss_ref, atol=1e-5, rtol=1e-5)
+
+    loss_ref.backward()
+    loss_chunked.backward()
+    for (n1, p1), (n2, p2) in zip(
+        model_ref.named_parameters(), model_chunked.named_parameters()
+    ):
+        assert n1 == n2
+        assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-5), (
+            f"grad mismatch on {n1}"
+        )
+
+
+def test_fp32_head_logprobs_entropy_mixed_dtype_and_needs_input_grad():
+    from rlinf.hybrid_engines.fsdp.fp32_head import Fp32HeadLogProbs
+
+    torch.manual_seed(7)
+    num_tokens, hidden_dim, vocab = 10, 12, 23
+    temperature = 1.25
+    ids = torch.randint(0, vocab, (num_tokens, 3))
+
+    # 1. Entropy-only backward (grad_log_probs is None).
+    h_ref = torch.randn(num_tokens, hidden_dim, requires_grad=True)
+    w_ref = torch.randn(vocab, hidden_dim, requires_grad=True)
+    h_chunk = h_ref.detach().clone().requires_grad_(True)
+    w_chunk = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits = (h_ref @ w_ref.t()) / temperature
+    ref_log_p = torch.log_softmax(ref_logits, dim=-1)
+    ref_entropy = -(ref_log_p.exp() * ref_log_p).sum(-1)
+    ref_entropy.sum().backward()
+
+    _, chunk_entropy = Fp32HeadLogProbs.apply(h_chunk, w_chunk, ids, temperature)
+    assert torch.allclose(chunk_entropy, ref_entropy, atol=1e-5, rtol=1e-5)
+    chunk_entropy.sum().backward()
+
+    assert torch.allclose(h_chunk.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. Combined log_probs + entropy backward.
+    h_ref2 = h_ref.detach().clone().requires_grad_(True)
+    w_ref2 = w_ref.detach().clone().requires_grad_(True)
+    h_chunk2 = h_ref.detach().clone().requires_grad_(True)
+    w_chunk2 = w_ref.detach().clone().requires_grad_(True)
+
+    ref_logits2 = (h_ref2 @ w_ref2.t()) / temperature
+    ref_log_p2 = torch.log_softmax(ref_logits2, dim=-1)
+    ref_gathered = ref_log_p2.gather(1, ids)
+    ref_ent2 = -(ref_log_p2.exp() * ref_log_p2).sum(-1)
+    (ref_gathered.sum() * 0.7 + ref_ent2.sum() * 0.3).backward()
+
+    chunk_lp2, chunk_ent2 = Fp32HeadLogProbs.apply(h_chunk2, w_chunk2, ids, temperature)
+    assert torch.allclose(chunk_lp2, ref_gathered, atol=1e-5, rtol=1e-5)
+    (chunk_lp2.sum() * 0.7 + chunk_ent2.sum() * 0.3).backward()
+
+    assert torch.allclose(h_chunk2.grad, h_ref2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_chunk2.grad, w_ref2.grad, atol=1e-5, rtol=1e-5)
+
+    # 3. Mixed dtypes (bf16 hidden_states, fp32 weight) + frozen weight (needs_input_grad[1]=False).
+    h_bf16 = h_ref.detach().to(torch.bfloat16).requires_grad_(True)
+    w_fp32_frozen = w_ref.detach().clone().requires_grad_(False)
+    lp_mix, _ = Fp32HeadLogProbs.apply(h_bf16, w_fp32_frozen, ids, 1.0)
+    lp_mix.sum().backward()
+    assert h_bf16.grad is not None and h_bf16.grad.dtype == torch.bfloat16
+    assert w_fp32_frozen.grad is None
+
+    # 4. Both grad_log_probs and grad_entropy None returns all None without error.
+    assert Fp32HeadLogProbs.backward(None, None, None) == (None, None, None, None)
+
+
+def test_chunked_fp32_head_all_masked_microbatch_keeps_lm_head_in_autograd():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
+
+    torch.manual_seed(11)
+    vocab, hidden = 19, 8
+
+    class _MiniLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding(vocab, hidden)
+            self.proj = torch.nn.Linear(hidden, hidden, bias=False)
+            self.lm_head = torch.nn.Linear(hidden, vocab, bias=False)
+
+            class _Backbone(torch.nn.Module):
+                def __init__(self, emb, proj):
+                    super().__init__()
+                    self.emb = emb
+                    self.proj = proj
+
+                def forward(self, input_ids, attention_mask=None):
+                    return (self.proj(self.emb(input_ids)),)
+
+            self.model = _Backbone(self.emb, self.proj)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            logits_to_keep=0,
+            return_dict=True,
+            use_cache=False,
+            **kwargs,
+        ):
+            hidden_states = self.model(input_ids=input_ids)[0]
+            slice_idx = (
+                slice(-logits_to_keep, None)
+                if isinstance(logits_to_keep, int)
+                else logits_to_keep
+            )
+            logits = self.lm_head(hidden_states[:, slice_idx, :])
+            return (logits,) if not return_dict else SimpleNamespace(logits=logits)
+
+    model = _MiniLM()
+    w = object.__new__(FSDPVlmSftWorker)
+    w.model = model
+    w.device = torch.device("cpu")
+    w.amp_context = nullcontext()
+    w._use_fp32_head = True
+    w._activation_cpu_offload = False
+    w._activation_cpu_offload_pin_memory = False
+    w._activation_cpu_offload_gpu_limit_bytes = 0
+    w._activation_cpu_offload_pinned_pool_bytes = None
+    w._activation_offload_pool = None
+
+    batch = {
+        "prompt": torch.tensor([[1, 2, 3, 4]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+        "label_mask": torch.tensor([[True, True, True, True]]),
+        "multi_modal_inputs": {},
+    }
+    loss, _ = w.get_train_model_output(batch)
+    assert float(loss.item()) == 0.0
+    loss.backward()
+    assert model.lm_head.weight.grad is not None
+    assert torch.count_nonzero(model.lm_head.weight.grad) == 0
+
+
+def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+    from rlinf.workers.sft import fsdp_sft_worker
+    from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
+
+    # 1. Invalid eval_mode fails fast in __init__.
+    def _fake_super_init(self, cfg):
+        self.cfg = cfg
+
+    monkeypatch.setattr(fsdp_sft_worker.FSDPSftWorker, "__init__", _fake_super_init)
+    bad_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "eval_mode": "ce_loss",
+                "model": {"model_type": "qwen3_8"},
+                "fsdp_config": {},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="eval_mode"):
+        FSDPVlmSftWorker(bad_cfg)
+
+    # 2. Worker lazily instantiates and reuses its own PinnedActivationPool instance.
+    created_pools = []
+    seen_kwargs = []
+
+    class _FakePool:
+        def __init__(self, max_pool_bytes=None):
+            self.max_pool_bytes = max_pool_bytes
+            created_pools.append(self)
+
+    def _fake_offload_ctx(**kwargs):
+        seen_kwargs.append(kwargs)
+        return nullcontext()
+
+    monkeypatch.setattr(fsdp_utils, "PinnedActivationPool", _FakePool, raising=False)
+    monkeypatch.setattr(
+        fsdp_utils, "activation_cpu_offload_context", _fake_offload_ctx, raising=False
+    )
+
+    good_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "eval_mode": "loss",
+                "model": {"model_type": "qwen3_8"},
+                "fsdp_config": {
+                    "activation_cpu_offload": True,
+                    "activation_cpu_offload_pin_memory": True,
+                    "activation_cpu_offload_pinned_pool_gb": 2.0,
+                },
+            }
+        }
+    )
+    worker = FSDPVlmSftWorker(good_cfg)
+    assert worker._activation_offload_pool is None
+    with worker._activation_offload_context():
+        pass
+    with worker._activation_offload_context():
+        pass
+    assert len(created_pools) == 1
+    assert created_pools[0].max_pool_bytes == 2 * (1024**3)
+    assert seen_kwargs[0]["pinned_pool"] is created_pools[0]
+    assert seen_kwargs[1]["pinned_pool"] is created_pools[0]
+
+
+def test_qwen3_8_4node_sft_config_composes_cleanly():
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    cfg_dir = str((Path(__file__).resolve().parents[2] / "examples/sft/config"))
+    with initialize_config_dir(version_base="1.1", config_dir=cfg_dir):
+        cfg = compose(config_name="qwen3_8_27b_sft_vlm_4node")
+
+    assert cfg.cluster.num_nodes == 4
+    assert cfg.cluster.component_placement.actor == "all"
+    assert cfg.runner.max_epochs == 3
+    assert cfg.runner.max_steps == -1
+    assert cfg.data.dataset_name == "multimodal_sft"
+    assert cfg.data.max_seq_length == 16384
+    assert cfg.data.max_prompt_length == 16384
+    assert cfg.actor.model.model_type == "qwen3_8"
+    assert cfg.actor.use_fp32_head is True
+    assert cfg.actor.global_batch_size == 32
+    assert cfg.actor.micro_batch_size == 1
+    assert cfg.actor.optim.total_training_steps is None
+    assert cfg.actor.fsdp_config.activation_cpu_offload is False
+    assert cfg.actor.fsdp_config.strategy == "fsdp2"

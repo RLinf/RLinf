@@ -28,16 +28,16 @@ from rlinf.utils.distributed import all_reduce_dict
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 from rlinf.workers.sft.utils import vlm_extract_answer, vlm_normalize_text
 
-_VLM_SFT_SUPPORTED_MODELS = (
-    SupportedModel.QWEN2_5_VL_SFT,
-    SupportedModel.QWEN3_VL_SFT,
-    SupportedModel.QWEN3_VL_MOE_SFT,
-    SupportedModel.QWEN3_5_SFT,
-    SupportedModel.QWEN3_8,
-)
-
 
 class FSDPVlmSftWorker(FSDPSftWorker):
+    SUPPORTED_MODELS = (
+        SupportedModel.QWEN2_5_VL_SFT,
+        SupportedModel.QWEN3_VL_SFT,
+        SupportedModel.QWEN3_VL_MOE_SFT,
+        SupportedModel.QWEN3_5_SFT,
+        SupportedModel.QWEN3_8,
+    )
+
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         model_type = SupportedModel(self.cfg.actor.model.model_type)
@@ -47,6 +47,11 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         )
         self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_qwen3_8))
         self._eval_mode = str(self.cfg.actor.get("eval_mode", "generate")).lower()
+        if self._eval_mode not in ("loss", "generate"):
+            raise ValueError(
+                f"Unsupported actor.eval_mode={self._eval_mode!r}; "
+                "expected 'loss' or 'generate'."
+            )
         self._eval_max_new_tokens = int(self.cfg.actor.get("eval_max_new_tokens", 128))
 
         fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
@@ -66,6 +71,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
             if pinned_pool_gb is not None
             else None
         )
+        self._activation_offload_pool: Any = None
 
     def _activation_offload_context(self):
         if not (self._activation_cpu_offload and torch.is_grad_enabled()):
@@ -78,11 +84,20 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                 "actor.fsdp_config.activation_cpu_offload=True requires "
                 "rlinf.hybrid_engines.fsdp.utils.activation_cpu_offload_context."
             )
+        pinned_pool = getattr(self, "_activation_offload_pool", None)
+        if self._activation_cpu_offload_pin_memory and pinned_pool is None:
+            pool_cls = getattr(fsdp_utils, "PinnedActivationPool", None)
+            if pool_cls is not None:
+                pinned_pool = pool_cls(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+                self._activation_offload_pool = pinned_pool
         return offload_ctx(
             enabled=True,
             pin_memory=self._activation_cpu_offload_pin_memory,
             gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
             pinned_pool_max_bytes=self._activation_cpu_offload_pinned_pool_bytes,
+            pinned_pool=pinned_pool,
         )
 
     def _prepare_multi_modal_inputs(
@@ -162,7 +177,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         return tokenizer
 
     def build_dataloader(self, data_paths: list[str], eval_dataset: bool = False):
-        if SupportedModel(self.cfg.actor.model.model_type) in _VLM_SFT_SUPPORTED_MODELS:
+        if SupportedModel(self.cfg.actor.model.model_type) in self.SUPPORTED_MODELS:
             from torch.utils.data import DataLoader, DistributedSampler
 
             from rlinf.data.datasets.vlm import collate_fn, create_vlm_datasets
