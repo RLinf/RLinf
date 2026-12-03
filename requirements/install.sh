@@ -1203,6 +1203,19 @@ apply_env_default_torch() {
 # resolves the ROCm version these indexes are named after.
 apply_env_torch_source() {
     case "$ENV_NAME:$PLATFORM" in
+        bench2dex:nvidia)
+            # Bench2Dex publishes torch 2.7.0+cu128; `uv sync` needs the index
+            # because it ignores UV_TORCH_BACKEND.
+            local index_base="https://download.pytorch.org/whl"
+            if [ "$USE_MIRRORS" -eq 1 ]; then
+                index_base="https://mirrors.tencent.com/pytorch-wheels/whl"
+            fi
+            PLATFORM_CUDA_TAG="cu128"
+            PLATFORM_TORCH_STR="+cu128"
+            PLATFORM_TORCH_INDEX="${index_base}/cu128"
+            PLATFORM_TORCH_INDEX_FORMAT="simple"
+            PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio")
+            ;;
         supermimic:amd)
             # Radeon wheels carry build-specific local versions, unlike PyTorch's
             # +rocmX.Y tags. Public version pins accept those local suffixes.
@@ -2672,7 +2685,10 @@ install_openpi_model() {
         bench2dex)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
+            local index_args=()
+            mapfile -t index_args < <(platform_index_args)
+            uv pip install "rlinf-openpi==0.1.1" "${index_args[@]}" \
+                --overrides <(sed -nE 's/^[[:space:]]*"(torch(vision|audio)?==[^"]+)".*/\1/p' "$PYPROJECT_FILE")
             install_bench2dex_env
             install_flash_attn
             ;;
