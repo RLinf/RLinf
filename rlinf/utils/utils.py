@@ -15,9 +15,11 @@
 import atexit
 import gc
 import importlib
+import math
 import os
 import random
 import sys
+from collections.abc import Mapping
 from contextlib import contextmanager
 from functools import partial, wraps
 from typing import Any, Callable, Iterable, Literal, Optional
@@ -431,6 +433,40 @@ def seq_mean_token_mean(
     return masked_mean(seq_losses, mask.any(dim=-1))
 
 
+def validate_positive_norm_constant(
+    value: Any, field_name: str = "norm_constant"
+) -> float:
+    """Validate and convert a positive finite normalization constant."""
+    if isinstance(value, bool):
+        raise ValueError(f"Expected a positive finite {field_name}, got {value!r}.")
+    try:
+        const = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Expected a positive finite {field_name}, got {value!r}."
+        ) from exc
+    if not math.isfinite(const) or const <= 0:
+        raise ValueError(f"Expected a positive finite {field_name}, got {value!r}.")
+    return const
+
+
+def seq_mean_token_sum_norm(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    dim: int = -1,
+    *,
+    norm_constant: Optional[float] = None,
+) -> torch.Tensor:
+    """Average constant-normalized token sums over sequences with valid tokens."""
+    denom = (
+        float(max(values.shape[-1], 1))
+        if norm_constant is None
+        else validate_positive_norm_constant(norm_constant, "norm_constant")
+    )
+    seq_losses = torch.sum(values * mask, dim=-1) / denom
+    return masked_mean(seq_losses, mask.any(dim=-1))
+
+
 def masked_mean_ratio(
     values: torch.Tensor, mask: torch.Tensor, loss_mask_ratio: torch.Tensor
 ):
@@ -440,27 +476,25 @@ def masked_mean_ratio(
 
 def get_loss_agg_func(
     loss_agg: str,
-) -> Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]:
-    """
-    Get loss aggregation function based on the loss_agg string.
+    *,
+    algorithm_cfg: Optional[Mapping[str, Any]] = None,
+    default_norm_constant: Optional[float] = None,
+) -> Callable[..., torch.Tensor]:
+    """Resolve a registered loss aggregation function by name.
 
-    Args:
-        loss_agg (str): The loss aggregation method. Options are:
-            - "seq-mean-token-sum": Sequence mean of token sums.
-            - "seq-mean-token-mean": Sequence mean of token means.
-            - "token-mean": Mean over tokens.
-
-    Returns:
-        Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]: A function that takes values, mask, and dim as inputs and returns the aggregated
+    Built-in options are ``"token-mean"``, ``"seq-mean-token-sum"``,
+    ``"seq-mean-token-mean"``, and ``"seq-mean-token-sum-norm"``. Custom
+    aggregators can be registered with :func:`rlinf.algorithms.registry.register_loss_agg`.
     """
-    if loss_agg == "seq-mean-token-sum":
-        return seq_mean_token_sum
-    elif loss_agg == "seq-mean-token-mean":
-        return seq_mean_token_mean
-    elif loss_agg == "token-mean":
-        return masked_mean
-    else:
-        raise ValueError(f"Unsupported loss aggregation method: {loss_agg}")
+    from rlinf.algorithms.registry import (
+        get_loss_agg_func as registry_get_loss_agg_func,
+    )
+
+    return registry_get_loss_agg_func(
+        loss_agg,
+        algorithm_cfg=algorithm_cfg,
+        default_norm_constant=default_norm_constant,
+    )
 
 
 def logprobs_from_logits_flash_attn(

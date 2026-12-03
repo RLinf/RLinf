@@ -480,7 +480,7 @@ def compute_ppo_critic_loss(
     return value_loss, metrics_data
 
 
-@register_policy_loss("decoupled_actor_critic")
+@register_policy_loss("decoupled_actor_critic", requires_value_head=True)
 def compute_decoupled_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     """Compute decoupled PPO actor+critic loss."""
     metrics_data = {}
@@ -493,7 +493,9 @@ def compute_decoupled_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dic
     return loss, metrics_data
 
 
-@register_policy_loss("actor_critic")
+@register_policy_loss(
+    "actor_critic", requires_value_head=True, supports_importance_sampling_fix=True
+)
 def compute_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     """
     Compute PPO actor loss function.
@@ -601,7 +603,7 @@ def compute_opd_actor_loss(
     return policy_loss, metrics_data
 
 
-@register_policy_loss("actor")
+@register_policy_loss("actor", supports_importance_sampling_fix=True)
 def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
     """
     Compute actor loss for Group Relative Policy Optimization (GRPO).

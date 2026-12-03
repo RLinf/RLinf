@@ -2733,3 +2733,559 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+
+def test_policy_loss_spec_and_case_insensitive_lookup():
+    import rlinf.algorithms.losses  # noqa: F401
+    from rlinf.algorithms.registry import (
+        LOSS_REGISTRY,
+        get_policy_loss,
+        get_policy_loss_spec,
+        register_policy_loss,
+    )
+
+    actor_spec = get_policy_loss_spec("ACTOR")
+    assert not actor_spec.requires_value_head
+    assert actor_spec.supports_importance_sampling_fix
+    assert get_policy_loss("Actor") is actor_spec.fn
+
+    ac_spec = get_policy_loss_spec("actor_critic")
+    assert ac_spec.requires_value_head
+    assert ac_spec.supports_importance_sampling_fix
+
+    decoupled_spec = get_policy_loss_spec("decoupled_actor_critic")
+    assert decoupled_spec.requires_value_head
+    assert not decoupled_spec.supports_importance_sampling_fix
+
+    opd_spec = get_policy_loss_spec("opd")
+    assert not opd_spec.requires_value_head
+    assert not opd_spec.supports_importance_sampling_fix
+
+    @register_policy_loss(
+        "Test_Custom_Spec_Loss",
+        requires_value_head=True,
+        supports_importance_sampling_fix=True,
+    )
+    def _custom_loss(**kwargs):
+        return torch.tensor(0.0), {}
+
+    def _raw_direct_loss(**kwargs):
+        return torch.tensor(0.0), {}
+
+    LOSS_REGISTRY["test_raw_direct_loss"] = _raw_direct_loss
+    try:
+        custom_spec = get_policy_loss_spec("test_custom_spec_loss")
+        assert custom_spec.requires_value_head
+        assert custom_spec.supports_importance_sampling_fix
+        assert get_policy_loss("TEST_CUSTOM_SPEC_LOSS") is custom_spec.fn
+
+        raw_spec = get_policy_loss_spec("test_raw_direct_loss")
+        assert raw_spec.fn is _raw_direct_loss
+        assert not raw_spec.requires_value_head
+        assert not raw_spec.supports_importance_sampling_fix
+
+        # Case-insensitive OPD dispatch must also preserve token_level shape in
+        # preprocess_loss_inputs.
+        opd_loss, opd_metrics = policy_loss(
+            loss_type="OPD",
+            task_type="embodied",
+            logprob_type="token_level",
+            single_action_dim=2,
+            logprobs=torch.zeros((2, 2, 2), dtype=torch.float32, requires_grad=True),
+            old_logprobs=torch.zeros((2, 2, 2), dtype=torch.float32),
+            advantages=torch.ones((2, 2, 2), dtype=torch.float32),
+            loss_mask=torch.ones((2, 2), dtype=torch.bool),
+            loss_mask_ratio=torch.ones((2, 2), dtype=torch.float32),
+        )
+        assert torch.isfinite(opd_loss)
+        assert "actor/policy_loss" in opd_metrics
+    finally:
+        LOSS_REGISTRY.pop("test_custom_spec_loss", None)
+        LOSS_REGISTRY.pop("test_raw_direct_loss", None)
+
+
+def test_loss_agg_registry_and_seq_mean_token_sum_norm():
+    from omegaconf import OmegaConf
+
+    from rlinf.algorithms.registry import (
+        LOSS_AGG_REGISTRY,
+        get_loss_agg_func,
+        register_loss_agg,
+    )
+    from rlinf.config import _validate_loss_agg_cfg
+    from rlinf.utils.utils import get_loss_agg_func as utils_get_loss_agg_func
+    from rlinf.utils.utils import seq_mean_token_sum_norm
+
+    values = torch.tensor(
+        [[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0], [9.0, 9.0, 9.0, 9.0]],
+        requires_grad=True,
+    )
+    mask = torch.tensor(
+        [
+            [True, True, False, False],
+            [True, False, True, False],
+            [False, False, False, False],
+        ]
+    )
+
+    # Default norm constant falls back to values.shape[-1] == 4.
+    agg_default = utils_get_loss_agg_func("seq-mean-token-sum-norm")
+    expected_default = ((1.0 + 2.0) / 4.0 + (2.0 + 6.0) / 4.0) / 2.0
+    torch.testing.assert_close(
+        agg_default(values, mask), torch.tensor(expected_default)
+    )
+    torch.testing.assert_close(
+        agg_default(values, mask=mask), torch.tensor(expected_default)
+    )
+    torch.testing.assert_close(
+        agg_default(values, mask, None), torch.tensor(expected_default)
+    )
+
+    # Explicit config constant overrides default_norm_constant and values.shape[-1].
+    agg_cfg = get_loss_agg_func(
+        "seq-mean-token-sum-norm",
+        algorithm_cfg=OmegaConf.create({"loss_agg_norm_constant": 10.0}),
+        default_norm_constant=8.0,
+    )
+    expected_cfg = ((1.0 + 2.0) / 10.0 + (2.0 + 6.0) / 10.0) / 2.0
+    loss_cfg = agg_cfg(values, mask)
+    torch.testing.assert_close(loss_cfg, torch.tensor(expected_cfg))
+    loss_cfg.backward()
+    assert values.grad is not None and torch.isfinite(values.grad).all()
+
+    # Fallback to default_norm_constant (e.g. response_len) when config omits it.
+    agg_resp = get_loss_agg_func(
+        "seq-mean-token-sum-norm",
+        algorithm_cfg=OmegaConf.create({}),
+        default_norm_constant=8.0,
+    )
+    expected_resp = ((1.0 + 2.0) / 8.0 + (2.0 + 6.0) / 8.0) / 2.0
+    torch.testing.assert_close(
+        agg_resp(values.detach(), mask), torch.tensor(expected_resp)
+    )
+
+    # All-zero mask and empty sequences stay finite and differentiable.
+    zero_values = torch.tensor([[1.0, 2.0]], requires_grad=True)
+    zero_mask = torch.zeros((1, 2), dtype=torch.bool)
+    zero_loss = agg_default(zero_values, zero_mask)
+    assert zero_loss.item() == 0.0
+    zero_loss.backward()
+    torch.testing.assert_close(zero_values.grad, torch.zeros_like(zero_values))
+
+    empty_values = torch.zeros((2, 0), requires_grad=True)
+    empty_mask = torch.zeros((2, 0), dtype=torch.bool)
+    empty_loss = agg_default(empty_values, empty_mask)
+    assert empty_loss.item() == 0.0
+    empty_loss.backward()
+    assert empty_values.grad is not None and empty_values.grad.shape == (2, 0)
+
+    for bad_const in (0, -4.0, True, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="loss_agg_norm_constant"):
+            _validate_loss_agg_cfg(
+                OmegaConf.create(
+                    {
+                        "loss_agg_func": "seq-mean-token-sum-norm",
+                        "loss_agg_norm_constant": bad_const,
+                    }
+                )
+            )
+        with pytest.raises(ValueError, match="norm_constant"):
+            seq_mean_token_sum_norm(values.detach(), mask, norm_constant=bad_const)
+
+    with pytest.raises(ValueError, match="default_norm_constant"):
+        get_loss_agg_func(
+            "seq-mean-token-sum-norm",
+            algorithm_cfg=OmegaConf.create({}),
+            default_norm_constant=0,
+        )
+
+    with pytest.raises(ValueError, match="Unsupported loss aggregation method"):
+        get_loss_agg_func("no_such_agg_func")
+
+    @register_loss_agg("test_custom_scale_agg", factory=True)
+    def _build_scaled_agg(algorithm_cfg=None, default_norm_constant=None):
+        scale = float(algorithm_cfg.get("agg_scale", 1.0)) if algorithm_cfg else 1.0
+
+        def _agg(v, m, *args, **kwargs):
+            return masked_mean(v, m) * scale
+
+        return _agg
+
+    try:
+        cfg = OmegaConf.create(
+            {"loss_agg_func": "test_custom_scale_agg", "agg_scale": 2.5}
+        )
+        _validate_loss_agg_cfg(cfg)
+        custom_agg = get_loss_agg_func("TEST_CUSTOM_SCALE_AGG", algorithm_cfg=cfg)
+        torch.testing.assert_close(
+            custom_agg(values.detach(), mask), masked_mean(values.detach(), mask) * 2.5
+        )
+    finally:
+        LOSS_AGG_REGISTRY.pop("test_custom_scale_agg", None)
+
+
+def test_megatron_actors_forward_algorithm_cfg_and_skip_ratio_when_early_stop_disabled(
+    megatron_cpu,
+):
+    from rlinf.algorithms.registry import (
+        LOSS_REGISTRY,
+        get_loss_agg_func,
+        register_policy_loss,
+    )
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+
+    make_worker, _ = megatron_cpu
+    captured: list[float] = []
+
+    @register_policy_loss("test_megatron_ratioless_loss")
+    def _ratioless_loss(
+        logprobs,
+        advantages,
+        loss_mask,
+        loss_agg_func,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        scale = float(algorithm_cfg["custom_scale"])
+        captured.append(scale)
+        loss = loss_agg_func(-logprobs * advantages * scale, loss_mask)
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    try:
+        # 1. Multi-turn MAMegatronActor
+        ma_worker = make_worker("actor")
+        ma_worker.cfg.algorithm.update(
+            {
+                "loss_type": "test_megatron_ratioless_loss",
+                "loss_agg_func": "seq-mean-token-sum-norm",
+                "loss_agg_norm_constant": 4.0,
+                "custom_scale": 1.5,
+                "early_stop_imp_ratio": None,
+            }
+        )
+        ma_worker.loss_agg_func = get_loss_agg_func(
+            ma_worker.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=ma_worker.cfg.algorithm,
+            default_norm_constant=4,
+        )
+        ma_worker.cfg.actor.model.encoder_seq_length = 4
+        ma_worker.role_cfg.model.encoder_seq_length = 4
+        ma_batch = {
+            "input_ids": [torch.tensor([1, 2, 3, 4]), torch.tensor([2, 3, 4, 5])],
+            "attention_mask": [torch.ones(4, dtype=torch.bool)] * 2,
+            "position_ids": [torch.arange(4), torch.arange(4)],
+            "response_mask": [
+                torch.tensor([False, True, True, False]),
+                torch.tensor([False, False, True, True]),
+            ],
+            "loss_scales": [torch.ones(4), torch.ones(4)],
+            "advantages": [torch.full((4,), 0.5), torch.full((4,), -0.25)],
+            "recomputed_logprobs": [torch.zeros(4), torch.zeros(4)],
+        }
+        model = _TokenModel("actor")
+        output, loss_func = ma_worker.get_forward_step_func()(
+            iter([copy.deepcopy(ma_batch)]), model
+        )
+        loss, metrics = loss_func(output)
+        loss.backward()
+        assert captured[-1] == 1.5
+        assert "actor/policy_loss" in metrics
+        assert model.weight.grad is not None and torch.isfinite(model.weight.grad).all()
+
+        ma_worker.cfg.algorithm.early_stop_imp_ratio = 5.0
+        output2, loss_func2 = ma_worker.get_forward_step_func()(
+            iter([copy.deepcopy(ma_batch)]), _TokenModel("actor")
+        )
+        with pytest.raises(ValueError, match="actor/ratio"):
+            loss_func2(output2)
+
+        # 2. Single-turn MegatronActor
+        st_worker = object.__new__(MegatronActor)
+        st_worker.cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning"},
+                "algorithm": {
+                    "loss_type": "test_megatron_ratioless_loss",
+                    "loss_agg_func": "seq-mean-token-sum-norm",
+                    "loss_agg_norm_constant": 4.0,
+                    "custom_scale": 2.25,
+                    "use_valid_token_scale": False,
+                    "sampling_params": {"temperature": 1.0},
+                    "early_stop_imp_ratio": None,
+                },
+                "actor": {"model": {"encoder_seq_length": 4}},
+            }
+        )
+        st_worker.response_len = 3
+        st_worker.variable_seq_lengths = False
+        st_worker.enable_dynamic_batch_size = False
+        st_worker.encoder_seq_length = 4
+        st_worker.tokenizer = SimpleNamespace(eos_token_id=0)
+        st_worker.transformer_config = SimpleNamespace(sequence_parallel=False)
+        st_worker.return_loss = True
+        st_worker.trains_mtp = False
+        st_worker.calculate_entropy = False
+        st_worker.kl_beta = 0
+        st_worker.clip_ratio_c = None
+        st_worker.clip_ratio_low = st_worker.clip_ratio_high = 0.2
+        st_worker.num_microbatches = 1
+        st_worker.loss_agg_func = get_loss_agg_func(
+            st_worker.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=st_worker.cfg.algorithm,
+            default_norm_constant=st_worker.response_len,
+        )
+        st_batch = {
+            "input_ids": torch.tensor([[1, 2, 3, 4], [2, 3, 4, 5]]),
+            "attention_mask": torch.ones((2, 4), dtype=torch.bool),
+            "position_ids": torch.arange(4).unsqueeze(0).expand(2, 4).clone(),
+            "response_mask": torch.tensor(
+                [[False, True, True, False], [False, False, True, True]]
+            ),
+            "advantages": torch.full((2, 3), 0.5),
+            "recomputed_logprobs": torch.zeros((2, 3)),
+        }
+        st_model = _TokenModel("actor")
+        st_out, st_loss_fn = st_worker.get_forward_step_func()(
+            iter([copy.deepcopy(st_batch)]), st_model
+        )
+        st_loss, st_metrics = st_loss_fn(st_out)
+        st_loss.backward()
+        assert captured[-1] == 2.25
+        assert "actor/policy_loss" in st_metrics
+        assert (
+            st_model.weight.grad is not None
+            and torch.isfinite(st_model.weight.grad).all()
+        )
+
+        st_worker.cfg.algorithm.early_stop_imp_ratio = 5.0
+        st_out2, st_loss_fn2 = st_worker.get_forward_step_func()(
+            iter([copy.deepcopy(st_batch)]), _TokenModel("actor")
+        )
+        with pytest.raises(ValueError, match="actor/ratio"):
+            st_loss_fn2(st_out2)
+
+        # Ratio=None raises ValueError; ratio > threshold zeroes loss and grad;
+        # ratio <= threshold keeps non-zero loss.
+        ratio_value: list[float | None] = [None]
+
+        @register_policy_loss("test_megatron_ratio_threshold_loss")
+        def _ratio_loss(
+            logprobs,
+            advantages,
+            loss_mask,
+            loss_agg_func,
+            **kwargs,
+        ):
+            loss = loss_agg_func(-logprobs * advantages, loss_mask)
+            r = ratio_value[0]
+            metrics = {
+                "actor/policy_loss": loss.detach(),
+                "actor/ratio": None
+                if r is None
+                else torch.tensor(r, device=loss.device, dtype=loss.dtype),
+            }
+            return loss, metrics
+
+        st_worker.log_warning = lambda *_args, **_kwargs: None
+        st_worker.cfg.algorithm.loss_type = "test_megatron_ratio_threshold_loss"
+        try:
+            out_none, fn_none = st_worker.get_forward_step_func()(
+                iter([copy.deepcopy(st_batch)]), _TokenModel("actor")
+            )
+            with pytest.raises(ValueError, match="actor/ratio"):
+                fn_none(out_none)
+
+            ratio_value[0] = 10.0
+            m_stop = _TokenModel("actor")
+            out_stop, fn_stop = st_worker.get_forward_step_func()(
+                iter([copy.deepcopy(st_batch)]), m_stop
+            )
+            loss_stop, _ = fn_stop(out_stop)
+            loss_stop.backward()
+            assert loss_stop.item() == 0.0
+            torch.testing.assert_close(
+                m_stop.weight.grad, torch.zeros_like(m_stop.weight)
+            )
+
+            ratio_value[0] = 1.0
+            m_keep = _TokenModel("actor")
+            out_keep, fn_keep = st_worker.get_forward_step_func()(
+                iter([copy.deepcopy(st_batch)]), m_keep
+            )
+            loss_keep, _ = fn_keep(out_keep)
+            loss_keep.backward()
+            assert loss_keep.item() != 0.0
+            assert m_keep.weight.grad is not None and m_keep.weight.grad.abs().sum() > 0
+        finally:
+            LOSS_REGISTRY.pop("test_megatron_ratio_threshold_loss", None)
+    finally:
+        LOSS_REGISTRY.pop("test_megatron_ratioless_loss", None)
+
+
+def test_config_policy_loss_spec_validation_with_ext_module(monkeypatch):
+    import sys
+    import types
+
+    from omegaconf import OmegaConf
+
+    import rlinf.config as cfg_mod
+    from rlinf.algorithms.registry import (
+        LOSS_AGG_REGISTRY,
+        LOSS_REGISTRY,
+        register_loss_agg,
+        register_policy_loss,
+    )
+
+    ext_name = "_test_rlinf_ext_policy_loss_spec"
+    ext_mod = types.ModuleType(ext_name)
+
+    def _register():
+        @register_policy_loss(
+            "ext_vh_is_loss",
+            requires_value_head=True,
+            supports_importance_sampling_fix=True,
+        )
+        def _loss(**kwargs):
+            return torch.tensor(0.0), {}
+
+        @register_policy_loss("ext_no_is_loss")
+        def _no_is_loss(**kwargs):
+            return torch.tensor(0.0), {}
+
+        @register_loss_agg("ext_mean_agg")
+        def _agg(values, mask, *args, **kwargs):
+            return masked_mean(values, mask)
+
+    ext_mod.register = _register
+    monkeypatch.setitem(sys.modules, ext_name, ext_mod)
+    monkeypatch.setenv("RLINF_EXT_MODULE", ext_name)
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cfg_mod,
+        "HybridComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
+    monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
+    monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
+
+    def _make_embodied_cfg(
+        *,
+        loss_type: str,
+        add_value_head: bool,
+        importance_sampling_fix: bool = False,
+    ):
+        return OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "only_eval": False},
+                "actor": {
+                    "training_backend": "fsdp",
+                    "global_batch_size": 1,
+                    "micro_batch_size": 1,
+                    "model": {
+                        "model_type": "openvla",
+                        "add_value_head": add_value_head,
+                        "action_dim": 7,
+                        "num_action_chunks": 1,
+                    },
+                },
+                "rollout": {
+                    "rollout_backend": "huggingface",
+                    "pipeline_stage_num": 1,
+                    "model": {"model_type": "openvla"},
+                    "sampling_params": {"max_new_tokens": 8},
+                },
+                "env": {
+                    "train": {
+                        "env_type": "libero",
+                        "total_num_envs": 1,
+                        "group_size": 1,
+                        "rollout_epoch": 1,
+                        "max_episode_steps": 8,
+                        "max_steps_per_rollout_epoch": 8,
+                        "auto_reset": True,
+                        "ignore_terminations": False,
+                    },
+                    "eval": {
+                        "env_type": "libero",
+                        "total_num_envs": 1,
+                        "max_episode_steps": 8,
+                    },
+                },
+                "algorithm": {
+                    "loss_type": loss_type,
+                    "adv_type": "gae",
+                    "reward_type": "chunk_level",
+                    "logprob_type": "chunk_level",
+                    "loss_agg_func": "token-mean",
+                    "n_chunk_steps": 1,
+                    "n_eval_chunk_steps": 1,
+                    "n_minibatches": 1,
+                    "num_group_envs": 1,
+                    "group_size": 1,
+                    "importance_sampling_fix": importance_sampling_fix,
+                    "importance_sampling_clip": 2.0,
+                    "recompute_logprobs": importance_sampling_fix,
+                },
+            }
+        )
+
+    def _make_reasoning_cfg(loss_agg_func: str):
+        return OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "reasoning",
+                    "seq_length": 64,
+                    "logger": {"log_path": "/tmp/rlinf-test", "experiment_name": "exp"},
+                },
+                "cluster": {"num_nodes": 1, "component_placement": {}},
+                "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+                "rollout": {"return_logprobs": True},
+                "actor": {"training_backend": "fsdp"},
+                "algorithm": {
+                    "adv_type": "raw",
+                    "loss_type": "ext_no_is_loss",
+                    "loss_agg_func": loss_agg_func,
+                    "group_size": 1,
+                    "recompute_logprobs": False,
+                    "custom_algo_knob": 0.42,
+                },
+            }
+        )
+
+    try:
+        # Public validate_embodied_cfg enforces PolicyLossSpec flags from RLINF_EXT_MODULE.
+        with pytest.raises(AssertionError, match="add_value_head must be True"):
+            cfg_mod.validate_embodied_cfg(
+                _make_embodied_cfg(loss_type="ext_vh_is_loss", add_value_head=False)
+            )
+        ok_vh = cfg_mod.validate_embodied_cfg(
+            _make_embodied_cfg(
+                loss_type="ext_vh_is_loss",
+                add_value_head=True,
+                importance_sampling_fix=True,
+            )
+        )
+        assert ok_vh.algorithm.loss_type == "ext_vh_is_loss"
+
+        with pytest.raises(
+            AssertionError, match="supports_importance_sampling_fix=True"
+        ):
+            cfg_mod.validate_embodied_cfg(
+                _make_embodied_cfg(
+                    loss_type="ext_no_is_loss",
+                    add_value_head=False,
+                    importance_sampling_fix=True,
+                )
+            )
+
+        # Public validate_cfg loads RLINF_EXT_MODULE and validates loss_agg_func.
+        validated = cfg_mod.validate_cfg(_make_reasoning_cfg("ext_mean_agg"))
+        assert OmegaConf.is_struct(validated)
+        assert validated.algorithm.custom_algo_knob == 0.42
+
+        with pytest.raises(ValueError, match="Unsupported loss aggregation method"):
+            cfg_mod.validate_cfg(_make_reasoning_cfg("no_such_agg"))
+    finally:
+        LOSS_REGISTRY.pop("ext_vh_is_loss", None)
+        LOSS_REGISTRY.pop("ext_no_is_loss", None)
+        LOSS_AGG_REGISTRY.pop("ext_mean_agg", None)

@@ -429,6 +429,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                         "task_type": self.cfg.runner.task_type,
                         "critic_warmup": self.optimizer_steps
                         < self.critic_warmup_steps,
+                        "algorithm_cfg": self.cfg.algorithm,
                     }
 
                     loss, metrics_data = policy_loss(**loss_kwargs)

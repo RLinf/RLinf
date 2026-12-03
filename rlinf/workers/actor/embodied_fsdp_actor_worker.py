@@ -1076,6 +1076,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "log_logprob_diagnostics": self.cfg.algorithm.get(
                 "log_logprob_diagnostics", False
             ),
+            "algorithm_cfg": self.cfg.algorithm,
         }
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             loss_kwargs["rollout_logprobs"] = micro_batch["rollout_logprobs"]

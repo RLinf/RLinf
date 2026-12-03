@@ -15,11 +15,28 @@ Advantage Registry
 Policy Loss Registry
 --------------------
 
+.. autoclass:: rlinf.algorithms.registry.PolicyLossSpec
+   :members:
+   :member-order: bysource
+
 .. autofunction:: rlinf.algorithms.registry.register_policy_loss
+
+.. autofunction:: rlinf.algorithms.registry.get_policy_loss_spec
 
 .. autofunction:: rlinf.algorithms.registry.get_policy_loss
 
 .. autofunction:: rlinf.algorithms.registry.policy_loss
+
+Loss Aggregation Registry
+-------------------------
+
+.. autoclass:: rlinf.algorithms.registry.LossAggSpec
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.algorithms.registry.register_loss_agg
+
+.. autofunction:: rlinf.algorithms.registry.get_loss_agg_func
 
 Loss Scale and Tool-Call Parser Registries
 ------------------------------------------

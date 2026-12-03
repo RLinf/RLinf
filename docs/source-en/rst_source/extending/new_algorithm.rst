@@ -1,7 +1,7 @@
 Add an Algorithm
 ================
 
-Register a custom advantage estimator or policy loss without touching RLinf's runners or workers. After registration, any existing YAML config can select your component through ``algorithm.adv_type`` or ``algorithm.loss_type``.
+Register a custom advantage estimator, policy loss, or loss aggregation function without touching RLinf's runners or workers. After registration, any existing YAML config can select your component through ``algorithm.adv_type``, ``algorithm.loss_type``, or ``algorithm.loss_agg_func``.
 
 Extension Points at a Glance
 ----------------------------
@@ -22,8 +22,12 @@ Extension Points at a Glance
      - ``@register_policy_loss(name)``
      - ``algorithm.loss_type``
      - ``rlinf/algorithms/losses.py``
+   * - Loss Aggregation
+     - ``@register_loss_agg(name)``
+     - ``algorithm.loss_agg_func``
+     - ``rlinf/algorithms/registry.py``
 
-Both registries are per-process. In-tree additions register at module import; out-of-tree repositories register through ``RLINF_EXT_MODULE`` (see :ref:`out-of-tree-extensions`). For custom rewards, see :doc:`Rule-Based Reward <rule_reward>` and :doc:`Model-Based Reward <reward_model>`.
+All three registries are per-process. In-tree additions register at module import; out-of-tree repositories register through ``RLINF_EXT_MODULE`` (see :ref:`out-of-tree-extensions`). For custom rewards, see :doc:`Rule-Based Reward <rule_reward>` and :doc:`Model-Based Reward <reward_model>`.
 
 1. Custom Advantage
 -------------------
@@ -132,8 +136,11 @@ Implement a function decorated with ``@register_policy_loss(name)`` in ``rlinf/a
 
 How the calls fit together:
 
-- ``@register_policy_loss("clipped_pg")`` registers the loss in ``LOSS_REGISTRY``.
+- ``@register_policy_loss("clipped_pg")`` registers the loss in ``LOSS_REGISTRY`` under its lowercase name.
+- Pass ``requires_value_head=True`` to require ``actor.model.add_value_head=True`` during config validation, or ``supports_importance_sampling_fix=True`` for embodied ``importance_sampling_fix`` losses.
 - ``policy_loss(loss_type="clipped_pg", task_type=..., ...)`` preprocesses embodied inputs, calls your function, and post-processes logged metrics.
+- Actor workers forward ``algorithm_cfg`` (an OmegaConf ``DictConfig``) so custom losses can read loss-specific YAML parameters without subclassing a worker.
+- Megatron actors read ``metrics["actor/ratio"]`` only when ``algorithm.early_stop_imp_ratio`` is set; ratio-free losses can omit it by setting ``algorithm.early_stop_imp_ratio: null``.
 
 Select it in YAML or via a CLI override:
 
@@ -143,6 +150,71 @@ Select it in YAML or via a CLI override:
      loss_type: clipped_pg
      clip_ratio_low: 0.2
      clip_ratio_high: 0.2
+
+Loss Aggregation
+~~~~~~~~~~~~~~~~
+
+Built-in aggregators are ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-token-mean``, and ``seq-mean-token-sum-norm``.
+
+``seq-mean-token-sum-norm`` divides each sequence's masked token sum by a fixed constant (the actor's response length by default, or ``values.shape[-1]`` in standalone calls). Override it with ``algorithm.loss_agg_norm_constant``:
+
+.. code-block:: yaml
+
+   algorithm:
+     loss_agg_func: seq-mean-token-sum-norm
+     loss_agg_norm_constant: 1024
+
+Register a custom aggregator with ``@register_loss_agg(name)``. To read ``algorithm_cfg`` or ``default_norm_constant`` once at worker setup, pass ``factory=True`` and return a callable with signature ``(values, mask, *args, **kwargs) -> torch.Tensor``:
+
+.. code-block:: python
+
+   from collections.abc import Mapping
+   from typing import Any, Optional
+
+   import torch
+
+   from rlinf.algorithms.registry import register_loss_agg
+   from rlinf.utils.utils import masked_mean
+
+
+   @register_loss_agg("scaled_token_mean", factory=True)
+   def build_scaled_token_mean(
+       algorithm_cfg: Optional[Mapping[str, Any]] = None,
+       default_norm_constant: Optional[float] = None,
+   ):
+       scale = float(algorithm_cfg.get("loss_agg_scale", 1.0)) if algorithm_cfg else 1.0
+
+       def _agg(values: torch.Tensor, mask: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+           return masked_mean(values, mask) * scale
+
+       return _agg
+
+Verify your loss and aggregator locally on CPU without launching Ray:
+
+.. code-block:: bash
+
+   python -c '
+   import torch
+   import rlinf.algorithms.losses  # triggers in-tree registrations
+   from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
+
+   agg = get_loss_agg_func(
+       "seq-mean-token-sum-norm",
+       algorithm_cfg={"loss_agg_norm_constant": 4},
+   )
+   loss, metrics = policy_loss(
+       loss_type="actor",
+       task_type="reasoning",
+       logprobs=torch.zeros(2, 4, requires_grad=True),
+       old_logprobs=torch.zeros(2, 4),
+       advantages=torch.ones(2, 4),
+       loss_mask=torch.tensor([[1, 1, 0, 0], [1, 1, 1, 0]], dtype=torch.bool),
+       clip_ratio_low=0.2,
+       clip_ratio_high=0.2,
+       loss_agg_func=agg,
+   )
+   print("loss:", loss.item(), "metrics:", sorted(metrics))
+   '
 
 3. Package and Launch
 ---------------------
@@ -164,14 +236,14 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
    .. tab-item:: Out-of-Tree (External Repo)
       :sync: ext-out-of-tree
 
-      Import your modules inside your external package's ``register()`` hook and export ``RLINF_EXT_MODULE`` before launching so every Ray worker runs the decorators on startup:
+      Import your modules inside your external package's ``register()`` hook and export ``RLINF_EXT_MODULE`` before launching. RLinf loads this module once during config validation and once per Ray worker on startup:
 
       .. code-block:: python
 
          # my_pkg/rlinf_ext.py
          def register():
              import my_pkg.my_advantages  # executes @register_advantage
-             import my_pkg.my_losses      # executes @register_policy_loss
+             import my_pkg.my_losses      # executes @register_policy_loss / @register_loss_agg
 
       .. code-block:: bash
 
