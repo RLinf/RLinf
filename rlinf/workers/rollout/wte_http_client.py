@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import pickle
+import ssl
 import time
 import uuid
 from typing import Any, Optional
@@ -135,13 +137,34 @@ class WteHttpClient:
         """Send a collective control request within the group's wall-clock deadline."""
         import aiohttp
 
+        url = self.base_url + path
+        tls = True
+        if url.lower().startswith("https://"):
+            settings = self._session.merge_environment_settings(
+                url, {}, None, None, None
+            )
+            verify = settings["verify"]
+            if verify is False:
+                tls = False
+            else:
+                ca = requests.certs.where() if verify is True else verify
+                if ca and os.path.isdir(ca):
+                    tls = ssl.create_default_context(capath=ca)
+                else:
+                    tls = ssl.create_default_context(cafile=ca)
+                cert = settings["cert"]
+                if cert:
+                    if isinstance(cert, tuple):
+                        tls.load_cert_chain(*cert)
+                    else:
+                        tls.load_cert_chain(cert)
         remaining = min(self.timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError(f"Weight transfer deadline expired before {path}")
         timeout = aiohttp.ClientTimeout(total=remaining, ceil_threshold=float("inf"))
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
             try:
-                async with session.post(self.base_url + path, json=payload) as response:
+                async with session.post(url, json=payload, ssl=tls) as response:
                     response.raise_for_status()
                     return (
                         await response.json(content_type=None)
