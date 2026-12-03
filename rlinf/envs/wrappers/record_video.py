@@ -491,11 +491,14 @@ class RecordVideo(gym.Wrapper):
 
     def close(self):
         """Wait for pending video writes before closing."""
-        result = super().close()
-        self.flush_video()
-        self._executor.shutdown(wait=True)
-        self._save_futures = []
-        return result
+        try:
+            return super().close()
+        finally:
+            try:
+                self.flush_video()
+            finally:
+                self._executor.shutdown(wait=True)
+                self._save_futures = []
 
     def update_reset_state_ids(self):
         if hasattr(self.env, "update_reset_state_ids"):

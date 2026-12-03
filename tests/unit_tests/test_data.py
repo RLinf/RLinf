@@ -6787,7 +6787,11 @@ def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
     pytest.importorskip("lerobot")
     import sentencepiece
     from openpi.shared import download, normalize
-    from openpi.training.data_loader import lerobot_dataset
+
+    try:
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    except ModuleNotFoundError:
+        from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 
     from rlinf.data.datasets.openpi import build_openpi_sft_dataloader
     from rlinf.data.storage.lerobot.compat import add_frame_to_dataset
@@ -6825,7 +6829,7 @@ def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
             for key in ["state", "actions"]
         }
     )
-    writer = lerobot_dataset.LeRobotDataset.create(
+    writer = LeRobotDataset.create(
         repo_id="test/arx5", root=root, fps=20, features=features, use_videos=False
     )
     state = np.zeros(20, dtype=np.float32)

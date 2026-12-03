@@ -105,17 +105,21 @@ class EmbodiedEvalRunner:
 
     def run(self):
         start_time = time.time()
+        cooperative = all(self.env.supports_cooperative_stop().wait())
         try:
             eval_metrics = self.evaluate()
         except KeyboardInterrupt:
             self.metric_logger.finish()
+            if not cooperative:
+                raise
             return
         finally:
-            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
-            try:
-                self.env.close_eval_envs().wait()
-            finally:
-                signal.signal(signal.SIGINT, previous)
+            if cooperative:
+                previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+                try:
+                    self.env.close_eval_envs().wait()
+                finally:
+                    signal.signal(signal.SIGINT, previous)
         eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
         self.logger.info(eval_metrics)
         self.metric_logger.log(step=0, data=eval_metrics)

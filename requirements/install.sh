@@ -1735,7 +1735,7 @@ apply_model_default_torch() {
     local model_torch="-"
     case "$MODEL" in
         openpi)
-            if [ "$ENV_NAME" = "yam" ]; then
+            if [ "$ENV_NAME" = "yam" ] || [ "$ENV_NAME" = "arx5" ]; then
                 # OpenPI 0.1.1 requires torch 2.7.1; sync its matching vision/codec stack.
                 model_torch="2.7.1"
             fi
@@ -2870,9 +2870,6 @@ EOF
     # past 0.22 and transformers refuses to import.
     uv pip install "tokenizers>=0.21,<0.22"
     uv pip uninstall pynvml || true
-    if [ "$ENV_NAME" = "arx5" ]; then
-        use_opencv_gui_wheel
-    fi
 }
 
 install_phyai_runtime() {
@@ -4283,9 +4280,6 @@ install_arx5_env() {
     install_lerobot -r "$requirements"
     # Resolve Diffusers/Hub against the Transformers pin from the embodied extra.
     uv pip install "diffusers>=0.27.2,<0.40" "huggingface-hub>=0.34.0,<1.0"
-    if [ "$MODEL" != "openpi" ]; then
-        use_opencv_gui_wheel
-    fi
 }
 
 install_piper_env() {
@@ -5126,6 +5120,7 @@ main() {
     uv pip install "${RAY_COMPAT_DEPS[@]}"
     if [ "$ENV_NAME" = "arx5" ]; then
         uv pip check
+        use_opencv_gui_wheel
     fi
 }
 

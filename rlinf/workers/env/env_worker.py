@@ -1372,13 +1372,16 @@ class EnvWorker(Worker):
 
         return env_metrics
 
+    def supports_cooperative_stop(self) -> bool:
+        return bool(self.eval_env_list) and all(
+            get_env_attr(env, "supports_cooperative_stop", False)
+            for env in self.eval_env_list
+        )
+
     @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, rollout_channel: Channel):
         self.should_stop = False
-        if not all(
-            get_env_attr(env, "supports_cooperative_stop", False)
-            for env in self.eval_env_list
-        ):
+        if not self.supports_cooperative_stop():
             return self._evaluate(input_channel, rollout_channel)
         self._eval_future = asyncio.get_running_loop().run_in_executor(
             None, self._evaluate_stoppable, input_channel, rollout_channel
