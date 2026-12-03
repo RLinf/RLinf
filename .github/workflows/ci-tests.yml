@@ -105,6 +105,7 @@ jobs:
               - 'examples/embodiment/*'
               - 'examples/embodiment/config/*/**'
               - 'examples/embodiment/config/libero_10_ppo_cosmos3.yaml'
+              - 'examples/embodiment/config/libero_10_ppo_cosmos3_gen_lr_5e-7.yaml'
               - 'examples/diffusion/**'
               - 'examples/reward/**'
               - 'tests/e2e_tests/embodied/**'

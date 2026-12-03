@@ -158,20 +158,9 @@ class MultiStepRolloutWorker(Worker):
         # (path, precision, and nested inference knobs). Eval-only is a no-op merge.
         rollout_model_config = OmegaConf.merge(self.model_cfg, self.cfg.rollout.model)
 
-        self.hf_model: BasePolicy = get_model(rollout_model_config)
-
-        if self.cfg.runner.get("ckpt_path", None):
-            if (
-                SupportedModel(rollout_model_config.model_type)
-                == SupportedModel.COSMOS3
-                and rollout_model_config.get("cosmos3", {}).get("task") == "rl"
-            ):
-                from rlinf.models.embodiment.cosmos3.tasks.rl import load_ppo_checkpoint
-
-                load_ppo_checkpoint(self.hf_model, self.cfg.runner.ckpt_path)
-            else:
-                model_dict = torch.load(self.cfg.runner.ckpt_path)
-                self.hf_model.load_state_dict(model_dict)
+        self.hf_model: BasePolicy = get_model(
+            rollout_model_config, checkpoint_path=self.cfg.runner.get("ckpt_path")
+        )
 
         rlt_feature_model_config = OmegaConf.select(
             self.cfg, "rollout.rlt_feature_model", default=None
@@ -544,13 +533,6 @@ class MultiStepRolloutWorker(Worker):
                 kwargs["mode"] = mode
             else:
                 kwargs = {"mode": mode}
-
-        if (
-            model_type == SupportedModel.COSMOS3
-            and kwargs.get("mode") == "train"
-            and self.model_cfg.get("cosmos3", {}).get("task") == "rl"
-        ):
-            kwargs["logprob_micro_batch_size"] = self.cfg.actor.micro_batch_size
 
         if model_type in [
             SupportedModel.CNN_POLICY,
