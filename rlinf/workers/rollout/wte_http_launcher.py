@@ -93,20 +93,23 @@ class ManagedHttpServerLauncher:
         if self._proc is None or self._proc.poll() is not None:
             return False
         addresses = {(family, addr[0]) for family, _, _, _, addr in self._addresses()}
-        listeners = [
+        sockets = [
             conn
             for conn in psutil.net_connections(kind="tcp")
-            if conn.status == psutil.CONN_LISTEN
-            and conn.laddr.port == self.cfg.port
-            and (
-                (conn.family, conn.laddr.ip) in addresses
-                or conn.laddr.ip == "::"
-                or (
-                    conn.laddr.ip == "0.0.0.0"
-                    and any(f == socket.AF_INET for f, _ in addresses)
-                )
-            )
+            if conn.status == psutil.CONN_LISTEN and conn.laddr.port == self.cfg.port
         ]
+        listeners = []
+        for family, host in addresses:
+            wildcard = "0.0.0.0" if family == socket.AF_INET else "::"
+            matches = [
+                conn
+                for conn in sockets
+                if conn.family == family and conn.laddr.ip in {host, wildcard}
+            ]
+            if not matches and family == socket.AF_INET:
+                # A dual-stack IPv6 listener can also serve IPv4 health checks.
+                matches = [conn for conn in sockets if conn.laddr.ip == "::"]
+            listeners.extend(matches)
         try:
             return bool(listeners) and all(
                 conn.pid is not None and os.getpgid(conn.pid) == self._proc.pid
