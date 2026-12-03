@@ -25,7 +25,6 @@ from torch.multiprocessing.reductions import reduce_tensor
 
 from rlinf.algorithms.registry import policy_loss
 from rlinf.algorithms.utils import (
-    apply_importance_sampling_correction,
     build_policy_loss_kwargs,
     kl_penalty,
 )
@@ -160,7 +159,7 @@ class MegatronActor(MegatronWorker):
                 f"algorithm.loss_type={self.cfg.algorithm.loss_type!r} to "
                 "return 'actor/ratio' in metrics_data."
             )
-        imp_ratio: torch.Tensor = ratio.clone()
+        imp_ratio: torch.Tensor = ratio.detach().clone()
         torch.distributed.all_reduce(
             imp_ratio,
             torch.distributed.ReduceOp.AVG,
@@ -273,18 +272,12 @@ class MegatronActor(MegatronWorker):
 
                 if self.cfg.algorithm.get("importance_sampling_fix", False):
                     if (
-                        "rollout_logprobs" not in batch
-                        or "recomputed_logprobs" not in batch
+                        batch.get("rollout_logprobs") is None
+                        or batch.get("recomputed_logprobs") is None
                     ):
                         raise ValueError(
                             "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                         )
-                    advantages, _, _ = apply_importance_sampling_correction(
-                        advantages,
-                        batch["recomputed_logprobs"],
-                        batch["rollout_logprobs"],
-                        self.cfg.algorithm.importance_sampling_clip,
-                    )
 
                 mask = batch["response_mask"][:, -response_len:]
 
@@ -300,13 +293,15 @@ class MegatronActor(MegatronWorker):
                         clip_ratio_low=self.clip_ratio_low,
                         clip_ratio_high=self.clip_ratio_high,
                         clip_ratio_c=self.clip_ratio_c,
+                        ref_logprobs=ref_logprobs,
+                        rollout_logprobs=batch.get("rollout_logprobs"),
                     )
                 )
 
                 entropy_loss = torch.zeros(1, device=loss.device)
                 if self.calculate_entropy:
                     entropy = output["entropy"][:, -response_len - 1 : -1].contiguous()
-                    entropy_loss = self.loss_agg_func(entropy, mask=mask)
+                    entropy_loss = self.loss_agg_func(entropy, mask)
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 

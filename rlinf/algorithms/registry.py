@@ -77,7 +77,7 @@ class PolicyLossSpec:
             on the actor model.
         supports_importance_sampling_fix: Whether the loss consumes
             ``rollout_logprobs`` and ``importance_sampling_clip`` when
-            ``algorithm.importance_sampling_fix=True`` on the embodied path.
+            ``algorithm.importance_sampling_fix=True``.
     """
 
     fn: Callable
@@ -99,7 +99,7 @@ def register_policy_loss(
     Args:
         name: Case-insensitive loss name matched against ``algorithm.loss_type``.
         requires_value_head: Whether the loss requires ``actor.model.add_value_head=True``.
-        supports_importance_sampling_fix: Whether the loss handles embodied
+        supports_importance_sampling_fix: Whether the loss handles
             ``importance_sampling_fix`` inputs inside ``policy_loss()``.
     """
 
@@ -166,8 +166,9 @@ def register_loss_agg(
         name: Case-insensitive aggregation name matched against
             ``algorithm.loss_agg_func``.
         factory: If True, ``fn`` is called as
-            ``fn(algorithm_cfg=..., default_norm_constant=...)`` and must return
-            an aggregator callable ``(values, mask, *args, **kwargs) -> Tensor``.
+            ``fn(algorithm_cfg=..., default_norm_constant=...)`` (either argument
+            may be ``None``) and must return an aggregator callable
+            ``(values, mask, *args, **kwargs) -> Tensor``.
     """
 
     def decorator(fn):
@@ -184,6 +185,11 @@ def get_loss_agg_func(
     default_norm_constant: Optional[float] = None,
 ) -> Callable[..., torch.Tensor]:
     """Resolve a registered loss aggregation callable by name."""
+    if not isinstance(name, str):
+        raise ValueError(
+            f"Unsupported loss aggregation method: {name!r}. "
+            f"Available: {list(LOSS_AGG_REGISTRY.keys())}"
+        )
     key = name.lower()
     if key not in LOSS_AGG_REGISTRY:
         raise ValueError(

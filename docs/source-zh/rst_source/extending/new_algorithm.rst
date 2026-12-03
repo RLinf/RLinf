@@ -137,9 +137,10 @@
 调用链路说明：
 
 - ``@register_policy_loss("clipped_pg")`` 按小写名称将 Loss 函数写入 ``LOSS_REGISTRY``。
-- 需要 value head 时传 ``requires_value_head=True``\ （配置校验会检查 ``actor.model.add_value_head=True``）；具身路径支持 ``importance_sampling_fix`` 时传 ``supports_importance_sampling_fix=True``。
+- 给 ``@register_policy_loss`` 传入 ``requires_value_head=True`` 会在配置校验时要求开启 value head；传入 ``supports_importance_sampling_fix=True`` 表示该 Loss 在 ``policy_loss()`` 内处理重要性采样修正。
 - ``policy_loss(loss_type="clipped_pg", task_type=..., ...)`` 会预处理具身任务输入、调用自定义 Loss 函数并整理日志指标。
-- actor worker 会传入 ``algorithm_cfg``\ （OmegaConf ``DictConfig``），自定义 Loss 可直接读取专属 YAML 超参数，无需继承改写 worker。
+- actor worker 会传入 ``algorithm_cfg``，自定义 Loss 可直接读取专属 YAML 参数，无需继承改写 worker。
+- LLM 与 agent actor 还会透传可选的 ``ref_logprobs``、\ ``rollout_logprobs`` 以及重要性采样开关与裁剪上限（``importance_sampling_fix`` 与 ``importance_sampling_clip``），方便读取 behavior policy 或 reference policy 的 log-prob。
 - Megatron actor 仅在设置了 ``algorithm.early_stop_imp_ratio`` 时读取 ``metrics["actor/ratio"]``；不计算 ratio 的 Loss 将 ``algorithm.early_stop_imp_ratio`` 设为 ``null``，就能省略这项指标。
 
 在 YAML 或命令行中启用：
@@ -151,12 +152,55 @@
      clip_ratio_low: 0.2
      clip_ratio_high: 0.2
 
+序列级 Loss
+~~~~~~~~~~~
+
+LLM 与 agent actor 在调用 ``policy_loss()`` 前都会将输入解包或整理为稠密的 ``[batch, seq_len]`` 张量。可直接调用 ``sequence_masked_sum`` 和 ``sequence_masked_mean`` 沿 token 维安全归约，即使 mask 外含非有限值或整行无有效 token 也能安全求导：
+
+.. code-block:: python
+
+   import torch
+
+   from rlinf.algorithms.registry import register_policy_loss
+   from rlinf.utils.utils import masked_mean, sequence_masked_mean
+
+
+   @register_policy_loss("gspo_example")
+   def compute_gspo_example_loss(
+       logprobs: torch.Tensor,
+       old_logprobs: torch.Tensor,
+       advantages: torch.Tensor,
+       clip_ratio_low: float = 0.2,
+       clip_ratio_high: float = 0.2,
+       loss_mask: torch.Tensor | None = None,
+       loss_agg_func=masked_mean,
+       **kwargs,
+   ) -> tuple[torch.Tensor, dict]:
+       if loss_mask is None:
+           loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+       valid_advantages = torch.where(loss_mask, advantages, 0.0)
+       seq_log_ratio = sequence_masked_mean(
+           logprobs - old_logprobs, loss_mask, dim=-1, keepdim=True
+       )
+       seq_ratio = seq_log_ratio.exp()
+       clipped_ratio = torch.clamp(seq_ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high)
+       pg_loss = torch.maximum(
+           -valid_advantages * seq_ratio, -valid_advantages * clipped_ratio
+       )
+       loss = loss_agg_func(pg_loss, loss_mask)
+       valid_seq = loss_mask.bool().any(dim=-1)
+       metrics = {
+           "actor/policy_loss": loss.detach(),
+           "actor/ratio": masked_mean(seq_ratio.squeeze(-1).detach(), valid_seq),
+       }
+       return loss, metrics
+
 Loss 聚合函数
 ~~~~~~~~~~~~~
 
 内置聚合方式包括 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm``。
 
-``seq-mean-token-sum-norm`` 用固定常数归一化每条序列的有效 token 之和（默认取 actor 的 response 长度，独立调用时回退为 ``values.shape[-1]``），可通过 ``algorithm.loss_agg_norm_constant`` 覆盖：
+``seq-mean-token-sum-norm`` 用固定常数归一化每条序列的有效 token 之和（默认取 actor 的 response 长度，独立调用时回退为 ``values.shape[-1]``）。可用 ``algorithm.loss_agg_norm_constant`` 覆盖：
 
 .. code-block:: yaml
 
@@ -164,7 +208,7 @@ Loss 聚合函数
      loss_agg_func: seq-mean-token-sum-norm
      loss_agg_norm_constant: 1024
 
-用 ``@register_loss_agg(name)`` 注册自定义聚合函数。需要在 worker 初始化时读取 ``algorithm_cfg`` 或 ``default_norm_constant``，传入 ``factory=True``，由工厂函数返回签名为 ``(values, mask, *args, **kwargs) -> torch.Tensor`` 的聚合函数：
+用 ``@register_loss_agg(name)`` 注册自定义聚合函数。如果要在 worker 初始化时读取 ``algorithm_cfg`` 或 ``default_norm_constant``，可传入 ``factory=True``，由工厂函数返回签名为 ``(values, mask, *args, **kwargs) -> torch.Tensor`` 的聚合函数：
 
 .. code-block:: python
 
@@ -226,7 +270,7 @@ Loss 聚合函数
    .. tab-item:: 主仓库内注册（In-Tree）
       :sync: ext-in-tree
 
-      将实现放入 ``rlinf/algorithms/advantages.py`` 或 ``rlinf/algorithms/losses.py``\ （所有 worker 导入时自动生效），然后用注册名称启动训练：
+      将实现放入 ``rlinf/algorithms/advantages.py`` 或 ``rlinf/algorithms/losses.py``\ （每个 worker 启动时都会自动导入），然后用注册名称启动训练：
 
       .. code-block:: bash
 

@@ -1,7 +1,7 @@
 Algorithm 接口
 ==============
 
-查阅 ``rlinf.algorithms.registry`` 中的注册装饰器与统一调度入口。算法目标函数与配置见 :doc:`../algorithms/index`，新增 Advantage 或 Loss 函数的步骤见 :doc:`../../extending/new_algorithm`。
+查阅 ``rlinf.algorithms.registry``、\ ``rlinf.algorithms.utils`` 与 ``rlinf.utils.utils`` 中的注册装饰器、统一调度入口及 Loss 辅助函数。算法目标函数与配置见 :doc:`../algorithms/index`，新增 Advantage 或 Loss 函数的步骤见 :doc:`../../extending/new_algorithm`。
 
 Advantage 注册表
 ----------------
@@ -37,6 +37,15 @@ Loss 聚合注册表
 .. autofunction:: rlinf.algorithms.registry.register_loss_agg
 
 .. autofunction:: rlinf.algorithms.registry.get_loss_agg_func
+
+Loss 辅助函数
+-------------
+
+.. autofunction:: rlinf.algorithms.utils.build_policy_loss_kwargs
+
+.. autofunction:: rlinf.utils.utils.sequence_masked_sum
+
+.. autofunction:: rlinf.utils.utils.sequence_masked_mean
 
 Loss Scale 与工具调用解析器注册表
 ---------------------------------

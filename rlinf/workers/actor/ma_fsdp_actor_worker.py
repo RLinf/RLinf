@@ -360,12 +360,14 @@ class MAFSDPActor(FSDPActor):
                 advantages=advantages,
                 loss_mask=loss_mask,
                 clip_ratio_c=self.cfg.algorithm.get("clip_ratio_c", 3.0),
+                ref_logprobs=ref_logprobs,
+                rollout_logprobs=m_batch.get("rollout_logprobs"),
             )
         )
 
         entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = self.loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 

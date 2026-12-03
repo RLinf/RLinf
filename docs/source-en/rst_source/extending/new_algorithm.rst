@@ -94,7 +94,7 @@ Verify locally on CPU without launching Ray:
 2. Custom Policy Loss
 ---------------------
 
-Implement a function decorated with ``@register_policy_loss(name)`` in ``rlinf/algorithms/losses.py`` (or in your extension module). Accept ``**kwargs``, assert ``float32`` inputs for numerical stability, and return ``(loss, metrics_dict)`` where ``loss`` is a scalar tensor and every metric value is a detached scalar tensor or float.
+Implement a function decorated with ``@register_policy_loss(name)`` in ``rlinf/algorithms/losses.py`` (or in your extension module). Accept ``**kwargs`` and assert FP32 inputs for numerical stability. Return ``(loss, metrics_dict)``, where the loss is a scalar tensor and every metric value is a detached scalar tensor or float.
 
 .. code-block:: python
 
@@ -137,9 +137,10 @@ Implement a function decorated with ``@register_policy_loss(name)`` in ``rlinf/a
 How the calls fit together:
 
 - ``@register_policy_loss("clipped_pg")`` registers the loss in ``LOSS_REGISTRY`` under its lowercase name.
-- Pass ``requires_value_head=True`` to require ``actor.model.add_value_head=True`` during config validation, or ``supports_importance_sampling_fix=True`` for embodied ``importance_sampling_fix`` losses.
+- Pass ``requires_value_head=True`` to ``@register_policy_loss`` to require a value head during config validation, or ``supports_importance_sampling_fix=True`` to handle importance sampling inside ``policy_loss()``.
 - ``policy_loss(loss_type="clipped_pg", task_type=..., ...)`` preprocesses embodied inputs, calls your function, and post-processes logged metrics.
-- Actor workers forward ``algorithm_cfg`` (an OmegaConf ``DictConfig``) so custom losses can read loss-specific YAML parameters without subclassing a worker.
+- Actor workers forward ``algorithm_cfg`` so custom losses can read loss-specific YAML options without subclassing a worker.
+- LLM and agent actors also forward optional ``ref_logprobs``, ``rollout_logprobs``, and importance-sampling settings (``importance_sampling_fix`` and ``importance_sampling_clip``) for custom objectives.
 - Megatron actors read ``metrics["actor/ratio"]`` only when ``algorithm.early_stop_imp_ratio`` is set; ratio-free losses can omit it by setting ``algorithm.early_stop_imp_ratio: null``.
 
 Select it in YAML or via a CLI override:
@@ -150,6 +151,49 @@ Select it in YAML or via a CLI override:
      loss_type: clipped_pg
      clip_ratio_low: 0.2
      clip_ratio_high: 0.2
+
+Sequence-Level Losses
+~~~~~~~~~~~~~~~~~~~~~
+
+All LLM and agent actors unpack or materialize inputs to dense ``[batch, seq_len]`` tensors before calling ``policy_loss()``. Use ``sequence_masked_sum`` and ``sequence_masked_mean`` to reduce along the token axis safely, even with non-finite masked entries or empty rows:
+
+.. code-block:: python
+
+   import torch
+
+   from rlinf.algorithms.registry import register_policy_loss
+   from rlinf.utils.utils import masked_mean, sequence_masked_mean
+
+
+   @register_policy_loss("gspo_example")
+   def compute_gspo_example_loss(
+       logprobs: torch.Tensor,
+       old_logprobs: torch.Tensor,
+       advantages: torch.Tensor,
+       clip_ratio_low: float = 0.2,
+       clip_ratio_high: float = 0.2,
+       loss_mask: torch.Tensor | None = None,
+       loss_agg_func=masked_mean,
+       **kwargs,
+   ) -> tuple[torch.Tensor, dict]:
+       if loss_mask is None:
+           loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+       valid_advantages = torch.where(loss_mask, advantages, 0.0)
+       seq_log_ratio = sequence_masked_mean(
+           logprobs - old_logprobs, loss_mask, dim=-1, keepdim=True
+       )
+       seq_ratio = seq_log_ratio.exp()
+       clipped_ratio = torch.clamp(seq_ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high)
+       pg_loss = torch.maximum(
+           -valid_advantages * seq_ratio, -valid_advantages * clipped_ratio
+       )
+       loss = loss_agg_func(pg_loss, loss_mask)
+       valid_seq = loss_mask.bool().any(dim=-1)
+       metrics = {
+           "actor/policy_loss": loss.detach(),
+           "actor/ratio": masked_mean(seq_ratio.squeeze(-1).detach(), valid_seq),
+       }
+       return loss, metrics
 
 Loss Aggregation
 ~~~~~~~~~~~~~~~~
@@ -189,7 +233,7 @@ Register a custom aggregator with ``@register_loss_agg(name)``. To read ``algori
 
        return _agg
 
-Verify your loss and aggregator locally on CPU without launching Ray:
+Verify a loss and aggregator locally on CPU without launching Ray:
 
 .. code-block:: bash
 

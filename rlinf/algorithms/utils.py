@@ -469,16 +469,21 @@ def build_policy_loss_kwargs(
     old_logprobs: torch.Tensor,
     advantages: torch.Tensor,
     loss_mask: torch.Tensor,
+    ref_logprobs: Optional[torch.Tensor] = None,
+    rollout_logprobs: Optional[torch.Tensor] = None,
     clip_ratio_low: Optional[float] = None,
     clip_ratio_high: Optional[float] = None,
     clip_ratio_c: Optional[float] = None,
+    importance_sampling_fix: Optional[bool] = None,
+    importance_sampling_clip: Optional[float] = None,
     fast_path_zero_loss_mask: bool = True,
 ) -> dict[str, Any]:
     """Build shared ``policy_loss`` kwargs for FSDP and Megatron LLM/agent actors.
 
-    Forwards ``algorithm_cfg`` alongside the core tensor and clipping inputs so
-    registered policy losses can read estimator-specific YAML options without
-    subclassing the actor worker.
+    Forwards ``algorithm_cfg``, optional ``ref_logprobs`` / ``rollout_logprobs``,
+    and importance-sampling settings alongside the core tensor and clipping
+    inputs so registered policy losses can read estimator-specific YAML options
+    and behavior-policy log-probabilities without subclassing the actor worker.
     """
     clip_ratio = algorithm_cfg.get("ratio_clip_eps", None)
     if clip_ratio_low is None:
@@ -489,6 +494,12 @@ def build_policy_loss_kwargs(
         clip_ratio_high = algorithm_cfg.get("clip_ratio_high", None)
         if clip_ratio_high is None:
             clip_ratio_high = clip_ratio
+    if importance_sampling_fix is None:
+        importance_sampling_fix = bool(
+            algorithm_cfg.get("importance_sampling_fix", False)
+        )
+    if importance_sampling_clip is None:
+        importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
 
     return {
         "task_type": task_type,
@@ -497,12 +508,16 @@ def build_policy_loss_kwargs(
         "logprobs": logprobs,
         "old_logprobs": old_logprobs,
         "advantages": advantages,
+        "ref_logprobs": ref_logprobs,
+        "rollout_logprobs": rollout_logprobs,
         "clip_ratio_c": clip_ratio_c,
         "clip_ratio_low": clip_ratio_low,
         "clip_ratio_high": clip_ratio_high,
         "loss_mask": loss_mask,
         "clip_log_ratio_min": algorithm_cfg.get("clip_log_ratio_min", None),
         "clip_log_ratio_max": algorithm_cfg.get("clip_log_ratio_max", None),
+        "importance_sampling_fix": importance_sampling_fix,
+        "importance_sampling_clip": importance_sampling_clip,
         "fast_path_zero_loss_mask": fast_path_zero_loss_mask,
         "algorithm_cfg": algorithm_cfg,
     }

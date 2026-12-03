@@ -24,7 +24,6 @@ from torch.multiprocessing.reductions import reduce_tensor
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
-    apply_importance_sampling_correction,
     build_policy_loss_kwargs,
     kl_penalty,
 )
@@ -721,18 +720,12 @@ class FSDPActor(FSDPModelManager, Worker):
 
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             if (
-                "rollout_logprobs" not in m_batch
-                or "recomputed_logprobs" not in m_batch
+                m_batch.get("rollout_logprobs") is None
+                or m_batch.get("recomputed_logprobs") is None
             ):
                 raise ValueError(
                     "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                 )
-            advantages, _, _ = apply_importance_sampling_correction(
-                advantages,
-                m_batch["recomputed_logprobs"],
-                m_batch["rollout_logprobs"],
-                self.cfg.algorithm.importance_sampling_clip,
-            )
 
         loss, mbs_metrics_data = policy_loss(
             **build_policy_loss_kwargs(
@@ -744,12 +737,14 @@ class FSDPActor(FSDPModelManager, Worker):
                 advantages=advantages,
                 loss_mask=loss_mask,
                 clip_ratio_c=self.cfg.algorithm.get("clip_ratio_c", 3.0),
+                ref_logprobs=ref_logprobs,
+                rollout_logprobs=m_batch.get("rollout_logprobs"),
             )
         )
 
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = self.loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 

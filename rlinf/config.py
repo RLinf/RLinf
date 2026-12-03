@@ -1878,36 +1878,7 @@ def validate_embodied_cfg(cfg):
                 )
 
         if not only_eval:
-            importance_sampling_fix = algorithm_cfg.get(
-                "importance_sampling_fix", False
-            )
-            if importance_sampling_fix:
-                loss_type = cfg.algorithm.loss_type
-                loss_spec = _get_policy_loss_spec(loss_type)
-                assert (
-                    loss_spec is not None and loss_spec.supports_importance_sampling_fix
-                ), (
-                    "Expected a policy loss registered with "
-                    "supports_importance_sampling_fix=True with "
-                    "algorithm.importance_sampling_fix=True, "
-                    f"got {loss_type!r}."
-                )
-                importance_sampling_clip = algorithm_cfg.get(
-                    "importance_sampling_clip", None
-                )
-                assert (
-                    importance_sampling_clip is not None
-                    and importance_sampling_clip > 0
-                ), (
-                    "Expected a positive algorithm.importance_sampling_clip with "
-                    "algorithm.importance_sampling_fix=True, "
-                    f"got {importance_sampling_clip!r}."
-                )
-                assert algorithm_cfg.get("recompute_logprobs", False), (
-                    "Expected algorithm.recompute_logprobs=True with "
-                    "algorithm.importance_sampling_fix=True, got "
-                    f"{algorithm_cfg.get('recompute_logprobs')!r}."
-                )
+            _validate_importance_sampling_cfg(algorithm_cfg)
             if algorithm_cfg.get("recompute_logprobs", False):
                 assert not cfg.runner.get("use_training_pipeline", False), (
                     "algorithm.recompute_logprobs is not supported with "
@@ -2461,6 +2432,14 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_importance_sampling_cfg(
+            cfg.algorithm,
+            is_dynamic_rollout_batch=bool(
+                OmegaConf.select(
+                    cfg, "agentloop.is_dynamic_rollout_batch", default=False
+                )
+            ),
+        )
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -2483,6 +2462,13 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             f"Multi-turn training requires algorithm.adv_type={expected_adv_type!r}, "
             f"got {cfg.algorithm.adv_type!r}."
         )
+    if OmegaConf.select(
+        cfg, "agentloop.is_dynamic_rollout_batch", default=False
+    ) and cfg.algorithm.get("importance_sampling_fix", False):
+        raise ValueError(
+            "Dynamic rollout batch multi-agent actors do not support "
+            "algorithm.importance_sampling_fix=True."
+        )
     reward_cfg = cfg.get("reward", None)
     if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
         return cfg
@@ -2491,13 +2477,6 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
         cfg.agentloop.setdefault("truncate_response", True)
     if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
         raise ValueError("SearchR1 requires agentloop.is_dynamic_rollout_batch=True.")
-    if cfg.actor.training_backend == "fsdp" and cfg.algorithm.get(
-        "importance_sampling_fix", False
-    ):
-        raise ValueError(
-            "SearchR1 with the FSDP multi-agent actor does not support "
-            "algorithm.importance_sampling_fix=True."
-        )
     expect_rollout_logprobs = not cfg.algorithm.recompute_logprobs
     if cfg.rollout.get("return_logprobs", False) != expect_rollout_logprobs:
         raise ValueError(
@@ -3084,6 +3063,7 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_importance_sampling_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3168,6 +3148,43 @@ def _get_policy_loss_spec(loss_type: Optional[str]):
     if loss_type.lower() not in LOSS_REGISTRY:
         return None
     return get_policy_loss_spec(loss_type)
+
+
+def _validate_importance_sampling_cfg(
+    algorithm_cfg: DictConfig, *, is_dynamic_rollout_batch: bool = False
+) -> None:
+    """Validate ``algorithm.importance_sampling_fix`` requirements."""
+    if not algorithm_cfg.get("importance_sampling_fix", False):
+        return
+    if is_dynamic_rollout_batch:
+        raise ValueError(
+            "Dynamic rollout batch multi-agent actors do not support "
+            "algorithm.importance_sampling_fix=True."
+        )
+    loss_type = algorithm_cfg.get("loss_type", None)
+    loss_spec = _get_policy_loss_spec(loss_type)
+    assert loss_spec is not None and loss_spec.supports_importance_sampling_fix, (
+        "Expected a policy loss registered with "
+        "supports_importance_sampling_fix=True with "
+        "algorithm.importance_sampling_fix=True, "
+        f"got {loss_type!r}."
+    )
+    importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
+    assert (
+        isinstance(importance_sampling_clip, (int, float))
+        and not isinstance(importance_sampling_clip, bool)
+        and math.isfinite(importance_sampling_clip)
+        and importance_sampling_clip > 0
+    ), (
+        "Expected a positive algorithm.importance_sampling_clip with "
+        "algorithm.importance_sampling_fix=True, "
+        f"got {importance_sampling_clip!r}."
+    )
+    assert algorithm_cfg.get("recompute_logprobs", False), (
+        "Expected algorithm.recompute_logprobs=True with "
+        "algorithm.importance_sampling_fix=True, got "
+        f"{algorithm_cfg.get('recompute_logprobs')!r}."
+    )
 
 
 def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
