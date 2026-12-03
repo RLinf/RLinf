@@ -74,8 +74,9 @@ def launch_bench2dex_app(
             Path(config["output_dir"]).expanduser().resolve() / "kit" / str(shard)
         )
         kit_root.mkdir(parents=True, exist_ok=True)
+        temp_kit_root = None
     else:
-        kit_root = Path(tempfile.mkdtemp(prefix="bench2dex-kit-"))
+        kit_root = temp_kit_root = Path(tempfile.mkdtemp(prefix="bench2dex-kit-"))
     sdk = importlib.util.find_spec("isaacsim")
     sdk_root = Path(next(iter(sdk.submodule_search_locations))) / "kit"
     for user_config in sdk_root.glob("data/Kit/*/*/user.config.json"):
@@ -91,8 +92,27 @@ def launch_bench2dex_app(
         kit_args=f"--portable-root {kit_root}",
     )
     configure_headless_camera_parity_experience(launcher_args, log_prefix="bench2dex")
-    app = AppLauncher(launcher_args).app
-    return app
+    try:
+        app = AppLauncher(launcher_args).app
+    except BaseException:
+        _remove_kit_root(temp_kit_root)
+        raise
+    return app, temp_kit_root
+
+
+def _close_all(resources) -> None:
+    resources = list(resources)
+    if not resources:
+        return
+    try:
+        resources[0].close()
+    finally:
+        _close_all(resources[1:])
+
+
+def _remove_kit_root(kit_root: Path | None) -> None:
+    if kit_root is not None:
+        shutil.rmtree(kit_root, ignore_errors=True)
 
 
 def make_bench2dex_runtime(
@@ -101,13 +121,18 @@ def make_bench2dex_runtime(
     """Launch an application and its independent scene runtime."""
     spec = Bench2DexSpec.from_config(config)
     episodes = load_episodes(config)
-    app = launch_bench2dex_app(config, spec, shard)
+    app, kit_root = launch_bench2dex_app(config, spec, shard)
     try:
-        return Bench2DexRuntime(config, spec, app, episodes, seed, shard, shards)
+        runtime = Bench2DexRuntime(config, spec, app, episodes, seed, shard, shards)
     except BaseException:
         get_logger().exception("Failed to initialize Bench2Dex simulator")
-        app.close()
+        try:
+            app.close()
+        finally:
+            _remove_kit_root(kit_root)
         raise
+    runtime.kit_root = kit_root
+    return runtime
 
 
 def create_bench2dex_simulation(spec: Bench2DexSpec, device: str):
@@ -134,6 +159,8 @@ def create_bench2dex_simulation(spec: Bench2DexSpec, device: str):
 
 class Bench2DexRuntime:
     """Own and advance one independent scene and its application."""
+
+    kit_root: Path | None = None
 
     def __init__(
         self,
@@ -162,10 +189,11 @@ class Bench2DexRuntime:
             if self.profile == "inv_cov"
             else base_seed
         )
-        self.episode_index = int(config.get("start_episode", 1)) - 1 + shard
-        self.episode_stride = shards
-        if self.episode_index < 0:
+        start_episode = int(config.get("start_episode", 1))
+        if start_episode < 1:
             raise ValueError("Bench2Dex start_episode must be one-indexed")
+        self.episode_index = start_episode - 1 + shard
+        self.episode_stride = shards
         self.device = config.get("device", "cuda:0")
         self.early_stop = bool(config.get("early_stop", True))
         self.runtime = self.camera_rig = self.contact_reader = self.tactile_rig = None
@@ -546,12 +574,15 @@ class Bench2DexRuntime:
                     (0, *shape), dtype=np.float32
                 )
                 tactile["contact_mask"] = np.zeros((0, *shape), dtype=bool)
-            tactile["valid"] = np.array([site in capture["tacmap"] for site in sites])
+            tactile["valid"] = np.array(
+                [site in capture["tacmap"] for site in sites], dtype=bool
+            )
             tactile["depth_valid"] = np.array(
-                [site in capture["distance_along_normal_m"] for site in sites]
+                [site in capture["distance_along_normal_m"] for site in sites],
+                dtype=bool,
             )
             tactile["contact_valid"] = np.array(
-                [site in capture["contact_mask"] for site in sites]
+                [site in capture["contact_mask"] for site in sites], dtype=bool
             )
             tactile["max_distance_m"] = np.float32(self.tactile_rig.max_distance)
             tactile["resolution_step"] = np.int64(self.tactile_rig.resolution_step)
@@ -725,7 +756,6 @@ class Bench2DexRuntime:
         self.camera_rig.sync_mounted_camera_poses()
         self.sim.render()
         for _ in range(5):
-            self._camera_capture_calls = getattr(self, "_camera_capture_calls", 0) + 1
             frames = self.camera_rig.capture(dt=self.spec.physics_dt)
             if all(
                 name in frames
@@ -766,7 +796,6 @@ class Bench2DexRuntime:
         )
         if self.terminated or self.truncated:
             return []
-        camera_calls_before = getattr(self, "_camera_capture_calls", 0)
         transitions = []
         for action_index, action in enumerate(actions):
             command = self._set_action(action)
@@ -785,47 +814,30 @@ class Bench2DexRuntime:
             transitions.append(self._finish_action(observation))
             if self.terminated or self.truncated:
                 break
-        if (
-            not capture_intermediate_observations
-            and len(transitions) == len(actions)
-            and len(actions) == 20
-            and not getattr(self, "_chunk_camera_audit_logged", False)
-            and hasattr(self, "_camera_capture_calls")
-        ):
-            get_logger().info(
-                "Bench2Dex chunk camera audit: actions=%d, camera_capture_calls=%d, "
-                "capture_intermediate_observations=%s",
-                len(transitions),
-                self._camera_capture_calls - camera_calls_before,
-                capture_intermediate_observations,
-            )
-            self._chunk_camera_audit_logged = True
         return transitions
 
     def _clear_scene(self) -> None:
+        rigs = (self.camera_rig, self.tactile_rig, self.contact_reader)
+        self.camera_rig = self.tactile_rig = self.contact_reader = None
+        try:
+            _close_all(rig for rig in rigs if rig is not None)
+        finally:
+            self._clear_scene_prims()
+
+    def _clear_scene_prims(self) -> None:
+        if self.runtime is None:
+            return
         from utils.episode_runtime import clear_scene_prims_preserve_robot
         from utils.usd_prims import delete_prim_compat, get_current_stage_compat
 
-        if self.camera_rig is not None:
-            self.camera_rig.close()
-            self.camera_rig = None
-        if self.tactile_rig is not None:
-            self.tactile_rig.close()
-            self.tactile_rig = None
-        if self.contact_reader is not None:
-            self.contact_reader.close()
-            self.contact_reader = None
-        if self.runtime is not None:
-            self.runtime = self.objects = self.robot = self.controlled = (
-                self.targets
-            ) = None
-            self.hooks = []
-            clear_scene_prims_preserve_robot(sim=self.sim, preserve_robot=False)
-            stage = get_current_stage_compat()
-            sensors = stage.GetPrimAtPath("/World/Sensors")
-            if sensors.IsValid():
-                for child in list(sensors.GetChildren()):
-                    delete_prim_compat(str(child.GetPath()), stage=stage)
+        self.runtime = self.objects = self.robot = self.controlled = self.targets = None
+        self.hooks = []
+        clear_scene_prims_preserve_robot(sim=self.sim, preserve_robot=False)
+        stage = get_current_stage_compat()
+        sensors = stage.GetPrimAtPath("/World/Sensors")
+        if sensors.IsValid():
+            for child in list(sensors.GetChildren()):
+                delete_prim_compat(str(child.GetPath()), stage=stage)
 
     def close(self) -> None:
         """Release the scene and owned app once, including exceptional exits."""
@@ -841,4 +853,7 @@ class Bench2DexRuntime:
                 finally:
                     self.sim.clear_instance()
         finally:
-            self.app.close()
+            try:
+                self.app.close()
+            finally:
+                _remove_kit_root(self.kit_root)

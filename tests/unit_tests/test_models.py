@@ -1511,6 +1511,51 @@ def test_openpi_rl_config_preserves_resolution_and_rollout_overrides(
             validate_openpi_rl_cfg(model_cfg, rollout_cfg)
 
 
+def test_openpi_prefix_extraction_keeps_model_image_keys(monkeypatch):
+    from rlinf.models.embodiment.openpi import prefix
+
+    class _Stop(Exception):
+        pass
+
+    def preprocess(observation, *, train, image_keys):
+        assert image_keys == ("base_0_rgb", "base_1_rgb")
+        raise _Stop
+
+    monkeypatch.setattr(prefix, "preprocess_observation", preprocess)
+    model = SimpleNamespace(
+        image_keys=("base_0_rgb", "base_1_rgb"),
+        _stage2_requires_rlt=lambda: False,
+        env_obs_to_observation=lambda env_obs: env_obs,
+    )
+    with pytest.raises(_Stop):
+        prefix.OpenPiPrefixMixin.extract_prefix_obs.__wrapped__(model, {})
+
+
+def test_openpi_rl_stochastic_options_resolve_identically_for_actor_and_rollout():
+    from rlinf.config import validate_openpi_rl_cfg
+    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
+
+    actor_cfg = OmegaConf.create(
+        {
+            "num_steps": 10,
+            "openpi": {
+                "task": "rl",
+                "noise_method": "flow_sde",
+                "noise_level": 0.3,
+                "stochastic_step_range": [1, 4],
+                "frozen_vision_mode": "follow_model",
+            },
+        }
+    )
+    rollout_cfg = OmegaConf.create({"precision": "bf16"})
+    validate_openpi_rl_cfg(actor_cfg, rollout_cfg)
+    actor = Pi0RLConfig.from_model_config(actor_cfg)
+    rollout = Pi0RLConfig.from_model_config(OmegaConf.merge(actor_cfg, rollout_cfg))
+    assert actor == rollout
+    assert actor.stochastic_step_bounds(10) == (1, 4)
+    assert actor.frozen_vision_mode == "follow_model"
+
+
 @pytest.fixture
 def siglip_with_history():
     torch.manual_seed(0)

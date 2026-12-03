@@ -6846,3 +6846,117 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert len(seen_models) == 1
     assert seen_models[0].discrete_state_input is False
     assert seen_models[0].max_token_len == 128
+
+
+def test_embodied_runner_waits_for_env_offload_before_training():
+    from contextlib import nullcontext
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    events = []
+
+    class Handle:
+        def __init__(self, finish=lambda: {}):
+            self.finish = finish
+            self.completed = False
+
+        def wait(self):
+            if not self.completed:
+                self.result = self.finish()
+                self.completed = True
+            return self.result
+
+    def ready(*args, **kwargs):
+        return Handle()
+
+    def interact(**kwargs):
+        events.append("start:env")
+        return Handle(lambda: events.append("offload:env") or {})
+
+    def train():
+        events.append("start:train")
+        return Handle()
+
+    runner = object.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create(
+        {"runner": {}, "env": {"train": {"enable_offload": True}}}
+    )
+    runner.actor = SimpleNamespace(
+        set_global_step=ready,
+        recv_rollout_trajectories=ready,
+        compute_advantages_and_returns=ready,
+        run_training=train,
+    )
+    runner.rollout = SimpleNamespace(set_global_step=ready, generate=ready)
+    runner.env = SimpleNamespace(set_global_step=ready, interact=interact)
+    runner.reward = None
+    runner.global_step = 0
+    runner.max_steps = 2
+    runner.weight_sync_interval = 1
+    runner.overlap_env_bootstrap = False
+    runner.env_channel = runner.rollout_channel = runner.actor_channel = None
+    runner.reward_channel = None
+    runner.timer = lambda *args, **kwargs: nullcontext()
+    runner._should_profile_step = lambda step: False
+    runner.update_rollout_weights = lambda: None
+    runner._maybe_eval_and_checkpoint = lambda step: {}
+    runner._log_step_metrics = lambda **kwargs: None
+    runner._finish_run = lambda: None
+    runner.run()
+    assert runner.global_step == 2
+    assert events == ["start:env", "offload:env", "start:train"] * 2
+
+
+def test_embodied_runner_preserves_env_overlap_when_offload_disabled():
+    from contextlib import nullcontext
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    events = []
+
+    class Handle:
+        def __init__(self, name):
+            self.name = name
+
+        def wait(self):
+            events.append(f"wait:{self.name}")
+            return []
+
+    def ready(*args, **kwargs):
+        return Handle("ready")
+
+    def interact(**kwargs):
+        events.append("start:env")
+        return Handle("env")
+
+    def train():
+        events.append("start:train")
+        return Handle("train")
+
+    runner = object.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create(
+        {"runner": {}, "env": {"train": {"enable_offload": False}}}
+    )
+    runner.actor = SimpleNamespace(
+        set_global_step=ready,
+        recv_rollout_trajectories=ready,
+        compute_advantages_and_returns=ready,
+        run_training=train,
+    )
+    runner.rollout = SimpleNamespace(set_global_step=ready, generate=ready)
+    runner.env = SimpleNamespace(set_global_step=ready, interact=interact)
+    runner.reward = None
+    runner.global_step = 0
+    runner.max_steps = 1
+    runner.weight_sync_interval = 1
+    runner.overlap_env_bootstrap = False
+    runner.env_channel = runner.rollout_channel = runner.actor_channel = None
+    runner.reward_channel = None
+    runner.timer = lambda *args, **kwargs: nullcontext()
+    runner._should_profile_step = lambda step: False
+    runner.update_rollout_weights = lambda: None
+    runner._maybe_eval_and_checkpoint = lambda step: {}
+    runner._log_step_metrics = lambda **kwargs: kwargs["env_handle"].wait()
+    runner._finish_run = lambda: None
+    runner.run()
+    assert events.index("start:train") < events.index("wait:env")

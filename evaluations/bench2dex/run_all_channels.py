@@ -17,15 +17,17 @@
 import argparse
 import csv
 import json
+import math
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
+from rlinf.envs.sim.bench2dex.evaluation import CHANNELS, normalize_profile
 from rlinf.utils.logging import get_logger
 
-CHANNELS = ("none", "cov", "inv", "inv_cov")
 logger = get_logger()
 
 
@@ -54,7 +56,7 @@ def channel_command(
         raise ValueError(
             f"Expected num_envs divisible by num_gpus, got {num_envs}, {num_gpus}"
         )
-    profile = {"cov": "cov_only", "inv": "inv_only"}.get(channel, channel)
+    profile = normalize_profile(channel)
     return [
         "bash",
         str(repo / "evaluations/run_eval.sh"),
@@ -111,6 +113,46 @@ def summarize_channel(
     return json.loads((output / "summary.json").read_text())
 
 
+def parse_gpu_ids(value: str) -> list[str]:
+    """Return unique, nonnegative integer GPU IDs from a comma-separated list."""
+    ids = [item.strip() for item in str(value).split(",")]
+    if not ids or any(not item.isdigit() for item in ids) or len(set(ids)) != len(ids):
+        raise ValueError(f"Expected unique comma-separated GPU IDs, got {value!r}")
+    return ids
+
+
+def plan_batches(
+    num_episodes: int, num_envs: int, num_gpus: int, chunk_size: int
+) -> list[tuple[int, int, int, int]]:
+    """Split episodes into (start, count, envs, gpus) without exceeding per-GPU density."""
+    envs_per_gpu = math.ceil(num_envs / min(num_gpus, num_envs))
+    batches, start = [], 1
+    while start <= num_episodes:
+        budget = min(chunk_size, num_episodes - start + 1)
+        width = min(num_envs, budget)
+        gpus = min(num_gpus, width)
+        envs = gpus * min(envs_per_gpu, width // gpus)
+        count = budget - budget % envs
+        batches.append((start, count, envs, gpus))
+        start += count
+    return batches
+
+
+def batch_directories(directory: Path, num_gpus: int) -> list[Path]:
+    """Return the result directories one batch writes."""
+    if num_gpus == 1:
+        return [directory]
+    return [directory / "shards" / f"{rank:06d}" for rank in range(num_gpus)]
+
+
+def clear_results(directory: Path) -> None:
+    """Remove results a previous run left where this batch will write."""
+    for name in ("summary.json", "per_episode.jsonl"):
+        (directory / name).unlink(missing_ok=True)
+    for name in ("shards", "chunks"):
+        shutil.rmtree(directory / name, ignore_errors=True)
+
+
 def evaluate_channel(
     repo: Path,
     args: argparse.Namespace,
@@ -121,21 +163,16 @@ def evaluate_channel(
     source: Path,
 ) -> tuple[str, dict | None]:
     """Execute one channel's process batches and collect native episode results."""
-    chunk_size = args.episodes_per_process or args.num_episodes
-    available_gpus = len(str(args.gpu_id).split(","))
     channel_dir = output / channel
+    clear_results(channel_dir)
     directories = []
     status = "ok"
-    start = 1
-    while start <= args.num_episodes:
-        budget = min(chunk_size, args.num_episodes - start + 1)
-        num_envs = min(args.num_envs, budget)
-        num_gpus = next(
-            workers
-            for workers in range(min(available_gpus, num_envs), 0, -1)
-            if num_envs % workers == 0
-        )
-        count = budget - budget % num_envs
+    for start, count, num_envs, num_gpus in plan_batches(
+        args.num_episodes,
+        args.num_envs,
+        len(args.gpu_ids),
+        args.episodes_per_process or args.num_episodes,
+    ):
         directory = (
             channel_dir
             if start == 1 and count == args.num_episodes
@@ -157,16 +194,14 @@ def evaluate_channel(
             num_gpus=num_gpus,
         )
         result = subprocess.run(command, env=env, check=False)
-        if (directory / "summary.json").is_file():
-            directories.append(directory)
-        else:
-            directories.extend(
-                sorted(path.parent for path in directory.glob("shards/*/summary.json"))
-            )
+        directories.extend(
+            path
+            for path in batch_directories(directory, num_gpus)
+            if (path / "summary.json").is_file()
+        )
         if result.returncode:
             status = "failed"
             break
-        start += count
     try:
         summary = (
             summarize_channel(
@@ -206,8 +241,14 @@ def main() -> None:
     parser.add_argument("--keep-going", action="store_true")
     args, overrides = parser.parse_known_args()
     channels = args.channels.split(",")
-    if any(channel not in CHANNELS for channel in channels):
-        parser.error(f"Expected channels from {CHANNELS}, got {channels}")
+    if any(channel not in CHANNELS for channel in channels) or len(
+        set(channels)
+    ) != len(channels):
+        parser.error(f"Expected unique channels from {CHANNELS}, got {channels}")
+    try:
+        args.gpu_ids = parse_gpu_ids(args.gpu_id)
+    except ValueError as exc:
+        parser.error(str(exc))
     if (
         args.num_episodes <= 0
         or args.num_envs <= 0
@@ -232,7 +273,7 @@ def main() -> None:
         / datetime.now().strftime("%Y%m%d-%H%M%S")
     ).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(args.gpu_id))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(args.gpu_ids))
     failed = False
     with (output / "success_rates.tsv").open("w", newline="") as stream:
         writer = csv.writer(stream, delimiter="\t")

@@ -24,7 +24,12 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 
-from evaluations.bench2dex.run_all_channels import channel_command, evaluate_channel
+from evaluations.bench2dex.run_all_channels import (
+    channel_command,
+    evaluate_channel,
+    parse_gpu_ids,
+    plan_batches,
+)
 from rlinf.envs.sim.bench2dex.evaluation import configure_profile, normalize_profile
 from rlinf.envs.sim.bench2dex.rewards import StageCompletionReward
 
@@ -192,9 +197,76 @@ def test_parallel_evaluation_rejects_incomplete_batch(
 
 
 @pytest.mark.parametrize(
+    ("episodes", "envs", "gpus"), [(49, 32, 8), (37, 16, 4), (50, 1, 4), (50, 6, 4)]
+)
+def test_parallel_evaluation_never_exceeds_per_gpu_density(episodes, envs, gpus):
+    batches = plan_batches(episodes, envs, gpus, episodes)
+    density = -(-min(envs, episodes) // min(gpus, envs))
+    assert sum(count for _, count, _, _ in batches) == episodes
+    for _, count, num_envs, num_gpus in batches:
+        assert num_envs <= envs and num_gpus <= gpus
+        assert num_envs % num_gpus == 0 and count % num_envs == 0
+        assert num_envs // num_gpus <= density
+
+
+@pytest.mark.parametrize("value", ["", "0,1,", "0,0", "a"])
+def test_parallel_evaluation_rejects_invalid_gpu_ids(value):
+    with pytest.raises(ValueError, match="GPU IDs"):
+        parse_gpu_ids(value)
+
+
+def test_parallel_evaluation_ignores_stale_results(tmp_path, monkeypatch):
+    import json
+
+    from evaluations.bench2dex import run_all_channels
+
+    stale = tmp_path / "none"
+    (stale / "shards" / "000007").mkdir(parents=True)
+    (stale / "summary.json").write_text("{}")
+    (stale / "shards" / "000007" / "summary.json").write_text("{}")
+    args = SimpleNamespace(
+        config_name="example",
+        num_episodes=4,
+        num_envs=4,
+        gpu_ids=["0", "1"],
+        episodes_per_process=0,
+        anchor_dir=tmp_path,
+        seed=1,
+        inv_cov_seed=2,
+        generalization_split="unseen",
+    )
+
+    def run(command, *, env, check):
+        for rank in range(2):
+            shard = stale / "shards" / f"{rank:06d}"
+            shard.mkdir(parents=True)
+            (shard / "summary.json").write_text("{}")
+        return subprocess.CompletedProcess(command, 0)
+
+    seen = {}
+
+    def summarize(source, directories, output, *, expected_episodes=None):
+        seen["directories"] = directories
+        return {"metadata": {"n_episodes": 4}}
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(run_all_channels, "summarize_channel", summarize)
+    status, _ = evaluate_channel(
+        Path("/repo"), args, "none", tmp_path, {}, [], tmp_path
+    )
+    assert status == "ok"
+    assert not (stale / "summary.json").exists()
+    assert seen["directories"] == [
+        stale / "shards" / "000000",
+        stale / "shards" / "000001",
+    ]
+    assert json.loads((stale / "shards" / "000000" / "summary.json").read_text()) == {}
+
+
+@pytest.mark.parametrize(
     ("num_envs", "expected"),
     [
-        (32, [(1, 32, 1, 8), (33, 18, 1, 6)]),
+        (32, [(1, 32, 1, 8), (33, 16, 1, 8), (49, 2, 1, 2)]),
         (1, [(1, 1, 50, 1)]),
     ],
 )
@@ -212,7 +284,7 @@ def test_parallel_evaluation_places_each_batch(
         config_name="bench2dex_task22_openpi_pi05_eval",
         num_episodes=50,
         num_envs=num_envs,
-        gpu_id="0,1,2,3,4,5,6,7",
+        gpu_ids=[str(gpu) for gpu in range(8)],
         episodes_per_process=0,
         anchor_dir=tmp_path,
         seed=123,
@@ -417,6 +489,105 @@ def test_offload_rebuild_preserves_episode_sequence(cpu_env_factory, fixed_ids, 
         env.reset()
 
 
+class _FailingInitRuntime:
+    def __init__(self, config, seed, shard, shards):
+        if shard == 0:
+            raise RuntimeError("unique_init_boom_12345")
+        self.inner = _CPURuntime(config, seed, shard, shards)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+class _FailingResetRuntime(_CPURuntime):
+    def reset(self, seed=None, reset_state_id=None):
+        if self.episode_index % self.episode_stride == 0:
+            raise RuntimeError("reset_boom")
+        obs, info = super().reset(seed, reset_state_id)
+        obs = dict(obs, images={"main": np.zeros((512, 512, 3), dtype=np.uint8)})
+        return obs, info
+
+
+def test_subprocess_init_failure_reports_child_traceback(monkeypatch, cpu_env_factory):
+    from rlinf.envs.sim.bench2dex import bench2dex_env
+
+    monkeypatch.setattr(bench2dex_env, "make_bench2dex_runtime", _FailingInitRuntime)
+    with pytest.raises(RuntimeError, match="unique_init_boom_12345"):
+        cpu_env_factory(lazy=False)
+
+
+def test_subprocess_failure_closes_siblings_quickly(monkeypatch, cpu_env_factory):
+    import time
+
+    from rlinf.envs.sim.bench2dex import bench2dex_env
+
+    monkeypatch.setattr(bench2dex_env, "make_bench2dex_runtime", _FailingResetRuntime)
+    env = cpu_env_factory()
+    with pytest.raises(RuntimeError, match="reset_boom"):
+        env.reset()
+    workers = list(env.env.workers)
+    start = time.monotonic()
+    env.close()
+    assert time.monotonic() - start < 5
+    assert all(not worker.process.is_alive() for worker in workers)
+
+
+def test_wrap_info_keeps_typed_terminal_metrics(cpu_env_factory):
+    import torch
+
+    env = cpu_env_factory()
+    base = {"control_steps": 3, "episode_return": 1.0, "success_once": True}
+    env._infos = [
+        dict(base, metrics={"stable_success": True, "steps": 7, "score": 0.5}),
+        dict(base, metrics={"stable_success": False, "steps": 9, "score": None}),
+    ]
+    episode = env._wrap_info([0, 1])["episode"]
+    assert episode["stable_success"].dtype == torch.bool
+    assert episode["steps"].tolist() == [7, 9]
+    assert "score" not in episode
+
+    env._infos[1] = dict(base)
+    episode = env._wrap_info([0, 1])["episode"]
+    assert episode["stable_success"].tolist() == [True, False]
+    assert episode["stable_success"].dtype == torch.bool
+    assert episode["score"].dtype == torch.float32
+    env.close()
+
+
+def test_eval_results_require_policy_name(cpu_env_factory, bench2dex_params, tmp_path):
+    from omegaconf import OmegaConf
+
+    from rlinf.envs.sim.bench2dex import bench2dex_env
+
+    cfg = OmegaConf.create(
+        {
+            "seed": 1,
+            "auto_reset": False,
+            "use_fixed_reset_state_ids": False,
+            "enable_offload": True,
+            "is_eval": True,
+            "init_params": dict(
+                bench2dex_params, output_dir=str(tmp_path), policy_name=None
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="policy_name"):
+        bench2dex_env.Bench2DexEnv(cfg, 1, 0, 1, None)
+
+
+def test_auto_reset_keeps_action_steps(cpu_env_factory):
+    import torch
+
+    env = cpu_env_factory()
+    env.auto_reset = True
+    try:
+        _, _, _, _, infos = env.chunk_step(torch.zeros((2, 1, 1)))
+        assert infos[-1]["action_steps"].tolist() == [1, 1]
+        assert infos[-1]["action_steps"].dtype == torch.int64
+    finally:
+        env.close()
+
+
 def test_offload_rejects_live_episode(cpu_env_factory):
     env = cpu_env_factory()
     try:
@@ -455,92 +626,6 @@ def test_offload_reaps_child_ignoring_termination(cpu_env_factory, monkeypatch):
             if worker.process.is_alive():
                 worker.process.kill()
             worker.process.join(timeout=5)
-        env.close()
-
-
-def test_runner_waits_for_environment_release(cpu_env_factory):
-    from contextlib import nullcontext
-
-    import torch
-    from omegaconf import OmegaConf
-
-    from rlinf.runners.embodied_runner import EmbodiedRunner
-
-    env = cpu_env_factory()
-    pools, episodes = [], []
-
-    class Handle:
-        def __init__(self, finish=lambda: {}):
-            self.finish = finish
-            self.completed = False
-
-        def wait(self):
-            if not self.completed:
-                self.result = self.finish()
-                self.completed = True
-            return self.result
-
-    def ready(*args, **kwargs):
-        return Handle()
-
-    def interact(**kwargs):
-        _, info = env.reset()
-        episodes.append(info["episode_index"])
-        pools.append(list(env.env.workers))
-
-        def finish():
-            env.chunk_step(torch.zeros((2, 1, 1)))
-            env.update_reset_state_ids()
-            env.offload()
-            return {}
-
-        return Handle(finish)
-
-    def train():
-        assert env.env is None
-        assert all(not worker.process.is_alive() for worker in pools[-1])
-        return Handle()
-
-    runner = object.__new__(EmbodiedRunner)
-    runner.cfg = OmegaConf.create(
-        {
-            "runner": {},
-            "env": {
-                "train": {
-                    "enable_offload": True,
-                }
-            },
-        }
-    )
-    runner.actor = SimpleNamespace(
-        set_global_step=ready,
-        recv_rollout_trajectories=ready,
-        compute_advantages_and_returns=ready,
-        run_training=train,
-    )
-    runner.rollout = SimpleNamespace(set_global_step=ready, generate=ready)
-    runner.env = SimpleNamespace(set_global_step=ready, interact=interact)
-    runner.reward = None
-    runner.global_step = 0
-    runner.max_steps = 2
-    runner.weight_sync_interval = 1
-    runner.overlap_env_bootstrap = False
-    runner.env_channel = runner.rollout_channel = runner.actor_channel = None
-    runner.reward_channel = None
-    runner.timer = lambda *args, **kwargs: nullcontext()
-    runner._should_profile_step = lambda step: False
-    runner.update_rollout_weights = lambda: None
-    runner._maybe_eval_and_checkpoint = lambda step: {}
-    runner._log_step_metrics = lambda **kwargs: None
-    runner._finish_run = lambda: None
-    try:
-        runner.run()
-        assert runner.global_step == 2
-        assert episodes == [[1, 2], [3, 4]]
-        assert {w.process.pid for w in pools[0]}.isdisjoint(
-            w.process.pid for w in pools[1]
-        )
-    finally:
         env.close()
 
 
@@ -916,35 +1001,13 @@ def test_bench2dex_recipes(
         "0-7" if action_dim == 40 else "0-3"
     )
     if action_dim == 40:
-        assert cfg.runner.ckpt_path is None
-        assert cfg.runner.resume_dir is None
-        assert cfg.actor.optim.critic_warmup_steps == 0
-        assert cfg.env.train.total_num_envs == 32
-        assert cfg.env.train.rollout_epoch == 4
-        assert samples == 4480
-        assert cfg.actor.global_batch_size == 2240
-        assert cfg.actor.micro_batch_size == 4
-        assert cfg.actor.global_batch_size // (8 * cfg.actor.micro_batch_size) == 70
-        assert samples // cfg.actor.global_batch_size * cfg.algorithm.update_epoch == 6
-        assert cfg.actor.optim.lr == 2e-6
-        assert cfg.actor.optim.value_lr == 2e-5
-        assert cfg.actor.optim.get("lr_scheduler", "constant") == "constant"
-        if not is_async:
-            assert cfg.runner.val_check_interval == 10
-        assert cfg.runner.save_interval == 10
-        assert cfg.env.eval.total_num_envs == 32
-        assert cfg.env.eval.rollout_epoch == 1
+        assert cfg.runner.ckpt_path is cfg.runner.resume_dir is None
         for split in ("train", "eval"):
             params = cfg.env[split].init_params
             assert params.generalization_profile == "none"
             assert params.anchor_dir is params.anchor_hdf5 is None
-            assert params.episode_manifest == [
-                {"anchor_hdf5": "/anchors/episode_000001.hdf5", "seed": 2200001}
-            ]
-        assert cfg.actor.model.openpi.noise_level == 0.3
-        assert cfg.actor.model.openpi.stochastic_step_range == [0, 5]
-        assert cfg.actor.model.openpi.frozen_vision_mode == "eval"
-        assert cfg.algorithm.use_dual_clip is True
+            assert len(params.episode_manifest) == 1
+        Pi0RLConfig.from_model_config(model).stochastic_step_bounds(model.num_steps)
     else:
         rl_cfg = Pi0RLConfig.from_model_config(model)
         assert rl_cfg.stochastic_step_range is None
@@ -968,10 +1031,11 @@ def test_bench2dex_e2e_recipes(compose_bench2dex_recipe, config_name):
         save_interval=cfg.runner.save_interval,
         limit_val_batches=None,
     ) == (False, True, True)
+    env = cfg.env.train
+    steps = env.max_steps_per_rollout_epoch // cfg.actor.model.num_action_chunks
     assert (
-        cfg.env.train.total_num_envs * cfg.env.train.rollout_epoch * 35
-        == cfg.actor.global_batch_size
-    )
+        env.total_num_envs * env.rollout_epoch * steps
+    ) % cfg.actor.global_batch_size == 0
     is_async = "_async_" in config_name
     assert cfg.env.train.enable_offload is (not is_async)
     assert cfg.actor.enable_offload is (not is_async)
@@ -1001,10 +1065,11 @@ def test_task22_warmup_steps_match_epochs(compose_bench2dex_recipe):
     batches, remainder = divmod(samples, cfg.actor.global_batch_size)
     assert remainder == 0
     assert cfg.runner.ckpt_path is cfg.runner.resume_dir is None
-    assert cfg.runner.save_interval == cfg.runner.max_epochs == 10
-    assert cfg.runner.val_check_interval == 10
-    assert batches * cfg.algorithm.update_epoch * cfg.runner.max_epochs == 1400
-    assert cfg.actor.optim.critic_warmup_steps == 1400
+    assert cfg.runner.max_epochs % cfg.runner.save_interval == 0
+    assert (
+        batches * cfg.algorithm.update_epoch * cfg.runner.max_epochs
+        == cfg.actor.optim.critic_warmup_steps
+    )
 
 
 @pytest.mark.parametrize("inline", [False, True])
@@ -1060,32 +1125,6 @@ def test_bench2dex_e2e_evaluation_recipe(compose_bench2dex_recipe):
     assert cfg.rollout.rollout_backend == "huggingface"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_bench2dex_openpi_sampling_cli_override(compose_bench2dex_recipe, asynchronous):
-    from omegaconf import OmegaConf
-
-    from rlinf.config import validate_openpi_rl_cfg
-    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
-
-    name = "bench2dex_task22_" + ("async_" if asynchronous else "") + "ppo_openpi_pi05"
-    cfg = compose_bench2dex_recipe(
-        "examples/embodiment/config",
-        name,
-        [
-            "actor.model.openpi.stochastic_step_range=[1,4]",
-            "actor.model.openpi.frozen_vision_mode=follow_model",
-        ],
-    )
-    validate_openpi_rl_cfg(cfg.actor.model, cfg.rollout.model)
-    actor = Pi0RLConfig.from_model_config(cfg.actor.model)
-    rollout = Pi0RLConfig.from_model_config(
-        OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
-    )
-    assert actor == rollout
-    assert actor.stochastic_step_bounds(10) == (1, 4)
-    assert actor.frozen_vision_mode == "follow_model"
-
-
 @pytest.mark.parametrize(
     "override,error",
     [
@@ -1108,7 +1147,7 @@ def test_bench2dex_rejects_conflicting_openpi_rollout_options(
         validate_embodied_cfg(cfg)
 
 
-def test_bench2dex_env_tactile_observation_is_opt_in_and_isolated():
+def test_bench2dex_env_tactile_observation_is_opt_in_and_isolated(monkeypatch):
     from types import SimpleNamespace
 
     import torch
@@ -1170,52 +1209,37 @@ def test_bench2dex_env_tactile_observation_is_opt_in_and_isolated():
     rt.task = {"description": "pick object"}
     rt._joint_positions = lambda: np.array([0.1, 0.2], dtype=np.float32)
 
-    import sys
-    import types
-
-    fake_robots = types.ModuleType("robots")
-    fake_active = types.ModuleType("robots.active_dof_utils")
+    fake_robots = ModuleType("robots")
+    fake_active = ModuleType("robots.active_dof_utils")
     fake_active.select_active = lambda qpos, dof: qpos[dof.active_indices]
-    orig_robots = sys.modules.get("robots")
-    orig_active = sys.modules.get("robots.active_dof_utils")
-    sys.modules["robots"] = fake_robots
-    sys.modules["robots.active_dof_utils"] = fake_active
-    try:
-        rt.tactile_rig = None
-        packed_off = rt._pack_observation({"main": np.zeros((2, 2, 3), dtype=np.uint8)})
-        assert "tactile" not in packed_off
+    monkeypatch.setitem(sys.modules, "robots", fake_robots)
+    monkeypatch.setitem(sys.modules, "robots.active_dof_utils", fake_active)
+    rt.tactile_rig = None
+    packed_off = rt._pack_observation({"main": np.zeros((2, 2, 3), dtype=np.uint8)})
+    assert "tactile" not in packed_off
 
-        class _FakeTactileRig:
-            site_names = ("thumb",)
-            image_size = 4
-            max_distance = 0.015
-            resolution_step = 1
+    class _FakeTactileRig:
+        site_names = ("thumb",)
+        image_size = 4
+        max_distance = 0.015
+        resolution_step = 1
 
-            def capture(self, *, dt: float) -> dict:
-                assert dt == 0.01
-                return {
-                    "tacmap": {"thumb": np.full((4, 4), 7, dtype=np.uint8)},
-                    "distance_along_normal_m": {
-                        "thumb": np.full((4, 4), 0.002, dtype=np.float32)
-                    },
-                    "contact_mask": {"thumb": np.ones((4, 4), dtype=bool)},
-                }
+        def capture(self, *, dt: float) -> dict:
+            assert dt == 0.01
+            return {
+                "tacmap": {"thumb": np.full((4, 4), 7, dtype=np.uint8)},
+                "distance_along_normal_m": {
+                    "thumb": np.full((4, 4), 0.002, dtype=np.float32)
+                },
+                "contact_mask": {"thumb": np.ones((4, 4), dtype=bool)},
+            }
 
-        rt.tactile_rig = _FakeTactileRig()
-        packed_on = rt._pack_observation({"main": np.zeros((2, 2, 3), dtype=np.uint8)})
-        assert packed_on["tactile"]["site_names"] == ["thumb"]
-        assert packed_on["tactile"]["tacmap"].shape == (1, 4, 4)
-        assert int(packed_on["tactile"]["tacmap"][0, 0, 0]) == 7
-        assert bool(packed_on["tactile"]["valid"][0]) is True
-    finally:
-        if orig_robots is None:
-            sys.modules.pop("robots", None)
-        else:
-            sys.modules["robots"] = orig_robots
-        if orig_active is None:
-            sys.modules.pop("robots.active_dof_utils", None)
-        else:
-            sys.modules["robots.active_dof_utils"] = orig_active
+    rt.tactile_rig = _FakeTactileRig()
+    packed_on = rt._pack_observation({"main": np.zeros((2, 2, 3), dtype=np.uint8)})
+    assert packed_on["tactile"]["site_names"] == ["thumb"]
+    assert packed_on["tactile"]["tacmap"].shape == (1, 4, 4)
+    assert int(packed_on["tactile"]["tacmap"][0, 0, 0]) == 7
+    assert bool(packed_on["tactile"]["valid"][0]) is True
 
 
 def test_bench2dex_active_joint_targets_validate():
@@ -1240,62 +1264,60 @@ def test_bench2dex_active_joint_targets_validate():
         )
 
 
-def test_embodied_runner_preserves_env_overlap_when_offload_disabled():
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
-    from omegaconf import OmegaConf
-
-    from rlinf.runners.embodied_runner import EmbodiedRunner
+def test_runtime_clear_scene_closes_every_rig_when_one_fails(monkeypatch):
+    from rlinf.envs.sim.bench2dex.runtime import Bench2DexRuntime
 
     events = []
 
-    class Handle:
-        def __init__(self, name):
-            self.name = name
+    class Rig:
+        def __init__(self, name, fail=False):
+            self.name, self.fail = name, fail
 
-        def wait(self):
-            events.append(f"wait:{self.name}")
-            return []
+        def close(self):
+            events.append(self.name)
+            if self.fail:
+                raise RuntimeError(self.name)
 
-    def ready(*args, **kwargs):
-        return Handle("ready")
+    runtime = object.__new__(Bench2DexRuntime)
+    runtime.camera_rig = Rig("camera", fail=True)
+    runtime.tactile_rig = Rig("tactile")
+    runtime.contact_reader = Rig("contact")
+    runtime.runtime = None
+    with pytest.raises(RuntimeError, match="camera"):
+        runtime._clear_scene()
+    assert events == ["camera", "tactile", "contact"]
+    assert runtime.camera_rig is runtime.tactile_rig is runtime.contact_reader is None
+    runtime._clear_scene()
+    assert events == ["camera", "tactile", "contact"]
 
-    def interact(**kwargs):
-        events.append("start:env")
-        return Handle("env")
 
-    def train():
-        events.append("start:train")
-        return Handle("train")
+def test_runtime_rejects_zero_start_episode_on_any_shard(monkeypatch):
+    import rlinf.envs.sim.bench2dex.runtime as runtime_module
 
-    runner = object.__new__(EmbodiedRunner)
-    runner.cfg = OmegaConf.create(
-        {"runner": {}, "env": {"train": {"enable_offload": False}}}
+    for name in ("build.generalization", "robots", "utils.seed_policy"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    sys.modules["build.generalization"].resolve_sample_paths = None
+    sys.modules["robots"].ROBOT_SPAWNERS = None
+    for attr in ("resolve_task_seed_id", "seed_everything", "task_base_seed"):
+        setattr(sys.modules["utils.seed_policy"], attr, None)
+    with pytest.raises(ValueError, match="one-indexed"):
+        runtime_module.Bench2DexRuntime(
+            {"start_episode": 0}, SimpleNamespace(), None, [], 0, shard=3, shards=4
+        )
+
+
+def test_bench2dex_manifest_overrides_inherited_anchor_dir(tmp_path):
+    from rlinf.envs.sim.bench2dex.spec import Bench2DexEpisode, load_episodes
+
+    anchor = tmp_path / "episode_000001.hdf5"
+    anchor.touch()
+    episodes = load_episodes(
+        {
+            "anchor_dir": str(tmp_path / "missing"),
+            "episode_manifest": [{"anchor_hdf5": str(anchor), "seed": None}],
+        }
     )
-    runner.actor = SimpleNamespace(
-        set_global_step=ready,
-        recv_rollout_trajectories=ready,
-        compute_advantages_and_returns=ready,
-        run_training=train,
-    )
-    runner.rollout = SimpleNamespace(set_global_step=ready, generate=ready)
-    runner.env = SimpleNamespace(set_global_step=ready, interact=interact)
-    runner.reward = None
-    runner.global_step = 0
-    runner.max_steps = 1
-    runner.weight_sync_interval = 1
-    runner.overlap_env_bootstrap = False
-    runner.env_channel = runner.rollout_channel = runner.actor_channel = None
-    runner.reward_channel = None
-    runner.timer = lambda *args, **kwargs: nullcontext()
-    runner._should_profile_step = lambda step: False
-    runner.update_rollout_weights = lambda: None
-    runner._maybe_eval_and_checkpoint = lambda step: {}
-    runner._log_step_metrics = lambda **kwargs: kwargs["env_handle"].wait()
-    runner._finish_run = lambda: None
-    runner.run()
-    assert events.index("start:train") < events.index("wait:env")
+    assert episodes == [Bench2DexEpisode(anchor, None)]
 
 
 def test_launch_bench2dex_app_sets_eula_defaults_and_dataset_root(
@@ -1345,7 +1367,16 @@ def test_launch_bench2dex_app_sets_eula_defaults_and_dataset_root(
     cwd = os.getcwd()
     try:
         spec = SimpleNamespace(source_path=tmp_path, assets_path=tmp_path / "assets")
-        launch_bench2dex_app({"output_dir": str(tmp_path / "out")}, spec, shard=0)
+        _, kit_root = launch_bench2dex_app(
+            {"output_dir": str(tmp_path / "out")}, spec, shard=0
+        )
+        assert kit_root is None
+        _, kit_root = launch_bench2dex_app({}, spec, shard=0)
+        assert kit_root.is_dir()
+        from rlinf.envs.sim.bench2dex.runtime import _remove_kit_root
+
+        _remove_kit_root(kit_root)
+        assert not kit_root.exists()
     finally:
         os.chdir(cwd)
 

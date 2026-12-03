@@ -129,19 +129,35 @@ class Bench2DexEnv(gym.Env):
             self._start_envs()
         if cfg.get("is_eval", False) and params.get("output_dir"):
             try:
+                if not params.get("policy_name"):
+                    raise ValueError(
+                        "Bench2Dex evaluation with output_dir requires init_params.policy_name"
+                    )
                 profile = normalize_profile(
                     params.get("generalization_profile", "none")
                 )
                 channel = {"cov_only": "cov", "inv_only": "inv"}.get(profile, profile)
-                output = Path(params["output_dir"]).expanduser().resolve()
-                if total_num_processes > 1:
-                    output = output / "shards" / f"{seed_offset:06d}"
-                self.results = Bench2DexResults(
-                    spec.source_path, output, f"{params['policy_name']}:{channel}"
+                self._results_args = (
+                    spec.source_path,
+                    Path(params["output_dir"]).expanduser().resolve(),
+                    f"{params['policy_name']}:{channel}",
+                    f"{seed_offset:06d}" if total_num_processes > 1 else None,
                 )
+                self._episodes_per_round = num_envs * int(cfg.get("rollout_epoch", 1))
+                self._eval_round = 0
+                self.results = self._make_results()
             except BaseException:
                 self.close()
                 raise
+
+    def _make_results(self) -> Bench2DexResults:
+        """Write each evaluation round to its own directory; round 0 keeps the base."""
+        source, output, policy_name, shard = self._results_args
+        if self._eval_round:
+            output = output.with_name(f"{output.name}_round{self._eval_round:06d}")
+        if shard is not None:
+            output = output / "shards" / shard
+        return Bench2DexResults(source, output, policy_name)
 
     def _start_envs(self) -> None:
         if self._closed:
@@ -230,11 +246,28 @@ class Bench2DexEnv(gym.Env):
             "episode_len": counts,
             "reward": totals / counts.clamp_min(1),
         }
-        metrics = [item.get("metrics", {}) for item in raw]
-        for key in set().union(*metrics):
-            values = [item.get(key, 0) for item in metrics]
-            if all(isinstance(value, (bool, int, float)) for value in values):
-                episode[key] = torch.tensor(values)
+        # Unfinished scenes get typed placeholders; EnvWorker reads done rows only.
+        finished = [item["metrics"] for item in raw if "metrics" in item]
+        for key in set().union(*finished):
+            values = [metrics.get(key) for metrics in finished]
+            if all(isinstance(value, bool) for value in values):
+                dtype, default = torch.bool, False
+            elif all(
+                isinstance(value, int) and not isinstance(value, bool)
+                for value in values
+            ):
+                dtype, default = torch.int64, 0
+            elif all(
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                for value in values
+            ):
+                dtype, default = torch.float32, 0.0
+            else:
+                continue
+            episode[key] = torch.tensor(
+                [item.get("metrics", {}).get(key, default) for item in raw],
+                dtype=dtype,
+            )
         info["episode"] = episode
         return info
 
@@ -255,6 +288,12 @@ class Bench2DexEnv(gym.Env):
             raise ValueError(
                 f"Expected unique env_ids in [0,{self.num_envs}), got {ids}"
             )
+        if (
+            self.results is not None
+            and len(self.results.results) >= self._episodes_per_round
+        ):
+            self._eval_round += 1
+            self.results = self._make_results()
         if reset_state_ids is None and self.use_fixed_reset_state_ids:
             reset_state_ids = self.reset_state_ids[ids]
         self._start_envs()
@@ -335,9 +374,7 @@ class Bench2DexEnv(gym.Env):
                     self.query_at_success[i] = int(self.policy_queries[i])
                 if "metrics" in info:
                     info["metrics"] = dict(
-                        info["metrics"],
-                        policy_query_count=int(self.policy_queries[i]),
-                        policy_queries_to_stable_success=self.query_at_success[i],
+                        info["metrics"], policy_query_count=int(self.policy_queries[i])
                     )
                 if (
                     self.results is not None
@@ -370,6 +407,7 @@ class Bench2DexEnv(gym.Env):
             observations[-1] = self._batch_obs(ids)
             infos[-1] = dict(
                 self._wrap_info(ids),
+                action_steps=valid[:, -1].to(torch.int64),
                 final_observation=final_obs,
                 final_info=final_info,
                 _final_observation=done.clone(),
@@ -418,10 +456,12 @@ class Bench2DexEnv(gym.Env):
             )
         self._episode_indices = self.env.get_env_attr("episode_index")
         pids = [worker.process.pid for worker in self.env.workers]
-        self.env.close()
-        self.env = None
-        self._initialized[:] = False
-        self.is_start = True
+        try:
+            self.env.close()
+        finally:
+            self.env = None
+            self._initialized[:] = False
+            self.is_start = True
         get_logger().info("Bench2Dex simulator pool offloaded: exited_pids=%s", pids)
 
     def close(self) -> None:

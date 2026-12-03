@@ -175,9 +175,9 @@ def load_episodes(config: dict) -> list[Bench2DexEpisode]:
     profile = normalize_profile(config.get("generalization_profile", "none"))
     if profile == "inv_cov":
         return [Bench2DexEpisode(None)]
-    if config.get("anchor_dir"):
-        return _anchor_pool(config["anchor_dir"])
     manifest = config.get("episode_manifest")
+    if config.get("anchor_dir") and not manifest:
+        return _anchor_pool(config["anchor_dir"])
     if isinstance(manifest, list):
         entries = manifest
         base = Path.cwd()
@@ -199,7 +199,7 @@ def load_episodes(config: dict) -> list[Bench2DexEpisode]:
     for entry in entries:
         anchor = Path(entry["anchor_hdf5"]).expanduser()
         anchor = anchor if anchor.is_absolute() else base / anchor
-        seed = int(entry["seed"]) if "seed" in entry else None
+        seed = int(entry["seed"]) if entry.get("seed") is not None else None
         if seed is not None and not 0 <= seed < 2**32:
             raise ValueError(f"Expected seed in [0, 2**32), got {seed}")
         if not anchor.is_file():
@@ -314,6 +314,8 @@ def validate_bench2dex_env_cfg(
         raise ValueError(
             f"{spec.robot_key} needs {spec.action_dim} active joint coordinates, model declares {model_cfg.action_dim}"
         )
+    if env_cfg.get("max_episode_steps") is None:
+        raise ValueError("env.max_episode_steps must be set for Bench2Dex")
     if int(env_cfg.max_episode_steps) != spec.max_control_steps:
         raise ValueError(
             "env.max_episode_steps must match the Bench2Dex task control-step budget"
