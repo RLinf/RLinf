@@ -315,3 +315,43 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         assert not sender.is_initialized
         sender.destroy()
         assert sender.is_initialized is False
+
+
+@pytest.mark.parametrize("backend", ["full", "lora", "nccl"])
+@pytest.mark.parametrize("supports_abort", [True, False])
+def test_lost_start_ack(backend, supports_abort):
+    client = WteHttpClient("http://receiver")
+    client._wte_initialized = True
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body))
+        if path == "/start_weight_update":
+            raise requests.ConnectionError("lost start response")
+        assert path == "/abort_weight_update"
+        if not supports_abort:
+            raise requests.HTTPError("endpoint unavailable")
+        return {}
+
+    def sync():
+        if backend == "full":
+            client.sync_full_weights_ipc({})
+        elif backend == "lora":
+            client.sync_lora_adapters([{"lora_name": "a"}], {"a": {}}, mode="http")
+        else:
+            NcclWteSender.sync_weights(None, {}, [client])
+
+    with patch.object(client, "_post", side_effect=post):
+        with pytest.raises(
+            requests.ConnectionError if supports_abort else RuntimeError
+        ):
+            sync()
+        assert calls[0][0] == "/start_weight_update"
+        assert calls[1] == (
+            "/abort_weight_update",
+            {"update_id": calls[0][1]["update_id"]},
+        )
+        if not supports_abort:
+            with pytest.raises(RuntimeError, match="restore the receiver"):
+                sync()
+            assert len(calls) == 2
