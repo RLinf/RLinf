@@ -17,6 +17,7 @@
 import inspect
 import os
 import subprocess
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -397,17 +398,30 @@ def art_config_cluster(monkeypatch, request):
         for mode in ("", "_cluster")
     ],
 )
+@pytest.mark.parametrize("num_envs", [64, 128])
 def test_openpi_art_recipe_composes_with_matching_batch_budget(
-    monkeypatch, art_config_cluster, config_name, suite
+    monkeypatch, art_config_cluster, config_name, suite, num_envs
 ):
     config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
     monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    overrides = (
+        [
+            "env.train.total_num_envs=64",
+            "actor.global_batch_size=1536",
+            "runner.val_check_interval=-1",
+            "runner.save_interval=10",
+        ]
+        if num_envs == 64
+        else []
+    )
     with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
-        cfg = compose(config_name=config_name)
+        cfg = compose(config_name=config_name, overrides=overrides)
     cfg = validate_cfg(cfg)
     assert cfg.env.train.task_suite_name == cfg.env.eval.task_suite_name == suite
     assert cfg.env.train.task_id_filter == cfg.env.eval.task_id_filter == [0]
-    assert cfg.env.train.total_num_envs == 128
+    assert cfg.env.train.total_num_envs == num_envs
+    assert cfg.runner.val_check_interval == (-1 if num_envs == 64 else 10)
+    assert cfg.runner.save_interval == (10 if num_envs == 64 else -1)
     assert (
         cfg.actor.global_batch_size
         == (
@@ -416,7 +430,7 @@ def test_openpi_art_recipe_composes_with_matching_batch_budget(
             * 48
             // cfg.algorithm.art_updates_per_rollout
         )
-        == 3072
+        == num_envs * 24
     )
     assert cfg.actor.model.openpi.is_nft is False
     assert cfg.actor.model.num_steps == 4
@@ -644,21 +658,7 @@ def _cpu_art_actor(platform):
             "env": {"train": {"max_episode_steps": 100}},
         }
     )
-    states = torch.arange(4.0).view(1, 1, 4, 1, 1).expand(1, 4, 4, 4, 3).clone()
-    inputs = {
-        "art_endpoint": torch.arange(16.0).reshape(1, 4, 2, 2),
-        "art_anchor": torch.zeros(1, 4, 2, 2),
-        "art_states": states,
-        "art_old_velocity": states + 10,
-        "art_sigmas": torch.tensor([1.0, 0.75, 0.5, 0.25]).expand(1, 4, 4),
-        "art_sigmas_next": torch.tensor([0.75, 0.5, 0.25, 0.0]).expand(1, 4, 4),
-        "observation/state": torch.arange(4).view(1, 4, 1),
-    }
-    actor.rollout_batch = {
-        "forward_inputs": inputs,
-        "rewards": torch.tensor([[[1.0, 0], [0, 0], [0, 0], [0, 1.0]]]),
-        "dones": torch.zeros(2, 4, 2, dtype=torch.bool),
-    }
+    actor.rollout_batch = _cpu_art_rollout()
     actor.model = _VelocityPolicy()
     actor.optimizer = torch.optim.AdamW(
         actor.model.parameters(), lr=0.01, weight_decay=0
@@ -680,11 +680,38 @@ def _cpu_art_actor(platform):
     return actor
 
 
+def _cpu_art_rollout():
+    states = torch.arange(4.0).view(1, 1, 4, 1, 1).expand(1, 4, 4, 4, 3).clone()
+    inputs = {
+        "art_endpoint": torch.arange(16.0).reshape(1, 4, 2, 2),
+        "art_anchor": torch.zeros(1, 4, 2, 2),
+        "art_states": states,
+        "art_old_velocity": states + 10,
+        "art_sigmas": torch.tensor([1.0, 0.75, 0.5, 0.25]).expand(1, 4, 4),
+        "art_sigmas_next": torch.tensor([0.75, 0.5, 0.25, 0.0]).expand(1, 4, 4),
+        "observation/state": torch.arange(4).view(1, 4, 1),
+    }
+    return {
+        "forward_inputs": inputs,
+        "rewards": torch.tensor([[[1.0, 0], [0, 0], [0, 0], [0, 1.0]]]),
+        "dones": torch.zeros(2, 4, 2, dtype=torch.bool),
+    }
+
+
 def test_art_reference_is_frozen_and_scheduler_steps_once(cpu_art_backend):
     actor = _cpu_art_actor(cpu_art_backend)
+    references = []
+
+    def record_reference(optimizer, args, kwargs):
+        inputs = actor.rollout_batch["forward_inputs"]
+        references.append(inputs["art_old_velocity"].clone())
+        torch.testing.assert_close(inputs["art_old_velocity"], inputs["art_states"])
+
+    actor.optimizer.register_step_post_hook(record_reference)
     metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
-    inputs = actor.rollout_batch["forward_inputs"]
-    torch.testing.assert_close(inputs["art_old_velocity"], inputs["art_states"])
+    assert actor.rollout_batch is None
+    assert len(references) == 2
+    torch.testing.assert_close(references[0], references[1])
     assert actor.lr_scheduler.last_epoch == 1
     assert actor.optimizer.state[actor.model.offset]["step"].item() == 2
     assert metrics["actor/active_count"] > 0
@@ -692,6 +719,74 @@ def test_art_reference_is_frozen_and_scheduler_steps_once(cpu_art_backend):
     assert torch.count_nonzero(actor.model.offset[:, :2, :2]) > 0
     assert torch.count_nonzero(actor.model.offset[:, 2:]) == 0
     assert torch.count_nonzero(actor.model.offset[:, :, 2:]) == 0
+
+
+@pytest.mark.parametrize(
+    "model_type,grouping",
+    [
+        ("openpi", "index"),
+        ("openpi", "cluster"),
+        ("sd3", "index"),
+        ("wan22_ti2v_5b", "index"),
+    ],
+)
+@pytest.mark.parametrize("zero_guidance", [False, True])
+def test_art_releases_received_and_prepared_batches_between_rounds(
+    cpu_art_backend, model_type, grouping, zero_guidance
+):
+    actor = _cpu_art_actor(cpu_art_backend)
+    actor.cfg.actor.model.model_type = model_type
+    actor.cfg.algorithm.art_grouping = grouping
+    actor.cfg.algorithm.art_cluster_radius = 1.0
+    actor.cfg.algorithm.art_cluster_min_size = 2
+    actor._group_success_metrics = {"group_mixed_fraction": float(not zero_guidance)}
+    references = []
+
+    def track_prepared_batch(optimizer, args, kwargs):
+        inputs = actor.rollout_batch["forward_inputs"]
+        references.extend(
+            weakref.ref(inputs[key])
+            for key in ("art_states", "art_old_velocity", "observation/image")
+        )
+
+    actor.optimizer.register_step_post_hook(track_prepared_batch)
+    for round_index in range(3):
+        actor.version = round_index
+        actor.env_batches = {None: _cpu_art_rollout()}
+        batch = actor.env_batches[None]
+        if zero_guidance:
+            batch["rewards"].zero_()
+        inputs = batch["forward_inputs"]
+        inputs["observation/image"] = torch.zeros(1, 4, 2, 3, 8, 8)
+        if model_type != "openpi":
+            inputs["art_endpoint"] = (
+                inputs["observation/state"]
+                .float()
+                .unsqueeze(-1)
+                .expand(1, 4, 4, 3)
+                .clone()
+            )
+        if grouping == "cluster":
+            inputs["art_cluster_features"] = torch.zeros(1, 4, 2)
+            inputs["art_cluster_bucket"] = torch.zeros(1, 4, dtype=torch.long)
+        references.extend(
+            weakref.ref(inputs[key]) for key in ("art_states", "observation/image")
+        )
+        del inputs, batch
+
+        rollout_metrics = inspect.unwrap(
+            EmbodiedARTFSDPPolicy.compute_advantages_and_returns
+        )(actor)
+        assert rollout_metrics["group_mixed_fraction"] == float(not zero_guidance)
+        assert actor.env_batches == {}
+        training_metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
+        assert training_metrics["actor/skipped_zero_guidance"] == float(zero_guidance)
+        assert actor.rollout_batch is None
+        assert all(reference() is None for reference in references)
+        assert actor.lr_scheduler.last_epoch == (
+            0 if zero_guidance else round_index + 1
+        )
+        assert bool(actor.optimizer.state) == (not zero_guidance)
 
 
 def test_art_mask_ratios_pool_only_active_items():
@@ -872,11 +967,20 @@ def test_image_video_art_keep_full_latents_and_recompute_the_reference(
     actor.optimizer = torch.optim.AdamW(actor.model.parameters(), lr=0.01)
     actor.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(actor.optimizer, lambda _: 1)
     before = actor.model.offset.detach().clone()
+    references = []
+
+    def record_reference(optimizer, args, kwargs):
+        selected = actor.rollout_batch["forward_inputs"]
+        assert selected["art_states"].shape == (4, 2, *latent_shape)
+        torch.testing.assert_close(selected["art_old_velocity"], selected["art_states"])
+        assert "art_coordinate_mask" not in selected and "art_endpoint" not in selected
+        references.append(selected["art_old_velocity"].clone())
+
+    actor.optimizer.register_step_post_hook(record_reference)
     metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
-    selected = actor.rollout_batch["forward_inputs"]
-    assert selected["art_states"].shape == (4, 2, *latent_shape)
-    torch.testing.assert_close(selected["art_old_velocity"], selected["art_states"])
-    assert "art_coordinate_mask" not in selected and "art_endpoint" not in selected
+    assert actor.rollout_batch is None
+    assert len(references) == 2
+    torch.testing.assert_close(references[0], references[1])
     assert metrics["actor/active_group_frac"] == 1
     assert actor.lr_scheduler.last_epoch == 1
     assert not torch.equal(actor.model.offset, before)

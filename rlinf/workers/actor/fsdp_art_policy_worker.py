@@ -48,6 +48,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
     def compute_advantages_and_returns(self) -> dict[str, float]:
         """Report rollout metrics; ART builds guidance directly from rewards."""
         (self.rollout_batch,) = self.env_batches.values()
+        self.env_batches = {}
         metrics = compute_rollout_metrics(self.rollout_batch)
         metrics.update(self._group_success_metrics)
         return metrics
@@ -87,6 +88,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
         if self.is_weight_offloaded and has_guidance:
             self.load_param_and_grad(self.device)
         if not has_guidance:
+            self.rollout_batch = None
             clear_memory()
             return all_reduce_dict(
                 preparation_metrics,
@@ -217,6 +219,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedFSDPActor):
 
         self.lr_scheduler.step()
         self.optimizer.zero_grad()
+        self.rollout_batch = None
         clear_memory()
         torch.distributed.all_reduce(mask_counts)
         mean_metrics = self._reduce_training_metrics(metrics)

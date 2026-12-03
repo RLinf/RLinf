@@ -16,8 +16,7 @@ For OpenPI π₀ robot policies, see the :ref:`LIBERO Object and Spatial recipes
 Overview
 --------
 
-Both configs use LoRA, FSDP2, and deterministic ODE sampling. OCR rewards measure
-how closely the generated text matches the target text in the prompt.
+The image and video configs use LoRA, FSDP2, and deterministic ODE sampling, with OCR rewards for text accuracy. LIBERO trains OpenPI π₀ with FSDP and sparse task-success rewards.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -353,7 +352,7 @@ Choose a Grouping Method
 
 **Natural anchor** (``algorithm.art_grouping=index``) compares trajectories that start from the same initial state. A state-dependent action reference helps account for their later divergence. Use this mode for the baseline with the broadest training coverage.
 
-**State clusters** (``algorithm.art_grouping=cluster``) compare actions at nearby states within the same task. Only states assigned to a cluster contribute to training updates, so check coverage with ``actor/cluster_row_frac``.
+**State clusters** (``algorithm.art_grouping=cluster``) compare actions at nearby states within the same task. Only states assigned to a cluster contribute to training updates, so check coverage with ``train/actor/cluster_row_frac``.
 
 This mode supports ``libero_object``, ``libero_spatial``, and ``libero_10`` (use the ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint for ``libero_10``).
 
@@ -398,6 +397,19 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
 
       To choose another single task, change both task filters. Evaluation runs every ten rounds; logs are written to ``logs/<timestamp>-<config>/``.
 
+.. warning::
+
+   The defaults create 128 training and 48 evaluation environments. Budget more than 448 GiB of host RAM; a four-A100 80 GB reproduction took about 12 minutes per round. For a smaller host, use 64 training environments with half the batch size, disable in-training evaluation, and save every ten rounds:
+
+   .. code-block:: bash
+
+      bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+        actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+        env.train.total_num_envs=64 actor.global_batch_size=1536 \
+        runner.val_check_interval=-1 runner.save_interval=10
+
+   This changes the rollout budget. The results below use the default 128 training environments.
+
 .. dropdown:: Joint training on all ten Spatial tasks
 
    Both grouping methods train for 200 rounds. With ``env.eval.total_num_envs=48`` and ``env.eval.max_episode_steps=240``, ``env.eval.max_steps_per_rollout_epoch=2640`` covers all 500 evaluation states (``ceil(500 / 48) * 240 = 2640``).
@@ -415,7 +427,7 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
 Visualization and Results
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-All runs use four NVIDIA A800 80 GB GPUs, actor seed 42, and training/evaluation environment seed 0. Single-task evaluation runs 50 trajectories per checkpoint; for repeated runs, the tables report the mean ± sample standard deviation.
+All runs use four NVIDIA A800 80 GB GPUs, actor seed 42, and training/evaluation environment seed 0. Single-task evaluation runs 50 trajectories per evaluation; for repeated runs, the tables report the mean ± sample standard deviation.
 
 .. list-table:: Natural-Anchor Single-Task Success Rates
    :header-rows: 1
@@ -478,7 +490,7 @@ Spatial 5 starts from a 2.0% SFT baseline, so sparse binary rewards yield too fe
      - 1
      - 38.0%
 
-Each joint run trains one policy on all ten Spatial tasks for 200 rounds and evaluates 500 trajectories per checkpoint.
+Each joint run trains one policy on all ten Spatial tasks for 200 rounds and evaluates 500 trajectories per evaluation.
 
 .. list-table:: Joint Ten-Task Spatial Success Rates
    :header-rows: 1
@@ -499,4 +511,8 @@ Each joint run trains one policy on all ten Spatial tasks for 200 rounds and eva
      - 77.6%
      - 170
 
-Run ``tensorboard --logdir ./logs`` and watch ``eval/success_once``. For clusters, ``actor/cluster_row_frac`` reports coverage and ``actor/cluster_active_frac`` reports the fraction of clusters with nonzero guidance. See :doc:`../reference/metrics` for shared training and evaluation metrics, and :doc:`LIBERO evaluation <../evaluations/guides/libero>` for standalone evaluation.
+Run ``tensorboard --logdir ./logs`` and watch ``eval/success_once``. For clusters, ``train/actor/cluster_row_frac`` reports coverage and ``train/actor/cluster_active_frac`` reports the fraction of clusters with nonzero guidance. See :doc:`../reference/metrics` for shared training and evaluation metrics.
+
+The defaults evaluate during training and leave checkpoint saving disabled. For :doc:`standalone LIBERO evaluation <../evaluations/guides/libero>`, enable ``runner.save_interval=10`` and adapt the π₀ configuration ``libero_goal_openpi_eval`` to your task suite and episode budget. The guide's Spatial/Object OpenPI presets use π₀.₅.
+
+Keep ``rollout.model.model_path`` pointed at the downloaded SFT model for its normalization statistics. Set ``runner.ckpt_path`` to the saved ``actor/model_state_dict/full_weights.pt``.

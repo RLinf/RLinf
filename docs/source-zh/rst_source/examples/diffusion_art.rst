@@ -14,7 +14,7 @@ OpenPI π₀ 机器人 policy 的训练见 :ref:`LIBERO Object 与 Spatial <diff
 概览
 ----
 
-两个配置均使用 LoRA、FSDP2 和确定性 ODE 采样，奖励来自生成文字与提示词中目标文字的 OCR 相似度。
+图像和视频配置使用 LoRA、FSDP2 和确定性 ODE 采样，通过 OCR 相似度衡量文字准确性。LIBERO 使用 FSDP 训练 OpenPI π₀，奖励来自稀疏的任务成功信号。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -323,9 +323,9 @@ LIBERO Object 与 Spatial
 
 **自然锚点**\ （``algorithm.art_grouping=index``）比较从相同初始状态出发的轨迹，用各状态下的参考动作减小后续状态分叉带来的影响。先用这种方式建立基线，可以覆盖更多训练数据。
 
-**状态聚类**\ （``algorithm.art_grouping=cluster``）比较同一任务中相近状态下的动作。只有成功入簇的状态参与参数更新，可通过 ``actor/cluster_row_frac`` 查看覆盖率。
+**状态聚类**\ （``algorithm.art_grouping=cluster``）比较同一任务中相近状态下的动作。只有成功入簇的状态参与参数更新，可通过 ``train/actor/cluster_row_frac`` 查看覆盖率。
 
-支持 ``libero_object``、``libero_spatial`` 和 ``libero_10``\ （``libero_10`` 需使用 ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint）。
+该模式支持 ``libero_object``、``libero_spatial`` 和 ``libero_10``\ （``libero_10`` 需使用 ``RLinf/RLinf-Pi0-LIBERO-Long-SFT`` checkpoint）。
 
 安装与运行
 ~~~~~~~~~~
@@ -368,6 +368,19 @@ LIBERO Object 与 Spatial
 
       训练其他单任务时，同时修改两个任务过滤器。每 10 轮评估一次，日志保存在 ``logs/<timestamp>-<config>/``。
 
+.. warning::
+
+   默认同时创建 128 个训练环境和 48 个评估环境，主机内存预算应超过 448 GiB。四张 A100 80 GB GPU 上的复现每轮约需 12 分钟。内存较小的机器可将训练环境和 batch size 减半，关闭训练中评估，每 10 轮保存一次：
+
+   .. code-block:: bash
+
+      bash examples/embodiment/run_embodiment.sh libero_object_0_art_openpi \
+        actor.model.model_path=./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT \
+        env.train.total_num_envs=64 actor.global_batch_size=1536 \
+        runner.val_check_interval=-1 runner.save_interval=10
+
+   这会改变每轮轨迹预算。下表结果使用默认的 128 个训练环境。
+
 .. dropdown:: Spatial 全部 10 个任务联合训练
 
    两种分组方式都训练 200 轮。由于 ``env.eval.total_num_envs=48`` 且 ``env.eval.max_episode_steps=240``，将 ``env.eval.max_steps_per_rollout_epoch`` 设为 ``2640`` 即可覆盖全部 500 个评估状态（``ceil(500 / 48) * 240 = 2640``）。
@@ -385,7 +398,7 @@ LIBERO Object 与 Spatial
 可视化与结果
 ~~~~~~~~~~~~
 
-以下实验均使用 4 张 NVIDIA A800 80 GB GPU，actor 种子为 42，训练与评估环境种子均为 0。单任务每个 checkpoint 评估 50 条轨迹；多次运行的结果用均值 ± 样本标准差表示。
+以下实验均使用 4 张 NVIDIA A800 80 GB GPU，actor 种子为 42，训练与评估环境种子均为 0。单任务每次评估 50 条轨迹；多次运行的结果用均值 ± 样本标准差表示。
 
 .. list-table:: 自然锚点单任务成功率
    :header-rows: 1
@@ -448,7 +461,7 @@ Spatial 5 的初始 SFT 成功率为 2.0%，在稀疏二值奖励下成功轨迹
      - 1
      - 38.0%
 
-联合训练每次用一个 policy 学习 Spatial 的全部 10 个任务，共训练 200 轮，每个 checkpoint 评估 500 条轨迹。
+联合训练每次用一个 policy 学习 Spatial 的全部 10 个任务，共训练 200 轮，每次评估 500 条轨迹。
 
 .. list-table:: Spatial 全部 10 个任务联合训练成功率
    :header-rows: 1
@@ -469,4 +482,8 @@ Spatial 5 的初始 SFT 成功率为 2.0%，在稀疏二值奖励下成功轨迹
      - 77.6%
      - 170
 
-运行 ``tensorboard --logdir ./logs`` 查看 ``eval/success_once``。状态聚类模式下，``actor/cluster_row_frac`` 表示入簇覆盖率，``actor/cluster_active_frac`` 表示产生非零引导的簇占比。通用训练与评估指标见 :doc:`../reference/metrics`，独立评估流程见 :doc:`LIBERO 评估 <../evaluations/guides/libero>`。
+运行 ``tensorboard --logdir ./logs`` 查看 ``eval/success_once``。状态聚类模式下，``train/actor/cluster_row_frac`` 表示入簇覆盖率，``train/actor/cluster_active_frac`` 表示产生非零引导的簇占比。通用训练与评估指标见 :doc:`../reference/metrics`。
+
+默认配置在训练中评估，checkpoint 保存处于关闭状态。如需 :doc:`独立评估 LIBERO <../evaluations/guides/libero>`，训练时设置 ``runner.save_interval=10``，再用 π₀ 配置 ``libero_goal_openpi_eval`` 调整任务集和评估步数。评估指南中的 Spatial/Object OpenPI 配置使用 π₀.₅。
+
+独立评估时，``rollout.model.model_path`` 保持指向下载的 SFT 模型，以读取归一化统计；``runner.ckpt_path`` 指向已保存的 ``actor/model_state_dict/full_weights.pt``。
