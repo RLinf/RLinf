@@ -67,7 +67,7 @@ Franka（单臂）
 
 为 Franka 接入可选深度相机、夹爪和灵巧手硬件。
 
-.. grid:: 1 3 3 3
+.. grid:: 1 2 2 2
    :gutter: 3
 
    .. grid-item-card:: ZED 与 Robotiq
@@ -86,7 +86,13 @@ Franka（单臂）
       :link: franka_dexhand
       :link-type: doc
 
-      为 Franka 配置灵巧手末端执行器。
+      为 Franka 配置睿研灵巧手末端执行器并运行异步 RLPD。
+
+   .. grid-item-card:: 灵巧手数据采集
+      :link: dexhand_collection
+      :link-type: doc
+
+      采集多视角奖励帧、离线检查与裁剪数据、训练奖励模型并采集睿研灵巧手示教。
 
 .. toctree::
    :hidden:
@@ -101,3 +107,4 @@ Franka（单臂）
    ZED 与 Robotiq <franka_zed_robotiq>
    Orbbec 相机 <franka_orbbec>
    灵巧手 <franka_dexhand>
+   灵巧手数据采集 <dexhand_collection>

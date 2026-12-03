@@ -44,7 +44,14 @@ import rlinf.utils.obs_compression as obs_compression
 from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
 from rlinf.data.datasets.d4rl import D4RLDataset
 from rlinf.data.datasets.reasoning.dataset import ReasoningDataset
-from rlinf.data.datasets.reward_model import RewardDatasetPayload
+from rlinf.data.datasets.reward_model import RewardBinaryDataset, RewardDatasetPayload
+from rlinf.data.reward_collection import (
+    active_camera_names,
+    save_reward_episode,
+    select_reward_images,
+    split_reward_episodes,
+    stack_camera_frames,
+)
 from rlinf.data.schema.embodied_trajectory import (
     LeRobotEpisodeAccumulator,
     RolloutGeometry,
@@ -4235,6 +4242,40 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
     asyncio.run(run())
 
 
+def test_env_worker_injects_reward_camera_keys_to_real_env(monkeypatch):
+    import rlinf.workers.env.env_worker as env_worker_module
+
+    monkeypatch.setattr(env_worker_module, "Cluster", lambda: "cluster")
+    placement = Mock()
+    placement.get_strategy.return_value.get_placement.return_value = [
+        SimpleNamespace(cluster_node_rank=1, node_group_label="gpu")
+    ]
+    placement.get_hardware_ranks.return_value = [3]
+    worker = object.__new__(EnvWorker)
+    worker.cfg = OmegaConf.create(
+        {
+            "reward": {
+                "use_reward_model": True,
+                "standalone_realworld": True,
+                "model": {"camera_keys": ["wrist_1", "global"]},
+            }
+        }
+    )
+    worker.use_reward_model = worker.use_realworld_reward = True
+    worker._component_placement = placement
+    env_cfg = OmegaConf.create(
+        {"env_type": "real", "main_image_key": "wrist_1", "override_cfg": {"x": 1}}
+    )
+
+    worker._inject_realworld_reward_cfg(env_cfg)
+
+    override_cfg = env_cfg.override_cfg
+    assert override_cfg.x == 1
+    assert override_cfg.reward_worker_node_rank == 1
+    assert override_cfg.reward_worker_hardware_rank == 3
+    assert override_cfg.reward_camera_keys == ["wrist_1", "global"]
+
+
 def test_env_evaluate_uses_async_channel_receive():
     env = object.__new__(EnvWorker)
     env._accelerator_type = AcceleratorType.NO_ACCEL
@@ -5831,6 +5872,7 @@ def _build_reward_loaders(
     micro_batch_size: int,
     world_size: int,
     val_check_interval: int,
+    camera_keys: list[str] | None = None,
 ):
     """Run ``FSDPRewardWorker.build_dataloader`` as rank 0 without launching it."""
     worker = object.__new__(FSDPRewardWorker)
@@ -5841,7 +5883,10 @@ def _build_reward_loaders(
                 "val_data_paths": str(val_path),
                 "num_workers": 0,
             },
-            "actor": {"micro_batch_size": micro_batch_size},
+            "actor": {
+                "micro_batch_size": micro_batch_size,
+                "model": {"camera_keys": camera_keys},
+            },
             "runner": {"val_check_interval": val_check_interval},
         }
     )
@@ -5945,6 +5990,200 @@ def test_reward_loaders_allow_empty_val_split_without_validation(tmp_path):
     )
 
     assert len(train_loader) == 1
+
+
+REWARD_CAMERAS = ["wrist_1", "global"]
+
+
+def _save_reward_episodes(directory: Path, labels_per_episode: list[list[int]]):
+    """Write multi-view episodes whose pixels encode (episode, step)."""
+    for episode, labels in enumerate(labels_per_episode):
+        save_reward_episode(
+            str(directory),
+            episode,
+            [
+                torch.full((2, 4, 4, 3), episode * 16 + step, dtype=torch.uint8)
+                for step in range(len(labels))
+            ],
+            labels,
+            list(range(len(labels))),
+            {"camera_keys": REWARD_CAMERAS, "preprocessing": {"layout": "VHWC"}},
+        )
+
+
+def test_reward_loaders_batch_multi_view_samples_in_camera_order(tmp_path):
+    _save_reward_episodes(tmp_path / "raw", [[1, 0, 0, 0]] * 4)
+    split_reward_episodes(str(tmp_path / "raw"), str(tmp_path), val_split=0.25)
+
+    train_loader, _ = _build_reward_loaders(
+        tmp_path / "train.pt",
+        tmp_path / "val.pt",
+        micro_batch_size=2,
+        world_size=1,
+        val_check_interval=1,
+        camera_keys=REWARD_CAMERAS,
+    )
+    images, labels = next(iter(train_loader))
+
+    assert images.shape == (2, 2, 4, 4, 3) and images.dtype == torch.uint8
+    assert labels.shape == (2,)
+    with pytest.raises(ValueError, match="expects \\['global', 'wrist_1'\\]"):
+        _build_reward_loaders(
+            tmp_path / "train.pt",
+            tmp_path / "val.pt",
+            micro_batch_size=2,
+            world_size=1,
+            val_check_interval=1,
+            camera_keys=REWARD_CAMERAS[::-1],
+        )
+
+
+def test_multi_view_reward_dataset_rejects_wrong_sample_shape(tmp_path):
+    path = tmp_path / "train.pt"
+    RewardDatasetPayload(
+        images=[torch.zeros(3, 4, 4, 3, dtype=torch.uint8)],
+        labels=[1],
+        metadata={"camera_keys": REWARD_CAMERAS},
+    ).save(str(path))
+
+    with pytest.raises(ValueError, match="expected uint8 \\[2, H, W, 3\\]"):
+        RewardBinaryDataset(str(path), REWARD_CAMERAS)
+    assert len(RewardBinaryDataset(str(path))) == 1
+
+
+def test_reward_episode_split_keeps_episodes_whole_and_every_frame(tmp_path):
+    _save_reward_episodes(tmp_path / "raw", [[1, 0, 0, 0, 0]] * 5)
+
+    split_reward_episodes(str(tmp_path / "raw"), str(tmp_path / "out"))
+
+    train, val = (
+        RewardDatasetPayload.load(str(tmp_path / "out" / f"{name}.pt"))
+        for name in ("train", "val")
+    )
+    assert set(train.metadata["episode_ids"]).isdisjoint(val.metadata["episode_ids"])
+    assert set(train.labels) == set(val.labels) == {0, 1}
+    assert len(val.images) == 5
+    frames = []
+    for payload in (train, val):
+        assert payload.metadata["camera_keys"] == REWARD_CAMERAS
+        for image, episode, step in zip(
+            payload.images,
+            payload.metadata["episode_ids"],
+            payload.metadata["step_ids"],
+            strict=True,
+        ):
+            assert torch.all(image == episode * 16 + step)
+            frames.append((episode, step))
+    assert sorted(frames) == [(e, s) for e in range(5) for s in range(5)]
+
+
+def test_reward_episode_split_renumbers_episodes_from_several_directories(tmp_path):
+    _save_reward_episodes(tmp_path / "a", [[1, 0], [0, 0]])
+    _save_reward_episodes(tmp_path / "b", [[1, 0], [0, 1]])
+
+    split_reward_episodes(
+        [str(tmp_path / "a"), str(tmp_path / "b")], str(tmp_path / "out"), seed=0
+    )
+
+    train, val = (
+        RewardDatasetPayload.load(str(tmp_path / "out" / f"{name}.pt"))
+        for name in ("train", "val")
+    )
+    sources = train.metadata["episode_sources"]
+    assert sorted(sources) == ["0", "1", "2", "3"]
+    assert sorted(
+        (Path(v["path"]).parent.name, v["episode_id"]) for v in sources.values()
+    ) == [
+        ("a", 0),
+        ("a", 1),
+        ("b", 0),
+        ("b", 1),
+    ]
+    assert len(train.images) + len(val.images) == 8
+
+
+def test_reward_frame_split_draws_each_label_and_is_seeded(tmp_path):
+    _save_reward_episodes(tmp_path / "raw", [[1] * 10 + [0] * 90])
+
+    for output in ("first", "second"):
+        split_reward_episodes(
+            str(tmp_path / "raw"),
+            str(tmp_path / output),
+            val_split=0.1,
+            split_by="frame",
+        )
+
+    for name in ("train", "val"):
+        first = RewardDatasetPayload.load(str(tmp_path / "first" / f"{name}.pt"))
+        second = RewardDatasetPayload.load(str(tmp_path / "second" / f"{name}.pt"))
+        assert first.metadata == second.metadata
+        assert first.metadata["split_by"] == "frame"
+    val = RewardDatasetPayload.load(str(tmp_path / "first" / "val.pt"))
+    assert sorted(val.labels) == [0] * 9 + [1]
+
+
+@pytest.mark.parametrize(
+    ("labels", "split_by", "error"),
+    [
+        ([[1, 0]], "episode", "at least two episodes"),
+        ([[1, 0, 0]], "frame", "at least two frames of each label"),
+        ([[1, 1], [0, 0]], "episode", "both splits contain"),
+    ],
+)
+def test_reward_split_rejects_unusable_episodes(tmp_path, labels, split_by, error):
+    _save_reward_episodes(tmp_path / "raw", labels)
+
+    with pytest.raises(ValueError, match=error):
+        split_reward_episodes(
+            str(tmp_path / "raw"), str(tmp_path / "out"), split_by=split_by
+        )
+    assert not (tmp_path / "out").exists()
+
+
+def test_reward_episode_is_written_once(tmp_path):
+    _save_reward_episodes(tmp_path, [[1]])
+
+    with pytest.raises(FileExistsError):
+        _save_reward_episodes(tmp_path, [[0]])
+    assert RewardDatasetPayload.load(str(tmp_path / "episode_000000.pt")).labels == [1]
+    assert [p.name for p in tmp_path.iterdir()] == ["episode_000000.pt"]
+
+
+@pytest.mark.parametrize(
+    ("serials", "names", "expected"),
+    [
+        ([123, "456"], {"123": "global", 456: "side"}, ["global", "side"]),
+        (["one", "two"], None, ["wrist_1", "wrist_2"]),
+        (["one", "two"], {"one": "global", "old": "side"}, ["global", "wrist_2"]),
+        (None, {"old": "global"}, []),
+    ],
+)
+def test_active_camera_names_follow_enabled_serials(serials, names, expected):
+    assert active_camera_names(serials, names) == expected
+
+
+def test_reward_images_follow_camera_keys_from_real_env_layout():
+    # RealWorldEnv stores the main camera apart and the others sorted by name.
+    obs = {
+        "main_images": torch.full((1, 4, 4, 3), 1, dtype=torch.uint8),
+        "extra_view_images": torch.stack(
+            [torch.full((1, 4, 4, 3), v, dtype=torch.uint8) for v in (2, 3)], dim=1
+        ),
+    }
+
+    images = select_reward_images(
+        obs, ["side", "wrist_1", "global"], "wrist_1", ["wrist_1", "side", "global"]
+    )
+
+    assert images.shape == (3, 4, 4, 3)
+    assert images[:, 0, 0, 0].tolist() == [3, 1, 2]
+    with pytest.raises(KeyError):
+        stack_camera_frames({"wrist_1": images[0].numpy()}, REWARD_CAMERAS)
+    with pytest.raises(ValueError, match="uint8"):
+        stack_camera_frames(
+            {"wrist_1": np.zeros((4, 4, 3)), "global": np.zeros((4, 4, 3))},
+            REWARD_CAMERAS,
+        )
 
 
 def test_reward_loaders_accept_one_batch_per_rank(tmp_path):
@@ -7879,3 +8118,352 @@ def test_collect_launcher_sigint(tmp_path):
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=10)
+
+
+def test_dexhand_yaml_configs_compose(monkeypatch):
+    """All five Ruiyan dexhand YAML configs compose cleanly with Hydra."""
+    import os
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+
+    repo_root = Path(__file__).resolve().parents[2]
+    reward_dir = str(repo_root / "examples/reward/config")
+    emb_dir = str(repo_root / "examples/embodiment/config")
+    monkeypatch.delenv("EMBODIED_PATH", raising=False)
+    monkeypatch.delenv("REWARD_PATH", raising=False)
+
+    def _find_franka_hw(resolved: dict) -> dict:
+        for group in resolved["cluster"]["node_groups"]:
+            if "hardware" in group:
+                return group["hardware"]["configs"][0]
+        raise AssertionError("Expected a Franka hardware node_group")
+
+    with initialize_config_dir(config_dir=reward_dir, version_base="1.1"):
+        cfg = compose(config_name="dexhand_reward_model")
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+    hw = _find_franka_hw(resolved)
+    assert hw["end_effector_type"] == "ruiyan_hand"
+    assert resolved["runner"]["label_source"] == "spacemouse_right"
+    assert resolved["runner"]["camera_keys"] == ["wrist_1", "global"]
+    assert (
+        resolved["env"]["eval"]["max_episode_steps"]
+        == resolved["env"]["eval"]["override_cfg"]["max_num_steps"]
+    )
+    pipeline_cfg = resolved["env"]["eval"]["glove_config"]["pipeline_config"]
+    assert {"glove", "retargeting", "hand"} <= set(pipeline_cfg.keys())
+
+    with initialize_config_dir(config_dir=reward_dir, version_base="1.1"):
+        cfg = compose(config_name="dexhand_reward_training")
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+    assert resolved["actor"]["model"]["camera_keys"] == ["wrist_1", "global"]
+    assert resolved["runner"]["early_stop"]["min_delta"] == pytest.approx(1e-6)
+
+    with initialize_config_dir(config_dir=emb_dir, version_base="1.1"):
+        cfg = compose(config_name="env/realworld_dex_pnp")
+        unresolved = OmegaConf.to_container(cfg, resolve=False)
+    assert unresolved["env"]["main_image_key"] == "wrist_1"
+
+    with initialize_config_dir(config_dir=emb_dir, version_base="1.1"):
+        cfg = compose(config_name="realworld_collect_dexhand_data")
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+    hw = _find_franka_hw(resolved)
+    assert hw["end_effector_type"] == "ruiyan_hand"
+    assert resolved["reward"]["standalone_realworld"] is True
+    assert resolved["reward"]["model"]["camera_keys"] == ["wrist_1", "global"]
+    assert (
+        resolved["env"]["eval"]["max_episode_steps"]
+        == resolved["env"]["eval"]["override_cfg"]["max_num_steps"]
+    )
+
+    with initialize_config_dir(config_dir=emb_dir, version_base="1.1"):
+        cfg = compose(config_name="realworld_dexpnp_rlpd_cnn_async")
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+    hw = _find_franka_hw(resolved)
+    assert hw["end_effector_type"] == "ruiyan_hand"
+    assert resolved["reward"]["standalone_realworld"] is True
+    assert resolved["reward"]["model"]["camera_keys"] == ["wrist_1", "global"]
+    assert resolved["env"]["train"]["glove_config"]["release_behavior"] == "policy"
+    assert resolved["actor"]["model"]["action_dim"] == 12
+    assert resolved["actor"]["model"]["state_dim"] == 24
+    assert os.path.isabs(emb_dir)
+
+
+def test_preprocess_reward_dataset_labeled_frames(tmp_path, monkeypatch):
+    """preprocess_reward_dataset supports multi-dir labeled_frames episode/frame splits."""
+    import sys
+
+    from examples.reward import preprocess_reward_dataset as prep
+    from rlinf.data.datasets.reward_model import RewardDatasetPayload
+    from rlinf.data.reward_collection import save_reward_episode
+
+    meta = {
+        "camera_keys": ["wrist_1", "global"],
+        "preprocessing": {"layout": "VHWC", "dtype": "uint8", "color_space": "RGB"},
+    }
+    dir_a = tmp_path / "raw_a"
+    dir_b = tmp_path / "raw_b"
+    for ep_idx, target_dir in ((0, dir_a), (1, dir_a), (0, dir_b), (1, dir_b)):
+        imgs = [
+            torch.full((2, 4, 4, 3), fill_value=ep_idx * 2 + s, dtype=torch.uint8)
+            for s in range(2)
+        ]
+        save_reward_episode(
+            str(target_dir), ep_idx, imgs, [0, 1], [1, 2], metadata=meta
+        )
+
+    out_ep = tmp_path / "out_episode"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "preprocess_reward_dataset.py",
+            "--raw-format",
+            "labeled_frames",
+            "--raw-data-path",
+            str(dir_a),
+            str(dir_b),
+            "--output-dir",
+            str(out_ep),
+            "--val-split",
+            "0.5",
+            "--seed",
+            "7",
+        ],
+    )
+    prep.main()
+
+    train_payload = RewardDatasetPayload.load(str(out_ep / "train.pt"))
+    val_payload = RewardDatasetPayload.load(str(out_ep / "val.pt"))
+    assert len(train_payload.images) == 4
+    assert len(val_payload.images) == 4
+    assert train_payload.images[0].shape == (2, 4, 4, 3)
+    assert train_payload.metadata["camera_keys"] == ["wrist_1", "global"]
+
+    out_frame = tmp_path / "out_frame"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "preprocess_reward_dataset.py",
+            "--raw-format",
+            "labeled_frames",
+            "--split-by",
+            "frame",
+            "--raw-data-path",
+            str(dir_a),
+            "--output-dir",
+            str(out_frame),
+            "--val-split",
+            "0.5",
+        ],
+    )
+    prep.main()
+    assert (out_frame / "train.pt").is_file()
+    assert (out_frame / "val.pt").is_file()
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "preprocess_reward_dataset.py",
+            "--raw-format",
+            "pickle",
+            "--split-by",
+            "frame",
+            "--raw-data-path",
+            str(dir_a),
+            "--output-dir",
+            str(tmp_path / "bad"),
+        ],
+    )
+    with pytest.raises(ValueError, match="--split-by frame"):
+        prep.main()
+
+
+def test_frame_collector_spacemouse_right(tmp_path):
+    """FrameCollector spacemouse_right mode writes multi-view episodes and splits."""
+    import gymnasium as gym
+    from omegaconf import OmegaConf
+
+    from examples.reward.realworld_collect_process_dataset import FrameCollector
+    from rlinf.data.datasets.reward_model import RewardDatasetPayload
+
+    base_cfg = OmegaConf.create(
+        {
+            "cluster": {"node_groups": []},
+            "runner": {
+                "logger": {"log_path": str(tmp_path)},
+                "label_source": "spacemouse_right",
+                "camera_keys": ["wrist_1", "global"],
+                "num_success_frames": 2,
+                "val_split": 0.5,
+                "random_seed": 42,
+                "fps": 0,
+            },
+            "env": {
+                "eval": {
+                    "max_episode_steps": 2,
+                    "main_image_key": "wrist_1",
+                    "override_cfg": {
+                        "camera_names": {"S1": "wrist_1", "S2": "global"},
+                        "camera_serials": ["S1", "S2"],
+                    },
+                }
+            },
+        }
+    )
+
+    class _FakeMultiViewEnv:
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(1, 12), dtype=np.float32)
+
+        def __init__(self):
+            self._step_in_ep = 0
+            self.closed = False
+
+        def reset(self):
+            self._step_in_ep = 0
+            return {}, {}
+
+        def step(self, _action):
+            self._step_in_ep += 1
+            is_pos = self._step_in_ep == 2
+            obs = {
+                "main_images": torch.full(
+                    (1, 4, 4, 3), 10 if is_pos else 1, dtype=torch.uint8
+                ),
+                "extra_view_images": torch.full(
+                    (1, 1, 4, 4, 3), 20 if is_pos else 2, dtype=torch.uint8
+                ),
+            }
+            done = torch.tensor([is_pos], dtype=torch.bool)
+            return (
+                obs,
+                torch.zeros(1),
+                done,
+                torch.zeros(1, dtype=torch.bool),
+                {"right": is_pos},
+            )
+
+        def close(self):
+            self.closed = True
+
+    collector = object.__new__(FrameCollector)
+    collector.cfg = base_cfg
+    collector.target_success = 2
+    collector.label_source = "spacemouse_right"
+    collector.val_split = 0.5
+    collector.random_seed = 42
+    collector.env = _FakeMultiViewEnv()
+
+    collector.run()
+
+    assert collector.env.closed is True
+    raw_dir = tmp_path / "raw_episodes"
+    assert (raw_dir / "episode_000000.pt").is_file()
+    assert (raw_dir / "episode_000001.pt").is_file()
+    train_payload = RewardDatasetPayload.load(str(tmp_path / "train.pt"))
+    val_payload = RewardDatasetPayload.load(str(tmp_path / "val.pt"))
+    assert len(train_payload.images) == 2
+    assert len(val_payload.images) == 2
+    assert train_payload.images[0].shape == (2, 4, 4, 3)
+    assert train_payload.metadata["camera_keys"] == ["wrist_1", "global"]
+
+
+def test_data_collector_injects_reward_and_records_executed_action(tmp_path):
+    """collect_real_data injects multi-view reward config and records executed_action."""
+    from omegaconf import OmegaConf
+
+    from examples.embodiment import collect_real_data as crd
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "logger": {"log_path": str(tmp_path)},
+                "num_data_episodes": 1,
+                "record_task_description": False,
+                "pause_between_episodes": False,
+            },
+            "env": {
+                "eval": {
+                    "main_image_key": "wrist_1",
+                    "max_episode_steps": 4,
+                    "override_cfg": {"max_num_steps": 4},
+                }
+            },
+            "reward": {
+                "use_reward_model": True,
+                "standalone_realworld": True,
+                "model": {"camera_keys": ["wrist_1", "global"]},
+            },
+        }
+    )
+    placement = Mock()
+    placement.get_strategy.return_value.get_placement.return_value = [
+        SimpleNamespace(cluster_node_rank=1, node_group_label="reward_gpu")
+    ]
+    placement.get_hardware_ranks.return_value = [0]
+    crd._inject_realworld_reward_cfg(cfg, placement, "cluster")
+    assert cfg.env.eval.override_cfg.use_reward_model is True
+    assert list(cfg.env.eval.override_cfg.reward_camera_keys) == ["wrist_1", "global"]
+
+    class _FakeRewardEnv:
+        def __init__(self):
+            self._step = 0
+
+        def reset(self, options=None):
+            self._step = 0
+            return {"main_images": torch.zeros((1, 4, 4, 3), dtype=torch.uint8)}, {}
+
+        def step(self, _action):
+            self._step += 1
+            is_done = self._step == 2
+            obs = {"main_images": torch.ones((1, 4, 4, 3), dtype=torch.uint8)}
+            return (
+                obs,
+                torch.tensor([1.0 if is_done else 0.0]),
+                torch.tensor([is_done]),
+                torch.tensor([False]),
+                {
+                    "executed_action": np.full(
+                        (1, 12), float(self._step), dtype=np.float32
+                    ),
+                    "intervene_flag": np.array([self._step == 1]),
+                },
+            )
+
+        def close(self):
+            pass
+
+    committed = []
+
+    class _FakeBuffer:
+        auto_save_path = str(tmp_path / "demo_buffer")
+
+        def add_trajectories(self, trajs):
+            committed.extend(trajs)
+
+        def close(self):
+            pass
+
+    collector = object.__new__(crd.DataCollector)
+    collector.cfg = cfg
+    collector.num_data_episodes = 1
+    collector.total_cnt = 0
+    collector.manual_episode_control_only = False
+    collector.pause_between_episodes = False
+    collector._preexisting_success = 0
+    collector._target_step_period = None
+    collector.action_dim = 12
+    collector.env = _FakeRewardEnv()
+    collector.replay_buffer = _FakeBuffer()
+    collector.log_info = lambda _msg: None
+
+    collector._run_collection()
+
+    assert len(committed) == 1
+    traj = committed[0]
+    assert traj.actions.shape == (2, 1, 12)
+    assert torch.allclose(traj.actions[0], torch.ones(1, 12))
+    assert torch.allclose(traj.actions[1], torch.full((1, 12), 2.0))

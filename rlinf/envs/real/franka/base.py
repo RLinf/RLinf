@@ -99,6 +99,7 @@ class FrankaEnvConfig:
 
     camera_names: Optional[dict[str, str]] = None
     enable_camera_player: bool = True
+    camera_fps: int = 15
     # Per-camera [top, left, bottom, right] crop fractions, keyed by serial.
     camera_crop_regions: Optional[dict[str, list[float]]] = None
     # Whether the cameras also capture depth, alongside every colour frame.
@@ -106,6 +107,7 @@ class FrankaEnvConfig:
 
     is_dummy: bool = False
     use_dense_reward: bool = False
+    enable_pose_reward: bool = True
     reward_scale: float = 1.0  # Scale applied to the dense reward.
     step_frequency: float = 10.0  # Maximum environment steps per second.
 
@@ -115,6 +117,7 @@ class FrankaEnvConfig:
     reward_worker_node_rank: Optional[int] = None
     reward_worker_node_group: Optional[str] = None
     reward_image_key: Optional[str] = None
+    reward_camera_keys: Optional[list[str]] = None
 
     # Poses use xyz position and xyz Euler orientation; the env converts to quaternions.
     target_ee_pose: np.ndarray = field(
@@ -157,6 +160,22 @@ class FrankaEnvConfig:
 
     def __post_init__(self) -> None:
         """Convert list fields from YAML/Hydra to numpy arrays."""
+        if (
+            isinstance(self.camera_fps, bool)
+            or not isinstance(self.camera_fps, int)
+            or self.camera_fps <= 0
+        ):
+            raise ValueError(
+                f"camera_fps must be a positive integer, got {self.camera_fps!r}"
+            )
+        if self.reward_camera_keys is not None and (
+            not self.reward_camera_keys
+            or len(set(self.reward_camera_keys)) != len(self.reward_camera_keys)
+        ):
+            raise ValueError(
+                "reward_camera_keys must be a nonempty list of distinct camera names, "
+                f"got {self.reward_camera_keys!r}"
+            )
         if self.camera_names is not None:
             self.camera_names = {
                 str(serial): str(camera_name)
@@ -367,6 +386,11 @@ class FrankaEnv(gym.Env):
         """
         start_time = time.time()
 
+        action = np.asarray(action, dtype=np.float64)
+        if action.shape != self.action_space.shape or not np.isfinite(action).all():
+            raise ValueError(
+                f"Expected finite action with shape {self.action_space.shape}, got {action}"
+            )
         action = np.clip(action, self.action_space.low, self.action_space.high)
         xyz_delta = action[:3]
 
@@ -408,7 +432,10 @@ class FrankaEnv(gym.Env):
 
         truncated = self._num_steps >= self.config.max_num_steps
         reward *= self.config.reward_scale
-        return observation, reward, terminated, truncated, {}
+        executed = action.copy()
+        if self._is_hand and self._last_hand_command is not None:
+            executed[6:] = self._last_hand_command
+        return observation, reward, terminated, truncated, {"executed_action": executed}
 
     @property
     def num_steps(self) -> int:
@@ -428,6 +455,14 @@ class FrankaEnv(gym.Env):
         if not self._is_hand:
             return None
         return np.asarray(self.config.hand_reset_state, dtype=np.float64)
+
+    def get_hand_state(self) -> Optional[np.ndarray]:
+        """Return measured hand feedback for teleoperation takeover."""
+        if not self._is_hand:
+            return None
+        if self.config.is_dummy:
+            return self.config.hand_reset_state.copy()
+        return self._end_effector.get_state()
 
     def get_gripper_open(self) -> bool:
         """Return whether the gripper is currently open."""
@@ -465,6 +500,10 @@ class FrankaEnv(gym.Env):
             if self.config.enable_gripper_penalty and is_gripper_action_effective:
                 reward -= self.config.gripper_penalty
             return reward
+
+        if not self.config.enable_pose_reward:
+            self._success_hold_counter = 0
+            return 0.0
 
         if not self.config.is_dummy:
             # Compare orientation in the Euler representation used by the config.
@@ -515,19 +554,24 @@ class FrankaEnv(gym.Env):
         if not frames:
             raise ValueError("No frames available for reward model inference.")
 
-        image_key = self.config.reward_image_key
-        if image_key is None:
-            image_key = sorted(frames.keys())[0]
-        if image_key not in frames:
-            raise KeyError(
-                f"reward_image_key '{image_key}' not found in frames. "
-                f"Available keys: {list(frames.keys())}"
-            )
-
-        image_batch = np.expand_dims(frames[image_key], axis=0)
-        reward_output = self._reward_worker.compute_reward(
-            {"main_images": image_batch}
-        ).wait()[0]
+        if self.config.reward_camera_keys is not None:
+            keys = self.config.reward_camera_keys
+            missing = set(keys) - set(frames)
+            if missing:
+                raise KeyError(
+                    f"Reward cameras {sorted(missing)} missing from {list(frames)}"
+                )
+            inputs = {
+                "reward_images": np.stack([frames[key] for key in keys], axis=0)[None]
+            }
+        else:
+            image_key = self.config.reward_image_key or sorted(frames)[0]
+            if image_key not in frames:
+                raise KeyError(
+                    f"reward_image_key {image_key!r} not found in frames {list(frames)}"
+                )
+            inputs = {"main_images": np.expand_dims(frames[image_key], axis=0)}
+        reward_output = self._reward_worker.compute_reward(inputs).wait()[0]
         if hasattr(reward_output, "detach"):
             reward_output = reward_output.detach().cpu().numpy()
         reward_array = np.asarray(reward_output).reshape(-1)
@@ -542,11 +586,11 @@ class FrankaEnv(gym.Env):
         # A run with no hardware samples this space instead of reading,
         # so seeding it is what makes such a run reproducible.
         seed_sampled_spaces(seed, self._base_observation_space)
+        self._success_hold_counter = 0
         if self.config.is_dummy:
+            self._num_steps = 0
             observation = self._get_observation()
             return observation, {}
-
-        self._success_hold_counter = 0
 
         self._arm.reconfigure_compliance_params(self.config.compliance_param)
 
@@ -778,6 +822,7 @@ class FrankaEnv(gym.Env):
                     name=name,
                     serial_number=serial,
                     camera_type=default_camera_type,
+                    fps=self.config.camera_fps,
                     crop_region=crop_region,
                     enable_depth=self.config.enable_camera_depth,
                 )
@@ -803,6 +848,9 @@ class FrankaEnv(gym.Env):
             self.camera_player.stop()
         if not self.config.is_dummy and hasattr(self, "_cameras"):
             self._close_cameras()
+        if self._reward_worker is not None:
+            self._reward_worker._close()
+            self._reward_worker = None
         if self.robot is not None:
             self.robot.disconnect()
         super().close()
@@ -948,6 +996,7 @@ class FrankaEnv(gym.Env):
                 delta = scaled - self._last_hand_command
                 max_d = self.config.hand_max_delta_per_step
                 scaled = self._last_hand_command + np.clip(delta, -max_d, max_d)
+            scaled = np.clip(scaled, 0.0, 1.0)
             self._last_hand_command = scaled.copy()
             self._end_effector.command(scaled)
             return True

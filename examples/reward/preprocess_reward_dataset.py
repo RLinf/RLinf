@@ -14,9 +14,16 @@
 
 """Preprocess raw reward data into split train/val .pt files.
 
-Example:
+Examples:
+    # From CollectEpisode .pkl files:
     python examples/reward/preprocess_reward_dataset.py \
         --raw-data-path logs/xxx/pickle_episode \
+        --output-dir logs/xxx/processed_reward_data
+
+    # From SpaceMouse-labeled multi-view episode_*.pt directories:
+    python examples/reward/preprocess_reward_dataset.py \
+        --raw-format labeled_frames \
+        --raw-data-path logs/xxx/raw_reward_episodes \
         --output-dir logs/xxx/processed_reward_data
 """
 
@@ -174,7 +181,7 @@ def balance_and_split_by_episode(
         fail_success_ratio: Ratio of fail:success frames (e.g., 2.0 means 2:1).
         random_seed: Optional random seed for deterministic split/sampling.
 
-        Returns:
+    Returns:
         Tuple of (train_images, train_labels, val_images, val_labels).
     """
     if not episodes:
@@ -310,13 +317,20 @@ def preprocess_and_save_reward_datasets(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Preprocess reward dataset from raw episode .pkl files."
+        description="Preprocess reward episodes into train/val .pt files."
+    )
+    parser.add_argument(
+        "--raw-format",
+        choices=["pickle", "labeled_frames"],
+        default="pickle",
+        help="Input episode format: 'pickle' (.pkl) or 'labeled_frames' (episode_*.pt).",
     )
     parser.add_argument(
         "--raw-data-path",
         type=str,
+        nargs="+",
         required=True,
-        help="Directory of raw .pkl episode files, such as {save_dir}/pickle_episode.",
+        help="Input directory; labeled_frames accepts multiple directories of episode_*.pt files. Pickle accepts one directory.",
     )
     parser.add_argument(
         "--output-dir",
@@ -328,19 +342,19 @@ def parse_args() -> argparse.Namespace:
         "--train-output-path",
         type=str,
         default=None,
-        help="Optional explicit output path for train split file.",
+        help="Optional explicit output path for train split file (pickle format only).",
     )
     parser.add_argument(
         "--val-output-path",
         type=str,
         default=None,
-        help="Optional explicit output path for val split file.",
+        help="Optional explicit output path for val split file (pickle format only).",
     )
     parser.add_argument(
         "--num-samples-per-episode",
         type=int,
         default=0,
-        help="Number of sampled frames per episode. Use 0 for all frames.",
+        help="Number of sampled frames per episode. Use 0 for all frames (pickle format only).",
     )
     parser.add_argument(
         "--keep-last-frame",
@@ -356,16 +370,22 @@ def parse_args() -> argparse.Namespace:
         help="Allow sampling to exclude each episode's last valid frame.",
     )
     parser.add_argument(
+        "--split-by",
+        choices=["episode", "frame"],
+        default="episode",
+        help="Split unit for labeled_frames; 'frame' uses stratified random sampling.",
+    )
+    parser.add_argument(
         "--val-split",
         type=float,
         default=0.2,
-        help="Fraction of episodes for validation.",
+        help="Fraction of episodes (or of each label in frame mode) for validation.",
     )
     parser.add_argument(
         "--fail-success-ratio",
         type=float,
         default=2.0,
-        help="Sampling ratio of fail:success frames.",
+        help="Sampling ratio of fail:success frames (pickle format only).",
     )
     parser.add_argument(
         "--seed",
@@ -378,6 +398,36 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.raw_format == "labeled_frames":
+        from rlinf.data.reward_collection import split_reward_episodes
+
+        if (
+            args.train_output_path
+            or args.val_output_path
+            or args.num_samples_per_episode
+        ):
+            raise ValueError(
+                "--raw-format labeled_frames writes train.pt/val.pt under "
+                "--output-dir using all labeled frames; omit --train-output-path, "
+                "--val-output-path, and --num-samples-per-episode."
+            )
+        split_reward_episodes(
+            args.raw_data_path,
+            args.output_dir,
+            val_split=args.val_split,
+            seed=args.seed,
+            split_by=args.split_by,
+        )
+        logger.info(f"Saved {args.split_by} splits to {args.output_dir}")
+        return
+
+    if args.split_by != "episode":
+        raise ValueError("--split-by frame requires --raw-format labeled_frames.")
+    if len(args.raw_data_path) != 1:
+        raise ValueError(
+            "Multiple --raw-data-path directories require --raw-format labeled_frames."
+        )
+
     os.makedirs(args.output_dir, exist_ok=True)
 
     train_output_path = args.train_output_path or os.path.join(
@@ -386,7 +436,7 @@ def main() -> None:
     val_output_path = args.val_output_path or os.path.join(args.output_dir, "val.pt")
 
     metadata = preprocess_and_save_reward_datasets(
-        raw_data_path=args.raw_data_path,
+        raw_data_path=args.raw_data_path[0],
         train_output_path=train_output_path,
         val_output_path=val_output_path,
         num_samples_per_episode=args.num_samples_per_episode,
