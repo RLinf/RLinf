@@ -3618,11 +3618,41 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
         get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
 
 
-def validate_multimodal_learner_cfg(cfg: DictConfig) -> None:
+def validate_multimodal_model_arch(cfg: DictConfig, actor_hf_config: object) -> None:
+    """Verify aligned multimodal rollout only runs on supported Qwen-VL architectures."""
+    if not rollout_aligns_multimodal_inputs(cfg):
+        return
+    from rlinf.hybrid_engines.sglang.multimodal import (
+        SUPPORTED_ALIGNED_QWEN_ARCHITECTURES,
+    )
+
+    architectures = list(getattr(actor_hf_config, "architectures", None) or [])
+    if not any(arch in SUPPORTED_ALIGNED_QWEN_ARCHITECTURES for arch in architectures):
+        supported = ", ".join(sorted(SUPPORTED_ALIGNED_QWEN_ARCHITECTURES))
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs=True only supports "
+            f"architectures [{supported}], got {architectures!r}."
+        )
+
+
+def validate_multimodal_learner_cfg(
+    cfg: DictConfig, actor_hf_config: object | None = None
+) -> None:
     """Validate aligned multimodal rollout and Megatron-Bridge learner constraints."""
-    align_enabled = rollout_aligns_multimodal_inputs(cfg)
+    rollout = cfg.get("rollout")
+    align_enabled = (
+        align_multimodal_inputs_enabled(rollout.get("sglang"))
+        if rollout is not None
+        else False
+    )
     if not align_enabled:
         return
+    rollout_backend = rollout.get("rollout_backend", "sglang")
+    if rollout_backend != "sglang":
+        raise ValueError(
+            "rollout.sglang.align_multimodal_inputs=True requires "
+            f"rollout.rollout_backend='sglang', got {rollout_backend!r}."
+        )
     active_roles = ["actor"]
     critic_cfg = cfg.get("critic") or {}
     if critic_cfg.get("use_critic_model", False):
@@ -3660,6 +3690,8 @@ def validate_multimodal_learner_cfg(cfg: DictConfig) -> None:
         raise ValueError(
             "Aligned multimodal rollouts are not supported with session_server.enable=True."
         )
+    if actor_hf_config is not None:
+        validate_multimodal_model_arch(cfg, actor_hf_config)
 
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     load_user_extension_module()
@@ -3747,6 +3779,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ):
             _resolve_megatron_model_type(cfg.rollout.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
+        validate_multimodal_model_arch(cfg, actor_hf_config)
 
     if cfg.runner.task_type == "embodied":
         cfg = validate_embodied_cfg(cfg)

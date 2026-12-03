@@ -17,6 +17,7 @@
 import contextvars
 import copy
 import hashlib
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import fields as dataclass_fields
@@ -24,13 +25,44 @@ from dataclasses import is_dataclass, replace
 
 import torch
 
-from ..qwen_vl import IMAGE_SPANS_PARAM, validate_image_spans
+from ..qwen_vl import (
+    IMAGE_SPANS_PARAM,
+    SUPPORTED_ALIGNED_QWEN_ARCHITECTURES,
+    validate_image_spans,
+)
 
 _DEFAULT_ALIGNED_ITEM_CACHE_MAX_ITEMS = 512
+_BASE64_PAYLOAD_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_INLINE_BASE64_IMAGE_PREFIXES = ("iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR")
 
 _ALIGNED_CPU_PREPROCESS: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "rlinf_aligned_cpu_preprocess", default=False
 )
+
+
+def _is_inline_cacheable_image(image: object) -> bool:
+    """Return True only for immutable inline image payloads (never paths or URLs)."""
+    if isinstance(image, bytes):
+        return True
+    if not isinstance(image, str):
+        return False
+    if image.startswith("data:"):
+        return True
+    if image.startswith(("http://", "https://", "file://", "./", "../")):
+        return False
+    return (
+        len(image) >= 64
+        and len(image) % 4 == 0
+        and image.startswith(_INLINE_BASE64_IMAGE_PREFIXES)
+        and bool(_BASE64_PAYLOAD_RE.fullmatch(image))
+    )
+
+
+def _inline_image_cache_key(image: bytes | str) -> bytes:
+    """Hash an inline image payload with a type tag to prevent bytes/str collisions."""
+    if isinstance(image, bytes):
+        return hashlib.sha256(b"B" + image).digest()
+    return hashlib.sha256(b"S" + image.encode("utf-8")).digest()
 
 
 def _struct_or_dataclass_field_names(obj) -> set[str]:
@@ -134,12 +166,7 @@ except ImportError:
     _HAS_QWEN_VL_PROCESSOR = False
 else:
     _HAS_QWEN_VL_PROCESSOR = True
-    _SUPPORTED_QWEN_MODEL_NAMES = {
-        "Qwen3VLForConditionalGeneration",
-        "Qwen3VLMoeForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5MoeForConditionalGeneration",
-    }
+    _SUPPORTED_QWEN_MODEL_NAMES = SUPPORTED_ALIGNED_QWEN_ARCHITECTURES
     _QWEN_MODELS = [
         model
         for model in QwenVLImageProcessor.models
@@ -235,7 +262,7 @@ else:
                 bool(image_data)
                 and not kwargs
                 and max_items > 0
-                and all(isinstance(im, (bytes, str)) for im in image_data)
+                and all(_is_inline_cacheable_image(im) for im in image_data)
             )
             if not can_cache_all:
                 token = _ALIGNED_CPU_PREPROCESS.set(True)
@@ -250,12 +277,7 @@ else:
                     _ALIGNED_CPU_PREPROCESS.reset(token)
                 return self._place_images(input_text, validated, native)
 
-            keys = [
-                hashlib.sha256(
-                    im if isinstance(im, bytes) else im.encode("utf-8")
-                ).digest()
-                for im in image_data
-            ]
+            keys = [_inline_image_cache_key(im) for im in image_data]
             resolved: dict[bytes, object] = {}
             miss_keys: list[bytes] = []
             miss_images: list[bytes | str] = []

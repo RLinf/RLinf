@@ -28,6 +28,14 @@ import torch
 IMAGE_SPANS_PARAM = "rlinf_image_spans"
 EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processors"
 MIN_MULTIMODAL_SGLANG_VERSION = "0.5.12.post1"
+SUPPORTED_ALIGNED_QWEN_ARCHITECTURES = frozenset(
+    {
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+    }
+)
 _DEFAULT_IMAGE_CACHE_MAX_ITEMS = 1024
 _IMAGE_CACHE_LOCK = threading.Lock()
 
