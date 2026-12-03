@@ -24,7 +24,7 @@ from torch.multiprocessing.reductions import reduce_tensor
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
-    apply_importance_sampling_correction,
+    build_policy_loss_kwargs,
     kl_penalty,
 )
 from rlinf.config import torch_dtype_from_precision
@@ -160,7 +160,11 @@ class FSDPActor(FSDPModelManager, Worker):
             self._inference_group_name = None
             self._inference_world_size = 0
             self._inference_dst_map = None
-        self.loss_agg_func = get_loss_agg_func(cfg.algorithm.loss_agg_func)
+        self.loss_agg_func = get_loss_agg_func(
+            cfg.algorithm.loss_agg_func,
+            algorithm_cfg=cfg.algorithm,
+            default_norm_constant=self.response_len,
+        )
         self.enable_offload = not self.is_pipeline and cfg.actor.get(
             "enable_offload", False
         )
@@ -714,47 +718,33 @@ class FSDPActor(FSDPModelManager, Worker):
 
         loss_mask = self.get_response_loss_mask(m_batch)
 
-        clip_ratio = self.cfg.algorithm.ratio_clip_eps
-        clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
-        clip_ratio_high = self.cfg.algorithm.get("clip_ratio_high", None)
-        clip_ratio_low = clip_ratio_low if clip_ratio_low is not None else clip_ratio
-        clip_ratio_high = clip_ratio_high if clip_ratio_high is not None else clip_ratio
-        clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             if (
-                "rollout_logprobs" not in m_batch
-                or "recomputed_logprobs" not in m_batch
+                m_batch.get("rollout_logprobs") is None
+                or m_batch.get("recomputed_logprobs") is None
             ):
                 raise ValueError(
                     "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                 )
-            advantages, _, _ = apply_importance_sampling_correction(
-                advantages,
-                m_batch["recomputed_logprobs"],
-                m_batch["rollout_logprobs"],
-                self.cfg.algorithm.importance_sampling_clip,
-            )
 
         loss, mbs_metrics_data = policy_loss(
-            task_type=self.task_type,
-            loss_type=self.cfg.algorithm.loss_type,
-            loss_agg_func=self.loss_agg_func,
-            logprobs=logprobs,
-            old_logprobs=old_logprobs,
-            advantages=advantages,
-            clip_ratio_c=clip_ratio_c,
-            clip_ratio_low=clip_ratio_low,
-            clip_ratio_high=clip_ratio_high,
-            loss_mask=loss_mask,
-            clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
-            clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
+            **build_policy_loss_kwargs(
+                task_type=self.task_type,
+                algorithm_cfg=self.cfg.algorithm,
+                loss_agg_func=self.loss_agg_func,
+                logprobs=logprobs,
+                old_logprobs=old_logprobs,
+                advantages=advantages,
+                loss_mask=loss_mask,
+                clip_ratio_c=self.cfg.algorithm.get("clip_ratio_c", 3.0),
+                ref_logprobs=ref_logprobs,
+                rollout_logprobs=m_batch.get("rollout_logprobs"),
+            )
         )
 
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = self.loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 

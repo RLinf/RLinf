@@ -30,7 +30,7 @@ from omegaconf.dictconfig import DictConfig
 import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs import SupportedEnvType
 from rlinf.envs.layout import EnvLayout, EnvSpec
-from rlinf.scheduler.cluster import Cluster
+from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
 from rlinf.utils.placement import (
     HybridComponentPlacement,
@@ -1878,31 +1878,7 @@ def validate_embodied_cfg(cfg):
                 )
 
         if not only_eval:
-            importance_sampling_fix = algorithm_cfg.get(
-                "importance_sampling_fix", False
-            )
-            if importance_sampling_fix:
-                assert cfg.algorithm.loss_type in {"actor", "actor_critic"}, (
-                    "Expected algorithm.loss_type 'actor' or 'actor_critic' with "
-                    "algorithm.importance_sampling_fix=True, "
-                    f"got {cfg.algorithm.loss_type!r}."
-                )
-                importance_sampling_clip = algorithm_cfg.get(
-                    "importance_sampling_clip", None
-                )
-                assert (
-                    importance_sampling_clip is not None
-                    and importance_sampling_clip > 0
-                ), (
-                    "Expected a positive algorithm.importance_sampling_clip with "
-                    "algorithm.importance_sampling_fix=True, "
-                    f"got {importance_sampling_clip!r}."
-                )
-                assert algorithm_cfg.get("recompute_logprobs", False), (
-                    "Expected algorithm.recompute_logprobs=True with "
-                    "algorithm.importance_sampling_fix=True, got "
-                    f"{algorithm_cfg.get('recompute_logprobs')!r}."
-                )
+            _validate_importance_sampling_cfg(algorithm_cfg)
             if algorithm_cfg.get("recompute_logprobs", False):
                 assert not cfg.runner.get("use_training_pipeline", False), (
                     "algorithm.recompute_logprobs is not supported with "
@@ -1915,19 +1891,16 @@ def validate_embodied_cfg(cfg):
             "when runner.use_training_pipeline is True."
         )
 
-    # NOTE: Currently we only support actor_critic as PPO algorithm loss, and only support value_head as critic model.
-    # This will be updated in the future to support more algorithms and critic models.
-    # Check that actor_critic loss requires value_head (training only; eval does not need critic)
-    if not only_eval and (
-        cfg.algorithm.loss_type == "actor_critic"
-        or cfg.algorithm.loss_type == "decoupled_actor_critic"
-    ):
-        add_value_head = cfg.actor.model.get("add_value_head", False)
-        assert add_value_head, (
-            f"When using PPO algorithm (algorithm.loss_type='actor_critic'), "
-            f"actor.model.add_value_head must be True. "
-            f"Current value: {add_value_head}"
-        )
+    if not only_eval:
+        loss_type = cfg.algorithm.loss_type
+        loss_spec = _get_policy_loss_spec(loss_type)
+        if loss_spec is not None and loss_spec.requires_value_head:
+            add_value_head = cfg.actor.model.get("add_value_head", False)
+            assert add_value_head, (
+                f"When using algorithm.loss_type={loss_type!r}, "
+                f"actor.model.add_value_head must be True. "
+                f"Current value: {add_value_head}"
+            )
 
     # MolmoAct2 caches an action queue per batch index inside the LeRobot policy.
     # Pipeline stages hand the same indices to different environments on
@@ -2459,6 +2432,14 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_importance_sampling_cfg(
+            cfg.algorithm,
+            is_dynamic_rollout_batch=bool(
+                OmegaConf.select(
+                    cfg, "agentloop.is_dynamic_rollout_batch", default=False
+                )
+            ),
+        )
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -2481,6 +2462,13 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             f"Multi-turn training requires algorithm.adv_type={expected_adv_type!r}, "
             f"got {cfg.algorithm.adv_type!r}."
         )
+    if OmegaConf.select(
+        cfg, "agentloop.is_dynamic_rollout_batch", default=False
+    ) and cfg.algorithm.get("importance_sampling_fix", False):
+        raise ValueError(
+            "Dynamic rollout batch multi-agent actors do not support "
+            "algorithm.importance_sampling_fix=True."
+        )
     reward_cfg = cfg.get("reward", None)
     if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
         return cfg
@@ -2489,13 +2477,6 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
         cfg.agentloop.setdefault("truncate_response", True)
     if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
         raise ValueError("SearchR1 requires agentloop.is_dynamic_rollout_batch=True.")
-    if cfg.actor.training_backend == "fsdp" and cfg.algorithm.get(
-        "importance_sampling_fix", False
-    ):
-        raise ValueError(
-            "SearchR1 with the FSDP multi-agent actor does not support "
-            "algorithm.importance_sampling_fix=True."
-        )
     expect_rollout_logprobs = not cfg.algorithm.recompute_logprobs
     if cfg.rollout.get("return_logprobs", False) != expect_rollout_logprobs:
         raise ValueError(
@@ -3082,6 +3063,7 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_importance_sampling_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3155,7 +3137,75 @@ def _validate_lm_head_chunk_size(cfg: DictConfig) -> None:
         )
 
 
+def _get_policy_loss_spec(loss_type: Optional[str]):
+    """Return the registered PolicyLossSpec for ``loss_type``, or None."""
+    if not isinstance(loss_type, str):
+        return None
+    import rlinf.algorithms.losses  # noqa: F401
+    from rlinf.algorithms.registry import LOSS_REGISTRY, get_policy_loss_spec
+
+    load_user_extension_module()
+    if loss_type.lower() not in LOSS_REGISTRY:
+        return None
+    return get_policy_loss_spec(loss_type)
+
+
+def _validate_importance_sampling_cfg(
+    algorithm_cfg: DictConfig, *, is_dynamic_rollout_batch: bool = False
+) -> None:
+    """Validate ``algorithm.importance_sampling_fix`` requirements."""
+    if not algorithm_cfg.get("importance_sampling_fix", False):
+        return
+    if is_dynamic_rollout_batch:
+        raise ValueError(
+            "Dynamic rollout batch multi-agent actors do not support "
+            "algorithm.importance_sampling_fix=True."
+        )
+    loss_type = algorithm_cfg.get("loss_type", None)
+    loss_spec = _get_policy_loss_spec(loss_type)
+    assert loss_spec is not None and loss_spec.supports_importance_sampling_fix, (
+        "Expected a policy loss registered with "
+        "supports_importance_sampling_fix=True with "
+        "algorithm.importance_sampling_fix=True, "
+        f"got {loss_type!r}."
+    )
+    importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
+    assert (
+        isinstance(importance_sampling_clip, (int, float))
+        and not isinstance(importance_sampling_clip, bool)
+        and math.isfinite(importance_sampling_clip)
+        and importance_sampling_clip > 0
+    ), (
+        "Expected a positive algorithm.importance_sampling_clip with "
+        "algorithm.importance_sampling_fix=True, "
+        f"got {importance_sampling_clip!r}."
+    )
+    assert algorithm_cfg.get("recompute_logprobs", False), (
+        "Expected algorithm.recompute_logprobs=True with "
+        "algorithm.importance_sampling_fix=True, got "
+        f"{algorithm_cfg.get('recompute_logprobs')!r}."
+    )
+
+
+def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
+    """Validate ``algorithm.loss_agg_func`` and ``loss_agg_norm_constant``."""
+    from rlinf.algorithms.registry import get_loss_agg_func
+    from rlinf.utils.utils import validate_positive_norm_constant
+
+    norm_constant = algorithm_cfg.get("loss_agg_norm_constant", None)
+    if norm_constant is not None:
+        validate_positive_norm_constant(
+            norm_constant, "algorithm.loss_agg_norm_constant"
+        )
+
+    loss_agg_func = algorithm_cfg.get("loss_agg_func", None)
+    if loss_agg_func is not None:
+        load_user_extension_module()
+        get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
+    load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
 
     with open_dict(cfg):
@@ -3253,6 +3303,8 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"within-group baseline and requires algorithm.group_size > 1, "
                 f"got {cfg.algorithm.group_size}."
             )
+        if cfg.runner.task_type != "offline" and cfg.get("algorithm", None) is not None:
+            _validate_loss_agg_cfg(cfg.algorithm)
 
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."

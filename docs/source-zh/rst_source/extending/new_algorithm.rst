@@ -1,7 +1,7 @@
 新增算法
 ========
 
-无需修改 RLinf 的 runner 或 worker，即可注册自定义 Advantage 函数或 Policy Loss 函数。注册完成后，任意现有 YAML 配置都能通过 ``algorithm.adv_type`` 或 ``algorithm.loss_type`` 直接选用。
+无需修改 RLinf 的 runner 或 worker，即可注册自定义 Advantage 函数、Policy Loss 函数或 Loss 聚合函数。注册完成后，任意现有 YAML 配置都能通过 ``algorithm.adv_type``、\ ``algorithm.loss_type`` 或 ``algorithm.loss_agg_func`` 直接选用。
 
 扩展点速览
 ----------
@@ -22,8 +22,12 @@
      - ``@register_policy_loss(name)``
      - ``algorithm.loss_type``
      - ``rlinf/algorithms/losses.py``
+   * - Loss 聚合函数
+     - ``@register_loss_agg(name)``
+     - ``algorithm.loss_agg_func``
+     - ``rlinf/algorithms/registry.py``
 
-两类注册表均按进程独立维护：主仓内新增组件在模块导入时自动注册；外部仓库通过 ``RLINF_EXT_MODULE`` 在每个 worker 中完成注册（见 :ref:`out-of-tree-extensions`\ ）。自定义 Reward 请见 :doc:`基于规则的 Reward <rule_reward>` 与 :doc:`基于模型的 Reward <reward_model>`。
+三类注册表均按进程独立维护：主仓内新增组件在模块导入时自动注册；外部仓库通过 ``RLINF_EXT_MODULE`` 完成注册（见 :ref:`out-of-tree-extensions`\ ）。自定义 Reward 请见 :doc:`基于规则的 Reward <rule_reward>` 与 :doc:`基于模型的 Reward <reward_model>`。
 
 1. 自定义 Advantage 函数
 ------------------------
@@ -132,8 +136,12 @@
 
 调用链路说明：
 
-- ``@register_policy_loss("clipped_pg")`` 将 Loss 函数写入 ``LOSS_REGISTRY``。
-- ``policy_loss(loss_type="clipped_pg", task_type=..., ...)`` 会完成具身任务输入预处理、调用你的 Loss 函数并整理日志指标。
+- ``@register_policy_loss("clipped_pg")`` 按小写名称将 Loss 函数写入 ``LOSS_REGISTRY``。
+- 给 ``@register_policy_loss`` 传入 ``requires_value_head=True`` 会在配置校验时要求开启 value head；传入 ``supports_importance_sampling_fix=True`` 表示该 Loss 在 ``policy_loss()`` 内处理重要性采样修正。
+- ``policy_loss(loss_type="clipped_pg", task_type=..., ...)`` 会预处理具身任务输入、调用自定义 Loss 函数并整理日志指标。
+- actor worker 会传入 ``algorithm_cfg``，自定义 Loss 可直接读取专属 YAML 参数，无需继承改写 worker。
+- LLM 与 agent actor 还会透传可选的 ``ref_logprobs``、\ ``rollout_logprobs`` 以及重要性采样开关与裁剪上限（``importance_sampling_fix`` 与 ``importance_sampling_clip``），方便读取 behavior policy 或 reference policy 的 log-prob。
+- Megatron actor 仅在设置了 ``algorithm.early_stop_imp_ratio`` 时读取 ``metrics["actor/ratio"]``；不计算 ratio 的 Loss 将 ``algorithm.early_stop_imp_ratio`` 设为 ``null``，就能省略这项指标。
 
 在 YAML 或命令行中启用：
 
@@ -143,6 +151,114 @@
      loss_type: clipped_pg
      clip_ratio_low: 0.2
      clip_ratio_high: 0.2
+
+序列级 Loss
+~~~~~~~~~~~
+
+LLM 与 agent actor 在调用 ``policy_loss()`` 前都会将输入解包或整理为稠密的 ``[batch, seq_len]`` 张量。可直接调用 ``sequence_masked_sum`` 和 ``sequence_masked_mean`` 沿 token 维安全归约，即使 mask 外含非有限值或整行无有效 token 也能安全求导：
+
+.. code-block:: python
+
+   import torch
+
+   from rlinf.algorithms.registry import register_policy_loss
+   from rlinf.utils.utils import masked_mean, sequence_masked_mean
+
+
+   @register_policy_loss("gspo_example")
+   def compute_gspo_example_loss(
+       logprobs: torch.Tensor,
+       old_logprobs: torch.Tensor,
+       advantages: torch.Tensor,
+       clip_ratio_low: float = 0.2,
+       clip_ratio_high: float = 0.2,
+       loss_mask: torch.Tensor | None = None,
+       loss_agg_func=masked_mean,
+       **kwargs,
+   ) -> tuple[torch.Tensor, dict]:
+       if loss_mask is None:
+           loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+       valid_advantages = torch.where(loss_mask, advantages, 0.0)
+       seq_log_ratio = sequence_masked_mean(
+           logprobs - old_logprobs, loss_mask, dim=-1, keepdim=True
+       )
+       seq_ratio = seq_log_ratio.exp()
+       clipped_ratio = torch.clamp(seq_ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high)
+       pg_loss = torch.maximum(
+           -valid_advantages * seq_ratio, -valid_advantages * clipped_ratio
+       )
+       loss = loss_agg_func(pg_loss, loss_mask)
+       valid_seq = loss_mask.bool().any(dim=-1)
+       metrics = {
+           "actor/policy_loss": loss.detach(),
+           "actor/ratio": masked_mean(seq_ratio.squeeze(-1).detach(), valid_seq),
+       }
+       return loss, metrics
+
+Loss 聚合函数
+~~~~~~~~~~~~~
+
+内置聚合方式包括 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm``。
+
+``seq-mean-token-sum-norm`` 用固定常数归一化每条序列的有效 token 之和（默认取 actor 的 response 长度，独立调用时回退为 ``values.shape[-1]``）。可用 ``algorithm.loss_agg_norm_constant`` 覆盖：
+
+.. code-block:: yaml
+
+   algorithm:
+     loss_agg_func: seq-mean-token-sum-norm
+     loss_agg_norm_constant: 1024
+
+用 ``@register_loss_agg(name)`` 注册自定义聚合函数。如果要在 worker 初始化时读取 ``algorithm_cfg`` 或 ``default_norm_constant``，可传入 ``factory=True``，由工厂函数返回签名为 ``(values, mask, *args, **kwargs) -> torch.Tensor`` 的聚合函数：
+
+.. code-block:: python
+
+   from collections.abc import Mapping
+   from typing import Any, Optional
+
+   import torch
+
+   from rlinf.algorithms.registry import register_loss_agg
+   from rlinf.utils.utils import masked_mean
+
+
+   @register_loss_agg("scaled_token_mean", factory=True)
+   def build_scaled_token_mean(
+       algorithm_cfg: Optional[Mapping[str, Any]] = None,
+       default_norm_constant: Optional[float] = None,
+   ):
+       scale = float(algorithm_cfg.get("loss_agg_scale", 1.0)) if algorithm_cfg else 1.0
+
+       def _agg(values: torch.Tensor, mask: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+           return masked_mean(values, mask) * scale
+
+       return _agg
+
+在本地 CPU 上直接验证 Loss 与聚合函数（无需启动 Ray）：
+
+.. code-block:: bash
+
+   python -c '
+   import torch
+   import rlinf.algorithms.losses  # 触发主仓内置注册
+   from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
+
+   agg = get_loss_agg_func(
+       "seq-mean-token-sum-norm",
+       algorithm_cfg={"loss_agg_norm_constant": 4},
+   )
+   loss, metrics = policy_loss(
+       loss_type="actor",
+       task_type="reasoning",
+       logprobs=torch.zeros(2, 4, requires_grad=True),
+       old_logprobs=torch.zeros(2, 4),
+       advantages=torch.ones(2, 4),
+       loss_mask=torch.tensor([[1, 1, 0, 0], [1, 1, 1, 0]], dtype=torch.bool),
+       clip_ratio_low=0.2,
+       clip_ratio_high=0.2,
+       loss_agg_func=agg,
+   )
+   print("loss:", loss.item(), "metrics:", sorted(metrics))
+   '
 
 3. 打包与启动
 -------------
@@ -154,7 +270,7 @@
    .. tab-item:: 主仓库内注册（In-Tree）
       :sync: ext-in-tree
 
-      将实现放入 ``rlinf/algorithms/advantages.py`` 或 ``rlinf/algorithms/losses.py``\ （所有 worker 导入时自动生效），然后用注册名称启动训练：
+      将实现放入 ``rlinf/algorithms/advantages.py`` 或 ``rlinf/algorithms/losses.py``\ （每个 worker 启动时都会自动导入），然后用注册名称启动训练：
 
       .. code-block:: bash
 
@@ -164,14 +280,14 @@
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree
 
-      在外部扩展包的 ``register()`` 中导入对应模块，启动前导出 ``RLINF_EXT_MODULE``，确保每个 Ray worker 初始化时自动执行注册装饰器：
+      在外部扩展包的 ``register()`` 中导入对应模块，并在启动前导出 ``RLINF_EXT_MODULE``。RLinf 会在配置校验与每个 Ray worker 启动时各加载一次：
 
       .. code-block:: python
 
          # my_pkg/rlinf_ext.py
          def register():
              import my_pkg.my_advantages  # 执行 @register_advantage
-             import my_pkg.my_losses      # 执行 @register_policy_loss
+             import my_pkg.my_losses      # 执行 @register_policy_loss / @register_loss_agg
 
       .. code-block:: bash
 

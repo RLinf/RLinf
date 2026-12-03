@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
-from functools import wraps
-from typing import TYPE_CHECKING, Callable, Optional
+from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import partial, wraps
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
@@ -27,6 +29,13 @@ from rlinf.algorithms.utils import (
     preprocess_embodied_advantages_inputs,
     preprocess_loss_inputs,
     preprocess_reasoning_advantages_inputs,
+)
+from rlinf.utils.utils import (
+    masked_mean,
+    seq_mean_token_mean,
+    seq_mean_token_sum,
+    seq_mean_token_sum_norm,
+    validate_positive_norm_constant,
 )
 
 if TYPE_CHECKING:
@@ -58,25 +67,168 @@ def get_adv_and_returns(name: str) -> Callable:
     return ADV_REGISTRY[name.lower()]
 
 
+@dataclass(frozen=True)
+class PolicyLossSpec:
+    """Declarative metadata for a registered policy loss.
+
+    Attributes:
+        fn: Registered policy loss callable.
+        requires_value_head: Whether the loss requires ``actor.model.add_value_head=True``
+            on the actor model.
+        supports_importance_sampling_fix: Whether the loss consumes
+            ``rollout_logprobs`` and ``importance_sampling_clip`` when
+            ``algorithm.importance_sampling_fix=True``.
+    """
+
+    fn: Callable
+    requires_value_head: bool = False
+    supports_importance_sampling_fix: bool = False
+
+
 LOSS_REGISTRY: dict[str, Callable] = {}
 
 
-def register_policy_loss(name: str):
+def register_policy_loss(
+    name: str,
+    *,
+    requires_value_head: bool = False,
+    supports_importance_sampling_fix: bool = False,
+) -> Callable[[Callable], Callable]:
+    """Decorator to register a policy loss function with metadata.
+
+    Args:
+        name: Case-insensitive loss name matched against ``algorithm.loss_type``.
+        requires_value_head: Whether the loss requires ``actor.model.add_value_head=True``.
+        supports_importance_sampling_fix: Whether the loss handles
+            ``importance_sampling_fix`` inputs inside ``policy_loss()``.
+    """
+
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
             return fn(*args, **kwargs)
 
+        wrapper._policy_loss_spec = PolicyLossSpec(
+            fn=wrapper,
+            requires_value_head=requires_value_head,
+            supports_importance_sampling_fix=supports_importance_sampling_fix,
+        )
         LOSS_REGISTRY[name.lower()] = wrapper
         return wrapper
 
     return decorator
 
 
-def get_policy_loss(name: str):
-    if name not in LOSS_REGISTRY:
-        raise ValueError(f"Loss {name} not registered")
-    return LOSS_REGISTRY[name]
+def get_policy_loss_spec(name: str) -> PolicyLossSpec:
+    """Retrieve the registered PolicyLossSpec by name."""
+    key = name.lower()
+    if key not in LOSS_REGISTRY:
+        raise ValueError(
+            f"Loss '{name}' not registered. Available: {list(LOSS_REGISTRY.keys())}"
+        )
+    fn = LOSS_REGISTRY[key]
+    spec = getattr(fn, "_policy_loss_spec", None)
+    if isinstance(spec, PolicyLossSpec):
+        return spec
+    return PolicyLossSpec(fn=fn)
+
+
+def get_policy_loss(name: str) -> Callable:
+    """Retrieve registered policy loss function by name."""
+    return get_policy_loss_spec(name).fn
+
+
+@dataclass(frozen=True)
+class LossAggSpec:
+    """Declarative metadata for a registered loss aggregation function.
+
+    Attributes:
+        fn: Aggregator callable ``(values, mask, *args, **kwargs) -> Tensor``, or
+            a factory ``(algorithm_cfg=..., default_norm_constant=...) -> Callable``
+            when ``factory=True``.
+        factory: Whether ``fn`` builds a configured aggregator from
+            ``algorithm_cfg`` and ``default_norm_constant``.
+    """
+
+    fn: Callable
+    factory: bool = False
+
+
+LOSS_AGG_REGISTRY: dict[str, LossAggSpec] = {}
+
+
+def register_loss_agg(
+    name: str, *, factory: bool = False
+) -> Callable[[Callable], Callable]:
+    """Decorator to register a loss aggregation function or factory.
+
+    Args:
+        name: Case-insensitive aggregation name matched against
+            ``algorithm.loss_agg_func``.
+        factory: If True, ``fn`` is called as
+            ``fn(algorithm_cfg=..., default_norm_constant=...)`` (either argument
+            may be ``None``) and must return an aggregator callable
+            ``(values, mask, *args, **kwargs) -> Tensor``.
+    """
+
+    def decorator(fn):
+        LOSS_AGG_REGISTRY[name.lower()] = LossAggSpec(fn=fn, factory=factory)
+        return fn
+
+    return decorator
+
+
+def get_loss_agg_func(
+    name: str,
+    *,
+    algorithm_cfg: Optional[Mapping[str, Any]] = None,
+    default_norm_constant: Optional[float] = None,
+) -> Callable[..., torch.Tensor]:
+    """Resolve a registered loss aggregation callable by name."""
+    if not isinstance(name, str):
+        raise ValueError(
+            f"Unsupported loss aggregation method: {name!r}. "
+            f"Available: {list(LOSS_AGG_REGISTRY.keys())}"
+        )
+    key = name.lower()
+    if key not in LOSS_AGG_REGISTRY:
+        raise ValueError(
+            f"Unsupported loss aggregation method: {name!r}. "
+            f"Available: {list(LOSS_AGG_REGISTRY.keys())}"
+        )
+    spec = LOSS_AGG_REGISTRY[key]
+    if spec.factory:
+        return spec.fn(
+            algorithm_cfg=algorithm_cfg,
+            default_norm_constant=default_norm_constant,
+        )
+    return spec.fn
+
+
+register_loss_agg("token-mean")(masked_mean)
+register_loss_agg("seq-mean-token-sum")(seq_mean_token_sum)
+register_loss_agg("seq-mean-token-mean")(seq_mean_token_mean)
+
+
+@register_loss_agg("seq-mean-token-sum-norm", factory=True)
+def _build_seq_mean_token_sum_norm(
+    algorithm_cfg: Optional[Mapping[str, Any]] = None,
+    default_norm_constant: Optional[float] = None,
+) -> Callable[..., torch.Tensor]:
+    norm_constant = (
+        algorithm_cfg.get("loss_agg_norm_constant", None)
+        if algorithm_cfg is not None
+        else None
+    )
+    if norm_constant is not None:
+        norm_constant = validate_positive_norm_constant(
+            norm_constant, "algorithm.loss_agg_norm_constant"
+        )
+    elif default_norm_constant is not None:
+        norm_constant = validate_positive_norm_constant(
+            default_norm_constant, "default_norm_constant"
+        )
+    return partial(seq_mean_token_sum_norm, norm_constant=norm_constant)
 
 
 def policy_loss(**kwargs) -> tuple[torch.Tensor, dict]:
