@@ -12,32 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from importlib.metadata import PackageNotFoundError, version
-
-from packaging.version import parse
-
-from .vllm_http_worker import VllmHttpRolloutWorker
-
-
-def get_version(pkg):
-    try:
-        return parse(version(pkg))
-    except PackageNotFoundError:
-        return None
-
-
-VLLMExecutor = None
-VLLM_WORKER_CLS = None
-
-package_version = get_version("vllm")
-if package_version is not None:
-    if parse("0.8.5") <= package_version < parse("0.9.0"):
-        from rlinf.hybrid_engines.vllm.vllm_0_8_5.executor import VLLMExecutor
-
-        VLLM_WORKER_CLS = "rlinf.hybrid_engines.vllm.vllm_0_8_5.worker.VLLMWorker"
-    elif parse("0.22.0") <= package_version < parse("0.24.0"):
-        from rlinf.hybrid_engines.vllm.vllm_0_23.executor import VLLMExecutor
-
-        VLLM_WORKER_CLS = "rlinf.hybrid_engines.vllm.vllm_0_23.worker.VLLMWorker"
-
 __all__ = ["VllmHttpRolloutWorker", "VLLMExecutor", "VLLM_WORKER_CLS"]
+
+
+def __getattr__(name: str):
+    if name == "VllmHttpRolloutWorker":
+        from .vllm_http_worker import VllmHttpRolloutWorker
+
+        return VllmHttpRolloutWorker
+    if name in {"VLLMExecutor", "VLLM_WORKER_CLS", "get_version"}:
+        from . import _native
+
+        return getattr(_native, name)
+    raise AttributeError(name)
