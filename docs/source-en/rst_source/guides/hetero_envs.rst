@@ -196,7 +196,7 @@ Prerequisites:
 - **Hardware**: 4 GPUs (GPUs 0–2 host the LIBERO, RoboDojo, and RoboLab env workers; GPU 3 hosts actor and rollout).
 - **Assets and checkpoints**: RoboDojo scene assets (see :doc:`../examples/embodied/robodojo`), one shared OpenPI π₀.₅ checkpoint such as ``RLinf/RLinf-Pi05-LIBERO-SFT`` (see :doc:`../examples/embodied/pi0`), and each simulator's ``norm_stats.json`` (from ``RLinf-Pi05-LIBERO-SFT`` for LIBERO, the converted RoboDojo checkpoint in :doc:`../examples/embodied/robodojo`, and ``RLinf/RLinf-Pi05-RoboLab-droid-jointpos`` in :doc:`../examples/embodied/robolab`).
 
-1. Install the three simulator environments into separate venvs (see :doc:`../examples/embodied/robodojo` and :doc:`../examples/embodied/robolab` for simulator-specific prerequisites):
+1. Install the three simulator environments into separate venvs (see :doc:`../examples/embodied/robodojo` and :doc:`../evaluations/guides/robolab` for simulator-specific prerequisites):
 
    .. code-block:: bash
 
@@ -210,10 +210,11 @@ Prerequisites:
    - ``actor.model.model_path``: path to the shared OpenPI π₀.₅ checkpoint (``rollout.model.model_path`` inherits it).
    - ``actor.model.envs.<name>.norm_stats_path``: normalization stats for each simulator. Point RoboDojo and RoboLab at their own ``norm_stats.json`` before full training so their states and actions use the right scale.
 
-3. Activate one of the OpenPI environments (for example ``source .venv-libero/bin/activate``), export ``ROBODOJO_ASSETS_ROOT`` pointing to the parent directory of RoboDojo's ``Assets/``, and launch training from the repository root:
+3. Activate one of the OpenPI environments, export ``ROBODOJO_ASSETS_ROOT`` pointing to the parent directory of RoboDojo's ``Assets/``, and launch training from the repository root:
 
    .. code-block:: bash
 
+      source .venv-libero/bin/activate
       export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
       bash examples/embodiment/run_embodiment.sh libero_robodojo_robolab_ppo_openpi_pi05
 

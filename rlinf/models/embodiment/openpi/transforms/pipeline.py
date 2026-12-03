@@ -59,7 +59,11 @@ def apply_openpi_model_overrides(
         if key not in valid_fields:
             continue
         if key == "max_token_len":
-            pi05 = bool(getattr(upstream_model_config, "pi05", False))
+            pi05 = bool(
+                model_overrides.get(
+                    "pi05", getattr(upstream_model_config, "pi05", False)
+                )
+            )
             template_default = 200 if pi05 else 48
             upstream_len = getattr(upstream_model_config, "max_token_len", None)
             if (
@@ -140,7 +144,6 @@ def build_openpi_transforms(
     data_kwargs: dict[str, Any] | None = None,
     model_overrides: dict[str, Any] | None = None,
     *,
-    model_config: Any | None = None,
     use_model_path_assets: bool = True,
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
@@ -155,10 +158,8 @@ def build_openpi_transforms(
     ``{assets_dir}/{asset_id}/norm_stats.json`` from the TrainConfig (after
     ``model_path`` is applied) and missing files skip normalization.
 
-    ``model_config`` replaces the TrainConfig's model config so several env
-    data pipelines tokenize for one shared network. ``use_model_path_assets``
-    is false for those extra pipelines, so they do not inherit the shared
-    checkpoint's norm stats.
+    Set ``use_model_path_assets=False`` for extra per-env pipelines so they do
+    not inherit the shared checkpoint's norm stats.
     """
     import openpi.transforms as transforms
 
@@ -170,8 +171,6 @@ def build_openpi_transforms(
     train_config = get_openpi_config(
         config_name, model_path=resolved_model_path, data_kwargs=data_kwargs
     )
-    if model_config is not None:
-        train_config = dataclasses.replace(train_config, model=model_config)
     upstream_model_config = apply_openpi_model_overrides(
         train_config.model, model_overrides
     )

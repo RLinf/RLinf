@@ -562,7 +562,7 @@ class Worker(metaclass=WorkerMeta):
 
     @classmethod
     def python_interpreter_for_rank(
-        cls, rank: int, world_size: int, *args, **kwargs
+        cls, rank: int, world_size: int, /, *args, **kwargs
     ) -> str | None:
         """Return the interpreter for one worker, or ``None`` for the node's.
 

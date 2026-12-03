@@ -194,7 +194,7 @@ OpenPI 三仿真器 PPO
 - **硬件**：4 张 GPU（GPU 0–2 分别运行 LIBERO、RoboDojo 和 RoboLab 的 env worker，GPU 3 运行 actor 与 rollout）。
 - **资产与权重**：RoboDojo 场景资产（见 :doc:`../examples/embodied/robodojo`）、一份共享的 OpenPI π₀.₅ checkpoint（例如 :doc:`../examples/embodied/pi0` 中的 ``RLinf/RLinf-Pi05-LIBERO-SFT``），以及各仿真器对应的 ``norm_stats.json``\ （LIBERO 来自 ``RLinf-Pi05-LIBERO-SFT``，RoboDojo 来自 :doc:`../examples/embodied/robodojo` 转换后的 checkpoint，RoboLab 来自 :doc:`../examples/embodied/robolab` 的 ``RLinf/RLinf-Pi05-RoboLab-droid-jointpos``）。
 
-1. 将三个仿真器安装到独立虚拟环境（各仿真器的额外前置条件见 :doc:`../examples/embodied/robodojo` 与 :doc:`../examples/embodied/robolab`）：
+1. 将三个仿真器安装到独立虚拟环境（各仿真器的额外前置条件见 :doc:`../examples/embodied/robodojo` 与 :doc:`../evaluations/guides/robolab`）：
 
    .. code-block:: bash
 
@@ -208,10 +208,11 @@ OpenPI 三仿真器 PPO
    - ``actor.model.model_path``：指向共享的 OpenPI π₀.₅ checkpoint 目录（``rollout.model.model_path`` 自动复用该值）。
    - ``actor.model.envs.<name>.norm_stats_path``：为各仿真器指定归一化统计文件。正式训练前，将 RoboDojo 和 RoboLab 指向各自对应的 ``norm_stats.json``，保证状态与动作尺度一致。
 
-3. 激活任意一个 OpenPI 虚拟环境（例如 ``source .venv-libero/bin/activate``），导出指向 RoboDojo ``Assets/`` 父目录的 ``ROBODOJO_ASSETS_ROOT``，在仓库根目录启动训练：
+3. 激活任意一个 OpenPI 虚拟环境，导出指向 RoboDojo ``Assets/`` 父目录的 ``ROBODOJO_ASSETS_ROOT``，在仓库根目录启动训练：
 
    .. code-block:: bash
 
+      source .venv-libero/bin/activate
       export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
       bash examples/embodiment/run_embodiment.sh libero_robodojo_robolab_ppo_openpi_pi05
 

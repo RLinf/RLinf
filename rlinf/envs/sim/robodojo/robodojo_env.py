@@ -624,12 +624,22 @@ class RoboDojoEnv(gym.Env):
                 if self.auto_reset and newly_done.any():
                     if terminal_obs is None:
                         terminal_obs = {
-                            k: (v.clone() if isinstance(v, torch.Tensor) else list(v))
+                            k: (
+                                None
+                                if v is None
+                                else (
+                                    v.clone()
+                                    if isinstance(v, torch.Tensor)
+                                    else list(v)
+                                )
+                            )
                             for k, v in obs.items()
                         }
                     else:
                         done_ids = newly_done.nonzero(as_tuple=True)[0].tolist()
                         for k, v in obs.items():
+                            if v is None:
+                                continue
                             if isinstance(v, torch.Tensor):
                                 terminal_obs[k][newly_done] = v[newly_done]
                             else:

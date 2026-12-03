@@ -1392,6 +1392,52 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     assert infos_ign[-1]["episode"]["return"].tolist() == [1.0, 0.0]
     assert infos_ign[-1]["episode"]["success_at_end"].tolist() == [True, False]
 
+    # save_video=True with auto_reset=True and wrist_images=None preserves None in terminal_obs.
+    from types import MethodType
+
+    wristless_env = object.__new__(RoboDojoEnv)
+    wristless_env.num_envs = 2
+    wristless_env.auto_reset = True
+    wristless_env.ignore_terminations = False
+    wristless_env.use_custom_reward = True
+    wristless_env.use_rel_reward = False
+    wristless_env.record_metrics = True
+    wristless_env._action_perm = None
+    wristless_env._state_perm = None
+    wristless_env.center_crop = False
+    wristless_env.cfg = OmegaConf.create(
+        {
+            "reward_coef": 1.0,
+            "max_episode_steps": 3,
+            "video_cfg": {"save_video": True},
+            "is_eval": False,
+        }
+    )
+    wristless_env._elapsed_steps = torch.zeros(2, dtype=torch.long)
+    wristless_env.prev_step_reward = torch.zeros(2)
+    wristless_env._done = torch.zeros(2, dtype=torch.bool)
+    wristless_env._init_metrics()
+    calls["n"] = 0
+    wristless_env._process = FakeProcess()
+    captured: dict[str, Any] = {}
+
+    def _capture_auto_reset(self, dones, final_obs, final_info):
+        captured["final_obs"] = final_obs
+        return final_obs, {
+            "final_observation": final_obs,
+            "final_info": final_info,
+            "_final_observation": dones,
+            "_final_info": dones,
+        }
+
+    wristless_env._auto_reset = MethodType(_capture_auto_reset, wristless_env)
+    obs_wl, _, _, _, infos_wl = wristless_env.chunk_step(
+        np.zeros((2, 5, 14), dtype=np.float32)
+    )
+    assert len(obs_wl) == len(infos_wl) == 3
+    assert captured["final_obs"]["wrist_images"] is None
+    assert infos_wl[-1]["final_observation"]["wrist_images"] is None
+
 
 def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatch):
     from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv

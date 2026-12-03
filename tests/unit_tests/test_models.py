@@ -1734,18 +1734,36 @@ def test_openpi_env_io_dispatches_per_env_pipelines_by_env_name(monkeypatch):
 
 
 def test_openpi_shared_network_slices_each_env_action():
-    pi0_config = pytest.importorskip("openpi.models.pi0_config")
     transforms = pytest.importorskip("openpi.transforms")
+    from rlinf.models.embodiment.openpi import _shared_openpi_model_overrides
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
         build_openpi_transforms,
     )
 
-    shared = pi0_config.Pi0Config(
+    shared_cfg = Pi0Config(
         pi05=True,
         action_dim=32,
         action_horizon=10,
         discrete_state_input=True,
     )
+    fake_model = SimpleNamespace(
+        pi05=True,
+        action_dim=shared_cfg.action_dim,
+        action_horizon=shared_cfg.action_horizon,
+        _config=shared_cfg,
+    )
+    # Omitting openpi.discrete_state_input leaves each TrainConfig's default intact.
+    default_overrides = _shared_openpi_model_overrides(
+        fake_model, OmegaConf.create({"openpi": {}})
+    )
+    assert "discrete_state_input" not in default_overrides
+
+    shared_overrides = _shared_openpi_model_overrides(
+        fake_model, OmegaConf.create({"openpi": {"discrete_state_input": True}})
+    )
+    assert shared_overrides["discrete_state_input"] is True
+
     envs = (
         ("libero", "pi05_libero", 8, 7, None),
         ("robodojo", "pi05_aloha_robotwin", 14, 14, {"adapt_to_pi": False}),
@@ -1757,7 +1775,7 @@ def test_openpi_shared_network_slices_each_env_action():
             "",
             config_name,
             data_kwargs=data_kwargs,
-            model_config=shared,
+            model_overrides=shared_overrides,
             use_model_path_assets=False,
         )
         state = np.zeros(state_dim, dtype=np.float32)
@@ -1777,11 +1795,11 @@ def test_openpi_shared_network_slices_each_env_action():
         assert "tokenized_prompt" in encoded
         decoded = transforms.compose(outputs)(
             {
-                "actions": np.zeros((shared.action_horizon, shared.action_dim)),
+                "actions": np.zeros((shared_cfg.action_horizon, shared_cfg.action_dim)),
                 "state": state,
             }
         )
-        assert decoded["actions"].shape == (shared.action_horizon, action_dim)
+        assert decoded["actions"].shape == (shared_cfg.action_horizon, action_dim)
 
 
 def _make_model(*, prefix_seq_len: int = 5) -> RLTTokenTransformer:
