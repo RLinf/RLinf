@@ -50,6 +50,7 @@ from rlinf.utils.distributed import (
     balance_rollout_groups,
     compute_rollout_metrics_dynamic,
 )
+from rlinf.utils.metric_utils import compute_rollout_staleness_metrics
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
 )
@@ -65,11 +66,65 @@ from rlinf.workers.actor.fsdp_actor_worker import (
 
 
 class MAFSDPActor(FSDPActor):
-    """FSDP actor for Search-R1 multi-agent dynamic rollouts.
+    """FSDP actor for collocated or disaggregated Search-R1 rollouts."""
 
-    The actor requires collocated placement because dynamic rollout batches are
-    consumed and trained within the same actor group.
-    """
+    @staticmethod
+    def validate_placement(
+        cfg: DictConfig,
+        placement: ModelParallelComponentPlacement,
+    ) -> None:
+        """Validate deployment requirements before launching workers."""
+        if not (placement.is_collocated or placement.is_disaggregated):
+            raise ValueError(
+                "MAFSDPActor requires collocated or disaggregated placement"
+            )
+        batch_size = cfg.data.rollout_batch_size
+        if (
+            batch_size < placement.actor_world_size
+            or batch_size % placement.actor_world_size
+        ):
+            raise ValueError(
+                f"rollout_batch_size ({batch_size}) must be a positive multiple "
+                f"of actor DP world size ({placement.actor_world_size})"
+            )
+        if placement.is_disaggregated:
+            if placement.has_dedicated_actor_inference:
+                raise ValueError(
+                    "Disaggregated MAFSDPActor computes logprobs on the actor; "
+                    "remove inference from cluster.component_placement"
+                )
+            if cfg.actor.fsdp_config.strategy != "fsdp2":
+                raise ValueError("Disaggregated MAFSDPActor requires FSDP2")
+            if not cfg.algorithm.recompute_logprobs and not cfg.rollout.get(
+                "return_logprobs", False
+            ):
+                raise ValueError(
+                    "Disaggregated MAFSDPActor requires rollout.return_logprobs=True "
+                    "when algorithm.recompute_logprobs=False"
+                )
+        if cfg.runner.get("async_mode", False):
+            if not placement.is_disaggregated:
+                raise ValueError(
+                    "Asynchronous MAFSDPActor requires disaggregated placement"
+                )
+            if cfg.algorithm.recompute_logprobs:
+                raise ValueError(
+                    "Asynchronous MAFSDPActor requires algorithm.recompute_logprobs=False"
+                )
+            if (
+                cfg.rollout.rollout_backend != "sglang"
+                or cfg.rollout.sglang.get("backend_type", "engine") != "server"
+            ):
+                raise ValueError(
+                    "Asynchronous MAFSDPActor requires the SGLang server backend"
+                )
+        if (
+            cfg.algorithm.get("kl_beta", 0) > 0
+            or cfg.algorithm.get("reinpp_kl_beta", 0) > 0
+        ) and not cfg.actor.get("combine_reference_model", True):
+            raise ValueError(
+                "MAFSDPActor KL requires actor.combine_reference_model=True"
+            )
 
     def __init__(
         self,
@@ -77,15 +132,13 @@ class MAFSDPActor(FSDPActor):
         placement: ModelParallelComponentPlacement,
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
+        self.validate_placement(cfg, placement)
         super().__init__(cfg, placement, cfg_fsdp)
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
         )
         self.placement = placement
-        assert self.placement.is_collocated, (
-            "Only collocated placement is supported for multi-agent actor"
-        )
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             raise ValueError(
                 "importance_sampling_fix is not supported for dynamic rollout batch"
@@ -235,7 +288,8 @@ class MAFSDPActor(FSDPActor):
         self,
         batch: DynamicActorBatch,
         compute_ref_logprobs: bool,
-    ) -> tuple[TokenRows, Optional[TokenRows]]:
+        recompute_logprobs: bool = True,
+    ) -> tuple[Optional[TokenRows], Optional[TokenRows]]:
         """Return detached CPU probability rows in the input sequence order."""
         count = len(batch["input_ids"])
         # A DP peer can need more forward calls than this rank has real rows.
@@ -263,7 +317,7 @@ class MAFSDPActor(FSDPActor):
                 rows = [rows[i] for i in get_reverse_idx(sum(dbs_indices, []))]
             return rows[:count]
 
-        recomputed_logprobs = forward_rows()
+        recomputed_logprobs = forward_rows() if recompute_logprobs else None
         ref_logprobs = None
         if compute_ref_logprobs:
             with cpu_weight_swap(self, self.ref_policy_state_dict, is_fsdp=True):
@@ -277,7 +331,9 @@ class MAFSDPActor(FSDPActor):
         compute_ref_logprobs: bool,
     ):
         """Compute real-length probabilities and retain the balanced group order."""
-        assert not self.is_pipeline, "MAFSDPActor supports collocated inference."
+        assert not self.is_pipeline, (
+            "MAFSDPActor requires actor-side inference without a pipeline."
+        )
         batch, results = self.get_step_batch(input_channel)
         self._load_weight_and_optimizer()
         self.model.eval()
@@ -291,6 +347,17 @@ class MAFSDPActor(FSDPActor):
                 result.ref_logprobs = reference[offset:end]
             output_channel.put(result)
             offset = end
+
+    def get_old_logprobs(
+        self, batch: DynamicActorBatch | dict[str, torch.Tensor]
+    ) -> TokenRows | torch.Tensor:
+        """Select behavior probabilities when actor recomputation is disabled."""
+        if not self.cfg.algorithm.get("recompute_logprobs", True):
+            if batch.get("rollout_logprobs") is None:
+                raise ValueError("Behavior-policy training requires rollout_logprobs")
+            return batch["rollout_logprobs"]
+        old_logprobs = batch.get("recomputed_logprobs")
+        return old_logprobs if old_logprobs is not None else batch["rollout_logprobs"]
 
     def get_response_loss_mask(
         self, m_batch: DynamicActorBatch | dict[str, torch.Tensor]
@@ -339,15 +406,20 @@ class MAFSDPActor(FSDPActor):
             self.torch_platform.current_device(),
         )
         # batch for backward
-        old_logprobs = m_batch.get("recomputed_logprobs")
-        if old_logprobs is None:
-            old_logprobs = m_batch["rollout_logprobs"]
-        advantages = m_batch["advantages"] * m_batch["loss_scales"]
+        old_logprobs = self.get_old_logprobs(m_batch)
+        loss_mask = self.get_response_loss_mask(m_batch)
+        loss_scales = m_batch["loss_scales"]
+        if "group_level" in self.cfg.algorithm.get("loss_scales", []):
+            if self.cfg.algorithm.loss_agg_func == "token-mean":
+                token_counts = loss_mask.sum(dim=-1, keepdim=True)
+                reduction_scale = token_counts.sum() / token_counts.clamp_min(1)
+            else:
+                reduction_scale = loss_mask.any(dim=-1).sum()
+            loss_scales = loss_scales * reduction_scale * self.gradient_accumulation
+        advantages = m_batch["advantages"] * loss_scales
         ref_logprobs = None
         if "ref_logprobs" in m_batch:
             ref_logprobs = m_batch["ref_logprobs"]
-
-        loss_mask = self.get_response_loss_mask(m_batch)
 
         clip_ratio = self.cfg.algorithm.ratio_clip_eps
         clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
@@ -369,19 +441,20 @@ class MAFSDPActor(FSDPActor):
             loss_mask=loss_mask,
             clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
             clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
+            # Padding can precede valid rows and must retain a backward graph.
+            fast_path_zero_loss_mask=False,
         )
 
         entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = self.loss_agg_func(entropy * loss_scales, mask=loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
         kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
-            kl_loss = self.loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
+            kl_loss = self.loss_agg_func(kld * loss_scales, loss_mask)
             loss = loss + kl_loss * self.kl_beta
 
         # add to log
@@ -436,19 +509,43 @@ class MAFSDPActor(FSDPActor):
         return rollout_metrics
 
     def run_training(
-        self, input_channel: Channel, do_offload=False
+        self,
+        input_channel: Channel,
+        do_offload: bool = False,
+        version: Optional[int] = None,
+        payload_channels: Optional[list[Channel]] = None,
     ) -> tuple[dict, list]:
         assert not do_offload, (
             "do_offload argument of run_inference/run_training is not supported in FSDP for now"
         )
         assert not self.is_pipeline, (
-            "MAFSDPActor currently only supports collocated training"
+            "MAFSDPActor requires full-batch training without a pipeline"
         )
 
-        global_batch, _ = self.get_step_batch(input_channel)
-        assert (
-            "recomputed_logprobs" in global_batch or "rollout_logprobs" in global_batch
-        )
+        if payload_channels:
+            raise ValueError(
+                "MAFSDPActor requires inline rollout results; disable session_server"
+            )
+        if self.cfg.get("runner", {}).get("async_mode", False) and version is None:
+            raise ValueError(
+                "Asynchronous MAFSDPActor training requires a weight version"
+            )
+        if version is not None and self.cfg.algorithm.get("recompute_logprobs", True):
+            raise ValueError(
+                "Versioned MAFSDPActor training requires behavior logprobs"
+            )
+
+        global_batch, rollout_results = self.get_step_batch(input_channel)
+        self.get_old_logprobs(global_batch)
+        if (
+            self.kl_beta > 0 or self.reinpp_kl_beta > 0
+        ) and "ref_logprobs" not in global_batch:
+            self._load_weight_and_optimizer()
+            self.model.eval()
+            with torch.no_grad(), self.worker_timer():
+                _, global_batch["ref_logprobs"] = self.inference_step(
+                    global_batch, compute_ref_logprobs=True, recompute_logprobs=False
+                )
 
         global_batch = self.compute_advantages_and_returns(global_batch)
         global_batch["loss_scales"] = [
@@ -461,9 +558,21 @@ class MAFSDPActor(FSDPActor):
             )
 
         rollout_metrics = self._compute_rollout_metrics(global_batch)
+        staleness_metrics = compute_rollout_staleness_metrics(
+            rollout_results, version, self.get_rollout_metrics_group(global_batch)
+        )
+        if version is not None and staleness_metrics is None:
+            raise ValueError(
+                "Versioned MAFSDPActor training requires versions on every group"
+            )
+        if staleness_metrics is not None:
+            rollout_metrics = rollout_metrics or {}
+            rollout_metrics.update(staleness_metrics)
 
         scale_context = {
             "folding_scale": [],
+            "group_scale_in_loss": True,
+            "loss_agg_func": self.cfg.algorithm.loss_agg_func,
             "enable_scale_of_group": False,
             "actor_global_batch_size": (
                 self.cfg.data.rollout_batch_size
@@ -508,12 +617,17 @@ class MAFSDPActor(FSDPActor):
         training_metrics_list = []
         with self.worker_timer():
             for mini_batch in mini_batches:
-                if not mini_batch["input_ids"]:
+                valid_tokens = torch.tensor(
+                    sum(mask.sum().item() for mask in mini_batch["response_mask"]),
+                    device=self.torch_platform.current_device(),
+                )
+                torch.distributed.all_reduce(valid_tokens)
+                if valid_tokens.item() == 0:
                     continue
                 mean_metric_dict = self.training_step(batch=mini_batch)
                 training_metrics_list.append(mean_metric_dict)
 
-            if not self.lr_sched_sync_with_optim:
+            if training_metrics_list and not self.lr_sched_sync_with_optim:
                 self.lr_scheduler.step()
 
         return rollout_metrics, training_metrics_list
@@ -530,9 +644,7 @@ class MAFSDPActor(FSDPActor):
         with self.worker_timer():
             if batch.get("advantages", None) is None:
                 mask = batch["response_mask"]
-                logprob = batch.get("recomputed_logprobs")
-                if logprob is None:
-                    logprob = batch.get("rollout_logprobs")
+                logprob = self.get_old_logprobs(batch)
 
                 advantages, _ = calculate_adv_and_returns(
                     task_type=self.task_type,
