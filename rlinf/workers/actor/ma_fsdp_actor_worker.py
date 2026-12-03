@@ -25,6 +25,7 @@ from rlinf.algorithms.registry import (
     get_loss_scales,
     policy_loss,
 )
+from rlinf.algorithms.score_centering import build_score_centering_kwargs
 from rlinf.algorithms.utils import (
     kl_penalty,
 )
@@ -37,6 +38,7 @@ from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     GroupDelivery,
 )
+from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 from rlinf.hybrid_engines.fsdp.utils import (
     activation_cpu_offload_context,
     pack_fsdp_input,
@@ -118,7 +120,7 @@ class MAFSDPActor(FSDPActor):
 
         pear_cfg = self.cfg.algorithm.get("pear", None) or {}
         is_pear = self.cfg.algorithm.loss_type == "pear_reinforce"
-        self._pear_score_centering = bool(pear_cfg.get("score_centering", False))
+        self._score_centering = bool(pear_cfg.get("score_centering", False))
         self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_pear))
         self._global_token_mean = bool(pear_cfg.get("global_token_mean", is_pear))
         self._current_global_valid_tokens: Optional[float] = None
@@ -139,6 +141,10 @@ class MAFSDPActor(FSDPActor):
             if pinned_pool_gb is not None
             else None
         )
+
+    def _use_streaming_pipeline(self) -> bool:
+        """MAFSDPActor pulls balanced dynamic groups per step, not streaming micro-batches."""
+        return False
 
     def _activation_offload_context(self):
         return activation_cpu_offload_context(
@@ -168,26 +174,18 @@ class MAFSDPActor(FSDPActor):
     def _assemble_delivery(self, delivery: GroupDelivery) -> DynamicRolloutResult:
         """Fetch and assemble one delivered group's payload from disk or its channel."""
         payload = fetch_group_payload(delivery.payload_ref, self._payload_channels)
-        session_cfg = self.cfg.get("session_server", None)
-        merge_turns = bool(
-            session_cfg.get("merge_continuous_turns", False)
-            if session_cfg is not None
-            else False
-        )
         has_multimodal = any(
             part.delta_text is not None for part in payload.parts if not part.last
         )
         processor = self._processor_or_load() if has_multimodal else None
-        response_budget = OmegaConf.select(
-            self.cfg, "rollout.sglang.response_budget", default=None
-        )
         pixel_dtype = OmegaConf.select(self.cfg, "data.pixel_dtype", default=None)
+        # Replay assembly always runs with an unbounded token budget so turns
+        # already generated and kept are never dropped on the read side.
         result = assemble_group_payload(
             payload,
             not self.cfg.algorithm.recompute_logprobs,
-            merge_continuous_turns=merge_turns,
             processor=processor,
-            response_budget=response_budget,
+            response_budget=None,
             pixel_dtype=pixel_dtype,
         )
         result.group_id = delivery.group_id
@@ -387,7 +385,6 @@ class MAFSDPActor(FSDPActor):
         compute_ref_logprobs: bool,
     ):
         """Compute real-length probabilities and retain the balanced group order."""
-        assert not self.is_pipeline, "MAFSDPActor supports collocated inference."
         batch, results = self.get_step_batch(input_channel)
         self._load_weight_and_optimizer()
         self.model.eval()
@@ -408,126 +405,6 @@ class MAFSDPActor(FSDPActor):
         """Return the full response mask used by dynamic multi-agent rollouts."""
         return m_batch["response_mask"]
 
-    def _forward_chunked_fp32_head(
-        self,
-        m_batch: DynamicActorBatch,
-    ) -> tuple[TokenRows, TokenRows, Optional[list[torch.Tensor]]]:
-        """Run unpadded backbone forward + chunked FP32 LM head on assistant tokens.
-
-        Avoids materializing full ``[seq_len, vocab_size]`` logits on long
-        multimodal episodes (160k-256k tokens).
-        """
-        from rlinf.hybrid_engines.fsdp.fp32_head import (
-            response_logprobs_and_heads_from_hidden,
-            response_logprobs_from_hidden,
-        )
-
-        device = self.torch_platform.current_device()
-        backbone = self.model.model
-        lm_head = self.model.get_output_embeddings()
-        temperature = float(self.cfg.algorithm.sampling_params.temperature)
-
-        mm_list = m_batch.get("multi_modal_inputs")
-        topk_ids_list = (
-            m_batch.get("rollout_topk_ids") if self._pear_score_centering else None
-        )
-
-        logprobs_rows: TokenRows = []
-        entropy_rows: TokenRows = []
-        train_head_rows: Optional[list[torch.Tensor]] = (
-            [] if topk_ids_list is not None else None
-        )
-
-        for idx, (row, mask_row) in enumerate(
-            zip(m_batch["input_ids"], m_batch["response_mask"])
-        ):
-            sample_ids = row.to(device).unsqueeze(0)
-            sample_mask = mask_row.to(device=device, dtype=torch.bool)
-            sample_attn = torch.ones_like(sample_ids, dtype=torch.long)
-            resp_pos = sample_mask.nonzero(as_tuple=False).flatten()
-            model_inputs: dict[str, Any] = {
-                "input_ids": sample_ids,
-                "attention_mask": sample_attn,
-                "use_cache": False,
-                "return_dict": False,
-                "logits_to_keep": slice(0, 0),
-            }
-            if mm_list is not None and mm_list[idx] is not None:
-                for key, val in mm_list[idx].items():
-                    tensor = val.to(device)
-                    if key == "mm_token_type_ids" and tensor.ndim == 1:
-                        tensor = tensor.unsqueeze(0)
-                    model_inputs[key] = tensor
-
-            captured_hidden: list[torch.Tensor] = []
-
-            def _capture_backbone(_module, _args, output):
-                captured_hidden.append(output[0])
-
-            def _chunked_head_hook(_module, _args, _output):
-                hidden = captured_hidden.pop()
-                lm_weight = lm_head.weight
-                if resp_pos.numel() == 0:
-                    sel_lp = hidden.new_zeros((1, 0), dtype=torch.float32)
-                    sel_ent = hidden.new_zeros((1, 0), dtype=torch.float32)
-                    if train_head_rows is not None:
-                        k = int(topk_ids_list[idx].shape[-1])
-                        return (
-                            sel_lp,
-                            sel_ent,
-                            hidden.new_zeros((1, 0, k), dtype=torch.float32),
-                        )
-                    return (sel_lp, sel_ent)
-                if train_head_rows is not None:
-                    head_ids = topk_ids_list[idx].to(device=device, dtype=torch.long)
-                    return response_logprobs_and_heads_from_hidden(
-                        hidden,
-                        lm_weight,
-                        sample_ids,
-                        resp_pos.unsqueeze(0),
-                        head_ids.unsqueeze(0),
-                        temperature=temperature,
-                    )
-                return response_logprobs_from_hidden(
-                    hidden,
-                    lm_weight,
-                    sample_ids,
-                    resp_pos.unsqueeze(0),
-                    temperature=temperature,
-                )
-
-            # Call the root module so FSDP2 unshards root-level parameters
-            # (final norm and lm_head) and attaches pre-/post-backward hooks
-            # to the returned chunked logprob tensors, while logits_to_keep=
-            # slice(0, 0) keeps the full [seq_len, vocab] logits unallocated.
-            backbone_hook = backbone.register_forward_hook(_capture_backbone)
-            head_hook = lm_head.register_forward_hook(_chunked_head_hook)
-            try:
-                with self.amp_context, self._activation_offload_context():
-                    head_out = self.model(**model_inputs)[0]
-            finally:
-                backbone_hook.remove()
-                head_hook.remove()
-
-            if train_head_rows is not None:
-                sel_lp, sel_ent, sel_head = head_out
-            else:
-                sel_lp, sel_ent = head_out
-                sel_head = None
-
-            seq_lp = sel_lp.new_zeros(row.shape[0], dtype=torch.float32)
-            seq_ent = sel_ent.new_zeros(row.shape[0], dtype=torch.float32)
-            if resp_pos.numel() > 0:
-                seq_lp[resp_pos] = sel_lp[0]
-                seq_ent[resp_pos] = sel_ent[0]
-            if train_head_rows is not None and sel_head is not None:
-                train_head_rows.append(sel_head[0])
-
-            logprobs_rows.append(seq_lp)
-            entropy_rows.append(seq_ent)
-
-        return logprobs_rows, entropy_rows, train_head_rows
-
     def forward_backward_batch(
         self,
         idx: int,
@@ -546,7 +423,7 @@ class MAFSDPActor(FSDPActor):
             and hasattr(self.model, "get_output_embeddings")
             and self.model.get_output_embeddings() is not None
         )
-        if self._pear_score_centering and not can_use_fp32_head:
+        if self._score_centering and not can_use_fp32_head:
             raise RuntimeError(
                 "algorithm.pear.score_centering=True requires the chunked FP32 "
                 "LM head path (actor.use_fp32_head=True on a model exposing "
@@ -554,8 +431,14 @@ class MAFSDPActor(FSDPActor):
             )
         train_head_rows: Optional[list[torch.Tensor]] = None
         if can_use_fp32_head:
-            logprobs, entropy, train_head_rows = self._forward_chunked_fp32_head(
-                m_batch
+            logprobs, entropy, train_head_rows = forward_chunked_fp32_head(
+                self.model,
+                m_batch,
+                device=device,
+                temperature=float(self.cfg.algorithm.sampling_params.temperature),
+                amp_context=self.amp_context,
+                activation_offload_context_fn=self._activation_offload_context,
+                collect_heads=self._score_centering,
             )
             width = max(len(row) for row in logprobs)
         else:
@@ -607,52 +490,20 @@ class MAFSDPActor(FSDPActor):
         clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
 
         extra_loss_kwargs: dict[str, Any] = {}
-        if self._pear_score_centering:
-            if train_head_rows is None or raw_topk_logprobs is None:
-                raise RuntimeError(
-                    "algorithm.pear.score_centering=True requires "
-                    "rollout_topk_ids and rollout_topk_logprobs on every "
-                    "training micro-batch; got "
-                    f"train_head_rows={'present' if train_head_rows is not None else 'None'}, "
-                    f"rollout_topk_logprobs={'present' if raw_topk_logprobs is not None else 'None'}."
+        if self._score_centering:
+            extra_loss_kwargs.update(
+                build_score_centering_kwargs(
+                    logprobs,
+                    loss_mask,
+                    train_head_rows,
+                    raw_topk_logprobs,
+                    device=device,
                 )
-            from rlinf.algorithms.pear_score_centering import (
-                score_centering_correction,
             )
-
-            sc_corr = logprobs.new_zeros(logprobs.shape, dtype=torch.float32)
-            sc_sampler_mass = logprobs.new_zeros(logprobs.shape, dtype=torch.float32)
-            sc_train_mass = logprobs.new_zeros(logprobs.shape, dtype=torch.float32)
-            for row_idx, (train_head, sampler_head) in enumerate(
-                zip(train_head_rows, raw_topk_logprobs)
-            ):
-                resp_pos = loss_mask[row_idx].nonzero(as_tuple=False).flatten()
-                if resp_pos.numel() == 0:
-                    continue
-                if (
-                    train_head.shape[0] != resp_pos.numel()
-                    or sampler_head.shape[0] != resp_pos.numel()
-                ):
-                    raise ValueError(
-                        f"Score centering top-K head length mismatch on row {row_idx}: "
-                        f"train_head={train_head.shape[0]}, "
-                        f"sampler_head={sampler_head.shape[0]}, "
-                        f"expected response tokens={resp_pos.numel()}."
-                    )
-                corr, s_mass, t_mass = score_centering_correction(
-                    train_head,
-                    sampler_head.to(device=device, dtype=torch.float32),
-                )
-                sc_corr[row_idx, resp_pos] = corr
-                sc_sampler_mass[row_idx, resp_pos] = s_mass
-                sc_train_mass[row_idx, resp_pos] = t_mass
-            extra_loss_kwargs["sc_correction"] = sc_corr
-            extra_loss_kwargs["sc_sampler_head_mass"] = sc_sampler_mass
-            extra_loss_kwargs["sc_train_head_mass"] = sc_train_mass
         if self._current_global_valid_tokens is not None:
             extra_loss_kwargs["global_valid_tokens"] = self._current_global_valid_tokens
 
-        loss, mbs_metrics_data = policy_loss(
+        pg_loss, mbs_metrics_data = policy_loss(
             task_type=self.task_type,
             loss_type=self.cfg.algorithm.loss_type,
             loss_agg_func=self.loss_agg_func,
@@ -669,36 +520,49 @@ class MAFSDPActor(FSDPActor):
             **extra_loss_kwargs,
         )
 
+        aux_loss = torch.tensor(0.0, device=device)
         entropy_loss = torch.tensor(0.0, device=device)
         if self.calculate_entropy:
             entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
             if self.calculate_entropy_loss:
-                loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
+                aux_loss = aux_loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
         kl_loss = torch.tensor(0.0, device=device)
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
             kl_loss = self.loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
-            loss = loss + kl_loss * self.kl_beta
+            aux_loss = aux_loss + kl_loss * self.kl_beta
 
-        # add to log
-        # scale loss for gradient accumulation and backprop
-        final_loss_metric = loss.detach()
+        # Scale loss for gradient accumulation and backprop.
         if self._current_global_valid_tokens is not None:
-            # Loss is already normalized by global valid tokens across all
-            # micro-batches and DP ranks; multiply by DP world size to offset
-            # FSDP's mean gradient all-reduce.
+            # pg_loss is already normalized by global valid tokens across all
+            # micro-batches and DP ranks, so only pg_loss multiplies by dp_world
+            # (offsetting FSDP's DP mean all-reduce) while per-microbatch aux
+            # terms (entropy / KL) divide by gradient_accumulation as usual.
             dp_world = (
                 torch.distributed.get_world_size(group=getattr(self, "_dp_group", None))
                 if torch.distributed.is_initialized()
                 else 1
             )
-            loss = loss * float(dp_world)
+            backward_loss = (
+                pg_loss * float(dp_world) + aux_loss / self.gradient_accumulation
+            )
+            # Scale logged policy/final loss by dp_world * gradient_accumulation
+            # so averaging across micro-batches and DP ranks recovers the exact
+            # global token-mean loss.
+            metric_scale = float(dp_world * self.gradient_accumulation)
+            if "actor/policy_loss" in mbs_metrics_data:
+                mbs_metrics_data["actor/policy_loss"] = (
+                    mbs_metrics_data["actor/policy_loss"] * metric_scale
+                )
+            final_loss_metric = pg_loss.detach() * metric_scale + aux_loss.detach()
         else:
-            loss = loss / self.gradient_accumulation
+            total_loss = pg_loss + aux_loss
+            final_loss_metric = total_loss.detach()
+            backward_loss = total_loss / self.gradient_accumulation
 
         with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
+            self.grad_scaler.scale(backward_loss).backward()
 
         mbs_metrics_data.update(
             {

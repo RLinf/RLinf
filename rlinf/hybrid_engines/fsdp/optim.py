@@ -21,6 +21,8 @@ import torch
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.optim import Optimizer
 
+from rlinf.scheduler import Worker
+
 
 class FP32MasterAdamW(Optimizer):
     """AdamW with FP32 state and master weights for low-precision parameters.
@@ -262,9 +264,10 @@ class StreamedAdamW:
         self.optimizer = optimizer
         if chunk_bytes is not None and chunk_bytes > 0:
             self.CHUNK_BYTES = int(chunk_bytes)
-        self._cuda_available = torch.cuda.is_available()
-        self.h2d = torch.cuda.Stream() if self._cuda_available else None
-        self.d2h = torch.cuda.Stream() if self._cuda_available else None
+        platform = Worker.torch_platform
+        self._accel_available = bool(platform.is_available())
+        self.h2d = platform.Stream() if self._accel_available else None
+        self.d2h = platform.Stream() if self._accel_available else None
         for group in optimizer.param_groups:
             if group.get("fused") or group.get("foreach") is False:
                 raise ValueError(
@@ -376,7 +379,7 @@ class StreamedAdamW:
             local = local.detach().to(device="cpu", dtype=torch.float32)
         else:
             local = local.detach()
-        if torch.cuda.is_available() and not local.is_pinned():
+        if Worker.torch_platform.is_available() and not local.is_pinned():
             local = local.pin_memory()
         if isinstance(value, DTensor):
             return DTensor(local, value._spec, requires_grad=False)
@@ -392,10 +395,13 @@ class StreamedAdamW:
             params = [p for p in group["params"] if p.grad is not None]
             if not params:
                 continue
-            if not self._cuda_available or self.local(params[0]).device.type != "cuda":
+            if (
+                not self._accel_available
+                or self.local(params[0]).device.type != Worker.torch_device_type
+            ):
                 self._step_cpu_fallback(group, params)
                 continue
-            self._step_cuda_group(group, params, _multi_tensor_adam)
+            self._step_accel_group(group, params, _multi_tensor_adam)
 
     def _step_cpu_fallback(
         self, group: dict[str, Any], params: list[torch.Tensor]
@@ -446,26 +452,28 @@ class StreamedAdamW:
         for local_p, local_master in masters:
             local_p.copy_(local_master)
 
-    def _step_cuda_group(
+    def _step_accel_group(
         self,
         group: dict[str, Any],
         params: list[torch.Tensor],
         multi_tensor_adam: Callable,
     ) -> None:
+        platform = Worker.torch_platform
+        device = self.local(params[0]).device
         chunks = self.chunks(params)
         offsets = [self.offsets(chunk) for chunk in chunks]
-        compute = torch.cuda.current_stream()
+        compute = platform.current_stream(device)
         capacity = max((total for _, total in offsets), default=0)
         buffers = [
-            torch.empty(capacity, device="cuda", dtype=torch.float32)
+            torch.empty(capacity, device=device, dtype=torch.float32)
             for _ in range(min(self.SLOTS, len(chunks)))
         ]
-        freed: list[torch.cuda.Event | None] = [None] * len(buffers)
+        freed: list[Any] = [None] * len(buffers)
         self.h2d.wait_stream(compute)
 
         def load(i: int):
             slot = i % len(buffers)
-            with torch.cuda.stream(self.h2d):
+            with platform.stream(self.h2d):
                 if freed[slot] is not None:
                     self.h2d.wait_event(freed[slot])
                 staged = []
@@ -487,7 +495,7 @@ class StreamedAdamW:
                         )
                         master.copy_(fp32_master, non_blocking=True)
                     staged.append((m, v, master))
-                loaded = torch.cuda.Event()
+                loaded = platform.Event()
                 loaded.record(self.h2d)
             return staged, loaded
 
@@ -532,9 +540,9 @@ class StreamedAdamW:
             for p, (_, _, master) in zip(chunk, staged, strict=True):
                 if master is not None:
                     self.local(p).copy_(master)
-            updated = torch.cuda.Event()
+            updated = platform.Event()
             updated.record(compute)
-            with torch.cuda.stream(self.d2h):
+            with platform.stream(self.d2h):
                 self.d2h.wait_event(updated)
                 for p, (m, v, master) in zip(chunk, staged, strict=True):
                     state = self.optimizer.state[p]
@@ -544,7 +552,7 @@ class StreamedAdamW:
                         self.local(state["fp32_master_param"]).copy_(
                             master, non_blocking=True
                         )
-                written = torch.cuda.Event()
+                written = platform.Event()
                 written.record(self.d2h)
             freed[i % len(buffers)] = written
 
@@ -585,7 +593,7 @@ class StreamedAdamW:
         from torch.distributed.tensor import DTensor
 
         local = cls.local(param)
-        pin = torch.cuda.is_available()
+        pin = bool(Worker.torch_platform.is_available())
         zeros = torch.zeros(local.shape, dtype=torch.float32, pin_memory=pin)
         return (
             DTensor(zeros, param._spec, requires_grad=False)
@@ -599,7 +607,7 @@ class StreamedAdamW:
 
         local = cls.local(param)
         master = local.detach().to(device="cpu", dtype=torch.float32).clone()
-        if torch.cuda.is_available():
+        if Worker.torch_platform.is_available():
             master = master.pin_memory()
         return (
             DTensor(master, param._spec, requires_grad=False)

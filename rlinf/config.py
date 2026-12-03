@@ -2719,6 +2719,9 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
                 f"rollout_buffer.persist_dir must be a non-empty string or null, "
                 f"found {persist_dir!r}."
             )
+        cfg.rollout_buffer.persist_shared_fs = bool(
+            cfg.rollout_buffer.get("persist_shared_fs", True)
+        )
         if (
             max_actor_accept_staleness is not None
             and rollout_batch_size is not None
@@ -2848,12 +2851,17 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
-        session_cfg.merge_continuous_turns = bool(
-            session_cfg.get("merge_continuous_turns", False)
-        )
-        session_cfg.engine_streaming_session = bool(
-            session_cfg.get("engine_streaming_session", False)
-        )
+        if (
+            "engine_streaming_session" in session_cfg
+            and "engine_session" not in session_cfg
+        ):
+            logging.warning(
+                "session_server.engine_streaming_session is deprecated; "
+                "use session_server.engine_session instead."
+            )
+            session_cfg.engine_session = bool(session_cfg.engine_streaming_session)
+        else:
+            session_cfg.engine_session = bool(session_cfg.get("engine_session", False))
         session_cfg.keep_sessions_on_weight_sync = bool(
             session_cfg.get("keep_sessions_on_weight_sync", False)
         )
@@ -3015,7 +3023,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
         )
-    if not cfg.session_server.engine_streaming_session:
+    if not cfg.session_server.engine_session:
         try:
             import sglang_router  # noqa: F401
         except ImportError:
@@ -3034,37 +3042,44 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"session_server.topk_log_probs must be >= 0, found "
             f"{cfg.session_server.topk_log_probs}."
         )
-    pear_cfg = OmegaConf.select(cfg, "algorithm.pear", default=None) or {}
-    if bool(pear_cfg.get("score_centering", False)):
-        loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
-        if loss_type != "pear_reinforce":
-            raise ValueError(
-                "algorithm.pear.score_centering=True requires "
-                f"algorithm.loss_type='pear_reinforce', found {loss_type!r}."
-            )
-        if cfg.session_server.topk_log_probs <= 0:
-            raise ValueError(
-                "algorithm.pear.score_centering=True requires "
-                "session_server.topk_log_probs > 0, found "
-                f"{cfg.session_server.topk_log_probs}."
-            )
-        sampling_cfg = (
-            OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
-        )
-        top_p = float(sampling_cfg.get("top_p", 1.0))
-        top_k = int(sampling_cfg.get("top_k", -1))
-        if top_p != 1.0 or top_k != -1:
-            raise ValueError(
-                "algorithm.pear.score_centering=True requires full-support "
-                f"sampling (top_p=1.0 and top_k=-1), found top_p={top_p}, "
-                f"top_k={top_k}."
-            )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "
             "router adds a forwarding hop but no routing; it stays "
             "supported so single-node runs need no separate config."
+        )
+    return cfg
+
+
+def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate algorithm score-centering settings."""
+    pear_cfg = OmegaConf.select(cfg, "algorithm.pear", default=None) or {}
+    if not bool(pear_cfg.get("score_centering", False)):
+        return cfg
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    if loss_type != "pear_reinforce":
+        raise ValueError(
+            "algorithm.pear.score_centering=True requires "
+            f"algorithm.loss_type='pear_reinforce', found {loss_type!r}."
+        )
+    if OmegaConf.select(cfg, "session_server.enable", default=False):
+        topk = int(OmegaConf.select(cfg, "session_server.topk_log_probs", default=0))
+        if topk <= 0:
+            raise ValueError(
+                "algorithm.pear.score_centering=True requires "
+                f"session_server.topk_log_probs > 0, found {topk}."
+            )
+    sampling_cfg = (
+        OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
+    )
+    top_p = float(sampling_cfg.get("top_p", 1.0))
+    top_k = int(sampling_cfg.get("top_k", -1))
+    if top_p != 1.0 or top_k != -1:
+        raise ValueError(
+            "algorithm.pear.score_centering=True requires full-support "
+            f"sampling (top_p=1.0 and top_k=-1), found top_p={top_p}, "
+            f"top_k={top_k}."
         )
     return cfg
 
@@ -3336,6 +3351,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         cfg = validate_searchr1_cfg(cfg)
 
     cfg = validate_session_server_cfg(cfg)
+    cfg = validate_score_centering_cfg(cfg)
     return cfg
 
 

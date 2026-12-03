@@ -1191,6 +1191,17 @@ class DynamicRolloutResult:
         if not pack_map:
             return batch
 
+        # Packing concatenates turns into a single sequence, which does not
+        # apply to batches carrying per-turn multimodal inputs or top-K heads
+        # (already pre-merged at assembly when SessionServer handles them).
+        unpackable_keys = (
+            "multi_modal_inputs",
+            "rollout_topk_ids",
+            "rollout_topk_logprobs",
+        )
+        if any(key in batch for key in unpackable_keys):
+            return batch
+
         num_sequence = len(batch["idx_to_traj"])
         new_idx_to_traj = []
         split_params: dict[str, Union[torch.Tensor, list]] = {}

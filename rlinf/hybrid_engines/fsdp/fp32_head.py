@@ -22,21 +22,40 @@ The backward recomputes that same chunk from the saved hidden state.
 
 from __future__ import annotations
 
+from typing import Any, Callable, Optional
+
 import torch
+
+from rlinf.scheduler import Worker
+
+
+def _supports_fp32_out_dtype(tensor: torch.Tensor) -> bool:
+    """Whether ``torch.mm(..., out_dtype=torch.float32)`` can be attempted."""
+    return (
+        Worker.torch_device_type == "cuda"
+        and Worker.torch_platform.is_available()
+        and tensor.device.type == Worker.torch_device_type
+    )
 
 
 def _fp32_mm(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     """``left @ right`` with the products summed in fp32."""
-    if left.is_cuda:
-        return torch.mm(left, right, out_dtype=torch.float32)
+    if _supports_fp32_out_dtype(left):
+        try:
+            return torch.mm(left, right, out_dtype=torch.float32)
+        except (TypeError, RuntimeError):
+            pass
     return torch.mm(left.float(), right.float())
 
 
 def _fp32_addmm(total: torch.Tensor, left: torch.Tensor, right: torch.Tensor) -> None:
     """Add ``left @ right`` into ``total``, summing the products in fp32."""
-    if left.is_cuda:
-        torch.addmm(total, left, right, out_dtype=torch.float32, out=total)
-        return
+    if _supports_fp32_out_dtype(left):
+        try:
+            torch.addmm(total, left, right, out_dtype=torch.float32, out=total)
+            return
+        except (TypeError, RuntimeError):
+            pass
     total.addmm_(left.float(), right.float())
 
 
@@ -73,26 +92,36 @@ class Fp32HeadLogProbs(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_log_probs, grad_entropy):
+        if grad_log_probs is None and grad_entropy is None:
+            return None, None, None, None
         hidden_states, weight, ids, log_normalizers, entropy = ctx.saved_tensors
         grad_hidden_states = torch.empty_like(hidden_states)
         grad_weight = torch.zeros(
             weight.shape, dtype=torch.float32, device=weight.device
         )
-        grad_log_probs = grad_log_probs.float()
+        grad_log_probs_f32 = (
+            grad_log_probs.float() if grad_log_probs is not None else None
+        )
 
         for rows in Fp32HeadLogProbs.chunks(hidden_states.shape[0]):
             log_p = _fp32_mm(hidden_states[rows], weight.t()).div_(ctx.temperature)
             log_p.sub_(log_normalizers[rows, None])
             probs = log_p.exp()
-            grad_logits = probs * -grad_log_probs[rows].sum(-1, keepdim=True)
+            if grad_log_probs_f32 is not None:
+                grad_logits = probs * -grad_log_probs_f32[rows].sum(-1, keepdim=True)
+            else:
+                grad_logits = torch.zeros_like(probs)
             if grad_entropy is not None:
                 grad_logits = grad_logits - log_p.add_(entropy[rows, None]).mul_(
                     probs
                 ).mul_(grad_entropy[rows, None])
-            for column in range(ids.shape[1]):
-                grad_logits.scatter_add_(
-                    1, ids[rows, column, None], grad_log_probs[rows, column, None]
-                )
+            if grad_log_probs_f32 is not None:
+                for column in range(ids.shape[1]):
+                    grad_logits.scatter_add_(
+                        1,
+                        ids[rows, column, None],
+                        grad_log_probs_f32[rows, column, None],
+                    )
             grad_logits = grad_logits.div_(ctx.temperature).to(hidden_states.dtype)
             grad_hidden_states[rows] = grad_logits @ weight
             _fp32_addmm(grad_weight, grad_logits.t(), hidden_states[rows])
@@ -202,3 +231,122 @@ def response_logprobs_and_heads_from_hidden(
     entropy[valid] = selected_entropy
     train_head_log_probs[valid] = combined_log_probs[:, 1:]
     return log_probs, entropy, train_head_log_probs
+
+
+def forward_chunked_fp32_head(
+    model: torch.nn.Module,
+    m_batch: dict[str, Any],
+    *,
+    device: torch.device | int,
+    temperature: float,
+    amp_context: Any,
+    activation_offload_context_fn: Callable[[], Any],
+    collect_heads: bool = False,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], Optional[list[torch.Tensor]]]:
+    """Run unpadded backbone forward + chunked FP32 LM head on response tokens.
+
+    Avoids materializing full ``[seq_len, vocab_size]`` logits on long
+    sequences. When ``collect_heads`` is True and ``m_batch`` carries
+    ``rollout_topk_ids``, also evaluates trainer log-probs on those candidate
+    token ids in the same chunked GEMM.
+    """
+    backbone = model.model
+    lm_head = model.get_output_embeddings()
+    mm_list = m_batch.get("multi_modal_inputs")
+    topk_ids_list = m_batch.get("rollout_topk_ids") if collect_heads else None
+
+    logprobs_rows: list[torch.Tensor] = []
+    entropy_rows: list[torch.Tensor] = []
+    train_head_rows: Optional[list[torch.Tensor]] = (
+        [] if topk_ids_list is not None else None
+    )
+
+    for idx, (row, mask_row) in enumerate(
+        zip(m_batch["input_ids"], m_batch["response_mask"])
+    ):
+        sample_ids = row.to(device).unsqueeze(0)
+        sample_mask = mask_row.to(device=device, dtype=torch.bool)
+        sample_attn = torch.ones_like(sample_ids, dtype=torch.long)
+        resp_pos = sample_mask.nonzero(as_tuple=False).flatten()
+        model_inputs: dict[str, Any] = {
+            "input_ids": sample_ids,
+            "attention_mask": sample_attn,
+            "use_cache": False,
+            "return_dict": False,
+            "logits_to_keep": slice(0, 0),
+        }
+        if mm_list is not None and mm_list[idx] is not None:
+            for key, val in mm_list[idx].items():
+                tensor = val.to(device)
+                if key == "mm_token_type_ids" and tensor.ndim == 1:
+                    tensor = tensor.unsqueeze(0)
+                model_inputs[key] = tensor
+
+        captured_hidden: list[torch.Tensor] = []
+
+        def _capture_backbone(_module, _args, output):
+            captured_hidden.append(output[0])
+
+        def _chunked_head_hook(_module, _args, _output):
+            hidden = captured_hidden.pop()
+            lm_weight = lm_head.weight
+            if resp_pos.numel() == 0:
+                sel_lp = hidden.new_zeros((1, 0), dtype=torch.float32)
+                sel_ent = hidden.new_zeros((1, 0), dtype=torch.float32)
+                if train_head_rows is not None:
+                    k = int(topk_ids_list[idx].shape[-1])
+                    return (
+                        sel_lp,
+                        sel_ent,
+                        hidden.new_zeros((1, 0, k), dtype=torch.float32),
+                    )
+                return (sel_lp, sel_ent)
+            if train_head_rows is not None:
+                head_ids = topk_ids_list[idx].to(device=device, dtype=torch.long)
+                return response_logprobs_and_heads_from_hidden(
+                    hidden,
+                    lm_weight,
+                    sample_ids,
+                    resp_pos.unsqueeze(0),
+                    head_ids.unsqueeze(0),
+                    temperature=temperature,
+                )
+            return response_logprobs_from_hidden(
+                hidden,
+                lm_weight,
+                sample_ids,
+                resp_pos.unsqueeze(0),
+                temperature=temperature,
+            )
+
+        # Call the root module so FSDP2 unshards root-level parameters (final
+        # norm and lm_head) and attaches pre-/post-backward hooks to the
+        # returned chunked logprob tensors, while logits_to_keep=slice(0, 0)
+        # keeps the full [seq_len, vocab] logits unallocated.
+        backbone_hook = backbone.register_forward_hook(_capture_backbone)
+        head_hook = lm_head.register_forward_hook(_chunked_head_hook)
+        try:
+            with amp_context, activation_offload_context_fn():
+                head_out = model(**model_inputs)[0]
+        finally:
+            backbone_hook.remove()
+            head_hook.remove()
+
+        if train_head_rows is not None:
+            sel_lp, sel_ent, sel_head = head_out
+        else:
+            sel_lp, sel_ent = head_out
+            sel_head = None
+
+        seq_lp = sel_lp.new_zeros(row.shape[0], dtype=torch.float32)
+        seq_ent = sel_ent.new_zeros(row.shape[0], dtype=torch.float32)
+        if resp_pos.numel() > 0:
+            seq_lp[resp_pos] = sel_lp[0]
+            seq_ent[resp_pos] = sel_ent[0]
+        if train_head_rows is not None and sel_head is not None:
+            train_head_rows.append(sel_head[0])
+
+        logprobs_rows.append(seq_lp)
+        entropy_rows.append(seq_ent)
+
+    return logprobs_rows, entropy_rows, train_head_rows

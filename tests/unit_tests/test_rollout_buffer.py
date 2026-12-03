@@ -133,30 +133,52 @@ class _QueueChannel:
 class _RecordingPayloadChannel:
     """A payload channel that stores keyed payloads and records removals."""
 
-    def __init__(self, name="Payload"):
+    def __init__(self, name="Payload", collector=None):
         self.name = name
+        self.collector = collector
         self.items: dict = {}
         self.removed: list = []
+        self.get_keys: list = []
 
     def put_payload(self, key, payload):
-        self.items[key] = payload
+        if self.collector is not None:
+            for part in payload.parts:
+                for out_key, out_item in self.collector.collect(part, key):
+                    self.items[out_key] = out_item
+        else:
+            self.items[key] = payload
 
-    def get(self, key, async_op=False):
-        payload = self.items[key]
+    def peek_all(self, key, async_op=False):
+        items = [self.items[key]] if key in self.items else []
         if not async_op:
-            return payload
+            return items
 
         async def _wait():
-            return payload
+            return items
+
+        return mock.MagicMock(async_wait=_wait)
+
+    def get(self, key, async_op=False):
+        self.get_keys.append(key)
+        item = self.items.pop(key)
+        if self.collector is not None:
+            item = self.collector.on_get(item, key)
+        if not async_op:
+            return item
+
+        async def _wait():
+            return item
 
         return mock.MagicMock(async_wait=_wait)
 
     def remove_key(self, key, async_op=False):
         self.removed.append(key)
-        self.items.pop(key, None)
+        dropped = [self.items.pop(key)] if key in self.items else []
+        if self.collector is not None:
+            self.collector.on_remove_key(key, dropped)
 
         async def _wait():
-            return None
+            return len(dropped)
 
         return mock.MagicMock(async_wait=_wait)
 
@@ -1613,10 +1635,32 @@ class TestDiskPersistence:
             ],
         )
 
-    def test_session_server_groups_persist_reload_and_clean_on_ack(self):
-        """Ready SessionServer groups survive a crash and clean up after ack."""
+    @staticmethod
+    def _make_spilling_channel(persist_dir: str, *, shared_storage: bool = True):
+        from rlinf.scheduler.channel import ChannelContext
+        from rlinf.workers.rollout.session_server.payload import PayloadCollector
+
+        collector = PayloadCollector()
+        collector.setup(
+            ChannelContext(
+                name="Payload",
+                options={
+                    "persist_dir": persist_dir,
+                    "shared_storage": shared_storage,
+                },
+            )
+        )
+        return _RecordingPayloadChannel(name="Payload", collector=collector)
+
+    def test_rollout_side_payload_spill_metadata_reload_and_cleanup(self):
+        """PayloadCollector spills GroupPayload on the rollout side;
+        RolloutBufferWorker never calls channel.get and only persists
+        lightweight metadata indices for cross-restart reload."""
         from rlinf.data.schema import GroupDelivery
-        from rlinf.workers.rollout.session_server.payload import fetch_group_payload
+        from rlinf.workers.rollout.session_server.payload import (
+            SpilledGroupPayload,
+            fetch_group_payload,
+        )
 
         async def run():
             with tempfile.TemporaryDirectory() as persist_dir:
@@ -1626,7 +1670,7 @@ class TestDiskPersistence:
                     task_name="embodied_vlm",
                     persist_dir=persist_dir,
                 )
-                payload_ch1 = _RecordingPayloadChannel()
+                payload_ch1 = self._make_spilling_channel(persist_dir)
                 dl_ch1 = _QueueChannel()
                 agent_ch1 = _QueueChannel()
                 rollout_ch1 = _QueueChannel()
@@ -1641,15 +1685,22 @@ class TestDiskPersistence:
                     payload_ch1.put_payload(
                         gid0, self._sample_group_payload(gid0, [1.0, 0.0])
                     )
+                    assert isinstance(payload_ch1.items[gid0], SpilledGroupPayload)
                     agent_ch1.put(_ref_result(gid0, earliest_version=0))
                     for _ in range(100):
                         if worker1.buffer._buffered_groups() == 1:
                             break
                         await asyncio.sleep(0.01)
                     assert worker1.buffer._buffered_groups() == 1
-                    assert payload_ch1.removed == [gid0]
-                    files = sorted(os.listdir(persist_dir))
-                    assert len(files) == 1 and files[0].endswith(".pt")
+                    # Buffer worker stays strictly metadata-only: never pulls payload bytes.
+                    assert payload_ch1.get_keys == []
+                    assert payload_ch1.removed == []
+                    meta_files = [
+                        f for f in os.listdir(persist_dir) if f.startswith("meta_")
+                    ]
+                    assert len(meta_files) == 1
+                    spilled_files = os.listdir(os.path.join(persist_dir, "payloads"))
+                    assert len(spilled_files) == 1
                 finally:
                     await worker1.stop()
                     await asyncio.wait_for(resident1, timeout=5)
@@ -1661,7 +1712,7 @@ class TestDiskPersistence:
                     persist_dir=persist_dir,
                 )
                 await worker2.set_loaded_versions({0: 0})
-                payload_ch2 = _RecordingPayloadChannel()
+                payload_ch2 = self._make_spilling_channel(persist_dir)
                 dl_ch2 = _QueueChannel()
                 agent_ch2 = _QueueChannel()
                 rollout_ch2 = _QueueChannel()
@@ -1671,12 +1722,10 @@ class TestDiskPersistence:
                     )
                 )
                 try:
-                    # One new prompt is enough to reach rollout_batch_size=2.
                     req1 = await asyncio.wait_for(dl_ch2._queue.get(), timeout=5)
                     gid1 = req1.group_ids[0]
                     assert gid1 == 1
                     assert worker2.buffer._buffered_groups() == 1
-                    assert worker2.buffer.inflight_groups() >= 1
 
                     await worker2.release_batch(version=0)
                     assert rollout_ch2._queue.empty()
@@ -1691,82 +1740,56 @@ class TestDiskPersistence:
                     ]
                     assert all(isinstance(d, GroupDelivery) for d in deliveries)
                     assert [d.group_id for d in deliveries] == [0, 1]
-                    assert all(
-                        d.payload_ref.locator.startswith("file://") for d in deliveries
-                    )
+                    # Restored group uses file://; live group stays channel://.
+                    assert deliveries[0].payload_ref.locator.startswith("file://")
+                    assert deliveries[1].payload_ref.locator.startswith("channel://")
+                    assert payload_ch2.get_keys == []
 
-                    # Actor fetches both payloads from disk; files stay until ack.
-                    p0 = fetch_group_payload(deliveries[0].payload_ref, None)
-                    p1 = fetch_group_payload(deliveries[1].payload_ref, None)
+                    # Actor fetches both payloads and unlinks their spilled files.
+                    p0 = fetch_group_payload(deliveries[0].payload_ref, [payload_ch2])
+                    p1 = fetch_group_payload(deliveries[1].payload_ref, [payload_ch2])
                     assert p0.parts[-1].rewards == [1.0, 0.0]
                     assert p1.parts[-1].rewards == [0.0, 1.0]
-                    assert len(os.listdir(persist_dir)) == 2
-
-                    await worker2.ack_released_batch()
-                    assert os.listdir(persist_dir) == []
+                    assert os.listdir(os.path.join(persist_dir, "payloads")) == []
+                    assert [
+                        f for f in os.listdir(persist_dir) if f.startswith("meta_")
+                    ] == []
                 finally:
                     await worker2.stop()
                     await asyncio.wait_for(resident2, timeout=5)
 
         asyncio.run(run())
 
-    def test_unacked_batch_reloads_and_dispatches_immediately_after_crash(self):
-        """A full batch dispatched before an actor crash reloads immediately."""
+    def test_rejected_group_deletes_spilled_file_locally_and_local_disk_mode_streams(
+        self,
+    ):
+        """remove_key cleans up spilled files locally without moving bytes, and
+        shared_storage=False materializes GroupPayload inside on_get."""
+        from rlinf.data.schema import PayloadRef
+        from rlinf.workers.rollout.session_server.payload import (
+            GroupPayload,
+            fetch_group_payload,
+        )
 
-        async def run():
-            with tempfile.TemporaryDirectory() as persist_dir:
-                worker1 = _make_worker(rollout_batch_size=2, persist_dir=persist_dir)
-                payload_ch1 = _RecordingPayloadChannel()
-                dl_ch1 = _QueueChannel()
-                agent_ch1 = _QueueChannel()
-                rollout_ch1 = _QueueChannel()
-                resident1 = asyncio.create_task(
-                    worker1.run_continuously(
-                        agent_ch1, dl_ch1, rollout_ch1, [payload_ch1]
-                    )
-                )
-                try:
-                    for _ in range(2):
-                        req = await asyncio.wait_for(dl_ch1._queue.get(), timeout=5)
-                        gid = req.group_ids[0]
-                        payload_ch1.put_payload(
-                            gid, self._sample_group_payload(gid, [1.0, 0.0])
-                        )
-                        agent_ch1.put(_ref_result(gid, earliest_version=0))
-                    await worker1.release_batch(version=0)
-                    for _ in range(2):
-                        await asyncio.wait_for(rollout_ch1._queue.get(), timeout=5)
-                    # Crash before ack_released_batch: both files remain on disk.
-                    assert len(os.listdir(persist_dir)) == 2
-                finally:
-                    await worker1.stop()
-                    await asyncio.wait_for(resident1, timeout=5)
+        with tempfile.TemporaryDirectory() as persist_dir:
+            # Rejected group deletes file via on_remove_key without get().
+            ch_shared = self._make_spilling_channel(persist_dir, shared_storage=True)
+            ch_shared.put_payload(5, self._sample_group_payload(5, [1.0, 1.0]))
+            assert len(os.listdir(os.path.join(persist_dir, "payloads"))) == 1
+            ch_shared.remove_key(5)
+            assert ch_shared.get_keys == []
+            assert os.listdir(os.path.join(persist_dir, "payloads")) == []
 
-                worker2 = _make_worker(rollout_batch_size=2, persist_dir=persist_dir)
-                await worker2.set_loaded_versions({0: 0})
-                dl_ch2 = _QueueChannel()
-                agent_ch2 = _QueueChannel()
-                rollout_ch2 = _QueueChannel()
-                resident2 = asyncio.create_task(
-                    worker2.run_continuously(agent_ch2, dl_ch2, rollout_ch2, [])
-                )
-                try:
-                    # Wait for restore to finish, then release immediately with 0 new rollouts.
-                    for _ in range(100):
-                        if worker2.buffer._buffered_groups() == 2:
-                            break
-                        await asyncio.sleep(0.01)
-                    await worker2.release_batch(version=0)
-                    deliveries = [
-                        await asyncio.wait_for(rollout_ch2._queue.get(), timeout=5)
-                        for _ in range(2)
-                    ]
-                    assert [d.group_id for d in deliveries] == [0, 1]
-                finally:
-                    await worker2.stop()
-                    await asyncio.wait_for(resident2, timeout=5)
-
-        asyncio.run(run())
+            # Node-local mode (shared_storage=False) materializes in on_get.
+            ch_local = self._make_spilling_channel(persist_dir, shared_storage=False)
+            ch_local.put_payload(6, self._sample_group_payload(6, [0.0, 1.0]))
+            assert len(os.listdir(os.path.join(persist_dir, "payloads"))) == 1
+            payload = fetch_group_payload(
+                PayloadRef(locator="channel://Payload", key=6), [ch_local]
+            )
+            assert isinstance(payload, GroupPayload)
+            assert payload.parts[-1].rewards == [0.0, 1.0]
+            assert os.listdir(os.path.join(persist_dir, "payloads")) == []
 
     def test_restore_prunes_stale_equal_reward_corrupt_and_tmp_files(self):
         """Startup restore keeps only valid fresh groups and cleans bad files."""
@@ -1796,24 +1819,24 @@ class TestDiskPersistence:
                 for idx, res in enumerate([stale_res, equal_res, valid_res]):
                     torch.save(
                         {
-                            "format_version": 1,
+                            "format_version": 2,
                             "kind": "direct_result",
                             "task_name": "embodied_vlm",
                             "metadata": res.group_metadata(),
                             "result": res,
                         },
                         os.path.join(
-                            persist_dir, f"group_0000000000000000000{idx}_00000001.pt"
+                            persist_dir, f"meta_0000000000000000000{idx}_00000001.pt"
                         ),
                     )
                 with open(
-                    os.path.join(persist_dir, "group_00000000000000000003_00000001.pt"),
+                    os.path.join(persist_dir, "meta_00000000000000000003_00000001.pt"),
                     "wb",
                 ) as f:
                     f.write(b"corrupt")
                 with open(
                     os.path.join(
-                        persist_dir, "group_00000000000000000004_00000001.pt.tmp"
+                        persist_dir, "meta_00000000000000000004_00000001.pt.tmp"
                     ),
                     "wb",
                 ) as f:
@@ -1840,7 +1863,7 @@ class TestDiskPersistence:
                         await asyncio.sleep(0.01)
                     assert worker.buffer._buffered_groups() == 1
                     remaining = os.listdir(persist_dir)
-                    assert remaining == ["group_00000000000000000002_00000001.pt"]
+                    assert remaining == ["meta_00000000000000000002_00000001.pt"]
                     # Release-time staleness drop deletes the remaining persisted file.
                     await worker.release_batch(version=10)
                     await asyncio.sleep(0.05)

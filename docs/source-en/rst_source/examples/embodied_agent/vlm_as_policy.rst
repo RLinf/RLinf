@@ -29,10 +29,10 @@ Train a reasoning VLM end-to-end on multi-turn tabletop manipulation tasks from 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      2 nodes (16 × 80 GB GPU) · 4 nodes (32 H200) paper scale
+      1 node (8 × B200) · 2–4 nodes (16–32 × 80 GB GPU)
 
-| **You'll do:** install → download ``Qwen3.8-27B`` → start multi-node Ray → launch → watch ``rollout/rewards``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · :doc:`Multi-node Ray cluster </rst_source/guides/multi_node>` · shared storage visible from every node.
+| **You'll do:** install → download ``Qwen3.8-27B`` → start Ray → launch → watch ``rollout/rewards``.
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · :doc:`Multi-node Ray cluster </rst_source/guides/multi_node>` (for multi-node configs) · shared storage visible from every node.
 
 In each episode, the model observes camera frames and rounded base-frame arm coordinates, writes a chain of thought inside ``<think>``, and emits one JSON pose delta. The simulator runs closed-loop PD and operational-space control until the target is reached, the arm stalls, the task finishes, or the native step budget runs out.
 
@@ -42,7 +42,7 @@ In each episode, the model observes camera frames and rounded base-frame arm coo
 
    One multi-turn episode: observe camera frames and arm pose, reason in ``<think>``, emit a JSON pose delta, step the simulator, and receive a sparse 0/1 reward at completion.
 
-For the disaggregated rollout and training architecture behind this recipe, see :doc:`index`.
+For the disaggregated rollout and training data plane behind this recipe, see :doc:`../../concepts/session_server_architecture` and :doc:`index`.
 
 Tasks
 ~~~~~
@@ -61,8 +61,12 @@ Tasks
      - Stage 1 default (2 nodes, 16 GPUs, 8 groups/step, 160k budget, top-K score centering, ``max_steps: 2`` quick check)
    * - LIBERO
      - ``libero_spatial`` (Spatial)
+     - ``libero_spatial_grpo_pear_sglang_b200_1node.yaml``
+     - Stage 1 single-node 8 × 180 GB B200 convergence setup (2 actor + 6 rollout GPUs / 3 TP2 replicas, 8 groups/step, 160k context, ``reasoning_effort: xhigh``)
+   * - LIBERO
+     - ``libero_spatial`` (Spatial)
      - ``libero_spatial_grpo_pear_sglang_a100_4node.yaml``
-     - Stage 1 80 GB A100 convergence setup (4 nodes, 1 actor + 3 rollout nodes with 6 TP4 replicas, 32 groups/step, 32k context, ``reasoning_effort: low``)
+     - Stage 1 80 GB A100 convergence setup (4 nodes, 2 actor + 2 rollout nodes with 4 TP4 replicas, 16 groups/step, 160k context, ``reasoning_effort: xhigh``)
    * - LIBERO
      - ``libero_gso`` (Goal, Spatial, Object)
      - ``libero_gso_grpo_pear_sglang_paper.yaml``
@@ -132,12 +136,15 @@ Start a multi-node Ray cluster before launching (2 nodes for the default and Sta
          * - Setting
            - Config (``examples/embodiment/config/``)
            - Notes
+         * - 1-node B200 convergence (8 × 180 GB)
+           - ``libero_spatial_grpo_pear_sglang_b200_1node.yaml``
+           - ``cluster.num_nodes: 1``, 2 actor + 6 rollout GPUs (3 TP2 replicas), 8 groups/step, 160k context, ``reasoning_effort: xhigh``
          * - 2-node default (16 GPUs)
            - ``libero_gso_grpo_pear_sglang.yaml``
            - ``cluster.num_nodes: 2``, ``max_steps: 2`` quick check
          * - 4-node A100 convergence (32 × 80 GB)
            - ``libero_spatial_grpo_pear_sglang_a100_4node.yaml``
-           - ``cluster.num_nodes: 4``, 6 TP4 replicas, 32 groups/step, ``reasoning_effort: low``
+           - ``cluster.num_nodes: 4``, 2 actor + 2 rollout nodes (4 TP4 replicas), 16 groups/step, 160k context, ``reasoning_effort: xhigh``
          * - 4-node paper scale (32 GPUs)
            - ``libero_gso_grpo_pear_sglang_paper.yaml``
            - ``cluster.num_nodes: 4``, 128 groups/step, ``max_steps: 1000``
@@ -180,9 +187,9 @@ Start a multi-node Ray cluster before launching (2 nodes for the default and Sta
             * - Buffer and staleness
               - ``rollout_buffer.max_inflight_groups``, ``rollout_buffer.max_buffered_groups``, ``agentloop.max_actor_accept_staleness``
               - Keep engines saturated while bounding policy lag.
-            * - Streaming sessions
-              - ``session_server.engine_streaming_session``, ``session_server.merge_continuous_turns``, ``session_server.payload_shards``
-              - Preserve cross-turn KV/GDN caches and store heavy frames locally on rollout nodes.
+            * - Engine sessions
+              - ``session_server.engine_session``, ``session_server.keep_sessions_on_weight_sync``, ``session_server.payload_shards``
+              - Use non-streaming SGLang engine sessions (chained via ``session_params.rid``) to preserve cross-turn KV/GDN caches and store heavy frames locally on rollout nodes.
             * - SGLang and FSDP2 memory
               - ``rollout.sglang.attention_backend``, ``rollout.sglang.max_mamba_cache_size``, ``actor.fsdp_config.enable_gradient_accumulation``
               - Keep ``attention_backend: null``, ``max_mamba_cache_size: 256``, and ``enable_gradient_accumulation: False`` on 80 GB GPUs.
@@ -246,6 +253,9 @@ Track ``rollout/rewards``, ``rollout/buffer/dropped_equal_reward``, ``rollout/se
    * - ``libero_gso_grpo_pear_sglang.yaml``
      - 2 nodes (16 × 80 GB A100)
      - FSDP2 update ~8–10 s/step; 27B cross-node NCCL weight sync ~5 s; multi-turn prefix cache hits on turn 2+
+   * - ``libero_spatial_grpo_pear_sglang_b200_1node.yaml``
+     - 1 node (8 × 180 GB B200)
+     - Verified LIBERO-Spatial convergence: raw rollout success rate increased 13.3× from ~0.9% (Steps 1–10) to ~12.6%–14.5% (Steps 50–60), non-zero group rate from ~6.9% to ~56%–66%; FSDP2 update ~14 min/step with reusable pinned activation pool (3 TP2 rollout replicas + 2 FSDP2 actor GPUs, 8 groups/step, 160k context, ``reasoning_effort: xhigh``)
 
 Troubleshooting
 ---------------
@@ -257,13 +267,14 @@ Troubleshooting
    Keep ``actor.fsdp_config.enable_gradient_accumulation: False`` and ``actor.fsdp_config.gradient_checkpointing_use_reentrant: False`` so FSDP2 reduce-scatters gradients per layer instead of retaining full unsharded 27B gradients.
 
 **Rollout stalls before filling a batch**
-   Increase ``rollout.sglang.max_mamba_cache_size`` (default ``256``) if you raise ``rollout.max_running_requests`` or ``rollout_buffer.max_inflight_groups``, because each active streaming session holds multiple recurrent-state slots.
+   Increase ``rollout.sglang.max_mamba_cache_size`` (default ``256``) if you raise ``rollout.max_running_requests`` or ``rollout_buffer.max_inflight_groups``, because each active engine session holds recurrent-state slots across turns.
 
 Next Steps
 ----------
 
-- :doc:`index`: review the embodied agent architecture, async training flow, and multi-turn group lifecycle.
+- :doc:`../../concepts/session_server_architecture`: review the Session Server control-plane / data-plane architecture and multi-turn group lifecycle.
+- :doc:`index`: browse embodied agent recipes and guidelines.
 - :doc:`../../guides/async_agentic`: tune admission caps, staleness bounds, and weight-sync pause modes.
-- :doc:`../../guides/session_server`: configure session servers, payload shards, and router policies.
+- :doc:`../../guides/session_server`: configure session servers, payload shards, engine sessions, and router policies.
 - :doc:`../../guides/multi_node`: set up multi-node Ray clusters and ``RLINF_NODE_RANK``.
 - :doc:`../../reference/metrics`: inspect rollout, staleness, and actor training metrics.

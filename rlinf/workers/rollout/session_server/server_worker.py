@@ -52,6 +52,7 @@ from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCompletions,
     ChatConversation,
 )
+from rlinf.workers.rollout.session_server.engine_session import EngineSessionManager
 from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
     PayloadPart,
@@ -212,8 +213,11 @@ class SessionServerWorker(Worker):
         # result, the generate responses carry logprobs, and the finalize
         # part carries both sides' sampling params.
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
-        self._engine_streaming_session = bool(
-            session_server_cfg.get("engine_streaming_session", False)
+        self._engine_session = bool(
+            session_server_cfg.get(
+                "engine_session",
+                session_server_cfg.get("engine_streaming_session", False),
+            )
         )
         self._keep_sessions_on_weight_sync = bool(
             session_server_cfg.get("keep_sessions_on_weight_sync", False)
@@ -227,13 +231,15 @@ class SessionServerWorker(Worker):
         self._sessions: dict[str, _SessionState] = {}
         self._loaded_versions: list[int] = []
         self._router_client: Optional[InferenceHTTPClient] = None
-        # Direct per-engine HTTP clients used for engine-side SGLang sessions
-        # (/open_session, /close_session, and session-bound /generate), because
-        # sglang-router does not proxy /open_session or /close_session.
-        self._engine_clients: list[InferenceHTTPClient] = []
-        self._group_engine_idx: dict[int, int] = {}
-        self._engine_active_groups: list[int] = []
-        self._retained_history_bytes: int = 0
+        # Direct engine session lifecycle, group pinning, and fallback history
+        # cache (because sglang-router does not proxy /open_session or
+        # /close_session).
+        self._engine_sessions = EngineSessionManager(
+            capacity=self._engine_session_capacity,
+            generate_timeout_s=self._generate_timeout_s,
+            keep_sessions_on_weight_sync=self._keep_sessions_on_weight_sync,
+            log_warning=self.log_warning,
+        )
         self._agent_output_channel: Optional[Channel] = None
         # Built by serve(), once the payload channels exist.
         self._payload_writer: Optional[PayloadWriter] = None
@@ -414,12 +420,18 @@ class SessionServerWorker(Worker):
                 if router_url
                 else None
             )
-            self._engine_clients = [
-                InferenceHTTPClient(url, keepalive_timeout=4.0)
-                for url in (engine_urls or ())
-            ]
-            self._engine_active_groups = [0] * len(self._engine_clients)
-            self._group_engine_idx.clear()
+            direct_urls = (
+                engine_urls
+                if (self._engine_session or router_url is None) and engine_urls
+                else ()
+            )
+            self._engine_sessions.configure(
+                router_client=self._router_client,
+                engine_clients=[
+                    InferenceHTTPClient(url, keepalive_timeout=4.0)
+                    for url in direct_urls
+                ],
+            )
             self._agent_output_channel = agent_output_channel
             self._payload_writer = PayloadWriter(
                 payload_channels,
@@ -472,20 +484,13 @@ class SessionServerWorker(Worker):
             await self._http_server_task
             self._http_server_task = None
             self._serve_ended = True
-        await self._close_all_engine_sessions(force=True)
+        await self._engine_sessions.close_all(self._groups, force=True)
         if self._payload_writer is not None:
             await self._payload_writer.aclose()
         if self._router_client is not None:
             await self._router_client.aclose()
             self._router_client = None
-        if self._engine_clients:
-            await asyncio.gather(
-                *(client.aclose() for client in self._engine_clients),
-                return_exceptions=True,
-            )
-            self._engine_clients = []
-            self._engine_active_groups = []
-            self._group_engine_idx.clear()
+        await self._engine_sessions.aclose()
 
     async def wait_until_serving(self) -> None:
         """Wait until the HTTP server accepts connections.
@@ -518,8 +523,8 @@ class SessionServerWorker(Worker):
 
         Called by the runner after each weight sync. The minimum becomes the
         ``version_start`` lower bound of every later generate. When engine
-        streaming sessions are active and ``keep_sessions_on_weight_sync`` is
-        False, existing engine sessions are closed on weight version changes so
+        sessions are active and ``keep_sessions_on_weight_sync`` is False,
+        existing engine sessions are closed on weight version changes so
         subsequent turns reopen cleanly against the new weights.
         """
         new_versions = list(versions.values())
@@ -529,10 +534,10 @@ class SessionServerWorker(Worker):
         self._loaded_versions = new_versions
         if (
             version_changed
-            and self._engine_streaming_session
+            and self._engine_session
             and not self._keep_sessions_on_weight_sync
         ):
-            await self._close_all_engine_sessions()
+            await self._engine_sessions.close_all(self._groups)
 
     async def get_metrics(self) -> dict:
         """Drain the per-step counters under the ``session_server/`` prefix.
@@ -552,7 +557,9 @@ class SessionServerWorker(Worker):
             )
         else:
             metrics["session_server/pending_payload_bytes"] = 0
-        metrics["session_server/retained_history_bytes"] = self._retained_history_bytes
+        metrics["session_server/retained_history_bytes"] = (
+            self._engine_sessions.retained_history_bytes
+        )
         return metrics
 
     def _expire_discard_records(self) -> None:
@@ -573,10 +580,11 @@ class SessionServerWorker(Worker):
         for group_id in expired:
             group = self._groups.pop(group_id)
             for session in group.sessions.values():
-                self._clear_session_history(session)
+                self._engine_sessions.clear_history(session)
                 if session.session_id is not None:
                     self._sessions.pop(session.session_id, None)
-            self._release_group_engine(group_id)
+            self._engine_sessions.release_group(group_id)
+            self._engine_sessions.clear_group_discarded(group_id)
 
     # ------------------------------------------------------------------
     # Session and group state
@@ -768,9 +776,10 @@ class SessionServerWorker(Worker):
         finally:
             try:
                 if session.pending_engine_session_close:
-                    await self._close_engine_session(session)
+                    await self._engine_sessions.close_session(session)
             finally:
                 session.inflight = False
+                self._maybe_release_discarded_group_engine(session.group_id)
 
     async def _generate_core(
         self,
@@ -786,7 +795,7 @@ class SessionServerWorker(Worker):
         """Run one generation turn for ``session``; all entries share it.
 
         Validates the inputs, records the prefix bookkeeping, forwards to
-        the router (managing an engine-side SGLang streaming session when
+        the router (managing an engine-side non-streaming SGLang session when
         requested), checks the abort / weight-version contracts, writes the
         payload part, and updates the metrics and versions. The caller has
         already checked with :meth:`_turn_refusal` that the trajectory may
@@ -806,7 +815,7 @@ class SessionServerWorker(Worker):
                 ``sampling_params`` and ``return_logprob`` are always
                 overwritten by this server's merged values.
             delta_text: Incremental prompt text for multimodal / text
-                streaming turns; None for token-id turns.
+                engine-session turns; None for token-id turns.
             image_data: Optional base64-encoded images introduced on this turn.
         """
         is_text_mode = delta_text is not None
@@ -857,20 +866,27 @@ class SessionServerWorker(Worker):
         use_engine_session = False
         if is_text_mode:
             use_engine_session = bool(
-                forwarded.pop("engine_session", self._engine_streaming_session)
+                forwarded.pop("engine_session", self._engine_session)
             )
             images_for_turn = turn_images or []
             if use_engine_session:
                 if session.engine_session_id is None:
+                    if group.discard_reason is not None:
+                        return None, (410, f"group {session.group_id} was discarded")
                     try:
                         (
                             session.engine_session_id,
                             session.engine_client,
-                        ) = await self._open_engine_session(
+                        ) = await self._engine_sessions.open_session(
                             session.group_id, routing_key
                         )
                         session.last_engine_rid = None
                     except Exception as exc:
+                        if group.discard_reason is not None:
+                            return None, (
+                                410,
+                                f"group {session.group_id} was discarded",
+                            )
                         self.log_error(
                             f"Session server /open_session failed (group "
                             f"{session.group_id}, traj {session.traj_index}): {exc!r}"
@@ -911,14 +927,24 @@ class SessionServerWorker(Worker):
         if need_topk:
             forwarded["top_logprobs_num"] = self._topk_log_probs
 
+        if group.discard_reason is not None:
+            return None, (410, f"group {session.group_id} was discarded")
         if use_engine_session:
-            target_client = session.engine_client or self._engine_client_for_group(
-                session.group_id
+            target_client = (
+                session.engine_client
+                or self._engine_sessions.client_for_group(session.group_id)
             )
         elif self._router_client is not None:
             target_client = self._router_client
         else:
-            target_client = self._engine_client_for_group(session.group_id)
+            target_client = self._engine_sessions.client_for_group(session.group_id)
+        if target_client is None:
+            if group.discard_reason is not None:
+                return None, (410, f"group {session.group_id} was discarded")
+            return None, (
+                500,
+                f"no router or engine client available for group {session.group_id}",
+            )
         try:
             result = await self._forward_generate(
                 forwarded, routing_key, group.task_name, client=target_client
@@ -1033,7 +1059,7 @@ class SessionServerWorker(Worker):
                 not self._keep_sessions_on_weight_sync
             )
             if need_history_resend:
-                self._append_session_history(
+                self._engine_sessions.append_history(
                     session, delta_text + str(output_text or ""), turn_images
                 )
         if input_ids:
@@ -1059,129 +1085,13 @@ class SessionServerWorker(Worker):
             None,
         )
 
-    def _engine_client_for_group(self, group_id: int) -> Optional[InferenceHTTPClient]:
-        """Return the direct SGLang engine client pinned to ``group_id``.
-
-        Assigns each new group to the engine with the fewest active groups and
-        keeps it pinned there until the group finishes or is voided. Falls back
-        to ``self._router_client`` when no direct engine URLs were supplied.
-        """
-        if self._engine_clients:
-            if len(self._engine_active_groups) != len(self._engine_clients):
-                self._engine_active_groups = [0] * len(self._engine_clients)
-            idx = self._group_engine_idx.get(group_id)
-            if idx is None:
-                idx = min(
-                    range(len(self._engine_clients)),
-                    key=lambda i: self._engine_active_groups[i],
-                )
-                self._group_engine_idx[group_id] = idx
-                self._engine_active_groups[idx] += 1
-            return self._engine_clients[idx]
-        return self._router_client
-
-    def _release_group_engine(self, group_id: int) -> None:
-        """Release ``group_id``'s engine pin and active-group load count."""
-        idx = self._group_engine_idx.pop(group_id, None)
-        if idx is not None and 0 <= idx < len(self._engine_active_groups):
-            self._engine_active_groups[idx] = max(
-                0, self._engine_active_groups[idx] - 1
-            )
-
-    def _append_session_history(
-        self,
-        session: _SessionState,
-        text: str,
-        images: Optional[list[str]],
-    ) -> None:
-        """Record committed text and images for fallback full-history resends."""
-        session.committed_text += text
-        added = len(text)
-        if images:
-            session.all_image_data.extend(images)
-            added += sum(len(img) for img in images)
-        session.history_bytes += added
-        self._retained_history_bytes += added
-
-    def _clear_session_history(self, session: _SessionState) -> None:
-        """Release any retained text and image history for ``session``."""
-        session.committed_text = ""
-        session.all_image_data.clear()
-        if session.history_bytes:
-            self._retained_history_bytes = max(
-                0, self._retained_history_bytes - session.history_bytes
-            )
-            session.history_bytes = 0
-
-    async def _open_engine_session(
-        self, group_id: int, routing_key: int
-    ) -> tuple[str, InferenceHTTPClient]:
-        """Open a non-streaming SGLang session pinned to the group's engine worker."""
-        client = self._engine_client_for_group(group_id)
-        headers = {"X-SMG-Routing-Key": str(routing_key)}
-        # Omit streaming=True so SGLang returns req_to_token_pool slots between
-        # turns instead of deadlocking once concurrent sessions reach
-        # max_running_requests. Multi-turn chaining uses session_params.rid.
-        opened = await client.async_post(
-            "/open_session",
-            {"capacity_of_str_len": self._engine_session_capacity},
-            headers=headers,
-            timeout_s=self._generate_timeout_s,
-        )
-        if isinstance(opened, str) and opened:
-            return opened, client
-        if isinstance(opened, dict):
-            session_id = opened.get("session_id") or opened.get("id")
-            if session_id:
-                return str(session_id), client
-        raise RuntimeError(
-            f"SGLang /open_session did not return a session_id; got {opened!r}"
-        )
-
-    async def _close_engine_session(self, session: _SessionState) -> None:
-        """Close the engine-side SGLang session of one trajectory, best effort."""
-        engine_sid = session.engine_session_id
-        client = session.engine_client
-        session.engine_session_id = None
-        session.engine_client = None
-        session.last_engine_rid = None
-        session.pending_engine_session_close = False
-        if engine_sid is None:
+    def _maybe_release_discarded_group_engine(self, group_id: int) -> None:
+        """Release a voided group's engine pin once no sibling is in flight."""
+        group = self._groups.get(group_id)
+        if group is None or group.discard_reason is None:
             return
-        if client is None:
-            client = self._engine_client_for_group(session.group_id)
-        if client is None:
-            return
-        headers = {"X-SMG-Routing-Key": str(routing_key_for(session.group_id))}
-        try:
-            await client.async_post(
-                "/close_session",
-                {"session_id": engine_sid},
-                headers=headers,
-                timeout_s=min(self._generate_timeout_s, 30.0),
-            )
-        except Exception as exc:
-            self.log_warning(
-                f"Closing engine session {engine_sid} for group "
-                f"{session.group_id} failed ({exc!r})."
-            )
-
-    async def _close_all_engine_sessions(self, *, force: bool = False) -> None:
-        """Close active engine-side sessions, deferring any in-flight request."""
-        to_close: list[_SessionState] = []
-        for group in self._groups.values():
-            for session in group.sessions.values():
-                if session.engine_session_id is None:
-                    continue
-                if not force and session.inflight:
-                    session.pending_engine_session_close = True
-                else:
-                    to_close.append(session)
-        if to_close:
-            await asyncio.gather(
-                *(self._close_engine_session(s) for s in to_close),
-                return_exceptions=True,
-            )
+        if not any(s.inflight for s in group.sessions.values()):
+            self._engine_sessions.release_group(group_id)
 
     def _merged_sampling_params(self, overrides: Any) -> dict:
         """Config defaults merged with this call's overrides, in the order
@@ -1377,9 +1287,10 @@ class SessionServerWorker(Worker):
         finally:
             try:
                 if session.pending_engine_session_close:
-                    await self._close_engine_session(session)
+                    await self._engine_sessions.close_session(session)
             finally:
                 session.inflight = False
+                self._maybe_release_discarded_group_engine(session.group_id)
 
     def _session_max_len(self, session: _SessionState) -> int:
         """The longest sequence this session's turns may produce.
@@ -1433,11 +1344,12 @@ class SessionServerWorker(Worker):
         group = self._groups.get(part.group_id)
         if group is None:
             return
-        if self._retained_history_bytes:
+        retained_bytes = self._engine_sessions.retained_history_bytes
+        if retained_bytes:
             nbytes, task = await self._payload_writer.emit_part(
                 group.payload_shard,
                 part,
-                extra_pending_bytes=self._retained_history_bytes,
+                extra_pending_bytes=retained_bytes,
             )
         else:
             nbytes, task = await self._payload_writer.emit_part(
@@ -1586,8 +1498,8 @@ class SessionServerWorker(Worker):
             # does; a turn the agent declares nothing about did not end.
             turn.is_end = is_end.get(turn_index, is_end.get(str(turn_index), False))
         session.extra_fields_train = extra_fields_train
-        self._clear_session_history(session)
-        await self._close_engine_session(session)
+        self._engine_sessions.clear_history(session)
+        await self._engine_sessions.close_session(session)
 
         group.closed.add(session.traj_index)
         await self._maybe_finalize(group)
@@ -1780,9 +1692,9 @@ class SessionServerWorker(Worker):
         for sid in session_ids:
             self._sessions.pop(sid, None)
         for session in group.sessions.values():
-            self._clear_session_history(session)
+            self._engine_sessions.clear_history(session)
         self._groups.pop(group_id, None)
-        self._release_group_engine(group_id)
+        self._engine_sessions.release_group(group_id)
         return True
 
     async def _void_group(self, group_id: int, reason: str) -> None:
@@ -1800,6 +1712,7 @@ class SessionServerWorker(Worker):
             return
         group.discard_reason = reason
         group.discarded_at = time.monotonic()
+        self._engine_sessions.mark_group_discarded(group_id)
         group.closed.clear()
         group.rewarded.clear()
         group.rewards = []
@@ -1807,15 +1720,15 @@ class SessionServerWorker(Worker):
             if session.inflight:
                 session.pending_engine_session_close = True
             else:
-                await self._close_engine_session(session)
+                await self._engine_sessions.close_session(session)
             session.turns.clear()
             session.last_input = None
             session.last_output = None
             session.chat = None
-            self._clear_session_history(session)
+            self._engine_sessions.clear_history(session)
             session.extra_fields_train.clear()
             session.not_training_turns.clear()
-        self._release_group_engine(group_id)
+        self._maybe_release_discarded_group_engine(group_id)
         group.verify_result = None
         if reason == _WRITE_FAILED:
             self._metrics["session_server/payload_write_failed"] += 1

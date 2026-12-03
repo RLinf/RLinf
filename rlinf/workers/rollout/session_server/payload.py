@@ -25,13 +25,19 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 
 import asyncio
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
 import torch
 from ray.exceptions import RayActorError
 
-from rlinf.scheduler.channel import Channel, Collector, register_collector
+from rlinf.scheduler.channel import (
+    Channel,
+    ChannelContext,
+    Collector,
+    register_collector,
+)
 from rlinf.scheduler.collective import PeerCommunicationError
 from rlinf.utils.logging import get_logger
 
@@ -47,6 +53,7 @@ __all__ = [
     "PayloadPart",
     "PayloadDiscard",
     "GroupPayload",
+    "SpilledGroupPayload",
     "PayloadCollector",
     "PayloadWriter",
     "extract_topk_logprobs",
@@ -161,20 +168,82 @@ class GroupPayload:
     parts: list[PayloadPart]
 
 
+@dataclass(frozen=True)
+class SpilledGroupPayload:
+    """Lightweight handle for a ``GroupPayload`` spilled to disk on rollout.
+
+    Stored inside the rollout-side payload channel queue when disk persistence
+    is enabled so rollout RAM retains only this index rather than full images
+    and token lists.
+    """
+
+    group_id: int
+    path: str
+    shared: bool = True
+
+
+def _write_payload_atomic(path: str, payload: GroupPayload) -> None:
+    tmp_path = f"{path}.tmp"
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def _unlink_if_exists(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def _load_payload_file(path: str) -> GroupPayload:
+    loaded = torch.load(path, weights_only=False)
+    if isinstance(loaded, dict) and "payload" in loaded:
+        loaded = loaded["payload"]
+    if not isinstance(loaded, GroupPayload):
+        raise TypeError(
+            f"Expected GroupPayload in spilled payload file {path!r}, "
+            f"found {type(loaded).__name__}."
+        )
+    return loaded
+
+
 @register_collector("payload")
 class PayloadCollector(Collector):
     """Accumulate a group's parts on the payload channel.
 
     Parts are accumulated per key and held until the finalize part (``last``)
     arrives, at which point the group's parts are emitted as one
-    :class:`GroupPayload` and the key's state is dropped. A
-    :class:`PayloadDiscard` drops the key's state and emits nothing. The
-    channel serializes same-key puts, so the accumulation needs no locking.
+    :class:`GroupPayload` (or spilled atomically to disk as a lightweight
+    :class:`SpilledGroupPayload` handle when ``persist_dir`` is configured)
+    and the key's pending state is dropped. A :class:`PayloadDiscard` drops
+    the key's state and emits nothing. The channel serializes same-key puts,
+    so the accumulation needs no locking.
     """
 
     def __init__(self) -> None:
-        """Initialize with no pending groups."""
+        """Initialize with no pending groups and in-memory emission."""
         self._pending: dict[Any, list[PayloadPart]] = {}
+        self._persist_dir: Optional[str] = None
+        self._shared_storage: bool = True
+        self._channel_name: str = "payload"
+        self._spill_seq: int = 0
+
+    def setup(self, ctx: ChannelContext) -> None:
+        """Configure optional rollout-side disk spilling from channel options."""
+        persist_dir = ctx.options.get("persist_dir")
+        if persist_dir:
+            self._persist_dir = os.path.join(
+                os.path.abspath(str(persist_dir)), "payloads"
+            )
+        else:
+            self._persist_dir = None
+        self._shared_storage = bool(ctx.options.get("shared_storage", True))
+        self._channel_name = ctx.name.replace(os.sep, "_")
 
     def collect(self, item: Any, key: Any) -> Iterator[tuple[Any, Any]]:
         """Fold one part into its key's state.
@@ -185,7 +254,8 @@ class PayloadCollector(Collector):
             key: The key the item was put under.
 
         Yields:
-            ``(key, GroupPayload)`` when the item finalizes the group;
+            ``(key, GroupPayload)`` (or ``(key, SpilledGroupPayload)`` when
+            disk persistence is enabled) when the item finalizes the group;
             nothing otherwise.
 
         Raises:
@@ -204,7 +274,42 @@ class PayloadCollector(Collector):
         parts.append(item)
         if item.last:
             del self._pending[key]
-            yield key, GroupPayload(group_id=item.group_id, parts=parts)
+            payload = GroupPayload(group_id=item.group_id, parts=parts)
+            if self._persist_dir is not None:
+                os.makedirs(self._persist_dir, exist_ok=True)
+                self._spill_seq += 1
+                file_path = os.path.join(
+                    self._persist_dir,
+                    f"payload_{self._channel_name}_{time.time_ns():020d}_"
+                    f"{self._spill_seq:08d}_g{item.group_id}.pt",
+                )
+                _write_payload_atomic(file_path, payload)
+                yield (
+                    key,
+                    SpilledGroupPayload(
+                        group_id=item.group_id,
+                        path=file_path,
+                        shared=self._shared_storage,
+                    ),
+                )
+                return
+            yield key, payload
+
+    def on_get(self, item: Any, key: Any) -> Any:
+        """Materialize node-local spilled payloads on the rollout channel worker."""
+        del key
+        if isinstance(item, SpilledGroupPayload) and not item.shared:
+            payload = _load_payload_file(item.path)
+            _unlink_if_exists(item.path)
+            return payload
+        return item
+
+    def on_remove_key(self, key: Any, dropped_items: list[Any]) -> None:
+        """Clean up pending parts and any spilled files dropped with ``key``."""
+        self._pending.pop(key, None)
+        for item in dropped_items:
+            if isinstance(item, SpilledGroupPayload):
+                _unlink_if_exists(item.path)
 
 
 class PayloadWriter:
@@ -505,6 +610,8 @@ def create_payload_channels(
     num_shards: int = 1,
     producer: Any = None,
     node_rank: Optional[int] = None,
+    persist_dir: Optional[str] = None,
+    shared_storage: bool = True,
 ) -> list[Channel]:
     """Create the payload channels that sit beside one session server.
 
@@ -523,12 +630,24 @@ def create_payload_channels(
             resolve the node when ``node_rank`` is None.
         node_rank: Explicit node for the channels; takes precedence over
             ``producer``.
+        persist_dir: Optional rollout-side spill directory passed to
+            :class:`PayloadCollector`. ``None`` keeps zero-disk-I/O in-memory
+            buffering.
+        shared_storage: Whether ``persist_dir`` is mounted at the same path
+            on rollout and actor nodes (actors read spilled files directly).
+            Set ``False`` for node-local disks so the rollout-side
+            ``ChannelWorker`` reads and streams the payload on ``get``.
 
     Returns:
         The channels indexed by shard.
     """
     if num_shards < 1:
         raise ValueError(f"num_shards must be >= 1, got {num_shards}.")
+    hook_options = (
+        {"persist_dir": persist_dir, "shared_storage": shared_storage}
+        if persist_dir
+        else None
+    )
     channels = []
     for shard in range(num_shards):
         shard_name = name if num_shards == 1 else f"{name}_{shard}"
@@ -538,6 +657,7 @@ def create_payload_channels(
                 collector=PayloadCollector,
                 producers=None if producer is None else [producer],
                 node_rank=node_rank,
+                hook_options=hook_options,
             )
         )
     return channels
@@ -591,17 +711,18 @@ def file_payload_path_for(locator: str) -> Optional[str]:
 
 
 def fetch_group_payload(payload_ref: Any, payload_channels: Any) -> GroupPayload:
-    """Load one delivered group's payload from disk or its payload channel.
+    """Load one delivered group's payload from its payload channel or disk.
 
-    For a ``file://`` locator persisted by ``RolloutBufferWorker``, the file is
-    read without deleting it; the buffer worker owns file cleanup and removes
-    dispatched files only after the training step completes. For a
-    ``channel://`` locator, the group is fetched from the channel and its key
-    is removed immediately so no empty queue remains.
+    For a ``file://`` locator (used when restoring ready groups persisted from
+    a prior run), the file is loaded directly and unlinked after reading. For a
+    ``channel://`` locator, the group (or a shared-storage
+    :class:`SpilledGroupPayload` handle) is fetched from the rollout-side
+    channel and its key is removed immediately; if a spilled handle is
+    returned, the actor reads the file directly and unlinks it.
 
     Args:
-        payload_ref: ``PayloadRef`` naming either a ``file://`` or
-            ``channel://`` payload location.
+        payload_ref: ``PayloadRef`` naming either a ``channel://`` or
+            ``file://`` payload location.
         payload_channels: Payload channels passed to the actor, required for
             ``channel://`` locators.
 
@@ -610,13 +731,8 @@ def fetch_group_payload(payload_ref: Any, payload_channels: Any) -> GroupPayload
     """
     file_path = file_payload_path_for(payload_ref.locator)
     if file_path is not None:
-        record = torch.load(file_path, weights_only=False)
-        payload = record["payload"]
-        if not isinstance(payload, GroupPayload):
-            raise TypeError(
-                f"Expected GroupPayload in persisted buffer file {file_path!r}, "
-                f"found {type(payload).__name__}."
-            )
+        payload = _load_payload_file(file_path)
+        _unlink_if_exists(file_path)
         return payload
 
     assert payload_channels is not None, (
@@ -625,6 +741,18 @@ def fetch_group_payload(payload_ref: Any, payload_channels: Any) -> GroupPayload
         "the session server is enabled."
     )
     channel = payload_channel_for(payload_ref.locator, payload_channels)
-    payload = channel.get(key=payload_ref.key)
+    item = channel.get(key=payload_ref.key)
     channel.remove_key(key=payload_ref.key, async_op=True)
-    return payload
+    if isinstance(item, SpilledGroupPayload):
+        if not os.path.exists(item.path):
+            raise FileNotFoundError(
+                f"Spilled payload file {item.path!r} is not visible on the "
+                "actor node. Mount rollout_buffer.persist_dir on shared "
+                "storage across rollout and actor nodes, or set "
+                "rollout_buffer.persist_shared_fs=False to stream node-local "
+                "spilled payloads through the rollout channel worker."
+            )
+        payload = _load_payload_file(item.path)
+        _unlink_if_exists(item.path)
+        return payload
+    return item

@@ -157,8 +157,14 @@ class IncrementalEpisodeTokens:
         self.response_logprobs = []
         self.response_topk_ids = []
         self.response_topk_logprobs = []
-        self.pixel_chunks = [_squeeze_leading_batch(inputs["pixel_values"])]
-        self.grid_chunks = [_squeeze_leading_batch(inputs["image_grid_thw"])]
+        self.pixel_chunks = []
+        pixel_values = inputs.get("pixel_values")
+        if pixel_values is not None:
+            self.pixel_chunks.append(_squeeze_leading_batch(pixel_values))
+        self.grid_chunks = []
+        image_grid_thw = inputs.get("image_grid_thw")
+        if image_grid_thw is not None:
+            self.grid_chunks.append(_squeeze_leading_batch(image_grid_thw))
         token_types = inputs.get("mm_token_type_ids")
         if torch.is_tensor(token_types):
             self.has_mm_token_types = True
@@ -188,8 +194,12 @@ class IncrementalEpisodeTokens:
             return False
         self.input_ids.extend(delta_ids)
         self.response_mask.extend([0] * len(delta_ids))
-        self.pixel_chunks.append(_squeeze_leading_batch(delta_inputs["pixel_values"]))
-        self.grid_chunks.append(_squeeze_leading_batch(delta_inputs["image_grid_thw"]))
+        pixel_values = delta_inputs.get("pixel_values")
+        if pixel_values is not None:
+            self.pixel_chunks.append(_squeeze_leading_batch(pixel_values))
+        image_grid_thw = delta_inputs.get("image_grid_thw")
+        if image_grid_thw is not None:
+            self.grid_chunks.append(_squeeze_leading_batch(image_grid_thw))
         if self.has_mm_token_types:
             delta_types = delta_inputs.get("mm_token_type_ids")
             if torch.is_tensor(delta_types):
@@ -239,16 +249,6 @@ class IncrementalEpisodeTokens:
     def build_sample(self) -> dict[str, torch.Tensor]:
         """Materialize the packed training sample for the actor forward pass."""
         sequence = torch.tensor(self.input_ids, dtype=torch.long)
-        pixels = (
-            torch.cat(self.pixel_chunks, dim=0)
-            if len(self.pixel_chunks) > 1
-            else self.pixel_chunks[0].clone()
-        )
-        grids = (
-            torch.cat(self.grid_chunks, dim=0)
-            if len(self.grid_chunks) > 1
-            else self.grid_chunks[0].clone()
-        )
         if self.response_positions:
             response_index = torch.tensor(self.response_positions, dtype=torch.long)
             response_logprobs = torch.tensor(
@@ -262,11 +262,21 @@ class IncrementalEpisodeTokens:
         sample: dict[str, torch.Tensor] = {
             "input_ids": sequence,
             "attention_mask": torch.ones_like(sequence, dtype=torch.long),
-            "pixel_values": pixels,
-            "image_grid_thw": grids,
             "response_logprobs": response_logprobs,
             "response_index": response_index,
         }
+        if self.pixel_chunks:
+            sample["pixel_values"] = (
+                torch.cat(self.pixel_chunks, dim=0)
+                if len(self.pixel_chunks) > 1
+                else self.pixel_chunks[0].clone()
+            )
+        if self.grid_chunks:
+            sample["image_grid_thw"] = (
+                torch.cat(self.grid_chunks, dim=0)
+                if len(self.grid_chunks) > 1
+                else self.grid_chunks[0].clone()
+            )
         if self.has_mm_token_types:
             types = list(self.mm_token_type_ids)
             if len(types) < len(self.input_ids):

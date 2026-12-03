@@ -14,105 +14,134 @@
 
 """Control messages exchanged with a patched SGLang scheduler.
 
-SGLang 0.5.19 sends scheduler IPC as msgpack and only accepts
-``msgspec.Struct`` payloads (``BaseReq``). Plain dataclasses raise
-``TypeError: Cannot serialize object of type ... over msgpack IPC``.
-Opaque fields (worker address, placement, OmegaConf, method results)
-stay pickled inside a ``PickleWrapper``.
+SGLang >= 0.5.19 sends scheduler IPC as msgpack and only accepts
+``msgspec.Struct`` payloads (``BaseReq``), wrapping opaque fields inside
+``PickleWrapper``. Older SGLang releases (including 0.5.12) use pickle IPC
+with plain dataclasses and do not expose those helpers, so this module falls
+back to ``@dataclass`` definitions with pass-through unpacking when they are
+absent.
 """
 
+from dataclasses import dataclass
 from typing import Any, Optional
 
-from sglang.srt.managers.io_struct import (
-    BaseReq,
-    PickleWrapper,
-    hook_custom_types,
-    unwrap_from_pickle,
-    wrap_as_pickle,
+try:
+    from sglang.srt.managers import io_struct as _sglang_io_struct
+except ImportError:
+    _sglang_io_struct = None
+
+_BaseReq = getattr(_sglang_io_struct, "BaseReq", None)
+_PickleWrapper = getattr(_sglang_io_struct, "PickleWrapper", None)
+_hook_custom_types = getattr(_sglang_io_struct, "hook_custom_types", None)
+_unwrap_from_pickle = getattr(_sglang_io_struct, "unwrap_from_pickle", None)
+_wrap_as_pickle = getattr(_sglang_io_struct, "wrap_as_pickle", None)
+
+_USE_MSGSPEC = (
+    _BaseReq is not None
+    and not getattr(_BaseReq, "__sphinx_mock__", False)
+    and getattr(_BaseReq, "__struct_config__", None) is not None
+    and _PickleWrapper is not None
+    and _hook_custom_types is not None
+    and _unwrap_from_pickle is not None
+    and _wrap_as_pickle is not None
 )
 
 
 def _seal(value: Any) -> Any:
-    if value is None or isinstance(value, PickleWrapper):
+    if value is None or isinstance(value, _PickleWrapper):
         return value
-    return wrap_as_pickle(value)
+    return _wrap_as_pickle(value)
 
 
-def _base_req_class_kwargs(base: Any) -> dict[str, Any]:
-    """Keywords accepted by ``class Sub(BaseReq, **kwargs)``.
+if _USE_MSGSPEC:
 
-    SGLang >= 0.5.19 defines ``BaseReq`` as a ``msgspec.Struct``. Subclasses
-    that add required fields must pass ``kw_only=True``, because the base
-    already has optional fields. A dataclass ``BaseReq`` (older SGLang) and
-    Sphinx's autodoc mock of sglang both reject that keyword in
-    ``__init_subclass__``, which fails the docs build.
-    """
-    if getattr(base, "__sphinx_mock__", False):
-        return {}
-    # Public on msgspec.Struct; absent on dataclasses and plain ABCs.
-    if getattr(base, "__struct_config__", None) is None:
-        return {}
-    return {"kw_only": True}
+    class AbortGenerationInput(_BaseReq, kw_only=True):
+        pass
 
+    class AbortGenerationOutput(_BaseReq, kw_only=True):
+        waiting_reqs: Optional[_PickleWrapper] = None
+        running_reqs: Optional[_PickleWrapper] = None
 
-_REQ_KWARGS = _base_req_class_kwargs(BaseReq)
+        def __post_init__(self):
+            self.waiting_reqs = _seal(self.waiting_reqs)
+            self.running_reqs = _seal(self.running_reqs)
 
+    class TaskMethodInput(_BaseReq, kw_only=True):
+        method_name: str
+        args: Optional[_PickleWrapper] = None
+        kwargs: Optional[_PickleWrapper] = None
 
-class AbortGenerationInput(BaseReq, **_REQ_KWARGS):
-    pass
+        def __post_init__(self):
+            self.args = _seal(self.args)
+            self.kwargs = _seal(self.kwargs)
 
+        def unpacked_args(self) -> tuple[list, dict]:
+            args = _unwrap_from_pickle(self.args) or []
+            kwargs = _unwrap_from_pickle(self.kwargs) or {}
+            return list(args), dict(kwargs)
 
-class AbortGenerationOutput(BaseReq, **_REQ_KWARGS):
-    waiting_reqs: Optional[PickleWrapper] = None
-    running_reqs: Optional[PickleWrapper] = None
+    class TaskMethodOutput(_BaseReq, kw_only=True):
+        method_name: str
+        result: Optional[_PickleWrapper] = None
 
-    def __post_init__(self):
-        self.waiting_reqs = _seal(self.waiting_reqs)
-        self.running_reqs = _seal(self.running_reqs)
+        def __post_init__(self):
+            self.result = _seal(self.result)
 
+        def unpacked_result(self) -> Any:
+            return _unwrap_from_pickle(self.result)
 
-class TaskMethodInput(BaseReq, **_REQ_KWARGS):
-    method_name: str
-    args: Optional[PickleWrapper] = None
-    kwargs: Optional[PickleWrapper] = None
+    class SyncHFWeightInput(_BaseReq, kw_only=True):
+        # The rollout's current pause mode during async training, None when not
+        # paused (i.e. the existing synchronous training path). Same values as the
+        # `rollout.pause_mode` config: "in_place" / "retract" / "drain".
+        pause_mode: Optional[str] = None
 
-    def __post_init__(self):
-        self.args = _seal(self.args)
-        self.kwargs = _seal(self.kwargs)
+    class SyncHFWeightOutput(_BaseReq, kw_only=True):
+        pass
 
-    def unpacked_args(self) -> tuple[list, dict]:
-        args = unwrap_from_pickle(self.args) or []
-        kwargs = unwrap_from_pickle(self.kwargs) or {}
-        return list(args), dict(kwargs)
+    _hook_custom_types(
+        AbortGenerationInput,
+        AbortGenerationOutput,
+        TaskMethodInput,
+        TaskMethodOutput,
+        SyncHFWeightInput,
+        SyncHFWeightOutput,
+    )
+else:
 
+    @dataclass
+    class AbortGenerationInput:
+        pass
 
-class TaskMethodOutput(BaseReq, **_REQ_KWARGS):
-    method_name: str
-    result: Optional[PickleWrapper] = None
+    @dataclass
+    class AbortGenerationOutput:
+        waiting_reqs: Any = None
+        running_reqs: Any = None
 
-    def __post_init__(self):
-        self.result = _seal(self.result)
+    @dataclass
+    class TaskMethodInput:
+        method_name: str
+        args: Any = None
+        kwargs: Any = None
 
-    def unpacked_result(self) -> Any:
-        return unwrap_from_pickle(self.result)
+        def unpacked_args(self) -> tuple[list, dict]:
+            return list(self.args or []), dict(self.kwargs or {})
 
+    @dataclass
+    class TaskMethodOutput:
+        method_name: str
+        result: Any = None
 
-class SyncHFWeightInput(BaseReq, **_REQ_KWARGS):
-    # The rollout's current pause mode during async training, None when not
-    # paused (i.e. the existing synchronous training path). Same values as the
-    # `rollout.pause_mode` config: "in_place" / "retract" / "drain".
-    pause_mode: Optional[str] = None
+        def unpacked_result(self) -> Any:
+            return self.result
 
+    @dataclass
+    class SyncHFWeightInput:
+        # The rollout's current pause mode during async training, None when not
+        # paused (i.e. the existing synchronous training path). Same values as the
+        # `rollout.pause_mode` config: "in_place" / "retract" / "drain".
+        pause_mode: Optional[str] = None
 
-class SyncHFWeightOutput(BaseReq, **_REQ_KWARGS):
-    pass
-
-
-hook_custom_types(
-    AbortGenerationInput,
-    AbortGenerationOutput,
-    TaskMethodInput,
-    TaskMethodOutput,
-    SyncHFWeightInput,
-    SyncHFWeightOutput,
-)
+    @dataclass
+    class SyncHFWeightOutput:
+        pass

@@ -148,14 +148,13 @@ class FSDPActor(FSDPModelManager, Worker):
 
         self._rollout_group_name = cfg.rollout.group_name
         self._component_placement = placement
-        self.is_pipeline = self._component_placement.is_disaggregated
+        self.is_pipeline = self._use_streaming_pipeline()
         self.ref_policy_state_dict = None
-        has_inference = (
+        if (
             self.is_pipeline
             and cfg.get("inference", None) is not None
             and self._component_placement.get_world_size("inference") > 0
-        )
-        if has_inference:
+        ):
             self._inference_group_name = cfg.inference.group_name
             self._inference_world_size = self._component_placement.get_world_size(
                 "inference"
@@ -166,8 +165,9 @@ class FSDPActor(FSDPModelManager, Worker):
             self._inference_world_size = 0
             self._inference_dst_map = None
         self.loss_agg_func = get_loss_agg_func(cfg.algorithm.loss_agg_func)
-        self.enable_offload = not self.is_pipeline and cfg.actor.get(
-            "enable_offload", False
+        self.enable_offload = (
+            not self._component_placement.is_disaggregated
+            and cfg.actor.get("enable_offload", False)
         )
         self.micro_batch_size = cfg.actor.micro_batch_size
         self.n_mini_batches = cfg.algorithm.n_minibatches
@@ -178,12 +178,7 @@ class FSDPActor(FSDPModelManager, Worker):
         self.enable_dynamic_batch_size = cfg.runner.get(
             "enable_dynamic_batch_size", False
         )
-        is_dynamic_ma = bool(
-            cfg.get("agentloop", {}).get("is_dynamic_rollout_batch", False)
-            if cfg.get("agentloop", None) is not None
-            else False
-        )
-        if self.is_pipeline and not is_dynamic_ma:
+        if self.is_pipeline:
             assert not self.enable_dp_load_balance, (
                 "DP load balance is not supported in pipeline mode."
             )
@@ -194,6 +189,10 @@ class FSDPActor(FSDPModelManager, Worker):
         self.variable_seq_lengths = self.cfg.actor.model.get(
             "variable_seq_lengths", False
         )
+
+    def _use_streaming_pipeline(self) -> bool:
+        """Whether this actor uses the disaggregated streaming pipeline path."""
+        return self._component_placement.is_disaggregated
 
     def init_worker(self) -> None:
         """
@@ -212,7 +211,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 is_fsdp=True,
             )
 
-        if self.enable_offload and not self.is_pipeline:
+        if self.enable_offload and not self._component_placement.is_disaggregated:
             self.offload_param_and_grad()
             self.offload_optimizer()
         self._setup_rollout_weight_dst_ranks()
@@ -330,7 +329,7 @@ class FSDPActor(FSDPModelManager, Worker):
                     v = v.to(torch.float32)
                 elif rollout_dtype is not None:
                     v = v.to(rollout_dtype)
-                if not self.is_pipeline:
+                if not self._component_placement.is_disaggregated:
                     v = reduce_tensor(v)
                 buffer[k] = v
             if bucket_idx == 0:
@@ -343,7 +342,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 send_handle.wait()
             send_handles = []
 
-            if not self.is_pipeline:
+            if not self._component_placement.is_disaggregated:
                 send_handle = self.send(
                     buffer,
                     self._rollout_group_name,

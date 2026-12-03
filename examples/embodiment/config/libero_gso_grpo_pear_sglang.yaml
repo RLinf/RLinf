@@ -122,8 +122,7 @@ session_server:
   enable: True
   num_servers: 1
   payload_shards: 2
-  merge_continuous_turns: True
-  engine_streaming_session: True
+  engine_session: True
   keep_sessions_on_weight_sync: True
   topk_log_probs: 32
   generate_timeout_s: 1800.0

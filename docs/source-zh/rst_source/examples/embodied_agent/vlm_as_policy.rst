@@ -29,10 +29,10 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
    .. grid-item-card:: 硬件
       :text-align: center
 
-      2 机 16 × 80 GB GPU · 论文规模 4 机 32 卡 H200
+      单机 8 × B200 · 2–4 机（16–32 × 80 GB GPU）
 
-| **你将完成：** 安装环境 → 下载 ``Qwen3.8-27B`` → 启动多节点 Ray → 启动训练 → 观察 ``rollout/rewards``。
-| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · :doc:`多节点 Ray 集群 </rst_source/guides/multi_node>` · 所有节点共享可见的存储目录。
+| **你将完成：** 安装环境 → 下载 ``Qwen3.8-27B`` → 启动 Ray → 启动训练 → 观察 ``rollout/rewards``。
+| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · :doc:`多节点 Ray 集群 </rst_source/guides/multi_node>`\ （多机配置）· 所有节点共享可见的存储目录。
 
 单条轨迹中，模型读取相机画面与舍入后的基座坐标系机械臂位姿，在 ``<think>`` 内推理，然后输出 JSON 相对位姿。模拟器运行闭环 PD 与操作空间控制，直到机械臂到位、受阻停滞、任务完成或原生步数预算耗尽。
 
@@ -42,7 +42,7 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
 
    单条多轮轨迹：观察画面与位姿，在 ``<think>`` 中推理并输出 JSON 相对位姿，执行后继续下一轮，任务结束时获得稀疏 0/1 奖励。
 
-本实践背后的分离式异步采样与训练架构见 :doc:`index`。
+本实践背后的分离式异步采样与训练数据面见 :doc:`../../concepts/session_server_architecture` 与 :doc:`index`。
 
 任务
 ~~~~
@@ -61,8 +61,12 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
      - 第一阶段默认配置（2 机 16 卡，每步 8 组，160k 预算，开启 top-K score centering，默认 ``max_steps: 2`` 快速验证）
    * - LIBERO
      - ``libero_spatial``\ （Spatial）
+     - ``libero_spatial_grpo_pear_sglang_b200_1node.yaml``
+     - 第一阶段单机 8 × 180 GB B200 收敛配置（2 卡 Actor + 6 卡 3 个 TP2 副本，每步 8 组，160k 上下文，``reasoning_effort: xhigh``）
+   * - LIBERO
+     - ``libero_spatial``\ （Spatial）
      - ``libero_spatial_grpo_pear_sglang_a100_4node.yaml``
-     - 第一阶段 80 GB A100 收敛配置（4 机 32 卡，1 机 Actor + 3 机 6 个 TP4 副本，每步 32 组，32k 上下文，``reasoning_effort: low``）
+     - 第一阶段 80 GB A100 收敛配置（4 机 32 卡，2 机 Actor + 2 机 4 个 TP4 副本，每步 16 组，160k 上下文，``reasoning_effort: xhigh``）
    * - LIBERO
      - ``libero_gso``\ （Goal、Spatial、Object）
      - ``libero_gso_grpo_pear_sglang_paper.yaml``
@@ -132,12 +136,15 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
          * - 场景
            - 配置（``examples/embodiment/config/``）
            - 说明
+         * - 单机 B200 收敛验证（8 × 180 GB）
+           - ``libero_spatial_grpo_pear_sglang_b200_1node.yaml``
+           - ``cluster.num_nodes: 1``，2 卡 Actor + 6 卡 3 个 TP2 副本，每步 8 组，160k 上下文，``reasoning_effort: xhigh``
          * - 2 机默认（16 卡）
            - ``libero_gso_grpo_pear_sglang.yaml``
            - ``cluster.num_nodes: 2``，默认 ``max_steps: 2`` 快速验证
          * - 4 机 A100 收敛验证（32 × 80 GB）
            - ``libero_spatial_grpo_pear_sglang_a100_4node.yaml``
-           - ``cluster.num_nodes: 4``，6 个 TP4 副本，每步 32 组，``reasoning_effort: low``
+           - ``cluster.num_nodes: 4``，2 机 Actor + 2 机 4 个 TP4 副本，每步 16 组，160k 上下文，``reasoning_effort: xhigh``
          * - 4 机论文规模（32 卡）
            - ``libero_gso_grpo_pear_sglang_paper.yaml``
            - ``cluster.num_nodes: 4``，每步 128 组，``max_steps: 1000``
@@ -180,9 +187,9 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
             * - 缓冲与滞后上限
               - ``rollout_buffer.max_inflight_groups``、``rollout_buffer.max_buffered_groups``、``agentloop.max_actor_accept_staleness``
               - 让推理引擎保持满载，同时约束 policy 滞后。
-            * - 流式会话与缓存
-              - ``session_server.engine_streaming_session``、``session_server.merge_continuous_turns``、``session_server.payload_shards``
-              - 跨轮保持 KV/GDN 前缀缓存，并将多模态帧暂存在采样节点本地。
+            * - 引擎会话与缓存
+              - ``session_server.engine_session``、``session_server.keep_sessions_on_weight_sync``、``session_server.payload_shards``
+              - 通过非流式 SGLang 引擎会话（使用 ``session_params.rid`` 串联轮次）跨轮复用 KV/GDN 前缀缓存，并将多模态帧暂存在采样节点本地。
             * - SGLang 与 FSDP2 显存
               - ``rollout.sglang.attention_backend``、``rollout.sglang.max_mamba_cache_size``、``actor.fsdp_config.enable_gradient_accumulation``
               - 80 GB 显存下保持 ``attention_backend: null``、``max_mamba_cache_size: 256`` 与 ``enable_gradient_accumulation: False``。
@@ -245,7 +252,10 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
      - 实测运行参考
    * - ``libero_gso_grpo_pear_sglang.yaml``
      - 2 机（16 × 80 GB A100）
-     - FSDP2 单步更新约 8–10 秒；27B 跨机 NCCL 权重同步约 5 秒；第 2 轮起命中流式前缀缓存
+     - FSDP2 单步更新约 8–10 秒；27B 跨机 NCCL 权重同步约 5 秒；第 2 轮起命中前缀缓存
+   * - ``libero_spatial_grpo_pear_sglang_b200_1node.yaml``
+     - 单机（8 × 180 GB B200）
+     - LIBERO-Spatial 实测收敛：原始轨迹成功率由 ~0.9%（Steps 1–10）提升 13.3× 至 ~12.6%–14.5%（Steps 50–60），非零奖励组比例由 ~6.9% 提升至 ~56%–66%；配合复用 pinned activation pool，FSDP2 单步更新约 14 分钟（3 个 TP2 采样副本 + 2 卡 FSDP2 Actor，每步 8 组，160k 上下文，``reasoning_effort: xhigh``）
 
 常见问题
 --------
@@ -257,13 +267,14 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
    保持 ``actor.fsdp_config.enable_gradient_accumulation: False`` 与 ``actor.fsdp_config.gradient_checkpointing_use_reentrant: False``，让 FSDP2 在每个 micro-batch 逐层归约梯度，避免在显存中常驻未分片的 27B 完整梯度。
 
 **采样在凑满一个批次前长时间卡住**
-   调高 ``rollout.max_running_requests`` 或 ``rollout_buffer.max_inflight_groups`` 时，同步调大 ``rollout.sglang.max_mamba_cache_size``\ （默认 ``256``），确保每条活跃流式会话都有足够的循环状态槽位。
+   调高 ``rollout.max_running_requests`` 或 ``rollout_buffer.max_inflight_groups`` 时，同步调大 ``rollout.sglang.max_mamba_cache_size``\ （默认 ``256``），确保每条活跃引擎会话都有足够的循环状态槽位。
 
 延伸阅读
 --------
 
-- :doc:`index`：了解具身智能体架构、异步训练运转流程与单组多轮生命周期。
+- :doc:`../../concepts/session_server_architecture`：了解 Session Server 控制面 / 数据面分离架构与单组多轮生命周期。
+- :doc:`index`：浏览具身智能体示例与适用场景。
 - :doc:`../../guides/async_agentic`：调整准入上限、滞后上限与权重同步暂停模式。
-- :doc:`../../guides/session_server`：配置 session server、payload 分片与路由策略。
+- :doc:`../../guides/session_server`：配置 session server、payload 分片、引擎会话与路由策略。
 - :doc:`../../guides/multi_node`：多节点 Ray 集群与 ``RLINF_NODE_RANK`` 配置说明。
 - :doc:`../../reference/metrics`：查看 rollout、policy 滞后与训练指标。

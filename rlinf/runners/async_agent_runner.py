@@ -122,12 +122,16 @@ class AsyncAgentRunner(AgentRunner):
         self._session_router = session_router
         self._session_payload_channels: list[list[Channel]] = []
         if session_servers is not None:
+            persist_dir = cfg.rollout_buffer.get("persist_dir", None)
+            persist_shared_fs = bool(cfg.rollout_buffer.get("persist_shared_fs", True))
             for server_index, server in enumerate(session_servers):
                 self._session_payload_channels.append(
                     create_payload_channels(
                         f"SessionPayload-{server_index}",
                         num_shards=cfg.session_server.payload_shards,
                         producer=server,
+                        persist_dir=persist_dir,
+                        shared_storage=persist_shared_fs,
                     )
                 )
         # Resident serve() handles, filled by _start_session_servers and
@@ -230,6 +234,12 @@ class AsyncAgentRunner(AgentRunner):
             for url in instance_urls:
                 self._session_router.register_server(url).wait()
             router_url = self._session_router.get_router_url().wait()[0]
+        use_direct_engines = bool(
+            self.cfg.session_server.get(
+                "engine_session",
+                self.cfg.session_server.get("engine_streaming_session", False),
+            )
+        ) or (router_url is None)
         session_urls = []
         for server, payload_channels in zip(
             self._session_servers, self._session_payload_channels
@@ -243,7 +253,7 @@ class AsyncAgentRunner(AgentRunner):
                     router_url,
                     self.agent_output_channel,
                     payload_channels,
-                    engine_urls=instance_urls,
+                    engine_urls=instance_urls if use_direct_engines else None,
                 )
             )
             server.wait_until_serving().wait()
@@ -461,7 +471,6 @@ class AsyncAgentRunner(AgentRunner):
                             self._rollout_loaded_versions
                         ).wait()
                         self._push_loaded_versions_to_session_servers()
-                    self.rollout_buffer.ack_released_batch().wait()
                     # Called every step: the session server expires its
                     # discard records on this call, and its metrics join
                     # the step's rollout metrics. Every server-side value

@@ -36,13 +36,14 @@ from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
 from rlinf.utils.runner_utils import local_mkdir_safe
 from rlinf.workers.rollout.session_server.payload import (
+    SpilledGroupPayload,
     file_payload_locator_for,
     file_payload_path_for,
     payload_channel_for,
 )
 
-_PERSIST_FORMAT_VERSION = 1
-_PERSIST_FILE_PREFIX = "group_"
+_PERSIST_FORMAT_VERSION = 2
+_PERSIST_FILE_PREFIX = "meta_"
 _PERSIST_FILE_SUFFIX = ".pt"
 
 
@@ -552,9 +553,11 @@ class RolloutBufferWorker(Worker):
         self._persist_dir: Optional[str] = (
             os.path.abspath(persist_dir) if persist_dir else None
         )
+        self._persist_shared_fs = bool(
+            OmegaConf.select(cfg, "rollout_buffer.persist_shared_fs", default=True)
+        )
         self._persist_seq = 0
         self._persisted_files: dict[int, str] = {}
-        self._dispatched_files: list[str] = []
         self._restoring = False
 
     def _record_progress(
@@ -611,42 +614,58 @@ class RolloutBufferWorker(Worker):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._unlink_if_exists, path)
 
-    async def _persist_group(
+    async def _persist_metadata_index(
         self, result: Any, metadata: GroupMetadata, task_name: Optional[str]
-    ) -> tuple[GroupMetadata, str]:
-        """Persist one accepted group atomically to disk and return its path."""
+    ) -> Optional[str]:
+        """Persist lightweight group metadata (never SessionServer payload bytes).
+
+        On the SessionServer path, full payloads are spilled to disk directly by
+        the rollout-side ``PayloadCollector``; this worker only peeks the
+        lightweight :class:`SpilledGroupPayload` handle and writes a small
+        metadata index file for cross-restart recovery when shared storage is
+        enabled.
+        """
         assert self._persist_dir is not None
+        loop = asyncio.get_running_loop()
+        if result is None and metadata.payload_ref is not None:
+            if not self._persist_shared_fs:
+                return None
+            ref = metadata.payload_ref
+            channel = payload_channel_for(ref.locator, self._payload_channels)
+            peeked = await channel.peek_all(key=ref.key, async_op=True).async_wait()
+            spilled: Optional[SpilledGroupPayload] = None
+            for entry in peeked:
+                candidate = getattr(entry, "item", entry)
+                if isinstance(candidate, SpilledGroupPayload):
+                    spilled = candidate
+                    break
+            if spilled is None:
+                return None
+            local_mkdir_safe(self._persist_dir)
+            self._persist_seq += 1
+            file_path = os.path.join(
+                self._persist_dir,
+                f"{_PERSIST_FILE_PREFIX}{time.time_ns():020d}_{self._persist_seq:08d}{_PERSIST_FILE_SUFFIX}",
+            )
+            record = {
+                "format_version": _PERSIST_FORMAT_VERSION,
+                "kind": "payload_index",
+                "task_name": task_name,
+                "metadata": replace(metadata, payload_ref=None),
+                "payload_key": ref.key,
+                "payload_path": spilled.path,
+            }
+            await loop.run_in_executor(
+                None, self._write_record_atomic, file_path, record
+            )
+            return file_path
+
         local_mkdir_safe(self._persist_dir)
         self._persist_seq += 1
         file_path = os.path.join(
             self._persist_dir,
             f"{_PERSIST_FILE_PREFIX}{time.time_ns():020d}_{self._persist_seq:08d}{_PERSIST_FILE_SUFFIX}",
         )
-        loop = asyncio.get_running_loop()
-        if result is None and metadata.payload_ref is not None:
-            ref = metadata.payload_ref
-            channel = payload_channel_for(ref.locator, self._payload_channels)
-            payload = await channel.get(key=ref.key, async_op=True).async_wait()
-            await channel.remove_key(key=ref.key, async_op=True).async_wait()
-            record = {
-                "format_version": _PERSIST_FORMAT_VERSION,
-                "kind": "group_payload",
-                "task_name": task_name,
-                "metadata": replace(metadata, payload_ref=None),
-                "payload_key": ref.key,
-                "payload": payload,
-            }
-            await loop.run_in_executor(
-                None, self._write_record_atomic, file_path, record
-            )
-            updated_metadata = replace(
-                metadata,
-                payload_ref=PayloadRef(
-                    locator=file_payload_locator_for(file_path), key=ref.key
-                ),
-            )
-            return updated_metadata, file_path
-
         record = {
             "format_version": _PERSIST_FORMAT_VERSION,
             "kind": "direct_result",
@@ -655,7 +674,7 @@ class RolloutBufferWorker(Worker):
             "result": result,
         }
         await loop.run_in_executor(None, self._write_record_atomic, file_path, record)
-        return metadata, file_path
+        return file_path
 
     async def _restore_persisted_groups(self) -> None:
         """Reload ready groups left in ``persist_dir`` from an interrupted run."""
@@ -681,6 +700,7 @@ class RolloutBufferWorker(Worker):
         skipped_stale = 0
         skipped_equal_reward = 0
         skipped_invalid = 0
+        referenced_payload_paths: set[str] = set()
         current_version = self.buffer.min_loaded_version()
 
         for file_path in candidate_files:
@@ -720,9 +740,14 @@ class RolloutBufferWorker(Worker):
             metadata: GroupMetadata = record["metadata"]
             kind = record.get("kind")
             task_name = record.get("task_name", metadata.task_name)
+            payload_path = (
+                record.get("payload_path") if kind == "payload_index" else None
+            )
 
             if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
                 await self._remove_file(file_path)
+                if isinstance(payload_path, str):
+                    await self._remove_file(payload_path)
                 skipped_equal_reward += 1
                 continue
 
@@ -734,17 +759,30 @@ class RolloutBufferWorker(Worker):
                 > self.max_actor_accept_staleness
             ):
                 await self._remove_file(file_path)
+                if isinstance(payload_path, str):
+                    await self._remove_file(payload_path)
                 skipped_stale += 1
                 continue
 
-            if kind == "group_payload":
+            if kind == "payload_index":
+                if not isinstance(payload_path, str) or not os.path.exists(
+                    payload_path
+                ):
+                    self.log_warning(
+                        f"Skipping persisted metadata index whose spilled payload "
+                        f"file is missing: {payload_path!r}"
+                    )
+                    await self._remove_file(file_path)
+                    skipped_invalid += 1
+                    continue
                 metadata = replace(
                     metadata,
                     payload_ref=PayloadRef(
-                        locator=file_payload_locator_for(file_path),
+                        locator=file_payload_locator_for(payload_path),
                         key=record.get("payload_key", 0),
                     ),
                 )
+                referenced_payload_paths.add(os.path.abspath(payload_path))
                 result = None
             elif kind == "direct_result":
                 result = record.get("result")
@@ -769,10 +807,21 @@ class RolloutBufferWorker(Worker):
             self._persisted_files[group_id] = file_path
             restored += 1
 
+        payloads_dir = os.path.join(self._persist_dir, "payloads")
+        pruned_orphans = 0
+        if os.path.isdir(payloads_dir):
+            payload_entries = await loop.run_in_executor(None, os.listdir, payloads_dir)
+            for name in payload_entries:
+                full_path = os.path.abspath(os.path.join(payloads_dir, name))
+                if full_path not in referenced_payload_paths:
+                    await self._remove_file(full_path)
+                    pruned_orphans += 1
+
         self.log_info(
             f"RolloutBuffer restored {restored} ready group(s) from "
             f"{self._persist_dir} (skipped {skipped_stale} stale, "
-            f"{skipped_equal_reward} equal_reward, {skipped_invalid} invalid; "
+            f"{skipped_equal_reward} equal_reward, {skipped_invalid} invalid, "
+            f"pruned {pruned_orphans} orphan spilled payload(s); "
             f"buffered={self.buffer._buffered_groups()}/{self.buffer.rollout_batch_size})."
         )
 
@@ -949,16 +998,12 @@ class RolloutBufferWorker(Worker):
                 and metadata.group_id in self.buffer.group_tasks
             ):
                 task_name = self.buffer.group_tasks[metadata.group_id]
-                metadata, persisted_path = await self._persist_group(
+                persisted_path = await self._persist_metadata_index(
                     result, metadata, task_name
                 )
-                self._persisted_files[metadata.group_id] = persisted_path
+                if persisted_path is not None:
+                    self._persisted_files[metadata.group_id] = persisted_path
             self.buffer.record_result(result, metadata)
-            if self._persist_dir is not None:
-                self.log_info(
-                    f"RolloutBuffer persisted ready group {metadata.group_id} "
-                    f"(buffered={self.buffer._buffered_groups()}/{self.buffer.rollout_batch_size})"
-                )
             self._record_progress(rewards=metadata.rewards)
             if (
                 self.buffer.pending_release_version is not None
@@ -998,7 +1043,7 @@ class RolloutBufferWorker(Worker):
         for metadata, result in self.buffer.release_groups():
             persisted_path = self._persisted_files.pop(metadata.group_id, None)
             if persisted_path is not None:
-                self._dispatched_files.append(persisted_path)
+                await self._remove_file(persisted_path)
             if result is None:
                 delivery = GroupDelivery(
                     group_id=metadata.group_id,
@@ -1013,10 +1058,11 @@ class RolloutBufferWorker(Worker):
         """Drop a discarded group's payload from disk or its channel.
 
         The actor fetches payloads by key, so a group dropped here would
-        never be fetched and its queue or persisted file would leak.
-        Metadata without a payload ref or persisted file owns nothing to
-        release. A failed remove_key propagates: nothing else would ever
-        detect the leak.
+        never be fetched and its queue or persisted file would leak. For
+        SessionServer payloads spilled by ``PayloadCollector``, calling
+        ``channel.remove_key`` triggers ``PayloadCollector.on_remove_key`` to
+        delete the file locally on the rollout node without moving bytes
+        through Node 0.
         """
         persisted_path = self._persisted_files.pop(metadata.group_id, None)
         ref = metadata.payload_ref
@@ -1024,9 +1070,9 @@ class RolloutBufferWorker(Worker):
             file_path = file_payload_path_for(ref.locator)
             if file_path is not None:
                 await self._remove_file(file_path)
-                return
-            channel = payload_channel_for(ref.locator, self._payload_channels)
-            await channel.remove_key(key=ref.key, async_op=True).async_wait()
+            else:
+                channel = payload_channel_for(ref.locator, self._payload_channels)
+                await channel.remove_key(key=ref.key, async_op=True).async_wait()
         if persisted_path is not None:
             await self._remove_file(persisted_path)
 
@@ -1049,19 +1095,6 @@ class RolloutBufferWorker(Worker):
         self.buffer.pending_release_version = version
         if not self._restoring and self.buffer.can_release():
             await self._dispatch_release(self._rollout_channel)
-
-    async def ack_released_batch(self) -> None:
-        """Remove persisted files for batches the actor finished training on.
-
-        Called by the runner only after the training step returns, so an actor
-        crash mid-step leaves those ready groups on disk for automatic reload.
-        """
-        if not self._dispatched_files:
-            return
-        files = self._dispatched_files
-        self._dispatched_files = []
-        for file_path in files:
-            await self._remove_file(file_path)
 
     async def set_loaded_versions(self, versions: dict[int, int]):
         self.buffer.set_loaded_versions(versions)

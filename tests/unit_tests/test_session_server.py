@@ -2878,13 +2878,17 @@ class TestMultimodalStreamingSession:
                     "enable": False,
                     "host": "127.0.0.1",
                     "port": 0,
-                    "engine_streaming_session": True,
+                    "engine_session": True,
                     "keep_sessions_on_weight_sync": keep_sessions_on_weight_sync,
                     "topk_log_probs": topk_log_probs,
                 },
             }
         )
         cfg = validate_session_server_cfg(cfg)
+        from rlinf.workers.rollout.session_server.engine_session import (
+            EngineSessionManager,
+        )
+
         worker = SessionServerWorker.__new__(SessionServerWorker)
         worker._cfg = cfg
         worker._server_index = 0
@@ -2892,7 +2896,7 @@ class TestMultimodalStreamingSession:
         worker._sampling_params = {"temperature": 0, "max_new_tokens": 32}
         worker._return_logprob = True
         worker._verify_assembly = False
-        worker._engine_streaming_session = True
+        worker._engine_session = True
         worker._keep_sessions_on_weight_sync = keep_sessions_on_weight_sync
         worker._topk_log_probs = topk_log_probs
         worker._engine_session_capacity = 1_000_000
@@ -2906,10 +2910,16 @@ class TestMultimodalStreamingSession:
         worker._reported_sessions = {}
         worker._loaded_versions = [2]
         worker._router_client = router_client
-        worker._engine_clients = list(engine_clients or [])
-        worker._group_engine_idx = {}
-        worker._engine_active_groups = [0] * len(worker._engine_clients)
-        worker._retained_history_bytes = 0
+        worker._engine_sessions = EngineSessionManager(
+            capacity=worker._engine_session_capacity,
+            generate_timeout_s=worker._generate_timeout_s,
+            keep_sessions_on_weight_sync=keep_sessions_on_weight_sync,
+            log_warning=lambda _msg: None,
+        )
+        worker._engine_sessions.configure(
+            router_client=router_client,
+            engine_clients=list(engine_clients or []),
+        )
         worker._next_payload_shard = 0
         worker._metrics = {
             "session_server/prefix_continuous": 0,
@@ -3198,27 +3208,35 @@ class TestMultimodalStreamingSession:
         asyncio.run(_run_fallback())
 
     def test_least_loaded_engine_pinning_and_release(self):
-        """Direct engine pinning picks the least-loaded engine and releases the
-        count when a group is voided, avoiding group_id % N load skew."""
+        """Direct engine pinning picks the least-loaded engine, releases the
+        count on group completion/void, and ignores discarded groups."""
         worker, _ = self._make_worker(
             router_client=None,
             engine_clients=["eng-0", "eng-1"],
             keep_sessions_on_weight_sync=True,
             topk_log_probs=0,
         )
-        assert worker._engine_client_for_group(0) == "eng-0"
-        assert worker._engine_client_for_group(1) == "eng-1"
-        assert worker._engine_active_groups == [1, 1]
+        mgr = worker._engine_sessions
+        assert mgr.client_for_group(0) == "eng-0"
+        assert mgr.client_for_group(1) == "eng-1"
+        assert mgr._engine_active_groups == [1, 1]
 
         # Group 0 finishes; engine 0 now has 0 active groups while engine 1 has 1.
-        worker._release_group_engine(0)
-        assert worker._engine_active_groups == [0, 1]
+        mgr.release_group(0)
+        assert mgr._engine_active_groups == [0, 1]
 
         # Odd group_id 3 would hash to eng-1 under modulo, but least-loaded
         # assigns it to idle eng-0 and keeps it pinned there.
-        assert worker._engine_client_for_group(3) == "eng-0"
-        assert worker._engine_client_for_group(3) == "eng-0"
-        assert worker._engine_active_groups == [1, 1]
+        assert mgr.client_for_group(3) == "eng-0"
+        assert mgr.client_for_group(3) == "eng-0"
+        assert mgr._engine_active_groups == [1, 1]
+
+        # A discarded group cannot re-pin or inflate active counts.
+        mgr.mark_group_discarded(3)
+        mgr.release_group(3)
+        assert mgr._engine_active_groups == [0, 1]
+        assert mgr.client_for_group(3) is None
+        assert mgr._engine_active_groups == [0, 1]
 
     def test_multimodal_assembly_rejects_prompt_tokens_mismatch(self):
         """Read-side multimodal assembly verifies actor processor token count
@@ -3292,7 +3310,6 @@ class TestMultimodalStreamingSession:
         ok = assemble_group_payload(
             _make_payload(7),
             return_logprobs=True,
-            merge_continuous_turns=True,
             processor=_StubProcessor(),
         )
         assert ok.num_sequence == 1
@@ -3302,37 +3319,64 @@ class TestMultimodalStreamingSession:
             assemble_group_payload(
                 _make_payload(9),
                 return_logprobs=True,
-                merge_continuous_turns=True,
                 processor=_StubProcessor(),
             )
 
-    def test_assemble_group_payload_merges_continuous_token_turns(self):
-        """merge_continuous_turns=True folds continuous turns into one sequence
-        with a multi-turn response_mask and aligned rollout_logprobs."""
+        # Explicitly exceeding response_budget during replay raises instead of
+        # silently dropping the observation.
+        with pytest.raises(ValueError, match="Replay assembly dropped observation"):
+            assemble_group_payload(
+                _make_payload(7),
+                return_logprobs=True,
+                processor=_StubProcessor(),
+                response_budget=3,
+            )
+
+    def test_multimodal_assembly_handles_text_only_turns(self):
+        """Text-mode trajectories without images assemble without crashing on
+        empty pixel/grid chunks."""
+        import torch
+
+        class _TextOnlyProcessor:
+            def __call__(self, text, images=None, **kwargs):
+                del images, kwargs
+                n = 3 if text[0] == "SYS+U0" else 2
+                return {
+                    "input_ids": torch.arange(n, dtype=torch.long).unsqueeze(0),
+                }
+
         p0 = PayloadPart(
-            group_id=3,
+            group_id=12,
             traj_index=0,
             turn_index=0,
-            input_ids=[1, 2],
-            output_ids=[3, 4],
+            input_ids=[],
+            output_ids=[10, 11],
             logprobs=[-0.1, -0.2],
             version_start=1,
             weight_version=1,
             finish_reason={"type": "stop"},
+            delta_text="SYS+U0",
+            image_data=None,
+            output_text="a0",
+            prompt_tokens=3,
         )
         p1 = PayloadPart(
-            group_id=3,
+            group_id=12,
             traj_index=0,
             turn_index=1,
-            input_ids=[1, 2, 3, 4, 5],
-            output_ids=[6, 7],
-            logprobs=[-0.3, -0.4],
+            input_ids=[],
+            output_ids=[12],
+            logprobs=[-0.3],
             version_start=1,
             weight_version=2,
             finish_reason={"type": "stop"},
+            delta_text="+U1",
+            image_data=None,
+            output_text="a1",
+            prompt_tokens=7,
         )
         fin = PayloadPart(
-            group_id=3,
+            group_id=12,
             traj_index=-1,
             turn_index=-1,
             input_ids=[],
@@ -3345,7 +3389,7 @@ class TestMultimodalStreamingSession:
             rewards=[1.0],
             verdicts={
                 0: {
-                    "kept_lens": {0: 2, 1: 2},
+                    "kept_lens": {0: 2, 1: 1},
                     "continues_prev": [False, True],
                     "is_end": {0: False, 1: True},
                     "not_training": {},
@@ -3354,16 +3398,18 @@ class TestMultimodalStreamingSession:
             },
         )
         result = assemble_group_payload(
-            GroupPayload(group_id=3, parts=[p0, p1, fin]),
+            GroupPayload(group_id=12, parts=[p0, p1, fin]),
             return_logprobs=True,
-            merge_continuous_turns=True,
+            processor=_TextOnlyProcessor(),
         )
         assert result.num_sequence == 1
-        assert result.input_ids == [[1, 2, 3, 4, 5, 6, 7]]
-        assert result.prompt_lengths == [2]
+        assert result.multi_modal_inputs == [None]
+        assert result.prompt_lengths == [3]
         assert result.response_lengths == [5]
-        assert result.response_mask == [[False, False, True, True, False, True, True]]
-        assert result.rollout_logprobs == [[-0.1, -0.2, 0.0, -0.3, -0.4]]
+        assert result.response_mask == [
+            [False, False, False, True, True, False, False, True]
+        ]
+        assert result.rollout_logprobs == [[-0.1, -0.2, 0.0, 0.0, -0.3]]
         assert result.version_start == [1]
         assert result.version_end == [2]
         assert result.is_end == [True]

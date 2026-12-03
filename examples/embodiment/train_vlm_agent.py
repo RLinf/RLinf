@@ -15,7 +15,7 @@
 """Entry script for disaggregated async embodied VLM-as-Policy training.
 
 Launches the unified RLinf agentic stack for multimodal embodied policies:
-- ``SGLangWorker`` (server backend) + direct per-engine sessions (or ``SGLangRouterWorker`` when ``engine_streaming_session=False``)
+- ``SGLangWorker`` (server backend) + direct per-engine sessions (or ``SGLangRouterWorker`` when ``engine_session=False``)
 - ``SessionServerWorker`` (engine-side sessions + incremental payload)
 - ``EmbodiedVLMAgentLoopWorker`` + stateful ``EmbodiedEnvToolWorker``
 - ``RolloutBufferWorker`` (admission, DAPO equal-reward rejection, staleness)
@@ -108,7 +108,10 @@ def main(cfg) -> None:
     ]
     session_router = (
         None
-        if cfg.session_server.get("engine_streaming_session", False)
+        if cfg.session_server.get(
+            "engine_session",
+            cfg.session_server.get("engine_streaming_session", False),
+        )
         else SGLangRouterWorker.create_group(cfg, cfg.rollout.router).launch(
             cluster,
             name="SessionServerRouter",
