@@ -50,7 +50,13 @@ def test_external_worker_chat_and_lora_over_http():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, body))
-            self.send_response(400 if body.get("model") == "unknown" else 200)
+            status = 400 if body.get("model") == "unknown" else 200
+            if (
+                self.path == "/finish_weight_update"
+                and body.get("weight_version") == "reject"
+            ):
+                status = 409
+            self.send_response(status)
             self.end_headers()
             self.wfile.write(b'{"ok":true}')
 
@@ -95,6 +101,15 @@ def test_external_worker_chat_and_lora_over_http():
             )
             with pytest.raises(requests.HTTPError):
                 worker.generate_chat({"model": "unknown"})
+            with pytest.raises(requests.HTTPError):
+                worker.sync_lora_adapters(
+                    [_adapter("a")], {"a": {"w": torch.zeros(2)}}, "http", "reject"
+                )
+            assert calls[-1][0] == "/abort_weight_update"
+            count = len(calls)
+            with pytest.raises(RuntimeError, match="Restore the receiver"):
+                worker.generate_chat(prompt)
+            assert len(calls) == count
             worker.shutdown()
         finally:
             server.shutdown()
