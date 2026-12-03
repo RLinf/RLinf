@@ -237,7 +237,8 @@ class UnifiedRLTRoute(RLTRoute):
         forward_inputs["record_transition"] = record_transition[:, None]
         forward_inputs["actor_switch"] = (actor_switch & ~expert_takeover)[:, None]
         forward_inputs["intervention_requested"] = requested_expert_takeover[:, None]
-        result["intervene_flags"] = intervene_flags
+        if ctx.expert_model is not None:
+            result["intervene_flags"] = intervene_flags
         return RLTRouteOutput(actions=routed_actions, result=result)
 
 

@@ -1805,9 +1805,7 @@ def validate_embodied_cfg(cfg):
         )
         if not only_eval:
             loss_type = algorithm_cfg.get("loss_type")
-            assert loss_type != "embodied_dagger" and not is_rlt_loss(
-                loss_type
-            ), (
+            assert loss_type != "embodied_dagger" and not is_rlt_loss(loss_type), (
                 "Expected an algorithm.loss_type other than embodied_dagger or "
                 "RLT/FlexRLT prefix_off_policy for rollout_backend='phyai', "
                 f"got {loss_type!r}."

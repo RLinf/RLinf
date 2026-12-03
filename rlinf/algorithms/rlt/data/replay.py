@@ -307,9 +307,7 @@ class RLTReplayService:
         auto_reset = bool(env_cfg.get("auto_reset", False))
 
         chunk_len = int(rewards.shape[-1]) if rewards.dim() >= 2 else 1
-        subsample_stride = resolve_chunk_subsample_stride(
-            self.cfg, chunk_len=chunk_len
-        )
+        subsample_stride = resolve_chunk_subsample_stride(self.cfg, chunk_len=chunk_len)
         forward_inputs_flat = flat.get("forward_inputs")
         has_substeps = (
             subsample_stride is not None
@@ -414,7 +412,9 @@ class RLTReplayService:
 
         trajectory_length = int(trajectory.actions.shape[0])
         batch_size = int(trajectory.actions.shape[1])
-        action_dim = int(actions_flat.reshape(actions_flat.shape[0], chunk_len, -1).shape[-1])
+        action_dim = int(
+            actions_flat.reshape(actions_flat.shape[0], chunk_len, -1).shape[-1]
+        )
         actions_3d = actions_flat.reshape(-1, chunk_len, action_dim)
 
         def _done_like(tensor: torch.Tensor | None) -> torch.Tensor:
@@ -457,9 +457,7 @@ class RLTReplayService:
                 }
                 for idx in indices
             ]
-            record_flags = [
-                self._flat_record_transition(flat, idx) for idx in indices
-            ]
+            record_flags = [self._flat_record_transition(flat, idx) for idx in indices]
             env_transitions, env_completed = expand_env_subsampled_transitions(
                 curr_obs_seq=curr_seq,
                 next_obs_seq=next_seq,

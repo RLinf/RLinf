@@ -275,11 +275,15 @@ class _ActionBound(nn.Module):
             self._has_bounds = True
 
     @staticmethod
-    def _broadcast_bound(value: Any, flat_action_dim: int, *, name: str) -> torch.Tensor:
+    def _broadcast_bound(
+        value: Any, flat_action_dim: int, *, name: str
+    ) -> torch.Tensor:
         tensor = torch.as_tensor(value, dtype=torch.float32)
         if tensor.ndim == 0:
             return tensor.reshape(1, 1)
         flat = tensor.reshape(-1)
+        if flat.numel() == 0:
+            raise ValueError(f"actor_head.{name} must not be empty.")
         if flat.numel() == flat_action_dim:
             return flat.unsqueeze(0)
         if flat_action_dim % flat.numel() == 0:

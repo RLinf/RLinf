@@ -152,7 +152,7 @@ Output strategy 定义可以输出的最小完成 scope。Scope 完成后，它�
    * - RLT transition feature
      - ``PolicyOutput.forward_inputs``、精简的 ``EnvPart.next_rlt_obs`` 以及可选的
        ``EnvPart.intermediate_rlt_obs``
-     - Rollout 只为 next state（以及开启 ``algorithm.chunk_subsample_stride > 1``
+     - Rollout 只为 next state（以及启用 ``algorithm.chunk_subsample_stride``
        时的 stride 中间帧，发布前清空原始 ``EnvPart.intermediate_obs``）提取
        ``z_rl``、``proprio`` 和 ``ref_chunk``；``TrajectoryStep`` 在保存
        transition 前应用实际 intervention。

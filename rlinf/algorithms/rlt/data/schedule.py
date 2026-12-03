@@ -71,9 +71,7 @@ class RLTUpdateSchedule:
     ) -> RLTUpdatePlan:
         """Compute the number of learner updates currently due."""
         if not self.enabled:
-            raise RuntimeError(
-                "RLTUpdateSchedule.plan() requires an enabled schedule."
-            )
+            raise RuntimeError("RLTUpdateSchedule.plan() requires an enabled schedule.")
 
         replay_cfg = self.cfg.algorithm.replay_buffer
         min_buffer_size = int(

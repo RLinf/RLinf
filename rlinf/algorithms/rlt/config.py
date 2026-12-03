@@ -60,9 +60,21 @@ def is_rlt_loss(loss_type: Any) -> bool:
 
 def resolve_rlt_algorithm_name(cfg: Any) -> str:
     """Resolve the registered algorithm name from ``loss_type`` and/or ``algorithm.name``."""
-    algo_cfg = cfg.get("algorithm", {}) if hasattr(cfg, "get") else getattr(cfg, "algorithm", {})
-    loss_type = algo_cfg.get("loss_type", None) if hasattr(algo_cfg, "get") else getattr(algo_cfg, "loss_type", None)
-    raw_name = algo_cfg.get("name", None) if hasattr(algo_cfg, "get") else getattr(algo_cfg, "name", None)
+    algo_cfg = (
+        cfg.get("algorithm", {})
+        if hasattr(cfg, "get")
+        else getattr(cfg, "algorithm", {})
+    )
+    loss_type = (
+        algo_cfg.get("loss_type", None)
+        if hasattr(algo_cfg, "get")
+        else getattr(algo_cfg, "loss_type", None)
+    )
+    raw_name = (
+        algo_cfg.get("name", None)
+        if hasattr(algo_cfg, "get")
+        else getattr(algo_cfg, "name", None)
+    )
     configured_name = str(raw_name).strip().lower() if raw_name is not None else ""
 
     _, inferred_name = parse_rlt_loss_type(loss_type)

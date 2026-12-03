@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import asyncio
-import copy
 import gc
 import time
 from dataclasses import replace
@@ -25,10 +24,10 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.algorithms.expert import build_expert_model_config
 from rlinf.algorithms.rlt.config import is_rlt_loss
-from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
 from rlinf.algorithms.rlt.data.transition import (
     extract_prefix_obs_from_forward_inputs,
 )
+from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
 from rlinf.config import SupportedModel
 from rlinf.data.schema.embodied_types import (
     ActionPayload,
@@ -111,9 +110,7 @@ class MultiStepRolloutWorker(Worker):
         self.collect_transitions = self.cfg.rollout.get("collect_transitions", False)
         self.enable_dagger = self.algorithm_cfg.get("loss_type") == "embodied_dagger"
         self.enable_opd = self.algorithm_cfg.get("adv_type") == "opd"
-        self.enable_rlt = is_rlt_loss(
-            self.algorithm_cfg.get("loss_type")
-        )
+        self.enable_rlt = is_rlt_loss(self.algorithm_cfg.get("loss_type"))
         self.batch_bootstrap_inference = bool(
             self.cfg.rollout.get("batch_bootstrap_inference", False)
         )

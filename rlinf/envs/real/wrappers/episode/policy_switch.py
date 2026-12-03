@@ -67,7 +67,7 @@ class KeyboardRLTPolicySwitchRewardWrapper(KeyboardRLTPolicySwitchWrapper):
 
     def __init__(
         self,
-        env,
+        env: Any,
         *,
         device: str | None = None,
         success_reward: float = 1.0,

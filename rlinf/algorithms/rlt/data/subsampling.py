@@ -23,12 +23,9 @@ crossing episode boundaries.
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 
 from rlinf.algorithms.rlt.data.transition import (
-    RLT_SUBSTEP_PREFIX,
     apply_rlt_interventions,
 )
 from rlinf.data.schema.embodied_types import Trajectory
@@ -136,7 +133,9 @@ def expand_env_subsampled_transitions(
         chunk_done_steps = dones_seq[t].to(torch.bool).nonzero(as_tuple=True)[0]
         if chunk_done_steps.numel() > 0:
             terminal_offset = int(chunk_done_steps[0].item())
-            segments.append((seg_start, t + 1, (t - seg_start) * chunk_len + terminal_offset))
+            segments.append(
+                (seg_start, t + 1, (t - seg_start) * chunk_len + terminal_offset)
+            )
             seg_start = t + 1
             if not auto_reset:
                 break
@@ -164,10 +163,16 @@ def expand_env_subsampled_transitions(
 
         seg_actions = actions_seq[start_chunk:end_chunk].reshape(seg_steps, action_dim)
         seg_rewards = rewards_seq[start_chunk:end_chunk].reshape(seg_steps)
-        seg_terms = terminations_seq[start_chunk:end_chunk].reshape(seg_steps).to(torch.bool)
-        seg_truncs = truncations_seq[start_chunk:end_chunk].reshape(seg_steps).to(torch.bool)
+        seg_terms = (
+            terminations_seq[start_chunk:end_chunk].reshape(seg_steps).to(torch.bool)
+        )
+        seg_truncs = (
+            truncations_seq[start_chunk:end_chunk].reshape(seg_steps).to(torch.bool)
+        )
         seg_dones = dones_seq[start_chunk:end_chunk].reshape(seg_steps).to(torch.bool)
-        seg_intv = intervene_flags_seq[start_chunk:end_chunk].reshape(seg_steps).to(torch.bool)
+        seg_intv = (
+            intervene_flags_seq[start_chunk:end_chunk].reshape(seg_steps).to(torch.bool)
+        )
         seg_crit = [
             bool(record_flags[start_chunk + s // chunk_len]) for s in range(seg_steps)
         ]

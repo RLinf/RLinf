@@ -24,23 +24,23 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from rlinf.algorithms.rlt.learners.ac import RLTACAlgorithm
 from rlinf.algorithms.rlt.data.replay import RLTReplayService
-from rlinf.algorithms.rlt.rollout.route import (
-    RLTRouteContext,
-    UnifiedRLTRoute,
-    build_rlt_route,
-)
 from rlinf.algorithms.rlt.data.subsampling import (
     expand_env_subsampled_transitions,
     substep_obs_indices,
 )
-from rlinf.algorithms.rlt.learners.td3 import RLTTD3Algorithm
 from rlinf.algorithms.rlt.data.transition import (
     RLT_SUBSTEP_PREFIX,
     resolve_bootstrap_mask_source,
     resolve_chunk_subsample_stride,
     use_per_step_transition_replay,
+)
+from rlinf.algorithms.rlt.learners.ac import RLTACAlgorithm
+from rlinf.algorithms.rlt.learners.td3 import RLTTD3Algorithm
+from rlinf.algorithms.rlt.rollout.route import (
+    RLTRouteContext,
+    UnifiedRLTRoute,
+    build_rlt_route,
 )
 from rlinf.data.schema.embodied_types import (
     EnvPart,
@@ -152,8 +152,12 @@ def test_unified_prefix_route_real_and_sim_warmup_and_online(env_type: str):
         )
     )
     assert route.actor_routing_enabled(500)
-    assert torch.allclose(online_out.actions[0], torch.full((chunk_len, action_dim), -1.0))
-    assert torch.allclose(online_out.actions[1], torch.full((chunk_len, action_dim), 2.0))
+    assert torch.allclose(
+        online_out.actions[0], torch.full((chunk_len, action_dim), -1.0)
+    )
+    assert torch.allclose(
+        online_out.actions[1], torch.full((chunk_len, action_dim), 2.0)
+    )
     fi_online = online_out.result["forward_inputs"]
     assert torch.equal(fi_online["actor_switch"], torch.tensor([[False], [True]]))
     assert torch.equal(fi_online["record_transition"], torch.tensor([[False], [True]]))
@@ -278,8 +282,8 @@ def test_replay_service_filters_critical_phase_for_realworld_and_aligns_multi_ep
     terminations[5, 0, -1] = True
 
     curr_z = torch.arange(T, dtype=torch.float32).reshape(T, B, 1).expand(T, B, 4)
-    next_z = (torch.arange(T, dtype=torch.float32) + 100.0).reshape(T, B, 1).expand(
-        T, B, 4
+    next_z = (
+        (torch.arange(T, dtype=torch.float32) + 100.0).reshape(T, B, 1).expand(T, B, 4)
     )
     # Record steps 1 (truncated) and 3 (terminated); skip non-critical steps 0 and 2.
     record_flags = torch.tensor([[[False]], [[True]], [[False]], [[True]]])
@@ -402,7 +406,9 @@ def test_bootstrap_mask_source_terminations_vs_dones(mask_source: str):
     # With Q_online=0, reward=0, Q_next=10, gamma=0.9, horizon=2:
     # - mask_source="terminations": item 0 target = 8.1, item 1 target = 0 -> mean MSE = (8.1^2 + 0) / 2
     # - mask_source="dones": both items masked -> loss = 0.0
-    expected_loss = ((0.9**2 * 10.0) ** 2) / 2.0 if mask_source == "terminations" else 0.0
+    expected_loss = (
+        ((0.9**2 * 10.0) ** 2) / 2.0 if mask_source == "terminations" else 0.0
+    )
     assert loss.item() == pytest.approx(expected_loss, abs=1e-4)
 
 
@@ -564,17 +570,13 @@ def test_td3_target_actions_respect_configured_action_bound():
 
     # Unbounded TD3 target actions stay around +/-4.0 (NOT clipped to [-1, 1]).
     unbounded_policy = _build_policy("none")
-    act_none = algo.target_actions(
-        SimpleNamespace(target_model=unbounded_policy), obs
-    )
+    act_none = algo.target_actions(SimpleNamespace(target_model=unbounded_policy), obs)
     assert (act_none[:, 0] > 3.5).all()
     assert (act_none[:, 1] < -3.5).all()
 
     # Custom bounded TD3 target actions respect [-3.0, 3.0].
     bounded_policy = _build_policy("clamp", action_low=-3.0, action_high=3.0)
-    act_clamp = algo.target_actions(
-        SimpleNamespace(target_model=bounded_policy), obs
-    )
+    act_clamp = algo.target_actions(SimpleNamespace(target_model=bounded_policy), obs)
     assert (act_clamp <= 3.0).all() and (act_clamp >= -3.0).all()
     assert (act_clamp[:, 0] > 2.5).all()
 
@@ -771,9 +773,7 @@ def test_keyboard_rlt_policy_switch_reward_wrapper_and_composable_stack(monkeypa
     def _fake_presses(self):
         return queued_keys.pop(0) if queued_keys else []
 
-    monkeypatch.setattr(
-        KeyboardRLTPolicySwitchRewardWrapper, "presses", _fake_presses
-    )
+    monkeypatch.setattr(KeyboardRLTPolicySwitchRewardWrapper, "presses", _fake_presses)
     monkeypatch.setattr(
         KeyboardRLTPolicySwitchRewardWrapper, "log", lambda self, *a, **kw: None
     )
@@ -810,9 +810,7 @@ def test_keyboard_rlt_policy_switch_reward_wrapper_and_composable_stack(monkeypa
     assert info["rlt_policy_switch_event"] == "failure"
 
     # Composable list mode on WrapperStack.
-    monkeypatch.setattr(
-        KeyboardRLTPolicySwitchWrapper, "presses", lambda self: []
-    )
+    monkeypatch.setattr(KeyboardRLTPolicySwitchWrapper, "presses", lambda self: [])
     cfg = {
         "keyboard_reward_wrapper": ["rlt_policy_switch"],
         "keyboard_device": "dummy",
@@ -836,9 +834,11 @@ def test_async_sac_worker_respects_train_actor_steps(monkeypatch):
     )
 
     monkeypatch.setattr(dist, "barrier", lambda: None)
-    monkeypatch.setattr(Worker, "torch_platform", SimpleNamespace(
-        synchronize=lambda: None, empty_cache=lambda: None
-    ))
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(synchronize=lambda: None, empty_cache=lambda: None),
+    )
 
     worker = object.__new__(AsyncEmbodiedSACFSDPPolicy)
     worker.cfg = OmegaConf.create(
@@ -968,9 +968,7 @@ def test_expand_env_subsampled_transitions_overlapping_windows():
         assert tr.next_obs["z_rl"][0, 0, 0].item() == pytest.approx(
             float(start_step + C)
         )
-        expected_rewards = torch.arange(
-            start_step, start_step + C, dtype=torch.float32
-        )
+        expected_rewards = torch.arange(start_step, start_step + C, dtype=torch.float32)
         assert torch.allclose(tr.rewards.reshape(-1), expected_rewards)
         expected_actions = torch.stack(
             [expected_rewards, expected_rewards + 0.5], dim=-1
@@ -997,7 +995,9 @@ def test_expand_env_subsampled_transitions_mid_chunk_termination_and_interventio
 
     actions_seq = torch.zeros((2, C, A))
     actions_seq[0, 2] = torch.tensor([9.0, 8.0])  # human intervention at step 2
-    actions_seq[1] = 77.0  # next-episode actions must NEVER leak into episode 0 windows!
+    actions_seq[1] = (
+        77.0  # next-episode actions must NEVER leak into episode 0 windows!
+    )
 
     rewards_seq = torch.zeros((2, C))
     rewards_seq[0, 4] = 1.0
@@ -1146,9 +1146,7 @@ def test_replay_service_end_to_end_subsampling():
         8.0,
     ]
     for tr in buf.trajectories:
-        assert not any(
-            k.startswith(RLT_SUBSTEP_PREFIX) for k in tr.forward_inputs
-        )
+        assert not any(k.startswith(RLT_SUBSTEP_PREFIX) for k in tr.forward_inputs)
 
 
 # ---------------------------------------------------------------------------
@@ -1202,9 +1200,7 @@ def test_rlt_and_flex_rlt_loss_type_resolution_and_algorithm_build():
     assert isinstance(ac_algo, RLTACAlgorithm)
     assert ac_algo.algorithm_name == "ac"
 
-    td3_algo = build_rlt_algorithm(
-        _base_cfg("flex_rlt_td3", "deterministic_mlp")
-    )
+    td3_algo = build_rlt_algorithm(_base_cfg("flex_rlt_td3", "deterministic_mlp"))
     assert isinstance(td3_algo, RLTTD3Algorithm)
     assert td3_algo.algorithm_name == "td3"
 
@@ -1221,10 +1217,186 @@ def test_rlt_and_flex_rlt_loss_type_resolution_and_algorithm_build():
         == "td3"
     )
     with pytest.raises(ValueError, match="conflicts with algorithm.name"):
-        resolve_rlt_algorithm_name(
-            _base_cfg("rlt_ac", "fixed_std_mlp", name="td3")
-        )
+        resolve_rlt_algorithm_name(_base_cfg("rlt_ac", "fixed_std_mlp", name="td3"))
     with pytest.raises(ValueError, match="algorithm.name is required"):
-        resolve_rlt_algorithm_name(
-            _base_cfg("rlt", "fixed_std_mlp")
+        resolve_rlt_algorithm_name(_base_cfg("rlt", "fixed_std_mlp"))
+
+
+def test_unified_route_and_trajectory_step_preserve_realworld_interventions():
+    """Real-world env teleop interventions must not be wiped by UnifiedRLTRoute."""
+    from rlinf.data.schema.embodied_types import (
+        PolicyOutput,
+        PolicyPart,
+        TrajectoryStep,
+    )
+
+    route = UnifiedRLTRoute(
+        use_schedule=True,
+        warmup_updates=10,
+        default_critical_phase=False,
+        record_only_critical_phase=True,
+    )
+    batch, chunk_len, act_dim = 1, 4, 2
+    student_actions = torch.ones((batch, chunk_len, act_dim))
+    ref_chunk = torch.full((batch, chunk_len * act_dim), 0.5)
+    rlt_obs = {
+        "z_rl": torch.zeros((batch, 4)),
+        "proprio": torch.zeros((batch, 2)),
+        "ref_chunk": ref_chunk.clone(),
+    }
+    routed = route.route(
+        RLTRouteContext(
+            student_actions=student_actions,
+            result={"forward_inputs": dict(rlt_obs)},
+            rlt_obs=rlt_obs,
+            env_obs={},
+            version=20,
+            mode="train",
+            rlt_switch_flags=torch.ones((batch, chunk_len), dtype=torch.bool),
+            intervene_requested=None,
+            expert_model=None,
+            default_actor_switch=False,
         )
+    )
+    assert "intervene_flags" not in routed.result
+
+    human_actions = torch.full((batch, chunk_len * act_dim), 2.5)
+    human_flags = torch.tensor([[False, True, True, False]], dtype=torch.bool)
+    src = [TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 1)]
+    policy_part = PolicyPart(
+        sources=src,
+        obs={},
+        output=PolicyOutput(
+            forward_inputs=routed.result["forward_inputs"],
+            intervene_flags=routed.result.get("intervene_flags"),
+        ),
+    )
+    env_part = EnvPart(
+        sources=src,
+        transition=EnvTransition(
+            rewards=torch.zeros((batch, chunk_len)),
+            dones=torch.zeros((batch, chunk_len), dtype=torch.bool),
+            terminations=torch.zeros((batch, chunk_len), dtype=torch.bool),
+            truncations=torch.zeros((batch, chunk_len), dtype=torch.bool),
+            intervene_actions=human_actions,
+            intervene_flags=human_flags,
+        ),
+        next_rlt_obs=dict(rlt_obs),
+    )
+    step = TrajectoryStep.from_parts(
+        policy_part,
+        env_part,
+        rewards=torch.zeros((batch, chunk_len)),
+        collect_prev_infos=False,
+        include_final_value=False,
+        collect_transitions=True,
+        enable_rlt=True,
+    )
+    assert step.intervene_flags is not None
+    expected_flags = (
+        human_flags.reshape(batch, chunk_len, 1)
+        .expand(batch, chunk_len, act_dim)
+        .reshape(batch, -1)
+    )
+    assert torch.equal(step.intervene_flags, expected_flags)
+    # Even if an extra all-False policy flag is later merged, env teleop flags survive.
+    step.set_intervention_flags(torch.zeros((batch, chunk_len), dtype=torch.bool))
+    assert torch.equal(step.intervene_flags, expected_flags)
+
+
+def test_realworld_env_chunk_step_preserves_mid_chunk_termination_with_auto_reset():
+    """With auto_reset=True, RealWorldEnv.chunk_step keeps exact substep terminations."""
+    from rlinf.envs.real.env import RealWorldEnv
+
+    env = object.__new__(RealWorldEnv)
+    env.num_envs = 1
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.env = SimpleNamespace(envs=[])
+
+    step_calls = []
+    auto_reset_calls = []
+
+    def fake_step(action, auto_reset=True):
+        idx = len(step_calls)
+        step_calls.append(idx)
+        obs = {"states": torch.full((1, 2), float(idx))}
+        reward = torch.tensor([1.0 if idx == 1 else 0.0])
+        term = torch.tensor([idx == 1])
+        trunc = torch.tensor([False])
+        info = {"step_idx": idx}
+        return obs, reward, term, trunc, info
+
+    def fake_auto_reset(dones, final_obs, infos):
+        auto_reset_calls.append(dones.tolist())
+        reset_obs = {"states": torch.full((1, 2), -1.0)}
+        infos = dict(infos)
+        infos["final_observation"] = final_obs
+        return reset_obs, infos
+
+    env.step = fake_step
+    env._handle_auto_reset = fake_auto_reset
+
+    _, chunk_rewards, chunk_terms, chunk_truncs, _ = env.chunk_step(
+        torch.zeros((1, 4, 2))
+    )
+    assert step_calls == [0, 1]
+    assert auto_reset_calls == [[True]]
+    assert torch.equal(chunk_rewards, torch.tensor([[0.0, 1.0, 0.0, 0.0]]))
+    assert torch.equal(chunk_terms, torch.tensor([[False, True, False, False]]))
+    assert torch.equal(chunk_truncs, torch.tensor([[False, False, False, False]]))
+
+
+def test_td3_target_actions_tanh_no_double_squashing():
+    """TD3 target policy smoothing must clamp tanh outputs instead of applying tanh twice."""
+    torch.manual_seed(0)
+    policy = PrefixPolicy(
+        prefix_dim=4,
+        proprio_dim=2,
+        action_dim=2,
+        num_action_chunks=2,
+        ref_num_action_chunks=2,
+        actor_head_cfg={
+            "name": "deterministic_mlp",
+            "hidden_dims": [8],
+            "action_bound": "tanh",
+        },
+        critic_head_cfg={"name": "multi_q_mlp", "hidden_dims": [8]},
+    )
+    with torch.no_grad():
+        last_linear = policy.actor_head.mlp[-1]
+        last_linear.weight.zero_()
+        last_linear.bias.copy_(torch.tensor([5.0, -5.0, 5.0, -5.0]))
+
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "loss_type": "rlt_td3",
+                "target_policy_noise": 0.01,
+                "target_noise_clip": 0.02,
+                "q_weight": 1.0,
+                "bc_weight": 1.0,
+                "reference_dropout_prob": 0.5,
+                "entropy_tuning": {"alpha_type": "fixed_alpha"},
+            },
+            "actor": {
+                "model": {
+                    "num_action_chunks": 2,
+                    "action_dim": 2,
+                    "actor_head": {"name": "deterministic_mlp", "action_bound": "tanh"},
+                    "critic_head": {"name": "multi_q_mlp", "num_q_heads": 2},
+                }
+            },
+        }
+    )
+    algo = RLTTD3Algorithm(cfg)
+    obs = {
+        "z_rl": torch.zeros((2, 4)),
+        "proprio": torch.zeros((2, 2)),
+        "ref_chunk": torch.zeros((2, 4)),
+    }
+    act = algo.target_actions(SimpleNamespace(target_model=policy), obs)
+    # tanh(5) ~= 0.9999; double-tanh would compress into ~0.76.
+    assert (act[:, 0] > 0.95).all()
+    assert (act[:, 1] < -0.95).all()
+    assert (act.abs() <= 1.0).all()

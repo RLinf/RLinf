@@ -188,7 +188,7 @@ path.
        optional ``EnvPart.intermediate_rlt_obs``
      - Rollout extracts only ``z_rl``, ``proprio``, and ``ref_chunk`` for the
        next state (and for stride-sampled intermediate frames when
-       ``algorithm.chunk_subsample_stride > 1``, dropping raw
+       ``algorithm.chunk_subsample_stride`` is enabled, dropping raw
        ``EnvPart.intermediate_obs`` before publishing). ``TrajectoryStep``
        applies executed interventions before retaining the transition.
    * - Pipeline training target

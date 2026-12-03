@@ -202,9 +202,7 @@ class PhyAIRolloutWorker(Worker):
         )
         self.collect_transitions = bool(cfg.rollout.get("collect_transitions", False))
         self.algorithm_cfg = cfg.get("algorithm", {})
-        self.enable_rlt = is_rlt_loss(
-            self.algorithm_cfg.get("loss_type")
-        )
+        self.enable_rlt = is_rlt_loss(self.algorithm_cfg.get("loss_type"))
         self.collect_prev_infos = bool(cfg.rollout.get("collect_prev_infos", True))
         self.version = 0
         self.weight_syncer = None

@@ -1464,9 +1464,7 @@ def test_off_policy_bf16_gamma_exponentiates_in_fp32_before_casting():
     assert discount[0].item() < 1.0
 
     rewards = torch.ones((2, 8), dtype=torch.bfloat16)
-    discounted = RLTAlgorithm._discounted_chunk_rewards(
-        rewards, torch.bfloat16, gamma
-    )
+    discounted = RLTAlgorithm._discounted_chunk_rewards(rewards, torch.bfloat16, gamma)
     expected_r0 = sum(0.999**k for k in range(8))
     assert discounted.dtype == torch.bfloat16
     assert abs(discounted[0].item() - expected_r0) < 0.05

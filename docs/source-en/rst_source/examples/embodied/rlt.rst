@@ -204,7 +204,8 @@ During rollout:
    transitions into the replay buffer. Once warmup finishes, the Stage 2 actor
    takes over inside the critical phase.
 5. The replay buffer stores RLT transitions (and, when
-   ``algorithm.chunk_subsample_stride > 1``, expands overlapping stride-sampled
+   ``algorithm.chunk_subsample_stride`` is enabled, i.e.,
+   ``1 <= stride < num_action_chunks``, expands overlapping stride-sampled
    action chunks inside each episode without crossing episode boundaries):
 
 .. code-block:: text
@@ -681,7 +682,7 @@ Monitor runs in TensorBoard (``tensorboard --logdir ./logs``); see :doc:`Trainin
 
 - **Stage 1 SFT:** ``vla_loss`` (OpenPI action loss) and ``rlt_loss`` (RLT token loss).
 - **Stage 2 RL:** ``env/success_once``, ``eval/success_once``, ``critic/critic_loss``, ``actor/actor_loss``, ``actor/bc_loss``, and ``train/replay_buffer/size``.
-- **RLT routing & schedule diagnostics:** ``train/replay/actor_switch_rate``, ``train/replay/intervention_rate``, and ``train/rlt/ready_for_online``.
+- **RLT routing & schedule diagnostics:** ``train/replay/actor_switch_rate``, ``train/replay/intervention_rate``, and ``train/prefix/ready_for_online``.
 
 Experimental Results
 --------------------
@@ -701,4 +702,4 @@ Practical Notes
 - In Stage 2, set ``rollout.prefix_feature_model.model_path`` to the Stage 1 FSDP ``actor`` directory (for example ``.../checkpoints/global_step_<step>/actor``) without converting it to a bare ``model.safetensors``, because the RLT token module lives in the full wrapper checkpoint.
 - In Stage 2, do not point ``actor.model.model_path`` to the Stage 1 checkpoint — keep ``actor.model.model_path: null`` for scratch Stage 2 MLP training, and use ``runner.resume_dir`` or ``runner.ckpt_path`` to resume or load Stage 2 MLP weights.
 - Use ``keyboard_reward_wrapper: rlt_policy_switch`` (when automatic rewards exist) or ``rlt_policy_switch_reward`` (when combining phase switching with sparse keyboard rewards on one device) for real-robot switching; ManiSkill uses ``env.*.rlt_policy_switch`` instead.
-- Real-world configs default to ``algorithm.chunk_subsample_stride: 2`` (matching RLT Sec. V overlapping chunk subsampling); set it to ``1`` if you want to minimize rollout VLA forward passes on latency-sensitive setups.
+- Real-world configs default to ``algorithm.chunk_subsample_stride: 2`` (matching RLT Sec. V overlapping chunk subsampling); set it to ``null`` (or ``0``) to disable intermediate-frame feature extraction and minimize rollout VLA forward passes on latency-sensitive setups.

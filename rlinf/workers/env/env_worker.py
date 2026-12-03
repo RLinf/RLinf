@@ -510,8 +510,9 @@ class EnvWorker(Worker):
         elif chunk_dones.any():
             if "final_info" in infos:
                 final_info = infos["final_info"]
+                done_mask = chunk_dones.any(dim=-1)
                 for key in final_info["episode"]:
-                    env_info[key] = final_info["episode"][key][chunk_dones[:, -1]].cpu()
+                    env_info[key] = final_info["episode"][key][done_mask].cpu()
 
         intervene_actions = (
             infos["intervene_action"] if "intervene_action" in infos else None

@@ -15,10 +15,10 @@
 from collections.abc import Callable
 from typing import Any
 
-from rlinf.algorithms.rlt.learners.base import RLTAlgorithm
 from rlinf.algorithms.rlt.config import (
     resolve_rlt_algorithm_name,
 )
+from rlinf.algorithms.rlt.learners.base import RLTAlgorithm
 
 _ALGORITHM_BUILDERS: dict[
     str,

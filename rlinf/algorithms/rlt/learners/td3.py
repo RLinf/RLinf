@@ -116,7 +116,15 @@ class RLTTD3Algorithm(RLTAlgorithm):
             actor_head = getattr(context.target_model, "actor_head", None)
             if actor_head is None and hasattr(context.target_model, "module"):
                 actor_head = getattr(context.target_model.module, "actor_head", None)
-            if actor_head is not None and hasattr(actor_head, "bound_actions"):
+            action_bound = getattr(actor_head, "action_bound", None)
+            if (
+                action_bound is not None
+                and getattr(action_bound, "mode", None) == "tanh"
+            ):
+                # `actions` are already squashed into (-1, 1) by tanh; clamp
+                # instead of re-applying tanh to avoid double compression.
+                actions = (actions + noise).clamp(-1.0, 1.0)
+            elif actor_head is not None and hasattr(actor_head, "bound_actions"):
                 actions = actor_head.bound_actions(actions + noise)
             else:
                 actions = (actions + noise).clamp(-1.0, 1.0)

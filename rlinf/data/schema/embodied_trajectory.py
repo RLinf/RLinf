@@ -423,9 +423,7 @@ class AccumulatorOutput(TrajectoryOutput):
             is_rlt_loss,
         )
 
-        self._enable_rlt = is_rlt_loss(
-            cfg.algorithm.get("loss_type")
-        )
+        self._enable_rlt = is_rlt_loss(cfg.algorithm.get("loss_type"))
         self._env_reward_weight = cfg.get("reward", {}).get("env_reward_weight", 1.0)
         self._reward_weight = cfg.get("reward", {}).get("reward_weight", 1.0)
         self._env_algorithm_cfgs = {

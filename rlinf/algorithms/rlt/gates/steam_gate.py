@@ -21,12 +21,12 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
-from rlinf.algorithms.rlt.gates.steam_phase_head import SteamPhaseHead
 from rlinf.algorithms.rlt.gates.base import (
     RLT_GATE_INFO_KEYS,
     RoutingDecision,
     register_routing_gate,
 )
+from rlinf.algorithms.rlt.gates.steam_phase_head import SteamPhaseHead
 from rlinf.data.datasets.steam import BinaryPairDataCollator
 from rlinf.data.datasets.steam.pair_dataset import _to_uint8_hwc
 from rlinf.data.schema.embodied_types import TrajectorySource

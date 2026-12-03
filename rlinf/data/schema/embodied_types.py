@@ -597,7 +597,10 @@ class EnvPart:
                 split_batch_value(obs, split_sizes) for obs in self.intermediate_obs
             ]
             intermediate_observations = [
-                [per_substep_shards[k][index] for k in range(len(self.intermediate_obs))]
+                [
+                    per_substep_shards[k][index]
+                    for k in range(len(self.intermediate_obs))
+                ]
                 for index in range(len(split_sizes))
             ]
         else:
@@ -898,10 +901,19 @@ class TrajectoryStep:
             raise ValueError("Intervention flags must have shape [batch, chunk].")
 
         batch_size, chunk_count = intervene_flags.shape
-        expanded = intervene_flags.reshape(batch_size, chunk_count, 1).expand_as(
-            self.actions.reshape(batch_size, chunk_count, -1)
+        expanded = (
+            intervene_flags.reshape(batch_size, chunk_count, 1)
+            .expand_as(self.actions.reshape(batch_size, chunk_count, -1))
+            .reshape(batch_size, -1)
+            .to(torch.bool)
         )
-        self.intervene_flags = expanded.reshape(batch_size, -1).to(torch.bool)
+        if self.intervene_flags is not None:
+            self.intervene_flags = (
+                self.intervene_flags.to(device=expanded.device, dtype=torch.bool)
+                | expanded
+            )
+        else:
+            self.intervene_flags = expanded
 
     def set_transition_observations(
         self,

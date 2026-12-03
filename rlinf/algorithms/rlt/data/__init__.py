@@ -14,7 +14,7 @@
 
 """RLT transition processing, replay ingestion, subsampling, and update scheduling."""
 
-from rlinf.algorithms.rlt.data.replay import RLTReplayService, ReplayIngestResult
+from rlinf.algorithms.rlt.data.replay import ReplayIngestResult, RLTReplayService
 from rlinf.algorithms.rlt.data.schedule import RLTUpdatePlan, RLTUpdateSchedule
 from rlinf.algorithms.rlt.data.subsampling import (
     expand_env_subsampled_transitions,

@@ -37,8 +37,8 @@ import torch
 from omegaconf import OmegaConf
 
 from rlinf.algorithms.losses import compute_ppo_critic_loss
-from rlinf.algorithms.rlt import build_rlt_algorithm
 from rlinf.algorithms.refl_scorers import build_refl_scorer, register_refl_scorer
+from rlinf.algorithms.rlt import build_rlt_algorithm
 from rlinf.config import SupportedModel, validate_embodied_cfg
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
@@ -4362,8 +4362,8 @@ def _make_prefix_training_case(algorithm_name, critic_head):
 
 def test_prefix_algorithm_extends_only_losses_and_target_actions():
     from rlinf.algorithms.rlt import (
-        RLTAlgorithmRequirements,
         RLTAlgorithm,
+        RLTAlgorithmRequirements,
     )
     from rlinf.models.embodiment.base_policy import ForwardType
 
@@ -5748,8 +5748,12 @@ def test_prefix_zero_reference_dropout_preserves_actor_outputs_and_rng(algorithm
 )
 def test_prefix_td3_target_policy_smoothing(noise_sigma, noise_clip):
     from rlinf.models.embodiment.base_policy import ForwardType
+    from rlinf.models.embodiment.mlp_policy.heads import _ActionBound
 
     algorithm, context, batch = _make_prefix_training_case("td3", "multi_q_mlp")
+    context.target_model.actor_head.action_bound = _ActionBound(
+        mode="clamp", action_dim=4
+    )
     context.cfg.algorithm.target_policy_noise = noise_sigma
     context.cfg.algorithm.target_noise_clip = noise_clip
     algorithm = build_rlt_algorithm(context.cfg)
@@ -5818,7 +5822,9 @@ def test_prefix_td3_actor_uses_q1_with_optional_rlt_sampling(sample_actions):
 def test_prefix_td3_exploration_adds_noise_before_clamping(raw):
     from rlinf.models.embodiment.mlp_policy.heads import DeterministicMLPActor
 
-    actor = DeterministicMLPActor(1, 1, 1, {"hidden_dims": [], "noise_sigma": 0.5})
+    actor = DeterministicMLPActor(
+        1, 1, 1, {"hidden_dims": [], "noise_sigma": 0.5, "action_bound": "clamp"}
+    )
     linear = next(m for m in actor.mlp.modules() if isinstance(m, torch.nn.Linear))
     with torch.no_grad():
         linear.weight.zero_()
@@ -8117,8 +8123,8 @@ def test_prefix_rollout_supports_realworld_on_unified_route():
 
 
 def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
-    from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
     from rlinf.algorithms.rlt.gates.steam_gate import SteamRoutingGate
+    from rlinf.algorithms.rlt.rollout.runtime import RLTRolloutRuntime
     from rlinf.data.schema.embodied_types import ActionPayload
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 

@@ -19,13 +19,13 @@ import torch
 from omegaconf import OmegaConf
 
 from rlinf.algorithms.rlt.config import is_gate_trace_enabled
-from rlinf.algorithms.rlt.rollout.route import (
-    RLTRouteContext,
-    build_rlt_route,
-)
 from rlinf.algorithms.rlt.data.transition import (
     PREFIX_OBS_KEYS,
     RLT_TRANSITION_PREFIX,
+)
+from rlinf.algorithms.rlt.rollout.route import (
+    RLTRouteContext,
+    build_rlt_route,
 )
 from rlinf.data.schema.embodied_types import (
     ActionPayload,
@@ -258,9 +258,9 @@ class RLTRolloutRuntime:
             )
         )
         for key in PREFIX_OBS_KEYS:
-            output.result["forward_inputs"][f"{RLT_TRANSITION_PREFIX}{key}"] = (
-                features[key]
-            )
+            output.result["forward_inputs"][f"{RLT_TRANSITION_PREFIX}{key}"] = features[
+                key
+            ]
         return output.actions, output.result
 
     def action_payload(

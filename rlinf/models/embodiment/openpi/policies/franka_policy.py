@@ -91,7 +91,7 @@ class FrankaEEInputs(transforms.DataTransformFn):
 
         base_image = _parse_image(data["observation/image"])
         if self.use_extra_view_image:
-            if "observation/extra_view_image" not in data:
+            if data.get("observation/extra_view_image") is None:
                 raise KeyError(
                     "FrankaEEInputs(use_extra_view_image=True) requires "
                     "'observation/extra_view_image' in input data."

@@ -18,14 +18,14 @@ from typing import Any, Literal, Protocol
 import torch
 import torch.nn.functional as F
 
-from rlinf.algorithms.rlt.learners.capabilities import (
-    RLTAlgorithmRequirements,
-)
 from rlinf.algorithms.rlt.config import (
     resolve_rlt_algorithm_name,
 )
 from rlinf.algorithms.rlt.data.transition import (
     resolve_bootstrap_mask_source,
+)
+from rlinf.algorithms.rlt.learners.capabilities import (
+    RLTAlgorithmRequirements,
 )
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.mlp_policy.heads import (

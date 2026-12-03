@@ -2338,7 +2338,9 @@ def test_peg_insertion_go_to_rest_gripper_command(
         "_end_effector_action",
         lambda cmd: ee_cmds.append(float(cmd[0])) or False,
     )
-    monkeypatch.setattr(env, "_read_robot", lambda: SimpleNamespace(tcp_pose=tcp.copy()))
+    monkeypatch.setattr(
+        env, "_read_robot", lambda: SimpleNamespace(tcp_pose=tcp.copy())
+    )
     monkeypatch.setattr(env, "_move_action", lambda pose: None)
     monkeypatch.setattr(
         env, "_interpolate_move", lambda pose, timeout=1.5: lifted.append(pose.copy())

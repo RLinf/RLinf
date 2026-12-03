@@ -175,7 +175,7 @@ rollout 时：
 
 3. Stage 2 actor 的输入是 ``ref_chunk``、``z_rl`` 和 ``proprio``。
 4. 在 warmup 阶段（``algorithm.rlt_schedule`` 达到 ``ready_for_online`` 之前），统一路由在 critical phase 中继续执行 base VLA 的 ``ref_chunk``，同时把 critical phase transition 写入 replay buffer；warmup 完成后再将 critical phase 控制权交给 Stage 2 actor。
-5. replay buffer 存储 RLT transition（当 ``algorithm.chunk_subsample_stride > 1`` 时，会在同一 episode 内部按步长展开重叠的 action chunk，且绝不跨 episode 边界）：
+5. replay buffer 存储 RLT transition（当启用 ``algorithm.chunk_subsample_stride``，即 ``1 <= stride < num_action_chunks`` 时，会在同一 episode 内部按步长展开重叠的 action chunk，且绝不跨 episode 边界）：
 
 .. code-block:: text
 
@@ -608,7 +608,7 @@ Replay Buffer 与监控指标
 
 - **Stage 1 SFT**：``vla_loss``\ （OpenPI 动作预测损失）与 ``rlt_loss``\ （RLT token 损失）。
 - **Stage 2 RL**：``env/success_once``、``eval/success_once``、``critic/critic_loss``、``actor/actor_loss``、``actor/bc_loss`` 与 ``train/replay_buffer/size``。
-- **RLT 路由与调度诊断**：``train/replay/actor_switch_rate``、``train/replay/intervention_rate`` 与 ``train/rlt/ready_for_online``。
+- **RLT 路由与调度诊断**：``train/replay/actor_switch_rate``、``train/replay/intervention_rate`` 与 ``train/prefix/ready_for_online``。
 
 实验结果
 --------
@@ -628,4 +628,4 @@ Replay Buffer 与监控指标
 - Stage 2 中将 ``rollout.prefix_feature_model.model_path`` 指向 Stage 1 FSDP checkpoint 下的 ``actor`` 目录（例如 ``.../checkpoints/global_step_<step>/actor``），不要转成裸 ``model.safetensors``，因为 RLT token 模块保存在完整 wrapper checkpoint 中。
 - Stage 2 中不要将 ``actor.model.model_path`` 指向 Stage 1 checkpoint：从头训练 Stage 2 MLP 时保持 ``actor.model.model_path: null``，恢复或加载 Stage 2 MLP 权重使用 ``runner.resume_dir`` 或 ``runner.ckpt_path``。
 - 真机按键切换使用 ``keyboard_reward_wrapper: rlt_policy_switch``（已有自动奖励时）或 ``rlt_policy_switch_reward``（单键盘/三踏板同时做阶段切换与稀疏奖惩标注时）；ManiSkill 仿真使用 ``env.*.rlt_policy_switch``。
-- 真机配置默认启用 ``algorithm.chunk_subsample_stride: 2``（对齐论文 Sec. V 重叠 chunk 采样）；若真机对 rollout 推理延迟敏感，可将其设为 ``1`` 关闭中间帧特征提取。
+- 真机配置默认启用 ``algorithm.chunk_subsample_stride: 2``（对齐论文 Sec. V 重叠 chunk 采样）；若真机对 rollout 推理延迟敏感，可将其设为 ``null``（或 ``0``）以关闭中间帧特征提取。
