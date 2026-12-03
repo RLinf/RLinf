@@ -96,7 +96,7 @@ Setup and Run
 
       **1. Install**
 
-      Install the ``franka`` environment on both the Franka control node and the GPU training node. This installs the external ``RLinf-dexterous-hands[glove]`` package, which provides the decoupled glove driver, retargeting pipeline, and Ruiyan measured-feedback APIs:
+      Install the ``franka`` environment on both the Franka control node and the GPU training node. This installs the external ``RLinf-dexterous-hands[glove]>=0.2.0`` package, which provides the decoupled glove driver, retargeting pipeline, and Ruiyan measured-feedback APIs:
 
       .. code-block:: bash
 
@@ -107,7 +107,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         pip install -U "RLinf-dexterous-hands[glove]"
+         pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"
 
       The Franka arm backend defaults to ``franky``. To run on ROS Noetic with ``serl_franka_controllers``, install the ``franka-ros`` environment on the control node per :doc:`franka` and set ``backend: franka_ros`` under ``cluster.node_groups[*].hardware.configs[*]``.
 
@@ -156,7 +156,7 @@ Setup and Run
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` accepts either an inline mapping (shown above) or the path to a YAML file containing the independent ``glove``, ``retargeting``, and ``hand`` sections.
+      ``pipeline_config`` accepts either an inline mapping (shown above) or the path to a YAML file containing the independent ``glove``, ``retargeting``, and ``hand`` sections. The package bundles a ``psiglove_1`` example as ``builtin:psiglove_1_ruiyan_left``. A ``psiglove_2`` glove needs a ``retargeting.mapping_file`` with ADC endpoints measured on that glove.
 
       During teleoperation, the SpaceMouse puck drives 6-D arm motion and the data glove drives 6-D finger articulation:
 
@@ -211,7 +211,7 @@ Setup and Run
               require_feedback: true
 
             glove_config:
-              pipeline_config: ./configs/psiglove_ruiyan_left.yaml
+              pipeline_config: builtin:psiglove_1_ruiyan_left
               frequency: 60
               joint_lower_limits: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
               joint_upper_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
@@ -269,7 +269,7 @@ Monitor ``env/success_once``, reward-model probabilities, and SAC losses in Tens
      - Add your user to the ``dialout`` group (``sudo usermod -aG dialout "$USER"``) and re-login, then check the serial paths in ``end_effector_config`` and ``glove_config.pipeline_config``.
    * - Hand fingers do not follow the data glove
      - Engage the SpaceMouse left button (hold or toggle per ``left_button_mode``) and verify that ``glove_config.pipeline_config`` matches the glove type, hand side, and serial port.
-   * - Startup fails on ``command_interval_s`` or ``require_feedback``
-     - Upgrade ``RLinf-dexterous-hands[glove]`` on the control node, and check serial wiring and motor IDs if measured feedback is reported stale or missing.
+   * - Startup reports that ``RLinf-dexterous-hands>=0.2.0`` is required, or fails on ``command_interval_s`` or ``require_feedback``
+     - Run ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"`` on the control node, and check serial wiring and motor IDs if measured feedback is reported stale or missing.
    * - Reward model rejects checkpoint or reads the wrong camera view
      - Confirm ``reward.model.camera_keys`` matches the camera names and order recorded during reward training, and that every named camera is enabled in ``camera_serials``.

@@ -15,7 +15,7 @@
 """Ruiyan dexterous five-finger hand end-effector.
 
 This is a thin wrapper that delegates to the ``rlinf_dexhand``
-package (``pip install RLinf-dexterous-hands``) and adapts it to the
+package (``pip install "RLinf-dexterous-hands>=0.2.0"``) and adapts it to the
 :class:`EndEffector` interface used by the Franka env.
 """
 
@@ -36,7 +36,7 @@ class RuiyanHand(BaseHand):
 
     Install the driver package first::
 
-        pip install RLinf-dexterous-hands
+        pip install "RLinf-dexterous-hands>=0.2.0"
 
     Args:
         port: Serial device path, e.g. ``"/dev/ttyUSB0"``.
@@ -140,6 +140,12 @@ class RuiyanHand(BaseHand):
         try:
             self._driver.initialize()
             if self._require_feedback:
+                state = getattr(self._driver, "get_detailed_state", dict)()
+                if "feedback_valid" not in state:
+                    raise RuntimeError(
+                        "require_feedback needs RLinf-dexterous-hands>=0.2.0; "
+                        'run: pip install -U "RLinf-dexterous-hands>=0.2.0"'
+                    )
                 deadline = time.monotonic() + 1.0
                 while not self._driver.get_detailed_state()["feedback_valid"]:
                     if time.monotonic() >= deadline:

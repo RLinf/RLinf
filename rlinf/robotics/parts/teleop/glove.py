@@ -28,6 +28,22 @@ from ...actions import ActionKind
 from ..base import Features, Observation
 from .base import TeleopAction, TeleopDevice
 
+_DEXHAND_REQUIREMENT = "RLinf-dexterous-hands[glove]>=0.2.0"
+
+
+def _require_dexhand_pipeline() -> None:
+    """Fail clearly when ``rlinf_dexhand`` is missing or predates the pipeline."""
+    try:
+        import rlinf_dexhand.glove.driver  # noqa: F401
+        import rlinf_dexhand.pipeline  # noqa: F401
+    except ModuleNotFoundError as error:
+        if not (error.name or "").startswith("rlinf_dexhand"):
+            raise
+        raise ImportError(
+            f"The glove pipeline requires {_DEXHAND_REQUIREMENT}; "
+            f'run: pip install -U "{_DEXHAND_REQUIREMENT}"'
+        ) from error
+
 
 @TeleopDevice.register("glove")
 class Glove(TeleopDevice):
@@ -173,6 +189,7 @@ class Glove(TeleopDevice):
         )
 
     def _open(self) -> Any:
+        _require_dexhand_pipeline()
         config = self._load_pipeline_config()
         retargeter = self._build_retargeter(config)
         driver = self._build_driver(config)

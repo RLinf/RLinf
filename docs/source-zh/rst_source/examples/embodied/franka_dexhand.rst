@@ -96,7 +96,7 @@ Franka 灵巧手
 
       **1. 安装依赖**
 
-      在 Franka 控制节点与 GPU 训练节点安装 ``franka`` 环境。安装脚本会自动拉取外部依赖包 ``RLinf-dexterous-hands[glove]``，提供解耦的数据手套驱动、重定向管线以及睿研灵巧手实测反馈接口：
+      在 Franka 控制节点与 GPU 训练节点安装 ``franka`` 环境。安装脚本会自动拉取外部依赖包 ``RLinf-dexterous-hands[glove]>=0.2.0``，提供解耦的数据手套驱动、重定向管线以及睿研灵巧手实测反馈接口：
 
       .. code-block:: bash
 
@@ -107,7 +107,7 @@ Franka 灵巧手
 
       .. code-block:: bash
 
-         pip install -U "RLinf-dexterous-hands[glove]"
+         pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"
 
       Franka 机械臂默认使用 ``franky`` 后端。如需在 Ubuntu 20.04 上通过 ROS Noetic 与 ``serl_franka_controllers`` 控制机械臂，按 :doc:`franka` 在控制节点安装 ``franka-ros`` 环境，并在 ``cluster.node_groups[*].hardware.configs[*]`` 中添加 ``backend: franka_ros``。
 
@@ -156,7 +156,7 @@ Franka 灵巧手
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` 既可直接写内联字典（如上），也可填外部 YAML 文件路径，内部包含相互独立的 ``glove``、``retargeting`` 与 ``hand`` 三段配置。
+      ``pipeline_config`` 既可直接写内联字典（如上），也可填外部 YAML 文件路径，内部包含相互独立的 ``glove``、``retargeting`` 与 ``hand`` 三段配置。依赖包自带一份 ``psiglove_1`` 示例配置，可写成 ``builtin:psiglove_1_ruiyan_left``；``psiglove_2`` 手套需要在 ``retargeting.mapping_file`` 中提供在该手套上实测的 ADC 端点。
 
       遥操作中，SpaceMouse 旋钮控制机械臂 6 维笛卡尔运动，数据手套控制 6 维手指动作：
 
@@ -211,7 +211,7 @@ Franka 灵巧手
               require_feedback: true
 
             glove_config:
-              pipeline_config: ./configs/psiglove_ruiyan_left.yaml
+              pipeline_config: builtin:psiglove_1_ruiyan_left
               frequency: 60
               joint_lower_limits: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
               joint_upper_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
@@ -269,7 +269,7 @@ Franka 灵巧手
      - 将当前用户加入 ``dialout`` 组（``sudo usermod -aG dialout "$USER"``）并重新登录，再核对 ``end_effector_config`` 与 ``glove_config.pipeline_config`` 中的串口路径。
    * - 灵巧手手指不跟随数据手套动作
      - 触发 SpaceMouse 左键（按 ``left_button_mode`` 长按或点按切换），并检查 ``glove_config.pipeline_config`` 中的手套型号、左右手设置与串口是否正确。
-   * - 启动时因 ``command_interval_s`` 或 ``require_feedback`` 报错
-     - 在控制节点升级 ``RLinf-dexterous-hands[glove]``；如提示实测反馈过期或缺失，检查串口连线与电机 ID 配置。
+   * - 启动时提示需要 ``RLinf-dexterous-hands>=0.2.0``，或因 ``command_interval_s``、``require_feedback`` 报错
+     - 在控制节点执行 ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"``；如提示实测反馈过期或缺失，检查串口连线与电机 ID 配置。
    * - 奖励模型拒绝加载权重或读取视角错位
      - 确认 ``reward.model.camera_keys`` 与奖励训练时的相机名称及顺序完全一致，且所有目标相机均列在 ``camera_serials`` 中。

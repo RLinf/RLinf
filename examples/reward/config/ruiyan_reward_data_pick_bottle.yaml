@@ -63,7 +63,8 @@ env:
           right_button_labels_only: True
       - glove
     glove_config:
-      pipeline_config: /opt/rlinf-dexhand/configs/psiglove_2_ruiyan_left.yaml
+      # psiglove_2 + channel_linear + ruiyanhand YAML with a mapping_file measured on this glove.
+      pipeline_config: /path/to/psiglove_2_ruiyan_left.yaml
       frequency: 60
       joint_lower_limits: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
       joint_upper_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
