@@ -289,7 +289,7 @@ def behavior_processes(monkeypatch):
         process.get_activity_name.remote.return_value = "turning_on_radio"
         # A reset identifies each row by its actor and local index.
         index = len(processes)
-        process.reset.remote.side_effect = lambda rows: (
+        process.reset.remote.side_effect = lambda rows, *, instance_ids=None: (
             [(index, row) for row in rows],
             [{} for row in rows],
         )
