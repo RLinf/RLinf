@@ -131,6 +131,23 @@ class WteHttpClient:
         resp.raise_for_status()
         return resp.json() if resp.content else {}
 
+    async def post_collective(self, path: str, payload: dict, deadline: float) -> dict:
+        """Send a collective control request within the group's wall-clock deadline."""
+        import aiohttp
+
+        remaining = min(self.timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError(f"Weight transfer deadline expired before {path}")
+        timeout = aiohttp.ClientTimeout(total=remaining, ceil_threshold=float("inf"))
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            async with session.post(self.base_url + path, json=payload) as response:
+                response.raise_for_status()
+                return (
+                    await response.json(content_type=None)
+                    if await response.read()
+                    else {}
+                )
+
     def _get(self, path: str, timeout: Optional[float] = None) -> Any:
         resp = self._session.get(
             f"{self.base_url}{path}",
@@ -295,7 +312,8 @@ class WteHttpClient:
         is_checkpoint_format: bool = True,
     ) -> dict[str, Any]:
         """Push tensors over CUDA IPC WTE (base weights and #70513 LoRA)."""
-        del is_checkpoint_format
+        if not is_checkpoint_format:
+            raise ValueError("CUDA IPC updates require checkpoint-format tensors")
         if not tensors:
             return {"message": "empty"}
         self.ensure_wte_initialized()
