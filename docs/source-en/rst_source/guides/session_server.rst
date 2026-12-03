@@ -40,17 +40,17 @@ Startup config validation requires:
    * - Setting / Package
      - Requirement
    * - ``runner.async_mode`` & Actor
-     - ``True`` with a Megatron actor
+     - ``True`` with a Megatron or FSDP actor
    * - ``rollout.sglang.backend_type``
      - ``server``
    * - ``reward.reward_type``
-     - ``searchr1`` (Search-R1 agent)
+     - ``searchr1`` (Search-R1 agent) or ``embodied_vlm`` (embodied VLM agent)
    * - ``rollout.pause_mode``
      - ``retract`` or ``in_place`` (not ``drain``)
    * - ``cluster.auto_scheduler``
      - ``False``
    * - Python package
-     - ``sglang_router`` installed
+     - ``sglang_router`` installed (when ``session_server.engine_session`` is ``False``)
 
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
@@ -210,6 +210,20 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
+      * - ``engine_session``
+        - ``False``
+        - Pin each group directly to an SGLang engine instance and open non-streaming SGLang sessions (chained via ``session_params.rid``) for incremental multimodal/text turns.
+      * - ``keep_sessions_on_weight_sync``
+        - ``False``
+        - Keep active engine sessions open across weight syncs (avoids retaining full fallback image/text history in session server RAM; fallback mode requires bounded ``rollout_buffer.max_inflight_groups``).
+      * - ``engine_session_capacity``
+        - ``1000000``
+        - ``capacity_of_str_len`` passed to SGLang ``/open_session``.
+      * - ``topk_log_probs``
+        - ``0``
+        - When ``> 0``, request and record per-token top-K candidate log-probabilities from SGLang (used by PEAR score centering).
+
+   Rollout-side payload disk spilling is controlled by ``rollout_buffer.persist_dir`` (default ``null``, keeping zero-disk-I/O in-memory payload queues) and ``rollout_buffer.persist_shared_fs`` (default ``True``: actors read spilled files directly; set ``False`` for node-local disks so rollout-side payload channel workers stream them on demand).
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
@@ -248,7 +262,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Area
         - Limitation
       * - Runner & backend
-        - Requires the async runner, Megatron actor, SGLang server backend, and Search-R1 agent. To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+        - Requires the async runner, Megatron or FSDP actor, SGLang server backend, and Search-R1 or embodied VLM agent. To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters

@@ -40,17 +40,17 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
    * - 配置项 / 依赖
      - 要求
    * - ``runner.async_mode`` 与 Actor
-     - ``True``，且 Actor 使用 Megatron
+     - ``True``，且 Actor 使用 Megatron 或 FSDP
    * - ``rollout.sglang.backend_type``
      - ``server``
    * - ``reward.reward_type``
-     - ``searchr1``\ （Search-R1 Agent）
+     - ``searchr1``\ （Search-R1 Agent）或 ``embodied_vlm``\ （具身 VLM 智能体）
    * - ``rollout.pause_mode``
      - ``retract`` 或 ``in_place``\ （不支持 ``drain``）
    * - ``cluster.auto_scheduler``
      - ``False``
    * - Python 包
-     - 已安装 ``sglang_router``
+     - 已安装 ``sglang_router``\ （``session_server.engine_session`` 为 ``False`` 时）
 
 示例：Search-R1
 ~~~~~~~~~~~~~~~
@@ -210,6 +210,20 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - ``chat_template_kwargs``
         - ``{}``
         - 固定传给 ``/v1/chat/completions`` 模板的参数（如 ``clear_thinking``）。
+      * - ``engine_session``
+        - ``False``
+        - 将同组轨迹直接绑定到单个 SGLang 引擎实例并开启非流式引擎会话（通过 ``session_params.rid`` 串联轮次），用于增量多模态/文本轮次。
+      * - ``keep_sessions_on_weight_sync``
+        - ``False``
+        - 权重同步期间保持引擎会话不关闭，避免在 session server 内存中保留完整历史图像/文本（关闭时的回退重发模式需配合有界的 ``rollout_buffer.max_inflight_groups``）。
+      * - ``engine_session_capacity``
+        - ``1000000``
+        - 传给 SGLang ``/open_session`` 的 ``capacity_of_str_len``。
+      * - ``topk_log_probs``
+        - ``0``
+        - 大于 ``0`` 时从 SGLang 采集并记录逐 token top-K 候选 logprob（供 PEAR score centering 使用）。
+
+   采样侧 payload 落盘由 ``rollout_buffer.persist_dir``\ （默认 ``null``，纯内存零磁盘 I/O）与 ``rollout_buffer.persist_shared_fs``\ （默认 ``True``，Actor 直接读取落盘文件；节点本地盘设为 ``False``，由采样侧 Payload Channel Worker 按需读取并发送）控制。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
@@ -248,7 +262,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - 维度
         - 限制说明
       * - Runner 与后端
-        - 仅支持异步 Runner、Megatron Actor、SGLang Server 后端与 Search-R1 Agent；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+        - 仅支持异步 Runner、Megatron 或 FSDP Actor、SGLang Server 后端与 Search-R1 / 具身 VLM Agent；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
       * - 流式输出
         - 不支持逐 token 流式返回：``stream: true`` 时整轮结果以单个 chunk 返回，随后发送 ``[DONE]``。
       * - Chat 参数

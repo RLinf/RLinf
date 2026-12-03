@@ -14,6 +14,7 @@
 
 import os
 import warnings
+from contextlib import nullcontext
 from typing import ContextManager, Optional, Union
 
 import torch
@@ -41,6 +42,7 @@ from rlinf.hybrid_engines.fsdp import (
 )
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.optim import (
+    StreamedAdamW,
     build_adamw,
     validate_adam_mixed_precision,
 )
@@ -82,7 +84,9 @@ class FSDPModelManager:
         self._cfg = cfg
         self._logger = get_logger()
         self.torch_dtype = torch_dtype_from_precision(self._cfg.model.precision)
-        if self._cfg.get("optim", {}).get("use_fp32_master_params", False):
+        if self._cfg.get("optim", {}).get(
+            "use_fp32_master_params", False
+        ) or self._cfg.get("optim", {}).get("streamed_adamw", False):
             self._logger.info(
                 "[FSDP] Using AdamW with FP32 optimizer state and master weights "
                 "while preserving model parameter dtypes."
@@ -121,6 +125,7 @@ class FSDPModelManager:
             world_size, sharding_strategy=mesh_sharding
         )
         self._dp_group = gradient_reduction_group(self._device_mesh)
+        self._streamed_adamw: StreamedAdamW | None = None
 
         self._strategy = FSDPStrategyBase.create(
             self._cfg, world_size, self._dp_group, self._logger
@@ -194,6 +199,15 @@ class FSDPModelManager:
             trust_remote_code=True,
             attn_implementation=resolve_attn_implementation(),
         )
+        fp32_modules = tuple(
+            cfg.fsdp_config.get("mixed_precision", {}).get("fp32_modules", None) or ()
+        )
+        vision_cfg = getattr(model_config, "vision_config", None)
+        if vision_cfg is not None and any(
+            target == "visual" or target.endswith(".visual") for target in fp32_modules
+        ):
+            # FlashAttention does not support FP32 inputs when visual runs in FP32.
+            vision_cfg._attn_implementation = "sdpa"
 
         if use_gptq:
             from auto_gptq import AutoGPTQForCausalLM  # type: ignore[import-not-found]
@@ -336,6 +350,11 @@ class FSDPModelManager:
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
         )
+        if self._cfg.optim.get("streamed_adamw", False):
+            chunk_bytes = self._cfg.optim.get("streamed_adamw_chunk_bytes", None)
+            self._streamed_adamw = StreamedAdamW(
+                self.optimizer, chunk_bytes=chunk_bytes
+            )
 
         self.lr_scheduler = self.build_lr_scheduler(
             optimizer=self.optimizer, optim_config=self._cfg.optim
@@ -399,9 +418,19 @@ class FSDPModelManager:
             self.load_optimizer(self.device)
             self.is_optimizer_offloaded = False
 
-        self._strategy.load_checkpoint(
-            self.model, self.optimizer, self.lr_scheduler, load_path
+        streamed_adamw = getattr(self, "_streamed_adamw", None)
+        load_ctx = (
+            streamed_adamw.preserve_host_state_on_load()
+            if streamed_adamw is not None
+            else nullcontext()
         )
+        with load_ctx:
+            self._strategy.load_checkpoint(
+                self.model, self.optimizer, self.lr_scheduler, load_path
+            )
+        if streamed_adamw is not None:
+            streamed_adamw.restore_host_state()
+            self.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
 
@@ -474,6 +503,9 @@ class FSDPModelManager:
         """
         Offload optimizer states to CPU.
         """
+        if getattr(self, "_streamed_adamw", None) is not None:
+            self.is_optimizer_offloaded = True
+            return
         self._strategy.offload_optimizer(self.optimizer)
         self.is_optimizer_offloaded = True
 
@@ -484,6 +516,9 @@ class FSDPModelManager:
         Args:
             device_id: the target device id to load optimizer states.
         """
+        if getattr(self, "_streamed_adamw", None) is not None:
+            self.is_optimizer_offloaded = False
+            return
         self._strategy.onload_optimizer(self.optimizer, device_id)
         self.is_optimizer_offloaded = False
 
@@ -504,6 +539,12 @@ class FSDPModelManager:
             self._logger.warning(
                 f"[FSDP] Non-finite grad norm {grad_norm} detected. Skipping optimizer step."
             )
+        elif (
+            getattr(self, "_streamed_adamw", None) is not None
+            and not self.grad_scaler.is_enabled()
+            and self._streamed_adamw.is_ready()
+        ):
+            self._streamed_adamw.step()
         else:
             self.grad_scaler.step(optimizer=self.optimizer)
             if self.ema is not None:
@@ -654,11 +695,13 @@ class FSDPModelManager:
             model, use_fp32_master_params=use_fp32_master_params
         )
 
+        use_streamed_adamw = bool(self._cfg.optim.get("streamed_adamw", False))
         # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
-        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
+        # for NO_SHARD models. Sharded scalar parameters and StreamedAdamW cannot use this path.
         all_params = [p for group in param_groups for p in group["params"]]
         use_fused_adamw = (
             not use_fp32_master_params
+            and not use_streamed_adamw
             and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
             == "no_shard"
             and Worker.torch_device_type == "cuda"
@@ -675,8 +718,9 @@ class FSDPModelManager:
 
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict
-        # in save/load_checkpoint calls
-        warmup_optimizer_state(optimizer)
+        # in save/load_checkpoint calls (StreamedAdamW allocates pinned host state directly)
+        if not use_streamed_adamw:
+            warmup_optimizer_state(optimizer)
         return optimizer
 
     @staticmethod

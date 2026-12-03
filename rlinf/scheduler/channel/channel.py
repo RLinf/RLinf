@@ -668,6 +668,27 @@ class Channel:
             return async_channel_work
         return async_channel_work.wait()
 
+    def peek_all(
+        self, key: Any = DEFAULT_KEY, async_op: bool = False
+    ) -> AsyncWork | list[Any]:
+        """Return queued items for ``key`` without removing them."""
+        if self._local_channel is not None:
+            assert async_op is False, "Local channel does not support async peek_all."
+            return self._local_channel.peek_all(key)
+
+        target_rank = self._get_channel_rank_by_key(key)
+        target_actor = self._get_channel_actor(target_rank)
+        async_channel_work = AsyncChannelWork(
+            channel_name=self._channel_name,
+            channel_key=key,
+            channel_actor=target_actor,
+            method="peek_all",
+            key=key,
+        )
+        if async_op:
+            return async_channel_work
+        return async_channel_work.wait()
+
     def get_nowait(self, key: Any = DEFAULT_KEY) -> Any:
         """Get an item from the channel queue without waiting. Raises asyncio.QueueEmpty if the queue is empty.
 

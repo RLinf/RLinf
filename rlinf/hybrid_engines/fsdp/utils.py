@@ -28,9 +28,14 @@
 
 import functools
 import math
+import os
+import threading
 import warnings
+from collections import deque
+from contextlib import nullcontext
 from enum import Enum
-from typing import ContextManager, Iterable, Optional, Union
+from importlib import import_module
+from typing import Any, Callable, ContextManager, Iterable, Optional, Union
 
 import torch
 from accelerate import init_empty_weights
@@ -243,6 +248,22 @@ def _pi0_fast_dtype_auto_wrap_policy(
     return _module_has_single_floating_dtype(module)
 
 
+def _default_no_split_module_names(module):
+    """Return HF module class names FSDP should wrap as single units."""
+    if hasattr(module, "language_model"):
+        names = list(getattr(module.language_model, "_no_split_modules", None) or [])
+        visual = getattr(module, "visual", None)
+        if visual is not None:
+            names.extend(getattr(visual, "_no_split_modules", None) or [])
+        if names:
+            return names
+
+    names = getattr(module, "_no_split_modules", None)
+    if names:
+        return list(names)
+    return None
+
+
 def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
     """
     FSDP wrap policy that handles both standard transformer models and VLA models.
@@ -280,21 +301,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         )
 
     else:
-        if hasattr(module, "language_model"):
-            # For VLA models, get transformer classes from language_model submodule
-            default_transformer_cls_names_to_wrap = getattr(
-                module.language_model, "_no_split_modules", None
-            )
-            if hasattr(module, "visual"):
-                default_transformer_cls_names_to_wrap.extend(
-                    getattr(module.visual, "_no_split_modules", [])
-                )
-
-        else:
-            # For standard models, get transformer classes directly from module
-            default_transformer_cls_names_to_wrap = getattr(
-                module, "_no_split_modules", None
-            )
+        default_transformer_cls_names_to_wrap = _default_no_split_module_names(module)
 
         fsdp_transformer_layer_cls_to_wrap = _normalize_wrap_targets(
             default_transformer_cls_names_to_wrap
@@ -475,6 +482,139 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         return functools.partial(_or_policy, policies=policies)
 
 
+def _matches_fp32_module(name: str, fp32_modules: tuple[str, ...]) -> bool:
+    """Return whether module path ``name`` belongs to any configured fp32 prefix."""
+    if not name or not fp32_modules:
+        return False
+    for target in fp32_modules:
+        if (
+            name == target
+            or name.startswith(f"{target}.")
+            or f".{target}" in name
+            and (name.endswith(f".{target}") or f".{target}." in name)
+        ):
+            return True
+    return False
+
+
+def _wrap_fp32_disable_autocast(submodule: torch.nn.Module) -> None:
+    """Run ``submodule.forward`` outside AMP autocast so FP32 modules stay FP32."""
+    if getattr(submodule, "_rlinf_fp32_autocast_disabled", False):
+        return
+    orig_forward = submodule.forward
+
+    @functools.wraps(orig_forward)
+    def _fp32_forward(*args, **kwargs):
+        dev_type = Worker.torch_device_type
+        if dev_type is None:
+            first_param = next(submodule.parameters(), None)
+            dev_type = first_param.device.type if first_param is not None else "cpu"
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            return orig_forward(*args, **kwargs)
+
+    submodule.forward = _fp32_forward
+    submodule._rlinf_fp32_autocast_disabled = True
+
+
+def _cast_output_dtype(output, dtype: torch.dtype):
+    if torch.is_tensor(output):
+        return output.to(dtype=dtype) if output.is_floating_point() else output
+    if isinstance(output, tuple):
+        return tuple(_cast_output_dtype(item, dtype) for item in output)
+    return output
+
+
+def install_fp32_residual_stream(
+    module: torch.nn.Module,
+    compute_dtype: torch.dtype = torch.bfloat16,
+) -> None:
+    """Keep the residual stream in FP32 while running layer projections in ``compute_dtype``.
+
+    Promotes token embeddings to FP32, casts ``input_layernorm`` and
+    ``post_attention_layernorm`` outputs to ``compute_dtype`` so linear
+    projections match ``param_dtype`` when FSDP2 sets ``cast_forward_inputs=False``,
+    and preserves query/key dtypes across ``apply_rotary_pos_emb``.
+    """
+    if getattr(module, "_rlinf_fp32_residual_installed", False):
+        return
+
+    inner = module
+    if not hasattr(inner, "get_input_embeddings") and isinstance(
+        getattr(module, "model", None), torch.nn.Module
+    ):
+        inner = module.model
+
+    get_embed = getattr(inner, "get_input_embeddings", None)
+    embed = get_embed() if callable(get_embed) else None
+    if embed is None:
+        raise ValueError(
+            "fp32_residual=True requires the model to expose get_input_embeddings()."
+        )
+    embed.register_forward_hook(
+        lambda _m, _args, out: _cast_output_dtype(out, torch.float32)
+    )
+
+    if compute_dtype != torch.float32:
+        for submodule in inner.modules():
+            for norm_attr in ("input_layernorm", "post_attention_layernorm"):
+                norm_mod = getattr(submodule, norm_attr, None)
+                if isinstance(norm_mod, torch.nn.Module) and not getattr(
+                    norm_mod, "_rlinf_fp32_residual_norm_hooked", False
+                ):
+                    norm_mod.register_forward_hook(
+                        lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(
+                            out, dt
+                        )
+                    )
+                    norm_mod._rlinf_fp32_residual_norm_hooked = True
+
+        # Cast the final language-model norm output back to compute_dtype so
+        # lm_head and Fp32HeadLogProbs receive bf16 matching lm_head.weight.
+        lm_parents = [inner]
+        for attr in ("model", "language_model"):
+            child = getattr(inner, attr, None)
+            if isinstance(child, torch.nn.Module):
+                lm_parents.append(child)
+                grandchild = getattr(child, "language_model", None)
+                if isinstance(grandchild, torch.nn.Module):
+                    lm_parents.append(grandchild)
+        for parent in lm_parents:
+            final_norm = getattr(parent, "norm", None)
+            if isinstance(final_norm, torch.nn.Module) and not getattr(
+                final_norm, "_rlinf_fp32_residual_norm_hooked", False
+            ):
+                final_norm.register_forward_hook(
+                    lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(out, dt)
+                )
+                final_norm._rlinf_fp32_residual_norm_hooked = True
+
+    candidate_modules = {type(inner).__module__}
+    for attr in ("model", "language_model"):
+        child = getattr(inner, attr, None)
+        if isinstance(child, torch.nn.Module):
+            candidate_modules.add(type(child).__module__)
+            grandchild = getattr(child, "language_model", None)
+            if isinstance(grandchild, torch.nn.Module):
+                candidate_modules.add(type(grandchild).__module__)
+
+    for mod_name in candidate_modules:
+        modeling = import_module(mod_name)
+        rotate = getattr(modeling, "apply_rotary_pos_emb", None)
+        if callable(rotate) and not getattr(
+            rotate, "_rlinf_fp32_residual_wrapped", False
+        ):
+
+            @functools.wraps(rotate)
+            def _wrapped_rope(q, k, cos, sin, *args, _orig=rotate, **kwargs):
+                q_embed, k_embed = _orig(q, k, cos, sin, *args, **kwargs)
+                return q_embed.to(q.dtype), k_embed.to(k.dtype)
+
+            _wrapped_rope._rlinf_fp32_residual_wrapped = True
+            modeling.apply_rotary_pos_emb = _wrapped_rope
+
+    module._rlinf_fp32_residual_installed = True
+
+
 def apply_fsdp2_to_model(
     module,
     config: dict,
@@ -482,6 +622,8 @@ def apply_fsdp2_to_model(
     mp_policy: MixedPrecisionPolicy,
     offload_policy: CPUOffloadPolicy,
     reshard_after_forward: bool,
+    fp32_modules: tuple[str, ...] = (),
+    fp32_mp_policy: Optional[MixedPrecisionPolicy] = None,
 ):
     """
     FSDP2 version of module sharding application, corresponding to FSDP1's auto_wrap_policy logic
@@ -518,18 +660,7 @@ def apply_fsdp2_to_model(
             wrap_policy_config.get("no_split_names")
         )
     else:
-        if hasattr(module, "language_model"):
-            default_transformer_cls_names_to_wrap = getattr(
-                module.language_model, "_no_split_modules", None
-            )
-            if hasattr(module, "visual"):
-                default_transformer_cls_names_to_wrap.extend(
-                    getattr(module.visual, "_no_split_modules", [])
-                )
-        else:
-            default_transformer_cls_names_to_wrap = getattr(
-                module, "_no_split_modules", None
-            )
+        default_transformer_cls_names_to_wrap = _default_no_split_module_names(module)
         fsdp_transformer_layer_cls_to_wrap = _normalize_wrap_targets(
             default_transformer_cls_names_to_wrap
         )
@@ -554,8 +685,20 @@ def apply_fsdp2_to_model(
     )
 
     modules_to_shard = []
+    fp32_targets = tuple(fp32_modules or ())
 
     for name, submodule in module.named_modules():
+        is_fp32_root = bool(
+            fp32_targets
+            and any(
+                name == target or name.endswith(f".{target}") for target in fp32_targets
+            )
+        )
+        if is_fp32_root and fp32_mp_policy is not None:
+            sub_cfg = getattr(submodule, "config", None)
+            if sub_cfg is not None:
+                sub_cfg._attn_implementation = "sdpa"
+            _wrap_fp32_disable_autocast(submodule)
         if (
             submodule.__class__.__name__ in transformer_cls_names
             or (custom_module_classes and isinstance(submodule, custom_module_classes))
@@ -564,17 +707,28 @@ def apply_fsdp2_to_model(
                 and getattr(submodule, "_fsdp_wrap_name", None) in no_split_name_set
             )
             or (isinstance(submodule, torch.nn.Embedding) and wrap_embeddings)
+            or is_fp32_root
         ):
-            modules_to_shard.append((name, submodule, "transformer_or_embedding"))
+            use_fp32 = fp32_mp_policy is not None and _matches_fp32_module(
+                name, fp32_targets
+            )
+            modules_to_shard.append(
+                (name, submodule, "fp32" if use_fp32 else "transformer_or_embedding")
+            )
 
     # named_modules() returns submodules outermost-first, but fully_shard should
     # be applied inside-out. Reversing ensures child modules are wrapped first,
     # so the parent only shards the remaining (non-wrapped) parameters.
     for name, submodule, module_type in reversed(modules_to_shard):
+        sub_mp_policy = (
+            fp32_mp_policy
+            if module_type == "fp32" and fp32_mp_policy is not None
+            else mp_policy
+        )
         fully_shard(
             submodule,
             mesh=device_mesh,
-            mp_policy=mp_policy,
+            mp_policy=sub_mp_policy,
             offload_policy=offload_policy,
             reshard_after_forward=reshard_after_forward,
         )
@@ -1427,3 +1581,441 @@ def generate(
                 break
 
     return generated_ids
+
+
+_PINNED_SLAB_ALIGNMENT = 256
+_DEFAULT_PINNED_POOL_CAP_BYTES = 128 * (1024**3)
+_DEFAULT_PINNED_SLAB_MAX_BYTES = 2 * (1024**3)
+_DEFAULT_PINNED_SLAB_MIN_BYTES = 64 * (1024**2)
+
+
+def _detect_host_ram_bytes() -> Optional[int]:
+    """Return total physical host RAM in bytes, or None if unavailable."""
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        if page_size > 0 and phys_pages > 0:
+            return int(page_size) * int(phys_pages)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+def _default_pinned_pool_max_bytes() -> int:
+    """Compute a safe per-process pinned pool cap from host RAM and local ranks."""
+    total_ram = _detect_host_ram_bytes()
+    if total_ram is None or total_ram <= 0:
+        return 16 * (1024**3)
+    local_world_size = 1
+    env_local = os.environ.get("LOCAL_WORLD_SIZE")
+    if env_local and env_local.isdigit() and int(env_local) > 0:
+        local_world_size = int(env_local)
+    per_rank_share = int((total_ram * 0.35) // local_world_size)
+    # Keep at least 256 MiB when host has enough RAM, never exceeding 128 GiB/rank.
+    return max(
+        min(per_rank_share, _DEFAULT_PINNED_POOL_CAP_BYTES),
+        min(total_ram // 4, 256 * (1024**2)),
+    )
+
+
+def _default_pinned_slab_bytes(max_pool_bytes: int) -> int:
+    """Choose a fixed slab size that packs variable-length layers cleanly."""
+    if max_pool_bytes <= 0:
+        return 0
+    if max_pool_bytes <= _DEFAULT_PINNED_SLAB_MIN_BYTES:
+        return max_pool_bytes & ~(_PINNED_SLAB_ALIGNMENT - 1)
+    target = min(
+        _DEFAULT_PINNED_SLAB_MAX_BYTES,
+        max(_DEFAULT_PINNED_SLAB_MIN_BYTES, max_pool_bytes // 16),
+    )
+    # Round down to 64 MiB multiple so max_pool_bytes divides cleanly into slabs.
+    slab = (target // _DEFAULT_PINNED_SLAB_MIN_BYTES) * _DEFAULT_PINNED_SLAB_MIN_BYTES
+    return min(slab, max_pool_bytes)
+
+
+class _PinnedSlab:
+    """One fixed-size pinned CPU byte slab sub-allocated via bump pointer."""
+
+    __slots__ = (
+        "storage",
+        "capacity",
+        "offset",
+        "active_leases",
+        "ready_event",
+        "needs_sync",
+    )
+
+    def __init__(self, storage: torch.Tensor):
+        self.storage = storage
+        self.capacity = int(storage.numel())
+        self.offset = 0
+        self.active_leases = 0
+        self.ready_event: Optional[Any] = None
+        self.needs_sync = False
+
+    def mark_device_read(self, device: torch.device) -> None:
+        if device.type == "cpu":
+            return
+        if not Worker.torch_platform.is_available():
+            return
+        if self.ready_event is None:
+            self.ready_event = Worker.torch_platform.Event()
+        self.ready_event.record(Worker.torch_platform.current_stream(device))
+        self.needs_sync = True
+
+    def mark_event(self, event: Optional[Any]) -> None:
+        if event is None or self.needs_sync:
+            return
+        self.ready_event = event
+        self.needs_sync = True
+
+    def wait_ready(self) -> None:
+        if self.needs_sync:
+            if self.ready_event is not None:
+                self.ready_event.synchronize()
+            self.needs_sync = False
+
+
+class _PinnedActivationHandle:
+    """Autograd saved-tensor handle backed by a slice of a reusable pinned slab."""
+
+    __slots__ = (
+        "_pool",
+        "_slab",
+        "cpu_view",
+        "device",
+        "_pack_stream",
+        "_pack_event",
+        "_released",
+    )
+
+    def __init__(
+        self,
+        pool: "_PinnedActivationPool",
+        slab: _PinnedSlab,
+        cpu_view: torch.Tensor,
+        device: torch.device,
+        pack_stream: Optional[Any] = None,
+        pack_event: Optional[Any] = None,
+    ):
+        self._pool: Optional[_PinnedActivationPool] = pool
+        self._slab: Optional[_PinnedSlab] = slab
+        self.cpu_view: Optional[torch.Tensor] = cpu_view
+        self.device = device
+        self._pack_stream = pack_stream
+        self._pack_event = pack_event
+        self._released = False
+
+    def unpack(self) -> torch.Tensor:
+        assert self.cpu_view is not None and self._slab is not None
+        if (
+            self._pack_event is not None
+            and self.device.type != "cpu"
+            and Worker.torch_platform.is_available()
+        ):
+            cur_stream = Worker.torch_platform.current_stream(self.device)
+            if cur_stream != self._pack_stream:
+                cur_stream.wait_event(self._pack_event)
+        out = self.cpu_view.to(self.device, non_blocking=True)
+        self._slab.mark_device_read(self.device)
+        return out
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        pool = self._pool
+        slab = self._slab
+        pack_event = self._pack_event
+        self._pool = None
+        self._slab = None
+        self.cpu_view = None
+        self._pack_stream = None
+        self._pack_event = None
+        if slab is not None and pack_event is not None:
+            # Guard slab reuse if the autograd graph is freed without unpack()
+            # while the async D2H copy from _pack() is still in flight.
+            slab.mark_event(pack_event)
+        if pool is not None and slab is not None:
+            pool.release_slab_lease(slab)
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
+
+
+class _PinnedActivationPool:
+    """Bounded reusable pinned-memory slab pool for activation CPU offloading.
+
+    PyTorch's built-in ``CachingHostAllocator`` caches pinned blocks by size and
+    never returns them to the OS. Under variable-length sequence training, every
+    distinct sequence length produces unique tensor byte sizes, causing pinned
+    host RSS to grow without bound. This pool allocates a bounded number of
+    fixed-size pinned ``uint8`` slabs, sub-allocates aligned views from them,
+    and recycles each slab once all autograd handles referencing it are freed.
+    Requests that exceed ``slab_bytes`` or ``max_pool_bytes`` return ``None`` so
+    callers fall back transparently to pageable CPU memory.
+    """
+
+    def __init__(
+        self,
+        max_pool_bytes: int,
+        slab_bytes: Optional[int] = None,
+        *,
+        slab_allocator: Optional[Callable[[int], torch.Tensor]] = None,
+    ):
+        self.max_pool_bytes = max(int(max_pool_bytes), 0)
+        if slab_bytes is None:
+            resolved_slab = _default_pinned_slab_bytes(self.max_pool_bytes)
+        else:
+            resolved_slab = max(int(slab_bytes), 0) & ~(_PINNED_SLAB_ALIGNMENT - 1)
+            if self.max_pool_bytes > 0:
+                resolved_slab = min(resolved_slab, self.max_pool_bytes)
+        self.slab_bytes = resolved_slab
+        self._slab_allocator = slab_allocator or self._default_slab_allocator
+        self._lock = threading.Lock()
+        self._free_slabs: deque[_PinnedSlab] = deque()
+        self._current_slab: Optional[_PinnedSlab] = None
+        self._allocated_slabs = 0
+        self.alloc_hits = 0
+        self.alloc_fallbacks = 0
+        self.slab_reuses = 0
+
+    @staticmethod
+    def _default_slab_allocator(num_bytes: int) -> torch.Tensor:
+        return torch.empty(
+            num_bytes,
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=True,
+        )
+
+    @property
+    def allocated_slabs(self) -> int:
+        with self._lock:
+            return self._allocated_slabs
+
+    @property
+    def allocated_bytes(self) -> int:
+        with self._lock:
+            return self._allocated_slabs * self.slab_bytes
+
+    @property
+    def free_slab_count(self) -> int:
+        with self._lock:
+            return len(self._free_slabs)
+
+    def try_allocate(
+        self, shape: torch.Size, dtype: torch.dtype
+    ) -> Optional[tuple[_PinnedSlab, torch.Tensor]]:
+        numel = math.prod(shape)
+        nbytes = int(numel) * int(torch.empty((), dtype=dtype).element_size())
+        aligned = (nbytes + _PINNED_SLAB_ALIGNMENT - 1) & ~(_PINNED_SLAB_ALIGNMENT - 1)
+        if (
+            nbytes <= 0
+            or self.slab_bytes <= 0
+            or aligned > self.slab_bytes
+            or self.max_pool_bytes < self.slab_bytes
+        ):
+            with self._lock:
+                self.alloc_fallbacks += 1
+            return None
+
+        with self._lock:
+            slab = self._current_slab
+            if slab is not None and slab.offset + aligned <= slab.capacity:
+                if slab.offset == 0:
+                    slab.wait_ready()
+            else:
+                if slab is not None and slab.active_leases == 0:
+                    slab.offset = 0
+                    self._free_slabs.append(slab)
+                self._current_slab = None
+
+                if self._free_slabs:
+                    slab = self._free_slabs.popleft()
+                    slab.offset = 0
+                    slab.wait_ready()
+                    self.slab_reuses += 1
+                elif (
+                    self._allocated_slabs + 1
+                ) * self.slab_bytes <= self.max_pool_bytes:
+                    try:
+                        storage = self._slab_allocator(self.slab_bytes)
+                    except RuntimeError:
+                        self.alloc_fallbacks += 1
+                        return None
+                    slab = _PinnedSlab(storage)
+                    self._allocated_slabs += 1
+                else:
+                    self.alloc_fallbacks += 1
+                    return None
+                self._current_slab = slab
+
+            start = slab.offset
+            slab.offset = start + aligned
+            slab.active_leases += 1
+            self.alloc_hits += 1
+
+        cpu_view = slab.storage[start : start + nbytes].view(dtype).view(shape)
+        return slab, cpu_view
+
+    def release_slab_lease(self, slab: _PinnedSlab) -> None:
+        with self._lock:
+            slab.active_leases -= 1
+            if slab.active_leases == 0:
+                slab.offset = 0
+                if slab is not self._current_slab:
+                    self._free_slabs.append(slab)
+
+    def clear(self) -> None:
+        """Drop all cached free slabs (primarily for tests)."""
+        with self._lock:
+            self._free_slabs.clear()
+            if self._current_slab is not None and self._current_slab.active_leases == 0:
+                self._current_slab = None
+            self._allocated_slabs = 1 if self._current_slab is not None else 0
+
+
+_PINNED_POOL_LOCK = threading.Lock()
+_GLOBAL_PINNED_ACTIVATION_POOL: Optional[_PinnedActivationPool] = None
+
+
+def get_pinned_activation_pool(
+    max_pool_bytes: Optional[int] = None,
+    slab_bytes: Optional[int] = None,
+) -> _PinnedActivationPool:
+    """Return the process-wide reusable pinned activation pool."""
+    global _GLOBAL_PINNED_ACTIVATION_POOL
+    resolved_max = (
+        _default_pinned_pool_max_bytes()
+        if max_pool_bytes is None
+        else max(int(max_pool_bytes), 0)
+    )
+    with _PINNED_POOL_LOCK:
+        pool = _GLOBAL_PINNED_ACTIVATION_POOL
+        if pool is None or (
+            pool.allocated_slabs == 0
+            and (
+                pool.max_pool_bytes != resolved_max
+                or (slab_bytes is not None and pool.slab_bytes != int(slab_bytes))
+            )
+        ):
+            pool = _PinnedActivationPool(
+                max_pool_bytes=resolved_max,
+                slab_bytes=slab_bytes,
+            )
+            _GLOBAL_PINNED_ACTIVATION_POOL = pool
+        return pool
+
+
+def clear_pinned_activation_pool() -> None:
+    """Reset the global pinned activation pool (primarily for unit tests)."""
+    global _GLOBAL_PINNED_ACTIVATION_POOL
+    with _PINNED_POOL_LOCK:
+        if _GLOBAL_PINNED_ACTIVATION_POOL is not None:
+            _GLOBAL_PINNED_ACTIVATION_POOL.clear()
+        _GLOBAL_PINNED_ACTIVATION_POOL = None
+
+
+def activation_cpu_offload_context(
+    enabled: bool = True,
+    *,
+    pin_memory: bool = True,
+    min_bytes: int = 1024 * 1024,
+    gpu_memory_threshold_bytes: int = 0,
+    pinned_pool_max_bytes: Optional[int] = None,
+    pinned_slab_bytes: Optional[int] = None,
+    pinned_pool: Optional[_PinnedActivationPool] = None,
+) -> ContextManager:
+    """Offload large autograd saved activations to host memory during forward.
+
+    Parameters, DTensors, CPU tensors, and tensors smaller than ``min_bytes``
+    stay on device. When ``gpu_memory_threshold_bytes > 0``, activations remain
+    on the accelerator until current device allocation exceeds the threshold,
+    splitting long-context checkpointed layers across GPU VRAM and host RAM.
+    When ``pin_memory=True``, host buffers are sub-allocated from a bounded,
+    reusable pinned slab pool to deliver full PCIe DMA bandwidth without
+    unbounded host RSS growth across variable-length micro-batches.
+    """
+    if not enabled:
+        return nullcontext()
+
+    pool = (
+        pinned_pool
+        if pinned_pool is not None
+        else (
+            get_pinned_activation_pool(
+                max_pool_bytes=pinned_pool_max_bytes,
+                slab_bytes=pinned_slab_bytes,
+            )
+            if pin_memory
+            else None
+        )
+    )
+
+    def _pack(tensor: torch.Tensor):
+        if (
+            isinstance(tensor, (torch.nn.Parameter, DTensor))
+            or tensor.device.type == "cpu"
+            or tensor.numel() * tensor.element_size() < min_bytes
+        ):
+            return False, tensor
+        if (
+            gpu_memory_threshold_bytes > 0
+            and Worker.torch_platform.memory_allocated(tensor.device)
+            < gpu_memory_threshold_bytes
+        ):
+            return False, tensor
+        if pool is not None:
+            allocated = pool.try_allocate(tensor.shape, tensor.dtype)
+            if allocated is not None:
+                slab, cpu_view = allocated
+                pack_stream = None
+                pack_event = None
+                if tensor.device.type != "cpu" and Worker.torch_platform.is_available():
+                    pack_stream = Worker.torch_platform.current_stream(tensor.device)
+                    tensor.record_stream(pack_stream)
+                    cpu_view.copy_(tensor, non_blocking=True)
+                    pack_event = Worker.torch_platform.Event()
+                    pack_event.record(pack_stream)
+                else:
+                    cpu_view.copy_(tensor, non_blocking=False)
+                return True, _PinnedActivationHandle(
+                    pool=pool,
+                    slab=slab,
+                    cpu_view=cpu_view,
+                    device=tensor.device,
+                    pack_stream=pack_stream,
+                    pack_event=pack_event,
+                )
+        cpu_buf = torch.empty(
+            tensor.shape,
+            dtype=tensor.dtype,
+            device="cpu",
+            pin_memory=False,
+        )
+        cpu_buf.copy_(tensor, non_blocking=False)
+        return True, (tensor.device, cpu_buf)
+
+    def _unpack(packed):
+        is_offloaded, payload = packed
+        if not is_offloaded:
+            return payload
+        if isinstance(payload, _PinnedActivationHandle):
+            return payload.unpack()
+        device, cpu_buf = payload
+        return cpu_buf.to(device, non_blocking=True)
+
+    return torch.autograd.graph.saved_tensors_hooks(_pack, _unpack)

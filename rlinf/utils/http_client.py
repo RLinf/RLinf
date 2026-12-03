@@ -364,6 +364,9 @@ class InferenceHTTPClient:
                         f" (after {retries + 1} attempt(s); prior error: {last_error})"
                     )
                 raise RuntimeError(f"POST {url} failed: {detail}")
+            if not resp.content:
+                # /close_session in SGLang 0.5.19 is an empty 200.
+                return {}
             if msgpack:
                 if "msgpack" not in resp.headers.get("content-type", "").lower():
                     raise RuntimeError(
