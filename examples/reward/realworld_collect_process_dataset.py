@@ -30,12 +30,19 @@ Usage:
 import json
 import os
 import random
+import time
 
 import hydra
 import numpy as np
 import torch
 
 from rlinf.data.datasets.reward_model import RewardDatasetPayload
+from rlinf.data.reward_collection import (
+    active_camera_names,
+    save_reward_episode,
+    select_reward_images,
+    split_reward_episodes,
+)
 from rlinf.envs.real import RealWorldEnv
 from rlinf.envs.real.wrappers.episode.keyboard import KeyboardListener
 from rlinf.scheduler import Cluster, ComponentPlacement, Worker
@@ -55,8 +62,13 @@ class FrameCollector(Worker):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        self.label_source = cfg.runner.get("label_source", "keyboard")
+        if self.label_source not in ("keyboard", "spacemouse_right"):
+            raise ValueError(f"Unknown label_source: {self.label_source}")
         self.target_success = cfg.runner.num_success_frames
-        self.target_fail = cfg.runner.num_fail_frames
+        self.target_fail = (
+            cfg.runner.num_fail_frames if self.label_source == "keyboard" else 0
+        )
         self.val_split = cfg.runner.get("val_split", 0.2)
         self.fail_success_ratio = cfg.runner.get("fail_success_ratio", 2.0)
         self.random_seed = cfg.runner.get("random_seed", 42)
@@ -72,7 +84,7 @@ class FrameCollector(Worker):
             worker_info=self.worker_info,
         )
 
-        self.listener = KeyboardListener()
+        self.listener = KeyboardListener() if self.label_source == "keyboard" else None
         self.step_count = 0
 
     def _nhwc_to_chw(self, img: torch.Tensor) -> torch.Tensor:
@@ -128,7 +140,87 @@ class FrameCollector(Worker):
             return "fail"
         return None
 
+    def _action_dim(self) -> int:
+        space = getattr(self.env, "action_space", None)
+        if space is not None and getattr(space, "shape", None):
+            return int(space.shape[-1])
+        return 6 if self.cfg.env.eval.get("no_gripper", True) else 7
+
+    def _resolve_camera_names(self) -> list[str]:
+        override = self.cfg.env.eval.get("override_cfg", {})
+        serials = override.get("camera_serials")
+        if not serials:
+            for group in self.cfg.cluster.get("node_groups", []):
+                hw = group.get("hardware") or {}
+                for item in hw.get("configs", []):
+                    if item.get("camera_serials"):
+                        serials = item.get("camera_serials")
+                        break
+        return active_camera_names(serials, override.get("camera_names"))
+
+    def _run_spacemouse(self):
+        out_dir = self.cfg.runner.logger.log_path
+        raw_dir = os.path.join(out_dir, "raw_episodes")
+        os.makedirs(raw_dir, exist_ok=True)
+        camera_keys = list(self.cfg.runner.get("camera_keys", []))
+        available = self._resolve_camera_names()
+        if not camera_keys:
+            camera_keys = available
+        main_key = self.cfg.env.eval.main_image_key
+        fps = float(self.cfg.runner.get("fps", 10.0))
+        period = 1.0 / fps if fps > 0 else 0.0
+        action_dim = self._action_dim()
+        total_success = 0
+        episode_id = 0
+        metadata = {
+            "camera_keys": camera_keys,
+            "label_source": "spacemouse_right",
+        }
+        try:
+            while total_success < self.target_success:
+                self.env.reset()
+                ep_images, ep_labels, ep_steps = [], [], []
+                step_idx = 0
+                while total_success < self.target_success:
+                    t0 = time.perf_counter()
+                    obs, _, terminated, truncated, info = self.env.step(
+                        np.zeros((1, action_dim))
+                    )
+                    img = select_reward_images(obs, camera_keys, main_key, available)
+                    label = 1 if bool(info.get("right", False)) else 0
+                    ep_images.append(img.cpu())
+                    ep_labels.append(label)
+                    ep_steps.append(step_idx)
+                    step_idx += 1
+                    if label == 1:
+                        total_success += 1
+                    if (
+                        bool(terminated.any().item())
+                        or bool(truncated.any().item())
+                        or bool(info.get("manual_failure", False))
+                    ):
+                        break
+                    if period > 0:
+                        time.sleep(max(0.0, period - (time.perf_counter() - t0)))
+                if ep_images:
+                    save_reward_episode(
+                        raw_dir, episode_id, ep_images, ep_labels, ep_steps, metadata
+                    )
+                    episode_id += 1
+        finally:
+            self.env.close()
+        if episode_id > 0:
+            split_reward_episodes(
+                raw_dir,
+                out_dir,
+                val_split=self.val_split,
+                seed=self.random_seed,
+            )
+
     def run(self):
+        if self.label_source == "spacemouse_right":
+            self._run_spacemouse()
+            return
         self._extract_main_image(self.env.reset()[0])
         max_steps = self.cfg.env.eval.max_episode_steps
 
@@ -147,10 +239,7 @@ class FrameCollector(Worker):
                 logger.info("Target frame counts reached, ending collection.")
                 break
 
-            if self.cfg.env.eval.get("no_gripper", True):
-                action = np.zeros((1, 6))
-            else:
-                action = np.zeros((1, 7))
+            action = np.zeros((1, self._action_dim()))
             next_obs, reward, done, _, info = self.env.step(action)
 
             if "intervene_action" in info:

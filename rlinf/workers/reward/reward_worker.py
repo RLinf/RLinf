@@ -241,7 +241,10 @@ class EmbodiedRewardWorker(Worker):
         self.reward_threshold = self.cfg.reward.get("reward_threshold", 0.6)
         self._use_reward_prob = self.cfg.reward.get("use_reward_prob", False)
 
-        self.env_decoupled_mode = self.cfg.runner.get("enable_decoupled_mode", False)
+        # A standalone real-world config holds only the reward section.
+        self.env_decoupled_mode = self.cfg.get("runner", {}).get(
+            "enable_decoupled_mode", False
+        )
 
         if self.env_decoupled_mode:
             # save the run-time imformation in communicate channel for decoupled mode
@@ -455,8 +458,9 @@ class FSDPRewardWorker(FSDPModelManager, Worker):
             f"Loading preprocessed reward datasets from "
             f"{train_data_paths} and {val_data_paths}"
         )
-        train_dataset = RewardBinaryDataset(train_data_paths)
-        val_dataset = RewardBinaryDataset(val_data_paths)
+        camera_keys = self.cfg.actor.model.get("camera_keys", None)
+        train_dataset = RewardBinaryDataset(train_data_paths, camera_keys)
+        val_dataset = RewardBinaryDataset(val_data_paths, camera_keys)
 
         # Create distributed samplers
         train_sampler = DistributedSampler(
@@ -534,7 +538,7 @@ class FSDPRewardWorker(FSDPModelManager, Worker):
                 self.data_iter = iter(self.data_loader)
                 images, labels = next(self.data_iter)
 
-            # Move to device: images shape is (B, C, H, W), labels shape is (B,)
+            # images are (B, C, H, W), or (B, V, H, W, 3) with camera_keys.
             images = images.to(self.device)
             labels = labels.to(self.device)
 

@@ -78,7 +78,7 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - ✓
      - ✓
-     - :doc:`Franka (Single-Arm, 9 guides) <embodied/franka_index>`
+     - :doc:`Franka (Single-Arm, 10 guides) <embodied/franka_index>`
    * - GimArm
      - ✓
      - ✓

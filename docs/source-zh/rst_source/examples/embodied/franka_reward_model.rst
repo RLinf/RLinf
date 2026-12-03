@@ -65,7 +65,7 @@ Franka 奖励模型
    * - 字段
      - 说明
    * - 观测
-     - policy 与奖励模型共用相机帧（ResNet 用腕部视角；Qwen VLM 用腕部 + 全局双视角）。
+     - policy 与奖励模型共用相机帧（ResNet 支持单视角或按 ``camera_keys`` 排序的多视角；Qwen VLM 用腕部 + 全局双视角）。
    * - 动作
      - 与基础 Franka 真机环境一致的 6 维笛卡尔动作。
    * - 奖励
@@ -76,7 +76,7 @@ Franka 奖励模型
 硬件与安全准备
 --------------
 
-先按 :doc:`franka` 完成 Franka 主机准备（固件检查、实时内核、FCI 激活与 Ray 集群），并阅读 :doc:`../../extending/reward_model` 了解奖励模型通用流程。ResNet 方案需要单台 RealSense 相机与 SpaceMouse（方式一还需实体键盘）；Qwen VLM 方案需要双 RealSense 相机（``wrist_1`` 腕部近景与 ``global`` 全局视角）以及可运行 Qwen3-VL-4B LoRA 微调与 bf16 推理的 NVIDIA GPU（如 RTX 4090）。
+先按 :doc:`franka` 完成 Franka 主机准备（固件检查、实时内核、FCI 激活与 Ray 集群），并阅读 :doc:`../../extending/reward_model` 了解奖励模型通用流程。ResNet 方案需要单台 RealSense 相机（多视角或灵巧手场景可用多台相机并配置 ``camera_keys``，见 :doc:`dexhand_collection`）与 SpaceMouse（方式一还需实体键盘）；Qwen VLM 方案需要双 RealSense 相机（``wrist_1`` 腕部近景与 ``global`` 全局视角）以及可运行 Qwen3-VL-4B LoRA 微调与 bf16 推理的 NVIDIA GPU（如 RTX 4090）。
 
 .. warning::
 
@@ -124,9 +124,23 @@ Franka 奖励模型
                --output-dir logs/xxx/processed_reward_data \
                --fail-success-ratio 3
 
+      - **方式三：SpaceMouse 多视角标注（灵巧手）**：按住 SpaceMouse 右键标注同步多视角帧（``label_source: spacemouse_right``、``camera_keys: [wrist_1, global]``）。脚本会保留原始回合并按完整回合切分训练与验证集，离线检查与裁剪工具见 :doc:`dexhand_collection`：
+
+        .. code-block:: bash
+
+           bash examples/reward/realworld_collect_process_dataset.sh dexhand_reward_model
+
       **3. 训练 ResNet 奖励模型**
 
-      按 :doc:`../../extending/reward_model` 使用 ``examples/reward/run_reward_training.sh`` 训练分类器（真机数据建议将 ``runner.early_stop.min_delta`` 调低至 ``1e-6``）。训练完成后也可按该文档先在 SpaceMouse 遥操作下做在线推理验证。
+      单视角分类器按 :doc:`../../extending/reward_model` 使用 ``examples/reward/run_reward_training.sh`` 训练（真机数据建议将 ``runner.early_stop.min_delta`` 调低至 ``1e-6``）。多视角数据使用 ``dexhand_reward_training`` 启动：
+
+      .. code-block:: bash
+
+         bash examples/reward/run_reward_training.sh dexhand_reward_training \
+           data.train_data_paths=./logs/processed_reward/train.pt \
+           data.val_data_paths=./logs/processed_reward/val.pt
+
+      训练完成后也可按 :doc:`../../extending/reward_model` 先在 SpaceMouse 遥操作下做在线推理验证。
 
       **4. 启动真机 RL**
 
@@ -171,6 +185,12 @@ Franka 奖励模型
          - ``runner.num_success_frames`` / ``runner.num_fail_frames``：成功与失败目标帧数，同时达标后停止采集。
          - ``runner.val_split``：验证集划分比例；``runner.fail_success_ratio``：训练集失败帧下采样比例。
          - ``env.eval.keyboard_reward_wrapper: single_stage``：开启 ``c`` / ``a`` 标注；``env.eval.teleop`` 指定遥操作设备；``env.eval.override_cfg.target_ee_pose`` 为任务目标位姿。
+
+         **多视角 ResNet（``camera_keys``）与分离推理**
+
+         配置 ``actor.model.camera_keys``\ （如 ``[wrist_1, global]``）后，各视角共用 ResNet 主干并将池化特征按顺序拼接。多视角 checkpoint 内嵌相机顺序与预处理签名（``image_size``、``normalize``），加载时若配置不一致会直接拒绝。
+
+         在 rollout 或示教采集中，``reward.model.camera_keys`` 会自动透传为环境的 ``reward_camera_keys``。driver 在 GPU 节点一并启动 reward worker 与 RealWorldRewardService RPC actor，让控制节点无需安装训练依赖即可调用推理。
 
          **独立真机模式（``standalone_realworld``）行为**
 
@@ -359,6 +379,8 @@ Franka 奖励模型
      - 开启 ``standalone_realworld: True`` 后由奖励模型直接替换原生环境奖励并触发复位，属于预期行为。
    * - ResNet 奖励模型在真机数据上过早触发早停
      - 在奖励模型训练配置中将 ``runner.early_stop.min_delta`` 降至 ``1e-6``。
+   * - 加载多视角 ResNet checkpoint 提示签名不匹配
+     - 确认 ``reward.model.camera_keys``、``image_size`` 与 ``normalize`` 与 ``dexhand_reward_training`` 训练时一致。
    * - 无 GAE 信号时 VLM 趋势预处理报错或标签全为中性
      - 传入 ``--target-ee-pose "X,Y,Z,RX,RY,RZ"`` 并调整 ``--delta-threshold``\ （单位米，可从 ``0.005`` 起步），且确认数据采集时设置了 ``use_relative_frame: False``。
    * - Qwen3-VL-4B LoRA 微调显存不足

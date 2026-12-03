@@ -993,7 +993,9 @@ def test_franka_reward_model_waits_for_the_worker_result():
             return [np.array([0.75], dtype=np.float32)]
 
     env = FrankaEnv.__new__(FrankaEnv)
-    env.config = SimpleNamespace(reward_image_key=None)
+    from rlinf.envs.real.franka.base import FrankaEnvConfig
+
+    env.config = FrankaEnvConfig()
     env._reward_worker = SimpleNamespace(compute_reward=lambda _batch: Work())
 
     reward = env._compute_reward_model(
@@ -2571,30 +2573,33 @@ def test_a_failed_teleop_connect_leaves_no_device_open():
 
 
 def test_the_glove_reads_the_key_the_shipped_configs_set():
+    from robot_mocks import mocked_sdks
+
     from rlinf.robotics.parts.teleop import TeleopDevice
 
     glove = TeleopDevice.named("glove")
     cfg = {
         "glove_config": {
-            "left_port": "/dev/ttyACM7",
-            "right_port": "/dev/ttyACM8",
+            "pipeline_config": {
+                "glove": {"type": "psiglove_2", "side": "left", "port": "/dev/ttyACM7"},
+                "retargeting": {"type": "channel_linear"},
+                "hand": {"type": "ruiyanhand", "side": "left"},
+            },
             "frequency": 90,
-            "config_file": "/etc/glove.json",
+            "max_delta_per_step": 0.1,
         }
     }
-
-    device = glove.from_config(cfg, {}, None).device
-    assert device._left_port == "/dev/ttyACM7"
-    assert device._right_port == "/dev/ttyACM8"
-    assert device._frequency == 90
-    assert device._config_file == "/etc/glove.json"
-
-    # Per-entry options override shared device configuration.
-    overridden = glove.from_config(cfg, {"left_port": "/dev/override"}, None).device
-    assert overridden._left_port == "/dev/override"
-
-    # The documented default applies when the option is omitted.
-    assert glove.from_config({}, {}, None).device._left_port == "/dev/ttyACM0"
+    with mocked_sdks() as made:
+        device = glove.from_config(cfg, {"max_delta_per_step": 0.05}, None).device
+        device.connect()
+        try:
+            assert made["rlinf_dexhand.glove.driver"].devices[-1].port == "/dev/ttyACM7"
+            device.on_reset({"hand_state": np.full(6, 0.2)})
+            device.action({"angles": np.zeros(6)}, {"hand_driving": True})
+            command = device.action({"angles": np.ones(6)}, {"hand_driving": True})
+            np.testing.assert_allclose(command.parts["hand"], 0.25)
+        finally:
+            device.disconnect()
 
 
 def test_every_shipped_teleop_config_key_is_one_a_device_reads():
@@ -6592,3 +6597,255 @@ def test_arx5_collection_preserves_pico_control_and_calibration_defaults(monkeyp
         assert reader.calibration_threshold == 0.5
         np.testing.assert_array_equal(reader.head_forward_axis, [0, 0, -1])
         np.testing.assert_array_equal(reader.base_position, [0, 0, 0])
+
+
+def _dummy_dexhand_env(**settings):
+    from rlinf.envs.real.franka.dex_pnp import DexpnpEnv
+
+    return DexpnpEnv(
+        {
+            "is_dummy": True,
+            "enable_camera_player": False,
+            "step_frequency": 1e6,
+            **settings,
+        },
+        robot_info=_robot_info(
+            FrankaConfig(
+                node_rank=0,
+                camera_serials=["MOCK0001"],
+                end_effector_type="ruiyan_hand",
+            )
+        ),
+    )
+
+
+def test_dexhand_multi_view_reward_and_executed_action():
+    calls = []
+    closed = []
+
+    class RewardWorker:
+        def compute_reward(self, inputs):
+            calls.append(inputs)
+            return SimpleNamespace(wait=lambda: [np.array([1.0])])
+
+        def _close(self):
+            closed.append(True)
+
+    env = _dummy_dexhand_env(
+        reward_camera_keys=["side", "front"],
+        camera_fps=30,
+        enable_pose_reward=False,
+    )
+    try:
+        env._reward_worker = RewardWorker()
+        env.config.use_reward_model = True
+        frames = {"front": np.full((4, 4, 3), 1), "side": np.full((4, 4, 3), 2)}
+        assert env._calc_step_reward({"frames": frames}) == pytest.approx(1.0)
+        assert calls[0]["reward_images"].shape == (1, 2, 4, 4, 3)
+        assert np.all(calls[0]["reward_images"][:, 0] == 2)
+        env.config.reward_camera_keys = None
+        env.config.reward_image_key = "front"
+        assert env._compute_reward_model({"frames": frames}) == pytest.approx(1.0)
+        assert set(calls[-1]) == {"main_images"}
+        env.config.use_reward_model = False
+        _, reward, done, _, info = env.step(np.zeros(12))
+        assert reward == 0 and not done
+        assert info["executed_action"].shape == (12,)
+        assert env._camera_infos[0].fps == 30
+    finally:
+        env.close()
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_right_button_label_and_failure_step_contract(failure):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.wrappers.teleop.composed import ComposedTeleop
+    from rlinf.robotics.parts.teleop import SpaceMouse, TeleopGroup
+    from rlinf.robotics.parts.teleop.group import TeleopEntry
+
+    class Env(gym.Env):
+        action_space = gym.spaces.Box(-1.0, 1.0, (12,))
+
+        def reset(self, seed=None, options=None):
+            return {}, {}
+
+        def step(self, action):
+            return {}, 0.0, False, False, {"executed_action": action.copy()}
+
+    with mocked_sdks() as made:
+        mouse = SpaceMouse(
+            dexterous_hand=True,
+            right_button_labels_only=True,
+            right_button_ends_episode=failure,
+        )
+        group = TeleopGroup(
+            [TeleopEntry(mouse)], available={"arm": mouse.PRODUCES["arm"]}
+        )
+        group.connect()
+        env = TeleopIntervention(
+            Env(),
+            ComposedTeleop(group, {"arm": slice(0, 6)}, timeout=0),
+        )
+        try:
+            env.reset()
+            env.step(np.zeros(12))
+            made["pyspacemouse"].buttons = [1, 0]
+            deadline = time.monotonic() + 2
+            while mouse.get_observation()["press_counts"][0] == 0:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            made["pyspacemouse"].buttons = [0, 0]
+            _, reward, done, truncated, info = env.step(np.zeros(12))
+            assert info["right_click"]
+            assert info["right_button_labels_only"]
+            assert info["manual_failure"] == failure
+            assert done == failure and reward == 0 and not truncated
+            assert "intervene_action" not in info
+            if failure:
+                assert info["manual_failure_source"] == "right_click"
+                assert not info["success"] and not info["succeed"]
+        finally:
+            env.close()
+
+
+@pytest.mark.parametrize("camera_fps", [0, -1, 2.5, True])
+def test_dexhand_camera_rate_requires_positive_integer(camera_fps):
+    from rlinf.envs.real.franka.dex_pnp import DexpnpConfig
+
+    with pytest.raises(ValueError, match="camera_fps"):
+        DexpnpConfig(camera_fps=camera_fps)
+
+
+def test_dexpnp_skip_reset_lift_releases_hand_without_clearance_lift(monkeypatch):
+    from rlinf.envs.real.franka.base import FrankaEnv
+    from rlinf.envs.real.franka.dex_pnp import DexpnpEnv
+
+    env = _dummy_dexhand_env(skip_reset_lift=True)
+    events = []
+    try:
+        env.config.is_dummy = False
+        monkeypatch.setattr(
+            env,
+            "_end_effector_action",
+            lambda a: events.append(("ee", np.asarray(a, dtype=float).copy())) or True,
+        )
+        monkeypatch.setattr(
+            env,
+            "_read_robot",
+            lambda: SimpleNamespace(
+                tcp_pose=np.array([0.4, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0])
+            ),
+        )
+        monkeypatch.setattr(
+            env,
+            "_move_action",
+            lambda pose: events.append(("move", np.asarray(pose, dtype=float).copy())),
+        )
+        monkeypatch.setattr(
+            env,
+            "_interpolate_move",
+            lambda *args, **kwargs: events.append(("lift",)),
+        )
+        monkeypatch.setattr(
+            FrankaEnv,
+            "go_to_rest",
+            lambda self, joint_reset=False: events.append(("base_rest", joint_reset)),
+        )
+
+        DexpnpEnv.go_to_rest(env, joint_reset=True)
+
+        assert [name for name, *_ in events] == ["ee", "move", "base_rest"]
+        np.testing.assert_allclose(events[0][1], env.config.hand_reset_state)
+        assert events[2] == ("base_rest", True)
+    finally:
+        env.config.is_dummy = True
+        env.close()
+
+
+def test_realworld_env_manual_failure_and_executed_action_batching():
+    import torch
+
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
+
+    class StepEnv(gym.Env):
+        observation_space = gym.spaces.Dict(
+            {
+                "state": gym.spaces.Dict(
+                    {"tcp_pose": gym.spaces.Box(-1.0, 1.0, (7,), dtype=np.float32)}
+                ),
+                "frames": gym.spaces.Dict(
+                    {"front": gym.spaces.Box(0, 255, (4, 4, 3), dtype=np.uint8)}
+                ),
+            }
+        )
+        action_space = gym.spaces.Box(-1.0, 1.0, (3,), dtype=np.float32)
+
+        def __init__(self, fail_on_second: bool):
+            self._fail_on_second = fail_on_second
+            self._step = 0
+
+        def reset(self, seed=None, options=None):
+            self._step = 0
+            return {
+                "state": {"tcp_pose": np.zeros(7, dtype=np.float32)},
+                "frames": {"front": np.zeros((4, 4, 3), dtype=np.uint8)},
+            }, {}
+
+        def step(self, action):
+            self._step += 1
+            failed = self._fail_on_second and self._step == 2
+            executed = np.asarray(action, dtype=np.float32) * 0.5
+            info = {"executed_action": executed, "manual_failure": failed}
+            return (
+                {
+                    "state": {"tcp_pose": np.zeros(7, dtype=np.float32)},
+                    "frames": {"front": np.zeros((4, 4, 3), dtype=np.uint8)},
+                },
+                0.0,
+                failed,
+                False,
+                info,
+            )
+
+    rw = RealWorldEnv.__new__(RealWorldEnv)
+    rw.num_envs = 2
+    rw.cfg = SimpleNamespace(
+        max_episode_steps=10,
+        task_description="test",
+        init_params=SimpleNamespace(use_dense_reward=False),
+        main_image_key="front",
+        wrist_image_keys=[],
+        extra_view_image_keys=[],
+    )
+    rw.manual_episode_control_only = False
+    rw.ignore_terminations = True
+    rw.auto_reset = False
+    rw.use_rel_reward = False
+    rw.reward_coef = 1.0
+    rw.main_image_key = "front"
+    rw.task_descriptions = ["test", "test"]
+    rw.env = NoAutoResetSyncVectorEnv([lambda: StepEnv(False), lambda: StepEnv(True)])
+    rw._elapsed_steps = np.zeros(2, dtype=np.int32)
+    rw._init_metrics()
+
+    try:
+        rw.env.reset()
+        actions = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+        _, _, terms, _, infos = rw.step(actions, auto_reset=False)
+        assert isinstance(infos["executed_action"], torch.Tensor)
+        assert infos["executed_action"].shape == (2, 3)
+        np.testing.assert_allclose(infos["executed_action"].numpy(), actions * 0.5)
+        assert not terms.any()
+
+        _, _, terms2, _, infos2 = rw.step(actions, auto_reset=False)
+        assert terms2.tolist() == [False, True]
+        assert infos2["episode"]["success_at_end"].tolist() == [False, False]
+
+        chunk = np.stack([actions, actions * 2.0], axis=1)
+        _, _, _, _, infos_list = rw.chunk_step(chunk)
+        assert infos_list[-1]["executed_action"].shape == (2, 6)
+    finally:
+        rw.env.close()

@@ -30,8 +30,10 @@ class DexpnpConfig(FrankaEnvConfig):
     enable_random_reset: bool = True
     enable_gripper_penalty: bool = False
     step_frequency: float = 5.0
+    skip_reset_lift: bool = False
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         self.compliance_param = compliance(
             translational_clip_neg_x=0.015,
             translational_clip_neg_y=0.015,
@@ -64,7 +66,7 @@ class DexpnpEnv(FrankaEnv):
         return "pick up the toy and place it onto the plate"
 
     def go_to_rest(self, joint_reset: bool = False) -> None:
-        """Lift clear of the object before moving to the base rest pose."""
+        """Release the end-effector, optionally lift clear, and move to rest."""
         if self._is_hand:
             self._end_effector_action(self.config.hand_reset_state)
         else:
@@ -72,14 +74,15 @@ class DexpnpEnv(FrankaEnv):
         self._franka_state = self._read_robot()
         self._move_action(self._franka_state.tcp_pose)
 
-        self._franka_state = self._read_robot()
-        # Lift clear of the slot before returning to rest.
-        reset_pose = copy.deepcopy(self._franka_state.tcp_pose)
-        reset_pose[2] += 0.03
-        time.sleep(5)
-        self._interpolate_move(reset_pose, timeout=1)
-        time.sleep(2)
-        reset_pose[2] += 0.02
-        self._interpolate_move(reset_pose, timeout=1)
+        if not self.config.skip_reset_lift:
+            self._franka_state = self._read_robot()
+            # Lift clear of the slot before returning to rest.
+            reset_pose = copy.deepcopy(self._franka_state.tcp_pose)
+            reset_pose[2] += 0.03
+            time.sleep(5)
+            self._interpolate_move(reset_pose, timeout=1)
+            time.sleep(2)
+            reset_pose[2] += 0.02
+            self._interpolate_move(reset_pose, timeout=1)
 
         super().go_to_rest(joint_reset)

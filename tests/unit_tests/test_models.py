@@ -2511,6 +2511,94 @@ def test_robotwin_t5_reward_scores_env_observations():
     assert [texts for _, texts in seen] == [["a", "b"], ["c"]]
 
 
+RESNET_REWARD_CAMERAS = ["wrist_1", "global"]
+
+
+def _resnet_reward_cfg(**overrides):
+    return OmegaConf.create(
+        {
+            "precision": "fp32",
+            "pretrained": False,
+            "image_size": [3, 32, 32],
+            "hidden_dim": 16,
+            "dropout": 0.0,
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize("camera_keys", [None, RESNET_REWARD_CAMERAS])
+def test_resnet_reward_checkpoint_scores_like_training(tmp_path, camera_keys):
+    from rlinf.models.embodiment.reward.resnet_reward_model import ResNetRewardModel
+
+    torch.manual_seed(0)
+    model = ResNetRewardModel(_resnet_reward_cfg(camera_keys=camera_keys))
+    shape = (2, 2, 32, 32, 3) if camera_keys else (2, 3, 32, 32)
+    images = torch.randint(0, 256, shape, dtype=torch.uint8)
+    model(images, torch.tensor([0.0, 1.0]))["loss"].backward()
+    assert model.backbone.conv1.weight.grad is not None
+
+    path = tmp_path / "reward.pt"
+    torch.save(model.state_dict(), path)
+    restored = ResNetRewardModel(
+        _resnet_reward_cfg(camera_keys=camera_keys, model_path=str(path))
+    ).eval()
+    key = "reward_images" if camera_keys else "main_images"
+    torch.testing.assert_close(
+        restored.compute_reward({key: images}),
+        model.eval()(images)["probabilities"],
+    )
+
+
+def test_resnet_reward_rejects_mismatched_multi_view_checkpoint(tmp_path):
+    from rlinf.models.embodiment.reward.resnet_reward_model import ResNetRewardModel
+
+    model = ResNetRewardModel(_resnet_reward_cfg(camera_keys=RESNET_REWARD_CAMERAS))
+    path = tmp_path / "reward.pt"
+    torch.save(model.state_dict(), path)
+
+    with pytest.raises(ValueError, match="camera order"):
+        ResNetRewardModel(
+            _resnet_reward_cfg(
+                camera_keys=RESNET_REWARD_CAMERAS[::-1], model_path=str(path)
+            )
+        )
+    with pytest.raises(ValueError, match="trained with"):
+        ResNetRewardModel(
+            _resnet_reward_cfg(
+                camera_keys=RESNET_REWARD_CAMERAS,
+                normalize=False,
+                model_path=str(path),
+            )
+        )
+    with pytest.raises(ValueError, match="Expected images"):
+        model.compute_reward(
+            {"reward_images": torch.zeros(1, 1, 32, 32, 3, dtype=torch.uint8)}
+        )
+    with pytest.raises(ValueError, match="Missing reward_images"):
+        model.compute_reward({"main_images": torch.zeros(1, 32, 32, 3)})
+
+
+def test_resnet_reward_scores_read_only_numpy_images():
+    import warnings
+
+    from rlinf.models.embodiment.reward.resnet_reward_model import ResNetRewardModel
+
+    model = ResNetRewardModel(
+        _resnet_reward_cfg(camera_keys=RESNET_REWARD_CAMERAS)
+    ).eval()
+    images = np.full((1, 2, 32, 32, 3), 128, dtype=np.uint8)
+    images.setflags(write=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        rewards = model.compute_reward({"reward_images": images})
+
+    torch.testing.assert_close(
+        rewards, model.compute_reward({"reward_images": images.copy()})
+    )
+
+
 @pytest.mark.parametrize("chunked", [False, True])
 def test_gt_success_bonus_uses_only_valid_terminal_infos(chunked):
     from rlinf.models.embodiment.reward.vlm_reward_utils.common import (

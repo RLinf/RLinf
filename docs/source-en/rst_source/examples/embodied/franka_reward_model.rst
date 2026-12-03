@@ -65,7 +65,7 @@ Observation and Action
    * - Field
      - Description
    * - Observation
-     - Camera frames shared by the policy and reward model (wrist view for ResNet; dual wrist + global views for Qwen VLM).
+     - Camera frames shared by the policy and reward model (single view or ordered multi-view ``camera_keys`` for ResNet; dual wrist + global views for Qwen VLM).
    * - Action
      - Same 6-D Franka Cartesian action as the base real-world environment.
    * - Reward
@@ -76,7 +76,7 @@ Observation and Action
 Hardware and Safety
 -------------------
 
-Complete the base Franka host setup (firmware check, real-time kernel, FCI activation, and Ray cluster) in :doc:`franka`, and review the reward-model workflow in :doc:`../../extending/reward_model`. The ResNet workflow uses a single RealSense camera plus a SpaceMouse (and a physical keyboard for Approach 1 labeling). The Qwen VLM workflow uses two RealSense cameras (``wrist_1`` close-up and ``global`` workspace view) and an NVIDIA GPU capable of Qwen3-VL-4B LoRA SFT and bf16 inference (such as an RTX 4090).
+Complete the base Franka host setup (firmware check, real-time kernel, FCI activation, and Ray cluster) in :doc:`franka`, and review the reward-model workflow in :doc:`../../extending/reward_model`. The ResNet workflow uses a single RealSense camera (or multiple RealSense cameras with ``camera_keys``, as in :doc:`dexhand_collection`) plus a SpaceMouse (and a physical keyboard for Approach 1 labeling). The Qwen VLM workflow uses two RealSense cameras (``wrist_1`` close-up and ``global`` workspace view) and an NVIDIA GPU capable of Qwen3-VL-4B LoRA SFT and bf16 inference (such as an RTX 4090).
 
 .. warning::
 
@@ -124,9 +124,23 @@ Setup and Run
                --output-dir logs/xxx/processed_reward_data \
                --fail-success-ratio 3
 
+      - **Approach 3 — SpaceMouse multi-view labeling (dexterous hand):** Hold the SpaceMouse right button to label synchronized multi-view frames (``label_source: spacemouse_right``, ``camera_keys: [wrist_1, global]``). The collector saves raw episodes and creates an episode-level train/val split; see :doc:`dexhand_collection` for offline review and crop tools:
+
+        .. code-block:: bash
+
+           bash examples/reward/realworld_collect_process_dataset.sh dexhand_reward_model
+
       **3. Train the ResNet reward model**
 
-      Train the classifier with ``examples/reward/run_reward_training.sh`` following :doc:`../../extending/reward_model` (for real-world datasets, lower ``runner.early_stop.min_delta`` to ``1e-6``). You can also test live reward inference during SpaceMouse teleoperation without RL per :doc:`../../extending/reward_model`.
+      Train a single-view classifier with ``examples/reward/run_reward_training.sh`` following :doc:`../../extending/reward_model` (for real-world datasets, lower ``runner.early_stop.min_delta`` to ``1e-6``). For multi-view datasets collected with ``camera_keys``, pass ``dexhand_reward_training``:
+
+      .. code-block:: bash
+
+         bash examples/reward/run_reward_training.sh dexhand_reward_training \
+           data.train_data_paths=./logs/processed_reward/train.pt \
+           data.val_data_paths=./logs/processed_reward/val.pt
+
+      You can also test live reward inference during SpaceMouse teleoperation without RL per :doc:`../../extending/reward_model`.
 
       **4. Launch real-world RL**
 
@@ -171,6 +185,12 @@ Setup and Run
          - ``runner.num_success_frames`` / ``runner.num_fail_frames``: target counts before collection stops.
          - ``runner.val_split``: validation split fraction; ``runner.fail_success_ratio``: failure-frame downsampling ratio.
          - ``env.eval.keyboard_reward_wrapper: single_stage``: enables ``c`` / ``a`` labeling; ``env.eval.teleop`` selects the teleoperation device; ``env.eval.override_cfg.target_ee_pose`` sets the task target pose.
+
+         **Multi-view ResNet (``camera_keys``) and split inference**
+
+         Setting ``actor.model.camera_keys`` (for example ``[wrist_1, global]``) encodes each view through a shared ResNet backbone and concatenates pooled features in key order. Multi-view checkpoints record camera order and preprocessing (``image_size``, ``normalize``) and reject mismatched configs on load.
+
+         During rollout or demo collection, ``reward.model.camera_keys`` forwards the same ordered views to the environment as ``reward_camera_keys``. The driver launches the reward worker alongside a RealWorldRewardService RPC actor on the GPU node so the control node stays free of training dependencies.
 
          **Standalone real-world rollout behavior**
 
@@ -359,6 +379,8 @@ Monitor reward distributions, VLM trend outputs, and ``env/success_once`` in Ten
      - Expected when ``standalone_realworld: True`` is set; the reward model directly replaces the native environment reward and triggers resets.
    * - ResNet reward training stops too early on real data
      - Lower ``runner.early_stop.min_delta`` to ``1e-6`` in the reward training config.
+   * - Multi-view ResNet checkpoint fails to load with a signature mismatch
+     - Confirm ``reward.model.camera_keys``, ``image_size``, and ``normalize`` match the values saved during ``dexhand_reward_training``.
    * - VLM trend preprocessing fails or produces neutral labels without GAE
      - Pass ``--target-ee-pose "X,Y,Z,RX,RY,RZ"`` and tune ``--delta-threshold`` (in metres; start around ``0.005``), and ensure collection used ``use_relative_frame: False``.
    * - Qwen3-VL-4B LoRA SFT runs out of GPU memory

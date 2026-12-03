@@ -1,0 +1,13 @@
+defaults:
+  - reward_training
+  - _self_
+
+runner:
+  logger:
+    experiment_name: "dexhand-reward-training"
+  early_stop:
+    min_delta: 1.0e-6
+
+actor:
+  model:
+    camera_keys: ["wrist_1", "global"]

@@ -40,6 +40,7 @@ import time
 import hydra
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 from tqdm import tqdm
 
 from rlinf.data.schema.embodied_trajectory import TrajectoryAccumulator
@@ -69,6 +70,9 @@ class DataCollector(Worker):
         override_cfg = cfg.env.eval.get("override_cfg", {})
         self.manual_episode_control_only = bool(
             override_cfg.get("manual_episode_control_only", False)
+        )
+        self.pause_between_episodes = bool(
+            cfg.runner.get("pause_between_episodes", False)
         )
         self.env = self._build_env(cfg)
         # Read from the wrapped action space so GripperCloseEnv / dual-arm all just work.
@@ -357,7 +361,9 @@ class DataCollector(Worker):
             kb_event, kb_phase, record_reset, pre_record = self._recording_signals(info)
             if kb_event:
                 self.log_info(f"[keyboard] {kb_event}")
-            if "intervene_action" in info:
+            if "executed_action" in info:
+                action = info["executed_action"]
+            elif "intervene_action" in info:
                 action = info["intervene_action"]
 
             terminated_tensor = terminated.unsqueeze(1)
@@ -397,6 +403,8 @@ class DataCollector(Worker):
                         f"Discarded. Total success: {success_cnt}/{self.num_data_episodes}"
                     )
 
+                if self.pause_between_episodes and success_cnt < self.num_data_episodes:
+                    input("Press Enter to reset and start the next episode...")
                 reset_options = None
                 if success_cnt >= self.num_data_episodes:
                     reset_options = {"skip_wait_for_start": True}
@@ -408,12 +416,36 @@ class DataCollector(Worker):
         self._log_finished()
 
 
+def _inject_realworld_reward_cfg(cfg, component_placement, cluster):
+    reward_cfg = cfg.get("reward", None)
+    if not reward_cfg or not reward_cfg.get("use_reward_model", False):
+        return
+    reward_placements = component_placement.get_strategy("reward").get_placement(
+        cluster
+    )
+    reward_hardware_ranks = component_placement.get_hardware_ranks("reward")
+    override_cfg = OmegaConf.to_container(
+        cfg.env.eval.get("override_cfg", {}), resolve=True
+    )
+    override_cfg["use_reward_model"] = True
+    override_cfg["reward_worker_cfg"] = OmegaConf.to_container(reward_cfg, resolve=True)
+    override_cfg["reward_worker_hardware_rank"] = reward_hardware_ranks[0]
+    override_cfg["reward_worker_node_rank"] = reward_placements[0].cluster_node_rank
+    override_cfg["reward_worker_node_group"] = reward_placements[0].node_group_label
+    override_cfg["reward_image_key"] = cfg.env.eval.main_image_key
+    camera_keys = reward_cfg.get("model", {}).get("camera_keys", None)
+    if camera_keys:
+        override_cfg["reward_camera_keys"] = list(camera_keys)
+    cfg.env.eval.override_cfg = OmegaConf.create(override_cfg)
+
+
 @hydra.main(
     version_base="1.1", config_path="config", config_name="realworld_collect_data"
 )
 def main(cfg):
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ComponentPlacement(cfg, cluster)
+    _inject_realworld_reward_cfg(cfg, component_placement, cluster)
     env_placement = component_placement.get_strategy("env")
     collector = DataCollector.create_group(cfg).launch(
         cluster, name=cfg.env.group_name, placement_strategy=env_placement
