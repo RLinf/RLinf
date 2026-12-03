@@ -72,8 +72,6 @@ class ManagedHttpServerLauncher:
         env["MASTER_ADDR"] = "127.0.0.1"
         env["MASTER_PORT"] = str(29500 + (self.cfg.port % 1000))
         env["CUDA_VISIBLE_DEVICES"] = str(self.cfg.gpu_ids)
-        env.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-        env.setdefault("VLLM_SERVER_DEV_MODE", "1")
         env.update(self.cfg.env)
         return env
 
@@ -83,7 +81,7 @@ class ManagedHttpServerLauncher:
 
         stdout_target: Any = subprocess.DEVNULL
         if self.cfg.log_path:
-            os.makedirs(os.path.dirname(self.cfg.log_path), exist_ok=True)
+            os.makedirs(os.path.dirname(self.cfg.log_path) or ".", exist_ok=True)
             self._log_file = open(self.cfg.log_path, "ab")
             stdout_target = self._log_file
 
@@ -103,7 +101,11 @@ class ManagedHttpServerLauncher:
         self.client._wte_initialized = False
 
         if wait_ready:
-            self.wait_ready()
+            try:
+                self.wait_ready()
+            except Exception:
+                self.stop()
+                raise
         return self.client
 
     def wait_ready(self) -> None:
@@ -168,5 +170,9 @@ class ManagedHttpServerLauncher:
         self.restart_count += 1
         self.start(wait_ready=True)
         if on_restart_catchup is not None:
-            on_restart_catchup(self.client)
+            try:
+                on_restart_catchup(self.client)
+            except Exception:
+                self.stop()
+                raise
         return True

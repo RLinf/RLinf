@@ -148,6 +148,10 @@ class NcclWteSender:
         rank_offset_start: int = 1,
     ) -> dict[str, Any]:
         """Establish a fresh NCCL communicator across trainer (rank 0) and N HTTP servers."""
+        if not clients or rank_offset_start != 1:
+            raise ValueError(
+                "Expected at least one single-rank receiver starting at rank 1"
+            )
         if self.is_initialized:
             self.destroy(abort=True)
 
@@ -170,7 +174,9 @@ class NcclWteSender:
                 }
             )
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(clients))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, len(clients))
+        ) as pool:
             futs = [pool.submit(_init_client, (i, c)) for i, c in enumerate(clients)]
             comm = ctypes.c_void_p(None)
             self._check(
@@ -181,8 +187,12 @@ class NcclWteSender:
 
             # Exact 1-element all_reduce warmup handshake required by
             # vllm PyNcclCommunicator.from_unique_id_bytes
-            warmup = torch.ones(1, dtype=torch.int32, device=f"cuda:{self.device_index}")
-            stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(self.device_index).cuda_stream)
+            warmup = torch.ones(
+                1, dtype=torch.int32, device=f"cuda:{self.device_index}"
+            )
+            stream_ptr = ctypes.c_void_p(
+                torch.cuda.current_stream(self.device_index).cuda_stream
+            )
             self._check(
                 self._lib.ncclAllReduce(
                     ctypes.c_void_p(warmup.data_ptr()),
@@ -206,6 +216,8 @@ class NcclWteSender:
         clients: list[Any],
     ) -> list[Any]:
         """Broadcast a batch of CUDA tensors over NCCL concurrently with HTTP /update_weights."""
+        if len(clients) + 1 != self._world_size:
+            raise ValueError("Receiver count differs from initialized group")
         assert self.is_initialized, "Call init_group() before broadcast_tensors()"
         torch.cuda.set_device(self.device_index)
 
@@ -215,6 +227,8 @@ class NcclWteSender:
         cuda_tensors: list[torch.Tensor] = []
 
         for name, tensor in tensors.items():
+            if tensor.dtype not in _TORCH_TO_NCCL_DTYPE:
+                raise ValueError(f"Unsupported NCCL dtype for {name}: {tensor.dtype}")
             t = tensor.detach().contiguous()
             if not t.is_cuda or t.device.index != self.device_index:
                 t = t.to(device=f"cuda:{self.device_index}", non_blocking=False)
@@ -233,9 +247,13 @@ class NcclWteSender:
         def _post_update(cli):
             return cli._post("/update_weights", {"update_info": update_info})
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(clients))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, len(clients))
+        ) as pool:
             futs = [pool.submit(_post_update, c) for c in clients]
-            stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(self.device_index).cuda_stream)
+            stream_ptr = ctypes.c_void_p(
+                torch.cuda.current_stream(self.device_index).cuda_stream
+            )
             for t in cuda_tensors:
                 nccl_dt = _TORCH_TO_NCCL_DTYPE[t.dtype]
                 ptr = ctypes.c_void_p(t.data_ptr())
@@ -264,19 +282,35 @@ class NcclWteSender:
         chunk_size: int = 128,
     ) -> dict[str, Any]:
         """Full WTE session over NCCL: start -> chunked broadcast -> finish (base or #70513 LoRA)."""
-        starts = [
-            c.start_weight_update(weight_version=weight_version, lora_adapter=lora_adapter)
-            for c in clients
-        ]
-        items = list(tensors.items())
-        for i in range(0, len(items), chunk_size):
-            chunk = dict(items[i : i + chunk_size])
-            self.broadcast_tensors(chunk, clients)
-        finishes = [
-            c.finish_weight_update(
-                weight_version=weight_version,
-                reset_prefix_cache=reset_prefix_cache,
-            )
-            for c in clients
-        ]
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        pending = []
+        starts = []
+        finishes = []
+        try:
+            for client in clients:
+                starts.append(
+                    client.start_weight_update(
+                        weight_version=weight_version, lora_adapter=lora_adapter
+                    )
+                )
+                pending.append(client)
+            items = list(tensors.items())
+            for i in range(0, len(items), chunk_size):
+                self.broadcast_tensors(dict(items[i : i + chunk_size]), clients)
+            for client in clients:
+                finishes.append(
+                    client.finish_weight_update(
+                        weight_version=weight_version,
+                        reset_prefix_cache=reset_prefix_cache,
+                    )
+                )
+                pending.remove(client)
+        except Exception:
+            for client in pending:
+                try:
+                    client.abort_weight_update()
+                except Exception:
+                    logger.exception("Could not abort receiver weight update")
+            raise
         return {"starts": starts, "finishes": finishes}
