@@ -85,7 +85,7 @@ def build_score_centering_kwargs(
     """Compute top-K score-centering correction tensors for one micro-batch."""
     if train_head_rows is None or raw_topk_logprobs is None:
         raise RuntimeError(
-            "algorithm.pear.score_centering=True requires rollout_topk_ids "
+            "algorithm.score_centering=True requires rollout_topk_ids "
             "and rollout_topk_logprobs on every training micro-batch; got "
             f"train_head_rows={'present' if train_head_rows is not None else 'None'}, "
             f"rollout_topk_logprobs={'present' if raw_topk_logprobs is not None else 'None'}."

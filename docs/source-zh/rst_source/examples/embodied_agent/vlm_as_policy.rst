@@ -19,7 +19,7 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
    .. grid-item-card:: 算法
       :text-align: center
 
-      GRPO（``grpo_dynamic`` + ``pear_reinforce``）· DAPO 过滤
+      GRPO（``grpo_dynamic`` + ``reinforce``）· DAPO 过滤
 
    .. grid-item-card:: 任务
       :text-align: center
@@ -194,7 +194,7 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
               - ``rollout.sglang.attention_backend``、``rollout.sglang.max_mamba_cache_size``、``actor.fsdp_config.enable_gradient_accumulation``
               - 80 GB 显存下保持 ``attention_backend: null``、``max_mamba_cache_size: 256`` 与 ``enable_gradient_accumulation: False``。
             * - 组过滤与 score centering
-              - ``algorithm.down_sampling.down_sampling_config.reject_equal_reward``、``algorithm.pear.score_centering``、``session_server.topk_log_probs``
+              - ``algorithm.down_sampling.down_sampling_config.reject_equal_reward``、``algorithm.score_centering``、``session_server.topk_log_probs``
               - 开启 DAPO 零方差组过滤；各阶段默认开启 ``score_centering: True`` 与 ``topk_log_probs: 32``。
 
    .. tab-item:: 第二、三阶段

@@ -687,7 +687,7 @@ def compute_reinforce_score_centering_loss(
     return policy_loss, metrics
 
 
-@register_policy_loss("pear_reinforce")
-def compute_pear_reinforce_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
+@register_policy_loss("reinforce")
+def compute_reinforce_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
     """Registered token-mean REINFORCE policy loss with optional score centering."""
     return compute_reinforce_score_centering_loss(**kwargs)

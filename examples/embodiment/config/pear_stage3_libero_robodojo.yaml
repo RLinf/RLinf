@@ -15,11 +15,8 @@ runner:
   seq_length: 8192
 
 algorithm:
-  pear:
-    score_centering: True
-    global_token_mean: True
-    stage3_recipe: "mixed_libero_robodojo"
-    paper_stage3_recipe: "robodojo_only"
+  score_centering: True
+  global_token_mean: True
   sampling_params:
     max_new_tokens: 4096
 

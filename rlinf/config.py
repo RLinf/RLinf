@@ -3054,20 +3054,19 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
 
 def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
     """Validate algorithm score-centering settings."""
-    pear_cfg = OmegaConf.select(cfg, "algorithm.pear", default=None) or {}
-    if not bool(pear_cfg.get("score_centering", False)):
+    if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
         return cfg
     loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
-    if loss_type != "pear_reinforce":
+    if loss_type != "reinforce":
         raise ValueError(
-            "algorithm.pear.score_centering=True requires "
-            f"algorithm.loss_type='pear_reinforce', found {loss_type!r}."
+            "algorithm.score_centering=True requires "
+            f"algorithm.loss_type='reinforce', found {loss_type!r}."
         )
     if OmegaConf.select(cfg, "session_server.enable", default=False):
         topk = int(OmegaConf.select(cfg, "session_server.topk_log_probs", default=0))
         if topk <= 0:
             raise ValueError(
-                "algorithm.pear.score_centering=True requires "
+                "algorithm.score_centering=True requires "
                 f"session_server.topk_log_probs > 0, found {topk}."
             )
     sampling_cfg = (
@@ -3077,7 +3076,7 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
     top_k = int(sampling_cfg.get("top_k", -1))
     if top_p != 1.0 or top_k != -1:
         raise ValueError(
-            "algorithm.pear.score_centering=True requires full-support "
+            "algorithm.score_centering=True requires full-support "
             f"sampling (top_p=1.0 and top_k=-1), found top_p={top_p}, "
             f"top_k={top_k}."
         )

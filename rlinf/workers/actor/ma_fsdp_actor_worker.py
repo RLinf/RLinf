@@ -84,7 +84,7 @@ class MAFSDPActor(FSDPActor):
 
     Supports both collocated synchronous training and disaggregated async
     training (including SessionServer ``GroupDelivery`` payloads, chunked FP32
-    LM head forward, ``pear_reinforce`` loss, and top-K score centering).
+    LM head forward, ``reinforce`` loss, and top-K score centering).
     """
 
     def __init__(
@@ -118,11 +118,12 @@ class MAFSDPActor(FSDPActor):
         self._payload_channels: Optional[list[Channel]] = None
         self._processor: Any = None
 
-        pear_cfg = self.cfg.algorithm.get("pear", None) or {}
-        is_pear = self.cfg.algorithm.loss_type == "pear_reinforce"
-        self._score_centering = bool(pear_cfg.get("score_centering", False))
-        self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_pear))
-        self._global_token_mean = bool(pear_cfg.get("global_token_mean", is_pear))
+        is_reinforce = self.cfg.algorithm.loss_type == "reinforce"
+        self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
+        self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_reinforce))
+        self._global_token_mean = bool(
+            self.cfg.algorithm.get("global_token_mean", is_reinforce)
+        )
         self._current_global_valid_tokens: Optional[float] = None
         fsdp_cfg = self.cfg.actor.fsdp_config
         self._activation_cpu_offload = bool(
@@ -425,7 +426,7 @@ class MAFSDPActor(FSDPActor):
         )
         if self._score_centering and not can_use_fp32_head:
             raise RuntimeError(
-                "algorithm.pear.score_centering=True requires the chunked FP32 "
+                "algorithm.score_centering=True requires the chunked FP32 "
                 "LM head path (actor.use_fp32_head=True on a model exposing "
                 ".model and get_output_embeddings())."
             )

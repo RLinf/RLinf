@@ -19,7 +19,7 @@ Train a reasoning VLM end-to-end on multi-turn tabletop manipulation tasks from 
    .. grid-item-card:: Algorithms
       :text-align: center
 
-      GRPO (``grpo_dynamic`` + ``pear_reinforce``) · DAPO filtering
+      GRPO (``grpo_dynamic`` + ``reinforce``) · DAPO filtering
 
    .. grid-item-card:: Tasks
       :text-align: center
@@ -194,7 +194,7 @@ Start a multi-node Ray cluster before launching (2 nodes for the default and Sta
               - ``rollout.sglang.attention_backend``, ``rollout.sglang.max_mamba_cache_size``, ``actor.fsdp_config.enable_gradient_accumulation``
               - Keep ``attention_backend: null``, ``max_mamba_cache_size: 256``, and ``enable_gradient_accumulation: False`` on 80 GB GPUs.
             * - Filtering and score centering
-              - ``algorithm.down_sampling.down_sampling_config.reject_equal_reward``, ``algorithm.pear.score_centering``, ``session_server.topk_log_probs``
+              - ``algorithm.down_sampling.down_sampling_config.reject_equal_reward``, ``algorithm.score_centering``, ``session_server.topk_log_probs``
               - Drop zero-variance groups under DAPO; keep ``score_centering: True`` and ``topk_log_probs: 32`` enabled across all stages.
 
    .. tab-item:: Stage 2 & Stage 3

@@ -19,7 +19,7 @@ Launches the unified RLinf agentic stack for multimodal embodied policies:
 - ``SessionServerWorker`` (engine-side sessions + incremental payload)
 - ``EmbodiedVLMAgentLoopWorker`` + stateful ``EmbodiedEnvToolWorker``
 - ``RolloutBufferWorker`` (admission, DAPO equal-reward rejection, staleness)
-- ``MAFSDPActor`` (FSDP2 + chunked FP32 LM head + ``pear_reinforce``)
+- ``MAFSDPActor`` (FSDP2 + chunked FP32 LM head + ``reinforce``)
 - ``AsyncAgentRunner``
 """
 
