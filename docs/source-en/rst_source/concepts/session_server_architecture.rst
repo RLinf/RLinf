@@ -3,7 +3,7 @@ Session Server Architecture
 
 The session server is RLinf's multi-turn trajectory data plane: it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
 
-Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can use the same HTTP proxy and local payload channels. The built-in configuration (``session_server.enable: true``) wires the session server into the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron actor for multi-turn text and tool-calling agents, which is the end-to-end flow shown below. To connect other actor backends, stateful environments, or a synchronous/custom runner to the same data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can use the same HTTP proxy and local payload channels. The built-in configuration (``session_server.enable: true``) wires the session server into the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor for multi-turn text and tool-calling agents, which is the end-to-end flow shown below. To connect other actor backends, stateful environments, or a synchronous/custom runner to the same data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
 
 End-to-End Architecture
 -----------------------
@@ -65,7 +65,7 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Required
      - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and assigns disjoint GPU placements for actor and rollout.
 
-The built-in configuration supports a Megatron actor with multi-turn text and tool-calling agents; see :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
+The built-in configuration supports a Megatron or FSDP actor with multi-turn text and tool-calling agents; see :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
 
 .. _session-server-custom-runner:
 
