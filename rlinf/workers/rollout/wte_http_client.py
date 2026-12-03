@@ -140,13 +140,21 @@ class WteHttpClient:
             raise TimeoutError(f"Weight transfer deadline expired before {path}")
         timeout = aiohttp.ClientTimeout(total=remaining, ceil_threshold=float("inf"))
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-            async with session.post(self.base_url + path, json=payload) as response:
-                response.raise_for_status()
-                return (
-                    await response.json(content_type=None)
-                    if await response.read()
-                    else {}
-                )
+            try:
+                async with session.post(self.base_url + path, json=payload) as response:
+                    response.raise_for_status()
+                    return (
+                        await response.json(content_type=None)
+                        if await response.read()
+                        else {}
+                    )
+            except aiohttp.ClientResponseError as exc:
+                reply = requests.Response()
+                reply.status_code = exc.status
+                reply.url = str(exc.request_info.real_url)
+                raise requests.HTTPError(str(exc), response=reply) from exc
+            except aiohttp.ClientConnectionError as exc:
+                raise requests.ConnectionError(str(exc)) from exc
 
     def _get(self, path: str, timeout: Optional[float] = None) -> Any:
         resp = self._session.get(
