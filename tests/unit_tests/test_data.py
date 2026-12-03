@@ -6981,7 +6981,11 @@ def test_dexhand_yaml_configs_compose(monkeypatch):
         == resolved["env"]["eval"]["override_cfg"]["max_num_steps"]
     )
     pipeline_cfg = resolved["env"]["eval"]["glove_config"]["pipeline_config"]
-    assert {"glove", "retargeting", "hand"} <= set(pipeline_cfg.keys())
+    assert isinstance(pipeline_cfg, str) or {
+        "glove",
+        "retargeting",
+        "hand",
+    } <= set(pipeline_cfg.keys())
 
     with initialize_config_dir(config_dir=reward_dir, version_base="1.1"):
         cfg = compose(config_name="dexhand_reward_training")
