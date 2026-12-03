@@ -143,23 +143,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.offload_optimizer()
 
     def model_provider_func(self) -> nn.Module:
-        model = get_model(self.cfg.actor.model)
+        checkpoint_path = self.cfg.runner.get("ckpt_path")
+        model = get_model(self.cfg.actor.model, checkpoint_path=checkpoint_path)
         if model is None:
             model = super().model_provider_func()
-
-        if self.cfg.runner.get("ckpt_path", None):
-            if (
-                SupportedModel(self.cfg.actor.model.model_type)
-                == SupportedModel.COSMOS3
-                and self.cfg.actor.model.get("cosmos3", {}).get("task") == "rl"
-            ):
-                from rlinf.models.embodiment.cosmos3.tasks.rl import load_ppo_checkpoint
-
-                load_ppo_checkpoint(model, self.cfg.runner.ckpt_path)
-            else:
-                model_dict = torch.load(self.cfg.runner.ckpt_path)
-                model.load_state_dict(model_dict)
-
+            if checkpoint_path:
+                model.load_state_dict(torch.load(checkpoint_path))
         return model
 
     def get_rollout_state_dict(self) -> dict:
@@ -710,6 +699,47 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 f"ratio_abs={ratio_abs:.8g} ratio_abs_max={max_error.item():.8g}"
             )
 
+    @torch.no_grad()
+    def _check_wam_initial_ratio(
+        self,
+        new: torch.Tensor,
+        old: torch.Tensor,
+        rollout: torch.Tensor,
+        loss_mask: torch.Tensor | None,
+    ) -> int:
+        """Check the real training forward against the unchanged behavior scores."""
+        # Reduce errors before raising so every FSDP rank leaves together.
+        stats = torch.zeros(3, dtype=torch.int64, device=new.device)
+        if (
+            new.ndim != 3
+            or new.shape != old.shape
+            or new.shape != rollout.shape
+            or (loss_mask is not None and loss_mask.numel() != new.shape[0])
+        ):
+            stats[2] = 1
+        else:
+            rollout = rollout.to(device=new.device)
+            valid = (
+                torch.ones(new.shape[0], device=new.device, dtype=torch.bool)
+                if loss_mask is None
+                else loss_mask.reshape(-1).bool()
+            )
+            same_scores = (new == rollout) & (old == rollout)
+            log_ratio = new.sum(dim=(1, 2)) - old.sum(dim=(1, 2))
+            matched = same_scores.flatten(1).all(1) & (log_ratio == 0)
+            stats[0] = valid.sum()
+            stats[1] = (valid & ~matched).sum()
+        torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+        checked, mismatched, invalid_shapes = stats.tolist()
+        if invalid_shapes or mismatched:
+            raise RuntimeError(
+                f"WAM PPO rollout={self.version}: first optimizer step aborted; "
+                f"{mismatched}/{checked} valid chunks failed exact rollout/actor "
+                f"logprob equality or zero log_ratio, {invalid_shapes} ranks had "
+                "incompatible logprob or mask shapes."
+            )
+        return checked
+
     @Worker.timer("run_training")
     def run_training(self) -> None:
         """
@@ -718,6 +748,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         freeze_actor_updates = self.cfg.algorithm.get("freeze_actor_updates", False)
         if self.is_weight_offloaded:
             self.load_param_and_grad(self.device)
+        if self.cfg.algorithm.get("wam_frozen_logprob_probe", {}).get("enabled", False):
+            from rlinf.models.embodiment.cosmos3.logprob_probe import (
+                run_frozen_logprob_probe,
+            )
+
+            return run_frozen_logprob_probe(self)
         if self.is_optimizer_offloaded and not freeze_actor_updates:
             self.load_optimizer(self.device)
 
@@ -734,6 +770,22 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self.rollout_batch[key], target_steps, (key,)
                 )
 
+        ppo_video = (
+            self.cfg.env.train.video_cfg.get("ppo_overlay", False)
+            and self.cfg.env.train.video_cfg.save_video
+        )
+        self._ppo_video_rows = [] if ppo_video else None
+        if ppo_video and (
+            self.cfg.actor.model.model_type != "cosmos3"
+            or self.cfg.algorithm.loss_type != "actor_critic"
+            or self.cfg.algorithm.logprob_type != "chunk_level"
+            or self.cfg.algorithm.reward_type != "chunk_level"
+            or self.cfg.algorithm.get("recompute_logprobs", False)
+            or self.cfg.runner.get("use_training_pipeline", False)
+        ):
+            raise ValueError(
+                "PPO video overlay requires synchronous Cosmos3 chunk-level PPO without logprob recomputation."
+            )
         self.model.train()
         rollout_size = (
             self.rollout_batch["prev_logprobs"].shape[0]
@@ -777,6 +829,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 },
                 batches_per_epoch,
             )[0]
+        first_rollout_scores = None
+        if (
+            self.cfg.actor.model.model_type == SupportedModel.COSMOS3.value
+            and self.cfg.algorithm.loss_type == "actor_critic"
+            and self.cfg.algorithm.logprob_type == "chunk_level"
+            and self.cfg.algorithm.reward_type == "chunk_level"
+            and not self.cfg.runner.get("use_training_pipeline", False)
+            and self.version % self.cfg.runner.get("weight_sync_interval", 1) == 0
+        ):
+            # Keep the original behavior scores even if recomputation replaces
+            # prev_logprobs. The first global batch uses this same shuffled order.
+            first_rollout_scores = self.rollout_batch["prev_logprobs"][
+                :batch_size_per_rank
+            ].split(self.cfg.actor.micro_batch_size)
         metrics = {}
         if not freeze_actor_updates and self.cfg.algorithm.get(
             "recompute_logprobs", False
@@ -792,7 +858,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self._log_wam_optimizer_step(
                 probe_batch, reference_means, 0, total_steps, "before_update"
             )
-        for _ in range(update_epoch):
+        for training_epoch in range(update_epoch):
+            self._ppo_video_epoch = training_epoch + 1
             rollout_dataloader_iter = split_dict_to_chunk(
                 self.rollout_batch,
                 batches_per_epoch,
@@ -815,15 +882,33 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 )
 
                 self.optimizer.zero_grad()
+                checked_chunks = 0
                 for idx, batch in enumerate(train_micro_batch):
-                    self.train_micro_batch(
+                    if first_rollout_scores is not None:
+                        batch["wam_initial_rollout_logprobs"] = first_rollout_scores[
+                            idx
+                        ]
+                    checked = self.train_micro_batch(
                         micro_batch=batch,
                         metrics=metrics,
                         is_last=(idx + 1) == self.gradient_accumulation,
                     )
+                    if checked is not None:
+                        checked_chunks += checked
                     # avoid gpu memory leak
                     train_micro_batch[idx] = None
                     del batch
+                if first_rollout_scores is not None and self._rank == 0:
+                    self.log_info(
+                        f"[WAM PPO] rollout={self.version} before first optimizer: "
+                        f"valid_chunks={checked_chunks} "
+                        + (
+                            "max_abs_logprob_diff=0 log_ratio=0 ratio=1 (exact)"
+                            if checked_chunks
+                            else "no valid chunks"
+                        )
+                    )
+                first_rollout_scores = None
 
                 self.torch_platform.empty_cache()
 
@@ -846,6 +931,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 if len(lr_list) > 1:
                     data["critic/lr"] = lr_list[1]
                 append_to_dict(metrics, data)
+        if ppo_video:
+            from rlinf.utils.rollout_video import write_video_metrics
+
+            write_video_metrics(
+                self.cfg.runner.logger.log_path,
+                self.version,
+                self._rank,
+                self._ppo_video_rows,
+            )
+            self._ppo_video_rows = None
         # put LR scheduler step here
         if not freeze_actor_updates:
             self.lr_scheduler.step()
@@ -872,7 +967,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         metrics: dict[str, list[float]],
         *,
         is_last: bool,
-    ) -> None:
+    ) -> int | None:
         micro_batch = put_tensor_device(micro_batch, self.device)
         backward_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
         advantages = micro_batch["advantages"]
@@ -919,6 +1014,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 compute_values=compute_values,
                 use_cache=False,
                 **kwargs,
+            )
+
+        checked = None
+        if "wam_initial_rollout_logprobs" in micro_batch:
+            checked = self._check_wam_initial_ratio(
+                output_dict["logprobs"],
+                prev_logprobs,
+                micro_batch["wam_initial_rollout_logprobs"],
+                loss_mask,
             )
 
         if SupportedModel(self.cfg.actor.model.model_type) in [
@@ -980,7 +1084,26 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self.cfg.algorithm.clip_log_ratio_max
                 )
 
+        sample_metrics = None
+        if getattr(self, "_ppo_video_rows", None) is not None:
+            sample_metrics = {}
+            loss_kwargs["per_sample_metrics"] = sample_metrics
         loss, metrics_data = policy_loss(**loss_kwargs)
+        if sample_metrics is not None:
+            from rlinf.utils.rollout_video import collect_video_metrics
+
+            sample_metrics["raw_advantage"] = returns - prev_values
+            sample_metrics["rollout_value"] = prev_values
+            sample_metrics["reward"] = micro_batch["rewards"].sum(dim=-1)
+            self._ppo_video_rows.extend(
+                collect_video_metrics(
+                    forward_inputs["video_sample_id"],
+                    sample_metrics,
+                    actor_rank=self._rank,
+                    update_epoch=self._ppo_video_epoch,
+                    optimizer_step=self.optimizer_steps + 1,
+                )
+            )
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)
@@ -1027,6 +1150,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         metrics_data["actor/total_loss"] = loss.detach().item()
         append_to_dict(metrics, metrics_data)
+        return checked
 
     def set_global_step(self, global_step: int) -> None:
         """

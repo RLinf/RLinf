@@ -1,6 +1,6 @@
 defaults:
-  - env/libero_10@env.train
-  - env/libero_10@env.eval
+  - env/libero_spatial@env.train
+  - env/libero_spatial@env.eval
   - model/cosmos3_ppo@actor.model
   - hybrid_engines/fsdp@actor.fsdp_config
   - weight_syncer/bucket_syncer@weight_syncer
@@ -24,15 +24,15 @@ runner:
   logger:
     log_path: ../results
     project_name: rlinf
-    experiment_name: libero_10_ppo_cosmos3
+    experiment_name: libero_spatial_ppo_cosmos3_openlora
     logger_backends: [tensorboard]
   max_epochs: 1000
   max_steps: -1
   only_eval: false
-  val_check_interval: -1
+  val_check_interval: 10
   save_interval: 100
   resume_dir: null
-  ckpt_path: /mnt/public/rhy/SFT_RLinf/RLinf/logs/20261029-07:40:09-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_6000/actor/model_state_dict/full_weights.pt
+  ckpt_path: /mnt/public/rhy/SFT_RLinf/RLinf/logs/20261115-10:52:52-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge_spatial/checkpoints/global_step_300/actor/model_state_dict/full_weights.pt
   weight_sync_interval: 1
 
 algorithm:
@@ -52,33 +52,41 @@ algorithm:
   entropy_bonus: 0.0
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
+  clip_ratio_c: 3.0
   value_clip: 0.2
   huber_delta: 10.0
   gamma: 0.99
   gae_lambda: 0.95
   filter_rewards: false
+  rewards_lower_bound: 0.1
+  rewards_upper_bound: 0.9
 
 env:
   group_name: EnvGroup
   train:
     init_params:
       ignore_done: true
-    rollout_epoch: 2
-    total_num_envs: 64
-    max_episode_steps: 480
-    max_steps_per_rollout_epoch: 480
+    rollout_epoch: 4
+    total_num_envs: 128
+    max_episode_steps: 240
+    max_steps_per_rollout_epoch: 240
     reward_coef: 1.0
-    auto_reset: true
+    auto_reset: false
     ignore_terminations: false
     skip_intermediate_renders: false
     seed: 42
     video_cfg:
-      save_video: false
+      save_video: true
+      ppo_overlay: true
+      video_base_dir: ${runner.logger.log_path}/video/train
+      info_on_video: true
+      fps: 20
+      extra_info_on_video: [episode.success_once, episode.episode_len]
   eval:
-    rollout_epoch: 2
-    total_num_envs: 64
-    max_episode_steps: 480
-    max_steps_per_rollout_epoch: 480
+    rollout_epoch: 4
+    total_num_envs: 128
+    max_episode_steps: 240
+    max_steps_per_rollout_epoch: 240
     auto_reset: true
     ignore_terminations: true
     group_size: 1
@@ -103,18 +111,27 @@ rollout:
 
 actor:
   group_name: ActorGroup
+  model:
+    is_lora: true
+    lora_rank: 16
+    lora_target_scope: cosmos3_moe_gen
+    lr_multipliers:
+      moe_gen: 5
+    keys_to_select:
+      # All 28 generation blocks and the final generation norm.
+      - moe_gen
   training_backend: fsdp
-  micro_batch_size: 256
+  micro_batch_size: 128
   global_batch_size: 2048
   seed: 42
   enable_offload: true
   optim:
-    lr: 5.0e-6
-    value_lr: 1.0e-4
+    lr: 1.0e-6
+    value_lr: 1.0e-3
     adam_beta1: 0.9
     adam_beta2: 0.95
     adam_eps: 1.0e-8
-    clip_grad: 2.0
+    clip_grad: 1.0
     weight_decay: 0.01
     critic_warmup_steps: 0
   fsdp_config:
