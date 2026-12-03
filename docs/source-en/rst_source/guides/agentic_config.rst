@@ -1,12 +1,12 @@
-Agentic RL Configuration
-=========================
+Agentic Configuration
+=====================
 
 This section covers configuration parameters specific to agentic and reasoning RL training
 (math reasoning, coding agents, multi-agent systems). These extend the shared
 configuration described in :doc:`basic_config`.
 
 runner
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -27,7 +27,7 @@ runner
        enabled.
 
 algorithm
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -78,7 +78,7 @@ Shared loss/advantage keys (``loss_type``, ``adv_type``, ``kl_beta``,
 documented in :doc:`basic_config`.
 
 rollout
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -196,7 +196,7 @@ rollout
 are shared keys documented in :doc:`basic_config`.
 
 data
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -256,7 +256,7 @@ data
      - List of validation JSONL file paths.
 
 actor
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
@@ -303,6 +303,7 @@ actor
       gradient_accumulation_fusion: False
       moe_token_dispatcher_type: alltoall
       use_cpu_initialization: False
+      lm_head_chunk_size: 0
 
     optim:
       optimizer: adam
@@ -466,6 +467,8 @@ actor
      - MoE token dispatcher (e.g., ``alltoall``).
    * - ``actor.model.use_cpu_initialization``
      - Initialize weights on CPU to reduce GPU spikes.
+   * - ``actor.model.lm_head_chunk_size``
+     - Tokens per LM head chunk to lower peak GPU memory during actor log-prob and training passes (positive integer, e.g., ``256``, or CLI ``++actor.model.lm_head_chunk_size=256``; ``0`` disables). Megatron RL actors only (single-turn reasoning and multi-turn agents); requires ``algorithm.entropy_bonus=0``.
 
 **Optimizer**
 
@@ -645,7 +648,7 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - Enable the gradient scaler.
 
 reward
-~~~~~~~~~~~~~~~
+---------------
 
 .. code:: yaml
 
