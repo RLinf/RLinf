@@ -317,6 +317,16 @@ def postprocess_reasoning_advantages_outputs(
     return advantages, returns
 
 
+def _to_device(value: Any, device: Optional[torch.device | str]) -> Any:
+    if device is None or value is None:
+        return value
+    if torch.is_tensor(value):
+        return value.to(device)
+    if isinstance(value, list):
+        return [row.to(device) if torch.is_tensor(row) else row for row in value]
+    return value
+
+
 def extract_extra_fields(
     batch: Mapping[str, Any],
     device: Optional[torch.device | str] = None,
@@ -326,16 +336,11 @@ def extract_extra_fields(
     Keys are returned without the ``extra:`` prefix so custom advantage
     estimators receive a namespaced dict that cannot collide with core kwargs.
     """
-    extra_fields: dict[str, Any] = {}
-    for key, value in batch.items():
-        if not key.startswith("extra:"):
-            continue
-        name = key.removeprefix("extra:")
-        if device is not None and torch.is_tensor(value):
-            extra_fields[name] = value.to(device)
-        else:
-            extra_fields[name] = value
-    return extra_fields
+    return {
+        key.removeprefix("extra:"): _to_device(value, device)
+        for key, value in batch.items()
+        if key.startswith("extra:")
+    }
 
 
 def build_dynamic_advantage_kwargs(
@@ -355,16 +360,6 @@ def build_dynamic_advantage_kwargs(
     (under ``extra_fields``), and ``algorithm_cfg`` so built-in and out-of-tree
     dynamic estimators receive a consistent contract across FSDP and Megatron.
     """
-
-    def _to_device(value: Any) -> Any:
-        if device is None or value is None:
-            return value
-        if torch.is_tensor(value):
-            return value.to(device)
-        if isinstance(value, list):
-            return [row.to(device) if torch.is_tensor(row) else row for row in value]
-        return value
-
     logprob = batch.get("recomputed_logprobs")
     if logprob is None:
         logprob = batch.get("rollout_logprobs")
@@ -372,16 +367,16 @@ def build_dynamic_advantage_kwargs(
     kwargs: dict[str, Any] = {
         "task_type": task_type,
         "adv_type": algorithm_cfg["adv_type"],
-        "rewards": _to_device(batch["rewards"]),
-        "loss_mask": _to_device(batch["response_mask"]),
+        "rewards": _to_device(batch["rewards"], device),
+        "loss_mask": _to_device(batch["response_mask"], device),
         "num_sequence": len(batch["response_mask"]),
         "group_size": algorithm_cfg["group_size"],
         "idx_to_traj": batch["idx_to_traj"],
         "gamma": algorithm_cfg.get("gamma", 1.0),
         "kl_beta": kl_beta,
         "kl_penalty_type": kl_penalty_type,
-        "logprob": _to_device(logprob),
-        "ref_logprob": _to_device(batch.get("ref_logprobs")),
+        "logprob": _to_device(logprob, device),
+        "ref_logprob": _to_device(batch.get("ref_logprobs"), device),
         "use_reinpp_baseline": algorithm_cfg.get("use_reinpp_baseline", False),
         "extra_fields": extract_extra_fields(batch, device=device),
         "algorithm_cfg": algorithm_cfg,
@@ -391,11 +386,11 @@ def build_dynamic_advantage_kwargs(
     if "gae_lambda" in algorithm_cfg:
         kwargs["gae_lambda"] = algorithm_cfg["gae_lambda"]
     if "prompt_lengths" in batch:
-        kwargs["prompt_lengths"] = _to_device(batch["prompt_lengths"])
+        kwargs["prompt_lengths"] = _to_device(batch["prompt_lengths"], device)
     if "is_end" in batch:
-        kwargs["is_end"] = _to_device(batch["is_end"])
+        kwargs["is_end"] = _to_device(batch["is_end"], device)
     if "values" in batch:
-        kwargs["values"] = _to_device(batch["values"])
+        kwargs["values"] = _to_device(batch["values"], device)
     if sequence_length is not None:
         kwargs["sequence_length"] = sequence_length
     if normalize_advantages is not None:

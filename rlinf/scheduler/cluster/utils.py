@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import types
+import weakref
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, TextIO
@@ -75,7 +76,7 @@ def without_http_proxies():
             os.environ.pop("no_proxy", None)
 
 
-_LOADED_EXT_MODULES: dict[str, types.ModuleType] = {}
+_LOADED_EXT_MODULES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
 
 
 def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
@@ -89,7 +90,7 @@ def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
     log = logger or logging.getLogger(__name__)
     try:
         ext_module = importlib.import_module(ext_module_name)
-        if _LOADED_EXT_MODULES.get(ext_module_name) is ext_module:
+        if ext_module in _LOADED_EXT_MODULES:
             return
         if hasattr(ext_module, "register"):
             ext_module.register()
@@ -102,7 +103,7 @@ def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
                 "Extension module '%s' has no register() function",
                 ext_module_name,
             )
-        _LOADED_EXT_MODULES[ext_module_name] = ext_module
+        _LOADED_EXT_MODULES.add(ext_module)
     except ImportError as e:
         log.warning(
             "Failed to import extension module '%s': %s",

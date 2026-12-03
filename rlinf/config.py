@@ -2471,10 +2471,10 @@ def _load_advantage_specs():
     # Imported lazily to avoid circular imports through rlinf.algorithms ->
     # rlinf.agents -> rlinf.models -> rlinf.config.
     import rlinf.algorithms.advantages  # noqa: F401
-    from rlinf.algorithms.registry import ADV_SPECS
+    from rlinf.algorithms.registry import ADV_REGISTRY, get_advantage_spec
 
     load_user_extension_module()
-    return ADV_SPECS
+    return {name: get_advantage_spec(name) for name in ADV_REGISTRY}
 
 
 def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:

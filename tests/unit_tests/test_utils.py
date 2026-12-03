@@ -2082,7 +2082,7 @@ def test_critic_targets_are_fixed_real_length_rows(megatron_cpu, normalize):
 
 
 def test_megatron_actor_forwards_extra_fields_and_algorithm_cfg(megatron_cpu):
-    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
 
     make_worker, _ = megatron_cpu
     worker = make_worker("actor")
@@ -2154,7 +2154,6 @@ def test_megatron_actor_forwards_extra_fields_and_algorithm_cfg(megatron_cpu):
         )
     finally:
         ADV_REGISTRY.pop("test_megatron_custom_dynamic", None)
-        ADV_SPECS.pop("test_megatron_custom_dynamic", None)
 
 
 @pytest.mark.parametrize(

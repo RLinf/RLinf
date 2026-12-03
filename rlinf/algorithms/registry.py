@@ -55,7 +55,6 @@ class AdvantageSpec:
 
 
 ADV_REGISTRY: dict[str, Callable] = {}
-ADV_SPECS: dict[str, AdvantageSpec] = {}
 
 
 def register_advantage(
@@ -80,13 +79,13 @@ def register_advantage(
             return fn(*args, **kwargs)
 
         key = name.lower()
-        ADV_REGISTRY[key] = wrapper
-        ADV_SPECS[key] = AdvantageSpec(
+        wrapper._advantage_spec = AdvantageSpec(
             fn=wrapper,
             dynamic=dynamic,
             requires_critic=requires_critic,
             requires_group_baseline=requires_group_baseline,
         )
+        ADV_REGISTRY[key] = wrapper
         return wrapper
 
     return decorator
@@ -95,11 +94,12 @@ def register_advantage(
 def get_advantage_spec(name: str) -> AdvantageSpec:
     """Retrieve the registered AdvantageSpec by name."""
     key = name.lower()
-    if key not in ADV_SPECS:
+    if key not in ADV_REGISTRY:
         raise ValueError(
-            f"Advantage '{name}' not registered. Available: {list(ADV_SPECS.keys())}"
+            f"Advantage '{name}' not registered. Available: {list(ADV_REGISTRY.keys())}"
         )
-    return ADV_SPECS[key]
+    fn = ADV_REGISTRY[key]
+    return getattr(fn, "_advantage_spec", AdvantageSpec(fn=fn))
 
 
 def get_adv_and_returns(name: str) -> Callable:

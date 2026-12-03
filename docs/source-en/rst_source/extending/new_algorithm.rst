@@ -128,6 +128,9 @@ Both FSDP and Megatron multi-agent workers pass the same batch and config fields
 
 .. code-block:: python
 
+   from collections.abc import Mapping
+   from typing import Any
+
    import torch
 
    from rlinf.algorithms.registry import register_advantage
@@ -138,7 +141,7 @@ Both FSDP and Megatron multi-agent workers pass the same batch and config fields
        rewards: torch.Tensor,
        loss_mask: list[torch.Tensor],
        extra_fields: dict[str, torch.Tensor],
-       algorithm_cfg: dict,
+       algorithm_cfg: Mapping[str, Any],
        **kwargs,
    ) -> tuple[list[torch.Tensor], None]:
        weight = algorithm_cfg.get("step_advantage_w", 0.5)

@@ -2095,7 +2095,7 @@ def test_multi_turn_fsdp_receive_and_advantages_use_shared_rows(
 
 
 def test_multi_turn_fsdp_forwards_extra_fields_and_algorithm_cfg():
-    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
     captured = {}
@@ -2161,13 +2161,12 @@ def test_multi_turn_fsdp_forwards_extra_fields_and_algorithm_cfg():
         )
     finally:
         ADV_REGISTRY.pop("test_fsdp_custom_dynamic", None)
-        ADV_SPECS.pop("test_fsdp_custom_dynamic", None)
 
 
 def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch):
     from contextlib import nullcontext
 
-    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
     captured = {}
@@ -2226,7 +2225,79 @@ def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch
         torch.testing.assert_close(out["advantages"], expected)
     finally:
         ADV_REGISTRY.pop("test_fsdp_single_turn_custom", None)
-        ADV_SPECS.pop("test_fsdp_single_turn_custom", None)
+
+
+def test_embodied_fsdp_forwards_algorithm_cfg_to_custom_advantage(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: torch.device("cpu")),
+    )
+
+    captured = {}
+
+    @register_advantage("test_embodied_custom_adv")
+    def _custom_embodied_adv(rewards, algorithm_cfg, **kwargs):
+        captured["scale"] = algorithm_cfg["custom_scale"]
+        return rewards * algorithm_cfg["custom_scale"], None
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    algo_cfg = OmegaConf.create(
+        {
+            "adv_type": "test_embodied_custom_adv",
+            "loss_type": "actor",
+            "reward_type": "chunk_level",
+            "gamma": 0.99,
+            "gae_lambda": 0.95,
+            "group_size": 1,
+            "custom_scale": 3.0,
+        }
+    )
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"num_action_chunks": 1}},
+            "algorithm": algo_cfg,
+        }
+    )
+    actor._rollout_geometry = SimpleNamespace(
+        layout=SimpleNamespace(
+            specs=[SimpleNamespace(name="default", scoped=lambda _metrics: {})],
+            reference_lengths=lambda _weighting: {"default": 1},
+        )
+    )
+    actor._env_algorithm_cfgs = {"default": algo_cfg}
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._group_success_metrics = {}
+    actor.env_batches = {
+        "default": {
+            "rewards": torch.tensor([[[1.0], [2.0]]]),
+            "dones": torch.zeros((2, 2, 1), dtype=torch.bool),
+            "loss_mask": torch.ones((1, 2, 1), dtype=torch.bool),
+            "prev_logprobs": torch.zeros((1, 2, 1)),
+        }
+    }
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1
+    )
+    try:
+        actor.compute_advantages_and_returns()
+        assert captured["scale"] == 3.0
+        torch.testing.assert_close(
+            actor.rollout_batches[0]["advantages"],
+            torch.tensor([[3.0], [6.0]]),
+        )
+    finally:
+        dist.destroy_process_group()
+        ADV_REGISTRY.pop("test_embodied_custom_adv", None)
 
 
 @pytest.mark.parametrize("dense", [False, True])

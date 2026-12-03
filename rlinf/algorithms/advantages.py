@@ -431,7 +431,7 @@ def compute_grpo_dynamic_advantages(
        - Future-proof: works when turns have different rewards within same trajectory
 
     Args:
-        rewards: Shape [num_sequence, 1] after preprocessing (num_sequence = total turns)
+        rewards: Shape [num_sequence] or [num_sequence, 1] (num_sequence = total turns)
         loss_mask: Real-length token rows, one per sequence
         group_size: Number of trajectories per question (e.g., 4)
         idx_to_traj: List mapping turn_idx -> global_traj_idx

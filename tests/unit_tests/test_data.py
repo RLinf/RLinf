@@ -6318,12 +6318,15 @@ def test_dynamic_advantage_contract_with_critic(critic, adv_type):
 def test_custom_dynamic_advantage_spec_dispatch_and_validation():
     from rlinf.algorithms.registry import (
         ADV_REGISTRY,
-        ADV_SPECS,
+        AdvantageSpec,
         calculate_adv_and_returns,
         get_advantage_spec,
         register_advantage,
     )
-    from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
+    from rlinf.algorithms.utils import (
+        build_dynamic_advantage_kwargs,
+        extract_extra_fields,
+    )
     from rlinf.config import adv_requires_group_baseline, validate_searchr1_cfg
 
     captured = {}
@@ -6427,17 +6430,32 @@ def test_custom_dynamic_advantage_spec_dispatch_and_validation():
                 loss_mask=[torch.ones(3, dtype=torch.bool)],
                 group_size=2,
             )
+
+        extra_rows = extract_extra_fields(
+            {"extra:token_weights": [torch.tensor([1.0, 2.0]), torch.tensor([3.0])]},
+            device=torch.device("cpu"),
+        )
+        assert [len(row) for row in extra_rows["token_weights"]] == [2, 1]
+
+        def _plain_adv(rewards, loss_mask, **kwargs):
+            return rewards, None
+
+        ADV_REGISTRY["test_direct_adv_mutation"] = _plain_adv
+        try:
+            assert get_advantage_spec("test_direct_adv_mutation") == AdvantageSpec(
+                fn=_plain_adv
+            )
+        finally:
+            ADV_REGISTRY.pop("test_direct_adv_mutation", None)
     finally:
         ADV_REGISTRY.pop("test_custom_dynamic_adv", None)
-        ADV_SPECS.pop("test_custom_dynamic_adv", None)
 
 
 def test_validate_searchr1_cfg_loads_out_of_tree_dynamic_advantage(
     tmp_path, monkeypatch
 ):
-    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS
+    from rlinf.algorithms.registry import ADV_REGISTRY
     from rlinf.config import adv_requires_group_baseline, validate_searchr1_cfg
-    from rlinf.scheduler.cluster import utils as cluster_utils
 
     module_name = "test_ext_dynamic_adv_mod"
     (tmp_path / f"{module_name}.py").write_text(
@@ -6475,8 +6493,6 @@ def test_validate_searchr1_cfg_loads_out_of_tree_dynamic_advantage(
         assert adv_requires_group_baseline("ext_gigpo_like") is True
     finally:
         ADV_REGISTRY.pop("ext_gigpo_like", None)
-        ADV_SPECS.pop("ext_gigpo_like", None)
-        cluster_utils._LOADED_EXT_MODULES.pop(module_name, None)
         sys.modules.pop(module_name, None)
 
 
@@ -6484,7 +6500,7 @@ def test_validate_searchr1_ppo_accepts_custom_critic_dynamic_advantage(monkeypat
     from types import SimpleNamespace
 
     import rlinf.config as cfg_mod
-    from rlinf.algorithms.registry import ADV_REGISTRY, ADV_SPECS, register_advantage
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
 
     @register_advantage(
         "test_custom_critic_dynamic",
@@ -6562,7 +6578,6 @@ def test_validate_searchr1_ppo_accepts_custom_critic_dynamic_advantage(monkeypat
             )
     finally:
         ADV_REGISTRY.pop("test_custom_critic_dynamic", None)
-        ADV_SPECS.pop("test_custom_critic_dynamic", None)
 
 
 def test_custom_single_turn_reasoning_advantage_and_struct_cfg_validation(monkeypatch):
@@ -6571,7 +6586,6 @@ def test_custom_single_turn_reasoning_advantage_and_struct_cfg_validation(monkey
     import rlinf.config as cfg_mod
     from rlinf.algorithms.registry import (
         ADV_REGISTRY,
-        ADV_SPECS,
         calculate_adv_and_returns,
         register_advantage,
     )
@@ -6662,7 +6676,6 @@ def test_custom_single_turn_reasoning_advantage_and_struct_cfg_validation(monkey
         )
     finally:
         ADV_REGISTRY.pop("test_custom_rloo_like", None)
-        ADV_SPECS.pop("test_custom_rloo_like", None)
 
 
 def test_dynamic_ppo_targets_survive_group_roundtrip():

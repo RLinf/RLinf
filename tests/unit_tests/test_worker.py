@@ -306,10 +306,14 @@ class TestLoadUserExtensions:
                 mock_module.register.assert_called_once()
 
     def test_extension_module_register_is_idempotent_for_same_module(self):
-        """Verify repeated loading of the same extension module registers once."""
+        """Verify repeated loading registers once and WeakSet does not pin modules."""
+        import gc
+        import weakref
+
         worker = self._create_mock_worker()
         mock_module = types.ModuleType("mock_ext_module_idempotent")
         mock_module.register = mock.Mock()
+        module_ref = weakref.ref(mock_module)
 
         with mock.patch.dict(
             os.environ, {"RLINF_EXT_MODULE": "mock_ext_module_idempotent"}
@@ -318,6 +322,10 @@ class TestLoadUserExtensions:
                 worker._load_user_extensions()
                 worker._load_user_extensions()
                 mock_module.register.assert_called_once()
+
+        del mock_module
+        gc.collect()
+        assert module_ref() is None
 
 
 if __name__ == "__main__":
