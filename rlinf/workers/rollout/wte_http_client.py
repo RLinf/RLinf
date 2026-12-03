@@ -294,7 +294,15 @@ class WteHttpClient:
         try:
             return self._post("/start_weight_update", payload)
         except requests.RequestException as exc:
-            if exc.response is not None and 400 <= exc.response.status_code < 500:
+            if exc.response is not None and exc.response.status_code in {
+                400,
+                401,
+                403,
+                404,
+                405,
+                409,
+                422,
+            }:
                 raise
             update_id = payload.get("update_id")
             if update_id is not None:
