@@ -30,6 +30,7 @@ import base64
 import logging
 import pickle
 import time
+import uuid
 from typing import Any, Optional
 
 import requests
@@ -111,6 +112,7 @@ class WteHttpClient:
         self.wte_backend = wte_backend
         self.nccl_lib_path = nccl_lib_path
         self.device_index = device_index
+        self._uncertain_start: Optional[str] = None
         self._session = requests.Session()
         self._wte_initialized = False
         self._nccl_sender: Any = None
@@ -256,7 +258,34 @@ class WteHttpClient:
             payload["lora_adapter"] = lora_adapter
         if update_id is not None:
             payload["update_id"] = update_id
-        return self._post("/start_weight_update", payload)
+        return self._start_update(payload)
+
+    def _start_update(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._uncertain_start is not None:
+            raise RuntimeError(
+                f"Start {self._uncertain_start} at {self.base_url} is unresolved. "
+                "Keep inference paused, restore the receiver, then reconnect with a new client."
+            )
+        try:
+            return self._post("/start_weight_update", payload)
+        except requests.RequestException as exc:
+            if exc.response is not None and 400 <= exc.response.status_code < 500:
+                raise
+            update_id = payload.get("update_id")
+            if update_id is not None:
+                try:
+                    self.abort_weight_update(update_id=update_id)
+                except requests.RequestException:
+                    logger.warning(
+                        "Could not confirm abort of %s", update_id, exc_info=True
+                    )
+                else:
+                    raise exc
+            self._uncertain_start = update_id or "(unidentified)"
+            raise RuntimeError(
+                f"Unknown start outcome at {self.base_url}. Keep inference paused, "
+                "restore the receiver, then reconnect with a new client."
+            ) from exc
 
     def update_weights_ipc(
         self,
@@ -357,19 +386,22 @@ class WteHttpClient:
         """
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
-        self.start_weight_update(weight_version=weight_version)
+        update_id = uuid.uuid4().hex
+        self.start_weight_update(weight_version=weight_version, update_id=update_id)
         items = list(tensors.items())
         try:
             for i in range(0, len(items), chunk_size):
                 self.update_weights(dict(items[i : i + chunk_size]))
-            return self.finish_weight_update(weight_version=weight_version)
+            return self.finish_weight_update(
+                weight_version=weight_version, update_id=update_id
+            )
         except Exception:
-            self._abort_failed_update()
+            self._abort_failed_update(update_id)
             raise
 
-    def _abort_failed_update(self) -> None:
+    def _abort_failed_update(self, update_id: str) -> None:
         try:
-            self.abort_weight_update()
+            self.abort_weight_update(update_id=update_id)
         except Exception:
             logger.exception(
                 "Could not abort weight update at %s; restore the receiver before serving",
@@ -395,7 +427,10 @@ class WteHttpClient:
             tdict = adapter_tensors[name]
             if mode == "ipc":
                 self.ensure_wte_initialized()
-            start_res = self._post("/start_weight_update", {"lora_adapter": spec})
+            update_id = uuid.uuid4().hex
+            start_res = self._start_update(
+                {"lora_adapter": spec, "update_id": update_id}
+            )
             try:
                 if mode == "ipc":
                     self.update_weights_ipc(tdict)
@@ -404,9 +439,10 @@ class WteHttpClient:
                 fin_res = self.finish_weight_update(
                     weight_version=weight_version,
                     reset_prefix_cache=reset_prefix_cache,
+                    update_id=update_id,
                 )
             except Exception:
-                self._abort_failed_update()
+                self._abort_failed_update(update_id)
                 raise
             results[name] = {"start": start_res, "finish": fin_res}
         return {

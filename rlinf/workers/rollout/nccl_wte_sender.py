@@ -22,6 +22,7 @@ import ctypes
 import logging
 import os
 import time
+import uuid
 from itertools import accumulate
 from typing import Any, Optional
 
@@ -353,6 +354,7 @@ class NcclWteSender:
         """
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
+        update_id = uuid.uuid4().hex
         pending = []
         starts = []
         finishes = []
@@ -360,7 +362,9 @@ class NcclWteSender:
             for client in clients:
                 starts.append(
                     client.start_weight_update(
-                        weight_version=weight_version, lora_adapter=lora_adapter
+                        weight_version=weight_version,
+                        lora_adapter=lora_adapter,
+                        update_id=update_id,
                     )
                 )
                 pending.append(client)
@@ -372,13 +376,14 @@ class NcclWteSender:
                     client.finish_weight_update(
                         weight_version=weight_version,
                         reset_prefix_cache=reset_prefix_cache,
+                        update_id=update_id,
                     )
                 )
                 pending.remove(client)
         except Exception:
             for client in pending:
                 try:
-                    client.abort_weight_update()
+                    client.abort_weight_update(update_id=update_id)
                 except Exception:
                     logger.exception("Could not abort receiver weight update")
             raise
