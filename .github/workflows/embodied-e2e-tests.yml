@@ -650,6 +650,7 @@ jobs:
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           bash requirements/install.sh --platform amd embodied --model openpi --env libero
@@ -680,6 +681,7 @@ jobs:
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
