@@ -581,7 +581,8 @@ def test_launcher_checks_listener_identity_after_spawn():
         launcher.stop()
 
 
-def test_launcher_accepts_child_owned_listener():
+@pytest.mark.parametrize("ipv6_peer", [False, True])
+def test_launcher_accepts_child_owned_listener(ipv6_peer):
     import socket
     import sys
 
@@ -609,8 +610,17 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
             startup_timeout_s=8,
         )
     )
-    try:
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        if ipv6_peer:
+            try:
+                foreign = stack.enter_context(socket.socket(socket.AF_INET6))
+                foreign.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                foreign.bind(("::", port))
+                foreign.listen()
+            except OSError as exc:
+                pytest.skip(f"IPv6-only listener unavailable: {exc}")
+        stack.callback(launcher.stop)
         launcher.start()
         assert launcher.is_alive()
-    finally:
-        launcher.stop()
