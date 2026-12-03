@@ -304,16 +304,19 @@ class NcclWteSender:
 
         return {"world_size": world_size, "responses": responses}
 
+    def _check_receivers(self, clients: list[Any]) -> None:
+        if not self.is_initialized:
+            raise RuntimeError("Call init_group() before updating receivers")
+        if tuple(clients) != self._clients:
+            raise ValueError("Receivers differ from the initialized group")
+
     def broadcast_tensors(
         self,
         tensors: dict[str, torch.Tensor],
         clients: list[Any],
     ) -> list[Any]:
         """Broadcast a batch of CUDA tensors over NCCL concurrently with HTTP /update_weights."""
-        if tuple(clients) != self._clients:
-            raise ValueError("Receivers differ from the initialized group")
-        if not self.is_initialized:
-            raise RuntimeError("Call init_group() before broadcasting tensors")
+        self._check_receivers(clients)
         torch.cuda.set_device(self.device_index)
 
         names: list[str] = []
@@ -380,6 +383,7 @@ class NcclWteSender:
         A finish error may leave receivers at different versions. Check each
         receiver and restore a consistent checkpoint before resuming traffic.
         """
+        self._check_receivers(clients)
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
         update_id = uuid.uuid4().hex
