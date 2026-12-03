@@ -62,12 +62,19 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         self._activation_cpu_offload_gpu_limit_bytes = (
             int(gpu_limit_gb * (1024**3)) if gpu_limit_gb > 0 else 0
         )
+        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+        self._activation_cpu_offload_pinned_pool_bytes = (
+            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
+            if pinned_pool_gb is not None
+            else None
+        )
 
     def _activation_offload_context(self):
         return activation_cpu_offload_context(
             enabled=self._activation_cpu_offload and torch.is_grad_enabled(),
             pin_memory=self._activation_cpu_offload_pin_memory,
             gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
+            pinned_pool_max_bytes=self._activation_cpu_offload_pinned_pool_bytes,
         )
 
     def _prepare_multi_modal_inputs(

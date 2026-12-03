@@ -9,11 +9,25 @@
 #   - rollout (3 x SGLang server TP2): global ranks 2-7 (1080 GB VRAM)
 #   - 3 SessionServer workers and 1 EmbodiedEnvToolWorker on node 0.
 #
+# Phased rollout tuning (cold-start default vs. post-warmup steady state):
+#   1. Cold-start (default in this file; Steps 1-~50, valid group rate ~6%-40%, rollout-bound):
+#        rollout_buffer.max_inflight_groups=36   # 288 sessions (~96/replica) to absorb high all-0 drop rate
+#        rollout_buffer.max_buffered_groups=56
+#        rollout.sglang.max_mamba_cache_size=512 # (600 also tested; ~2.38M KV tokens/replica)
+#        tools.embodied_env.max_concurrent_envs=310
+#        session_server.generate_timeout_s=3600.0 & rollout.router.request_timeout_secs=3600
+#   2. Post-warmup / steady-state override (Steps 56+, valid group rate ~55%-65%+, actor-bound):
+#        rollout_buffer.max_inflight_groups=24   # 192 sessions (~64/replica); cuts staleness (~3.4 -> ~1.5-2.0)
+#        rollout_buffer.max_buffered_groups=40
+#        rollout.sglang.max_mamba_cache_size=384 # frees ~15.5 GiB/GPU vs 600 -> 2.65M KV tokens/replica
+#      Lowering inflight once valid group rate rises above ~50% prevents KV saturation
+#      (0.98-0.99 usage) and long-turn stalls while keeping all 8 GPUs saturated.
+#
 # Launch on the B200 node:
 #   RLINF_TIMEOUT=2880 bash examples/embodiment/run_vlm_policy.sh libero_spatial_grpo_pear_sglang_b200_1node \
-#     actor.model.model_path=/data/guozhen/models/Qwen/Qwen3.8-27B \
-#     rollout.model.model_path=/data/guozhen/models/Qwen/Qwen3.8-27B \
-#     actor.tokenizer.tokenizer_model=/data/guozhen/models/Qwen/Qwen3.8-27B
+#     actor.model.model_path=/path/to/model/Qwen3.8-27B \
+#     rollout.model.model_path=/path/to/model/Qwen3.8-27B \
+#     actor.tokenizer.tokenizer_model=/path/to/model/Qwen3.8-27B
 
 defaults:
   - libero_gso_grpo_pear_sglang
@@ -32,7 +46,7 @@ runner:
     experiment_name: "libero_spatial_grpo_pear_sglang_b200_1node"
   max_epochs: 100
   max_steps: 200
-  save_interval: 2
+  save_interval: 8
   max_ckpt_to_keep: 1
   seq_length: 163840
 
@@ -51,41 +65,50 @@ agentloop:
   max_actor_accept_staleness: 4
 
 rollout_buffer:
-  # 30 groups x 8 trajectories = 240 concurrent sessions across 3 TP2 replicas (~80/replica).
-  # Keep max_buffered_groups well above max_inflight_groups + rollout_batch_size so
-  # inflight concurrency never throttles down as buffered approaches 8/8.
-  max_inflight_groups: 30
-  max_buffered_groups: 48
+  # Cold-start default: 36 groups x 8 trajectories = 288 concurrent sessions across 3 TP2
+  # replicas (~96/replica) to absorb high all-0 drop rates while keeping max_buffered_groups=56
+  # above max_inflight_groups + rollout_batch_size so admission never throttles.
+  # Once valid group rate exceeds ~50% (post-warmup, e.g. Step 56+), lower to:
+  #   max_inflight_groups=24, max_buffered_groups=40 (192 sessions, ~64/replica)
+  # to keep async staleness (~1.5-2.0) and KV cache pressure well-bounded.
+  max_inflight_groups: 36
+  max_buffered_groups: 56
   max_dropped_groups_per_step: 100000
   progress_log_interval: 10
+  persist_dir: "${runner.output_dir}/${runner.experiment_name}/rollout_buffer_persist"
 
 session_server:
   num_servers: 3
   payload_shards: 2
+  generate_timeout_s: 3600.0
   max_pending_payload_bytes: 21474836480
 
 tools:
   embodied_env:
-    max_concurrent_envs: 260
-    # Spread MuJoCo EGL rendering contexts across the 6 rollout GPUs (~43 envs / ~21 GiB per GPU)
+    max_concurrent_envs: 310
+    # Spread MuJoCo EGL rendering contexts across the 6 rollout GPUs (~52 envs / ~25 GiB per GPU)
     # so the 2 actor GPUs (0-1) keep full VRAM headroom for 27B FSDP2 training.
     egl_device_ids: [2, 3, 4, 5, 6, 7]
 
 rollout:
-  # TP2 gives ~2.46M KV tokens per replica (vs ~0.96M on TP1), preventing KV
-  # retract thrashing on 40k-77k token xhigh trajectories while keeping ~15 GiB
-  # headroom per GPU for distributed EGL contexts.
+  # TP2 gives ~2.45M KV tokens per replica at max_mamba_cache_size=512 (~2.65M at 384,
+  # ~2.38M at 600, vs ~0.96M on TP1), preventing KV retract thrashing on 40k-119k token
+  # xhigh trajectories while keeping ~10-20 GiB headroom per GPU for distributed EGL contexts.
   tensor_parallel_size: 2
-  gpu_memory_utilization: 0.78
-  max_running_requests: 80
-  cuda_graph_max_bs: 80
+  gpu_memory_utilization: 0.76
+  max_running_requests: 96
+  cuda_graph_max_bs: 96
   sglang:
+    # Cold-start default for 36 inflight groups (~96 sessions/replica). When lowering to
+    # 24 inflight groups post-warmup, reduce to 384 (~27.6 GiB/GPU) to give ~2.65M KV tokens/replica.
     max_mamba_cache_size: 512
     # Keep use_torch_compile=False: Inductor fails to compile Qwen3.8 Triton GDN RMSNorm kernels on torch 2.14.
     use_torch_compile: False
-    torch_compile_max_bs: 80
+    torch_compile_max_bs: 96
     reasoning_effort: xhigh
     response_budget: 160000
+  router:
+    request_timeout_secs: 3600
   model:
     reasoning_effort: xhigh
     max_new_tokens: 160000
@@ -100,10 +123,11 @@ actor:
     streamed_adamw_chunk_bytes: 536870912
   fsdp_config:
     activation_cpu_offload: True
-    # Use pageable host memory instead of CUDA pinned memory so offloaded
-    # activation buffers are returned to the OS after each micro-batch instead
-    # of accumulating permanently in PyTorch's pinned host allocator pool.
-    activation_cpu_offload_pin_memory: False
-    # Offload all large saved activations to host RAM (0.0 GiB GPU limit)
-    # so 2-GPU actor backward never OOMs on long 80k-160k token trajectories.
+    # Use the bounded reusable pinned slab pool for full PCIe Gen5 DMA speed
+    # (~12 min/step vs ~43 min/step with pageable memory) without unbounded
+    # PyTorch CachingHostAllocator pinned RSS growth across variable seq lengths.
+    activation_cpu_offload_pin_memory: True
+    # Offload all large saved activations to the bounded pinned pool (0.0 GiB GPU
+    # limit) so 2-GPU actor backward never OOMs even on 100k-160k trajectories.
     activation_cpu_offload_gpu_limit_gb: 0.0
+    activation_cpu_offload_pinned_pool_gb: 128.0

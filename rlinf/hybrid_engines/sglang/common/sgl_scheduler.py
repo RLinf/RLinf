@@ -505,8 +505,9 @@ class Scheduler(_Scheduler):
         if self.model_config.is_multimodal:
             from sglang.srt.managers import mm_utils
 
-            if mm_utils.embedding_cache is not None:
-                mm_utils.embedding_cache.clear()
+            embedding_cache = getattr(mm_utils, "embedding_cache", None)
+            if embedding_cache is not None:
+                embedding_cache.clear()
         self._handle_cache_after_sync(recv_req.pause_mode)
         return SyncHFWeightOutput()
 
