@@ -9605,6 +9605,50 @@ def test_ruiyan_legacy_driver_signature_compatibility():
             paced_hand.connect()
 
 
+def test_glove_reports_required_dexhand_version(monkeypatch):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop import Glove
+
+    with mocked_sdks():
+        # rlinf_dexhand 0.1.x has no pipeline module.
+        monkeypatch.setitem(sys.modules, "rlinf_dexhand.pipeline", None)
+        glove = Glove(pipeline_config=_glove_pipeline_config())
+        with pytest.raises(
+            ImportError, match=r"RLinf-dexterous-hands\[glove\]>=0\.2\.0"
+        ):
+            glove.connect()
+        assert not glove.is_connected
+
+
+def test_ruiyan_required_feedback_reports_required_dexhand_version():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.end_effectors.hands.ruiyan import RuiyanHand
+
+    with mocked_sdks() as made:
+        sdk = made["rlinf_dexhand.ruiyan"]
+        created = []
+
+        class LegacyDriver:
+            def __init__(self, port="/dev/ttyUSB0", **_kwargs):
+                self.running = False
+                created.append(self)
+
+            def initialize(self):
+                self.running = True
+
+            def shutdown(self):
+                self.running = False
+
+        sdk.RuiyanHandDriver = LegacyDriver
+        hand = RuiyanHand(require_feedback=True)
+        with pytest.raises(RuntimeError, match=r"RLinf-dexterous-hands>=0\.2\.0"):
+            hand.connect()
+        assert not created[-1].running
+        assert not hand.is_connected
+
+
 def test_glove_accepts_yaml_path_and_dictconfig_and_validates_hand_spec(tmp_path):
     import yaml
     from omegaconf import OmegaConf

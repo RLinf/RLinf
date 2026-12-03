@@ -4275,7 +4275,7 @@ install_franka_franky_env() {
     uv pip install --reinstall-package franky-control --no-deps "$FRANKY_WHEEL"
     install_lerobot -r "$SCRIPT_DIR/embodied/envs/franka.txt"
     # Ruiyan dexterous-hand and data-glove drivers.
-    uv pip install "RLinf-dexterous-hands[glove]"
+    uv pip install "RLinf-dexterous-hands[glove]>=0.2.0"
     use_opencv_gui_wheel
 }
 

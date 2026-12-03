@@ -73,7 +73,7 @@ Observation and Action
 Hardware and Safety
 -------------------
 
-Complete the environment setup (:doc:`../../start/installation`) and the Franka plus Ruiyan hand configuration (:doc:`franka_dexhand`) before collecting data. That setup covers ``RLinf-dexterous-hands[glove]``, optional ``backend: franka_ros``, and ``glove_config.pipeline_config``.
+Complete the environment setup (:doc:`../../start/installation`) and the Franka plus Ruiyan hand configuration (:doc:`franka_dexhand`) before collecting data. That setup covers ``RLinf-dexterous-hands[glove]>=0.2.0``, optional ``backend: franka_ros``, and ``glove_config.pipeline_config``.
 
 Active cameras are named in ``camera_serials`` order (``wrist_1``, ``wrist_2``, ...) unless renamed in ``override_cfg.camera_names``. Every name in ``camera_keys`` must match an enabled camera.
 
