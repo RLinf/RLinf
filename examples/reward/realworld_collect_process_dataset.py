@@ -35,6 +35,7 @@ import time
 import hydra
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from rlinf.data.datasets.reward_model import RewardDatasetPayload
 from rlinf.data.reward_collection import (
@@ -167,54 +168,103 @@ class FrameCollector(Worker):
         if not camera_keys:
             camera_keys = available
         main_key = self.cfg.env.eval.main_image_key
+        max_steps = self.cfg.env.eval.max_episode_steps
         fps = float(self.cfg.runner.get("fps", 10.0))
         period = 1.0 / fps if fps > 0 else 0.0
         action_dim = self._action_dim()
         total_success = 0
+        total_fail = 0
         episode_id = 0
         metadata = {
             "camera_keys": camera_keys,
             "label_source": "spacemouse_right",
         }
-        try:
-            while total_success < self.target_success:
-                self.env.reset()
-                ep_images, ep_labels, ep_steps = [], [], []
-                step_idx = 0
+        logger.info(
+            f"Starting SpaceMouse reward frame collection: "
+            f"target {self.target_success} positive frames, cameras={camera_keys} "
+            f"| hold SpaceMouse right button = positive"
+        )
+        with tqdm(
+            total=self.target_success,
+            desc="Reward frames",
+            unit="frame",
+            dynamic_ncols=True,
+        ) as progress_bar:
+            try:
                 while total_success < self.target_success:
-                    t0 = time.perf_counter()
-                    obs, _, terminated, truncated, info = self.env.step(
-                        np.zeros((1, action_dim))
-                    )
-                    img = select_reward_images(obs, camera_keys, main_key, available)
-                    label = 1 if bool(info.get("right", False)) else 0
-                    ep_images.append(img.cpu())
-                    ep_labels.append(label)
-                    ep_steps.append(step_idx)
-                    step_idx += 1
-                    if label == 1:
-                        total_success += 1
-                    if (
-                        bool(terminated.any().item())
-                        or bool(truncated.any().item())
-                        or bool(info.get("manual_failure", False))
-                    ):
-                        break
-                    if period > 0:
-                        time.sleep(max(0.0, period - (time.perf_counter() - t0)))
-                if ep_images:
-                    save_reward_episode(
-                        raw_dir, episode_id, ep_images, ep_labels, ep_steps, metadata
-                    )
-                    episode_id += 1
-        finally:
-            self.env.close()
+                    self.env.reset()
+                    ep_images, ep_labels, ep_steps = [], [], []
+                    step_idx = 0
+                    while total_success < self.target_success:
+                        t0 = time.perf_counter()
+                        obs, _, terminated, truncated, info = self.env.step(
+                            np.zeros((1, action_dim))
+                        )
+                        img = select_reward_images(
+                            obs, camera_keys, main_key, available
+                        )
+                        label = int(
+                            bool(np.asarray(info.get("right", False)).reshape(-1)[0])
+                        )
+                        ep_images.append(img.cpu())
+                        ep_labels.append(label)
+                        ep_steps.append(step_idx)
+                        step_idx += 1
+                        total_success += label
+                        total_fail += 1 - label
+                        ended = (
+                            bool(terminated.any().item())
+                            or bool(truncated.any().item())
+                            or bool(
+                                np.asarray(info.get("manual_failure", False)).reshape(
+                                    -1
+                                )[0]
+                            )
+                        )
+                        target_met = total_success >= self.target_success
+                        progress_bar.set_postfix(
+                            success=f"{total_success}/{self.target_success}",
+                            failure=total_fail,
+                            episode=episode_id + 1,
+                            step=f"{step_idx}/{max_steps}",
+                            label="positive" if label else "negative",
+                            status="saving"
+                            if target_met
+                            else ("resetting" if ended else "collecting"),
+                            refresh=False,
+                        )
+                        completed = min(total_success, self.target_success)
+                        progress_bar.update(completed - progress_bar.n)
+                        progress_bar.refresh()
+                        if target_met or ended:
+                            break
+                        if period > 0:
+                            time.sleep(max(0.0, period - (time.perf_counter() - t0)))
+                    if ep_images:
+                        save_reward_episode(
+                            raw_dir,
+                            episode_id,
+                            ep_images,
+                            ep_labels,
+                            ep_steps,
+                            metadata,
+                        )
+                        episode_id += 1
+                        logger.info(
+                            f"Reward frames: success={total_success}/{self.target_success}, "
+                            f"failure={total_fail}; episodes={episode_id}"
+                        )
+            finally:
+                self.env.close()
         if episode_id > 0:
             split_reward_episodes(
                 raw_dir,
                 out_dir,
                 val_split=self.val_split,
                 seed=self.random_seed,
+            )
+            logger.info(
+                f"Saved reward splits (train.pt, val.pt) from {episode_id} episodes to {out_dir}"
             )
 
     def run(self):
