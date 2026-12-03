@@ -23,6 +23,7 @@ import base64
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 import torch
 
 from rlinf.workers.rollout.nccl_wte_sender import (
@@ -101,10 +102,58 @@ def test_wte_http_client_full_lifecycle_and_abort_on_error() -> None:
     with patch.object(cli, "update_weights", side_effect=RuntimeError("boom")):
         with pytest.raises(RuntimeError, match="boom"):
             cli.sync_full_weights_ipc({"w": torch.zeros(2)}, weight_version="8")
-    assert ("/finish_weight_update", {"abort": True}) in calls
+    assert [path for path, _ in calls] == [
+        "/start_weight_update",
+        "/abort_weight_update",
+    ]
 
 
-def test_wte_http_client_lora_http_and_ipc() -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_version_query_uses_backend_route(legacy):
+    client = WteHttpClient("http://receiver")
+    response = requests.Response()
+    response.status_code = 404
+    error = requests.HTTPError(response=response)
+    version = _mock_json_response({"weight_version": "v2"})
+    replies = [error, version] if legacy else [version]
+    with patch.object(client._session, "get", side_effect=replies) as get:
+        assert client.get_weight_version() == {"weight_version": "v2"}
+    paths = [call.args[0] for call in get.call_args_list]
+    expected = ["http://receiver/weight_info"]
+    if legacy:
+        expected.append("http://receiver/get_weight_version")
+    assert paths == expected
+
+
+def test_unsupported_abort_never_commits_partial_weights():
+    client = WteHttpClient("http://receiver")
+    paths = []
+
+    def post(url, **kwargs):
+        path = url.removeprefix(client.base_url)
+        paths.append(path)
+        if path in {"/update_weights", "/abort_weight_update"}:
+            raise requests.HTTPError(path)
+        return _mock_json_response({})
+
+    with (
+        patch.object(client._session, "post", side_effect=post),
+        patch(
+            "rlinf.workers.rollout.wte_http_client._encode_cuda_ipc_handles",
+            return_value=({}, []),
+        ),
+    ):
+        with pytest.raises(requests.HTTPError, match="/update_weights"):
+            client.sync_full_weights_ipc({"w": torch.zeros(2)})
+    assert paths == [
+        "/init_weight_transfer_engine",
+        "/start_weight_update",
+        "/update_weights",
+        "/abort_weight_update",
+    ]
+
+
+def test_wte_http_client_lora_http() -> None:
     cli = WteHttpClient("http://127.0.0.1:8200")
     calls: list[tuple[str, dict]] = []
 
@@ -125,6 +174,53 @@ def test_wte_http_client_lora_http_and_ipc() -> None:
     assert calls[0][1]["lora_adapter"]["lora_name"] == "task_a"
     assert "safetensors_b64" in calls[1][1]["update_info"]
     assert calls[2][1]["reset_prefix_cache"] is True
+
+
+def test_ipc_lora_initializes_before_start_and_aborts_failed_transfer():
+    client = WteHttpClient("http://receiver")
+    paths = []
+
+    def post(url, **kwargs):
+        path = url.removeprefix(client.base_url)
+        paths.append(path)
+        if path == "/update_weights":
+            raise requests.HTTPError("injected transfer failure")
+        return _mock_json_response({})
+
+    with (
+        patch.object(client._session, "post", side_effect=post),
+        patch(
+            "rlinf.workers.rollout.wte_http_client._encode_cuda_ipc_handles",
+            return_value=({}, []),
+        ),
+    ):
+        with pytest.raises(requests.HTTPError, match="transfer failure"):
+            client.sync_lora_adapters(
+                [{"lora_name": "a", "peft_config": {"r": 1}}],
+                {"a": {"w": torch.ones(1)}},
+                mode="ipc",
+            )
+    assert paths == [
+        "/init_weight_transfer_engine",
+        "/start_weight_update",
+        "/update_weights",
+        "/abort_weight_update",
+    ]
+
+
+def test_nccl_http_client_discovers_tp_size():
+    client = WteHttpClient("http://receiver", wte_backend="nccl")
+    with (
+        patch.object(
+            client._session, "get", return_value=_mock_json_response({"world_size": 2})
+        ) as get,
+        patch("rlinf.workers.rollout.nccl_wte_sender.NcclWteSender") as sender,
+    ):
+        client.ensure_wte_initialized()
+    assert get.call_args.args[0] == "http://receiver/get_world_size"
+    sender.return_value.init_group.assert_called_once_with(
+        [client], packed=False, receiver_world_sizes=[2]
+    )
 
 
 def test_managed_launcher_env_isolation_and_restart_catchup(
@@ -173,8 +269,11 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
 
     mock_cdll = MagicMock()
     mock_cdll.ncclGetUniqueId.return_value = 0
-    mock_cdll.ncclCommInitRank.side_effect = lambda comm_ptr, ws, uid, rank: (
-        setattr(comm_ptr._obj, "value", 12345) or 0
+    mock_cdll.ncclCommGetAsyncError.return_value = 0
+    mock_cdll.ncclCommInitRankConfig.side_effect = (
+        lambda comm_ptr, ws, uid, rank, config: (
+            setattr(comm_ptr._obj, "value", 12345) or 0
+        )
     )
     mock_cdll.ncclAllReduce.return_value = 0
     mock_cdll.ncclCommDestroy.return_value = 0
@@ -184,7 +283,7 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         patch("ctypes.CDLL", return_value=mock_cdll),
         patch("torch.cuda.set_device"),
         patch("torch.cuda.synchronize"),
-        patch("torch.ones", return_value=MagicMock(data_ptr=lambda: 1024)),
+        patch("torch.zeros", return_value=MagicMock(data_ptr=lambda: 1024)),
         patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
     ):
         sender = NcclWteSender(device_index=0, nccl_lib_path=str(fake_lib))
@@ -200,5 +299,19 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         # Re-init uses non-blocking ncclCommAbort (#367)
         sender.init_group([fake_cli], packed=False)
         mock_cdll.ncclCommAbort.assert_called_once()
+        second = MagicMock()
+        result = sender.init_group([fake_cli, second], receiver_world_sizes=[2, 1])
+        assert result["world_size"] == 4
+        assert second.init_weight_transfer_engine.call_args.args[0]["rank_offset"] == 3
+        with pytest.raises(ValueError, match="Receivers differ"):
+            sender.broadcast_tensors({}, [second])
+        with pytest.raises(ValueError, match="positive worker count"):
+            sender.init_group([fake_cli], receiver_world_sizes=[0])
+        fake_cli.init_weight_transfer_engine.side_effect = RuntimeError(
+            "receiver refused"
+        )
+        with pytest.raises(RuntimeError, match="receiver refused"):
+            sender.init_group([fake_cli])
+        assert not sender.is_initialized
         sender.destroy()
         assert sender.is_initialized is False

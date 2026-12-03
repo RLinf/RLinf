@@ -163,7 +163,12 @@ class WteHttpClient:
         )
 
     def get_weight_version(self) -> Any:
-        return self._get("/get_weight_version", timeout=10.0)
+        try:
+            return self._get("/weight_info", timeout=10.0)
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            return self._get("/get_weight_version", timeout=10.0)
 
     def sleep(self, level: int = 1) -> dict[str, Any]:
         return self._post(f"/sleep?level={level}")
@@ -184,23 +189,55 @@ class WteHttpClient:
     # Native WTE Weight Transfer Lifecycle (vllm#69590, #70513, #70514)
     # ------------------------------------------------------------------
     def init_weight_transfer_engine(
-        self, init_info: Optional[dict[str, Any]] = None
+        self,
+        init_info: Optional[dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> dict[str, Any]:
-        res = self._post("/init_weight_transfer_engine", {"init_info": init_info or {}})
+        res = self._post(
+            "/init_weight_transfer_engine",
+            {"init_info": init_info or {}},
+            timeout=min(self.timeout, timeout) if timeout is not None else self.timeout,
+        )
         self._wte_initialized = True
         return res
 
+    def _receiver_world_size(self) -> int:
+        try:
+            info = self._get("/get_world_size")
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            # Legacy Omni deployments expose one receiver per HTTP endpoint.
+            return 1
+        size = info["world_size"]
+        if type(size) is not int or size < 1:
+            raise ValueError(f"Expected a positive receiver world size, got {size!r}")
+        return size
+
     def ensure_wte_initialized(self, packed: bool = False) -> None:
-        if self._wte_initialized:
+        if self._wte_initialized and (
+            self._nccl_sender is None or self._nccl_sender.is_initialized
+        ):
             return
         if self.wte_backend == "nccl":
             from rlinf.workers.rollout.nccl_wte_sender import NcclWteSender
 
-            self._nccl_sender = NcclWteSender(
-                device_index=self.device_index,
-                nccl_lib_path=self.nccl_lib_path,
-            )
-            self._nccl_sender.init_group([self], packed=packed)
+            if self._nccl_sender is None:
+                self._nccl_sender = NcclWteSender(
+                    device_index=self.device_index,
+                    nccl_lib_path=self.nccl_lib_path,
+                    timeout=self.timeout,
+                )
+            try:
+                self._nccl_sender.init_group(
+                    [self],
+                    packed=packed,
+                    receiver_world_sizes=[self._receiver_world_size()],
+                )
+            except Exception:
+                self._wte_initialized = False
+                raise
             self._wte_initialized = True
             return
         self.init_weight_transfer_engine({"packed": packed} if packed else {})
@@ -293,7 +330,7 @@ class WteHttpClient:
         if weight_version is not None:
             payload["weight_version"] = str(weight_version)
         if abort:
-            payload["abort"] = True
+            return self.abort_weight_update(update_id=update_id)
         if reset_prefix_cache is not None:
             payload["reset_prefix_cache"] = reset_prefix_cache
         if update_id is not None:
@@ -313,6 +350,11 @@ class WteHttpClient:
         weight_version: Optional[str] = None,
         chunk_size: int = 64,
     ) -> dict[str, Any]:
+        """Send a full update while the caller keeps inference quiesced.
+
+        A lost finish response leaves the outcome unknown. Query the version
+        and restore the receiver if a partial update cannot be ruled out.
+        """
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
         self.start_weight_update(weight_version=weight_version)
@@ -327,12 +369,12 @@ class WteHttpClient:
 
     def _abort_failed_update(self) -> None:
         try:
-            self.finish_weight_update(abort=True)
+            self.abort_weight_update()
         except Exception:
-            try:
-                self.abort_weight_update()
-            except Exception:
-                logger.exception("Could not abort weight update at %s", self.base_url)
+            logger.exception(
+                "Could not abort weight update at %s; restore the receiver before serving",
+                self.base_url,
+            )
 
     def sync_lora_adapters(
         self,
