@@ -108,10 +108,9 @@ class BehaviorProcess:
     def get_activity_name(self):
         return self.instance_loader.activity_name
 
-    def _static_collision_aabbs(self, obj):
+    def _static_collision_aabbs(self, obj, world_pose):
         """Return all per-mesh bounds for a rigid static assembly, if available."""
-        position, orientation = obj.get_position_orientation()
-        signature = (*position.tolist(), *orientation.tolist(), *obj.scale.tolist())
+        signature = [v.tolist() for v in (*world_pose, obj.scale)]
         cached = self._static_collision_boxes.get(obj)
         if cached is None or cached[0] != signature:
             meshes = [
@@ -132,53 +131,32 @@ class BehaviorProcess:
         return cached[1]
 
     def get_scene_state(self, env_idx: int):
-        """Read same-step observations and BDDL entity bindings without advancing physics.
+        """Read the observation, BDDL bindings, and geometry at the same scene step.
 
-        Object and part poses use robot-base metres and xyzw quaternions.
-        World-frame fields use the same units and order. AABB corners and the
-        optional oriented box of a movable task object describe its collision
-        geometry. OBB extents are full lengths along its local axes. For a
-        rigid static assembly, collision_aabbs_world contains the complete
-        set of readable per-mesh bounds, or is absent if unavailable.
-        A missing binding is unbound. A bound entity lacking a readable pose
-        is unreadable, including particle systems without a rigid pose.
+        Object and part poses use the base frame; bounding boxes use the world
+        frame. Poses use metres and xyzw. OBB extents are full lengths.
         """
         from omnigibson.object_states import AABB, Open, ToggledOn
         from omnigibson.utils.transform_utils import relative_pose_transform
 
         scene = self.env.scenes[env_idx]
-        robot = self.env.task.get_agent(self.env, env_idx)
-        base = robot.get_position_orientation()
-
-        def pose(prim):
-            pos, quat = relative_pose_transform(*prim.get_position_orientation(), *base)
-            return [round(x, 5) for x in (*pos.tolist(), *quat.tolist())]
-
-        # Scope names distinguish different task entities of the same category.
         task = self.env.task
         scope = task.object_scopes[env_idx]
-        task_objects = []
-        scoped_names = set()
-        for key in dict.fromkeys((*task.object_instance_to_category, *scope)):
-            entity = scope.get(key)
-            name = getattr(entity, "name", None)
-            task_objects.append(
-                {
-                    "task_key": key,
-                    "object_name": name,
-                    "category": getattr(entity, "category", None),
-                    "status": "unbound" if entity is None else "unreadable",
-                }
-            )
-            if name is not None:
-                scoped_names.add(name)
+        robot = task.get_agent(self.env, env_idx)
+        base = robot.get_position_orientation()
 
+        def base_pose(world_pose):
+            pos, quat = relative_pose_transform(*world_pose, *base)
+            return [round(x, 5) for x in (*pos.tolist(), *quat.tolist())]
+
+        scoped_names = {getattr(entity, "name", None) for entity in scope.values()}
         objects = {}
         for obj in scene.objects:
             if obj is robot:
                 continue
             try:
-                relative_pose = pose(obj)
+                world_pose = obj.get_position_orientation()
+                relative_pose = base_pose(world_pose)
             except (RuntimeError, ValueError):
                 if obj.name not in scoped_names:
                     raise
@@ -187,7 +165,10 @@ class BehaviorProcess:
                 continue
             entry = {"category": obj.category, "pose": relative_pose}
             parts = {
-                name: {"type": link.meta_link_type, "pose": pose(link)}
+                name: {
+                    "type": link.meta_link_type,
+                    "pose": base_pose(link.get_position_orientation()),
+                }
                 for name, link in obj.links.items()
                 if link.is_meta_link
             }
@@ -197,7 +178,7 @@ class BehaviorProcess:
                 if bounds is not None:
                     entry["aabb_world"] = bounds
                     if obj.fixed_base and obj.n_joints == 0:
-                        components = self._static_collision_aabbs(obj)
+                        components = self._static_collision_aabbs(obj, world_pose)
                         if components:
                             entry["collision_aabbs_world"] = components
             # Query the SDK's collision-mesh OBB only for movable task objects.
@@ -208,13 +189,11 @@ class BehaviorProcess:
                     pass  # Some non-rigid or collisionless objects have no OBB.
                 else:
                     center, quat, extents = (
-                        center.tolist(),
-                        quat.tolist(),
-                        extents.tolist(),
+                        v.tolist() for v in (center, quat, extents)
                     )
-                    if all(
-                        math.isfinite(x) for x in (*center, *quat, *extents)
-                    ) and all(x > 0 for x in extents):
+                    if all(map(math.isfinite, (*center, *quat))) and all(
+                        0 < length < math.inf for length in extents
+                    ):
                         entry["obb_world"] = {
                             "center": center,
                             "extents": extents,
@@ -228,18 +207,30 @@ class BehaviorProcess:
                 if switch.marker is not None:
                     parts["toggle_marker"] = {
                         "type": "toggle_region",
-                        "pose": pose(switch.marker),
+                        "pose": base_pose(switch.marker.get_position_orientation()),
                     }
             if parts:
                 entry["parts"] = parts
             objects[obj.name] = entry
 
-        for binding in task_objects:
-            if (
-                binding["object_name"] in objects
-                or scope.get(binding["task_key"]) is robot
-            ):
-                binding["status"] = "bound"
+        task_objects = []
+        for key in dict.fromkeys((*task.object_instance_to_category, *scope)):
+            entity = scope.get(key)
+            name = getattr(entity, "name", None)
+            if entity is None:
+                status = "unbound"
+            elif entity is robot or name in objects:
+                status = "bound"
+            else:
+                status = "unreadable"
+            task_objects.append(
+                {
+                    "task_key": key,
+                    "object_name": name,
+                    "category": getattr(entity, "category", None),
+                    "status": status,
+                }
+            )
 
         obs, _ = self.env.get_obs(env_indices=[env_idx])
         self._restore_legacy_base_velocity(obs, [env_idx])
