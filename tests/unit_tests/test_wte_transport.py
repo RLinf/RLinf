@@ -432,3 +432,61 @@ def test_collective_http_deadline_cancels_slow_body():
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_collective_and_control_requests_trust_same_private_ca(tmp_path, monkeypatch):
+    import asyncio
+    import ssl
+    import subprocess
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    key = tmp_path / "key.pem"
+    cert = tmp_path / "ca.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(cert))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            client = WteHttpClient(f"https://127.0.0.1:{server.server_port}")
+            assert client._post("/control", {}) == {"ok": True}
+            assert asyncio.run(
+                client.post_collective("/collective", {}, time.monotonic() + 5)
+            ) == {"ok": True}
+        finally:
+            server.shutdown()
+            thread.join()
