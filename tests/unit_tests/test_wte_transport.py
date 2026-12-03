@@ -20,7 +20,7 @@ Runs completely without GPUs, live vLLM/vLLM-Omni servers, or ``vllm`` imports.
 from __future__ import annotations
 
 import base64
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import requests
@@ -288,11 +288,11 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
     ):
         sender = NcclWteSender(device_index=0, nccl_lib_path=str(fake_lib))
         fake_cli = MagicMock()
-        fake_cli.init_weight_transfer_engine.return_value = {"ok": True}
+        fake_cli.post_collective = AsyncMock(return_value={"ok": True})
         out = sender.init_group([fake_cli], packed=False)
         assert out["world_size"] == 2
         assert sender.is_initialized is True
-        init_payload = fake_cli.init_weight_transfer_engine.call_args.args[0]
+        init_payload = fake_cli.post_collective.call_args.args[1]["init_info"]
         assert init_payload["rank_offset"] == 1
         assert init_payload["world_size"] == 2
         assert "nccl_unique_id_b64" in init_payload
@@ -300,16 +300,15 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         sender.init_group([fake_cli], packed=False)
         mock_cdll.ncclCommAbort.assert_called_once()
         second = MagicMock()
+        second.post_collective = AsyncMock(return_value={})
         result = sender.init_group([fake_cli, second], receiver_world_sizes=[2, 1])
         assert result["world_size"] == 4
-        assert second.init_weight_transfer_engine.call_args.args[0]["rank_offset"] == 3
+        assert second.post_collective.call_args.args[1]["init_info"]["rank_offset"] == 3
         with pytest.raises(ValueError, match="Receivers differ"):
             sender.broadcast_tensors({}, [second])
         with pytest.raises(ValueError, match="positive worker count"):
             sender.init_group([fake_cli], receiver_world_sizes=[0])
-        fake_cli.init_weight_transfer_engine.side_effect = RuntimeError(
-            "receiver refused"
-        )
+        fake_cli.post_collective.side_effect = RuntimeError("receiver refused")
         with pytest.raises(RuntimeError, match="receiver refused"):
             sender.init_group([fake_cli])
         assert not sender.is_initialized
@@ -388,3 +387,43 @@ def test_launcher_stops_workers_after_leader_exit(tmp_path):
             check.connect(address)
     finally:
         launcher.stop()
+
+
+def test_collective_http_deadline_cancels_slow_body():
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from rlinf.workers.rollout.nccl_wte_sender import _receiver_posts
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time.sleep(0.03)
+            except OSError:
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            client = WteHttpClient(f"http://127.0.0.1:{server.server_port}")
+            start = time.monotonic()
+            with (
+                pytest.raises(TimeoutError),
+                _receiver_posts(
+                    [client], "/init_weight_transfer_engine", [{}], start + 0.25
+                ) as futures,
+            ):
+                futures[0].result(timeout=2)
+            assert time.monotonic() - start < 1
+            assert not client._wte_initialized
+        finally:
+            server.shutdown()
+            thread.join()

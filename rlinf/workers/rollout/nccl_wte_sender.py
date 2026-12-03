@@ -16,13 +16,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import concurrent.futures
 import ctypes
 import logging
 import os
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from itertools import accumulate
 from typing import Any, Optional
 
@@ -71,6 +73,37 @@ def _resolve_nccl_lib_path(nccl_lib_path: Optional[str] = None) -> str:
     if env_path and os.path.exists(env_path):
         return env_path
     return "libnccl.so.2"
+
+
+@contextmanager
+def _receiver_posts(clients, path, payloads, deadline):
+    """Run cancellable HTTP requests while the caller drives CUDA collectives."""
+    loop = asyncio.new_event_loop()
+
+    def serve():
+        try:
+            loop.run_forever()
+        finally:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        futures = [
+            asyncio.run_coroutine_threadsafe(
+                client.post_collective(path, body, deadline), loop
+            )
+            for client, body in zip(clients, payloads, strict=True)
+        ]
+        yield futures
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
 
 
 class NcclWteSender:
@@ -158,6 +191,8 @@ class NcclWteSender:
                 self._check(fn(self._comm), op)
             finally:
                 self._comm = ctypes.c_void_p(None)
+                for client in self._clients:
+                    client._wte_initialized = False
                 self._clients = ()
 
     def _wait_collective(self, result, requests, deadline, stream=None) -> None:
@@ -217,23 +252,23 @@ class NcclWteSender:
         world_size = 1 + sum(sizes)
         rank_offsets = list(accumulate(sizes, initial=rank_offset_start))
 
-        def _init_client(idx_client):
-            idx, cli = idx_client
-            return cli.init_weight_transfer_engine(
-                {
+        payloads = [
+            {
+                "init_info": {
                     "nccl_unique_id_b64": uid_b64,
-                    "rank_offset": rank_offsets[idx],
+                    "rank_offset": offset,
                     "world_size": world_size,
                     "packed": packed,
-                },
-                timeout=self.timeout,
-            )
-
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, len(clients))
-        ) as pool:
-            futs = [pool.submit(_init_client, (i, c)) for i, c in enumerate(clients)]
-            deadline = time.monotonic() + self.timeout
+                }
+            }
+            for offset in rank_offsets[:-1]
+        ]
+        deadline = time.monotonic() + self.timeout
+        for client in clients:
+            client._wte_initialized = False
+        with _receiver_posts(
+            clients, "/init_weight_transfer_engine", payloads, deadline
+        ) as futs:
             try:
                 config = _NcclConfig(ctypes.sizeof(_NcclConfig), 0xCAFE_BEEF, 21400, 0)
                 result = self._lib.ncclCommInitRankConfig(
@@ -263,6 +298,8 @@ class NcclWteSender:
             except BaseException:
                 self.destroy(abort=True)
                 raise
+        for client in clients:
+            client._wte_initialized = True
         self._clients = tuple(clients)
 
         return {"world_size": world_size, "responses": responses}
@@ -302,18 +339,9 @@ class NcclWteSender:
             "src": 0,
         }
 
-        def _post_update(cli):
-            return cli._post(
-                "/update_weights",
-                {"update_info": update_info},
-                timeout=min(self.timeout, cli.timeout),
-            )
-
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, len(clients))
-        ) as pool:
-            futs = [pool.submit(_post_update, c) for c in clients]
-            deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + self.timeout
+        payloads = [{"update_info": update_info}] * len(clients)
+        with _receiver_posts(clients, "/update_weights", payloads, deadline) as futs:
             stream = torch.cuda.current_stream(self.device_index)
             stream_ptr = ctypes.c_void_p(stream.cuda_stream)
             try:
