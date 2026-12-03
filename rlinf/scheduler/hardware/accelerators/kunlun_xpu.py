@@ -12,13 +12,167 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
-from typing import TYPE_CHECKING, Optional
+import shlex
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar, Optional
 
-from .accelerator import AcceleratorManager, AcceleratorType
+from omegaconf import ListConfig
+
+from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
     from ...collective import CollectiveGroupOptions
+
+logger = logging.getLogger(__name__)
+
+_kunlun_profiling_active: bool = False
+
+
+@AcceleratorManager.register_profiling_config(AcceleratorType.KUNLUN_XPU)
+@dataclass
+class XprofilerConfig(ProfileConfig):
+    """Configuration for profiling Kunlun XPU workers with Xprofiler."""
+
+    BACKEND_TYPE: ClassVar[str] = "xprofiler"
+
+    backend: str = "xprofiler"
+    executable: str = "xprofiler"
+    """Executable on PATH; also used to locate the sibling injection library."""
+
+    options: Optional[dict[str, str]] = None
+    """Additional Xprofiler options keyed by flag name."""
+
+    flags: Optional[list[str] | str] = None
+    """Additional bare Xprofiler flags."""
+
+    socket_dir: str = "/tmp"
+    """Directory containing the node daemon's xprofiler.sock and xputx.sock."""
+
+    library_path: Optional[str] = None
+    """NVTX injection library; defaults to ../so/libxpuToolsExt.so beside the tool."""
+
+    env: Optional[dict[str, str]] = None
+    """Extra worker environment settings, excluding managed connection variables."""
+
+    @staticmethod
+    def _stringify_option_value(option_value: object) -> str:
+        if isinstance(option_value, bool):
+            return str(option_value).lower()
+        return str(option_value)
+
+    def __post_init__(self) -> None:
+        """Normalize Xprofiler options and flags after parsing YAML."""
+        super().__post_init__()
+        if not self.executable or (
+            os.path.dirname(self.executable) and not os.path.isabs(self.executable)
+        ):
+            raise ValueError(
+                "Xprofiler executable must be a PATH name or absolute path."
+            )
+        if not os.path.isabs(self.socket_dir):
+            raise ValueError("Xprofiler socket_dir must be an absolute path.")
+        self.socket_dir = os.path.normpath(self.socket_dir)
+        if len(os.fsencode(os.path.join(self.socket_dir, "xprofiler.sock"))) >= 108:
+            raise ValueError("Xprofiler socket path must be shorter than 108 bytes.")
+        if self.library_path is not None and not os.path.isabs(self.library_path):
+            raise ValueError("Xprofiler library_path must be an absolute path.")
+
+        if self.flags is not None:
+            flags = self.flags
+            if isinstance(flags, str):
+                self.flags = [flags]
+            else:
+                assert isinstance(flags, (list, ListConfig)), (
+                    "flags must be a list of strings or a single string "
+                    "in cluster profiling config."
+                )
+                self.flags = [str(flag_name) for flag_name in flags]
+            assert all(flag_name != "" for flag_name in self.flags), (
+                "Xprofiler flags must not contain empty names."
+            )
+
+        if self.options is not None:
+            assert hasattr(self.options, "keys"), (
+                "Xprofiler options must be a dictionary in cluster profiling config."
+            )
+            self.options = {
+                str(option_name): self._stringify_option_value(option_value)
+                for option_name, option_value in self.options.items()
+            }
+
+        if self.flags is not None and self.options is not None:
+            overlapping_names = sorted(set(self.flags).intersection(self.options))
+            assert not overlapping_names, (
+                "Xprofiler flags and options must not specify the same names. "
+                f"Got duplicates: {overlapping_names}"
+            )
+
+        if self.env is not None:
+            assert hasattr(self.env, "keys"), "Xprofiler env must be a dictionary."
+            self.env = {str(name): str(value) for name, value in self.env.items()}
+            managed = {
+                "XPU_ENABLE_PROFILER_TRACING",
+                "XPU_TRACING_OUTPUT_NAME",
+                "NVTX_INJECTION64_PATH",
+                "XPUTX_RUN_MODE",
+                "XPUTX_LISTEN_ADDR",
+                "XPROFILER_PYBIND_DISABLE_DEVICES",
+            }
+            if managed.intersection(self.env):
+                raise ValueError(
+                    "Configure Xprofiler connections through socket_dir and "
+                    "library_path; env must not override tracing connection settings."
+                )
+
+    def check(self) -> bool:
+        """Check the executable on the node where workers will run."""
+        import shutil
+
+        return shutil.which(self.executable) is not None
+
+    def to_cli_tokens(
+        self,
+        default_output_prefix: Optional[str] = None,
+        socket_dir: Optional[str] = None,
+    ) -> list[str]:
+        """Render Xprofiler options into CLI tokens."""
+        flags = list(
+            dict.fromkeys(
+                [
+                    "report",
+                    "xputx",
+                    "cpu",
+                    *(self.flags or []),
+                ]
+            )
+        )
+        options = dict(self.options or {})
+        options.setdefault("xpu", "all")
+        options.setdefault("r", "500")
+        options["socket-path"] = socket_dir or self.socket_dir
+        if default_output_prefix is not None:
+            profile_prefix = default_output_prefix.replace("%p", "")
+            options.setdefault("e", profile_prefix + ".json")
+            options.setdefault("report-csv-file", profile_prefix + ".csv")
+
+        option_tokens = []
+        for flag_name in flags:
+            if flag_name == "":
+                raise ValueError("Xprofiler option names must not be empty.")
+            option_tokens.append(
+                f"--{flag_name}" if len(flag_name) > 1 else f"-{flag_name}"
+            )
+        for option_name, option_value in options.items():
+            if option_name == "":
+                raise ValueError("Xprofiler option names must not be empty.")
+            if len(option_name) > 1:
+                option_tokens.append(f"--{option_name}={option_value}")
+            else:
+                option_tokens.extend([f"-{option_name}", option_value])
+        return option_tokens
 
 
 @AcceleratorManager.register_manager(AcceleratorType.KUNLUN_XPU)
@@ -150,3 +304,102 @@ class KunlunXPUManager(AcceleratorManager):
             pg_options.is_high_priority_stream = options.is_high_priority_stream
 
             return pg_options
+
+    # ------------------------------------------------------------------
+    # Profiling API — Kunlun XPU-specific implementation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def modify_profiling_context(
+        py_executable: str,
+        profiling_cfg: XprofilerConfig,
+        output_prefix: str,
+    ) -> str:
+        """Wrap ``py_executable`` with an isolated Xprofiler socket directory."""
+        worker_name = os.path.basename(output_prefix).replace("%p", "")
+        worker_socket_dir = os.path.join(profiling_cfg.socket_dir, worker_name)
+        socket_path = os.path.join(worker_socket_dir, "xprofiler.sock")
+        xputx_path = os.path.join(worker_socket_dir, "xputx.sock")
+
+        profiler_cmd = [
+            profiling_cfg.executable,
+            *profiling_cfg.to_cli_tokens(
+                default_output_prefix=output_prefix,
+                socket_dir=worker_socket_dir,
+            ),
+            py_executable,
+        ]
+        env_vars = [
+            # The fork-mode CLI owns device capture for the worker lifetime.
+            "XPROFILER_PYBIND_DISABLE_DEVICES=0",
+            "XPU_ENABLE_PROFILER_TRACING=1",
+            f"XPU_TRACING_OUTPUT_NAME={socket_path}",
+            "XPUTX_RUN_MODE=client",
+            f"XPUTX_LISTEN_ADDR=unix:{xputx_path}",
+        ]
+        if profiling_cfg.library_path is not None:
+            env_vars.append(f"NVTX_INJECTION64_PATH={profiling_cfg.library_path}")
+        env_vars.extend(
+            f"{name}={value}" for name, value in (profiling_cfg.env or {}).items()
+        )
+
+        script = [
+            "set -eu",
+            f"mkdir -p -- {shlex.quote(worker_socket_dir)}",
+            f'exec {shlex.join(["env", *env_vars, *profiler_cmd])} "$@"',
+        ]
+        return shlex.join(["bash", "-c", "\n".join(script), "rlinf-xprofiler"])
+
+    @staticmethod
+    def start_profiling(step_idx: Optional[int] = None) -> None:
+        """Enable worker annotations during the requested profiling step."""
+        global _kunlun_profiling_active
+        if _kunlun_profiling_active:
+            return
+        # Embodied runners broadcast to every compute group, including workers
+        # that were not selected for this profiling backend.
+        if os.environ.get("XPU_ENABLE_PROFILER_TRACING") != "1":
+            return
+        if os.environ.get("XPROFILER_PYBIND_DISABLE_DEVICES") != "0":
+            import pybind_xprofiler
+
+            pybind_xprofiler.cuda_profiler_start()
+        _kunlun_profiling_active = True
+        if step_idx is not None:
+            logger.info("Xprofiler annotations enabled at step %d", step_idx)
+
+    @staticmethod
+    def stop_profiling() -> None:
+        """End worker annotations and close API-controlled capture if enabled."""
+        global _kunlun_profiling_active
+        if not _kunlun_profiling_active:
+            return
+        if os.environ.get("XPROFILER_PYBIND_DISABLE_DEVICES") != "0":
+            import pybind_xprofiler
+
+            pybind_xprofiler.cuda_profiler_stop()
+        _kunlun_profiling_active = False
+
+    @staticmethod
+    def is_profiling_active() -> bool:
+        """Return whether this process has opened a profiling window."""
+        return _kunlun_profiling_active
+
+    @staticmethod
+    @contextmanager
+    def profiling_range(
+        label: str,
+        color: Optional[str] = None,
+        domain: Optional[str] = None,
+    ):
+        """Annotate the worker's timeline through the Kunlun NVTX interface."""
+        if not _kunlun_profiling_active:
+            yield
+            return
+        import torch
+
+        torch.cuda.nvtx.range_push(label)
+        try:
+            yield
+        finally:
+            torch.cuda.nvtx.range_pop()
