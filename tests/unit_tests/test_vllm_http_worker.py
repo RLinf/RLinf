@@ -20,6 +20,7 @@ import signal
 import socket
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -39,7 +40,8 @@ def _adapter(name):
     }
 
 
-def test_external_worker_chat_and_lora_over_http():
+def test_external_worker_chat_and_lora_over_http(monkeypatch):
+    monkeypatch.setenv("LOCAL_RANK", "1")
     calls = []
 
     class Server(BaseHTTPRequestHandler):
@@ -69,6 +71,7 @@ def test_external_worker_chat_and_lora_over_http():
             )
             worker = VllmHttpRolloutWorker(cfg, standalone=True)
             worker.init_worker()
+            assert worker.client.device_index == 1
             prompt = {
                 "model": "qwen",
                 "messages": [
@@ -99,6 +102,15 @@ def test_external_worker_chat_and_lora_over_http():
                 "/finish_weight_update",
                 {"weight_version": "v1", "update_id": start_body["update_id"]},
             )
+            count = len(calls)
+            with pytest.raises(KeyError, match="missing"):
+                worker.sync_lora_adapters(
+                    [_adapter("a"), _adapter("missing")],
+                    {"a": {"w": torch.ones(2)}},
+                    "http",
+                )
+            assert len(calls) == count
+            assert worker.generate_chat(prompt) == {"ok": True}
             with pytest.raises(requests.HTTPError):
                 worker.generate_chat({"model": "unknown"})
             with pytest.raises(requests.HTTPError):
@@ -240,5 +252,58 @@ def test_managed_worker_uses_assigned_devices(managed_server, monkeypatch):
         assert worker.generate_chat({})["devices"] == "3,7"
         with pytest.raises(ValueError, match="single colocated"):
             worker.sync_full_weights({})
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("fail_first_replay", "boot_status"), [(False, 200), (True, 200), (False, 404)]
+)
+def test_chat_overlapping_managed_restart(
+    managed_server, monkeypatch, fail_first_replay, boot_status
+):
+    worker = VllmHttpRolloutWorker(OmegaConf.create({}), standalone=True)
+    admitted, before_replay, received = (threading.Event() for _ in range(3))
+    try:
+        worker.init_worker(managed_server=managed_server)
+        worker.sync_lora_adapters(
+            [_adapter("a")], {"a": {"w": torch.ones(2)}}, "http", "v1"
+        )
+        pid = worker.generate_chat({})["pid"]
+        send = requests.Session.post
+
+        def race(session, url, **kwargs):
+            nonlocal fail_first_replay
+            if url.endswith("/v1/chat/completions") and not admitted.is_set():
+                admitted.set()
+                assert before_replay.wait(10)
+                response = send(session, url, **kwargs)
+                assert (
+                    response.json()["version"] is None
+                )  # Fresh server, original checkpoint.
+                response.status_code = boot_status
+                received.set()
+                return response
+            if "/pause?" in url and not before_replay.is_set():
+                before_replay.set()
+                assert received.wait(10)
+                if fail_first_replay:
+                    fail_first_replay = False
+                    raise requests.ConnectionError("replay interrupted")
+            return send(session, url, **kwargs)
+
+        monkeypatch.setattr(requests.Session, "post", race)
+        with ThreadPoolExecutor(2) as pool:
+            reply = pool.submit(worker.generate_chat, {})
+            assert admitted.wait(10)
+            os.kill(pid, signal.SIGKILL)
+            if fail_first_replay:
+                with pytest.raises(
+                    requests.ConnectionError, match="replay interrupted"
+                ):
+                    worker.ensure_healthy_and_catchup()
+            else:
+                assert worker.ensure_healthy_and_catchup()
+            assert reply.result(15)["version"] == "v1"
     finally:
         worker.shutdown()

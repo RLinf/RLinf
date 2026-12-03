@@ -12,12 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standard HTTP + Native WTE rollout worker for vLLM nightly.
+"""HTTP rollout worker for an external or managed vLLM server.
 
-Replaces tight in-process Ray ``AsyncLLM`` coupling with vLLM's public HTTP
-control plane (``vllm#69590`` WTE, ``vllm#70513`` WTE LoRA, ``vllm#70514``
-pure-HTTP ``safetensors_b64`` LoRA, ``/sleep``, ``/wake_up``) and automatic
-``ManagedHttpServerLauncher`` lifecycle + single-replica fault-tolerance catch-up.
+Full checkpoint updates use vLLM's native CUDA IPC weight transfer. Adapter
+updates require a receiver with vLLM #70513 (IPC) or #70514 (HTTP safetensors).
 """
 
 from __future__ import annotations
@@ -54,8 +52,8 @@ def _managed_devices(
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     mask = visible.split(",") if visible is not None else None
     requested = config.env.get("CUDA_VISIBLE_DEVICES")
-    if requested == "" or (
-        requested is None and (visible == "" or config.gpu_ids == "")
+    if requested in {"", "-1"} or (
+        requested is None and (visible in {"", "-1"} or config.gpu_ids in {"", "-1"})
     ):
         return replace(config, gpu_ids=""), []
     if requested is not None:
@@ -76,7 +74,13 @@ def _managed_devices(
 
 
 class VllmHttpRolloutWorker(Worker):
-    """HTTP + Native WTE rollout worker for vLLM (nightly)."""
+    """Forward multimodal chat and update a single vLLM service.
+
+    Route serving traffic through the worker during managed recovery. It owns
+    pause/resume during updates and retains the last acknowledged base and
+    adapter tensors in host memory. An external service's owner must recover an
+    ambiguous update before reconnecting the worker.
+    """
 
     def __init__(
         self, config: DictConfig, placement: Any = None, standalone: bool = False
@@ -118,7 +122,9 @@ class VllmHttpRolloutWorker(Worker):
                     raise ValueError(
                         "Provide a server URL or managed server configuration"
                     )
-                client = WteHttpClient(str(url))
+                client = WteHttpClient(
+                    str(url), device_index=max(0, int(os.environ.get("LOCAL_RANK", 0)))
+                )
                 client.wait_ready()
             self._client = client
 
@@ -137,20 +143,19 @@ class VllmHttpRolloutWorker(Worker):
     def _update(self):
         # The worker owns pause/resume for its receiver. A failed transfer may
         # already have changed tensors even if /health and the version look good.
-        with self._control:
-            client = self.client
-            if self._needs_restore:
-                raise RuntimeError("Restore the receiver before another weight update")
-            self._needs_restore = True
-            try:
-                client.pause()
-                yield client
-                client.resume()
-            except Exception:
-                if self._launcher is not None:
-                    self._launcher.stop()
-                raise
-            self._needs_restore = False
+        client = self.client
+        if self._needs_restore:
+            raise RuntimeError("Restore the receiver before another weight update")
+        self._needs_restore = True
+        try:
+            client.pause()
+            yield client
+            client.resume()
+        except Exception:
+            if self._launcher is not None:
+                self._launcher.stop()
+            raise
+        self._needs_restore = False
 
     def sync_full_weights(
         self,
@@ -184,18 +189,23 @@ class VllmHttpRolloutWorker(Worker):
         with self._control:
             if mode == "ipc":
                 self._check_ipc()
+            prepared = []
+            for spec in lora_adapters:
+                name = spec["lora_name"]
+                tensors = adapter_tensors[name]
+                snapshot = None
+                if self._launcher is not None:
+                    snapshot = (
+                        deepcopy(spec),
+                        _snapshot(tensors),
+                        mode,
+                        reset_prefix_cache,
+                    )
+                prepared.append((name, spec, tensors, snapshot))
+
             results = {}
             with self._update() as client:
-                for spec in lora_adapters:
-                    name = spec["lora_name"]
-                    tensors = adapter_tensors[name]
-                    if self._launcher is not None:
-                        snapshot = (
-                            deepcopy(spec),
-                            _snapshot(tensors),
-                            mode,
-                            reset_prefix_cache,
-                        )
+                for name, spec, tensors, snapshot in prepared:
                     result = client.sync_lora_adapters(
                         [spec],
                         {name: tensors},
@@ -204,7 +214,7 @@ class VllmHttpRolloutWorker(Worker):
                         reset_prefix_cache,
                     )
                     results.update(result["adapters"])
-                    if self._launcher is not None:
+                    if snapshot is not None:
                         self._adapter_snapshots[name] = snapshot
                     if weight_version is not None:
                         self._version = weight_version
@@ -228,7 +238,11 @@ class VllmHttpRolloutWorker(Worker):
         with self._control:
             if self._launcher is None:
                 return False
-            restarted = self._launcher.ensure_healthy_or_restart(self._restore)
+            try:
+                restarted = self._launcher.ensure_healthy_or_restart(self._restore)
+            except Exception:
+                self._needs_restore = True
+                raise
             if restarted:
                 self._client = self._launcher.client
                 self._needs_restore = False
@@ -244,30 +258,43 @@ class VllmHttpRolloutWorker(Worker):
                     raise RuntimeError("Restore the receiver before serving inference")
             client = self.client
             launcher = self._launcher
-        try:
-            return client.chat_completions(payload)
-        except requests.RequestException as exc:
-            if not retry_on_ft or launcher is None:
-                raise
-            if isinstance(exc, requests.HTTPError):
-                if exc.response is None or exc.response.status_code < 500:
-                    raise
-            elif not isinstance(
-                exc,
-                (
-                    requests.ConnectionError,
-                    requests.Timeout,
-                    requests.exceptions.ChunkedEncodingError,
-                ),
-            ):
-                raise
+        for attempt in range(2):
+            error = None
+            try:
+                response = client.chat_completions(payload)
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                requests.HTTPError,
+            ) as exc:
+                error = exc
+
             with self._control:
-                if launcher is not self._launcher:
-                    raise
-                if client is self._client and not self.ensure_healthy_and_catchup():
-                    raise
-                client = self.client
-            return client.chat_completions(payload)
+                # A request admitted before a restart can reach its replacement
+                # at the same URL while the checkpoint is still being replayed.
+                current = client is self._client and not self._needs_restore
+                if current:
+                    if error is None:
+                        return response
+                    if isinstance(error, requests.HTTPError) and (
+                        error.response is None or error.response.status_code < 500
+                    ):
+                        raise error
+                if (
+                    attempt == 0
+                    and retry_on_ft
+                    and launcher is not None
+                    and launcher is self._launcher
+                    and (
+                        client is not self._client or self.ensure_healthy_and_catchup()
+                    )
+                ):
+                    client = self.client
+                    continue
+            if error is not None:
+                raise error
+            raise RuntimeError("The receiver changed while processing the chat request")
 
     def sleep(self, level: int = 1) -> dict[str, Any]:
         """Put the connected server into vLLM sleep mode."""
