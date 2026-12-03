@@ -45,32 +45,58 @@ def _snapshot(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     }
 
 
+def _cuda_ordinal(device_id: str) -> int:
+    # CUDA accepts an unambiguous prefix of a GPU UUID in a visibility mask.
+    uuid = device_id.split("-", 1)[1].lower()
+    ordinals = [
+        i
+        for i in range(torch.cuda.device_count())
+        if str(torch.cuda.get_device_properties(i).uuid)
+        .lower()
+        .removeprefix("gpu-")
+        .removeprefix("mig-")
+        .startswith(uuid)
+    ]
+    if len(ordinals) != 1:
+        raise ValueError(f"Expected one visible CUDA device matching {device_id!r}")
+    return ordinals[0]
+
+
 def _managed_devices(
     config: ManagedServerConfig,
-) -> tuple[ManagedServerConfig, list[int]]:
+) -> tuple[ManagedServerConfig, list[Optional[int]]]:
     """Translate worker-local ordinals into the child process's device mask."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    mask = visible.split(",") if visible is not None else None
-    requested = config.env.get("CUDA_VISIBLE_DEVICES")
-    if requested in {"", "-1"} or (
-        requested is None and (visible in {"", "-1"} or config.gpu_ids in {"", "-1"})
-    ):
+    mask = None if visible is None else visible.split(",")
+    override = config.env.get("CUDA_VISIBLE_DEVICES")
+    requested = str(config.gpu_ids) if override is None else override
+    if requested in {"", "-1"} or (override is None and visible in {"", "-1"}):
         return replace(config, gpu_ids=""), []
-    if requested is not None:
-        # An explicit child environment contains physical device identifiers.
-        ids = requested.split(",")
-        devices = [mask.index(item) if mask is not None else int(item) for item in ids]
-    else:
-        devices = [int(item) for item in str(config.gpu_ids).split(",")]
-        if any(
-            i < 0 or (mask is not None and (i >= len(mask) or not mask[i]))
-            for i in devices
-        ):
-            raise ValueError(
-                f"GPU ordinals {devices} are outside worker visibility {visible!r}"
-            )
-        ids = [mask[i] if mask is not None else str(i) for i in devices]
-    return replace(config, gpu_ids=",".join(ids)), devices
+
+    child_ids = []
+    ordinals = []
+    for item in requested.split(","):
+        item = item.strip()
+        if item.startswith(("GPU-", "MIG-")):
+            if mask is None:
+                # HTTP-only trainers can launch the server without a CUDA runtime.
+                ordinal = None
+            else:
+                ordinal = mask.index(item) if item in mask else _cuda_ordinal(item)
+            child_id = item
+        elif override is not None and mask is not None:
+            ordinal = mask.index(item)
+            child_id = item
+        else:
+            ordinal = int(item)
+            if ordinal < 0 or (mask is not None and ordinal >= len(mask)):
+                raise ValueError(
+                    f"GPU ordinal {ordinal} is outside worker visibility {visible!r}"
+                )
+            child_id = mask[ordinal] if mask is not None else item
+        child_ids.append(child_id)
+        ordinals.append(ordinal)
+    return replace(config, gpu_ids=",".join(child_ids)), ordinals
 
 
 class VllmHttpRolloutWorker(Worker):
@@ -115,7 +141,8 @@ class VllmHttpRolloutWorker(Worker):
                 self._launcher = launcher
                 self._ipc_device = devices[0] if devices else 0
                 self._ipc_supported = len(devices) == 1
-                client.device_index = self._ipc_device
+                if self._ipc_device is not None:
+                    client.device_index = self._ipc_device
             else:
                 url = server_url or OmegaConf.select(self._cfg, "rollout.vllm_http_url")
                 if not url:
@@ -138,6 +165,10 @@ class VllmHttpRolloutWorker(Worker):
     def _check_ipc(self) -> None:
         if not self._ipc_supported:
             raise ValueError("CUDA IPC updates require a single colocated receiver GPU")
+
+        if self._launcher is not None and self._ipc_device is None:
+            self._ipc_device = _cuda_ordinal(self._launcher.cfg.gpu_ids)
+            self.client.device_index = self._ipc_device
 
     @contextmanager
     def _update(self):
@@ -221,7 +252,8 @@ class VllmHttpRolloutWorker(Worker):
             return {"adapters": results, "finish": result["finish"]}
 
     def _restore(self, client: WteHttpClient) -> None:
-        client.device_index = self._ipc_device
+        if self._ipc_device is not None:
+            client.device_index = self._ipc_device
         if self._base_snapshot is None and not self._adapter_snapshots:
             return
         client.pause()

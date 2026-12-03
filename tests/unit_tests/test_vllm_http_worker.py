@@ -307,3 +307,31 @@ def test_chat_overlapping_managed_restart(
             assert reply.result(15)["version"] == "v1"
     finally:
         worker.shutdown()
+
+
+def test_managed_uuid_defers_cuda_lookup_until_ipc(managed_server, monkeypatch):
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    identifier = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    managed_server.env["CUDA_VISIBLE_DEVICES"] = identifier
+    worker = VllmHttpRolloutWorker(OmegaConf.create({}), standalone=True)
+    try:
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+        worker.init_worker(managed_server=managed_server)
+        assert worker.generate_chat({})["devices"] == identifier
+        with pytest.raises(ValueError, match="Expected one visible CUDA device"):
+            worker.sync_full_weights({})
+        # An empty IPC checkpoint exercises start/finish without sending a CUDA handle.
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+        uuids = [UUID(int=1), UUID(identifier[4:])]
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda i: SimpleNamespace(uuid=uuids[i]),
+        )
+        worker.sync_full_weights({}, "v1")
+        assert worker.client.device_index == 1
+    finally:
+        worker.shutdown()
