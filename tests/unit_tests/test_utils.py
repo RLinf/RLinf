@@ -2883,3 +2883,234 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+
+class _FakeMetricRun:
+    def __init__(self, init_kwargs: dict, fail_on_finish: bool = False):
+        self.init_kwargs = init_kwargs
+        self.fail_on_finish = fail_on_finish
+        self.logs: list[tuple[dict, int | None]] = []
+        self.finish_count = 0
+
+    def log(self, data, step=None):
+        if self.finish_count > 0:
+            raise RuntimeError(f"Run {self.init_kwargs.get('name')} already finished")
+        self.logs.append((dict(data), step))
+
+    def finish(self):
+        self.finish_count += 1
+        if self.fail_on_finish:
+            raise RuntimeError(f"finish failed for {self.init_kwargs.get('name')}")
+
+
+class _FakeWandbSDK:
+    def __init__(
+        self,
+        reject_create_new: bool = False,
+        fail_finish_names: set[str] | None = None,
+    ):
+        self.reject_create_new = reject_create_new
+        self.fail_finish_names = fail_finish_names or set()
+        self.runs: list[_FakeMetricRun] = []
+        self.active_runs: list[_FakeMetricRun] = []
+        self.global_run: _FakeMetricRun | None = None
+        self.module_logs: list[tuple[dict, int | None]] = []
+        self.module_finishes = 0
+
+    @staticmethod
+    def Settings(**kwargs):
+        return SimpleNamespace(**kwargs)
+
+    @staticmethod
+    def Table(dataframe):
+        return ("table", dataframe)
+
+    def init(self, **kwargs):
+        reinit = kwargs.get("reinit")
+        if reinit == "create_new" and self.reject_create_new:
+            raise ValueError("Input should be a valid boolean for reinit")
+        if reinit in (True, "finish_previous"):
+            for active in list(self.active_runs):
+                active.finish()
+            self.active_runs.clear()
+        run = _FakeMetricRun(
+            kwargs, fail_on_finish=kwargs.get("name") in self.fail_finish_names
+        )
+        self.runs.append(run)
+        self.active_runs.append(run)
+        if reinit != "create_new":
+            self.global_run = run
+        return run
+
+    def log(self, data, step=None):
+        self.module_logs.append((dict(data), step))
+        if self.global_run is not None:
+            self.global_run.log(data, step=step)
+
+    def finish(self):
+        self.module_finishes += 1
+        if self.global_run is not None:
+            self.global_run.finish()
+
+
+class _FakeSwanLabSDK:
+    def __init__(self, fail_on_init: bool = False):
+        self.fail_on_init = fail_on_init
+        self.runs: list[_FakeMetricRun] = []
+        self.active_run: _FakeMetricRun | None = None
+        self.module_logs: list[tuple[dict, int | None]] = []
+        self.module_finishes = 0
+
+    def init(self, **kwargs):
+        if self.fail_on_init:
+            raise RuntimeError("swanlab init failed")
+        if self.active_run is not None and self.active_run.finish_count == 0:
+            raise RuntimeError("swanlab.init requires an inactive Run")
+        run = _FakeMetricRun(kwargs)
+        self.runs.append(run)
+        self.active_run = run
+        return run
+
+    def log(self, data, step=None):
+        self.module_logs.append((dict(data), step))
+        if self.active_run is not None:
+            self.active_run.log(data, step=step)
+
+    def finish(self):
+        self.module_finishes += 1
+        if self.active_run is not None:
+            self.active_run.finish()
+
+
+class TestMetricLogger:
+    @staticmethod
+    def _make_cfg(
+        tmp_path: Path, backends: list[str], per_worker_log: bool
+    ) -> OmegaConf:
+        return OmegaConf.create(
+            {
+                "runner": {
+                    "per_worker_log": per_worker_log,
+                    "per_worker_log_path": None,
+                    "logger": {
+                        "log_path": str(tmp_path / "logs"),
+                        "project_name": "test-project",
+                        "experiment_name": "exp",
+                        "logger_backends": backends,
+                    },
+                }
+            }
+        )
+
+    def test_wandb_per_worker_runs_stay_isolated_on_log_and_finish(
+        self, tmp_path, monkeypatch
+    ):
+        from rlinf.utils.metric_logger import MetricLogger
+
+        fake_wandb = _FakeWandbSDK()
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+        logger = MetricLogger(self._make_cfg(tmp_path, ["wandb"], per_worker_log=True))
+        logger.log({"train/loss": 1.0}, step=0)
+        logger.log({"time/step": 0.2}, step=0, worker_group_name="actor", rank=0)
+        logger.log({"time/step": 0.4}, step=0, worker_group_name="actor", rank=1)
+        logger.log({"train/loss": 0.5}, step=1)
+        logger.log_table({"row": [1]}, name="eval/samples", step=1)
+
+        assert len(fake_wandb.runs) == 3
+        global_run, rank0_run, rank1_run = fake_wandb.runs
+        assert [r.init_kwargs["name"] for r in fake_wandb.runs] == [
+            "exp",
+            "exp-actor-rank_0",
+            "exp-actor-rank_1",
+        ]
+        assert all(r.init_kwargs["reinit"] == "create_new" for r in fake_wandb.runs)
+        assert [r.finish_count for r in fake_wandb.runs] == [0, 0, 0]
+        assert global_run.logs == [
+            ({"train/loss": 1.0}, 0),
+            ({"train/loss": 0.5}, 1),
+            ({"eval/samples": ("table", {"row": [1]})}, 1),
+        ]
+        assert rank0_run.logs == [({"time/step": 0.2}, 0)]
+        assert rank1_run.logs == [({"time/step": 0.4}, 0)]
+
+        logger.finish()
+        logger.finish()
+        assert [r.finish_count for r in fake_wandb.runs] == [1, 1, 1]
+        assert fake_wandb.module_logs == []
+        assert fake_wandb.module_finishes == 0
+
+    @pytest.mark.parametrize("backend", ["wandb", "swanlab"])
+    def test_single_run_uses_run_handle_for_wandb_and_swanlab(
+        self, tmp_path, monkeypatch, backend
+    ):
+        from rlinf.utils.metric_logger import MetricLogger
+
+        fake_sdk = _FakeWandbSDK() if backend == "wandb" else _FakeSwanLabSDK()
+        monkeypatch.setitem(sys.modules, backend, fake_sdk)
+
+        logger = MetricLogger(self._make_cfg(tmp_path, [backend], per_worker_log=False))
+        logger.log({"train/loss": 0.75}, step=2)
+        if backend == "wandb":
+            logger.log_table({"col": [1]}, name="summary", step=2)
+
+        assert len(fake_sdk.runs) == 1
+        run = fake_sdk.runs[0]
+        if backend == "wandb":
+            assert run.init_kwargs["reinit"] is True
+            assert run.logs == [
+                ({"train/loss": 0.75}, 2),
+                ({"summary": ("table", {"col": [1]})}, 2),
+            ]
+        else:
+            assert run.logs == [({"train/loss": 0.75}, 2)]
+
+        logger.finish()
+        logger.finish()
+        assert run.finish_count == 1
+        assert fake_sdk.module_logs == []
+        assert fake_sdk.module_finishes == 0
+
+    def test_per_worker_log_rejects_swanlab_backend(self, tmp_path, monkeypatch):
+        from rlinf.utils.metric_logger import MetricLogger
+
+        fake_swanlab = _FakeSwanLabSDK()
+        monkeypatch.setitem(sys.modules, "swanlab", fake_swanlab)
+
+        with pytest.raises(ValueError, match="swanlab"):
+            MetricLogger(self._make_cfg(tmp_path, ["swanlab"], per_worker_log=True))
+        assert fake_swanlab.runs == []
+
+    def test_wandb_per_worker_requires_create_new_support(self, tmp_path, monkeypatch):
+        from rlinf.utils.metric_logger import MetricLogger
+
+        fake_wandb = _FakeWandbSDK(reject_create_new=True)
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+        with pytest.raises(RuntimeError, match="wandb>=0.19.10"):
+            MetricLogger(self._make_cfg(tmp_path, ["wandb"], per_worker_log=True))
+
+    def test_partial_init_rollback_and_finish_all_on_error(self, tmp_path, monkeypatch):
+        from rlinf.utils.metric_logger import MetricLogger
+
+        fake_wandb = _FakeWandbSDK(fail_finish_names={"exp"})
+        fake_swanlab = _FakeSwanLabSDK(fail_on_init=True)
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        monkeypatch.setitem(sys.modules, "swanlab", fake_swanlab)
+
+        # Roll back the already-opened wandb run if a later backend fails to init.
+        with pytest.raises(RuntimeError, match="swanlab init failed"):
+            MetricLogger(
+                self._make_cfg(tmp_path, ["wandb", "swanlab"], per_worker_log=False)
+            )
+        assert len(fake_wandb.runs) == 1
+        assert fake_wandb.runs[0].finish_count == 1
+
+        # finish() closes every run even if the first one raises.
+        fake_wandb = _FakeWandbSDK(fail_finish_names={"exp"})
+        monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+        logger = MetricLogger(self._make_cfg(tmp_path, ["wandb"], per_worker_log=True))
+        logger.log({"time/step": 0.1}, step=0, worker_group_name="actor", rank=0)
+        with pytest.raises(RuntimeError, match="finish failed for exp"):
+            logger.finish()
+        assert [r.finish_count for r in fake_wandb.runs] == [1, 1]
