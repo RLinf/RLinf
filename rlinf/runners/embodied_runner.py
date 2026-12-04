@@ -18,7 +18,7 @@ import queue
 import threading
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 from omegaconf.dictconfig import DictConfig
 
@@ -28,6 +28,7 @@ from rlinf.data.schema.embodied_trajectory import (
 )
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
+from rlinf.scheduler.cluster import resolve_colocation_node_rank
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
@@ -57,6 +58,25 @@ if TYPE_CHECKING:
 
 
 class EmbodiedRunner:
+    @staticmethod
+    def _cluster_node_rank_for_env(cfg: DictConfig) -> Optional[int]:
+        """Cluster node index for the env placement group."""
+        placement = cfg.cluster.get("component_placement", {})
+        env_block = placement.get("env", {}) if placement else {}
+        group_label = env_block.get("node_group")
+        if not group_label:
+            return None
+        for ng in cfg.cluster.get("node_groups", []) or []:
+            if ng.get("label") != group_label:
+                continue
+            node_ranks = ng.get("node_ranks")
+            if node_ranks is None:
+                return None
+            if isinstance(node_ranks, (list, tuple)):
+                return int(node_ranks[0])
+            return int(node_ranks)
+        return None
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -99,9 +119,31 @@ class EmbodiedRunner:
             else None
         )
 
-        # Data channels
-        self.env_channel = Channel.create("Env")
-        self.rollout_channel = Channel.create("Rollout")
+        # Data channels — for multi-node embodied runs, colocate env↔rollout traffic
+        # on the env node so cross-node traffic is consumer-only (not the first policy put).
+        num_nodes = int(self.cfg.cluster.get("num_nodes", 1))
+        if num_nodes > 1:
+            env_node_rank = resolve_colocation_node_rank(self.env)
+            if env_node_rank is None:
+                env_node_rank = self._cluster_node_rank_for_env(self.cfg)
+            channel_node = (
+                {"node_rank": env_node_rank} if env_node_rank is not None else {}
+            )
+            self.env_channel = Channel.create(
+                "Env",
+                producers=[self.rollout],
+                consumers=[self.env],
+                **channel_node,
+            )
+            self.rollout_channel = Channel.create(
+                "Rollout",
+                producers=[self.env],
+                consumers=[self.rollout],
+                **channel_node,
+            )
+        else:
+            self.env_channel = Channel.create("Env")
+            self.rollout_channel = Channel.create("Rollout")
         # Trajectory assembly runs on the channel worker, so neither the env
         # nor the rollout worker has to hold partial trajectory state.
         self.actor_channel = None

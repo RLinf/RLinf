@@ -21,6 +21,7 @@ subclasses (eval / RL / DAgger / DSRL) inherit this module.
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -771,7 +772,12 @@ class Pi0(model.BaseModel):
         device = self.device
 
         def _move(x):
-            return x.to(device) if isinstance(x, torch.Tensor) else x
+            if not isinstance(x, torch.Tensor):
+                return x
+            # Host-to-device float64 copies warn on some accelerators.
+            if x.dtype == torch.float64 and os.environ.get("RLINF_FP64_TO_FP32") == "1":
+                x = x.to(dtype=torch.float32)
+            return x.to(device)
 
         return model.Observation(
             images={k: _move(v) for k, v in observation.images.items()},

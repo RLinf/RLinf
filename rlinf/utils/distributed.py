@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import pickle
 from collections import UserDict
 from contextlib import contextmanager, nullcontext
@@ -966,6 +967,9 @@ def masked_normalization(
             Normalized x, with the same shape as x.
     """
     dtype = torch.float64 if high_precision else torch.float32
+    # Float64 reductions return zeros on some accelerators.
+    if dtype == torch.float64 and os.environ.get("RLINF_FP64_TO_FP32") == "1":
+        dtype = torch.float32
     x = x.to(dtype=dtype).cuda()
     if not inplace:
         x = x.clone()

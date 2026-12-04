@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Any
 
 import numpy as np
@@ -74,6 +75,9 @@ def put_tensor_device(data, device, *, detach=False):
     if isinstance(data, torch.Tensor):
         if detach and (data.requires_grad or data.grad_fn is not None):
             data = data.detach()
+        # Float64 host-to-device copies warn on some accelerators.
+        if data.dtype == torch.float64 and os.environ.get("RLINF_FP64_TO_FP32") == "1":
+            data = data.to(dtype=torch.float32)
         return data.to(device=device).contiguous()
     if isinstance(data, dict):
         for key, value in data.items():
