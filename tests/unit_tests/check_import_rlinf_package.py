@@ -32,7 +32,6 @@ DEFAULT_NO_TEST_MODULES = [
     "rlinf/data/datasets/dreamzero",
     "rlinf/data/datasets/openpi",
     "rlinf/data/datasets/fastwam.py",
-    "rlinf/data/datasets/recap/cfg_model.py",
     "rlinf/data/datasets/recap/utils.py",
     "rlinf/data/datasets/recap/value_dataset.py",
     "rlinf/workers/sft/fsdp_cfg_worker.py",

@@ -12,38 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Any, Literal, TypeVar
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal
 
 import numpy as np
-import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
-import openpi.shared.array_typing as at
 import torch
-import torch.nn.functional as F
-from flax import struct
-from openpi import transforms as _transforms
-from openpi.models import model as _model
-from openpi.models.model import Observation as Obs
-from openpi.models.pi0_config import Pi0Config
-from openpi.models_pytorch.pi0_pytorch import PI0Pytorch, make_att_2d_masks
 from torch.utils._pytree import tree_map
 
+from rlinf.data.datasets.openpi.transform_fn import compose
 from rlinf.models.embodiment.base_policy import BasePolicy
+from rlinf.models.embodiment.openpi.modules import model as openpi_model
+from rlinf.models.embodiment.openpi.pi0 import Pi0
+from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+from rlinf.models.embodiment.openpi.transforms.apply import (
+    _to_numpy,
+    apply_output_transform,
+)
 
-ArrayT = TypeVar("ArrayT", bound=torch.Tensor | np.ndarray)
+_VALID_GUIDANCE_TYPES = ("positive", "negative", "no_guide")
+_TOKENIZER_TRANSFORM_NAMES = ("TokenizePrompt", "TokenizePromptWithGuidance")
 
 
-@at.typecheck
-@struct.dataclass
-class Observation(Obs[ArrayT]):
-    tokenized_positive_guidance_prompt: ArrayT | None = None  # noqa: F722
-    tokenized_positive_guidance_prompt_mask: ArrayT | None = None  # noqa: F722
-    tokenized_negative_guidance_prompt: ArrayT | None = None  # noqa: F722
-    tokenized_negative_guidance_prompt_mask: ArrayT | None = None  # noqa: F722
+@dataclasses.dataclass
+class Observation(openpi_model.Observation):
+    """OpenPI observation extended with CFG positive/negative guidance prompts."""
+
+    tokenized_positive_guidance_prompt: torch.Tensor | None = None
+    tokenized_positive_guidance_prompt_mask: torch.Tensor | None = None
+    tokenized_negative_guidance_prompt: torch.Tensor | None = None
+    tokenized_negative_guidance_prompt_mask: torch.Tensor | None = None
 
     @classmethod
-    def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
+    def from_dict(cls, data: Mapping[str, Any]) -> Observation:
+        """Convert a nested dict to a CFG Observation."""
         if ("tokenized_prompt" in data) != ("tokenized_prompt_mask" in data):
             raise ValueError(
                 "tokenized_prompt and tokenized_prompt_mask must be provided together."
@@ -52,34 +56,33 @@ class Observation(Obs[ArrayT]):
             "tokenized_positive_guidance_prompt_mask" in data
         ):
             raise ValueError(
-                "tokenized_positive_guidance_prompt and tokenized_positive_guidance_prompt_mask must be provided together."
+                "tokenized_positive_guidance_prompt and "
+                "tokenized_positive_guidance_prompt_mask must be provided together."
             )
         if ("tokenized_negative_guidance_prompt" in data) != (
             "tokenized_negative_guidance_prompt_mask" in data
         ):
             raise ValueError(
-                "tokenized_negative_guidance_prompt and tokenized_negative_guidance_prompt_mask must be provided together."
+                "tokenized_negative_guidance_prompt and "
+                "tokenized_negative_guidance_prompt_mask must be provided together."
             )
 
-        for key in data["image"]:
-            if data["image"][key].dtype == np.uint8:
-                data["image"][key] = (
-                    data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
+        images: dict[str, torch.Tensor] = {}
+        for key, img in data["image"].items():
+            if isinstance(img, torch.Tensor) and img.dtype == torch.uint8:
+                images[key] = img.to(torch.float32) / 255.0 * 2.0 - 1.0
+            elif isinstance(img, np.ndarray) and img.dtype == np.uint8:
+                images[key] = (
+                    torch.from_numpy(img.astype(np.float32)) / 255.0 * 2.0 - 1.0
                 )
-            elif (
-                hasattr(data["image"][key], "dtype")
-                and data["image"][key].dtype == torch.uint8
-            ):
-                data["image"][key] = (
-                    data["image"][key].to(torch.float32).permute(0, 3, 1, 2)
-                    / 255.0
-                    * 2.0
-                    - 1.0
-                )
+            elif isinstance(img, np.ndarray):
+                images[key] = torch.from_numpy(img)
+            else:
+                images[key] = img
 
         return cls(
-            images=data["image"],
-            image_masks=data["image_mask"],
+            images=images,
+            image_masks=dict(data["image_mask"]),
             state=data["state"],
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
@@ -97,10 +100,9 @@ class Observation(Obs[ArrayT]):
             ),
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
+            pcd_xyz=data.get("pcd_xyz"),
+            history_time_offsets=data.get("history_time_offsets"),
         )
-
-
-_VALID_GUIDANCE_TYPES = ("positive", "negative", "no_guide")
 
 
 def compute_cfg_routing_masks(
@@ -160,8 +162,10 @@ def compute_cfg_routing_masks(
     }
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass
 class OpenPi0Config(Pi0Config):
+    """Pi0 configuration extended with Classifier-Free Guidance (CFG) options."""
+
     config_name: str = "pi0_libero"
     num_images_in_input: int = 2
     action_chunk: int = 5
@@ -175,6 +179,7 @@ class OpenPi0Config(Pi0Config):
     positive_only_conditional: bool = False
 
     def __post_init__(self):
+        super().__post_init__()
         if self.guidance_type not in _VALID_GUIDANCE_TYPES:
             raise ValueError(
                 f"guidance_type must be one of {_VALID_GUIDANCE_TYPES}, "
@@ -190,86 +195,67 @@ class OpenPi0Config(Pi0Config):
             )
 
 
-class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
-    """
-    Pi0 model for reinforcement learning action prediction.
-    """
+class OpenPi0ForCFGActionPrediction(BasePolicy, Pi0):
+    """Pi0 model for Classifier-Free Guidance (CFG) training and inference."""
 
     config: OpenPi0Config
 
-    @property
-    def _no_split_modules(self) -> list[str]:
-        if self.config.train_expert_only:
-            no_split_modules = [
-                "GemmaDecoderLayer",
-                "SiglipVisionEmbeddings",
-                "GemmaRMSNorm",
-                "GemmaRotaryEmbedding",
-            ]
-        else:
-            no_split_modules = [
-                "GemmaMLP",
-                "SiglipVisionEmbeddings",
-                "GemmaRMSNorm",
-                "GemmaRotaryEmbedding",
-            ]
-        if getattr(self.config, "noise_method", None) == "flow_noise":
-            no_split_modules.append("ExploreNoiseNet")
-        return no_split_modules
-
-    @property
-    def _no_split_names(self) -> list[str]:
-        return [
-            "action_in_proj",
-            "action_out_proj",
-            "lm_head",
-            # --pi0 only--
-            "state_proj",
-            "action_time_mlp_in",
-            "action_time_mlp_out",
-            # --pi05 only--
-            "time_mlp_in",
-            "time_mlp_out",
-        ]
-
-    def __init__(
-        self,
-        config: OpenPi0Config,
-    ):
-        # Override `sample_actions` to prevent parent class polymorphic call
-        sample_actions_func = self.sample_actions
-        super().__init__(config)
-        self.sample_actions = sample_actions_func
+    def __init__(self, config: OpenPi0Config):
+        super().__init__(
+            config,
+            num_steps=config.num_steps,
+            action_env_dim=config.action_env_dim,
+            action_chunk=config.action_chunk,
+            config_name=config.config_name,
+        )
+        self.config = config
         self.global_step = 0
-        for name, module in self.named_modules():
-            path_parts = name.split(".")
-            setattr(module, "_fsdp_wrap_name", path_parts[-1] if path_parts else name)
+        self._input_transform: Callable | None = None
+        self._output_transform: Callable | None = None
+        self._pre_tokenize_transform: Callable | None = None
+        self._tokenize_transform: Any = None
+        self._post_tokenize_transform: Callable | None = None
 
-    def set_global_step(self, global_step):
+    def set_global_step(self, global_step: int) -> None:
         self.global_step = global_step
 
     def setup_wrappers(
         self,
-        transforms: Sequence[_transforms.DataTransformFn] = (),
-        output_transforms: Sequence[_transforms.DataTransformFn] = (),
-    ):
-        self._input_transform = _transforms.compose(transforms)
-        self._output_transform = _transforms.compose(output_transforms)
-
-        # Store reference to tokenizer transform for guidance prompt processing
-        # instead of relying on a brittle hardcoded index
-        self._tokenize_transform = None
-        for t in self._input_transform.transforms:
-            if type(t).__name__ in ("TokenizePrompt", "TokenizePromptWithGuidance"):
-                self._tokenize_transform = t
-                break
-        if self._tokenize_transform is None:
+        transforms: Sequence[Callable[[dict[str, Any]], dict[str, Any]]] = (),
+        output_transforms: Sequence[Callable[[dict[str, Any]], dict[str, Any]]] = (),
+    ) -> None:
+        transform_tuple = tuple(transforms)
+        tok_idx = next(
+            (
+                idx
+                for idx, t in enumerate(transform_tuple)
+                if type(t).__name__ in _TOKENIZER_TRANSFORM_NAMES
+            ),
+            None,
+        )
+        if tok_idx is None:
             raise ValueError(
                 "Cannot find TokenizePrompt or TokenizePromptWithGuidance "
                 "in input transforms"
             )
 
-    def input_transform(self, obs: dict, transpose=True):
+        self._input_transform = compose(transform_tuple)
+        self._output_transform = compose(tuple(output_transforms))
+        # Split around the tokenizer so guidance prompts see the same unpadded
+        # normalized state as the main prompt (before PadStatesAndActions).
+        self._pre_tokenize_transform = compose(transform_tuple[:tok_idx])
+        self._tokenize_transform = transform_tuple[tok_idx]
+        self._post_tokenize_transform = compose(transform_tuple[tok_idx + 1 :])
+
+    def input_transform(self, obs: dict, transpose: bool = True) -> dict:
+        if (
+            self._pre_tokenize_transform is None
+            or self._tokenize_transform is None
+            or self._post_tokenize_transform is None
+        ):
+            raise RuntimeError(
+                "setup_wrappers(...) must be called before input_transform."
+            )
         inputs = tree_map(lambda x: x, obs)
         first_process = "prompt" in inputs.keys()
         if first_process:
@@ -278,33 +264,37 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             inputs.pop("negative_guidance_prompt")
         else:
             inputs = {key: inputs[key] for key in inputs.keys() if "/" in key}
-        inputs = tree_map(
-            lambda x: np.asarray(x.detach().cpu()) if torch.is_tensor(x) else x, inputs
-        )
+        inputs = tree_map(_to_numpy, inputs)
         batch_size = next(v.shape[0] for v in inputs.values() if hasattr(v, "shape"))
+        is_guidance_tokenizer = (
+            type(self._tokenize_transform).__name__ == "TokenizePromptWithGuidance"
+        )
         transformed_samples = []
         for i in range(batch_size):
             sample = tree_map(lambda x: x[i], inputs)
             if transpose:
                 sample = tree_map(
-                    lambda x: x.transpose(1, 2, 0) if len(x.shape) == 3 else x,
+                    lambda x: (
+                        x.transpose(1, 2, 0)
+                        if isinstance(x, np.ndarray) and x.ndim == 3
+                        else x
+                    ),
                     sample,
                 )
-            if first_process:
-                sample["prompt"] = obs["prompt"][i]
-                positive_guidance_prompt = obs["positive_guidance_prompt"][i]
+            sample["prompt"] = obs["prompt"][i] if first_process else "xxxx"
+            pre_sample = self._pre_tokenize_transform(sample)
+            if first_process and not is_guidance_tokenizer:
+                guidance_base = (
+                    {"state": pre_sample["state"]} if "state" in pre_sample else {}
+                )
                 positive_guidance_dict = self._tokenize_transform(
-                    {"prompt": positive_guidance_prompt}
+                    {**guidance_base, "prompt": obs["positive_guidance_prompt"][i]}
                 )
-                negative_guidance_prompt = obs["negative_guidance_prompt"][i]
                 negative_guidance_dict = self._tokenize_transform(
-                    {"prompt": negative_guidance_prompt}
+                    {**guidance_base, "prompt": obs["negative_guidance_prompt"][i]}
                 )
-            else:
-                sample["prompt"] = "xxxx"
-            transformed_sample = self._input_transform(sample)
-            if first_process:
-                transformed_sample.update(
+                tokenized = self._tokenize_transform(pre_sample)
+                tokenized.update(
                     {
                         "tokenized_positive_guidance_prompt": positive_guidance_dict[
                             "tokenized_prompt"
@@ -320,7 +310,9 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                         ],
                     }
                 )
-            transformed_samples.append(transformed_sample)
+            else:
+                tokenized = self._tokenize_transform(pre_sample)
+            transformed_samples.append(self._post_tokenize_transform(tokenized))
         inputs = tree_map(
             lambda *torch_arr: torch.from_numpy(np.asarray(torch_arr).copy()),
             *transformed_samples,
@@ -342,106 +334,51 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             ]
         return inputs
 
-    def output_transform(self, outputs):
-        batch_size = outputs["actions"].shape[0]
-        transformed_samples = []
-        for i in range(batch_size):
-            sample = tree_map(lambda x: np.asarray(x[i].detach().cpu()), outputs)
-            sample = self._output_transform(sample)
-            transformed_samples.append(sample)
-        outputs = tree_map(
-            lambda *torch_arr: torch.from_numpy(np.asarray(torch_arr).copy()),
-            *transformed_samples,
+    def output_transform(self, outputs: dict) -> dict:
+        if self._output_transform is None:
+            raise RuntimeError(
+                "setup_wrappers(...) must be called before output_transform."
+            )
+        return apply_output_transform(
+            self._output_transform,
+            outputs,
+            action_chunk=self.config.action_chunk,
         )
-        outputs["actions"] = outputs["actions"][:, : self.config.action_chunk]
-        return outputs
 
     def default_forward(self, **kwargs):
         """Default forward — delegates to forward()."""
         return self.forward(**kwargs)
 
-    def _compute_flow_losses(
-        self,
-        images,
-        img_masks,
-        state,
-        actions,
-        lang_tokens,
-        lang_masks,
-        device,
-        time=None,
-        noise=None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute flow loss and detached per-sample loss for a language route."""
-        images = [img.to(device) for img in images]
-        img_masks = [img_mask.to(device) for img_mask in img_masks]
-        state = state.to(device)
-        actions = actions.to(device, dtype=torch.float32)
+    @staticmethod
+    def _move_observation_to_device(
+        observation: Observation, device: torch.device
+    ) -> Observation:
+        def _move(x):
+            return x.to(device) if isinstance(x, torch.Tensor) else x
 
-        if time is None:
-            time = self.sample_time(actions.shape[0], device)
-        if noise is None:
-            noise = self.sample_noise(actions.shape, device)
-        noise = noise.to(device)
-
-        time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
-        u_t = noise - actions
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks
+        return Observation(
+            images={k: _move(v) for k, v in observation.images.items()},
+            image_masks={k: _move(v) for k, v in observation.image_masks.items()},
+            state=_move(observation.state),
+            tokenized_prompt=_move(observation.tokenized_prompt),
+            tokenized_prompt_mask=_move(observation.tokenized_prompt_mask),
+            tokenized_positive_guidance_prompt=_move(
+                observation.tokenized_positive_guidance_prompt
+            ),
+            tokenized_positive_guidance_prompt_mask=_move(
+                observation.tokenized_positive_guidance_prompt_mask
+            ),
+            tokenized_negative_guidance_prompt=_move(
+                observation.tokenized_negative_guidance_prompt
+            ),
+            tokenized_negative_guidance_prompt_mask=_move(
+                observation.tokenized_negative_guidance_prompt_mask
+            ),
+            token_ar_mask=_move(observation.token_ar_mask),
+            token_loss_mask=_move(observation.token_loss_mask),
+            pcd_xyz=_move(observation.pcd_xyz),
+            history_time_offsets=_move(observation.history_time_offsets),
         )
-
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = (
-            self.embed_suffix(state, x_t, time)
-        )
-        if (
-            self.paligemma_with_expert.paligemma.language_model.layers[
-                0
-            ].self_attn.q_proj.weight.dtype
-            == torch.bfloat16
-        ):
-            suffix_embs = suffix_embs.to(dtype=torch.bfloat16)
-            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
-
-        pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
-        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
-
-        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
-        position_ids = torch.cumsum(pad_masks, dim=1) - 1
-        att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
-
-        def forward_func(
-            prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
-        ):
-            (_, suffix_out), _ = self.paligemma_with_expert.forward(
-                attention_mask=att_2d_masks_4d,
-                position_ids=position_ids,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs, suffix_embs],
-                use_cache=False,
-                adarms_cond=[None, adarms_cond],
-            )
-            return suffix_out
-
-        suffix_out = self._apply_checkpoint(
-            forward_func,
-            prefix_embs,
-            suffix_embs,
-            att_2d_masks_4d,
-            position_ids,
-            adarms_cond,
-        )
-        suffix_out = suffix_out[:, -self.config.action_horizon :]
-        suffix_out = suffix_out.to(dtype=torch.float32)
-
-        def action_out_proj_func(suffix_out):
-            return self.action_out_proj(suffix_out)
-
-        v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
-        per_element_loss = F.mse_loss(u_t, v_t, reduction="none")
-        flow_loss = per_element_loss.mean()
-        per_sample_loss = per_element_loss.detach().mean(dim=(-1, -2))
-        return flow_loss, per_sample_loss
 
     @staticmethod
     def _masked_loss_sum(per_sample_loss: torch.Tensor, mask: torch.Tensor) -> float:
@@ -452,10 +389,10 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
 
     def forward(
         self,
-        data: dict[str, torch.Tensor],
+        data: dict[str, Any],
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """CFGRL forward - unified for both SFT and CFGRL training.
+        """CFGRL forward — unified for both SFT and CFGRL training.
 
         Supports two data formats:
         1. SFT mode: data contains "observation" and "actions"
@@ -473,17 +410,8 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             observation = Observation.from_dict(observation)
             actions = data["raw_actions"]
 
-        (
-            images,
-            img_masks,
-            lang_tokens,
-            lang_masks,
-            positive_guidance_lang_tokens,
-            positive_guidance_lang_masks,
-            negative_guidance_lang_tokens,
-            negative_guidance_lang_masks,
-            state,
-        ) = self._preprocess_observation(observation, train=True)
+        observation = self._move_observation_to_device(observation, device)
+        actions = actions.to(device=device, dtype=torch.float32)
 
         if "advantage" in data:
             advantage = data["advantage"].to(device)
@@ -500,6 +428,7 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             advantage,
             positive_only_conditional=self.config.positive_only_conditional,
             unconditional_prob=self.config.unconditional_prob,
+            random_values=kwargs.get("random_values"),
         )
         positive_mask = routing["positive_mask"]
         negative_mask = routing["negative_mask"]
@@ -509,7 +438,26 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         negative_conditional_mask = routing["negative_conditional_mask"]
         negative_unconditional_mask = routing["negative_unconditional_mask"]
 
+        lang_tokens = observation.tokenized_prompt
+        lang_masks = observation.tokenized_prompt_mask
+        positive_guidance_lang_tokens = observation.tokenized_positive_guidance_prompt
+        positive_guidance_lang_masks = (
+            observation.tokenized_positive_guidance_prompt_mask
+        )
+        negative_guidance_lang_tokens = observation.tokenized_negative_guidance_prompt
+        negative_guidance_lang_masks = (
+            observation.tokenized_negative_guidance_prompt_mask
+        )
+
         if self.config.positive_only_conditional:
+            if (
+                positive_guidance_lang_tokens is None
+                or positive_guidance_lang_masks is None
+            ):
+                raise ValueError(
+                    "Observation must include tokenized_positive_guidance_prompt "
+                    "and tokenized_positive_guidance_prompt_mask."
+                )
             final_lang_tokens = torch.where(
                 positive_conditional_mask.unsqueeze(-1),
                 positive_guidance_lang_tokens,
@@ -521,6 +469,16 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                 lang_masks,
             )
         else:
+            if (
+                positive_guidance_lang_tokens is None
+                or positive_guidance_lang_masks is None
+                or negative_guidance_lang_tokens is None
+                or negative_guidance_lang_masks is None
+            ):
+                raise ValueError(
+                    "Observation must include positive and negative tokenized "
+                    "guidance prompts and masks."
+                )
             guidance_lang_tokens = torch.where(
                 positive_mask.unsqueeze(-1),
                 positive_guidance_lang_tokens,
@@ -542,27 +500,34 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                 lang_masks,
             )
 
-        actions = actions.to(device, dtype=torch.float32)
-        if kwargs.get("time", None) is not None:
-            time = kwargs.get("time")
-        else:
-            time = self.sample_time(actions.shape[0], device)
-
-        if kwargs.get("noise", None) is not None:
-            noise = kwargs.get("noise")
-        else:
-            noise = self.sample_noise(actions.shape, device)
-        flow_loss, per_sample_loss = self._compute_flow_losses(
-            images=images,
-            img_masks=img_masks,
-            state=state,
-            actions=actions,
-            lang_tokens=final_lang_tokens,
-            lang_masks=final_lang_masks,
-            device=device,
-            time=time,
-            noise=noise,
+        routed_obs = openpi_model.Observation(
+            images=observation.images,
+            image_masks=observation.image_masks,
+            state=observation.state,
+            tokenized_prompt=final_lang_tokens,
+            tokenized_prompt_mask=final_lang_masks,
+            token_ar_mask=observation.token_ar_mask,
+            token_loss_mask=observation.token_loss_mask,
+            pcd_xyz=observation.pcd_xyz,
+            history_time_offsets=observation.history_time_offsets,
         )
+
+        time = kwargs.get("time")
+        if time is not None:
+            time = time.to(device=device, dtype=torch.float32)
+        noise = kwargs.get("noise")
+        if noise is not None:
+            noise = noise.to(device=device, dtype=torch.float32)
+
+        per_element_loss = self.compute_loss(
+            routed_obs,
+            actions,
+            train=True,
+            noise=noise,
+            time=time,
+        )
+        flow_loss = per_element_loss.mean()
+        per_sample_loss = per_element_loss.detach().mean(dim=(-1, -2))
 
         conditional_count = conditional_mask.sum().item()
         unconditional_count = (~conditional_mask).sum().item()
@@ -600,7 +565,7 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
 
         return flow_loss, metrics
 
-    def obs_processor(self, env_obs):
+    def obs_processor(self, env_obs: dict[str, Any]) -> dict[str, Any]:
         processed_obs = {
             "observation/image": env_obs["main_images"],
             "prompt": env_obs["task_descriptions"],
@@ -627,8 +592,8 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             processed_obs["observation/wrist_image"] = env_obs["wrist_images"]
         return processed_obs
 
-    def precision_processor(self, processed_obs):
-        device = next(self.parameters()).device
+    def precision_processor(self, processed_obs: dict[str, Any]) -> dict[str, Any]:
+        device = self.device
         for key, value in processed_obs.items():
             if isinstance(value, list):
                 processed_obs[key] = [
@@ -648,18 +613,17 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
 
     def predict_action_batch(
         self,
-        env_obs,
+        env_obs: dict[str, Any],
         mode: Literal["train", "eval"] = "train",
-        compute_values=True,
-        return_obs=True,
+        compute_values: bool = True,
+        return_obs: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
+        del mode, compute_values, return_obs
         to_process_obs = self.obs_processor(env_obs)
         processed_obs = self.input_transform(to_process_obs, transpose=False)
         processed_obs = self.precision_processor(processed_obs)
         observation = Observation.from_dict(processed_obs)
-        outputs = self.sample_actions(
-            observation,
-        )
+        outputs = self.sample_actions(observation)
         actions = self.output_transform(
             {"actions": outputs["actions"], "state": observation.state}
         )["actions"].numpy()
@@ -684,20 +648,18 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         forward_inputs.pop("prompt", None)
         forward_inputs.pop("positive_guidance_prompt", None)
         forward_inputs.pop("negative_guidance_prompt", None)
-        result = {
-            "forward_inputs": forward_inputs,
-        }
-        return actions, result
+        return actions, {"forward_inputs": forward_inputs}
 
     @torch.no_grad()
     def sample_actions(
         self,
-        observation: _model.Observation,
-        noise=None,
-    ) -> dict:
-        """
-        v = (1 - w) * v_uncond + w * v_cond (when guidance_type != "no_guide")
-        v = v_uncond (when guidance_type == "no_guide")
+        observation: Observation,
+        noise: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Sample actions with Classifier-Free Guidance.
+
+        Uses ``v = (1 - w) * v_uncond + w * v_cond`` when
+        ``guidance_type != "no_guide"``, and ``v = v_uncond`` otherwise.
         """
         guidance_type = self.config.guidance_type
         if self.config.positive_only_conditional and guidance_type == "negative":
@@ -705,205 +667,98 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                 "guidance_type='negative' is incompatible with "
                 "positive_only_conditional training."
             )
+
         bsize = observation.state.shape[0]
         device = observation.state.device
         num_steps = self.config.num_steps
         if noise is None:
-            actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
-            noise = self.sample_noise(actions_shape, device)
+            noise = torch.randn(
+                bsize,
+                self.action_horizon,
+                self.action_dim,
+                device=device,
+                dtype=torch.float32,
+            )
+        else:
+            noise = noise.to(device=device, dtype=torch.float32)
 
-        (
-            images,
-            img_masks,
-            lang_tokens,
-            lang_masks,
-            positive_guidance_lang_tokens,
-            positive_guidance_lang_masks,
-            negative_guidance_lang_tokens,
-            negative_guidance_lang_masks,
-            state,
-        ) = self._preprocess_observation(observation, train=False)
-
-        prefix_embs_uncond, prefix_pad_masks_uncond, prefix_att_masks_uncond = (
-            self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-        )
-        prefix_att_2d_masks_uncond = make_att_2d_masks(
-            prefix_pad_masks_uncond, prefix_att_masks_uncond
-        )
-        prefix_position_ids_uncond = torch.cumsum(prefix_pad_masks_uncond, dim=1) - 1
-        prefix_att_2d_masks_4d_uncond = self._prepare_attention_masks_4d(
-            prefix_att_2d_masks_uncond
-        )
-
-        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"
-
-        _, past_key_values_uncond = self.paligemma_with_expert.forward(
-            attention_mask=prefix_att_2d_masks_4d_uncond,
-            position_ids=prefix_position_ids_uncond,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs_uncond, None],
-            use_cache=True,
-        )
+        base_obs = openpi_model.preprocess_observation(observation, train=False)
+        _, prefix_mask_uncond, kv_cache_uncond = self.build_prefix_cache(base_obs)
 
         if guidance_type != "no_guide":
             if guidance_type == "positive":
-                guidance_lang_tokens = positive_guidance_lang_tokens
-                guidance_lang_masks = positive_guidance_lang_masks
+                guidance_lang_tokens = observation.tokenized_positive_guidance_prompt
+                guidance_lang_masks = (
+                    observation.tokenized_positive_guidance_prompt_mask
+                )
             elif guidance_type == "negative":
-                guidance_lang_tokens = negative_guidance_lang_tokens
-                guidance_lang_masks = negative_guidance_lang_masks
+                guidance_lang_tokens = observation.tokenized_negative_guidance_prompt
+                guidance_lang_masks = (
+                    observation.tokenized_negative_guidance_prompt_mask
+                )
             else:
                 raise ValueError(f"Unknown guidance_type: {guidance_type}")
 
-            prefix_embs_cond, prefix_pad_masks_cond, prefix_att_masks_cond = (
-                self.embed_prefix(
-                    images, img_masks, guidance_lang_tokens, guidance_lang_masks
+            if guidance_lang_tokens is None or guidance_lang_masks is None:
+                raise ValueError(
+                    f"Observation is missing tokenized {guidance_type} guidance "
+                    "prompt and mask."
                 )
-            )
 
-            prefix_att_2d_masks_cond = make_att_2d_masks(
-                prefix_pad_masks_cond, prefix_att_masks_cond
+            cond_obs = openpi_model.Observation(
+                images=base_obs.images,
+                image_masks=base_obs.image_masks,
+                state=base_obs.state,
+                tokenized_prompt=guidance_lang_tokens.to(device),
+                tokenized_prompt_mask=guidance_lang_masks.to(device),
+                token_ar_mask=base_obs.token_ar_mask,
+                token_loss_mask=base_obs.token_loss_mask,
+                pcd_xyz=base_obs.pcd_xyz,
+                history_time_offsets=base_obs.history_time_offsets,
             )
-            prefix_position_ids_cond = torch.cumsum(prefix_pad_masks_cond, dim=1) - 1
-            prefix_att_2d_masks_4d_cond = self._prepare_attention_masks_4d(
-                prefix_att_2d_masks_cond
-            )
-
-            _, past_key_values_cond = self.paligemma_with_expert.forward(
-                attention_mask=prefix_att_2d_masks_4d_cond,
-                position_ids=prefix_position_ids_cond,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs_cond, None],
-                use_cache=True,
-            )
+            _, prefix_mask_cond, kv_cache_cond = self.build_prefix_cache(cond_obs)
         else:
-            prefix_pad_masks_cond = None
-            past_key_values_cond = None
+            cond_obs = None
+            prefix_mask_cond = None
+            kv_cache_cond = None
 
         dt = -1.0 / num_steps
-        dt = torch.tensor(dt, dtype=torch.float32, device=device)
-
         x_t = noise
-        time = torch.tensor(1.0, dtype=torch.float32, device=device)
+        time: float | torch.Tensor = 1.0
+        if self.config.pytorch_numerics:
+            time = torch.tensor(time, dtype=torch.float32, device=device)
+            dt = torch.tensor(dt, dtype=torch.float32, device=device)
+
         while time >= -dt / 2:
-            expanded_time = time.expand(bsize)
-            v_t_uncond = self.denoise_step(
-                state,
-                prefix_pad_masks_uncond,
-                past_key_values_uncond,
+            expanded_time = (
+                time.expand(bsize)
+                if self.config.pytorch_numerics
+                else torch.full((bsize,), time, dtype=torch.float32, device=device)
+            )
+            suffix_out_uncond = self.run_suffix(
+                base_obs,
                 x_t,
                 expanded_time,
+                kv_cache_uncond,
+                prefix_mask_uncond,
             )
+            v_t_uncond = self.velocity_from_suffix(suffix_out_uncond)
 
             if guidance_type == "no_guide":
                 v_t = v_t_uncond
             else:
-                v_t_cond = self.denoise_step(
-                    state,
-                    prefix_pad_masks_cond,
-                    past_key_values_cond,
+                suffix_out_cond = self.run_suffix(
+                    cond_obs,
                     x_t,
                     expanded_time,
+                    kv_cache_cond,
+                    prefix_mask_cond,
                 )
-                v_t = (
-                    1 - self.config.cfgrl_guidance_scale
-                ) * v_t_uncond + self.config.cfgrl_guidance_scale * v_t_cond
+                v_t_cond = self.velocity_from_suffix(suffix_out_cond)
+                scale = self.config.cfgrl_guidance_scale
+                v_t = (1.0 - scale) * v_t_uncond + scale * v_t_cond
 
-            # New tensor assignment avoids autograd in-place mutation errors
             x_t = x_t + dt * v_t
-            time += dt
+            time = time + dt
 
         return {"actions": x_t}
-
-    def get_suffix_out(
-        self,
-        state,
-        prefix_pad_masks,
-        past_key_values,
-        x_t,
-        timestep,
-    ):
-        """Apply one denoising step of the noise `x_t` at a given timestep."""
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = (
-            self.embed_suffix(state, x_t, timestep)
-        )
-
-        suffix_len = suffix_pad_masks.shape[1]
-        batch_size = prefix_pad_masks.shape[0]
-        prefix_len = prefix_pad_masks.shape[1]
-
-        prefix_pad_2d_masks = prefix_pad_masks[:, None, :].expand(
-            batch_size, suffix_len, prefix_len
-        )
-
-        suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
-
-        full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
-
-        prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
-        position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
-
-        full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
-        self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = (
-            "eager"  # noqa: SLF001
-        )
-
-        outputs_embeds, _ = self.paligemma_with_expert.forward(
-            attention_mask=full_att_2d_masks_4d,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=[None, suffix_embs],
-            use_cache=False,
-            adarms_cond=[None, adarms_cond],
-        )
-
-        suffix_out = outputs_embeds[1]
-        suffix_out = suffix_out[:, -self.config.action_horizon :]
-        suffix_out = suffix_out.to(dtype=torch.float32)
-        return suffix_out
-
-    def preprocess_for_train(self, data):
-        return data
-
-    def freeze_vlm(self):
-        if self.config.train_expert_only:
-            self.paligemma_with_expert.paligemma.eval()
-            for params in self.paligemma_with_expert.paligemma.parameters():
-                params.requires_grad = False
-
-    def _preprocess_observation(self, observation, *, train=True):
-        """Helper method to preprocess observation."""
-        part_observation = _preprocessing.preprocess_observation_pytorch(
-            observation, train=train
-        )
-        setattr(
-            part_observation,
-            "tokenized_positive_guidance_prompt",
-            observation.tokenized_positive_guidance_prompt,
-        )
-        setattr(
-            part_observation,
-            "tokenized_positive_guidance_prompt_mask",
-            observation.tokenized_positive_guidance_prompt_mask,
-        )
-        setattr(
-            part_observation,
-            "tokenized_negative_guidance_prompt",
-            observation.tokenized_negative_guidance_prompt,
-        )
-        setattr(
-            part_observation,
-            "tokenized_negative_guidance_prompt_mask",
-            observation.tokenized_negative_guidance_prompt_mask,
-        )
-        return (
-            list(part_observation.images.values()),
-            list(part_observation.image_masks.values()),
-            part_observation.tokenized_prompt,
-            part_observation.tokenized_prompt_mask,
-            part_observation.tokenized_positive_guidance_prompt,
-            part_observation.tokenized_positive_guidance_prompt_mask,
-            part_observation.tokenized_negative_guidance_prompt,
-            part_observation.tokenized_negative_guidance_prompt_mask,
-            part_observation.state,
-        )
