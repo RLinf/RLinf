@@ -201,6 +201,7 @@ def test_libero_import_limits_fallbacks(monkeypatch, variant, packages):
 
 @pytest.fixture(scope="module")
 def libero_reset_env(tmp_path_factory):
+    pytest.importorskip("gym")
     # Only replace the external simulator and asset package. Physical modules
     # let spawned workers import the same fake; RLinf's vector path stays real.
     root = tmp_path_factory.mktemp("libero_vendor")
@@ -375,6 +376,7 @@ def test_art_cluster_features_measure_full_eef_and_object_rotations():
 
 
 def test_art_cluster_observations_carry_policy_owned_inputs():
+    pytest.importorskip("gym")
     from rlinf.envs.sim.libero.art_state import ART_PHASES
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 

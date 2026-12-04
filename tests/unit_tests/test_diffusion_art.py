@@ -1068,6 +1068,8 @@ def test_openpi_art_anchor_depends_on_state_and_leaves_sampling_unchanged(
 @pytest.mark.parametrize("model_type", ["sd3", "wan_t2v", "wan_ti2v"])
 @pytest.mark.parametrize("cfg_enabled", [False, True])
 def test_diffusion_art_forward_preserves_nft_velocity(model_type, cfg_enabled):
+    pytest.importorskip("diffusers")
+    pytest.importorskip("peft")
     from rlinf.models.diffusion.sd3.stable_diffusion3 import (
         StableDiffusion3,
         StableDiffusion3Config,
