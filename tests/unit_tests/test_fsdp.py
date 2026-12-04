@@ -724,12 +724,39 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
                 }
             )
         )
+    # Invalid global mixed_precision options fail with schema ValueError even when
+    # amp_autocast is enabled, and FSDP1 ignores output_dtype when disable=True.
+    with pytest.raises(ValueError, match="Unsupported"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp",
+                        "mixed_precision": {"output_dtype": "fp32"},
+                        "amp_autocast": {"enabled": True, "precision": "bf16"},
+                    }
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="bad_dtype"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp2",
+                        "mixed_precision": {"output_dtype": "bad_dtype"},
+                        "amp_autocast": {"enabled": True, "precision": "bf16"},
+                    }
+                }
+            )
+        )
     # Disabled FSDP configs bypass global mixed_precision policy construction.
     for disabled_cfg in (
         {
             "strategy": "fsdp",
             "disable": True,
             "mixed_precision": {"output_dtype": "fp32"},
+            "amp_autocast": {"enabled": True, "precision": "bf16"},
         },
         {
             "strategy": "fsdp2",

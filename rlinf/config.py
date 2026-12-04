@@ -665,14 +665,14 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             param_dtype is None
             and reduce_dtype is None
             and (is_fsdp2 or buffer_dtype is None)
-            and output_dtype is None
+            and (not is_fsdp2 or output_dtype is None)
         )
 
         all_fp32 = (
             param_dtype == "fp32"
             and reduce_dtype == "fp32"
             and (is_fsdp2 or buffer_dtype == "fp32")
-            and output_dtype in (None, "fp32")
+            and (not is_fsdp2 or output_dtype in (None, "fp32"))
         )
 
         use_fsdp_mixed_precision = not (all_none or all_fp32)
@@ -788,13 +788,13 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         mixed_precision_config.buffer_dtype = mixed_precision_config.get(
             "buffer_dtype", None
         )
-        cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
         if not cfg.fsdp_config.get("disable", False):
             strategy = str(cfg.fsdp_config.strategy).strip().lower()
             if strategy == "fsdp2":
                 build_global_fsdp2_mixed_precision(mixed_precision_config)
             elif strategy == "fsdp":
                 build_mixed_precision(mixed_precision_config)
+        cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:

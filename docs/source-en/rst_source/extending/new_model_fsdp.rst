@@ -295,7 +295,7 @@ Each worker imports ``RLINF_EXT_MODULE`` and calls ``register()``. To use your o
 Per-Wrapper Mixed Precision
 ---------------------------
 
-Both ``strategy: fsdp`` (FSDP1) and ``strategy: fsdp2`` (FSDP2) use ``mixed_precision`` as the global default policy. Define wrapper groups in ``wrappers``, precision policies in ``mixed_precision_policies``, and bind them in ``mixed_precision_rules`` to override the default for selected modules.
+Both FSDP1 and FSDP2 use ``mixed_precision`` as the global default policy. Define wrapper groups in ``wrappers``, precision policies in ``mixed_precision_policies``, and bind them in ``mixed_precision_rules`` to override the default for selected modules.
 
 .. tab-set::
 
@@ -410,13 +410,13 @@ FSDP1 and FSDP2 differ in policy fields and parameter constraints:
      - Requires ``param_dtype`` and ``reduce_dtype``; optional ``output_dtype``.
    * - Original parameter dtypes
      - Every parameter in a wrapper must share the same original dtype.
-     - Uniform original dtype across trainable parameters; on PyTorch >= 2.8, mixed-dtype frozen parameters and all-frozen mixed-dtype units are also allowed.
+     - Every parameter in a wrapper must share one original dtype on PyTorch < 2.8; on PyTorch >= 2.8, only trainable parameters must match, so mixed-dtype frozen parameters and all-frozen mixed-dtype wrappers are allowed.
    * - Mixed ``requires_grad``
      - Requires ``use_orig_params: true``.
      - Supported natively.
    * - Root input casting
      - Set global ``cast_root_forward_inputs: false`` to keep FP32 model inputs uncast (for example, Pi05 actions and timesteps).
-     - Set global ``cast_forward_inputs: false`` on the root policy instead; ``cast_root_forward_inputs`` is rejected.
+     - Set global ``cast_forward_inputs: false`` instead; ``cast_root_forward_inputs`` is rejected.
    * - Buffers
      - ``buffer_dtype`` sets floating-point compute precision. Full and sharded checkpoints restore original buffer dtypes, whereas ``LOCAL_STATE_DICT`` and ``summon_full_params()`` do not.
      - No ``buffer_dtype`` option in ``MixedPrecisionPolicy``; rejected in named policies and ignored if inherited from a shared global template.

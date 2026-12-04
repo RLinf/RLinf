@@ -295,7 +295,7 @@ SD3 的输入为 ``forward_inputs={"prompts": prompts}``，其中 ``prompts`` �
 按 Wrapper 配置混合精度
 -----------------------
 
-``strategy: fsdp``\ （FSDP1）与 ``strategy: fsdp2``\ （FSDP2）均以 ``mixed_precision`` 作为全局默认混合精度配置。在 ``wrappers`` 中划定模块范围，在 ``mixed_precision_policies`` 中定义命名策略，再通过 ``mixed_precision_rules`` 绑定两者，即可覆盖对应模块的默认精度。
+FSDP1 与 FSDP2 都以 ``mixed_precision`` 作为全局默认混合精度配置。在 ``wrappers`` 中划定模块范围，在 ``mixed_precision_policies`` 中定义命名策略，再通过 ``mixed_precision_rules`` 绑定两者，即可覆盖对应模块的默认精度。
 
 .. tab-set::
 
@@ -410,7 +410,7 @@ FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
      - 必填 ``param_dtype`` 和 ``reduce_dtype``，可选 ``output_dtype``。
    * - 原始参数 dtype
      - 同一 wrapper 内的全部参数必须具有相同的原始 dtype。
-     - 可训练参数的原始 dtype 必须一致；在 PyTorch >= 2.8 下，允许混入不同 dtype 的冻结参数，也允许全冻结的混合 dtype 单元。
+     - PyTorch < 2.8 下同一 wrapper 内所有参数的原始 dtype 必须一致；PyTorch >= 2.8 下仅要求可训练参数一致，允许混入不同 dtype 的冻结参数，也允许全冻结的混合 dtype wrapper。
    * - 混合 ``requires_grad``
      - 需开启 ``use_orig_params: true``。
      - 原生支持，无需额外配置。
@@ -427,7 +427,7 @@ FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
 保留低精度梯度（FSDP1）
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-在 FSDP1 下，全局与命名策略的 ``keep_low_precision_grads`` 默认均为 ``false``，梯度会转回参数原始 dtype 再交给优化器。开启 ``true`` 后可以节省梯度显存：分片策略与 CPU 参数 offload 会按计算 dtype（\ ``param_dtype``，未设时为原始 dtype）保留梯度，未启用 CPU offload 的 ``no_shard`` 则保留实际归约 dtype。
+在 FSDP1 下，全局与命名策略的 ``keep_low_precision_grads`` 默认均为 ``false``，梯度会转回参数原始 dtype 再交给优化器。设为 ``true`` 后可以减少梯度存储占用：分片策略与 CPU 参数 offload 会按计算 dtype（\ ``param_dtype``，未设时为原始 dtype）保留梯度，未启用 CPU offload 的 ``no_shard`` 则保留实际归约 dtype。
 
 在 ``no_shard`` 模式下配合 ``FP32MasterAdamW``，即可用低精度梯度更新 FP32 参数。为整个 actor 启用该优化器的配置如下：
 
