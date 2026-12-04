@@ -698,7 +698,11 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             "sharding_strategy", "full_shard"
         )
         model_type = OmegaConf.select(cfg, "model.model_type", default=None)
-        if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
+        is_openpi_pi0 = model_type is not None and str(model_type) in (
+            SupportedModel.OPENPI.value,
+            SupportedModel.CFG_MODEL.value,
+        )
+        if is_openpi_pi0:
             sharding = (
                 str(cfg.fsdp_config.sharding_strategy).strip().lower().replace("-", "_")
             )
@@ -706,7 +710,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 cfg.fsdp_config.strategy == "fsdp"
                 and sharding in ("shard_grad_op", "full_shard")
             ), (
-                "openpi sharded training requires actor.fsdp_config.strategy='fsdp' "
+                f"{model_type} sharded training requires actor.fsdp_config.strategy='fsdp' "
                 "and sharding_strategy in ['shard_grad_op', 'full_shard']; "
                 f"got strategy={cfg.fsdp_config.strategy!r}, "
                 f"sharding_strategy={cfg.fsdp_config.sharding_strategy!r}."
@@ -722,11 +726,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             "backward_prefetch", None
         )
         cfg.fsdp_config.use_orig_params = cfg.fsdp_config.get("use_orig_params", False)
-        if (
-            model_type is not None
-            and str(model_type) == SupportedModel.OPENPI.value
-            and not cfg.fsdp_config.use_orig_params
-        ):
+        if is_openpi_pi0 and not cfg.fsdp_config.use_orig_params:
             # Dual-expert Gemma packs frozen VLM (expert-0) and trainable
             # action expert (expert-1) in the same Block. FSDP FlatParameter
             # then mixes requires_grad and rejects wrap unless
@@ -734,9 +734,10 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             # False, so inherited CI/example YAMLs would otherwise fail at
             # FSDP wrap time.
             logging.info(
-                "openpi requires actor.fsdp_config.use_orig_params=True "
+                "%s requires actor.fsdp_config.use_orig_params=True "
                 "because dual-expert Gemma Block mixes frozen and trainable "
-                "parameters. Overriding use_orig_params=False to True."
+                "parameters. Overriding use_orig_params=False to True.",
+                model_type,
             )
             cfg.fsdp_config.use_orig_params = True
         cfg.fsdp_config.use_liger_kernel = cfg.fsdp_config.get(
@@ -777,7 +778,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
-        if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
+        if is_openpi_pi0:
             low_precision = any(
                 torch_dtype_from_precision(mixed_precision_config[field])
                 not in (None, torch.float32)

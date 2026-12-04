@@ -11,90 +11,153 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
 
-import torch
-from omegaconf import DictConfig
+from __future__ import annotations
+
+import dataclasses
+import pathlib
+from typing import Any
+
+from omegaconf import DictConfig, OmegaConf
+
+from rlinf.config import torch_dtype_from_precision
+from rlinf.models.embodiment.openpi import (
+    _apply_openpi_param_dtypes,
+    _pi0_dtype_name,
+    _resolve_data_kwargs,
+)
+from rlinf.models.embodiment.openpi.checkpoint import (
+    FULL_WEIGHTS_CANDIDATES,
+    load_base_safetensors,
+    load_full_weights,
+    resolve_full_weights,
+    resolve_model_safetensors,
+)
+from rlinf.models.embodiment.openpi.modules.utils import (
+    inductor_available,
+    set_torch_compile,
+)
+from rlinf.utils.logging import get_logger
+
+logger = get_logger()
 
 
-def get_model(cfg: DictConfig, torch_dtype=None):
-    import glob
-
-    import openpi.shared.download as download
-    import openpi.transforms as transforms
-    import safetensors
-    from openpi.training import checkpoints as _checkpoints
-
+def get_model(cfg: DictConfig, torch_dtype: Any = None):
+    """Build an OpenPI PyTorch CFG model from ``actor.model`` config."""
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        apply_openpi_model_overrides,
+        build_openpi_transforms,
+        extract_openpi_model_overrides,
+    )
     from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
         OpenPi0Config,
         OpenPi0ForCFGActionPrediction,
     )
 
-    config_name = getattr(cfg.openpi, "config_name", None)
-    actor_train_config = get_openpi_config(config_name)
-    actor_model_config = actor_train_config.model
-    actor_model_config = OpenPi0Config(**actor_model_config.__dict__)
-    override_config_kwargs = cfg.openpi
-    if override_config_kwargs is not None:
-        for key, val in override_config_kwargs.items():
-            actor_model_config.__dict__[key] = val
-    checkpoint_dir = download.maybe_download(str(cfg.model_path))
-
-    full_weights_path = os.path.join(
-        checkpoint_dir, "model_state_dict", "full_weights.pt"
-    )
-    actor_full_weights_path = os.path.join(
-        checkpoint_dir, "actor", "model_state_dict", "full_weights.pt"
+    model_cfg = cfg.openpi
+    set_torch_compile(
+        bool(OmegaConf.select(model_cfg, "torch_compile", default=True))
+        and inductor_available()
     )
 
-    model: OpenPi0ForCFGActionPrediction = OpenPi0ForCFGActionPrediction(
-        actor_model_config
+    config_name = str(OmegaConf.select(model_cfg, "config_name", default="") or "")
+    if not config_name:
+        raise ValueError("actor.model.openpi.config_name is required for cfg_model.")
+
+    data_kwargs = _resolve_data_kwargs(cfg)
+    actor_train_config = get_openpi_config(
+        config_name,
+        model_path=str(cfg.model_path),
+        data_kwargs=data_kwargs,
     )
+    model_overrides = extract_openpi_model_overrides(model_cfg)
+    upstream_model_config = apply_openpi_model_overrides(
+        actor_train_config.model, model_overrides
+    )
+
+    target_dtype = (
+        torch_dtype
+        if torch_dtype is not None
+        else torch_dtype_from_precision(cfg.precision)
+    )
+    embed_precision = OmegaConf.select(model_cfg, "embed_dtype", default=None)
+    embed_dtype = (
+        target_dtype
+        if embed_precision is None
+        else torch_dtype_from_precision(embed_precision)
+    )
+
+    valid_fields = {f.name for f in dataclasses.fields(OpenPi0Config)}
+    config_kwargs = {
+        key: val
+        for key, val in vars(upstream_model_config).items()
+        if key in valid_fields
+    }
+    config_kwargs["dtype"] = _pi0_dtype_name(embed_dtype)
+    config_kwargs["pytorch_numerics"] = bool(
+        OmegaConf.select(model_cfg, "pytorch_numerics", default=False)
+    )
+
+    override_dict = (
+        OmegaConf.to_container(model_cfg, resolve=True)
+        if isinstance(model_cfg, DictConfig)
+        else dict(model_cfg)
+    )
+    managed_keys = {"dtype", "max_token_len", "discrete_state_input"}
+    for key, val in override_dict.items():
+        if val is None or key in managed_keys:
+            continue
+        if key in valid_fields:
+            config_kwargs[key] = val
+        elif key == "model_action_dim" and override_dict.get("action_dim") is None:
+            config_kwargs["action_dim"] = int(val)
+
+    actor_model_config = OpenPi0Config(**config_kwargs)
+
+    model_path = pathlib.Path(cfg.model_path).expanduser()
+    safetensors_path = resolve_model_safetensors(model_path)
+    full_weights_path = resolve_full_weights(model_path)
+    if safetensors_path is None and full_weights_path is None:
+        raise FileNotFoundError(
+            "openpi_cfg checkpoint not found. Expected either "
+            f"{model_path}/model.safetensors, "
+            f"{model_path}/model.safetensors.index.json, or one of "
+            f"{[str(model_path / rel) for rel in FULL_WEIGHTS_CANDIDATES]}."
+        )
+    if full_weights_path is not None and safetensors_path is not None:
+        logger.warning(
+            "openpi_cfg: both %s and %s exist; loading full_weights (RLinf "
+            "resume) and ignoring the safetensors checkpoint.",
+            full_weights_path,
+            safetensors_path,
+        )
+
+    model = OpenPi0ForCFGActionPrediction(actor_model_config)
+    if full_weights_path is not None:
+        load_full_weights(model, full_weights_path, expect_rlt=False)
+    elif safetensors_path is not None:
+        load_base_safetensors(model, safetensors_path)
+
     if actor_model_config.train_expert_only:
-        model.freeze_vlm()
+        frozen = model.freeze_vlm()
+        logger.info(
+            "openpi_cfg: train_expert_only=True; froze %d parameter tensors "
+            "(SigLIP + gemma expert-0) after weight load",
+            frozen,
+        )
 
-    if os.path.exists(full_weights_path):
-        model_state_dict = torch.load(full_weights_path, map_location="cpu")
-        model.load_state_dict(model_state_dict, strict=False)
-    elif os.path.exists(actor_full_weights_path):
-        model_state_dict = torch.load(actor_full_weights_path, map_location="cpu")
-        model.load_state_dict(model_state_dict, strict=False)
-    else:
-        weight_paths = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
-        if not weight_paths:
-            weight_paths = [os.path.join(checkpoint_dir, "model.safetensors")]
-        for weight_path in weight_paths:
-            safetensors.torch.load_model(model, weight_path, strict=False)
+    _apply_openpi_param_dtypes(model, target_dtype)
 
-    model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
-    data_config = actor_train_config.data.create(
-        actor_train_config.assets_dirs, actor_model_config
+    input_transforms, output_transforms = build_openpi_transforms(
+        str(model_path),
+        config_name,
+        data_kwargs=data_kwargs,
+        model_overrides=model_overrides,
     )
-    if data_config.asset_id is None:
-        raise ValueError("Asset id is required to load norm stats.")
-    norm_stats = _checkpoints.load_norm_stats(checkpoint_dir, data_config.asset_id)
-
-    repack_transforms = transforms.Group()
-    default_prompt = None
     model.setup_wrappers(
-        transforms=[
-            *repack_transforms.inputs,
-            transforms.InjectDefaultPrompt(default_prompt),
-            *data_config.data_transforms.inputs,
-            transforms.Normalize(
-                norm_stats, use_quantiles=data_config.use_quantile_norm
-            ),
-            *data_config.model_transforms.inputs,
-        ],
-        output_transforms=[
-            *data_config.model_transforms.outputs,
-            transforms.Unnormalize(
-                norm_stats, use_quantiles=data_config.use_quantile_norm
-            ),
-            *data_config.data_transforms.outputs,
-            *repack_transforms.outputs,
-        ],
+        transforms=input_transforms,
+        output_transforms=output_transforms,
     )
 
     return model

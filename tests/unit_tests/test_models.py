@@ -8314,3 +8314,508 @@ def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
         obs, train=True, image_keys=("base_0_rgb",), image_resolution=(16, 16)
     )
     assert captured.get("interpolation") == TF.InterpolationMode.BILINEAR
+
+
+def _build_tiny_openpi_cfg_model(monkeypatch, **cfg_overrides):
+    from rlinf.models.embodiment.openpi.modules import gemma, siglip, utils
+    from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
+        OpenPi0Config,
+        OpenPi0ForCFGActionPrediction,
+    )
+
+    monkeypatch.setattr(gemma, "PALIGEMMA_VOCAB_SIZE", 32)
+    monkeypatch.setattr(utils, "_torch_compile_enabled", False)
+    monkeypatch.setattr(
+        siglip,
+        "_decode_variant",
+        lambda variant: {
+            "width": 32,
+            "depth": 1,
+            "num_heads": 4,
+            "mlp_dim": 64,
+            "patch_size": (14, 14),
+        },
+    )
+    defaults = {
+        "dtype": "float32",
+        "pi05": True,
+        "paligemma_variant": "dummy",
+        "action_expert_variant": "dummy",
+        "action_dim": 8,
+        "action_horizon": 4,
+        "action_chunk": 3,
+        "action_env_dim": 7,
+        "max_token_len": 4,
+        "num_steps": 2,
+    }
+    defaults.update(cfg_overrides)
+    cfg = OpenPi0Config(**defaults)
+    return OpenPi0ForCFGActionPrediction(cfg), cfg
+
+
+def test_openpi_cfg_config_validation_and_observation_pytree():
+    from torch.utils._pytree import tree_map
+
+    from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
+        Observation,
+        OpenPi0Config,
+    )
+    from rlinf.utils.pytree import register_pytree_dataclasses
+
+    cfg = OpenPi0Config(pi05=True)
+    assert cfg.max_token_len == 200
+    assert cfg.discrete_state_input is True
+
+    with pytest.raises(ValueError, match="guidance_type"):
+        OpenPi0Config(guidance_type="invalid")
+    with pytest.raises(ValueError, match="unconditional_prob"):
+        OpenPi0Config(unconditional_prob=1.5)
+    with pytest.raises(ValueError, match="num_steps"):
+        OpenPi0Config(num_steps=0)
+
+    raw_image = torch.full((2, 16, 16, 3), 255, dtype=torch.uint8)
+    raw_dict = {
+        "image": {"base_0_rgb": raw_image},
+        "image_mask": {"base_0_rgb": torch.ones(2, dtype=torch.bool)},
+        "state": torch.zeros(2, 8),
+        "tokenized_prompt": torch.ones(2, 4, dtype=torch.long),
+        "tokenized_prompt_mask": torch.ones(2, 4, dtype=torch.bool),
+        "tokenized_positive_guidance_prompt": torch.full((2, 4), 2, dtype=torch.long),
+        "tokenized_positive_guidance_prompt_mask": torch.ones(2, 4, dtype=torch.bool),
+        "tokenized_negative_guidance_prompt": torch.full((2, 4), 3, dtype=torch.long),
+        "tokenized_negative_guidance_prompt_mask": torch.ones(2, 4, dtype=torch.bool),
+    }
+    obs = Observation.from_dict(raw_dict)
+    assert raw_dict["image"]["base_0_rgb"].dtype == torch.uint8
+    assert obs.images["base_0_rgb"].dtype == torch.float32
+    torch.testing.assert_close(
+        obs.images["base_0_rgb"], torch.ones(2, 16, 16, 3, dtype=torch.float32)
+    )
+
+    register_pytree_dataclasses(obs)
+    mapped = tree_map(lambda x: x.clone() if torch.is_tensor(x) else x, obs)
+    assert isinstance(mapped, Observation)
+    assert torch.equal(
+        mapped.tokenized_positive_guidance_prompt,
+        obs.tokenized_positive_guidance_prompt,
+    )
+
+    bad_dict = dict(raw_dict)
+    bad_dict.pop("tokenized_positive_guidance_prompt_mask")
+    with pytest.raises(ValueError, match="tokenized_positive_guidance_prompt"):
+        Observation.from_dict(bad_dict)
+
+
+def test_openpi_cfg_routing_masks():
+    from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
+        compute_cfg_routing_masks,
+    )
+
+    adv = torch.tensor([True, True, False, False])
+    rand = torch.tensor([0.05, 0.5, 0.05, 0.5])
+
+    pos_only = compute_cfg_routing_masks(
+        adv, positive_only_conditional=True, unconditional_prob=0.2, random_values=rand
+    )
+    assert pos_only["positive_conditional_mask"].tolist() == [False, True, False, False]
+    assert pos_only["negative_conditional_mask"].tolist() == [
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert pos_only["conditional_mask"].tolist() == [False, True, False, False]
+
+    both = compute_cfg_routing_masks(
+        adv, positive_only_conditional=False, unconditional_prob=0.2, random_values=rand
+    )
+    assert both["positive_conditional_mask"].tolist() == [False, True, False, False]
+    assert both["negative_conditional_mask"].tolist() == [False, False, False, True]
+    assert both["conditional_mask"].tolist() == [False, True, False, True]
+
+
+def test_openpi_cfg_forward_freeze_and_sample_actions(monkeypatch):
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+    from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import Observation
+
+    model, cfg = _build_tiny_openpi_cfg_model(
+        monkeypatch,
+        train_expert_only=True,
+        positive_only_conditional=True,
+        unconditional_prob=0.2,
+        guidance_type="positive",
+        cfgrl_guidance_scale=2.0,
+    )
+    frozen_count = model.freeze_vlm()
+    assert frozen_count > 0
+    assert all(not p.requires_grad for p in model.img.parameters())
+    assert all(p.requires_grad for p in model.action_out_proj.parameters())
+
+    obs = Observation(
+        images={k: torch.zeros(2, 224, 224, 3) for k in IMAGE_KEYS},
+        image_masks={k: torch.ones(2, dtype=torch.bool) for k in IMAGE_KEYS},
+        state=torch.zeros(2, cfg.action_dim),
+        tokenized_prompt=torch.full((2, cfg.max_token_len), 1, dtype=torch.long),
+        tokenized_prompt_mask=torch.ones(2, cfg.max_token_len, dtype=torch.bool),
+        tokenized_positive_guidance_prompt=torch.full(
+            (2, cfg.max_token_len), 5, dtype=torch.long
+        ),
+        tokenized_positive_guidance_prompt_mask=torch.ones(
+            2, cfg.max_token_len, dtype=torch.bool
+        ),
+        tokenized_negative_guidance_prompt=torch.full(
+            (2, cfg.max_token_len), 9, dtype=torch.long
+        ),
+        tokenized_negative_guidance_prompt_mask=torch.ones(
+            2, cfg.max_token_len, dtype=torch.bool
+        ),
+    )
+    actions = torch.randn(2, cfg.action_horizon, cfg.action_dim)
+    advantage = torch.tensor([True, False])
+
+    model.train()
+    loss, metrics = model(
+        data={"observation": obs, "actions": actions, "advantage": advantage},
+        time=torch.tensor([0.5, 0.5]),
+        noise=torch.zeros_like(actions),
+        random_values=torch.tensor([0.9, 0.9]),
+    )
+    assert loss.ndim == 0 and torch.isfinite(loss)
+    assert metrics["positive_conditional_count"] == 1
+    assert metrics["negative_unconditional_count"] == 1
+    assert metrics["conditional_count"] == 1
+    assert metrics["unconditional_count"] == 1
+    loss.backward()
+    assert model.action_out_proj.weight.grad is not None
+    assert all(p.grad is None for p in model.img.parameters())
+
+    # Pi0.5 zero-initializes adaRMS gates; set a non-zero gate bias so the
+    # action expert attends to the prefix KV cache during inference.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "ada_modulation.bias" in name:
+                param.fill_(1.0)
+
+    model.eval()
+    noise = torch.randn(2, cfg.action_horizon, cfg.action_dim)
+
+    model.config.guidance_type = "no_guide"
+    out_no_guide = model.sample_actions(obs, noise=noise)["actions"]
+    assert out_no_guide.shape == (2, cfg.action_horizon, cfg.action_dim)
+
+    model.config.guidance_type = "positive"
+    model.config.cfgrl_guidance_scale = 0.0
+    out_zero_scale = model.sample_actions(obs, noise=noise)["actions"]
+    torch.testing.assert_close(out_zero_scale, out_no_guide)
+
+    model.config.cfgrl_guidance_scale = 1.0
+    out_cond = model.sample_actions(obs, noise=noise)["actions"]
+    assert not torch.allclose(out_cond, out_no_guide)
+
+    model.config.cfgrl_guidance_scale = 2.0
+    out_guided = model.sample_actions(obs, noise=noise)["actions"]
+    assert not torch.allclose(out_guided, out_no_guide)
+    assert not torch.allclose(out_guided, out_cond)
+
+    model.config.guidance_type = "negative"
+    with pytest.raises(ValueError, match="incompatible with positive_only_conditional"):
+        model.sample_actions(obs, noise=noise)
+
+    # Also verify pi0 (pi05=False) with both positive & negative conditional branches
+    pi0_model, pi0_cfg = _build_tiny_openpi_cfg_model(
+        monkeypatch,
+        pi05=False,
+        positive_only_conditional=False,
+        unconditional_prob=0.2,
+        guidance_type="negative",
+        cfgrl_guidance_scale=1.5,
+    )
+    pi0_model.train()
+    pi0_loss, pi0_metrics = pi0_model(
+        data={"observation": obs, "actions": actions, "advantage": advantage},
+        time=torch.tensor([0.5, 0.5]),
+        noise=torch.zeros_like(actions),
+        random_values=torch.tensor([0.9, 0.9]),
+    )
+    assert pi0_loss.ndim == 0 and torch.isfinite(pi0_loss)
+    assert pi0_metrics["positive_conditional_count"] == 1
+    assert pi0_metrics["negative_conditional_count"] == 1
+    pi0_model.eval()
+    neg_out = pi0_model.sample_actions(obs, noise=noise)["actions"]
+    assert neg_out.shape == (2, pi0_cfg.action_horizon, pi0_cfg.action_dim)
+
+
+def test_openpi_cfg_input_transform_preserves_unpadded_state_and_replay_forward(
+    monkeypatch,
+):
+    from rlinf.data.datasets.recap.cfg_model import TokenizePromptWithGuidance
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+
+    model, cfg = _build_tiny_openpi_cfg_model(
+        monkeypatch,
+        guidance_type="positive",
+        cfgrl_guidance_scale=1.5,
+    )
+    seen_state_dims = []
+
+    class TokenizePrompt:
+        def __call__(self, sample):
+            prompt = sample.pop("prompt")
+            seen_state_dims.append((prompt, sample["state"].shape[-1]))
+            fill = 2 if "positive" in prompt else (3 if "negative" in prompt else 1)
+            return {
+                **sample,
+                "tokenized_prompt": np.full(cfg.max_token_len, fill, dtype=np.int64),
+                "tokenized_prompt_mask": np.ones(cfg.max_token_len, dtype=bool),
+            }
+
+    def repack_input(sample):
+        return {
+            "image": dict.fromkeys(IMAGE_KEYS, sample["observation/image"]),
+            "image_mask": {k: np.bool_(True) for k in IMAGE_KEYS},
+            "state": np.asarray(sample["observation/state"], dtype=np.float32),
+            "prompt": sample["prompt"],
+        }
+
+    def pad_state_to_model_dim(sample):
+        state = sample["state"]
+        padded = np.zeros(cfg.action_dim, dtype=np.float32)
+        padded[: state.shape[-1]] = state
+        return {**sample, "state": padded}
+
+    def slice_output(sample):
+        return {"actions": sample["actions"][:, : cfg.action_env_dim]}
+
+    model.setup_wrappers(
+        transforms=[repack_input, TokenizePrompt(), pad_state_to_model_dim],
+        output_transforms=[slice_output],
+    )
+    env_obs = {
+        "main_images": torch.zeros(2, 224, 224, 3, dtype=torch.uint8),
+        "wrist_images": None,
+        "states": torch.zeros(2, 7, dtype=torch.float32),
+        "task_descriptions": ["pick up cup", "open drawer"],
+    }
+    actions, result = model.predict_action_batch(env_obs, mode="eval")
+    assert isinstance(actions, np.ndarray)
+    assert actions.shape == (2, cfg.action_chunk, cfg.action_env_dim)
+    # Main prompt and guidance prompts must all observe the unpadded 7-dim state
+    # before pad_state_to_model_dim pads it to 8.
+    assert seen_state_dims
+    assert all(dim == 7 for _, dim in seen_state_dims)
+
+    # CFGRL replay mode (is_sft_mode=False): feed forward_inputs back into forward()
+    replay_batch = {
+        **result["forward_inputs"],
+        "dones": torch.zeros(2, dtype=torch.bool),
+        "advantages": torch.tensor([True, False]),
+    }
+    model.train()
+    replay_loss, replay_metrics = model(
+        data=replay_batch,
+        time=torch.tensor([0.5, 0.5]),
+        noise=torch.zeros(2, cfg.action_horizon, cfg.action_dim),
+        random_values=torch.tensor([0.9, 0.9]),
+    )
+    assert replay_loss.ndim == 0 and torch.isfinite(replay_loss)
+    assert replay_metrics["positive_conditional_count"] == 1
+
+    # TokenizePromptWithGuidance must run once without double-appending guidance text
+    seen_prompts = []
+
+    class _FakeTokenizer:
+        def tokenize(self, prompt, state=None):
+            seen_prompts.append((prompt, None if state is None else state.shape[-1]))
+            fill = 2 if "positive" in prompt else (3 if "negative" in prompt else 1)
+            return (
+                np.full(cfg.max_token_len, fill, dtype=np.int64),
+                np.ones(cfg.max_token_len, dtype=bool),
+            )
+
+    model.setup_wrappers(
+        transforms=[
+            repack_input,
+            TokenizePromptWithGuidance(
+                tokenizer=_FakeTokenizer(), discrete_state_input=True
+            ),
+            pad_state_to_model_dim,
+        ],
+        output_transforms=[slice_output],
+    )
+    processed = model.input_transform(model.obs_processor(env_obs), transpose=False)
+    assert processed["state"].shape == (2, cfg.action_dim)
+    assert all(dim == 7 for _, dim in seen_prompts)
+    assert all(prompt.count("Advantage:") <= 1 for prompt, _ in seen_prompts)
+
+
+def test_openpi_cfg_factory_and_fsdp_validation(monkeypatch, tmp_path):
+    import safetensors.torch
+
+    from rlinf.config import validate_fsdp_cfg
+    from rlinf.models import get_model as registry_get_model
+    from rlinf.models.embodiment import openpi_cfg as openpi_cfg_pkg
+    from rlinf.models.embodiment.openpi.transforms import pipeline as openpi_pipeline
+    from rlinf.utils.ckpt_convertor.openpi.openpi_to_openpi_pytorch import (
+        new_to_old_state_dict,
+    )
+
+    source, _ = _build_tiny_openpi_cfg_model(
+        monkeypatch,
+        pi05=True,
+        action_dim=32,
+        action_horizon=10,
+        max_token_len=200,
+        discrete_state_input=False,
+        num_steps=2,
+        action_chunk=5,
+        action_env_dim=7,
+    )
+
+    class TokenizePrompt:
+        def __call__(self, sample):
+            return {
+                **sample,
+                "tokenized_prompt": np.ones(4, dtype=np.int64),
+                "tokenized_prompt_mask": np.ones(4, dtype=bool),
+            }
+
+    monkeypatch.setattr(
+        openpi_pipeline,
+        "build_openpi_transforms",
+        lambda *args, **kwargs: ([TokenizePrompt()], []),
+    )
+
+    # Full weights load + selective bf16/fp32 + train_expert_only freeze
+    torch.save(source.state_dict(), tmp_path / "full_weights.pt")
+    cfg = OmegaConf.create(
+        {
+            "model_type": "cfg_model",
+            "model_path": str(tmp_path),
+            "precision": None,
+            "is_lora": False,
+            "load_to_device": False,
+            "num_action_chunks": 5,
+            "action_dim": 7,
+            "num_steps": 2,
+            "openpi": {
+                "config_name": "pi05_libero",
+                "paligemma_variant": "dummy",
+                "action_expert_variant": "dummy",
+                "torch_compile": False,
+                "action_chunk": 5,
+                "action_env_dim": 7,
+                "num_steps": 2,
+                "train_expert_only": True,
+                "cfgrl_guidance_scale": 1.5,
+                "unconditional_prob": 0.1,
+                "guidance_type": "positive",
+                "positive_only_conditional": True,
+            },
+        }
+    )
+
+    # Stub dataconfig so this unit test runs on CPU CI without upstream openpi.
+    train_cfg_stub = SimpleNamespace(
+        model=SimpleNamespace(
+            pi05=True,
+            action_horizon=10,
+            action_dim=32,
+            max_token_len=200,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b",
+            action_expert_variant="gemma_300m",
+        )
+    )
+    dataconfig_stub = ModuleType("rlinf.models.embodiment.openpi.dataconfig")
+    dataconfig_stub.get_openpi_config = lambda *args, **kwargs: train_cfg_stub
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.openpi.dataconfig", dataconfig_stub
+    )
+
+    loaded = openpi_cfg_pkg.get_model(cfg)
+    assert loaded.config.pi05 is True
+    assert loaded.config.action_horizon == 10
+    assert loaded.config.cfgrl_guidance_scale == 1.5
+    assert all(not p.requires_grad for p in loaded.img.parameters())
+    assert all(p.requires_grad for p in loaded.action_out_proj.parameters())
+    assert loaded.img.stem.weight.dtype == torch.float32
+    assert loaded.llm.layers[0].attn.q_proj[0].weight.dtype == torch.bfloat16
+    assert loaded.action_out_proj.weight.dtype == torch.float32
+    torch.testing.assert_close(
+        loaded.action_out_proj.weight, source.action_out_proj.weight
+    )
+
+    # Legacy paligemma_with_expert.* safetensors conversion on load
+    (tmp_path / "full_weights.pt").unlink()
+    legacy_sd = new_to_old_state_dict(source.state_dict())
+    safetensors.torch.save_file(
+        {k: v.contiguous() for k, v in legacy_sd.items()},
+        str(tmp_path / "model.safetensors"),
+    )
+    loaded_legacy = openpi_cfg_pkg.get_model(cfg)
+    torch.testing.assert_close(
+        loaded_legacy.action_out_proj.weight, source.action_out_proj.weight
+    )
+
+    # Explicit rejection of PEFT LoRA on cfg_model
+    lora_cfg = OmegaConf.create({**OmegaConf.to_container(cfg), "is_lora": True})
+    with pytest.raises(NotImplementedError, match="PEFT LoRA"):
+        registry_get_model(lora_cfg)
+
+    # FSDP validation guards shared with OpenPI Pi0
+    fsdp_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "cfg_model"},
+            "training_backend": "fsdp",
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "sharding_strategy": "no_shard",
+                "use_orig_params": False,
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                    "buffer_dtype": None,
+                },
+            },
+        }
+    )
+    validate_fsdp_cfg(fsdp_cfg)
+    assert fsdp_cfg.fsdp_config.use_orig_params is True
+
+    low_prec_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "cfg_model"},
+            "training_backend": "fsdp",
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "sharding_strategy": "no_shard",
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                },
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="mixed_precision_rules"):
+        validate_fsdp_cfg(low_prec_cfg)
+
+    fsdp2_sharded_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "cfg_model"},
+            "training_backend": "fsdp",
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "sharding_strategy": "full_shard",
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                    "buffer_dtype": None,
+                },
+            },
+        }
+    )
+    with pytest.raises(AssertionError, match="sharded training requires"):
+        validate_fsdp_cfg(fsdp2_sharded_cfg)

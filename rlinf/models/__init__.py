@@ -548,6 +548,11 @@ def get_model(cfg: DictConfig):
         )
 
     if model_cfg.is_lora:
+        if SupportedModel(model_type) == SupportedModel.CFG_MODEL:
+            raise NotImplementedError(
+                "PEFT LoRA (is_lora=True) is not supported for cfg_model on "
+                "RLinf's PyTorch Pi0 backbone."
+            )
         from peft import (
             LoraConfig,
             PeftModel,
@@ -591,12 +596,6 @@ def get_model(cfg: DictConfig):
                 for param in model.parameters():
                     param.requires_grad_(False)
                 model = inject_adapter_in_model(lora_config, model)
-            elif SupportedModel(model_type) == SupportedModel.CFG_MODEL:
-                module_to_lora = model.paligemma_with_expert.paligemma
-                module_to_lora = get_peft_model(module_to_lora, lora_config)
-                tag_vlm_subtree(model, False)
-                tag_vlm_subtree(module_to_lora, True)
-                model.paligemma_with_expert.paligemma = module_to_lora
             else:
                 model = get_peft_model(model, lora_config)
         else:
@@ -608,8 +607,3 @@ def get_model(cfg: DictConfig):
                 param.requires_grad = True
 
     return model
-
-
-def tag_vlm_subtree(model, is_vlm: bool):
-    for n, m in model.named_modules():
-        setattr(m, "_to_lora", is_vlm)
