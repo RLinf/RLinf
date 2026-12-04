@@ -90,7 +90,6 @@ rollout:
     precision: bf16
     num_action_chunks: 20
     action_dim: 20
-    rewrite_chunk_gripper: false
     openpi:
       task: eval
       config_name: pi05_dualarx5_tcp_rot6d

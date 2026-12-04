@@ -443,7 +443,7 @@ class RecordVideo(gym.Wrapper):
         self.record_video_in_result(result)
         return result
 
-    def flush_video(self, video_sub_dir: Optional[str] = None):
+    def flush_video(self, video_sub_dir: Optional[str] = None, *, _seed: Any = None):
         """Write buffered frames to an MP4 file.
 
         The encode happens on the background thread pool, but we wait for the
@@ -457,10 +457,9 @@ class RecordVideo(gym.Wrapper):
         if not self.render_images:
             return
 
+        seed = self.env.seed if _seed is None else _seed
         sub_dir = self._video_sub_dir if video_sub_dir is None else video_sub_dir
-        output_dir = os.path.join(
-            self.video_cfg.video_base_dir, f"seed_{self.env.seed}"
-        )
+        output_dir = os.path.join(self.video_cfg.video_base_dir, f"seed_{seed}")
         if sub_dir is not None:
             output_dir = os.path.join(output_dir, f"{sub_dir}")
 
@@ -499,18 +498,19 @@ class RecordVideo(gym.Wrapper):
         self._save_futures = [f for f in self._save_futures if not f.done()]
 
     def close(self):
-        """Flush buffered frames and close the wrapped environment."""
+        """Close the wrapped environment, flush buffered frames, and shut down the encoder."""
         if self._closed:
             return None
         self._closed = True
+        seed = self.env.seed
         try:
-            self.flush_video()
+            return super().close()
         finally:
             try:
+                self.flush_video(_seed=seed)
+            finally:
                 self._executor.shutdown(wait=True)
                 self._save_futures = []
-            finally:
-                super().close()
 
     def update_reset_state_ids(self):
         if hasattr(self.env, "update_reset_state_ids"):

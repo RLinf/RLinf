@@ -1395,7 +1395,8 @@ class EnvWorker(Worker):
         try:
             return await asyncio.shield(self._eval_future)
         finally:
-            self._eval_future = None
+            if self._eval_future is not None and self._eval_future.done():
+                self._eval_future = None
 
     def _evaluate_stoppable(self, input_channel: Channel, rollout_channel: Channel):
         try:
@@ -1554,14 +1555,17 @@ class EnvWorker(Worker):
         return finalize_fn(self.cfg, env_results, step=step)
 
     async def close_eval_envs(self) -> None:
-        if self.should_stop:
-            return
         self.should_stop = True
         self.log_info("Closing evaluation environments.")
+        first_error: BaseException | None = None
         for env in self.eval_env_list:
             request_stop = get_env_attr(env, "request_stop")
             if request_stop is not None:
-                request_stop()
+                try:
+                    request_stop()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
         try:
             if self._eval_future is not None:
                 await asyncio.wait([self._eval_future])
@@ -1569,5 +1573,11 @@ class EnvWorker(Worker):
             for env in self.eval_env_list:
                 close = getattr(env, "close", None)
                 if close is not None:
-                    close()
+                    try:
+                        close()
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+        if first_error is not None:
+            raise first_error
         self.log_info("Evaluation environments closed.")

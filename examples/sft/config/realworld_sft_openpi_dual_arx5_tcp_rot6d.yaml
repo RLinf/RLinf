@@ -14,7 +14,7 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    actor,env,rollout: all
+    actor: all
 
 runner:
   task_type: sft
@@ -32,9 +32,6 @@ runner:
 data:
   train_data_paths: /path/to/dual_arx5_dataset
   num_workers: 4
-
-algorithm:
-  adv_type: gae
 
 actor:
   group_name: "ActorGroup"
@@ -58,7 +55,6 @@ actor:
     openpi:
       embed_dtype: bf16
       task: sft
-      num_images_in_input: 3
       config_name: "pi05_dualarx5_tcp_rot6d"
       # Network prediction horizon (Pi0Config.action_horizon). Matches official
       # TrainConfig for pi05_dualarx5_tcp_rot6d. Distinct from action_chunk
@@ -94,9 +90,3 @@ actor:
       param_dtype: bf16
       reduce_dtype: fp32
       buffer_dtype: fp32
-
-reward:
-  use_reward_model: False
-
-critic:
-  use_critic_model: False

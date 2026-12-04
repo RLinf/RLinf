@@ -52,9 +52,9 @@ ARX X5
    * - 动作
      - 20 维绝对目标，顺序为 ``[left_xyz, left_rot6d, left_gripper, right_xyz, right_rot6d, right_gripper]``。
    * - 奖励
-     - 按 PICO ``X`` 以 reward ``1`` 结束并保存回合；按 PICO ``A`` 以 reward ``0`` 结束并丢弃。
+     - 按 PICO ``X`` 以 reward ``1`` 结束回合（采集时保存，评估时记为成功）；按 PICO ``A`` 以 reward ``0`` 结束回合（采集时丢弃，评估时记为失败）。
    * - 提示词
-     - ``env.eval.override_cfg.task_description`` 写入每条轨迹的元数据。
+     - ``env.eval.override_cfg.task_description``\ （采集时写入 LeRobot 元数据，评估时作为策略提示词）。
 
 硬件与安全准备
 --------------
@@ -164,7 +164,7 @@ ARX X5
              --config-name pi05_dualarx5_tcp_rot6d \
              --repo-id "$ARX5_DATASET"
 
-      **3. 将 Pi0.5 基座权重转为 FP32**
+      **3. 将 π₀.₅ 基座权重转为 FP32**
 
       下载官方 JAX ``pi05_base`` 权重，并以 ``--action-horizon 20`` 转换为 RLinf OpenPI FP32 格式（FP32 主权重对齐与 EMA 说明见 :doc:`sft_openpi`）：
 
@@ -198,15 +198,15 @@ ARX X5
 
    .. tab-item:: 4. 真机评估
 
-      更新 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中的 CAN 接口与 V4L2 相机路径。该配置默认 ``cluster.num_nodes: 1``，供直连双臂的单台 GPU 工作站直接运行（自动启动 Ray）。
+      更新 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中的 CAN 接口、V4L2 相机路径，以及标签页 1 中用到的 ``camera_rotations``。启动策略前确认 PICO 追踪正常且急停开关触手可及。该配置默认 ``cluster.num_nodes: 1``，供直连双臂的单台 GPU 工作站直接运行（自动启动 Ray）。
 
-      单机评估需要同时具备第 3 步的 ``--env arx5 --model openpi`` 环境，并将 ``ARX5_beta`` 加入 ``PYTHONPATH``。如果按第 1 步与第 3 步分两台主机部署，先按下方折叠栏启动双节点 Ray 集群，再执行评估命令。
+      单机评估需要同时具备标签页 3 的 ``--env arx5 --model openpi`` 环境，并将 ``ARX5_beta`` 加入 ``PYTHONPATH``。如果按标签页 1 与标签页 3 分两台主机部署，先按下方折叠栏启动双节点 Ray 集群，再执行评估命令。
 
-      将 ``ARX5_SFT_CHECKPOINT`` 指向待评估的步数（将 ``global_step_30000`` 替换为目标 checkpoint），保持 ``ARX5_NORM_STATS`` 与 ``ARX5_TASK_DESCRIPTION`` 与训练一致后启动评估：
+      将 ``ARX5_SFT_CHECKPOINT`` 指向目标 checkpoint（将 ``global_step_30000`` 替换为要评估的步数），保持 ``ARX5_NORM_STATS`` 与 ``ARX5_TASK_DESCRIPTION`` 与训练一致后启动评估：
 
       .. code-block:: bash
 
-         export ARX5_SFT_CHECKPOINT=./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt
+         export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
          export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
@@ -215,7 +215,9 @@ ARX X5
 
       .. dropdown:: 双节点 Ray 评估（可选）
 
-         若将 GPU 推理（rank 0）与 ARX X5 控制（rank 1）分别部署到两台主机，在评估 YAML 中将 ``cluster.num_nodes`` 改为 2，并把 ``arx5`` 节点组及硬件配置改到 rank 1。两台主机激活 ``.venv``，控制主机在启动 Ray 前将 ``ARX5_beta`` 目录加入 ``PYTHONPATH``，再在 GPU 主机启动评估：
+         若将 GPU 推理（rank 0）与 ARX X5 控制（rank 1）分别部署到两台主机，在评估 YAML 中将 ``cluster.num_nodes`` 改为 2，并将 ``arx5`` 节点组（``node_ranks: 1``）及硬件配置（``node_rank: 1``）改到 rank 1（详见 :doc:`../../guides/realworld_robot`）。
+
+         两台主机激活 ``.venv``，控制主机在启动 Ray 前将 ``ARX5_beta`` 目录加入 ``PYTHONPATH``，再在 GPU 主机启动评估：
 
          .. code-block:: bash
 
@@ -244,7 +246,7 @@ ARX X5
    * - OpenCV 报错 ``Could not open V4L2 camera``
      - 检查 ``ls -l /dev/video*`` 与 ``id -nG``，执行 ``sudo usermod -aG video "$USER"``，退出并重新登录后在新终端中启动，使 worker 继承 ``video`` 组权限。
    * - 报错找不到 ``bimanual`` 模块
-     - 在执行 ``collect_data.sh`` 前 export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
+     - 在启动采集或评估前（以及控制主机执行 ``ray start`` 前）导出 ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
    * - 录制画面倒置或侧偏
      - 在 ``collect_data_dual_arx5.yaml`` 中为对应视角设置顺时针 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）。
    * - CAN 接口打开失败或机械臂无响应

@@ -52,9 +52,9 @@ Observation and Action
    * - Action
      - 20-D absolute target in ``[left_xyz, left_rot6d, left_gripper, right_xyz, right_rot6d, right_gripper]`` order.
    * - Reward
-     - PICO ``X`` ends and saves the episode with reward ``1``; PICO ``A`` ends and discards it with reward ``0``.
+     - PICO ``X`` ends an episode with reward ``1`` (saves in collection, scores success in evaluation); PICO ``A`` ends with reward ``0`` (discards in collection, scores failure in evaluation).
    * - Prompt
-     - ``env.eval.override_cfg.task_description`` written into LeRobot episode metadata.
+     - ``env.eval.override_cfg.task_description`` (recorded in LeRobot metadata during collection and passed to the policy during evaluation).
 
 Hardware and Safety
 -------------------
@@ -164,7 +164,7 @@ Setup and Run
              --config-name pi05_dualarx5_tcp_rot6d \
              --repo-id "$ARX5_DATASET"
 
-      **3. Convert Pi0.5 base weights to FP32**
+      **3. Convert π₀.₅ base weights to FP32**
 
       Download the official JAX ``pi05_base`` weights and convert them to RLinf OpenPI FP32 format with ``--action-horizon 20`` (see :doc:`sft_openpi` for FP32 master-weight alignment and EMA details):
 
@@ -198,7 +198,7 @@ Setup and Run
 
    .. tab-item:: 4. Evaluate on Robot
 
-      Update the CAN ports and V4L2 camera paths in ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml``. The config defaults to ``cluster.num_nodes: 1`` (auto-starts Ray) for a single GPU workstation wired to both arms.
+      Update the CAN ports, V4L2 camera paths, and any ``camera_rotations`` from Tab 1 in ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml``. Keep PICO tracking active and the emergency stop within reach before starting rollout. The config defaults to ``cluster.num_nodes: 1`` (auto-starts Ray) for a single GPU workstation wired to both arms.
 
       Single-workstation runs require the ``--env arx5 --model openpi`` environment from Tab 3 with ``ARX5_beta`` on ``PYTHONPATH``. If you split robot control and GPU inference across two hosts as in Tabs 1 and 3, start the two-node Ray cluster in the dropdown below first.
 
@@ -206,7 +206,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         export ARX5_SFT_CHECKPOINT=./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt
+         export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
          export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
@@ -215,7 +215,9 @@ Setup and Run
 
       .. dropdown:: Two-node Ray evaluation (optional)
 
-         To split GPU rollout (rank 0) and ARX X5 control (rank 1) across two hosts, set ``cluster.num_nodes: 2`` and move the ``arx5`` node group and hardware config to rank 1 in the eval YAML. Activate ``.venv`` on both hosts, export the ``ARX5_beta`` directory on ``PYTHONPATH`` on the robot host, and start Ray before launching evaluation on the GPU host:
+         To split GPU rollout (rank 0) and ARX X5 control (rank 1) across two hosts, set ``cluster.num_nodes: 2`` and move the ``arx5`` node group (``node_ranks: 1``) and its hardware config (``node_rank: 1``) to rank 1 in the eval YAML (see :doc:`../../guides/realworld_robot`).
+
+         Activate ``.venv`` on both hosts, export ``ARX5_beta`` on ``PYTHONPATH`` on the robot host, and start Ray before launching evaluation on the GPU host:
 
          .. code-block:: bash
 
@@ -244,7 +246,7 @@ Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata,
    * - OpenCV reports ``Could not open V4L2 camera``
      - Check ``ls -l /dev/video*`` and ``id -nG``, run ``sudo usermod -aG video "$USER"``, log out and back in, and open a new shell so workers inherit the ``video`` group.
    * - ``ModuleNotFoundError: No module named 'bimanual'``
-     - Export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"`` before running ``collect_data.sh``.
+     - Export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"`` before launching collection or evaluation (and before ``ray start`` on the robot host).
    * - Camera view appears rotated or upside down
      - Set clockwise ``camera_rotations`` (``0`` / ``90`` / ``180`` / ``270``) for that view in ``collect_data_dual_arx5.yaml``.
    * - CAN interface fails to open or arms stay unresponsive

@@ -4108,6 +4108,8 @@ def test_env_evaluate_uses_async_channel_receive():
     env.eval_batch_size = 1
     env.eval_enable_offload = False
     env.enable_prefix = False
+    env.should_stop = False
+    env.model_cfg = SimpleNamespace(num_action_chunks=1)
     env.eval_assignment = EnvAssignment(
         name=None,
         cfg=OmegaConf.create({"auto_reset": True}),

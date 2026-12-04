@@ -125,11 +125,11 @@ class EmbodiedEvalRunner:
                 raise
         finally:
             try:
-                self.metric_logger.finish()
-            finally:
                 if cooperative:
                     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
                     try:
                         self.env.close_eval_envs().wait()
                     finally:
                         signal.signal(signal.SIGINT, previous)
+            finally:
+                self.metric_logger.finish()

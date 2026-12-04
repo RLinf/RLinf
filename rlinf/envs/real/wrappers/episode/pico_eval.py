@@ -74,6 +74,11 @@ class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
                 "pico_reward_wrapper 'eval' requires ignore_terminations: false "
                 "so the success and failure buttons end an episode."
             )
+        if cfg.get("early_stop_on_done", False):
+            raise ValueError(
+                "pico_reward_wrapper 'eval' requires early_stop_on_done: false "
+                "so auto-reset does not wait for a new start button before stopping."
+            )
         if cfg.get("total_num_envs", 1) != 1:
             raise ValueError(
                 "pico_reward_wrapper 'eval' requires total_num_envs: 1; one "

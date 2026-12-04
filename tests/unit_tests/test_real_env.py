@@ -6599,6 +6599,7 @@ def test_arx5_collection_preserves_pico_control_and_calibration_defaults(monkeyp
     [
         ("auto_reset", False),
         ("ignore_terminations", True),
+        ("early_stop_on_done", True),
         ("total_num_envs", 2),
         ("data_collection", {"enabled": True}),
     ],
@@ -6904,7 +6905,7 @@ def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkey
     wrapper2.close()
 
 
-def test_embodied_eval_runner_logs_metrics_before_close_eval_envs():
+def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
     from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
 
     events = []
@@ -6922,7 +6923,7 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs():
     runner = object.__new__(EmbodiedEvalRunner)
     runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
     runner.metric_logger = SimpleNamespace(
-        log_path="/tmp",
+        log_path=str(tmp_path),
         log=lambda step, data: events.append(("metric_log", data)),
         finish=lambda: events.append(("metric_finish", None)),
     )
@@ -6939,4 +6940,87 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs():
         runner.run()
 
     names = [name for name, _ in events]
-    assert names == ["log", "metric_log", "metric_finish", "close_eval_envs"]
+    assert names == ["log", "metric_log", "close_eval_envs", "metric_finish"]
+
+
+def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
+    import asyncio
+    import inspect
+    import logging
+    import threading
+
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    closed = []
+
+    def fail_close():
+        closed.append("stage0")
+        raise RuntimeError("stage0 close failed")
+
+    worker = object.__new__(EnvWorker)
+    worker.eval_env_list = [
+        SimpleNamespace(close=fail_close),
+        SimpleNamespace(close=lambda: closed.append("stage1")),
+    ]
+    worker.should_stop = False
+    worker._eval_future = None
+    worker._logger = logging.getLogger("eval-close-stages-test")
+    worker._stacklevel = 1
+
+    with pytest.raises(RuntimeError, match="stage0 close failed"):
+        asyncio.run(worker.close_eval_envs())
+    assert closed == ["stage0", "stage1"]
+
+    # Cancelling evaluate() must keep _eval_future until the executor thread finishes.
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_eval(*_args, **_kwargs):
+        entered.set()
+        release.wait(5)
+        return {}
+
+    async def cancel_mid_eval():
+        worker2 = object.__new__(EnvWorker)
+        worker2.eval_env_list = [SimpleNamespace(supports_cooperative_stop=True)]
+        worker2.should_stop = False
+        worker2._eval_future = None
+        worker2._evaluate_stoppable = blocked_eval
+        task = asyncio.create_task(
+            inspect.unwrap(EnvWorker.evaluate)(worker2, None, None)
+        )
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert worker2._eval_future is not None and not worker2._eval_future.done()
+        release.set()
+        await asyncio.wait([worker2._eval_future])
+
+    asyncio.run(cancel_mid_eval())
+
+
+def test_data_collector_stop_propagates_teardown_exception():
+    import asyncio
+    import threading
+
+    from examples.embodiment.collect_real_data import DataCollector
+
+    collector = object.__new__(DataCollector)
+    collector._stop_requested = threading.Event()
+    collector._resources_closed = False
+    collector.log_info = lambda *_a, **_kw: None
+    collector.env = SimpleNamespace(
+        request_stop=lambda: None,
+        close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
+    )
+    collector.replay_buffer = None
+
+    async def run_and_stop():
+        loop = asyncio.get_running_loop()
+        collector._run_future = loop.create_future()
+        collector._run_future.set_exception(RuntimeError("park failed"))
+        await collector.stop()
+
+    with pytest.raises(RuntimeError, match="park failed"):
+        asyncio.run(run_and_stop())
