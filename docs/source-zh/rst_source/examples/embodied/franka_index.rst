@@ -92,7 +92,7 @@ Franka（单臂）
       :link: dexhand_collection
       :link-type: doc
 
-      采集多视角奖励帧、离线检查与裁剪数据、训练奖励模型并采集睿研灵巧手示教。
+      采集多视角奖励帧、离线检查数据、训练奖励模型并采集睿研灵巧手示教。
 
 .. toctree::
    :hidden:

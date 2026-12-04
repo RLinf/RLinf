@@ -124,7 +124,7 @@ Franka 奖励模型
                --output-dir logs/xxx/processed_reward_data \
                --fail-success-ratio 3
 
-      - **方式三：SpaceMouse 多视角标注（灵巧手）**：按住 SpaceMouse 右键标注同步多视角帧（``label_source: spacemouse_right``、``camera_keys: [wrist_1, global]``）。脚本会保留原始回合并按完整回合切分训练与验证集，离线检查与裁剪工具见 :doc:`dexhand_collection`：
+      - **方式三：SpaceMouse 多视角标注（灵巧手）**：按住 SpaceMouse 右键标注同步多视角帧（``label_source: spacemouse_right``、``camera_keys: [wrist_1, global]``）。脚本会保留原始回合并按完整回合切分训练与验证集，离线检查工具见 :doc:`dexhand_collection`：
 
         .. code-block:: bash
 
@@ -186,11 +186,9 @@ Franka 奖励模型
          - ``runner.val_split``：验证集划分比例；``runner.fail_success_ratio``：训练集失败帧下采样比例。
          - ``env.eval.keyboard_reward_wrapper: single_stage``：开启 ``c`` / ``a`` 标注；``env.eval.teleop`` 指定遥操作设备；``env.eval.override_cfg.target_ee_pose`` 为任务目标位姿。
 
-         **多视角 ResNet（``camera_keys``）与分离推理**
+         **多视角 ResNet**
 
-         配置 ``actor.model.camera_keys``\ （如 ``[wrist_1, global]``）后，各视角共用 ResNet 主干并将池化特征按顺序拼接。多视角 checkpoint 内嵌相机顺序与预处理签名（``image_size``、``normalize``），加载时若配置不一致会直接拒绝。
-
-         在 rollout 或示教采集中，``reward.model.camera_keys`` 会自动透传为环境的 ``reward_camera_keys``。driver 在 GPU 节点一并启动 reward worker 与 RealWorldRewardService RPC actor，让控制节点无需安装训练依赖即可调用推理。
+         多视角奖励模型的采集、训练与部署见 :doc:`dexhand_collection`。
 
          **独立真机模式（``standalone_realworld``）行为**
 
