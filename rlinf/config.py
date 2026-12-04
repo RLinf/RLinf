@@ -1569,10 +1569,15 @@ def validate_openpi_rl_cfg(
 
     if model_cfg.openpi.get("task", "sft") != "rl":
         return
+    # Merge plain containers: validate_cfg enables struct mode, under which
+    # rollout-only keys would raise ConfigKeyError instead of being compared.
     rollout_cfg = (
         None
         if rollout_override is None
-        else OmegaConf.merge(model_cfg, rollout_override)
+        else OmegaConf.merge(
+            OmegaConf.to_container(model_cfg, resolve=False),
+            OmegaConf.to_container(rollout_override, resolve=False),
+        )
     )
     for cfg in (model_cfg, rollout_cfg):
         if cfg is not None and (

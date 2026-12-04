@@ -1556,6 +1556,27 @@ def test_openpi_rl_stochastic_options_resolve_identically_for_actor_and_rollout(
     assert actor.frozen_vision_mode == "follow_model"
 
 
+def test_openpi_rl_validation_compares_rollout_only_keys_under_struct_mode():
+    from rlinf.config import validate_openpi_rl_cfg
+
+    actor_cfg = OmegaConf.create(
+        {
+            "num_steps": 10,
+            "openpi": {"task": "rl", "noise_method": "flow_sde", "noise_level": 0.3},
+        }
+    )
+    OmegaConf.set_struct(actor_cfg, True)
+
+    unrelated = OmegaConf.create({"eval_batch_size": 8})
+    OmegaConf.set_struct(unrelated, True)
+    validate_openpi_rl_cfg(actor_cfg, unrelated)
+
+    mismatch = OmegaConf.create({"openpi": {"stochastic_step_range": [0, 4]}})
+    OmegaConf.set_struct(mismatch, True)
+    with pytest.raises(ValueError, match="openpi.stochastic_step_range"):
+        validate_openpi_rl_cfg(actor_cfg, mismatch)
+
+
 @pytest.fixture
 def siglip_with_history():
     torch.manual_seed(0)
