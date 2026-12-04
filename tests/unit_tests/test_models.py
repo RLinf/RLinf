@@ -1352,6 +1352,25 @@ def test_openpi_rejects_non_bool_batch_invariant_ops(invalid_value):
         get_model(cfg)
 
 
+@pytest.mark.parametrize(
+    "config_name",
+    ["libero_spatial_ppo_openpi", "libero_spatial_ppo_openpi_pi05"],
+)
+def test_openpi_hydra_batch_invariant_ops_override(config_name):
+    from hydra import compose, initialize_config_dir
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        default_cfg = compose(config_name=config_name)
+        override_cfg = compose(
+            config_name=config_name,
+            overrides=["actor.model.openpi.batch_invariant_ops=true"],
+        )
+
+    assert default_cfg.actor.model.openpi.batch_invariant_ops is False
+    assert override_cfg.actor.model.openpi.batch_invariant_ops is True
+
+
 @pytest.mark.parametrize("pi05", [False, True])
 def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
     from rlinf.models.embodiment.openpi.pi0 import Pi0

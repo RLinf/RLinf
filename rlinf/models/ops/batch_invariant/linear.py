@@ -116,12 +116,13 @@ def triton_linear(
 ) -> torch.Tensor:
     """Apply a linear projection with a fixed forward reduction on NVIDIA GPUs."""
     if (
-        inputs.device.type != "cuda"
+        torch.version.cuda is None
+        or inputs.device.type != "cuda"
         or inputs.device != weight.device
         or (bias is not None and bias.device != inputs.device)
     ):
         raise ValueError(
-            "Triton linear requires inputs, weight, and bias on the same CUDA device."
+            "Triton linear requires inputs, weight, and bias on the same NVIDIA CUDA device."
         )
     if inputs.shape[-1] != weight.shape[1]:
         raise ValueError(
@@ -146,7 +147,7 @@ def triton_linear(
             "Triton linear requires matching input, weight, and bias dtypes."
         )
     if triton is None:
-        raise ImportError("Triton linear requires Triton to be installed.")
+        raise ImportError("Triton linear requires PyTorch 2.6+ and Triton.")
     return _linear(inputs, weight, bias)
 
 
