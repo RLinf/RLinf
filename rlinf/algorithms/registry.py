@@ -165,10 +165,11 @@ def register_loss_agg(
     Args:
         name: Case-insensitive aggregation name matched against
             ``algorithm.loss_agg_func``.
-        factory: If True, ``fn`` is called as
+        factory: If False (default), ``fn`` is an aggregator callable
+            ``(values, mask) -> Tensor``. If True, ``fn`` is called as
             ``fn(algorithm_cfg=..., default_norm_constant=...)`` (either argument
             may be ``None``) and must return an aggregator callable
-            ``(values, mask, *args, **kwargs) -> Tensor``.
+            ``(values, mask) -> Tensor``.
     """
 
     def decorator(fn):

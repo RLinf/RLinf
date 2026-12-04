@@ -1,7 +1,7 @@
 新增算法
 ========
 
-无需修改 RLinf 的 runner 或 worker，即可注册自定义 Advantage 函数、Policy Loss 函数或 Loss 聚合函数。注册完成后，任意现有 YAML 配置都能通过 ``algorithm.adv_type``、\ ``algorithm.loss_type`` 或 ``algorithm.loss_agg_func`` 直接选用。
+无需修改 RLinf 的 runner 或 worker，即可注册自定义 Advantage 函数、Policy Loss 函数或 Loss 聚合函数。注册完成后，可在配置中用 ``algorithm.adv_type`` 选用 Advantage、用 ``algorithm.loss_type`` 选用 Policy Loss；LLM 与 agent 配置还可用 ``algorithm.loss_agg_func`` 选用自定义聚合函数。
 
 扩展点速览
 ----------
@@ -94,7 +94,7 @@
 2. 自定义 Policy Loss 函数
 --------------------------
 
-在 ``rlinf/algorithms/losses.py``\ （或外部扩展模块）中编写带 ``@register_policy_loss(name)`` 装饰器的函数。保留 ``**kwargs``，对 ``float32`` 精度做断言以保证数值稳定，并返回 ``(loss, metrics_dict)``，其中 ``loss`` 为标量张量，``metrics_dict`` 中各项为已 ``detach()`` 的标量张量或浮点数。
+在 ``rlinf/algorithms/losses.py``\ （或外部扩展模块）中编写带 ``@register_policy_loss(name)`` 装饰器的函数。保留 ``**kwargs``，对 FP32 精度做断言以保证数值稳定，并返回 ``(loss, metrics_dict)``，其中 loss 为标量张量，每项指标必须为位于 ``loss.device`` 上的已 detach 标量张量（具身任务也接受 Python 浮点数）。
 
 .. code-block:: python
 
@@ -137,7 +137,7 @@
 调用链路说明：
 
 - ``@register_policy_loss("clipped_pg")`` 按小写名称将 Loss 函数写入 ``LOSS_REGISTRY``。
-- 给 ``@register_policy_loss`` 传入 ``requires_value_head=True`` 会在配置校验时要求开启 value head；传入 ``supports_importance_sampling_fix=True`` 表示该 Loss 在 ``policy_loss()`` 内处理重要性采样修正。
+- 给 ``@register_policy_loss`` 传入 ``requires_value_head=True`` 会在配置校验时要求开启 value head；传入 ``supports_importance_sampling_fix=True`` 表示自定义 Loss 会自行消费透传参数完成重要性采样修正。
 - ``policy_loss(loss_type="clipped_pg", task_type=..., ...)`` 会预处理具身任务输入、调用自定义 Loss 函数并整理日志指标。
 - actor worker 会传入 ``algorithm_cfg``，自定义 Loss 可直接读取专属 YAML 参数，无需继承改写 worker。
 - LLM 与 agent actor 还会透传可选的 ``ref_logprobs``、\ ``rollout_logprobs`` 以及重要性采样开关与裁剪上限（``importance_sampling_fix`` 与 ``importance_sampling_clip``），方便读取 behavior policy 或 reference policy 的 log-prob。
@@ -155,7 +155,7 @@
 序列级 Loss
 ~~~~~~~~~~~
 
-LLM 与 agent actor 在调用 ``policy_loss()`` 前都会将输入解包或整理为稠密的 ``[batch, seq_len]`` 张量。可直接调用 ``sequence_masked_sum`` 和 ``sequence_masked_mean`` 沿 token 维安全归约，即使 mask 外含非有限值或整行无有效 token 也能安全求导：
+LLM 与 agent actor 会向 ``policy_loss()`` 传入稠密的 ``[batch, seq_len]`` 张量。可直接调用 ``sequence_masked_sum`` 和 ``sequence_masked_mean`` 沿 token 维安全归约，即使 mask 外含非有限值或整行无有效 token，前向与反向梯度均保持安全：
 
 .. code-block:: python
 
@@ -198,7 +198,7 @@ LLM 与 agent actor 在调用 ``policy_loss()`` 前都会将输入解包或整�
 Loss 聚合函数
 ~~~~~~~~~~~~~
 
-内置聚合方式包括 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm``。
+LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm`` 四种内置聚合方式（具身任务和同步 SearchR1 PPO 仅支持 ``token-mean``）。
 
 ``seq-mean-token-sum-norm`` 用固定常数归一化每条序列的有效 token 之和（默认取 actor 的 response 长度，独立调用时回退为 ``values.shape[-1]``）。可用 ``algorithm.loss_agg_norm_constant`` 覆盖：
 
@@ -208,7 +208,7 @@ Loss 聚合函数
      loss_agg_func: seq-mean-token-sum-norm
      loss_agg_norm_constant: 1024
 
-用 ``@register_loss_agg(name)`` 注册自定义聚合函数。如果要在 worker 初始化时读取 ``algorithm_cfg`` 或 ``default_norm_constant``，可传入 ``factory=True``，由工厂函数返回签名为 ``(values, mask, *args, **kwargs) -> torch.Tensor`` 的聚合函数：
+用 ``@register_loss_agg(name)`` 注册签名为 ``(values, mask) -> torch.Tensor`` 的自定义聚合函数。如果要在 worker 初始化时读取 ``algorithm_cfg`` 或 ``default_norm_constant``，传入 ``factory=True`` 并返回同样签名的聚合函数：
 
 .. code-block:: python
 
@@ -228,7 +228,7 @@ Loss 聚合函数
    ):
        scale = float(algorithm_cfg.get("loss_agg_scale", 1.0)) if algorithm_cfg else 1.0
 
-       def _agg(values: torch.Tensor, mask: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+       def _agg(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
            return masked_mean(values, mask) * scale
 
        return _agg
@@ -274,8 +274,15 @@ Loss 聚合函数
 
       .. code-block:: bash
 
+         # 具身任务
          bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
+
+         # 推理 / LLM 任务（基础 YAML 中未声明的可选键需加 + 前缀）
+         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+           algorithm.loss_type=gspo_example \
+           algorithm.loss_agg_func=seq-mean-token-sum-norm \
+           +algorithm.loss_agg_norm_constant=1024
 
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree
@@ -292,5 +299,12 @@ Loss 聚合函数
       .. code-block:: bash
 
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
+         # 具身任务
          bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
+
+         # 推理 / LLM 任务（基础 YAML 中未声明的可选键需加 + 前缀）
+         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+           algorithm.loss_type=gspo_example \
+           algorithm.loss_agg_func=seq-mean-token-sum-norm \
+           +algorithm.loss_agg_norm_constant=1024

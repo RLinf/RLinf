@@ -1,7 +1,7 @@
 Add an Algorithm
 ================
 
-Register a custom advantage estimator, policy loss, or loss aggregation function without touching RLinf's runners or workers. After registration, any existing YAML config can select your component through ``algorithm.adv_type``, ``algorithm.loss_type``, or ``algorithm.loss_agg_func``.
+Register a custom advantage estimator, policy loss, or loss aggregation function without touching RLinf's runners or workers. After registration, select advantages with ``algorithm.adv_type`` and policy losses with ``algorithm.loss_type``; LLM and agent configs also select aggregators with ``algorithm.loss_agg_func``.
 
 Extension Points at a Glance
 ----------------------------
@@ -94,7 +94,7 @@ Verify locally on CPU without launching Ray:
 2. Custom Policy Loss
 ---------------------
 
-Implement a function decorated with ``@register_policy_loss(name)`` in ``rlinf/algorithms/losses.py`` (or in your extension module). Accept ``**kwargs`` and assert FP32 inputs for numerical stability. Return ``(loss, metrics_dict)``, where the loss is a scalar tensor and every metric value is a detached scalar tensor or float.
+Implement a function decorated with ``@register_policy_loss(name)`` in ``rlinf/algorithms/losses.py`` (or in your extension module). Accept ``**kwargs`` and assert FP32 inputs for numerical stability. Return ``(loss, metrics_dict)``, where the loss is a scalar tensor and every metric value is a detached scalar tensor on ``loss.device`` (embodied tasks also accept Python floats).
 
 .. code-block:: python
 
@@ -137,7 +137,7 @@ Implement a function decorated with ``@register_policy_loss(name)`` in ``rlinf/a
 How the calls fit together:
 
 - ``@register_policy_loss("clipped_pg")`` registers the loss in ``LOSS_REGISTRY`` under its lowercase name.
-- Pass ``requires_value_head=True`` to ``@register_policy_loss`` to require a value head during config validation, or ``supports_importance_sampling_fix=True`` to handle importance sampling inside ``policy_loss()``.
+- Pass ``requires_value_head=True`` to ``@register_policy_loss`` to require a value head during config validation, or ``supports_importance_sampling_fix=True`` when your custom loss applies importance-sampling correction itself from the forwarded kwargs.
 - ``policy_loss(loss_type="clipped_pg", task_type=..., ...)`` preprocesses embodied inputs, calls your function, and post-processes logged metrics.
 - Actor workers forward ``algorithm_cfg`` so custom losses can read loss-specific YAML options without subclassing a worker.
 - LLM and agent actors also forward optional ``ref_logprobs``, ``rollout_logprobs``, and importance-sampling settings (``importance_sampling_fix`` and ``importance_sampling_clip``) for custom objectives.
@@ -155,7 +155,7 @@ Select it in YAML or via a CLI override:
 Sequence-Level Losses
 ~~~~~~~~~~~~~~~~~~~~~
 
-All LLM and agent actors unpack or materialize inputs to dense ``[batch, seq_len]`` tensors before calling ``policy_loss()``. Use ``sequence_masked_sum`` and ``sequence_masked_mean`` to reduce along the token axis safely, even with non-finite masked entries or empty rows:
+LLM and agent actors pass dense ``[batch, seq_len]`` tensors to ``policy_loss()``. Use ``sequence_masked_sum`` and ``sequence_masked_mean`` to reduce along the token axis safely, including gradients, even with non-finite masked entries or empty rows:
 
 .. code-block:: python
 
@@ -198,7 +198,7 @@ All LLM and agent actors unpack or materialize inputs to dense ``[batch, seq_len
 Loss Aggregation
 ~~~~~~~~~~~~~~~~
 
-Built-in aggregators are ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-token-mean``, and ``seq-mean-token-sum-norm``.
+LLM and agent actors support built-in aggregators ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-token-mean``, and ``seq-mean-token-sum-norm`` (embodied tasks and synchronous SearchR1 PPO require ``token-mean``).
 
 ``seq-mean-token-sum-norm`` divides each sequence's masked token sum by a fixed constant (the actor's response length by default, or ``values.shape[-1]`` in standalone calls). Override it with ``algorithm.loss_agg_norm_constant``:
 
@@ -208,7 +208,7 @@ Built-in aggregators are ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-toke
      loss_agg_func: seq-mean-token-sum-norm
      loss_agg_norm_constant: 1024
 
-Register a custom aggregator with ``@register_loss_agg(name)``. To read ``algorithm_cfg`` or ``default_norm_constant`` once at worker setup, pass ``factory=True`` and return a callable with signature ``(values, mask, *args, **kwargs) -> torch.Tensor``:
+Register a custom aggregator ``(values, mask) -> torch.Tensor`` with ``@register_loss_agg(name)``. To read ``algorithm_cfg`` or ``default_norm_constant`` once at worker setup, pass ``factory=True`` and return that callable:
 
 .. code-block:: python
 
@@ -228,7 +228,7 @@ Register a custom aggregator with ``@register_loss_agg(name)``. To read ``algori
    ):
        scale = float(algorithm_cfg.get("loss_agg_scale", 1.0)) if algorithm_cfg else 1.0
 
-       def _agg(values: torch.Tensor, mask: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+       def _agg(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
            return masked_mean(values, mask) * scale
 
        return _agg
@@ -274,8 +274,15 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
 
       .. code-block:: bash
 
+         # Embodied
          bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
+
+         # Reasoning / LLM (prefix keys absent from the base YAML with +)
+         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+           algorithm.loss_type=gspo_example \
+           algorithm.loss_agg_func=seq-mean-token-sum-norm \
+           +algorithm.loss_agg_norm_constant=1024
 
    .. tab-item:: Out-of-Tree (External Repo)
       :sync: ext-out-of-tree
@@ -292,5 +299,12 @@ Choose whether to add your algorithm inside the RLinf repository or load it from
       .. code-block:: bash
 
          export RLINF_EXT_MODULE=my_pkg.rlinf_ext
+         # Embodied
          bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
+
+         # Reasoning / LLM (prefix keys absent from the base YAML with +)
+         bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
+           algorithm.loss_type=gspo_example \
+           algorithm.loss_agg_func=seq-mean-token-sum-norm \
+           +algorithm.loss_agg_norm_constant=1024

@@ -420,47 +420,43 @@ def masked_reduce(
 def sequence_masked_sum(
     values: torch.Tensor,
     mask: torch.Tensor,
-    dim: Optional[int] = -1,
+    dim: int = -1,
     keepdim: bool = False,
 ) -> torch.Tensor:
     """Sum masked values along ``dim`` safely against masked non-finite entries."""
-    axis = -1 if dim is None else dim
     mask_bool = torch.broadcast_to(mask.bool(), values.shape)
-    return torch.where(mask_bool, values, 0.0).sum(dim=axis, keepdim=keepdim)
+    return torch.where(mask_bool, values, 0.0).sum(dim=dim, keepdim=keepdim)
 
 
 def sequence_masked_mean(
     values: torch.Tensor,
     mask: torch.Tensor,
-    dim: Optional[int] = -1,
+    dim: int = -1,
     keepdim: bool = False,
 ) -> torch.Tensor:
     """Mean masked values along ``dim``, returning differentiable zero for empty rows."""
-    axis = -1 if dim is None else dim
     mask_bool = torch.broadcast_to(mask.bool(), values.shape)
-    masked_sum = torch.where(mask_bool, values, 0.0).sum(dim=axis, keepdim=keepdim)
-    denom = mask_bool.sum(dim=axis, keepdim=keepdim).clamp_min(1)
+    masked_sum = torch.where(mask_bool, values, 0.0).sum(dim=dim, keepdim=keepdim)
+    denom = mask_bool.sum(dim=dim, keepdim=keepdim).clamp_min(1)
     return masked_sum / denom
 
 
 def seq_mean_token_sum(
-    values: torch.Tensor, mask: torch.Tensor, dim: Optional[int] = -1
+    values: torch.Tensor, mask: torch.Tensor, dim: int = -1
 ) -> torch.Tensor:
     """Average token sums over sequences with at least one valid token."""
-    axis = -1 if dim is None else dim
     mask_bool = torch.broadcast_to(mask.bool(), values.shape)
-    seq_losses = sequence_masked_sum(values, mask_bool, dim=axis)
-    return masked_mean(seq_losses, mask_bool.any(dim=axis))
+    seq_losses = sequence_masked_sum(values, mask_bool, dim=dim)
+    return masked_mean(seq_losses, mask_bool.any(dim=dim))
 
 
 def seq_mean_token_mean(
-    values: torch.Tensor, mask: torch.Tensor, dim: Optional[int] = -1
+    values: torch.Tensor, mask: torch.Tensor, dim: int = -1
 ) -> torch.Tensor:
     """Average token means over sequences with at least one valid token."""
-    axis = -1 if dim is None else dim
     mask_bool = torch.broadcast_to(mask.bool(), values.shape)
-    seq_losses = sequence_masked_mean(values, mask_bool, dim=axis)
-    return masked_mean(seq_losses, mask_bool.any(dim=axis))
+    seq_losses = sequence_masked_mean(values, mask_bool, dim=dim)
+    return masked_mean(seq_losses, mask_bool.any(dim=dim))
 
 
 def validate_positive_norm_constant(
@@ -483,20 +479,19 @@ def validate_positive_norm_constant(
 def seq_mean_token_sum_norm(
     values: torch.Tensor,
     mask: torch.Tensor,
-    dim: Optional[int] = -1,
+    dim: int = -1,
     *,
     norm_constant: Optional[float] = None,
 ) -> torch.Tensor:
     """Average constant-normalized token sums over sequences with valid tokens."""
-    axis = -1 if dim is None else dim
     denom = (
-        float(max(values.shape[axis], 1))
+        float(max(values.shape[dim], 1))
         if norm_constant is None
         else validate_positive_norm_constant(norm_constant, "norm_constant")
     )
     mask_bool = torch.broadcast_to(mask.bool(), values.shape)
-    seq_losses = sequence_masked_sum(values, mask_bool, dim=axis) / denom
-    return masked_mean(seq_losses, mask_bool.any(dim=axis))
+    seq_losses = sequence_masked_sum(values, mask_bool, dim=dim) / denom
+    return masked_mean(seq_losses, mask_bool.any(dim=dim))
 
 
 def masked_mean_ratio(

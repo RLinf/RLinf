@@ -2837,9 +2837,6 @@ def test_loss_agg_registry_and_seq_mean_token_sum_norm():
     torch.testing.assert_close(
         agg_default(values, mask=mask), torch.tensor(expected_default)
     )
-    torch.testing.assert_close(
-        agg_default(values, mask, None), torch.tensor(expected_default)
-    )
 
     # Explicit config constant overrides default_norm_constant and values.shape[-1].
     agg_cfg = get_loss_agg_func(
@@ -2906,10 +2903,15 @@ def test_loss_agg_registry_and_seq_mean_token_sum_norm():
     def _build_scaled_agg(algorithm_cfg=None, default_norm_constant=None):
         scale = float(algorithm_cfg.get("agg_scale", 1.0)) if algorithm_cfg else 1.0
 
-        def _agg(v, m, *args, **kwargs):
+        def _agg(v, m):
             return masked_mean(v, m) * scale
 
         return _agg
+
+    @register_loss_agg("test_dim_default_agg")
+    def _dim_default_agg(v, m, dim=-1):
+        denom = float(max(v.shape[dim], 1))
+        return torch.where(m.bool(), v, 0.0).sum(dim=dim).mean() / denom
 
     try:
         cfg = OmegaConf.create(
@@ -2920,8 +2922,57 @@ def test_loss_agg_registry_and_seq_mean_token_sum_norm():
         torch.testing.assert_close(
             custom_agg(values.detach(), mask), masked_mean(values.detach(), mask) * 2.5
         )
+
+        # Built-in actor and decoupled PPO losses must call custom loss_agg_func
+        # with 2 positional arguments (values, mask), not a 3rd None argument.
+        from rlinf.algorithms.losses import compute_decoupled_ppo_actor_loss
+        from rlinf.algorithms.registry import policy_loss
+
+        lp = torch.tensor([[-0.5, -1.0], [-0.2, -0.8]], dtype=torch.float32)
+        old_lp = torch.tensor([[-0.4, -1.1], [-0.3, -0.7]], dtype=torch.float32)
+        adv = torch.tensor([[1.0, -0.5], [0.5, 1.5]], dtype=torch.float32)
+        lm = torch.tensor([[True, True], [True, False]])
+
+        loss_2arg, _ = policy_loss(
+            loss_type="actor",
+            task_type="reasoning",
+            logprobs=lp,
+            old_logprobs=old_lp,
+            advantages=adv,
+            loss_mask=lm,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            loss_agg_func=custom_agg,
+        )
+        assert torch.isfinite(loss_2arg)
+
+        loss_decoupled, _ = compute_decoupled_ppo_actor_loss(
+            logprobs=lp,
+            old_logprobs=old_lp,
+            advantages=adv,
+            loss_mask=lm,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            loss_agg_func=custom_agg,
+        )
+        assert torch.isfinite(loss_decoupled)
+
+        dim_agg = get_loss_agg_func("test_dim_default_agg")
+        loss_dim, _ = policy_loss(
+            loss_type="actor",
+            task_type="reasoning",
+            logprobs=lp,
+            old_logprobs=old_lp,
+            advantages=adv,
+            loss_mask=lm,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            loss_agg_func=dim_agg,
+        )
+        assert torch.isfinite(loss_dim)
     finally:
         LOSS_AGG_REGISTRY.pop("test_custom_scale_agg", None)
+        LOSS_AGG_REGISTRY.pop("test_dim_default_agg", None)
 
 
 def test_megatron_actors_forward_algorithm_cfg_and_skip_ratio_when_early_stop_disabled(

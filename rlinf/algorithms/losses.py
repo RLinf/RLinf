@@ -24,6 +24,17 @@ from rlinf.utils.metric_utils import (
 from rlinf.utils.utils import masked_mean, masked_mean_ratio, masked_reduce
 
 
+def _aggregate_loss(
+    values: torch.Tensor,
+    loss_mask: Optional[torch.Tensor],
+    loss_agg_func: Callable[..., torch.Tensor],
+    loss_mask_ratio: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if loss_mask_ratio is not None:
+        return masked_mean_ratio(values, loss_mask, loss_mask_ratio)
+    return loss_agg_func(values, loss_mask)
+
+
 def compute_decoupled_ppo_actor_loss(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
@@ -54,9 +65,6 @@ def compute_decoupled_ppo_actor_loss(
 
     if loss_mask is None:
         loss_mask = torch.ones_like(logprobs).bool()
-
-    if loss_mask_ratio is not None:
-        loss_agg_func = masked_mean_ratio
 
     if proximal_logprobs is None:
         if versions is None or current_version is None:
@@ -111,7 +119,9 @@ def compute_decoupled_ppo_actor_loss(
         else loss_mask
     )
 
-    pg_loss = loss_agg_func(pg_loss * behav_weight, behav_mask, loss_mask_ratio)
+    pg_loss = _aggregate_loss(
+        pg_loss * behav_weight, behav_mask, loss_agg_func, loss_mask_ratio
+    )
     if critic_warmup:
         pg_loss = torch.tensor(0.0, device=pg_loss.device)
 
@@ -239,9 +249,6 @@ def compute_ppo_actor_loss(
             "actor/clip_fraction": torch.tensor(0.0, device=logprobs.device),
         }
 
-    if loss_mask_ratio is not None:
-        loss_agg_func = masked_mean_ratio
-
     if loss_mask is None:
         loss_mask = torch.ones_like(logprobs).bool()
 
@@ -344,10 +351,12 @@ def compute_ppo_actor_loss(
     else:
         dual_clip_mask = torch.zeros_like(clip_mask)
 
-    metric_policy_loss_abs = loss_agg_func(
-        policy_loss.abs(), loss_mask, loss_mask_ratio
+    metric_policy_loss_abs = _aggregate_loss(
+        policy_loss.abs(), loss_mask, loss_agg_func, loss_mask_ratio
     )
-    policy_loss = loss_agg_func(policy_loss, loss_mask, loss_mask_ratio)
+    policy_loss = _aggregate_loss(
+        policy_loss, loss_mask, loss_agg_func, loss_mask_ratio
+    )
 
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
     dual_clip_mask = (dual_clip_mask * loss_mask).bool()
@@ -464,10 +473,6 @@ def compute_ppo_critic_loss(
     Returns:
         Tuple[torch.Tensor, Dict]: (critic_loss, metrics_dict)
     """
-    loss_agg_func = masked_mean
-    if loss_mask_ratio is not None:
-        loss_agg_func = masked_mean_ratio
-
     value_pred_clipped = prev_values + (values - prev_values).clamp(
         -value_clip, value_clip
     )  # [bsz, ] | [bsz, chunk-step]
@@ -479,7 +484,7 @@ def compute_ppo_critic_loss(
         returns - value_pred_clipped, huber_delta
     )  # [bsz, ] | [bsz, chunk-step]
     value_loss = torch.max(value_loss_original, value_loss_clipped)
-    value_loss = loss_agg_func(value_loss, loss_mask, loss_mask_ratio)
+    value_loss = _aggregate_loss(value_loss, loss_mask, masked_mean, loss_mask_ratio)
 
     # Measure the update *before* clipping: ``value_pred_clipped - prev_values``
     # is a clamp to +/- ``value_clip`` by construction, so comparing it against
