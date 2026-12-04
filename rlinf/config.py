@@ -3240,6 +3240,16 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             cfg.runner.per_worker_log_path = os.path.join(
                 cfg.runner.logger.log_path, "worker_logs"
             )
+        max_ckpt_to_keep = cfg.runner.get("max_ckpt_to_keep", None)
+        if max_ckpt_to_keep is not None:
+            if isinstance(max_ckpt_to_keep, bool) or not isinstance(
+                max_ckpt_to_keep, int
+            ):
+                raise ValueError(
+                    "runner.max_ckpt_to_keep must be an integer or None, "
+                    f"got {max_ckpt_to_keep!r}."
+                )
+        cfg.runner.max_ckpt_to_keep = max_ckpt_to_keep
         profiling_cfg = cfg.cluster.get("profiling", None)
         if profiling_cfg is not None and bool(profiling_cfg.get("enabled", True)):
             if not profiling_cfg.get("output_dir", None):
