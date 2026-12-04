@@ -61,7 +61,7 @@ from rlinf.hybrid_engines.fsdp.mixed_precision import (
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster, ClusterEnvVar
 from rlinf.utils.fsdp_config import (
-    _normalize_wrap_targets,
+    _resolve_base_wrap_targets,
     _resolve_module_classes_to_wrap,
 )
 from rlinf.utils.logging import get_logger
@@ -197,46 +197,12 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
     if config.get("disable", False):
         return None
     wrap_policy_config = config.get("wrap_policy", {}) or {}
-    use_custom_wrap_policy = any(
-        key in wrap_policy_config
-        for key in (
-            "transformer_layer_cls_to_wrap",
-            "module_classes_to_wrap",
-            "no_split_names",
-        )
-    )
-
-    if use_custom_wrap_policy:
-        fsdp_transformer_layer_cls_to_wrap = _normalize_wrap_targets(
-            wrap_policy_config.get("transformer_layer_cls_to_wrap")
-        )
-        module_classes_to_wrap = wrap_policy_config.get("module_classes_to_wrap")
-        no_split_names = _normalize_wrap_targets(
-            wrap_policy_config.get("no_split_names")
-        )
-
-    else:
-        if hasattr(module, "language_model"):
-            # For VLA models, get transformer classes from language_model submodule
-            default_transformer_cls_names_to_wrap = getattr(
-                module.language_model, "_no_split_modules", None
-            )
-            if hasattr(module, "visual"):
-                default_transformer_cls_names_to_wrap.extend(
-                    getattr(module.visual, "_no_split_modules", [])
-                )
-
-        else:
-            # For standard models, get transformer classes directly from module
-            default_transformer_cls_names_to_wrap = getattr(
-                module, "_no_split_modules", None
-            )
-
-        fsdp_transformer_layer_cls_to_wrap = _normalize_wrap_targets(
-            default_transformer_cls_names_to_wrap
-        )
-        module_classes_to_wrap = None
-        no_split_names = getattr(module, "_no_split_names", None)
+    (
+        use_custom_wrap_policy,
+        fsdp_transformer_layer_cls_to_wrap,
+        module_classes_to_wrap,
+        no_split_names,
+    ) = _resolve_base_wrap_targets(module, wrap_policy_config)
 
     # Build policies list
     policies = []
@@ -369,7 +335,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
     if no_split_names is not None:
         from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 
-        no_split_names = set(_normalize_wrap_targets(no_split_names))
+        no_split_names = set(no_split_names)
 
         def lambda_policy_fn(module):
             return (
@@ -456,13 +422,9 @@ def shard_fsdp2(
         "offload_policy": offload_policy,
         "reshard_after_forward": False,
     }
-    wrap_policy_config = config.get("wrap_policy", {}) or {}
-    ignored_module_classes = config.get(
-        "ignored_module_classes"
-    ) or wrap_policy_config.get("ignored_module_classes")
     if supports_ignored_params:
         root_kwargs["ignored_params"] = set(plan.ignored_params)
-    elif ignored_module_classes:
+    elif plan.has_ignored_module_classes:
         warnings.warn(
             "ignored_module_classes is configured but the current PyTorch version "
             "does not support ignored_params in FSDP2 fully_shard; the setting will "

@@ -28,8 +28,8 @@ from torch.distributed.fsdp.wrap import CustomPolicy
 
 from rlinf.hybrid_engines.fsdp import MixedPrecisionPolicy
 from rlinf.utils.fsdp_config import (
-    _normalize_wrap_targets,
     _parse_wrapper_config,
+    _resolve_base_wrap_targets,
     _resolve_module_classes_to_wrap,
     _WrapMode,
     _WrapperSpec,
@@ -51,6 +51,7 @@ class FSDP2Plan:
     units: tuple[tuple[nn.Module, MixedPrecisionPolicy], ...]
     root_mp_policy: MixedPrecisionPolicy
     ignored_params: frozenset[nn.Parameter] = frozenset()
+    has_ignored_module_classes: bool = False
 
 
 def _fsdp2_allows_mixed_frozen_dtype() -> bool:
@@ -79,11 +80,13 @@ def _check_uniform_dtype(
 ) -> bool:
     if not params:
         return True
-    checked = params
-    if allow_mixed_frozen:
-        trainable = [param for param in params if param.requires_grad]
-        if trainable:
-            checked = trainable
+    checked = (
+        [param for param in params if param.requires_grad]
+        if allow_mixed_frozen
+        else params
+    )
+    if not checked:
+        return True
     return len({param.dtype for param in checked}) == 1
 
 
@@ -423,53 +426,17 @@ def plan_fsdp2(
 
     specs = _parse_wrapper_config(config, expected_strategy="fsdp2")
     wrap_policy_config = config.get("wrap_policy", {}) or {}
-    use_custom_wrap_policy = any(
-        key in wrap_policy_config
-        for key in (
-            "transformer_layer_cls_to_wrap",
-            "module_classes_to_wrap",
-            "no_split_names",
+    (
+        use_custom_wrap_policy,
+        fsdp_transformer_layer_cls_to_wrap,
+        module_classes_to_wrap,
+        no_split_names,
+    ) = _resolve_base_wrap_targets(module, wrap_policy_config)
+    if not use_custom_wrap_policy and not specs and not no_split_names:
+        assert (
+            fsdp_transformer_layer_cls_to_wrap
+            and fsdp_transformer_layer_cls_to_wrap[0] is not None
         )
-    )
-
-    if use_custom_wrap_policy:
-        fsdp_transformer_layer_cls_to_wrap = _normalize_wrap_targets(
-            wrap_policy_config.get("transformer_layer_cls_to_wrap")
-        )
-        module_classes_to_wrap = wrap_policy_config.get("module_classes_to_wrap")
-        no_split_names = _normalize_wrap_targets(
-            wrap_policy_config.get("no_split_names")
-        )
-    else:
-        if hasattr(module, "language_model"):
-            default_transformer_cls_names_to_wrap = list(
-                _normalize_wrap_targets(
-                    getattr(module.language_model, "_no_split_modules", None)
-                )
-                or []
-            )
-            if hasattr(module, "visual"):
-                default_transformer_cls_names_to_wrap.extend(
-                    _normalize_wrap_targets(
-                        getattr(module.visual, "_no_split_modules", None)
-                    )
-                    or []
-                )
-        else:
-            default_transformer_cls_names_to_wrap = list(
-                _normalize_wrap_targets(getattr(module, "_no_split_modules", None))
-                or []
-            )
-        fsdp_transformer_layer_cls_to_wrap = default_transformer_cls_names_to_wrap
-        module_classes_to_wrap = None
-        no_split_names = _normalize_wrap_targets(
-            getattr(module, "_no_split_names", None)
-        )
-        if not specs and not no_split_names:
-            assert (
-                len(fsdp_transformer_layer_cls_to_wrap) > 0
-                and fsdp_transformer_layer_cls_to_wrap[0] is not None
-            )
 
     transformer_cls_names = set(fsdp_transformer_layer_cls_to_wrap or [])
     custom_module_classes = tuple(
@@ -487,13 +454,15 @@ def plan_fsdp2(
     ignored_module_classes = config.get(
         "ignored_module_classes"
     ) or wrap_policy_config.get("ignored_module_classes")
+    has_ignored_module_classes = bool(ignored_module_classes)
+    supports_ignored_params = _fsdp2_supports_ignored_params()
     ignored_classes = (
         tuple(_resolve_module_classes_to_wrap(module, ignored_module_classes))
-        if ignored_module_classes
+        if has_ignored_module_classes and supports_ignored_params
         else ()
     )
     ignored_params: frozenset[nn.Parameter] = frozenset()
-    if ignored_classes and _fsdp2_supports_ignored_params():
+    if ignored_classes:
         ignored_params = frozenset(
             param
             for sub in module.modules()
@@ -529,7 +498,7 @@ def plan_fsdp2(
 
     ordered_modules: list[nn.Module] = []
     seen: set[nn.Module] = {module}
-    skip_ignored_subtrees = bool(ignored_classes) and _fsdp2_supports_ignored_params()
+    skip_ignored_subtrees = bool(ignored_classes)
 
     def visit(curr: nn.Module) -> None:
         for child in curr.children():
@@ -582,4 +551,5 @@ def plan_fsdp2(
         units=units,
         root_mp_policy=root_mp_policy,
         ignored_params=ignored_params,
+        has_ignored_module_classes=has_ignored_module_classes,
     )

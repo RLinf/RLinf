@@ -65,6 +65,54 @@ def _normalize_wrap_targets(value: Any) -> list[Any] | None:
     return [value]
 
 
+def _resolve_base_wrap_targets(
+    module: nn.Module,
+    wrap_policy_config: Mapping[str, Any],
+) -> tuple[bool, list[Any] | None, Any, list[Any] | None]:
+    """Extract custom or model-default FSDP wrap targets without mutating model attributes."""
+    use_custom_wrap_policy = any(
+        key in wrap_policy_config
+        for key in (
+            "transformer_layer_cls_to_wrap",
+            "module_classes_to_wrap",
+            "no_split_names",
+        )
+    )
+    if use_custom_wrap_policy:
+        return (
+            True,
+            _normalize_wrap_targets(
+                wrap_policy_config.get("transformer_layer_cls_to_wrap")
+            ),
+            wrap_policy_config.get("module_classes_to_wrap"),
+            _normalize_wrap_targets(wrap_policy_config.get("no_split_names")),
+        )
+
+    if hasattr(module, "language_model"):
+        lm_targets = _normalize_wrap_targets(
+            getattr(module.language_model, "_no_split_modules", None)
+        )
+        visual_targets = (
+            _normalize_wrap_targets(getattr(module.visual, "_no_split_modules", None))
+            if hasattr(module, "visual")
+            else None
+        )
+        if lm_targets is None and visual_targets is None:
+            transformer_layer_cls_to_wrap = None
+        else:
+            transformer_layer_cls_to_wrap = [
+                *(lm_targets or []),
+                *(visual_targets or []),
+            ]
+    else:
+        transformer_layer_cls_to_wrap = _normalize_wrap_targets(
+            getattr(module, "_no_split_modules", None)
+        )
+
+    no_split_names = _normalize_wrap_targets(getattr(module, "_no_split_names", None))
+    return False, transformer_layer_cls_to_wrap, None, no_split_names
+
+
 def _resolve_module_classes_to_wrap(
     module: nn.Module, module_classes_to_wrap: Any
 ) -> set[type[nn.Module]]:
@@ -102,46 +150,41 @@ def _require_mapping(value: Any, name: str) -> Mapping[str, Any]:
     return value
 
 
-def build_mixed_precision(config: Mapping[str, Any]) -> MixedPrecision:
-    """Build FSDP1 precision settings using the installed PyTorch's public fields."""
+def _build_mixed_precision_policy(
+    config: Mapping[str, Any],
+    policy_cls: type[MixedPrecision] | type[MixedPrecisionPolicy],
+    dtype_fields: frozenset[str],
+    label: str,
+) -> Any:
     config = _require_mapping(config, "mixed_precision")
     supported = {
-        field.name for field in fields(MixedPrecision) if not field.name.startswith("_")
+        field.name for field in fields(policy_cls) if not field.name.startswith("_")
     }
     unknown = set(config) - supported
     if unknown:
-        raise ValueError(f"Unsupported FSDP1 MixedPrecision options: {sorted(unknown)}")
+        raise ValueError(f"Unsupported {label} options: {sorted(unknown)}")
     kwargs = dict(config)
     kwargs.setdefault("cast_forward_inputs", True)
-    for name in _FSDP1_DTYPE_FIELDS & kwargs.keys():
+    for name in dtype_fields & kwargs.keys():
         kwargs[name] = torch_dtype_from_precision(kwargs[name])
-    for name in (supported - _FSDP1_DTYPE_FIELDS) & kwargs.keys():
+    for name in (supported - dtype_fields) & kwargs.keys():
         if not isinstance(kwargs[name], bool):
-            raise ValueError(f"MixedPrecision.{name} must be a boolean")
-    return MixedPrecision(**kwargs)
+            raise ValueError(f"{policy_cls.__name__}.{name} must be a boolean")
+    return policy_cls(**kwargs)
+
+
+def build_mixed_precision(config: Mapping[str, Any]) -> MixedPrecision:
+    """Build FSDP1 precision settings using the installed PyTorch's public fields."""
+    return _build_mixed_precision_policy(
+        config, MixedPrecision, _FSDP1_DTYPE_FIELDS, "FSDP1 MixedPrecision"
+    )
 
 
 def build_fsdp2_mixed_precision(config: Mapping[str, Any]) -> MixedPrecisionPolicy:
     """Build FSDP2 precision settings using the installed PyTorch's public fields."""
-    config = _require_mapping(config, "mixed_precision")
-    supported = {
-        field.name
-        for field in fields(MixedPrecisionPolicy)
-        if not field.name.startswith("_")
-    }
-    unknown = set(config) - supported
-    if unknown:
-        raise ValueError(
-            f"Unsupported FSDP2 MixedPrecisionPolicy options: {sorted(unknown)}"
-        )
-    kwargs = dict(config)
-    kwargs.setdefault("cast_forward_inputs", True)
-    for name in _FSDP2_DTYPE_FIELDS & kwargs.keys():
-        kwargs[name] = torch_dtype_from_precision(kwargs[name])
-    for name in (supported - _FSDP2_DTYPE_FIELDS) & kwargs.keys():
-        if not isinstance(kwargs[name], bool):
-            raise ValueError(f"MixedPrecisionPolicy.{name} must be a boolean")
-    return MixedPrecisionPolicy(**kwargs)
+    return _build_mixed_precision_policy(
+        config, MixedPrecisionPolicy, _FSDP2_DTYPE_FIELDS, "FSDP2 MixedPrecisionPolicy"
+    )
 
 
 def build_global_fsdp2_mixed_precision(

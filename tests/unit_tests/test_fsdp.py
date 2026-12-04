@@ -690,6 +690,63 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
     )
     assert validate_fsdp_cfg(amp_fp32_ok).fsdp_config.amp_autocast.enabled is True
 
+    # Global mixed_precision options are validated per strategy at the config boundary.
+    with pytest.raises(ValueError, match="Unsupported"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp",
+                        "mixed_precision": {"output_dtype": "fp32"},
+                    }
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="Unsupported"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp2",
+                        "mixed_precision": {"cast_root_forward_inputs": False},
+                    }
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="bad_dtype"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp2",
+                        "mixed_precision": {"output_dtype": "bad_dtype"},
+                    }
+                }
+            )
+        )
+    # Disabled FSDP configs bypass global mixed_precision policy construction.
+    for disabled_cfg in (
+        {
+            "strategy": "fsdp",
+            "disable": True,
+            "mixed_precision": {"output_dtype": "fp32"},
+        },
+        {
+            "strategy": "fsdp2",
+            "disable": True,
+            "mixed_precision": {
+                "cast_root_forward_inputs": False,
+                "output_dtype": "bad_dtype",
+            },
+        },
+    ):
+        assert (
+            validate_fsdp_cfg(
+                OmegaConf.create({"fsdp_config": disabled_cfg})
+            ).fsdp_config.disable
+            is True
+        )
+
 
 @pytest.mark.parametrize(
     ("selector", "targets"),
@@ -780,21 +837,36 @@ def test_plan_fsdp2_wrap_modes_order_and_edge_cases():
     # Unbound wrapper inherits global root policy.
     assert unit_map[model.unbound] == plan.root_mp_policy
 
-    # language_model._no_split_modules must not be mutated in place.
+    # language_model._no_split_modules must not be mutated in place in FSDP1 or FSDP2,
+    # and None language_model._no_split_modules with visual._no_split_modules works cleanly.
+    from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
+
     class VLM(nn.Module):
-        def __init__(self):
+        def __init__(self, lm_no_split):
             super().__init__()
             self.language_model = Leaf()
-            self.language_model._no_split_modules = ["Linear"]
+            self.language_model._no_split_modules = lm_no_split
             self.visual = Leaf()
             self.visual._no_split_modules = ["Leaf"]
 
         def forward(self, x):
             return self.visual(self.language_model(x))
 
-    vlm = VLM()
+    vlm = VLM(["Linear"])
     plan_fsdp2(vlm, {"strategy": "fsdp2"})
     assert vlm.language_model._no_split_modules == ["Linear"]
+    assert (
+        get_fsdp_wrap_policy(vlm, {"strategy": "fsdp"}, model_type="qwen2.5")
+        is not None
+    )
+    assert vlm.language_model._no_split_modules == ["Linear"]
+
+    vlm_none_lm = VLM(None)
+    assert len(plan_fsdp2(vlm_none_lm, {"strategy": "fsdp2"}).units) == 2
+    assert (
+        get_fsdp_wrap_policy(vlm_none_lm, {"strategy": "fsdp"}, model_type="qwen2.5")
+        is not None
+    )
 
     # Cross-strategy mismatches fail cleanly.
     with pytest.raises(ValueError, match="strategy='fsdp2'"):
@@ -811,7 +883,7 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
         plan_fsdp2(tied, _fsdp2_wrapper_config())
 
     # Overlap with ignored_module_classes (direct match or descendant of an ignored
-    # composite tower) is rejected with an accurate message.
+    # composite tower) is rejected on PyTorch >= 2.7 and ignored on < 2.7.
     class Ignored(nn.Linear):
         pass
 
@@ -833,6 +905,7 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
             return self.head(self.tower(x))
 
     model_with_ignored = nn.Sequential(nn.Linear(2, 2), Ignored(2, 2))
+    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: True)
     with pytest.raises(ValueError, match="ignored_module_classes"):
         plan_fsdp2(
             model_with_ignored,
@@ -845,6 +918,13 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
                 targets=["tower.proj"], ignored_module_classes=["IgnoredTower"]
             ),
         )
+    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: False)
+    plan_legacy_ignored = plan_fsdp2(
+        model_with_ignored,
+        _fsdp2_wrapper_config(ignored_module_classes=["Ignored"]),
+    )
+    assert plan_legacy_ignored.has_ignored_module_classes is True
+    assert plan_legacy_ignored.ignored_params == frozenset()
 
     # Mixed requires_grad with uniform original dtype is allowed natively in FSDP2.
     mixed_grad = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
@@ -890,6 +970,39 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
     assert len(plan_fsdp2(WrapperRoot(freeze_bf16=True), sub_cfg).units) == 1
     with pytest.raises(ValueError, match="uniform original parameter dtype"):
         plan_fsdp2(WrapperRoot(freeze_bf16=False), sub_cfg)
+
+    # All-frozen mixed-dtype units (both explicit wrapper and root owning a frozen
+    # mixed-dtype encoder while an explicit wrapper targets a trainable head) are
+    # allowed on PyTorch >= 2.8 and rejected on < 2.8.
+    class FrozenEncoderWithHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.enc_bf16 = nn.Linear(2, 2).to(torch.bfloat16)
+            self.enc_fp32 = nn.Linear(2, 2).to(torch.float32)
+            for p in (*self.enc_bf16.parameters(), *self.enc_fp32.parameters()):
+                p.requires_grad_(False)
+            self.head = nn.Linear(2, 2).to(torch.float32)
+
+        def forward(self, x):
+            return self.head(self.enc_fp32(self.enc_bf16(x.to(torch.bfloat16)).float()))
+
+    all_frozen_group = WrapperRoot(freeze_bf16=True)
+    for p in all_frozen_group.group.parameters():
+        p.requires_grad_(False)
+    head_cfg = _fsdp2_wrapper_config(
+        wrappers={"head": {"module_names": ["head"], "wrap_mode": "individual"}},
+        mixed_precision_rules={"head": "fp32"},
+    )
+
+    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: False)
+    with pytest.raises(ValueError, match="uniform original parameter dtype"):
+        plan_fsdp2(all_frozen_group, sub_cfg)
+    with pytest.raises(ValueError, match="uniform original parameter dtype"):
+        plan_fsdp2(FrozenEncoderWithHead(), head_cfg)
+
+    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: True)
+    assert len(plan_fsdp2(all_frozen_group, sub_cfg).units) == 1
+    assert len(plan_fsdp2(FrozenEncoderWithHead(), head_cfg).units) == 1
 
 
 def test_fsdp2_strategy_wrap_model_forwards_output_dtype_and_wrappers(monkeypatch):
@@ -1013,15 +1126,16 @@ def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
     assert "ignored_params" not in called_by_mod[model.head]
     assert called_by_mod[model]["ignored_params"] == expected_ignored
 
-    # PyTorch < 2.7: warn only when ignored_module_classes is non-empty and never
-    # pass ignored_params to fully_shard.
+    # PyTorch < 2.7: warn only when ignored_module_classes is non-empty, skip class
+    # resolution (so absent optional class names do not fail), and never pass
+    # ignored_params to fully_shard.
     calls.clear()
     monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: False)
     monkeypatch.setattr(fsdp_utils, "_fsdp2_supports_ignored_params", lambda: False)
     with pytest.warns(UserWarning, match="ignored_module_classes"):
         shard_fsdp2(
             RootModel(),
-            {"strategy": "fsdp2", "ignored_module_classes": ["IgnoredTower"]},
+            {"strategy": "fsdp2", "ignored_module_classes": ["OptionalTower"]},
             device_mesh=None,
             mp_policy=MixedPrecisionPolicy(),
             offload_policy=OffloadPolicy(),

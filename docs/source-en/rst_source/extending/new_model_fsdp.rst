@@ -292,106 +292,144 @@ Prepare the models, data, and launch-argument array from the :doc:`SD3 recipe </
 
 Each worker imports ``RLINF_EXT_MODULE`` and calls ``register()``. To use your own scorer, change how the builder constructs it.
 
-Per-Wrapper Mixed Precision (FSDP1 & FSDP2)
--------------------------------------------
+Per-Wrapper Mixed Precision
+---------------------------
 
-Use ``mixed_precision`` as the global default MP policy. Select wrappers in ``wrappers``, define their MP policies in ``mixed_precision_policies``, and bind the names in ``mixed_precision_rules`` to override that default. Both ``strategy: fsdp`` (FSDP1) and ``strategy: fsdp2`` (FSDP2) share the same ``wrappers``, ``mixed_precision_policies``, and ``mixed_precision_rules`` schema. This Pi05 FSDP1 example keeps sensitive modules in FP32 while using BF16 elsewhere.
+Both ``strategy: fsdp`` (FSDP1) and ``strategy: fsdp2`` (FSDP2) use ``mixed_precision`` as the global default policy. Define wrapper groups in ``wrappers``, precision policies in ``mixed_precision_policies``, and bind them in ``mixed_precision_rules`` to override the default for selected modules.
 
-For OpenPI, set ``actor.model.precision: fp32`` for original parameters and ``actor.model.openpi.embed_dtype: bf16`` for backbone activations and residuals.
+.. tab-set::
 
-.. code-block:: yaml
+   .. tab-item:: FSDP1
+      :sync: fsdp-mp-fsdp1
 
-   fsdp_config:
-     strategy: fsdp
-     sharding_strategy: no_shard
-     use_orig_params: true
-     mixed_precision:
-       param_dtype: bf16
-       reduce_dtype: fp32
-       buffer_dtype: fp32
-       cast_forward_inputs: false
-       cast_root_forward_inputs: false
-     wrappers:
-       projections:
-         wrap_names: [action_in_proj, action_out_proj, time_mlp_in, time_mlp_out]
-       norms:
-         module_classes: [RMSNorm]
-       vision_embedding:
-         module_names: [img, img.stem]
-       vision_mlps:
-         module_names: ["img.encoder.layers.*.mlp"]
-         wrap_mode: subtree
-     mixed_precision_policies:
-       fp32:
-         param_dtype: fp32
-         reduce_dtype: fp32
-         buffer_dtype: fp32
-         cast_forward_inputs: true
-       fp32_preserve_inputs:
-         param_dtype: fp32
-         reduce_dtype: fp32
-         buffer_dtype: fp32
-         cast_forward_inputs: false
-     mixed_precision_rules:
-       projections: fp32
-       norms: fp32_preserve_inputs
-       vision_embedding: fp32_preserve_inputs
-       vision_mlps: fp32
-     amp_autocast:
-       enabled: false
+      This Pi05 example keeps precision-sensitive modules in FP32 while running the rest of the model in BF16. For OpenPI, set ``actor.model.precision: fp32`` for original parameters and ``actor.model.openpi.embed_dtype: bf16`` for backbone activations and residuals.
 
-For ``strategy: fsdp2``, define each named policy using PyTorch's ``MixedPrecisionPolicy`` fields (required ``param_dtype`` and ``reduce_dtype``, optional ``output_dtype`` and ``cast_forward_inputs``):
+      .. code-block:: yaml
 
-.. code-block:: yaml
+         actor:
+           fsdp_config:
+             strategy: fsdp
+             sharding_strategy: no_shard
+             use_orig_params: true
+             mixed_precision:
+               param_dtype: bf16
+               reduce_dtype: fp32
+               buffer_dtype: fp32
+               cast_forward_inputs: false
+               cast_root_forward_inputs: false
+             wrappers:
+               projections:
+                 wrap_names: [action_in_proj, action_out_proj, time_mlp_in, time_mlp_out]
+               norms:
+                 module_classes: [RMSNorm]
+               vision_embedding:
+                 module_names: [img, img.stem]
+               vision_mlps:
+                 module_names: ["img.encoder.layers.*.mlp"]
+                 wrap_mode: subtree
+             mixed_precision_policies:
+               fp32:
+                 param_dtype: fp32
+                 reduce_dtype: fp32
+                 buffer_dtype: fp32
+                 cast_forward_inputs: true
+               fp32_preserve_inputs:
+                 param_dtype: fp32
+                 reduce_dtype: fp32
+                 buffer_dtype: fp32
+                 cast_forward_inputs: false
+             mixed_precision_rules:
+               projections: fp32
+               norms: fp32_preserve_inputs
+               vision_embedding: fp32_preserve_inputs
+               vision_mlps: fp32
+             amp_autocast:
+               enabled: false
 
-   fsdp_config:
-     strategy: fsdp2
-     mixed_precision:
-       param_dtype: bf16
-       reduce_dtype: fp32
-       cast_forward_inputs: true
-     wrappers:
-       norms:
-         module_classes: [RMSNorm]
-       head_group:
-         module_names: [head]
-         wrap_mode: subtree
-     mixed_precision_policies:
-       fp32:
-         param_dtype: fp32
-         reduce_dtype: fp32
-         output_dtype: fp32
-         cast_forward_inputs: true
-       fp32_preserve_inputs:
-         param_dtype: fp32
-         reduce_dtype: fp32
-         cast_forward_inputs: false
-     mixed_precision_rules:
-       norms: fp32_preserve_inputs
-       head_group: fp32
-     amp_autocast:
-       enabled: false
+   .. tab-item:: FSDP2
+      :sync: fsdp-mp-fsdp2
 
-Choose one selector per wrapper: ``module_names`` matches exact module paths or globs such as ``img.encoder.layers.*.mlp``; ``module_classes`` accepts short or qualified Python class names, using the same resolver as ``wrap_policy.module_classes_to_wrap``; ``wrap_names`` matches existing ``_fsdp_wrap_name`` tags. Pi05 assigns these tags to its projection modules during model initialization.
+      Under FSDP2, each named policy maps directly to PyTorch's ``MixedPrecisionPolicy``.
 
-Set ``wrap_mode`` to control the boundaries:
+      .. code-block:: yaml
+
+         actor:
+           fsdp_config:
+             strategy: fsdp2
+             mixed_precision:
+               param_dtype: bf16
+               reduce_dtype: fp32
+               cast_forward_inputs: true
+             wrappers:
+               norms:
+                 module_classes: [RMSNorm]
+               head_group:
+                 module_names: [head]
+                 wrap_mode: subtree
+             mixed_precision_policies:
+               fp32:
+                 param_dtype: fp32
+                 reduce_dtype: fp32
+                 output_dtype: fp32
+                 cast_forward_inputs: true
+               fp32_preserve_inputs:
+                 param_dtype: fp32
+                 reduce_dtype: fp32
+                 cast_forward_inputs: false
+             mixed_precision_rules:
+               norms: fp32_preserve_inputs
+               head_group: fp32
+             amp_autocast:
+               enabled: false
+
+Choose one selector per wrapper:
+
+- ``module_names``: matches exact module paths or globs such as ``img.encoder.layers.*.mlp``.
+- ``module_classes``: accepts short or qualified Python class names, using the same resolver as ``wrap_policy.module_classes_to_wrap``.
+- ``wrap_names``: matches existing ``_fsdp_wrap_name`` tags (Pi05 sets these on its projection modules during initialization).
+
+Set ``wrap_mode`` to control wrapper boundaries:
 
 - ``individual`` (default): wrap each match and retain automatic child wrapping.
-- ``subtree``: wrap each match's complete subtree, with no inner wrappers. The example creates one FP32 wrapper for each layer's MLP.
-- ``combined``: wrap all matches under their existing common parent, with no inner wrappers. Include all parameters and buffers under that parent.
+- ``subtree``: wrap each match's complete subtree with no inner wrappers.
+- ``combined``: wrap all matches under their existing common parent with no inner wrappers; all parameters and buffers under that parent must be covered.
 
-Each wrapper's managed parameters must share their original dtype (on PyTorch >= 2.8, FSDP2 also permits frozen parameters of a different dtype alongside uniform-dtype trainable parameters). Under FSDP1, mixed ``requires_grad`` requires ``use_orig_params: true``; FSDP2 supports mixed ``requires_grad`` natively. Subtree and combined boundaries must not overlap other explicitly selected wrappers or ``ignored_module_classes``.
+Wrappers without a binding inherit the global policy, and nested wrappers keep their own policies. Subtree and combined boundaries must not overlap other explicit wrappers or ``ignored_module_classes``. Both global and named policies default to ``cast_forward_inputs: true``; set it to ``false`` when the module casts inputs itself, such as OpenPI ``RMSNorm``.
 
-Specify all required dtype fields in each named policy (``param_dtype``, ``reduce_dtype``, and ``buffer_dtype`` for FSDP1; ``param_dtype`` and ``reduce_dtype`` for FSDP2, with optional ``output_dtype``). FSDP1-only options such as ``buffer_dtype``, ``cast_root_forward_inputs``, and ``keep_low_precision_grads`` are rejected in FSDP2 named policies. Wrappers without a binding use the global policy; nested wrappers retain their own policies. Both global and named policies default to ``cast_forward_inputs: true``. Set it to ``false`` when the module handles input casting itself, as OpenPI RMSNorm does. Under FSDP1, when inputs must retain FP32 precision, as with Pi05 actions and timesteps, set global ``cast_root_forward_inputs: false`` to avoid rounding them to BF16 before they reach that wrapper; under FSDP2, set global ``cast_forward_inputs: false`` on the root policy instead.
+FSDP1 and FSDP2 differ in policy fields and parameter constraints:
 
-Under FSDP1, ``buffer_dtype`` controls floating-point buffers during computation. FSDP saves buffers in their original dtype in full and sharded model checkpoints; ``LOCAL_STATE_DICT`` does not restore their dtype. ``summon_full_params()`` restores parameter precision and does not restore buffer precision.
+.. list-table::
+   :header-rows: 1
+   :widths: 22 39 39
 
-Retaining Low-Precision Gradients
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   * - Aspect
+     - FSDP1 (``strategy: fsdp``)
+     - FSDP2 (``strategy: fsdp2``)
+   * - Named policy dtypes
+     - Requires ``param_dtype``, ``reduce_dtype``, and ``buffer_dtype``.
+     - Requires ``param_dtype`` and ``reduce_dtype``; optional ``output_dtype``.
+   * - Original parameter dtypes
+     - Every parameter in a wrapper must share the same original dtype.
+     - Uniform original dtype across trainable parameters; on PyTorch >= 2.8, mixed-dtype frozen parameters and all-frozen mixed-dtype units are also allowed.
+   * - Mixed ``requires_grad``
+     - Requires ``use_orig_params: true``.
+     - Supported natively.
+   * - Root input casting
+     - Set global ``cast_root_forward_inputs: false`` to keep FP32 model inputs uncast (for example, Pi05 actions and timesteps).
+     - Set global ``cast_forward_inputs: false`` on the root policy instead; ``cast_root_forward_inputs`` is rejected.
+   * - Buffers
+     - ``buffer_dtype`` sets floating-point compute precision. Full and sharded checkpoints restore original buffer dtypes, whereas ``LOCAL_STATE_DICT`` and ``summon_full_params()`` do not.
+     - No ``buffer_dtype`` option in ``MixedPrecisionPolicy``; rejected in named policies and ignored if inherited from a shared global template.
+   * - Low-precision gradients
+     - Supports ``keep_low_precision_grads`` (defaults to ``false``).
+     - Unsupported; rejected in both global and named policies.
 
-``keep_low_precision_grads`` defaults to ``false`` in both the global policy and named policies. FSDP converts gradients back to the parameters' original dtype for the optimizer. With ``true``, sharded strategies and FSDP CPU parameter offload prepare gradients in the compute dtype (``param_dtype``, or the original dtype when unset); ``no_shard`` without CPU offload retains the effective reduction dtype. Retaining a smaller dtype reduces gradient storage.
+Retaining Low-Precision Gradients (FSDP1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use ``FP32MasterAdamW`` with FSDP1 and ``no_shard`` to update parameters from retained gradients of a different dtype. Select it for the whole actor:
+Under FSDP1, ``keep_low_precision_grads`` defaults to ``false`` in both global and named policies, converting gradients back to original parameter dtypes for the optimizer. Setting it to ``true`` reduces gradient storage: sharded strategies and CPU parameter offload keep gradients in the compute dtype (``param_dtype``, or original dtype when unset), while ``no_shard`` without CPU offload keeps the effective reduction dtype.
+
+Pair ``no_shard`` with ``FP32MasterAdamW`` to update FP32 parameters from lower-precision gradients across the whole actor:
 
 .. code-block:: yaml
 
@@ -409,4 +447,4 @@ Use ``FP32MasterAdamW`` with FSDP1 and ``no_shard`` to update parameters from re
          buffer_dtype: fp32
          keep_low_precision_grads: true
 
-Set ``keep_low_precision_grads`` in ``mixed_precision_policies`` to retain gradients for specific wrappers. The optimizer preserves parameter groups and optimizer settings, converts gradients to FP32 during updates, and keeps FP32 optimizer states. BF16/FP16 original parameters also have an FP32 master copy. Use the default ``keep_low_precision_grads: false`` with native AdamW.
+You can also set ``keep_low_precision_grads: true`` on specific entries in ``mixed_precision_policies``. ``FP32MasterAdamW`` preserves parameter groups and optimizer settings, casts gradients to FP32 during updates, maintains FP32 optimizer states, and keeps an FP32 master copy for BF16/FP16 original parameters. With native ``AdamW``, leave ``keep_low_precision_grads: false``.
