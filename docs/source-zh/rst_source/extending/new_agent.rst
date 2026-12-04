@@ -307,6 +307,54 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 4. **收尾并输出：** 调用 ``post_process()`` 完成收尾，整组汇总后写入输出通道，交给下游 Reward 与 Actor 更新参数。
 
+.. _passing-image-inputs:
+
+图像输入（可选）
+~~~~~~~~~~~~~~~~
+
+多轮视觉 Agent RL 中，如果 SGLang rollout 和 :doc:`Megatron-Bridge <mbridge>` 训练使用不一致的图像预处理流程，像素或图像占位 token 出现偏差就会导致训练不稳定。使用 ``MultiAgentLoopWorker`` 提前展开图像占位 token，并与对齐模式下的 SGLang 处理器采用同一套 CPU 预处理策略与每图缓存，可保持 rollout 与训练一致，同时避免多轮交互中重复编码历史图像（仅支持 SGLang rollout 与 Megatron-Bridge 后端，不支持 FSDP 和 Session Server）。
+
+.. dropdown:: 在 MultiAgentLoopWorker 中开启多模态对齐
+
+   在 YAML 配置中开启 ``rollout.sglang.align_multimodal_inputs: True`` 与 ``agentloop.is_dynamic_rollout_batch: True``，并在 ``run_one_query()`` 中使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本与 PNG/JPEG 图像数据：
+
+   .. code-block:: python
+
+      from rlinf.workers.agent.agent_loop import (
+          MultiAgentLoopOutput,
+          MultiAgentLoopWorker,
+      )
+
+
+      class VisionAgentLoopWorker(MultiAgentLoopWorker):
+          async def run_one_query(
+              self, prompt_ids: list[int], **kwargs
+          ) -> MultiAgentLoopOutput:
+              state = self.create_multimodal_turn_state(prompt_ids)
+              rows = []
+              await state.append_image_async(image_bytes)  # 自动插入图像占位 token 并缓存预处理像素
+              state.append_text(user_text)                 # 或使用 state.append_tokens(token_ids)
+              result = await self.generate(
+                  state.prompt_ids,
+                  sampling_params=sampling_params,
+                  **state.generate_kwargs(),
+              )
+              rows.append(
+                  state.record_turn(result, reward_score=reward, is_end=True)
+              )  # 将回复 token 追加到 state.prompt_ids
+              return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+   .. warning::
+
+      Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这些 token，并通过 ``sampling_params["logit_bias"]`` 禁止模型生成它们。
+
+   正式训练前，可针对本地 Qwen3.5 checkpoint 运行 rollout 与训练对齐检查（2 张 GPU 覆盖 rollout 及 Actor/Critic 更新，1 张 GPU 仅检查 rollout；成功时退出码为 ``0`` 并输出 actor/critic 更新结果）：
+
+   .. code-block:: bash
+
+      bash tests/e2e_tests/agent/qwen35_image_alignment/run.sh \
+          rollout.model.model_path=/path/to/Qwen3.5-4B
+
 4. 配置与启动
 -------------
 
