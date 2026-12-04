@@ -3762,7 +3762,7 @@ install_dummy_env() {
 materialize_package_files() {
     local dist="$1" ver
     shift
-    ver=$(uv pip show "$dist" 2>/dev/null | sed -n 's/^Version: //p')
+    ver=$(uv pip show "$dist" 2>/dev/null | sed -n 's/^Version: //p' || true)
     [ -n "$ver" ] || return 0
     UV_LINK_MODE=copy uv pip install --force-reinstall --no-deps "$@" "${dist}==${ver}"
 }
@@ -4127,8 +4127,7 @@ install_bench2dex_env() {
     # have separate dependency stacks and are not used by this adapter.
     uv pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
     # Isaac Sim resolves sibling extensions relative to realpath(__file__).
-    materialize_package_files isaacsim-kernel
-    materialize_package_files omniverse-kit
+    materialize_package_files isaacsim-kernel --extra-index-url https://pypi.nvidia.com
     uv pip install "flatdict==4.0.1" --no-build-isolation
     uv pip install -e "$isaaclab_dir/source/isaaclab"
     uv pip install -r "$SCRIPT_DIR/embodied/envs/bench2dex.txt"

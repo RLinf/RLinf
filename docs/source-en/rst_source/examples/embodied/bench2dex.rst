@@ -153,7 +153,7 @@ Setup and Run
    .. tab-item:: Task64 (PPO)
       :sync: bench2dex-task64
 
-      Trains or evaluates π₀.₅ on ``64_sports_ball_cup_sort`` with dual Panda arms and Allegro hands (32-dim action space, 4 × 80 GB GPUs, 16 parallel environments).
+      Trains π₀.₅ directly with synchronous PPO from the converted weights using 16 parallel environments, or evaluates a checkpoint across all four generalization channels.
 
       **1. Install**
 
@@ -201,7 +201,7 @@ Setup and Run
 
          bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05
 
-      PPO writes logs and checkpoints under ``./logs/``; confirm rollouts start and ``env/success_once`` updates in TensorBoard.
+      PPO writes logs and checkpoints under ``./logs/`` (model weights at ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``); confirm rollouts start and ``env/success_once`` updates in TensorBoard.
 
       **4. Evaluate on Four Channels**
 
@@ -269,7 +269,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
       * - ``actor.model.action_dim`` / ``actor.model.openpi.model_action_dim``
         - Number of active robot joints controlled by the policy.
       * - ``env.train.max_episode_steps`` / ``env.train.max_steps_per_rollout_epoch``
-        - Task control-step limit (must match the task budget), and per-epoch rollout step budget rounded up to a multiple of ``actor.model.num_action_chunks``.
+        - Episode control-step limit from the Bench2Dex task definition, and per-epoch rollout step budget rounded up to a multiple of ``actor.model.num_action_chunks``.
       * - ``env.train.skip_intermediate_renders`` / ``env.eval.skip_intermediate_renders``
         - Set to ``false`` whenever ``env.train.video_cfg.save_video=true`` or ``env.eval.video_cfg.save_video=true`` is enabled.
 

@@ -153,7 +153,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
    .. tab-item:: Task64（PPO）
       :sync: bench2dex-task64
 
-      在 ``64_sports_ball_cup_sort`` 双臂 Panda 与 Allegro 灵巧手环境（32 维动作，4 × 80 GB GPU，16 个并行环境）上训练或评测 π₀.₅ policy。
+      从转换后的 π₀.₅ 权重直接启动同步 PPO（16 个并行环境），或在四个泛化通道上评测权重。
 
       **1. 安装环境**
 
@@ -201,7 +201,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
          bash examples/embodiment/run_embodiment.sh bench2dex_task64_ppo_openpi_pi05
 
-      PPO 会在 ``./logs/`` 下写入日志与 checkpoint，可在 TensorBoard 中确认 rollout 正常推进并查看 ``env/success_once``。
+      PPO 会在 ``./logs/`` 下写入日志与 checkpoint（模型权重位于 ``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``），可在 TensorBoard 中确认 rollout 正常推进并查看 ``env/success_once``。
 
       **4. 四通道评测**
 
@@ -278,7 +278,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 .. dropdown:: 常见问题
 
    - **启动时报找不到 dex2bench_dataset/textures**：``BENCH2DEX_ASSETS_PATH`` 须指向包含 ``dex2bench_dataset/`` 的父目录，而不是 ``dex2bench_dataset/`` 本身。
-   - **开启 offload 时报 rollout 步数不足**：设置 ``env.train.enable_offload=true``\ （或 ``env.eval.enable_offload=true``）时，对应划分的 ``max_steps_per_rollout_epoch`` 必须覆盖完整回合（``max_episode_steps``）且 ``auto_reset=false``。快速验证时请保留完整步数，或关闭该划分的 offload。
+   - **开启 offload 时报 rollout 步数不足**：设置 ``env.train.enable_offload=true``\ （或 ``env.eval.enable_offload=true``）时，对应训练或验证配置的 ``max_steps_per_rollout_epoch`` 必须覆盖完整回合（``max_episode_steps``）且 ``auto_reset=false``。快速验证时请保留完整步数，或关闭对应的 offload。
    - **录制视频为空或缺失**：开启视频录制时，须将 ``env.train.skip_intermediate_renders`` 或 ``env.eval.skip_intermediate_renders`` 设为 ``false``。
 
 可视化与结果
