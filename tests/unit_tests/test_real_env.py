@@ -6877,6 +6877,32 @@ def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkey
             self.closed = True
             del self.seed
 
+    writers = []
+
+    class FakeVideoWriter:
+        def __init__(self, path, fps):
+            self.path = Path(path)
+            self.fps = fps
+            self.frames = []
+            self.closed = False
+
+        def append_data(self, frame):
+            self.frames.append(frame)
+
+        def close(self):
+            self.closed = True
+            self.path.write_bytes(b"mp4")
+
+    def fake_get_writer(path, fps):
+        writer = FakeVideoWriter(path, fps)
+        writers.append(writer)
+        return writer
+
+    monkeypatch.setattr(
+        "rlinf.envs.wrappers.record_video.imageio.get_writer",
+        fake_get_writer,
+    )
+
     env = ClosingEnv()
     video_cfg = SimpleNamespace(
         video_base_dir=str(tmp_path),
@@ -6888,8 +6914,15 @@ def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkey
     wrapper.render_images = [np.zeros((8, 8, 3), dtype=np.uint8)]
     wrapper.close()
     assert env.closed
-    assert (tmp_path / "seed_7" / "named_task" / "0.mp4").exists()
+    expected_path = tmp_path / "seed_7" / "named_task" / "0.mp4"
+    assert expected_path.exists()
+    assert len(writers) == 1
+    assert writers[0].path == expected_path
+    assert writers[0].fps == 10
+    assert len(writers[0].frames) == 1
+    assert writers[0].closed
     wrapper.close()
+    assert len(writers) == 1
 
     # Partial flush failure still closes the wrapped env and stays idempotent.
     env2 = ClosingEnv()
