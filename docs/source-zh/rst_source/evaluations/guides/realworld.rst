@@ -151,6 +151,9 @@ RealWorld 评测
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM（双节点）
         - π₀.₅
+      * - ``realworld_ur5e_openpi_pi05_eval.yaml``
+        - :doc:`UR5e <../../examples/embodied/ur5e>`\ （单机）
+        - π₀.₅
 
    真机配置需重点核对以下字段：
 

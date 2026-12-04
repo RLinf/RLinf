@@ -151,6 +151,9 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM (2 nodes)
         - π₀.₅
+      * - ``realworld_ur5e_openpi_pi05_eval.yaml``
+        - :doc:`UR5e <../../examples/embodied/ur5e>` (1 workstation)
+        - π₀.₅
 
    Core fields to update in real-robot configs:
 

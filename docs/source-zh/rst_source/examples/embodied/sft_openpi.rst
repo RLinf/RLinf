@@ -327,6 +327,8 @@ JAX 对齐与收敛关键配置
         - LIBERO
       * - ``pi0_realworld``
         - 真机 Franka
+      * - ``pi05_ur5e``
+        - 真机 UR5e
       * - ``pi05_yam_joint``
         - 真机双臂 YAM
       * - ``pi05_so101_joint``

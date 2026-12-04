@@ -327,6 +327,8 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - LIBERO
       * - ``pi0_realworld``
         - Real-world Franka
+      * - ``pi05_ur5e``
+        - Real-world UR5e
       * - ``pi05_yam_joint``
         - Real-world Dual YAM
       * - ``pi05_so101_joint``
