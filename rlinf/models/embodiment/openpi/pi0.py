@@ -144,6 +144,7 @@ class Pi0(model.BaseModel):
             pytorch_numerics=config.pytorch_numerics,
             dtype_mm=config.dtype,
             patch_embedding=patch_embedding,
+            mha_fastpath=config.mha_fastpath,
             temporal_layers=(
                 config.short_memory_temporal_layers if config.short_memory else ()
             ),
