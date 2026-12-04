@@ -363,10 +363,11 @@ actor
    * - ``actor.model.action_dim``
      - Action-space dimensionality.
    * - ``actor.model.num_action_chunks``
-     - Env-executed action-chunk length. For OpenPI (``openpi``), this is
-       **not** the network horizon: that comes from ``openpi.action_horizon``
-       when set, otherwise the official OpenPI ``TrainConfig.model.action_horizon``
-       for ``openpi.config_name``. See :doc:`../examples/embodied/pi0`.
+     - Env-executed action-chunk length. OpenPI (``openpi``) predicts
+       ``actor.model.openpi.action_horizon`` actions per call when it is set,
+       otherwise the horizon defined by ``actor.model.openpi.config_name``; the
+       env executes the first ``num_action_chunks`` of them. See
+       :doc:`../examples/embodied/pi0`.
    * - ``actor.model.use_proprio``
      - Whether to feed proprioceptive state to the model.
    * - ``actor.model.use_film``

@@ -348,7 +348,7 @@ actor
    * - ``actor.model.action_dim``
      - 动作空间维度。
    * - ``actor.model.num_action_chunks``
-     - 环境实际执行的动作块长度。对 OpenPI（``openpi``）而言，这 **不是** 网络 horizon：后者优先用 ``openpi.action_horizon``，否则用 ``openpi.config_name`` 对应官方 OpenPI ``TrainConfig.model.action_horizon``。参见 :doc:`../examples/embodied/pi0`。
+     - 环境实际执行的动作块长度。OpenPI（``openpi``）每次预测 ``actor.model.openpi.action_horizon`` 个动作（未设置时使用 ``actor.model.openpi.config_name`` 定义的长度），环境执行其中前 ``num_action_chunks`` 个。参见 :doc:`../examples/embodied/pi0`。
    * - ``actor.model.use_proprio``
      - 是否向模型输入本体感受状态。
    * - ``actor.model.use_film``

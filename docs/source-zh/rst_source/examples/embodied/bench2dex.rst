@@ -1,7 +1,7 @@
 Bench2Dex
 =========
 
-本页介绍如何用 RLinf 在 `Bench2Dex <https://github.com/Bench2Dex/Bench2Dex>`__ 上训练和评测 π₀.₅ policy。Bench2Dex 是基于 Isaac Sim 的灵巧手操作基准，通过 ``none``、``cov``、``inv`` 和 ``inv_cov`` 四个泛化通道评测 policy。下文以 Task22 和 Task64 为例；其他场景和机器人可按同一套配置项接入。
+使用 RLinf 在 `Bench2Dex <https://github.com/Bench2Dex/Bench2Dex>`__ 上训练和评测 π₀.₅ policy。Bench2Dex 是基于 Isaac Sim 的灵巧手操作基准，通过 ``none``、``cov``、``inv`` 和 ``inv_cov`` 四个泛化通道评测 policy。下文以 Task22 和 Task64 为例；其他场景和机器人可按同一套配置项接入。
 
 概览
 ----
@@ -32,7 +32,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
       NVIDIA GPU
 
 | **你将完成：** 安装依赖 → 下载资产、场景锚点并转换 π₀.₅ 权重 → 运行 PPO（Task22 先预热 critic）→ 完成四通道评测 → 观察 ``env/success_once`` 与 ``eval/success_once``。
-| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · NVIDIA GPU（Task22 训练与 8 卡评测使用 8 × 80 GB GPU，Task64 训练与评测使用 4 × 80 GB GPU）。
+| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · NVIDIA GPU（Task22 使用 8 × 80 GB，Task64 使用 4 × 80 GB）。
 
 任务、观测与动作
 ~~~~~~~~~~~~~~~~
@@ -78,7 +78,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
    .. tab-item:: Task22（Critic 预热 + PPO）
       :sync: bench2dex-task22
 
-      先从转换后的 π₀.₅ 权重运行 10 轮 critic 预热（1,400 次优化器更新），再在固定白底场景中使用 8 × 80 GB GPU 运行 190 轮同步 PPO（每 10 轮评测并保存一次 checkpoint）。
+      先从转换后的 π₀.₅ 权重预热 critic，再运行同步 PPO。训练和验证都使用固定白底场景，即以 ``none`` 通道回放单个 Task22 锚点，不做场景随机化。
 
       **1. 安装环境**
 
@@ -122,7 +122,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
       **3. 启动 Critic 预热与 PPO**
 
-      用转换后的 π₀.₅ 权重为 Task22 预热 critic，共 10 轮（1,400 次优化器更新）：
+      预热 critic 10 轮（1,400 次优化器更新）：
 
       .. code-block:: bash
 
@@ -136,19 +136,19 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
          bash examples/embodiment/run_embodiment.sh bench2dex_task22_ppo_openpi_pi05 \
            runner.ckpt_path="$PWD/results/task22-warmup/bench2dex_task22_critic_warmup_openpi_pi05/checkpoints/global_step_10/actor/model_state_dict/full_weights.pt"
 
-      PPO 会在 ``./logs/`` 下写入日志与 checkpoint，可在 TensorBoard 中确认 ``env/success_once`` 和 ``eval/success_once`` 正常更新。
+      PPO 共运行 190 轮，每 10 轮验证并保存一次 checkpoint。日志与 checkpoint 写入 ``./logs/``，可在 TensorBoard 中确认 ``env/success_once`` 和 ``eval/success_once`` 正常更新。
 
       **4. 四通道评测**
 
-      使用 8 张 GPU 在四个泛化通道上评测 Task22，每个通道运行 32 个回合。``rollout.model.model_path`` 可填 ``$BENCH2DEX_PI05_PATH``，也可填训练保存的 ``full_weights.pt`` 路径：
+      使用 8 张 GPU 在四个泛化通道上评测 Task22，每个通道运行 32 个回合：
 
       .. code-block:: bash
 
          python -m evaluations.bench2dex.run_all_channels \
            bench2dex_task22_openpi_pi05_eval --output-root ./results/task22-eval \
-           --gpu-id 0,1,2,3,4,5,6,7 --num-envs 32 --num-episodes 32 \
-           "rollout.model.model_path=$BENCH2DEX_PI05_PATH" \
-           "+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
+           --gpu-id 0,1,2,3,4,5,6,7 --num-envs 32 --num-episodes 32
+
+      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``"rollout.model.model_path=<path/to/full_weights.pt>"`` 和 ``"+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"``，因为 ``full_weights.pt`` 旁边没有归一化统计文件。
 
    .. tab-item:: Task64（PPO）
       :sync: bench2dex-task64
@@ -205,15 +205,15 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
       **4. 四通道评测**
 
-      使用 4 张 GPU 和 16 个并行环境在四个通道上评测 Task64，每通道运行 50 个回合。``rollout.model.model_path`` 可填 ``$BENCH2DEX_PI05_PATH``，也可填训练保存的 ``full_weights.pt`` 路径：
+      使用 4 张 GPU 和 16 个并行环境在四个通道上评测 Task64，每通道运行 50 个回合：
 
       .. code-block:: bash
 
          python -m evaluations.bench2dex.run_all_channels \
            bench2dex_task64_openpi_pi05_eval --output-root ./results/task64-eval \
-           --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50 \
-           "rollout.model.model_path=$BENCH2DEX_PI05_PATH" \
-           "+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"
+           --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50
+
+      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``"rollout.model.model_path=<path/to/full_weights.pt>"`` 和 ``"+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"``，因为 ``full_weights.pt`` 旁边没有归一化统计文件。
 
 四通道评测脚本依次运行以下四个泛化通道：
 
@@ -277,8 +277,8 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
 .. dropdown:: 常见问题
 
-   - **启动时报找不到 ``dex2bench_dataset/textures``**：``BENCH2DEX_ASSETS_PATH`` 须指向包含 ``dex2bench_dataset/`` 的父目录，而不是 ``dex2bench_dataset/`` 本身。
-   - **开启 offload 时报 rollout 步数不足**：启用 ``enable_offload=true`` 时，``max_steps_per_rollout_epoch`` 必须覆盖完整回合（``max_episode_steps``）且 ``auto_reset=false``，快速验证时不要在开启 offload 的前提下缩短该步数上限。
+   - **启动时报找不到 dex2bench_dataset/textures**：``BENCH2DEX_ASSETS_PATH`` 须指向包含 ``dex2bench_dataset/`` 的父目录，而不是 ``dex2bench_dataset/`` 本身。
+   - **开启 offload 时报 rollout 步数不足**：设置 ``env.train.enable_offload=true``\ （或 ``env.eval.enable_offload=true``）时，对应划分的 ``max_steps_per_rollout_epoch`` 必须覆盖完整回合（``max_episode_steps``）且 ``auto_reset=false``。快速验证时请保留完整步数，或关闭该划分的 offload。
    - **录制视频为空或缺失**：开启视频录制时，须将 ``env.train.skip_intermediate_renders`` 或 ``env.eval.skip_intermediate_renders`` 设为 ``false``。
 
 可视化与结果
@@ -291,7 +291,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 Task22 固定白底同步 PPO
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Task22 同步 PPO 从预热权重加载并新建优化器，在固定白底场景下每轮收集 128 个训练回合，并在第 10 轮和第 20 轮后各运行 32 个回合的独立评测。参考配置共 190 轮；验证实验在独立评测达到 100% 后于第 22 轮停止：
+同步 PPO 从预热权重加载并新建优化器，每轮收集 128 个训练回合，并在第 10 轮和第 20 轮后各运行 32 个回合的独立评测。独立评测达到 100% 后，验证实验于第 22 轮停止：
 
 .. list-table::
    :header-rows: 1
@@ -316,7 +316,7 @@ Task22 同步 PPO 从预热权重加载并新建优化器，在固定白底场�
 Task64 四通道评测与并行吞吐
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-下表给出官方 ``2000`` 步预训练 π₀.₅ checkpoint 在 ``64_sports_ball_cup_sort``\ （Bench2Dex ``fd90dcc``，NVIDIA A800 80 GB GPU）上的评测结果与端到端物理步吞吐。成功率取 4 卡 16 环境 3 次运行、每通道 50 回合的均值（整体均值与官方接近，为 21.33% 对比 21.50%，单通道存在方差）；吞吐按每通道 64 回合统计，对比官方单卡单环境实现（每通道 50 回合，``inv`` 为 33 回合续跑段）：
+官方 ``2000`` 步 π₀.₅ checkpoint 在 ``64_sports_ball_cup_sort`` 上使用 NVIDIA A800 80 GB GPU 评测。成功率为 4 卡 16 环境 3 次运行、每通道 50 回合的均值；整体均值与官方结果相差不到 0.2 个百分点，单通道之间存在波动。吞吐为每秒执行的物理步数（按端到端耗时计），对比 RLinf（每通道 64 回合）与官方单卡实现（每通道 50 回合）：
 
 .. list-table::
    :header-rows: 1

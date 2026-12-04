@@ -138,8 +138,8 @@ Dual-clip PPO bounds the policy loss for negative-advantage samples when the imp
      - Default
      - Behavior
    * - ``algorithm.use_dual_clip``
-     - ``false`` (most models; see note)
-     - Enables or disables dual clipping. When omitted, most synchronous PPO models default to disabled, while ``gr00t_n1d6``, ``gr00t_n1d7``, ``pi0_fast``, and ``lingbotvlav2`` still default ``clip_ratio_c`` to ``3.0``. Enabling ``algorithm.use_dual_clip`` with a non-null ``clip_ratio_c`` also logs ``train/actor/dual_clip_fraction``.
+     - ``false`` (most models; see Behavior)
+     - Enables or disables dual clipping. When omitted, most synchronous PPO models default to disabled; ``gr00t_n1d6``, ``gr00t_n1d7``, ``pi0_fast``, and ``lingbotvlav2`` enable it by default with ``clip_ratio_c: 3.0``. Enabling ``algorithm.use_dual_clip`` with a non-null ``clip_ratio_c`` also logs ``train/actor/dual_clip_fraction``.
    * - ``algorithm.clip_ratio_c``
      - ``3.0`` (when enabled)
      - Finite upper bound greater than ``1``. Set to ``null`` to disable the bound.

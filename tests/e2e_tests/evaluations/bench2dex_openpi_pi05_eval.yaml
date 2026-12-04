@@ -38,13 +38,14 @@ env:
     total_num_envs: 4
     rollout_epoch: 1
     is_eval: true
-    max_episode_steps: 681
-    max_steps_per_rollout_epoch: 700
+    max_episode_steps: 60
+    max_steps_per_rollout_epoch: 60
     init_params:
       output_dir: ${runner.logger.log_path}/benchmark
       policy_name: pi05
       task: 22_tool_box_loading
       embodiment: multi_panda_with_orca
+      max_control_steps: 60
 
 rollout:
   group_name: RolloutGroup

@@ -1115,8 +1115,13 @@ def test_bench2dex_e2e_evaluation_recipe(compose_bench2dex_recipe):
     assert cfg.runner.task_type == "embodied_eval"
     assert cfg.runner.save_interval == -1
     assert cfg.env.eval.total_num_envs * cfg.env.eval.rollout_epoch == 4
-    assert cfg.env.eval.max_episode_steps == 681
-    assert cfg.env.eval.max_steps_per_rollout_epoch == 700
+    assert cfg.env.eval.max_episode_steps == 60
+    assert cfg.env.eval.max_steps_per_rollout_epoch == 60
+    assert cfg.env.eval.init_params.max_control_steps == 60
+    assert (
+        cfg.env.eval.max_steps_per_rollout_epoch % cfg.rollout.model.num_action_chunks
+        == 0
+    )
     assert cfg.env.eval.skip_intermediate_renders is False
     assert cfg.env.eval.video_cfg.save_video is False
     assert cfg.env.eval.init_params.task == "22_tool_box_loading"

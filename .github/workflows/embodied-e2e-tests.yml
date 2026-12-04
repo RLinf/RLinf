@@ -2019,13 +2019,12 @@ jobs:
           rm -rf .venv ../results
 
   embodied-openpi-bench2dex-test:
-    if: ${{ vars.BENCH2DEX_CI_ASSETS_PATH != '' && vars.BENCH2DEX_CI_PI05_PATH != '' && vars.BENCH2DEX_CI_ANCHOR_DIR != '' }}
     runs-on: embodied
     env:
       JAX_PLATFORMS: cpu
-      BENCH2DEX_ASSETS_PATH: ${{ vars.BENCH2DEX_CI_ASSETS_PATH }}
-      BENCH2DEX_PI05_PATH: ${{ vars.BENCH2DEX_CI_PI05_PATH }}
-      BENCH2DEX_ANCHOR_DIR: ${{ vars.BENCH2DEX_CI_ANCHOR_DIR }}
+      BENCH2DEX_ASSETS_PATH: /workspace/dataset/bench2dex/assets
+      BENCH2DEX_PI05_PATH: /workspace/dataset/bench2dex/pi05_task22
+      BENCH2DEX_ANCHOR_DIR: /workspace/dataset/bench2dex/anchors/task22
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -2035,7 +2034,6 @@ jobs:
         run: |
           unset UV_DEFAULT_INDEX
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=hardlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           bash requirements/install.sh embodied --model openpi --env bench2dex --python 3.11.14
@@ -2047,7 +2045,7 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh bench2dex_ppo_openpi_pi05
-          test -s "$RUNNER_TEMP/bench2dex-sync/bench2dex_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
+          test -s "${RUNNER_TEMP:-/tmp}/bench2dex-sync/bench2dex_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex asynchronous PPO test
         timeout-minutes: 60
@@ -2056,7 +2054,7 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run_async.sh bench2dex_async_ppo_openpi_pi05
-          test -s "$RUNNER_TEMP/bench2dex-async/bench2dex_async_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
+          test -s "${RUNNER_TEMP:-/tmp}/bench2dex-async/bench2dex_async_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex evaluation test
         timeout-minutes: 30
@@ -2070,7 +2068,7 @@ jobs:
           import os
           from pathlib import Path
 
-          output = Path(os.environ["RUNNER_TEMP"]) / "bench2dex-eval/benchmark"
+          output = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "bench2dex-eval/benchmark"
           rows = [json.loads(line) for line in (output / "per_episode.jsonl").read_text().splitlines() if line.strip()]
           assert len(rows) == 4
           assert {row["episode_index"] for row in rows} == {1, 2, 3, 4}

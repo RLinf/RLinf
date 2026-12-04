@@ -1215,6 +1215,9 @@ apply_env_torch_source() {
             PLATFORM_TORCH_INDEX="${index_base}/cu128"
             PLATFORM_TORCH_INDEX_FORMAT="simple"
             PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio")
+            if [ "${UV_TORCH_BACKEND:-auto}" = "auto" ]; then
+                export UV_TORCH_BACKEND="cu128"
+            fi
             ;;
         supermimic:amd)
             # Radeon wheels carry build-specific local versions, unlike PyTorch's
@@ -4102,21 +4105,30 @@ install_robolab_env() {
 }
 
 install_bench2dex_env() {
-    local isaaclab_dir bench2dex_dir
+    if [[ "$PYTHON_VERSION" != 3.11* || "$PLATFORM" != "nvidia" ]]; then
+        echo "Bench2Dex uses Isaac Sim 5.1.0: select --python 3.11.14 --platform nvidia." >&2
+        exit 1
+    fi
+    local isaaclab_dir bench2dex_dir current caller_checkout=0
     local revision="fd90dcc625b66c2e535a8b25bcf75bc81c7b080d"
-    local checkout_exists=0
-    [ -d "${BENCH2DEX_PATH:-$VENV_DIR/bench2dex}" ] && checkout_exists=1
-    isaaclab_dir=$(clone_or_reuse_repo ISAAC_LAB_PATH "$VENV_DIR/isaaclab" https://github.com/isaac-sim/IsaacLab.git -b v2.3.0 --depth 1)
-    bench2dex_dir=$(clone_or_reuse_repo BENCH2DEX_PATH "$VENV_DIR/bench2dex" https://github.com/Bench2Dex/Bench2Dex.git)
-    if [ "$checkout_exists" -eq 0 ]; then
+    # Only an existing BENCH2DEX_PATH is caller-managed; clones made here are pinned.
+    [ -n "${BENCH2DEX_PATH:-}" ] && [ -d "$BENCH2DEX_PATH" ] && caller_checkout=1
+    isaaclab_dir=$(clone_or_reuse_repo BENCH2DEX_ISAACLAB_PATH "$VENV_DIR/isaaclab" https://github.com/isaac-sim/IsaacLab.git -b v2.3.0 --depth 1)
+    bench2dex_dir=$(clone_or_reuse_repo BENCH2DEX_PATH "$VENV_DIR/bench2dex" https://github.com/Bench2Dex/Bench2Dex.git -b main)
+    if [ "$caller_checkout" -eq 0 ]; then
         git -C "$bench2dex_dir" checkout --detach "$revision" >&2
-    elif [ "$(git -C "$bench2dex_dir" rev-parse HEAD)" != "$revision" ]; then
-        echo "Bench2Dex expects revision $revision. Use a separate matching checkout via BENCH2DEX_PATH." >&2
+    fi
+    current=$(git -C "$bench2dex_dir" rev-parse HEAD 2>/dev/null || true)
+    if [ "$current" != "$revision" ]; then
+        echo "Bench2Dex expects revision $revision at $bench2dex_dir (found ${current:-no git checkout})." >&2
         return 1
     fi
     # Install only the scene runtime; teleoperation and upstream model training
     # have separate dependency stacks and are not used by this adapter.
     uv pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
+    # Isaac Sim resolves sibling extensions relative to realpath(__file__).
+    materialize_package_files isaacsim-kernel
+    materialize_package_files omniverse-kit
     uv pip install "flatdict==4.0.1" --no-build-isolation
     uv pip install -e "$isaaclab_dir/source/isaaclab"
     uv pip install -r "$SCRIPT_DIR/embodied/envs/bench2dex.txt"
@@ -4128,7 +4140,9 @@ install_bench2dex_env() {
     if ! grep -q '^export OMNI_KIT_ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
         echo "export OMNI_KIT_ACCEPT_EULA=YES" >> "$VENV_DIR/bin/activate"
     fi
-    printf '\nexport BENCH2DEX_PATH=%q\n' "$bench2dex_dir" >> "$VENV_DIR/bin/activate"
+    if ! grep -q '^export BENCH2DEX_PATH=' "$VENV_DIR/bin/activate" 2>/dev/null; then
+        printf '\nexport BENCH2DEX_PATH="${BENCH2DEX_PATH:-%s}"\n' "$bench2dex_dir" >> "$VENV_DIR/bin/activate"
+    fi
 }
 
 install_simple_env() {
@@ -5055,14 +5069,6 @@ main() {
         setup_mirror
         install_docs
         return 0
-    fi
-    if [ "$ENV_NAME" = "bench2dex" ]; then
-        if [[ "$PYTHON_VERSION" != 3.11* || "$PLATFORM" != "nvidia" ]]; then
-            echo "Bench2Dex uses Isaac Sim 5.1.0: select --python 3.11.14 --platform nvidia." >&2
-            exit 1
-        fi
-        # Match Bench2Dex's published CUDA 12.8 / torch 2.7 installation.
-        export UV_TORCH_BACKEND="${UV_TORCH_BACKEND:-cu128}"
     fi
     validate_engine
     apply_model_default_torch
