@@ -776,6 +776,42 @@ def arx5() -> dict[str, types.ModuleType]:
     return {"bimanual": module("bimanual", SingleArm=SingleArm)}
 
 
+def ruiyan() -> dict[str, types.ModuleType]:
+    """Return a hand SDK with measured-feedback health and command pacing."""
+    from .grippers import rlinf_dexhand
+
+    made = rlinf_dexhand()
+    base = made["rlinf_dexhand.ruiyan"].RuiyanHandDriver
+    fake = module("rlinf_dexhand.ruiyan")
+    fake.feedback_valid = True
+    fake.devices = []
+
+    class RuiyanHandDriver(base):
+        def __init__(self, command_interval_s=0.001, **kwargs):
+            super().__init__(**kwargs)
+            self.command_interval_s = command_interval_s
+            fake.devices.append(self)
+
+        def get_detailed_state(self):
+            return {
+                **super().get_detailed_state(),
+                "feedback_valid": fake.feedback_valid,
+                "port": self.port,
+                "motor_ids": self.motor_ids,
+                "stale_motor_ids": [] if fake.feedback_valid else list(self.motor_ids),
+                "feedback_age_s_by_motor": {
+                    i: 0.0 if fake.feedback_valid else float("inf")
+                    for i in self.motor_ids
+                },
+                "missing_motor_ids": []
+                if fake.feedback_valid
+                else list(self.motor_ids),
+            }
+
+    fake.RuiyanHandDriver = RuiyanHandDriver
+    return {"rlinf_dexhand.ruiyan": fake}
+
+
 def modules(**_: Any) -> dict[str, types.ModuleType]:
     """Return the remaining fake robot SDKs keyed by import name."""
     made: dict[str, types.ModuleType] = {}
@@ -783,4 +819,5 @@ def modules(**_: Any) -> dict[str, types.ModuleType]:
     made.update(turtle2())
     made.update(airbot())
     made.update(r2())
+    made.update(ruiyan())
     return made

@@ -78,7 +78,7 @@
      - ✓
      - ✓
      - ✓
-     - :doc:`Franka（单臂，9 篇） <embodied/franka_index>`
+     - :doc:`Franka（单臂，10 篇） <embodied/franka_index>`
    * - GimArm
      - ✓
      - ✓

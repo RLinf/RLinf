@@ -150,10 +150,17 @@ class TeleopIntervention(gym.Wrapper):
         obs, reward, terminated, truncated, info = self.env.step(applied)
 
         if overridden:
-            info["intervene_action"] = applied
+            info["intervene_action"] = np.asarray(
+                info.get("executed_action", applied)
+            ).copy()
             if self.mark_flag:
                 info["intervene_flag"] = np.ones(1)
         info.update(sample.info)
+        if sample.info.get("manual_failure", False):
+            reward, terminated, truncated = 0.0, True, False
+            info.update(
+                manual_failure_source="right_click", success=False, succeed=False
+            )
 
         return obs, reward, terminated, truncated, info
 

@@ -335,7 +335,7 @@ class RealWorldEnv(gym.Env):
         else:
             timeout_truncations = self.elapsed_steps >= self.cfg.max_episode_steps
         if not self.manual_episode_control_only:
-            truncations = timeout_truncations
+            truncations = np.logical_or(truncations, timeout_truncations)
         if "fault_truncated" in infos:
             truncations = np.logical_or(
                 truncations, np.asarray(infos["fault_truncated"], dtype=bool)
@@ -358,8 +358,13 @@ class RealWorldEnv(gym.Env):
             infos,
         )
         if self.ignore_terminations:
-            infos["episode"]["success_at_end"] = to_tensor(terminations)
-            terminations[:] = False
+            manual_failure = np.asarray(
+                infos.get("manual_failure", np.zeros(self.num_envs)), dtype=bool
+            )
+            infos["episode"]["success_at_end"] = to_tensor(
+                terminations & ~manual_failure
+            )
+            terminations[:] = manual_failure
 
         intervene_action = np.zeros_like(actions)
         if "intervene_action" in infos:
@@ -369,6 +374,20 @@ class RealWorldEnv(gym.Env):
                     intervene_action[env_id] = env_intervene_action.copy()
         infos["intervene_action"] = to_tensor(intervene_action)
         infos["intervene_flag"] = to_tensor(intervene_flag)
+        if "executed_action" in infos:
+            executed_action = np.array(actions, dtype=np.float32, copy=True)
+            raw_executed = infos["executed_action"]
+            for env_id in range(self.num_envs):
+                env_executed = raw_executed[env_id]
+                if env_executed is not None:
+                    executed = np.asarray(env_executed, dtype=executed_action.dtype)
+                    if executed.shape != executed_action[env_id].shape:
+                        raise ValueError(
+                            f"executed_action for env {env_id} has shape "
+                            f"{executed.shape}, expected {executed_action[env_id].shape}"
+                        )
+                    executed_action[env_id] = executed
+            infos["executed_action"] = to_tensor(executed_action)
         if "rlt_switch_flags" in infos:
             infos["rlt_switch_flags"] = to_tensor(
                 np.asarray(infos["rlt_switch_flags"], dtype=bool)
@@ -407,6 +426,7 @@ class RealWorldEnv(gym.Env):
         raw_chunk_terminations = []
         raw_chunk_truncations = []
 
+        raw_chunk_executed_actions = []
         raw_chunk_intervene_actions = []
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
@@ -418,6 +438,8 @@ class RealWorldEnv(gym.Env):
             )
             obs_list.append(extracted_obs)
             infos_list.append(infos)
+            if "executed_action" in infos:
+                raw_chunk_executed_actions.append(infos["executed_action"])
             if "intervene_action" in infos:
                 raw_chunk_intervene_actions.append(infos["intervene_action"])
                 raw_chunk_intervene_flag.append(infos["intervene_flag"])
@@ -441,6 +463,10 @@ class RealWorldEnv(gym.Env):
         past_dones = torch.logical_or(past_terminations, past_truncations)
 
         infos_last = infos_list[-1] if infos_list else {}
+        if raw_chunk_executed_actions:
+            infos_last["executed_action"] = torch.stack(
+                raw_chunk_executed_actions, dim=1
+            ).reshape(self.num_envs, -1)
         if raw_chunk_intervene_actions:
             infos_last["intervene_action"] = torch.stack(
                 raw_chunk_intervene_actions, dim=1
