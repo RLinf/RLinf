@@ -12,131 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-from collections.abc import Callable
-from logging import Logger
-from typing import Any, Protocol
+from typing import Any
 
 import torch
 from omegaconf import DictConfig
-from torch import nn
-from torch.distributed import ProcessGroup
-from torch.optim import Optimizer
-from torch.optim.lr_scheduler import LRScheduler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.config import SupportedModel
 from rlinf.data.datasets.common.epoch import forward_set_epoch
-from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 
 
-class VlaSftRecipe(Protocol):
-    """Model-specific setup used by the common VLA training loop."""
-
-    def build_dataloader(
-        self,
-        world_size: int,
-        rank: int,
-        data_paths: Any,
-        eval_dataset: bool,
-        device_type: str,
-    ) -> tuple[Any, dict[str, int]]: ...
-
-    def build_strategy(
-        self,
-        cfg: DictConfig,
-        world_size: int,
-        dp_group: ProcessGroup,
-        logger: Logger,
-    ) -> FSDPStrategyBase | None: ...
-
-    def seed_worker(self, rank: int) -> None: ...
-
-    def init_batch_processor(self) -> None: ...
-
-    def prepare_batch(
-        self,
-        batch: Any,
-        device: torch.device,
-        device_type: str,
-    ) -> Any: ...
-
-    def build_optimizer(self, model: nn.Module) -> Optimizer | None: ...
-
-    def build_lr_scheduler(
-        self,
-        optimizer: Optimizer,
-        optim_config: DictConfig,
-        last_epoch: int,
-    ) -> LRScheduler | None: ...
-
-    def validate_checkpoint(
-        self, data_loader: object, load_path: str | None = None
-    ) -> None: ...
-
-
 class FSDPVlaSftWorker(FSDPSftWorker):
-    def __init__(
-        self,
-        cfg: DictConfig,
-        recipe_factory: Callable[[DictConfig], VlaSftRecipe] | None = None,
-    ):
-        self._recipe = recipe_factory(cfg) if recipe_factory is not None else None
-
+    def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
-        if self._recipe is not None:
-            strategy = self._recipe.build_strategy(
-                self._cfg, self._world_size, self._dp_group, self._logger
-            )
-            if strategy is not None:
-                self._strategy = strategy
 
     def init_worker(self):
-        if self._recipe is None:
-            # SFT forwards draw augmentation, noise and time from the global RNGs;
-            # seed them per rank so runs follow actor.seed.
-            seed_everything(self.cfg.actor.seed + self._rank)
-        else:
-            self._recipe.seed_worker(self._rank)
+        # SFT forwards draw augmentation, noise and time from the global RNGs;
+        # seed them per rank so runs follow actor.seed.
+        seed_everything(self.cfg.actor.seed + self._rank)
         super().init_worker()
 
-    def model_provider_func(self) -> nn.Module:
-        model = super().model_provider_func()
-        if self._recipe is not None:
-            self._recipe.init_batch_processor()
-        return model
-
-    def build_optimizer(
-        self, model: nn.Module, enable_critic_warmup: bool = False
-    ) -> Optimizer:
-        if self._recipe is not None:
-            optimizer = self._recipe.build_optimizer(model)
-            if optimizer is not None:
-                return optimizer
-        return super().build_optimizer(model, enable_critic_warmup)
-
-    def build_lr_scheduler(
-        self, optimizer: Optimizer, optim_config: DictConfig, last_epoch: int = -1
-    ) -> LRScheduler:
-        if self._recipe is not None:
-            scheduler = self._recipe.build_lr_scheduler(
-                optimizer, optim_config, last_epoch
-            )
-            if scheduler is not None:
-                return scheduler
-        return super().build_lr_scheduler(optimizer, optim_config, last_epoch)
-
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
-        if self._recipe is not None:
-            return self._recipe.build_dataloader(
-                self._world_size,
-                self._rank,
-                data_paths,
-                eval_dataset,
-                self.torch_device_type,
-            )
         model_type = SupportedModel(self.cfg.actor.model.model_type)
         if model_type == SupportedModel.OPENPI:
             from rlinf.data.datasets.openpi import (
@@ -200,10 +99,6 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         raise NotImplementedError("eval is not supported for embodied sft right now.")
 
     def get_train_model_output(self, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
-        if self._recipe is not None:
-            batch = self._recipe.prepare_batch(
-                batch, self.device, self.torch_device_type
-            )
         with self.amp_context:
             output = self.model(forward_type=ForwardType.SFT, data=batch)
 
@@ -225,8 +120,6 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         return loss, step_metrics
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
-        if self._recipe is not None:
-            self._recipe.validate_checkpoint(self.data_loader)
         super().save_checkpoint(save_path, step)
         self._save_data_checkpoint(save_path)
 
@@ -253,8 +146,6 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             torch.distributed.barrier()
 
     def load_checkpoint(self, load_path: str) -> None:
-        if self._recipe is not None:
-            self._recipe.validate_checkpoint(self.data_loader, load_path)
         super().load_checkpoint(load_path)
         self._load_data_checkpoint(load_path)
 

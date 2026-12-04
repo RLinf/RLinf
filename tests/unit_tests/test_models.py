@@ -5410,10 +5410,7 @@ def test_lingbotvlav2_official_trainability_keeps_backbone_in_train_mode(monkeyp
     assert not build_adapter("rlinf").vla_model.model.qwenvl_with_expert.qwenvl.training
 
 
-@pytest.mark.parametrize("source", ["official", "rlinf"])
-def test_lingbotvlav2_sft_masks_padded_actions_and_forwards_noise_time(
-    monkeypatch, source
-):
+def test_lingbotvlav2_sft_forwards_official_batch(monkeypatch):
     # Upstream kernel registration queries hardware even for this CPU contract test.
     pytest.importorskip("lingbotvla")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
@@ -5437,7 +5434,8 @@ def test_lingbotvlav2_sft_masks_padded_actions_and_forwards_noise_time(
     torch.nn.Module.__init__(adapter)
     policy = CapturingPolicy()
     adapter.vla_model = policy
-    adapter.trainability_source = source
+    adapter.trainability_source = "official"
+    adapter.sft_teachers = None
     adapter.log_detailed_sft_metrics = False
     joint_mask = torch.tensor([[[True, False], [True, True]]])
     action_is_pad = torch.tensor([[False, True]])
@@ -5465,19 +5463,12 @@ def test_lingbotvlav2_sft_masks_padded_actions_and_forwards_noise_time(
 
     adapter.sft_forward(data)
 
-    expected_joint_mask = (
-        original_joint_mask
-        if source == "official"
-        else original_joint_mask & ~action_is_pad.unsqueeze(-1)
-    )
-    assert torch.equal(policy.received["joint_mask"], expected_joint_mask)
+    assert torch.equal(policy.received["joint_mask"], original_joint_mask)
     assert torch.equal(policy.received["action_is_pad"], action_is_pad)
     assert torch.equal(policy.received["noise"], original_noise)
     assert torch.equal(policy.received["time"], original_time)
     assert torch.equal(data["joint_mask"], original_joint_mask)
-    assert policy.received["state"].dtype == (
-        data["state"].dtype if source == "official" else torch.bfloat16
-    )
+    assert policy.received["state"].dtype == data["state"].dtype
     for key in (
         "depth_targets",
         "future_depth_targets",
@@ -5489,27 +5480,14 @@ def test_lingbotvlav2_sft_masks_padded_actions_and_forwards_noise_time(
 
 def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
     from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
-        LingbotV2SftRecipe,
         _OfficialMicroBatchLoader,
     )
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
-
-    recipe_path = tmp_path / "recipe.yaml"
-    recipe_path.write_text("model: {}\ntrain: {}\n")
-    cfg = OmegaConf.create(
-        {
-            "actor": {
-                "model": {
-                    "trainability_source": "official",
-                    "lingbotvlav2": {"training_config_path": str(recipe_path)},
-                }
-            }
-        }
+    from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
+        FSDPLingbotVLAV2OfficialSftWorker,
     )
 
     def make_worker():
-        worker = object.__new__(FSDPVlaSftWorker)
-        worker._recipe = LingbotV2SftRecipe(cfg)
+        worker = object.__new__(FSDPLingbotVLAV2OfficialSftWorker)
         worker._rank = 0
         worker._world_size = 1
         worker._data_epoch = 0
@@ -5538,46 +5516,45 @@ def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
     assert torch.equal(next(resumed.data_iter), expected_batch)
     assert torch.equal(torch.rand(4), expected_noise)
 
-    for name in ("data.pt", "rng.pt"):
-        path = tmp_path / name
-        moved = path.rename(tmp_path / f"held_{name}")
-        with pytest.raises(FileNotFoundError, match=rf"{name[:-3]}\.pt"):
-            make_worker().load_checkpoint(str(tmp_path))
-        moved.rename(path)
 
-    worker = make_worker()
-    worker.data_loader = torch.utils.data.DataLoader(torch.arange(12), batch_size=4)
+@pytest.mark.parametrize("method", ["save_checkpoint", "load_checkpoint"])
+def test_lingbotvlav2_official_checkpoint_requires_stateful_loader(tmp_path, method):
+    from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
+        FSDPLingbotVLAV2OfficialSftWorker,
+    )
+
+    worker = object.__new__(FSDPLingbotVLAV2OfficialSftWorker)
+    worker.data_loader = torch.utils.data.DataLoader(torch.arange(4))
+    checkpoint = tmp_path / "checkpoint"
     with pytest.raises(TypeError, match="requires a StatefulDataLoader"):
-        worker.save_checkpoint(str(tmp_path / "invalid"))
-    assert not (tmp_path / "invalid").exists()
-    with pytest.raises(TypeError, match="requires a StatefulDataLoader"):
+        getattr(worker, method)(str(checkpoint))
+    assert not checkpoint.exists()
+
+
+def test_lingbotvlav2_official_resume_rejects_parallel_image_augmentation(tmp_path):
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
+        FSDPLingbotVLAV2OfficialSftWorker,
+    )
+
+    worker = object.__new__(FSDPLingbotVLAV2OfficialSftWorker)
+    worker.data_loader = StatefulDataLoader(torch.arange(4), num_workers=2)
+    worker._training_config = {"data": {"image_augment": True}}
+    with pytest.raises(ValueError, match="data.num_workers=0"):
         worker.load_checkpoint(str(tmp_path))
 
 
-def test_lingbotvlav2_fallback_checkpoint_validation_accepts_plain_loader(tmp_path):
-    from rlinf.models.embodiment.lingbotvlav2.sft_builder import LingbotV2SftRecipe
-
-    cfg = OmegaConf.create({"actor": {"model": {"trainability_source": "rlinf"}}})
-    recipe = LingbotV2SftRecipe(cfg)
-    loader = torch.utils.data.DataLoader(torch.arange(4))
-    recipe.validate_checkpoint(loader)
-    recipe.validate_checkpoint(loader, str(tmp_path))
-
-
-def test_lingbotvlav2_masks_padded_action_steps():
-    from rlinf.models.embodiment.lingbotvlav2.utils import mask_padded_actions
-
-    joint_mask = torch.ones(2, 4, 3, dtype=torch.bool)
-    action_is_pad = torch.tensor(
-        [[False, False, True, True], [False, True, False, True]]
+@pytest.mark.parametrize("missing", ["data.pt", "rng.pt"])
+def test_lingbotvlav2_official_resume_requires_data_and_rng(tmp_path, missing):
+    from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
+        V2OfficialFSDP2Strategy,
     )
-    masked = mask_padded_actions(joint_mask, action_is_pad)
 
-    assert masked is not None
-    assert masked.shape == joint_mask.shape
-    assert masked[0, :2].all() and not masked[0, 2:].any()
-    assert masked[1, 0].all() and not masked[1, 1].any()
-    assert masked[1, 2].all() and not masked[1, 3].any()
+    for name in {"data.pt", "rng.pt"} - {missing}:
+        (tmp_path / name).touch()
+    with pytest.raises(FileNotFoundError, match=missing.replace(".", r"\.")):
+        V2OfficialFSDP2Strategy.load_checkpoint(None, None, None, str(tmp_path))
 
 
 def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_release_config(
@@ -5708,6 +5685,12 @@ def test_lingbotvlav2_release_data_config_uses_shared_image_size_default():
 def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
     from hydra import compose, initialize_config_dir
 
+    from examples.sft.train_vla_sft import _sft_worker_class
+    from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
+        FSDPLingbotVLAV2OfficialSftWorker,
+    )
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
 
@@ -5719,9 +5702,17 @@ def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
 
     assert cfg.actor.model.trainability_source == "official"
     assert cfg.actor.model.enable_alignment_heads is True
-    assert cfg.actor.model.lingbotvlav2.attention_implementation == "flex_cached"
     assert (cfg.actor.micro_batch_size, cfg.actor.global_batch_size) == (32, 256)
     assert cfg.actor.optim.total_training_steps == 10000
+    assert _sft_worker_class(cfg.actor.model) is FSDPLingbotVLAV2OfficialSftWorker
+    assert issubclass(FSDPLingbotVLAV2OfficialSftWorker, FSDPVlaSftWorker)
+    cfg.actor.model.trainability_source = "rlinf"
+    with pytest.raises(ValueError, match="trainability_source=official"):
+        _sft_worker_class(cfg.actor.model)
+    assert (
+        _sft_worker_class(OmegaConf.create({"model_type": "openpi"}))
+        is FSDPVlaSftWorker
+    )
 
 
 @pytest.mark.parametrize("path", ["click_alarmclock.txt", ["click_alarmclock.txt"]])
@@ -5737,6 +5728,64 @@ def test_lingbotvlav2_sft_resolves_data_paths_before_source_chdir(tmp_path):
     assert _resolve_path("manifest.txt", tmp_path) == str(tmp_path / "manifest.txt")
     assert _resolve_path("configs/robots", tmp_path / "source") == str(
         tmp_path / "source/configs/robots"
+    )
+
+
+@pytest.mark.parametrize(
+    "align_params",
+    [{"depth": {"use_future_depth": True}}, {"depth": {}, "use_future_video": True}],
+)
+def test_lingbotvlav2_sft_future_targets_require_future_images(align_params):
+    from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
+        build_lingbot_v2_sft_dataset,
+    )
+
+    cfg = OmegaConf.create({"actor": {"model": {"enable_alignment_heads": True}}})
+    recipe = {
+        "model": {},
+        "train": {"align_params": align_params},
+        "data": {"use_future_image": False},
+    }
+
+    with pytest.raises(ValueError, match="data.use_future_image=true"):
+        build_lingbot_v2_sft_dataset(cfg, "robotwin.txt", recipe)
+
+
+@pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])
+def test_lingbotvlav2_sft_rejects_missing_future_images(monkeypatch, future_images):
+    pytest.importorskip("lingbotvla")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
+    from rlinf.models.embodiment.lingbotvlav2.sft_builder import V2SftTeachers
+
+    teachers = object.__new__(V2SftTeachers)
+    teachers.align = {"depth": {}, "use_future_video": True}
+    batch = {"pil_images": torch.ones(1), **future_images}
+
+    with pytest.raises(ValueError, match="requires future_pil_images"):
+        teachers.add_targets(batch, torch.device("cpu"), "cpu")
+
+
+def test_lingbotvlav2_sft_requires_matching_robot_config_and_stats(tmp_path):
+    from rlinf.models.embodiment.lingbotvlav2.sft_builder import _validate_robot_config
+
+    robot_yaml = tmp_path / "robotwin.yaml"
+    stats = tmp_path / "stats.json"
+    custom_stats = tmp_path / "custom.json"
+    stats.write_text('{"norm_stats": {"action": {"mean": [0.0]}}}')
+    custom_stats.write_text('{"norm_stats": {"action": {"mean": [1.0]}}}')
+    robot_yaml.write_text("norm_stats: stats.json\n")
+    custom_yaml = tmp_path / "custom.yaml"
+    custom_yaml.write_text("norm_stats: custom.json\n")
+    roots = (str(tmp_path), str(tmp_path))
+
+    _validate_robot_config({"robotwin"}, *roots, str(robot_yaml), str(stats))
+    with pytest.raises(ValueError, match="robot_config_path"):
+        _validate_robot_config({"robotwin"}, *roots, str(custom_yaml), str(stats))
+    with pytest.raises(ValueError, match="stats_path"):
+        _validate_robot_config({"robotwin"}, *roots, str(robot_yaml), str(custom_stats))
+    _validate_robot_config(
+        {"robotwin", "another_robot"}, *roots, str(robot_yaml), str(stats)
     )
 
 
@@ -8009,6 +8058,7 @@ def test_lingbotvlav2_training_recipe_parses_auxiliary_coefficients(tmp_path):
     assert values["router_z_loss_coeff"] == 0.0001
     assert values["lr"] == 0.0001
     assert values["lr_min"] == 0.00005
+    assert values["align_params"] == {}
 
 
 def test_lingbotvlav2_official_muon_groups():

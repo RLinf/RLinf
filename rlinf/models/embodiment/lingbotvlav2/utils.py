@@ -87,9 +87,10 @@ def is_rl_trainable(name: str) -> bool:
 
 
 def read_v2_training_config(training_config_path: str | Path) -> dict[str, Any]:
-    """Read the upstream recipe with its scientific-notation coefficients typed."""
+    """Read V2 SFT settings with upstream defaults and numeric coefficients."""
     with Path(training_config_path).expanduser().open() as source:
         recipe = yaml.safe_load(source)
+    recipe["train"].setdefault("align_params", {})
     for key in (
         "bias_update_speed",
         "sequence_wise_loss_coeff",
@@ -101,32 +102,6 @@ def read_v2_training_config(training_config_path: str | Path) -> dict[str, Any]:
         if key in recipe["train"]:
             recipe["train"][key] = float(recipe["train"][key])
     return recipe
-
-
-def mask_padded_actions(
-    joint_mask: torch.Tensor | None, action_is_pad: torch.Tensor | None
-) -> torch.Tensor | None:
-    """Clear padded action steps from the V2 loss mask."""
-    if joint_mask is None or action_is_pad is None:
-        return joint_mask
-
-    joint_mask = joint_mask.bool()
-    pad_mask = action_is_pad.bool()
-    if pad_mask.ndim == joint_mask.ndim - 1:
-        pad_mask = pad_mask.unsqueeze(-1)
-    if pad_mask.ndim != joint_mask.ndim or pad_mask.shape[:-1] != joint_mask.shape[:-1]:
-        raise ValueError(
-            "LingBot-VLA V2 action padding mask shape mismatch: "
-            f"joint_mask={tuple(joint_mask.shape)}, "
-            f"action_is_pad={tuple(action_is_pad.shape)}."
-        )
-    if pad_mask.shape[-1] not in (1, joint_mask.shape[-1]):
-        raise ValueError(
-            "LingBot-VLA V2 action padding mask action dimension mismatch: "
-            f"joint_mask={tuple(joint_mask.shape)}, "
-            f"action_is_pad={tuple(action_is_pad.shape)}."
-        )
-    return joint_mask & ~pad_mask
 
 
 # Maps a latent [batch, horizon, dim] and per-sample times [batch] to a velocity.

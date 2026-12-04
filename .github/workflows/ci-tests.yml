@@ -212,7 +212,6 @@ jobs:
               - 'examples/sft/train_vla_sft.py'
               - 'examples/sft/config/robotwin_sft_lingbotvlav2.yaml'
               - 'rlinf/models/embodiment/lingbotvlav2/**'
-              - 'rlinf/workers/sft/fsdp_vla_sft_worker.py'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'

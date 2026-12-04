@@ -3265,6 +3265,8 @@ install_lingbot_vla_v2_model() {
     esac
     # Model pins go last so the env install cannot move them.
     uv pip install -r "$SCRIPT_DIR/embodied/models/lingbotvlav2.txt"
+    # Keep the training stack while installing the LeRobot v3 dataset API.
+    uv pip install --no-config --no-deps "datasets==4.1.1" "lerobot==0.4.4"
     install_flash_attn
 }
 

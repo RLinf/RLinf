@@ -80,7 +80,7 @@ LingbotVLA 2.0 监督微调
 
       .. code-block:: bash
 
-         python toolkits/lerobot/convert_robotwin_to_lerobot.py \
+         PYTHONPATH="$PWD" python toolkits/lerobot/convert_robotwin_to_lerobot.py \
            --raw-root ./click_bell/aloha-agilex_clean_50 \
            --output-root ./robotwin_lerobot/click_bell_clean_50
 
@@ -92,13 +92,26 @@ LingbotVLA 2.0 监督微调
 
       **4. 训练**
 
-      从第 1 步安装的源码目录复制 ``configs/vla/robotwin/robotwin.yaml``。默认源码目录为 ``./.venv/lingbot-vla-v2``。安装时若设置了 ``LINGBOT_VLA_V2_PATH``，请用该目录。8 卡训练需要在副本中设置 ``train.enable_gradient_checkpointing: true``，并在 ``train.align_params`` 下填写 teacher 文件的绝对路径。
+      LingBot-VLA V2 的 SFT 入口使用 Official 配方（``actor.model.trainability_source: official``）。
 
-      - ``depth.moge_path`` 指向 ``moge-2-vitb-normal/model.pt``。
-      - ``depth.morgbd_path`` 指向 ``lingbot-vla-v2-6b/depth/model.pt``。
-      - ``video.ckpt_path`` 和 ``video.config_path`` 分别指向 ``lingbot-vla-v2-6b/dino_video/`` 下的 ``teacher_step_10000.pth`` 和 ``config.yaml``。
+      从第 1 步安装的源码目录复制 ``configs/vla/robotwin/robotwin.yaml``，在副本中只修改下面列出的配置项。将示例中的 teacher 路径换成第 2 步下载的文件的绝对路径。
 
-      在 ``examples/sft/config/robotwin_sft_lingbotvlav2.yaml`` 中填写以下路径。将 ``config_path`` 设为第 1 步的源码目录，``training_config_path`` 指向修改后的配方。
+      .. code-block:: yaml
+
+         train:
+           enable_gradient_checkpointing: true
+           align_params:
+             use_future_video: true
+             depth:
+               model_type: MoRGBD
+               use_future_depth: true
+               moge_path: /path/to/moge-2-vitb-normal/model.pt
+               morgbd_path: /path/to/lingbot-vla-v2-6b/depth/model.pt
+             video:
+               ckpt_path: /path/to/lingbot-vla-v2-6b/dino_video/teacher_step_10000.pth
+               config_path: /path/to/lingbot-vla-v2-6b/dino_video/config.yaml
+
+      在 ``examples/sft/config/robotwin_sft_lingbotvlav2.yaml`` 中填写以下路径。将 ``config_path`` 设为第 1 步的源码目录，``training_config_path`` 指向修改后的 ``robotwin.yaml`` 副本。
 
       .. code-block:: yaml
 
@@ -110,10 +123,13 @@ LingbotVLA 2.0 监督微调
                config_path: /path/to/lingbot-vla-v2
                training_config_path: /path/to/your/robotwin.yaml
                robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-               robot_config_root: /path/to/lingbot-vla-v2/configs/robot_configs
                stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
          data:
            train_data_paths: /path/to/robotwin_train.txt
+
+      训练使用上游配方指定的 attention 后端和机器人映射目录。
+
+      清单按机器人名称从该目录读取 YAML。将 ``robot_config_path`` 设为待评测机器人在训练中使用的 YAML。``stats_path`` 填写该 YAML 中 ``norm_stats`` 指向的文件。``norm_stats`` 的相对路径从 LingBot-VLA V2 源码目录解析。
 
       示例使用 Muon，在单机 8 卡上训练，每卡 32 个样本，global batch 为 256，学习率按 10,000 次更新调度。
 
@@ -127,19 +143,21 @@ LingbotVLA 2.0 监督微调
 
       续训时，将 ``runner.resume_dir`` 设为保存的 ``global_step_N`` 目录。保留完整 checkpoint，包括 ``actor/data.pt`` 和 ``actor/rng.pt``，并使用相同的训练配置和卡数。
 
+      如果在上游配方启用 ``data.image_augment``，请从训练开始就将 RLinf 的 ``data.num_workers`` 设为 0，以便续训。
+
       **5. 评测**
 
       SFT 使用 ``flex_cached`` 一次计算整段序列。评测解码时复用前缀 KV 缓存，key 序列比 query 序列长。当前 ``flex_cached`` 的掩码要求两者等长，因此评测使用 ``eager``\ 。
 
       上游 RoboTwin 流程也分别在 `SFT 配方 <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/configs/vla/robotwin/robotwin.yaml#L36>`__ 和 `部署代码 <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/deploy/lingbot_vla_v2_policy.py#L289-L290>`__ 中使用这两个后端。
 
-      使用第 1 步克隆的 RoboTwin 和下载的资产。将训练用的模型路径填入 ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml`` 的 ``rollout.model``。
+      默认用第 0 张 GPU 运行 rollout，第 1 张 GPU 运行 RoboTwin。如果 RoboTwin 位于 RLinf 仓库外，将 ``ROBOTWIN_PATH`` 设为已有的源码目录。将训练用的模型路径填入 ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml`` 的 ``rollout.model``。
 
       加载 SFT checkpoint 时保留对齐头。将 ``SFT_CHECKPOINT_DIR`` 设为 ``global_step_N`` 目录的绝对路径，并传入 RLinf 保存的完整权重文件。
 
       .. code-block:: bash
 
-         export ROBOTWIN_PATH="$PWD/RoboTwin"
+         export ROBOTWIN_PATH="${ROBOTWIN_PATH:-$PWD/RoboTwin}"
          export ROBOTWIN_ASSETS_PATH="$ROBOTWIN_PATH"
          bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval \
            runner.ckpt_path="${SFT_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"

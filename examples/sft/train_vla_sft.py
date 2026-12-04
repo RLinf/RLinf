@@ -17,7 +17,7 @@ import logging
 
 import hydra
 import torch.multiprocessing as mp
-from omegaconf.omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.config import SupportedModel, validate_cfg
 from rlinf.runners.sft_runner import SFTRunner
@@ -28,10 +28,29 @@ from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
 mp.set_start_method("spawn", force=True)
 
 
+def _sft_worker_class(model_cfg: DictConfig) -> type[FSDPVlaSftWorker]:
+    if model_cfg.get("model_type") != SupportedModel.LINGBOTVLAV2.value:
+        return FSDPVlaSftWorker
+
+    source = model_cfg.get("trainability_source")
+    if source != "official":
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires actor.model.trainability_source=official, "
+            f"got {source!r}."
+        )
+
+    from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
+        FSDPLingbotVLAV2OfficialSftWorker,
+    )
+
+    return FSDPLingbotVLAV2OfficialSftWorker
+
+
 @hydra.main(
     version_base="1.1", config_path="config", config_name="maniskill_ppo_openvlaoft"
 )
 def main(cfg) -> None:
+    worker_cls = _sft_worker_class(cfg.actor.model)
     cfg = validate_cfg(cfg)
     logging.info(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 
@@ -42,14 +61,7 @@ def main(cfg) -> None:
     actor_placement = component_placement.get_strategy("actor")
 
     if cfg.actor.training_backend == "fsdp" or cfg.actor.training_backend == "fsdp2":
-        recipe_factory = None
-        if cfg.actor.model.model_type == SupportedModel.LINGBOTVLAV2.value:
-            from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
-                LingbotV2SftRecipe,
-            )
-
-            recipe_factory = LingbotV2SftRecipe
-        actor_group = FSDPVlaSftWorker.create_group(cfg, recipe_factory).launch(
+        actor_group = worker_cls.create_group(cfg).launch(
             cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
         )
 

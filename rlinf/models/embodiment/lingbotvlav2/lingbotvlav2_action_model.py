@@ -17,7 +17,7 @@
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -45,7 +45,6 @@ from torch.utils._pytree import tree_map
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.lingbotvlav2.utils import (
     is_rl_trainable,
-    mask_padded_actions,
     read_checkpoint_values,
     read_v2_training_config,
     resolve_image_size,
@@ -57,6 +56,10 @@ from rlinf.scheduler import Worker
 from rlinf.utils.logging import get_logger
 
 from .checkpoint_allowlist import load_vla_checkpoint
+
+if TYPE_CHECKING:
+    from .sft_builder import V2SftTeachers
+
 
 # Rollout and actor both compute in bf16. ``torch_dtype`` only sets how the
 # trainable weights are stored: fp32 in the FSDP actor, so small optimizer steps
@@ -114,6 +117,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
 
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):
         super().__init__()
+        self.sft_teachers: V2SftTeachers | None = None
         if torch_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(
                 "Expected model.precision bf16 (rollout) or fp32 (actor), "
@@ -186,9 +190,10 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         alignment_model_config = deepcopy(model_config)
         if not self.enable_alignment_heads:
             model_config.align_params = {}
-        model_config.attention_implementation = (
-            config.lingbotvlav2.attention_implementation
-        )
+        if self.trainability_source == "rlinf":
+            model_config.attention_implementation = (
+                config.lingbotvlav2.attention_implementation
+            )
         model_config.use_cache = self.trainability_source != "official"
         # Fixed-grid caches are batch-size dependent; actor micro-batches and
         # rollout batches need not have the same size.
@@ -207,13 +212,6 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
 
         apply_lingbot_qwen3_vl_patch()
         apply_lingbot_qwen2_patch()
-        enable_expert_lr_multiplier = bool(
-            OmegaConf.select(config, "enable_expert_lr_multiplier", default=False)
-        )
-        if enable_expert_lr_multiplier:
-            num_experts = int(model_config.token_num_experts)
-            top_k = int(model_config.token_top_k)
-            self.lr_multipliers = {".mlp.experts.": (num_experts / top_k) ** 0.5}
         self.vla_model = LingbotVlaV2Policy(model_config, eval=True)
         if (
             not (weights / "model.safetensors.index.json").is_file()
@@ -484,19 +482,17 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         return self.default_forward(**kwargs)
 
     def sft_forward(self, data: dict, **kwargs: Any) -> dict:
-        """Compute action loss with the selected training recipe masks."""
+        """Compute the Official SFT losses and preserve the recipe's masks."""
         device = next(iter(self.vla_model.model.parameters())).device
+        if self.sft_teachers is not None:
+            data = self.sft_teachers.add_targets(data, device, device.type)
         data = tree_map(
             lambda x: (
                 x.to(device=device).contiguous() if isinstance(x, torch.Tensor) else x
             ),
             data,
         )
-        dtype = (
-            data["state"].dtype
-            if self.trainability_source == "official"
-            else _COMPUTE_DTYPE
-        )
+        dtype = data["state"].dtype
         outputs = self.vla_model(
             images=data["images"].to(dtype),
             img_masks=data["img_masks"],
@@ -504,13 +500,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             lang_tokens=data["lang_tokens"],
             lang_masks=data["lang_masks"],
             actions=data["actions"].to(dtype),
-            joint_mask=(
-                data.get("joint_mask")
-                if self.trainability_source == "official"
-                else mask_padded_actions(
-                    data.get("joint_mask"), data.get("action_is_pad")
-                )
-            ),
+            joint_mask=data.get("joint_mask"),
             action_is_pad=data.get("action_is_pad"),
             image_grid_thw=data.get("image_grid_thw"),
             noise=data.get("noise"),

@@ -15,20 +15,16 @@
 import os
 from contextlib import contextmanager
 from itertools import chain
-from logging import Logger
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
 
 import torch
-from omegaconf import DictConfig
+import yaml
 from torch import nn
-from torch.distributed import ProcessGroup
 from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
-from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
@@ -37,7 +33,6 @@ from rlinf.models.embodiment.lingbotvlav2.utils import (
     read_v2_training_config,
     resolve_image_size,
 )
-from rlinf.utils.utils import seed_everything
 
 
 def _namespace(value: Any) -> Any:
@@ -76,10 +71,57 @@ def _resolve_path(path: str | Path, base_dir: str | Path) -> str:
     return str(path.resolve())
 
 
+def _validate_robot_config(
+    robot_names: set[str],
+    robot_config_root: str,
+    source_root: str,
+    robot_config_path: str,
+    stats_path: str,
+) -> None:
+    configured_robot = _resolve_path(robot_config_path, os.getcwd())
+    configured_stats = _resolve_path(stats_path, os.getcwd())
+    dataset_robots = {
+        _resolve_path(f"{name}.yaml", robot_config_root) for name in robot_names
+    }
+    if configured_robot not in dataset_robots:
+        raise ValueError(
+            f"lingbotvlav2.robot_config_path resolves to {configured_robot}, "
+            f"but the training manifest selects {sorted(dataset_robots)}. "
+            "Choose the training mapping for the robot you will evaluate."
+        )
+    with open(configured_robot, encoding="utf-8") as source:
+        dataset_stats = _resolve_path(yaml.safe_load(source)["norm_stats"], source_root)
+    if dataset_stats != configured_stats:
+        raise ValueError(
+            f"V2 SFT uses {dataset_stats} with {configured_robot}, but "
+            f"lingbotvlav2.stats_path resolves to {configured_stats}. "
+            "Set stats_path to the norm_stats file in the robot mapping."
+        )
+
+
 def build_lingbot_v2_sft_dataset(
     cfg: Any, data_paths: Any, training_config: dict[str, Any]
 ):
     """Build the V2 dataset with the recipe's auxiliary training inputs."""
+
+    model_cfg = cfg.actor.model
+    training_model_config = {**training_config["model"], **training_config["train"]}
+    align_params = training_model_config["align_params"]
+    if not model_cfg.get("enable_alignment_heads", True):
+        align_params = {}
+    training_model_config["align_params"] = align_params
+    data_config = dict(training_config["data"])
+    if align_params:
+        use_future_targets = align_params["depth"].get(
+            "use_future_depth", False
+        ) or align_params.get("use_future_video", False)
+        if use_future_targets and not data_config.get("use_future_image", False):
+            raise ValueError(
+                "Future depth or video alignment requires data.use_future_image=true "
+                "in the Official V2 recipe."
+            )
+    else:
+        data_config["use_future_image"] = False
 
     from lingbotvla.checkpoint_metadata import build_checkpoint_config
     from lingbotvla.data import build_vla_dataset
@@ -90,19 +132,10 @@ def build_lingbot_v2_sft_dataset(
 
     apply_lingbot_qwen3_vl_patch()
 
-    model_cfg = cfg.actor.model
     lingbotvla_cfg = model_cfg.lingbotvlav2
     config_path = str(Path(lingbotvla_cfg.config_path).expanduser().resolve())
     training_config_path = (
         Path(lingbotvla_cfg.training_config_path).expanduser().resolve()
-    )
-    training_model_config = {**training_config["model"], **training_config["train"]}
-    official = getattr(model_cfg, "trainability_source", "rlinf") == "official"
-    use_depth_align = official and bool(model_cfg.enable_alignment_heads)
-    if not use_depth_align:
-        training_model_config["align_params"] = {}
-    training_model_config["attention_implementation"] = (
-        lingbotvla_cfg.attention_implementation
     )
     training_model_config["tokenizer_path"] = str(model_cfg.tokenizer_path)
     training_model_config["return_image_grid_thw"] = True
@@ -110,30 +143,35 @@ def build_lingbot_v2_sft_dataset(
     policy_values = read_checkpoint_values(
         model_cfg.model_path, training_config_path, int(model_cfg.num_action_chunks)
     )
-    if official:
-        policy_values = {**policy_values, **training_model_config}
+    policy_values = {**policy_values, **training_model_config}
     policy_config = build_checkpoint_config(policy_values, model_cfg.tokenizer_path)
     policy_config.n_action_steps = int(model_cfg.num_action_chunks)
     policy_config.num_steps = int(
         getattr(model_cfg, "num_steps", policy_config.num_steps)
     )
-    policy_config.attention_implementation = lingbotvla_cfg.attention_implementation
 
     processor = build_processor(training_model_config["tokenizer_path"])
-    data_config = dict(training_config["data"])
-    data_config["train_path"] = _resolve_path(
-        _resolve_data_path(data_paths), os.getcwd()
-    )
     data_config["robot_config_root"] = _resolve_path(
-        getattr(
-            lingbotvla_cfg,
-            "robot_config_root",
-            os.path.join(config_path, "configs/robot_configs"),
-        ),
-        config_path,
+        data_config["robot_config_root"], config_path
     )
-    data_config["data_name"] = getattr(
-        lingbotvla_cfg, "data_name", data_config.get("data_name", "robotwin")
+    train_path = _resolve_data_path(data_paths)
+    robot_names = {data_config["data_name"]}
+    if data_config["data_name"] == "multi":
+        from lingbotvla.data.vla_data.multi_vla_dataset import get_all_tasks
+
+        train_path = ",".join(
+            _resolve_path(manifest, os.getcwd()) for manifest in train_path.split(",")
+        )
+        robot_names = set(get_all_tasks(train_path)[0])
+    else:
+        train_path = _resolve_path(train_path, os.getcwd())
+    data_config["train_path"] = train_path
+    _validate_robot_config(
+        robot_names,
+        data_config["robot_config_root"],
+        config_path,
+        lingbotvla_cfg.robot_config_path,
+        lingbotvla_cfg.stats_path,
     )
     data_config["chunk_size"] = int(model_cfg.num_action_chunks)
     data_config["prompt_type"] = data_config.get("prompt_type", "global")
@@ -142,8 +180,6 @@ def build_lingbot_v2_sft_dataset(
         data_config[key] = [
             str(item) if isinstance(item, dict) else item for item in data_config[key]
         ]
-    if not use_depth_align:
-        data_config["use_future_image"] = False
     dataset_config = _namespace(data_config)
 
     # Upstream robot configs resolve norm_stats relative to the project root.
@@ -153,59 +189,9 @@ def build_lingbot_v2_sft_dataset(
             model_config=_namespace(training_model_config),
             config=policy_config,
             processor=processor,
-            use_depth_align=use_depth_align,
+            use_depth_align=bool(align_params),
         )
     return dataset
-
-
-def build_lingbot_v2_sft_dataloader(
-    cfg: Any, world_size: int, global_rank: int, data_paths: Any
-) -> tuple[DataLoader, dict[str, int]]:
-    """Build the V2 micro-batch loader for the shared VLA SFT worker."""
-    from lingbotvla.data import (
-        CollatePipeline,
-        MakeMicroBatchCollator,
-        UnpackDataCollator,
-        VLADataCollatorWithPacking,
-    )
-
-    training_config = read_v2_training_config(
-        cfg.actor.model.lingbotvlav2.training_config_path
-    )
-    dataset = build_lingbot_v2_sft_dataset(cfg, data_paths, training_config)
-    sampler = DistributedSampler(
-        dataset,
-        num_replicas=world_size,
-        rank=global_rank,
-        shuffle=True,
-    )
-    num_workers = int(
-        cfg.data.get("num_workers", training_config["data"].get("num_workers", 4))
-    )
-    data_loader = DataLoader(
-        dataset,
-        batch_size=cfg.actor.micro_batch_size,
-        sampler=sampler,
-        collate_fn=CollatePipeline(
-            [
-                MakeMicroBatchCollator(
-                    num_micro_batch=1,
-                    internal_data_collator=VLADataCollatorWithPacking(),
-                ),
-                UnpackDataCollator(),
-            ]
-        ),
-        num_workers=num_workers,
-        pin_memory=True,
-        drop_last=True,
-        persistent_workers=num_workers > 0,
-    )
-    if len(data_loader) == 0:
-        raise ValueError(
-            f"V2 SFT requires at least {cfg.actor.micro_batch_size} samples per "
-            f"rank for one micro-batch, got {len(sampler)} from {len(dataset)} samples"
-        )
-    return data_loader, {"num_samples": len(dataset)}
 
 
 class _OfficialMicroBatchLoader(StatefulDataLoader):
@@ -283,6 +269,9 @@ class V2OfficialFSDP2Strategy(FSDP2Strategy):
         )
         train = recipe["train"]
         native = model.vla_model
+        align = native.config.align_params
+        if align:
+            model.sft_teachers = V2SftTeachers(align, train["use_compile"])
         native = build_parallelize_model(
             native,
             enable_full_shard=train["enable_full_shard"],
@@ -294,12 +283,13 @@ class V2OfficialFSDP2Strategy(FSDP2Strategy):
             enable_forward_prefetch=train.get("enable_forward_prefetch", False),
             fsdp_llm_blocks=False,
             ignore_norm=False,
-            use_depth_align=bool(train["align_params"]),
+            use_depth_align=bool(align),
             split_fused_experts_from_decoder_fsdp=train.get(
                 "split_fused_experts_from_decoder_fsdp", False
             ),
             vlm_fsdp=train["vlm_fsdp"],
-            use_future_image=recipe["data"]["use_future_image"],
+            use_future_image=bool(align)
+            and recipe["data"].get("use_future_image", False),
         )
         if train["use_compile"]:
             native = torch.compile(native)
@@ -329,7 +319,11 @@ class V2OfficialFSDP2Strategy(FSDP2Strategy):
         load_path: str,
         **kwargs: Any,
     ) -> None:
-        """Restore the individual optimizers held by the Muon wrapper."""
+        """Restore the Muon optimizers from a resumable V2 checkpoint."""
+        for name in ("data.pt", "rng.pt"):
+            path = Path(load_path) / name
+            if not path.is_file():
+                raise FileNotFoundError(f"V2 SFT resume requires {path}")
         super().load_checkpoint(
             model, optimizers.optimizers, lr_schedulers, load_path, **kwargs
         )
@@ -338,66 +332,73 @@ class V2OfficialFSDP2Strategy(FSDP2Strategy):
 class V2SftTeachers:
     """Build the frozen teachers and prepare targets for the V2 policy."""
 
-    def __init__(self, recipe: dict[str, Any]):
-        self.align = recipe["train"]["align_params"]
-        if self.align:
-            from lingbotvla.models.vla.vision_models.module_utils import (
-                build_depth_model,
-                build_video_model,
-            )
+    def __init__(self, align: dict[str, Any], use_compile: bool):
+        from lingbotvla.models.vla.vision_models.module_utils import (
+            build_depth_model,
+            build_video_model,
+        )
 
-            self.depth_models = build_depth_model(self.align)
-            if recipe["train"]["use_compile"]:
-                self.depth_models = tuple(torch.compile(m) for m in self.depth_models)
-            if self.align.get("use_future_video", False):
-                self.video_teacher = build_video_model(self.align["video"])
+        self.align = align
+        self.depth_models = build_depth_model(align)
+        if use_compile:
+            self.depth_models = tuple(torch.compile(m) for m in self.depth_models)
+        if align.get("use_future_video", False):
+            self.video_teacher = build_video_model(align["video"])
 
     def add_targets(
         self, batch: dict[str, Any], device: torch.device, device_type: str
     ) -> dict[str, Any]:
         """Return the batch with the targets requested by the recipe."""
-        if self.align:
-            from lingbotvla.models.vla.vision_models.module_utils import (
-                get_depth_target,
-                get_video_target,
-            )
+        from lingbotvla.models.vla.vision_models.module_utils import (
+            get_depth_target,
+            get_video_target,
+        )
 
-            batch = dict(batch)
-            current = batch.pop("pil_images").to(device)
-            future = batch.pop("future_pil_images").to(device)
-            fps = batch.pop("future_video_effective_fps", None)
-            if isinstance(fps, torch.Tensor):
-                fps = fps.to(device)
-            with (
-                torch.no_grad(),
-                torch.autocast(device_type, dtype=torch.bfloat16),
-            ):
-                batch["depth_targets"], _ = get_depth_target(
-                    self.align["depth"]["model_type"], self.depth_models, current
+        batch = dict(batch)
+        current = batch.pop("pil_images").to(device)
+        use_future_depth = self.align["depth"].get("use_future_depth", False)
+        use_future_video = self.align.get("use_future_video", False)
+        future = None
+        if use_future_depth or use_future_video:
+            future = batch.pop("future_pil_images", None)
+            if future is None:
+                raise ValueError(
+                    "Future alignment requires future_pil_images in the batch."
                 )
-                if self.align["depth"].get("use_future_depth", False):
-                    batch["future_depth_targets"], _ = get_depth_target(
-                        self.align["depth"]["model_type"], self.depth_models, future
-                    )
-                if self.align.get("use_future_video", False):
-                    video = get_video_target(
-                        self.video_teacher,
-                        current,
-                        future,
-                        self.align["video"],
-                        effective_fps=fps,
-                    )
-                    if isinstance(video, dict):
-                        batch["future_video_targets"] = video["patch"]
-                        batch["future_video_cls_targets"] = video.get("cls")
-                        batch["future_video_current_patch"] = video.get("current_patch")
-                    elif isinstance(video, tuple):
-                        (
-                            batch["future_video_targets"],
-                            batch["future_video_cls_targets"],
-                        ) = video
-                    else:
-                        batch["future_video_targets"] = video
+            future = future.to(device)
+        fps = batch.pop("future_video_effective_fps", None)
+        if isinstance(fps, torch.Tensor):
+            fps = fps.to(device)
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type, dtype=torch.bfloat16),
+        ):
+            batch["depth_targets"], _ = get_depth_target(
+                self.align["depth"]["model_type"], self.depth_models, current
+            )
+            if use_future_depth:
+                batch["future_depth_targets"], _ = get_depth_target(
+                    self.align["depth"]["model_type"], self.depth_models, future
+                )
+            if use_future_video:
+                video = get_video_target(
+                    self.video_teacher,
+                    current,
+                    future,
+                    self.align["video"],
+                    effective_fps=fps,
+                )
+                if isinstance(video, dict):
+                    batch["future_video_targets"] = video["patch"]
+                    batch["future_video_cls_targets"] = video.get("cls")
+                    batch["future_video_current_patch"] = video.get("current_patch")
+                elif isinstance(video, tuple):
+                    (
+                        batch["future_video_targets"],
+                        batch["future_video_cls_targets"],
+                    ) = video
+                else:
+                    batch["future_video_targets"] = video
         return batch
 
 
@@ -444,106 +445,3 @@ def build_official_sft_scheduler(
         lr_warmup_ratio=train.get("lr_warmup_ratio", 0),
         lr_decay_ratio=train.get("lr_decay_ratio", 1),
     )
-
-
-class LingbotV2SftRecipe:
-    """Provide the V2 training components to the shared VLA SFT worker."""
-
-    def __init__(self, cfg: DictConfig):
-        self.cfg = cfg
-        self.official = None
-        model_cfg = cfg.actor.model
-        if model_cfg.get("trainability_source") == "official":
-            self.official = read_v2_training_config(
-                model_cfg.lingbotvlav2.training_config_path
-            )
-
-    def build_dataloader(
-        self,
-        world_size: int,
-        rank: int,
-        data_paths: Any,
-        eval_dataset: bool,
-        device_type: str,
-    ) -> tuple[DataLoader, dict[str, int]]:
-        """Build the loader for the selected training recipe."""
-        if eval_dataset:
-            raise ValueError("LingBot-VLA V2 SFT expects training data only")
-        if self.official is None:
-            return build_lingbot_v2_sft_dataloader(
-                self.cfg, world_size, rank, data_paths
-            )
-        return build_official_sft_dataloader(
-            self.cfg, world_size, rank, data_paths, self.official, device_type
-        )
-
-    def build_strategy(
-        self,
-        cfg: DictConfig,
-        world_size: int,
-        dp_group: ProcessGroup,
-        logger: Logger,
-    ) -> V2OfficialFSDP2Strategy | None:
-        """Select upstream sharding for the Official recipe."""
-        if self.official is not None:
-            return V2OfficialFSDP2Strategy(cfg, world_size, dp_group, logger)
-        return None
-
-    def seed_worker(self, rank: int) -> None:
-        """Seed the fallback path per rank. The Official loader seeds itself."""
-        if self.official is None:
-            seed_everything(self.cfg.actor.seed + rank)
-
-    def init_batch_processor(self) -> None:
-        """Construct the teachers after policy construction."""
-        if self.official is not None:
-            self.teachers = V2SftTeachers(self.official)
-
-    def prepare_batch(
-        self,
-        batch: dict[str, Any],
-        device: torch.device,
-        device_type: str,
-    ) -> dict[str, Any]:
-        """Add teacher targets before the policy forward."""
-        if self.official is not None:
-            return self.teachers.add_targets(batch, device, device_type)
-        return batch
-
-    def build_optimizer(self, model: nn.Module) -> Optimizer | None:
-        """Build upstream Muon for the Official recipe."""
-        if self.official is not None:
-            return build_official_sft_optimizer(model, self.official["train"])
-        return None
-
-    def build_lr_scheduler(
-        self,
-        optimizer: Optimizer,
-        optim_config: DictConfig,
-        last_epoch: int,
-    ) -> LRScheduler | None:
-        """Build the upstream learning-rate schedule for the Official recipe."""
-        if self.official is None:
-            return None
-        if last_epoch != -1:
-            raise ValueError("Resume the V2 scheduler through its checkpoint state")
-        return build_official_sft_scheduler(
-            optimizer, self.official["train"], int(optim_config.total_training_steps)
-        )
-
-    def validate_checkpoint(
-        self, data_loader: object, load_path: str | None = None
-    ) -> None:
-        """Require resumable sample and RNG streams for the Official recipe."""
-        if self.official is None:
-            return
-        if not isinstance(data_loader, StatefulDataLoader):
-            raise TypeError(
-                "Official V2 SFT checkpointing requires a StatefulDataLoader, "
-                f"got {type(data_loader).__name__}"
-            )
-        if load_path is not None:
-            for name in ("data.pt", "rng.pt"):
-                path = Path(load_path) / name
-                if not path.is_file():
-                    raise FileNotFoundError(f"V2 SFT resume requires {path}")

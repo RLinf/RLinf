@@ -80,7 +80,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         python toolkits/lerobot/convert_robotwin_to_lerobot.py \
+         PYTHONPATH="$PWD" python toolkits/lerobot/convert_robotwin_to_lerobot.py \
            --raw-root ./click_bell/aloha-agilex_clean_50 \
            --output-root ./robotwin_lerobot/click_bell_clean_50
 
@@ -92,13 +92,26 @@ Setup and Run
 
       **4. Train**
 
-      Copy ``configs/vla/robotwin/robotwin.yaml`` from the source directory installed in step 1. Its default location is ``./.venv/lingbot-vla-v2``. If you set ``LINGBOT_VLA_V2_PATH`` at install time, use that directory. Set ``train.enable_gradient_checkpointing: true`` in your copy for the 8-GPU run. Under ``train.align_params``, set these fields to absolute paths.
+      This LingBot-VLA V2 SFT entry point uses the Official recipe (``actor.model.trainability_source: official``).
 
-      - ``depth.moge_path`` points to ``moge-2-vitb-normal/model.pt``.
-      - ``depth.morgbd_path`` points to ``lingbot-vla-v2-6b/depth/model.pt``.
-      - ``video.ckpt_path`` and ``video.config_path`` point to ``teacher_step_10000.pth`` and ``config.yaml`` under ``lingbot-vla-v2-6b/dino_video/``.
+      Copy ``configs/vla/robotwin/robotwin.yaml`` from the source directory you set up in step 1. Update only the keys shown below in the copy. Replace the example teacher paths with the absolute paths to the files from step 2.
 
-      Set these paths in ``examples/sft/config/robotwin_sft_lingbotvlav2.yaml``. Use the source directory from step 1 for ``config_path`` and point ``training_config_path`` to the edited recipe.
+      .. code-block:: yaml
+
+         train:
+           enable_gradient_checkpointing: true
+           align_params:
+             use_future_video: true
+             depth:
+               model_type: MoRGBD
+               use_future_depth: true
+               moge_path: /path/to/moge-2-vitb-normal/model.pt
+               morgbd_path: /path/to/lingbot-vla-v2-6b/depth/model.pt
+             video:
+               ckpt_path: /path/to/lingbot-vla-v2-6b/dino_video/teacher_step_10000.pth
+               config_path: /path/to/lingbot-vla-v2-6b/dino_video/config.yaml
+
+      Set these paths in ``examples/sft/config/robotwin_sft_lingbotvlav2.yaml``. Use the source directory from step 1 for ``config_path`` and point ``training_config_path`` to the edited copy of ``robotwin.yaml``.
 
       .. code-block:: yaml
 
@@ -110,10 +123,13 @@ Setup and Run
                config_path: /path/to/lingbot-vla-v2
                training_config_path: /path/to/your/robotwin.yaml
                robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-               robot_config_root: /path/to/lingbot-vla-v2/configs/robot_configs
                stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
          data:
            train_data_paths: /path/to/robotwin_train.txt
+
+      Use the upstream recipe to select the training attention backend and robot mapping directory.
+
+      Each manifest entry selects a robot YAML in that directory by name. Set ``robot_config_path`` to the YAML selected for the robot you will evaluate. Set ``stats_path`` to the file named by ``norm_stats`` in that YAML. Relative ``norm_stats`` paths start at the LingBot-VLA V2 source directory.
 
       The example uses Muon on one node with 8 GPUs, 32 samples per GPU, a global batch size of 256, and a 10,000-update scheduler.
 
@@ -125,19 +141,21 @@ Setup and Run
 
       To resume, set ``runner.resume_dir`` to the saved ``global_step_N`` directory. Keep the entire checkpoint, including ``actor/data.pt`` and ``actor/rng.pt``, and use the same training configuration and GPU count.
 
+      If you enable ``data.image_augment`` in the upstream recipe, set RLinf’s ``data.num_workers`` to 0 from the start to support resume.
+
       **5. Evaluate**
 
       SFT uses ``flex_cached`` to process the full sequence in one pass. Evaluation reuses the prefix KV cache, which makes the key sequence longer than the query sequence. It uses ``eager`` because the current ``flex_cached`` mask assumes equal lengths.
 
       The upstream RoboTwin workflow makes the same backend choices in its `SFT recipe <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/configs/vla/robotwin/robotwin.yaml#L36>`__ and `deployment policy <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/deploy/lingbot_vla_v2_policy.py#L289-L290>`__.
 
-      Reuse the RoboTwin checkout and assets from step 1. Copy the model paths from training into ``rollout.model`` in ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml``.
+      Evaluation uses GPU 0 for rollout and GPU 1 for RoboTwin. Set ``ROBOTWIN_PATH`` to your existing checkout if it is outside the RLinf repository. Copy the model paths from training into ``rollout.model`` in ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml``.
 
       Keep the alignment heads enabled to match the SFT checkpoint. Set ``SFT_CHECKPOINT_DIR`` to the absolute path of your ``global_step_N`` directory. Pass the full weights file saved by RLinf.
 
       .. code-block:: bash
 
-         export ROBOTWIN_PATH="$PWD/RoboTwin"
+         export ROBOTWIN_PATH="${ROBOTWIN_PATH:-$PWD/RoboTwin}"
          export ROBOTWIN_ASSETS_PATH="$ROBOTWIN_PATH"
          bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval \
            runner.ckpt_path="${SFT_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
