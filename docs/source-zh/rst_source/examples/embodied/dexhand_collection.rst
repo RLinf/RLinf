@@ -73,7 +73,7 @@ Franka 灵巧手数据采集
 硬件与安全准备
 --------------
 
-开始采集前，先完成基础环境安装（:doc:`../../start/installation`）以及 :doc:`franka_dexhand` 中的 Franka 与睿研灵巧手配置，包含 ``RLinf-dexterous-hands[glove]>=0.2.0``、可选 ``backend: franka_ros`` 与 ``glove_config.pipeline_config``。
+开始采集前，先完成基础环境安装（:doc:`../../start/installation`）以及 :doc:`franka_dexhand` 中的 Franka 与睿研灵巧手配置，包含 ``RLinf-dexterous-hands[glove]>=0.2.0`` 与 ``glove_config.pipeline_config``。
 
 已启用的相机默认按 ``camera_serials`` 顺序命名为 ``wrist_1``、``wrist_2`` 等，也可在 ``override_cfg.camera_names`` 中重命名。``camera_keys`` 中的每个视角都须对应一台已启用相机。
 

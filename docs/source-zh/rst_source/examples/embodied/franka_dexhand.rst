@@ -103,17 +103,9 @@ Franka 灵巧手
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh embodied --env franka && source .venv/bin/activate
 
-      如果复用旧版 ``franka`` 环境，先升级外部灵巧手依赖包以启用解耦管线与反馈检查参数：
-
-      .. code-block:: bash
-
-         pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"
-
-      Franka 机械臂默认使用 ``franky`` 后端。如需在 Ubuntu 20.04 上通过 ROS Noetic 与 ``serl_franka_controllers`` 控制机械臂，按 :doc:`franka` 在控制节点安装 ``franka-ros`` 环境，并在 ``cluster.node_groups[*].hardware.configs[*]`` 中添加 ``backend: franka_ros``。
-
       **2. 检查硬件并配置遥操作**
 
-      将 Franka 切换至引导模式并移到任务目标位姿，在 Franka Desk 中解锁 FCI，然后运行控制器自检脚本（在交互提示中输入 ``getpos_euler`` 读取位姿；使用 ROS 后端时附加 ``--backend franka_ros``）：
+      将 Franka 切换至引导模式并移到任务目标位姿，在 Franka Desk 中解锁 FCI，然后运行控制器自检脚本（在交互提示中输入 ``getpos_euler`` 读取位姿）：
 
       .. code-block:: bash
 
@@ -135,7 +127,6 @@ Franka 灵巧手
                  configs:
                    - robot_ip: ROBOT_IP
                      node_rank: 1
-                     # backend: franka_ros  # 可选：默认使用 franky
                      end_effector_type: ruiyan_hand
                      end_effector_config: {port: /dev/ttyUSB0, require_feedback: true}
 
