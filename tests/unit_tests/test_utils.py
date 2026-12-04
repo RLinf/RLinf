@@ -2860,7 +2860,10 @@ class TestMegatronModelConfig:
         hf.text_config.vocab_size = 1024
         hf.save_pretrained(ckpt_dir)
 
-        cfg_dir = Path(__file__).resolve().parents[2] / "examples/agent/qwen35/config"
+        cfg_dir = (
+            Path(__file__).resolve().parents[2]
+            / "tests/e2e_tests/agent/qwen35_image_alignment"
+        )
         with initialize_config_dir(version_base=None, config_dir=str(cfg_dir)):
             cfg = compose(
                 config_name="image_alignment",

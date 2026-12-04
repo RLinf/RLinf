@@ -352,7 +352,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
    .. code-block:: bash
 
-      bash examples/agent/qwen35/run_image_alignment.sh \
+      bash tests/e2e_tests/agent/qwen35_image_alignment/run.sh \
           rollout.model.model_path=/path/to/Qwen3.5-4B
 
 4. 配置与启动

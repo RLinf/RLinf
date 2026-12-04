@@ -147,7 +147,7 @@ if __name__ == "__main__":
             placement_overrides = [f"cluster.component_placement.actor=0-{cards - 1}"]
 
     here = Path(__file__).resolve().parent
-    with initialize_config_dir(version_base=None, config_dir=str(here / "config")):
+    with initialize_config_dir(version_base=None, config_dir=str(here)):
         cfg = compose(
             config_name=args.config_name,
             overrides=[*placement_overrides, *hydra_overrides],

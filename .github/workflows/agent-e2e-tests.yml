@@ -721,6 +721,17 @@ jobs:
           bash tests/e2e_tests/reasoning/run.sh glm47-flash-grpo-mbridge-sgl
           rm -rf /workspace/results/glm47-flash-megatron-mbridge/
 
+      - name: Check Qwen3-VL multimodal image alignment with SGLang and Megatron-Bridge
+        timeout-minutes: 20
+        run: |
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/agent/qwen35_image_alignment/run.sh image_alignment \
+            rollout.model.model_type=qwen3_vl \
+            actor.model.model_type=qwen3_vl \
+            critic.model.model_type=qwen3_vl \
+            cluster.component_placement.actor=0-1
+
       - name: Clean up
         if: always()
         run: |
