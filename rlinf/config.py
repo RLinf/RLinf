@@ -654,11 +654,21 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         param_dtype = config.mixed_precision.param_dtype
         reduce_dtype = config.mixed_precision.reduce_dtype
         buffer_dtype = config.mixed_precision.buffer_dtype
+        output_dtype = config.mixed_precision.get("output_dtype", None)
+        is_fsdp2 = str(config.get("strategy", "fsdp")).strip().lower() == "fsdp2"
 
-        all_none = param_dtype is None and reduce_dtype is None and buffer_dtype is None
+        all_none = (
+            param_dtype is None
+            and reduce_dtype is None
+            and (is_fsdp2 or buffer_dtype is None)
+            and output_dtype is None
+        )
 
         all_fp32 = (
-            param_dtype == "fp32" and reduce_dtype == "fp32" and buffer_dtype == "fp32"
+            param_dtype == "fp32"
+            and reduce_dtype == "fp32"
+            and (is_fsdp2 or buffer_dtype == "fp32")
+            and output_dtype in (None, "fp32")
         )
 
         use_fsdp_mixed_precision = not (all_none or all_fp32)
