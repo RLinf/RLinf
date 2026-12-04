@@ -722,3 +722,65 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
 
     with pytest.raises(AssertionError, match=r"env.train.envs.maniskill needs"):
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
+
+
+@pytest.mark.parametrize(
+    ("obs_ret", "infos_ret", "expected_obs", "expected_env_info"),
+    [
+        (
+            {"states": torch.ones(1, 2)},
+            {"episode": {"success_once": torch.tensor([True])}},
+            {"states": torch.ones(1, 2)},
+            {"success_once": torch.tensor([True])},
+        ),
+        (
+            [{"states": torch.zeros(1, 2)}],
+            [],
+            {"states": torch.zeros(1, 2)},
+            {},
+        ),
+        (
+            [{"states": torch.zeros(1, 2)}],
+            [None],
+            {"states": torch.zeros(1, 2)},
+            {},
+        ),
+    ],
+)
+def test_env_evaluate_step_handles_non_sequence_and_empty_infos(
+    obs_ret, infos_ret, expected_obs, expected_env_info
+):
+    class _StubEvalEnv:
+        def chunk_step(self, chunk_actions):
+            del chunk_actions
+            return (
+                obs_ret,
+                torch.zeros(1, 1),
+                torch.tensor([[True]]),
+                torch.tensor([[False]]),
+                infos_ret,
+            )
+
+    eval_cfg = OmegaConf.create(_env("maniskill", 1, auto_reset=True))
+    worker = object.__new__(EnvWorker)
+    worker.eval_assignment = EnvLayout(eval_cfg, world_size=1, path="env.eval").assign(
+        0
+    )
+    worker.model_cfg = OmegaConf.create(
+        {
+            "model_type": "mlp_policy",
+            "num_action_chunks": 1,
+            "action_dim": 4,
+            "policy_setup": "panda",
+        }
+    )
+    worker.use_external_reward_model = False
+    worker.eval_env_list = [_StubEvalEnv()]
+
+    env_output, env_info = worker.env_evaluate_step(torch.zeros(1, 1, 4), stage_id=0)
+
+    assert torch.equal(env_output.obs["states"], expected_obs["states"])
+    assert isinstance(env_output.env_infos, dict)
+    assert env_info.keys() == expected_env_info.keys()
+    for key, expected_val in expected_env_info.items():
+        assert torch.equal(env_info[key], expected_val)

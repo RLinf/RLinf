@@ -141,6 +141,8 @@ class FSDPSftWorker(FSDPModelManager, Worker):
         eval_data_iter = iter(self.eval_data_loader)
 
         with self.worker_timer():
+            if self.is_weight_offloaded:
+                self.load_param_and_grad(self.device)
             eval_step = len(eval_data_iter)
             eval_pbar = tqdm(
                 initial=0,
@@ -165,6 +167,10 @@ class FSDPSftWorker(FSDPModelManager, Worker):
 
     def run_training(self):
         with self.worker_timer():
+            if self.is_weight_offloaded:
+                self.load_param_and_grad(self.device)
+            if self.is_optimizer_offloaded:
+                self.load_optimizer(self.device)
             self.model.train()
 
             metrics = {}
