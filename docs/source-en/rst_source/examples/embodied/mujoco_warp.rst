@@ -9,6 +9,8 @@ MuJoCo Warp RL
 
 Use this recipe to train an MLP policy with PPO on five classic MuJoCo locomotion tasks. `MuJoCo Warp (MJWarp) <https://github.com/google-deepmind/mujoco_warp>`__ runs the worlds in one RLinf env worker together on an NVIDIA GPU. Each physics substep is one batched call, and a control step repeats that call for the task's frame skip: 5 for half_cheetah, ant, and humanoid, and 4 for hopper and walker2d. This page covers how those tasks are defined, their dimensions, installation, launch commands, and validation results.
 
+MuJoCo Warp powers two tasks in RLinf: Locomotion, covered on this page, and :doc:`G1 Motion Tracking <g1_mimic>`, where SuperMimic trains whole-body tracking policies on the Unitree G1.
+
 Overview
 --------
 

@@ -9,6 +9,8 @@ MuJoCo Warp 强化学习
 
 本页介绍如何用 PPO 在五个经典 MuJoCo 运动控制任务上训练 MLP policy，并说明这些任务如何定义、维度、安装方法、启动命令和验证结果。`MuJoCo Warp (MJWarp) <https://github.com/google-deepmind/mujoco_warp>`__ 在 NVIDIA GPU 上把一个 RLinf env worker 里的全部 world 一起推进。每个物理子步是一次批量调用，一个控制步会按该任务的 frame skip 重复这次调用：half_cheetah、ant、humanoid 为 5，hopper、walker2d 为 4。
 
+MuJoCo Warp 在 RLinf 里跑两个任务：本页的运动控制，以及 :doc:`G1 动作跟踪 <g1_mimic>`\ （SuperMimic 在 Unitree G1 上的全身动作跟踪）。
+
 概览
 ----
 

@@ -48,12 +48,6 @@
 
       在 MuJoCo Franka-Sim 任务上用 PPO 或 SAC 训练 MLP 和 CNN policy。
 
-   .. grid-item-card:: G1 动作跟踪
-      :link: embodied/g1_mimic
-      :link-type: doc
-
-      MuJoCo Warp 中的 Unitree G1 全身动作跟踪环境。
-
    .. grid-item-card:: Genesis
       :img-top: https://raw.githubusercontent.com/YilingQiao/Genesis/readme-assets/videos/HeroShot_Final.png
       :img-alt: Genesis 仿真平台
@@ -111,10 +105,8 @@
    .. grid-item-card:: MuJoCo Warp
       :img-top: https://raw.githubusercontent.com/google-deepmind/mujoco_warp/main/benchmarks/humanoid/rollout_three_humanoids.webp
       :img-alt: MuJoCo Warp 运动控制
-      :link: embodied/mujoco_warp
-      :link-type: doc
 
-      在五个 GPU 加速运动控制任务上用 PPO 训练 MLP policy。
+      GPU 加速物理仿真，覆盖两个任务：\ :doc:`运动控制 <embodied/mujoco_warp>`\ （MLP + PPO 跑五个经典任务）和 :doc:`G1 动作跟踪 <embodied/g1_mimic>`\ （SuperMimic 全身跟踪）。
 
    .. grid-item-card:: PolaRiS
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/polaris.png

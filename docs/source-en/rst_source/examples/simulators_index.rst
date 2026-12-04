@@ -48,12 +48,6 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
 
       Train MLP and CNN policies with PPO or SAC on MuJoCo Franka-Sim tasks.
 
-   .. grid-item-card:: G1 Motion Tracking
-      :link: embodied/g1_mimic
-      :link-type: doc
-
-      The Unitree G1 whole-body tracking environment in MuJoCo Warp.
-
    .. grid-item-card:: Genesis
       :img-top: https://raw.githubusercontent.com/YilingQiao/Genesis/readme-assets/videos/HeroShot_Final.png
       :img-alt: Genesis simulator
@@ -111,10 +105,8 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
    .. grid-item-card:: MuJoCo Warp
       :img-top: https://raw.githubusercontent.com/google-deepmind/mujoco_warp/main/benchmarks/humanoid/rollout_three_humanoids.webp
       :img-alt: MuJoCo Warp locomotion
-      :link: embodied/mujoco_warp
-      :link-type: doc
 
-      Train MLP policies with PPO on five GPU-accelerated locomotion tasks.
+      GPU-accelerated physics for two tasks: :doc:`Locomotion <embodied/mujoco_warp>` (MLP + PPO on five classic tasks) and :doc:`G1 Motion Tracking <embodied/g1_mimic>` (SuperMimic whole-body tracking).
 
    .. grid-item-card:: PolaRiS
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/polaris.png
