@@ -1559,6 +1559,126 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
+_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
+
+
+def _effective_openpi_embed_dtype(
+    embed_precision, precision_dtype: torch.dtype | None
+) -> torch.dtype:
+    resolved = (
+        precision_dtype
+        if embed_precision is None
+        else torch_dtype_from_precision(embed_precision)
+    )
+    return torch.bfloat16 if resolved is None else resolved
+
+
+def _validate_rollout_precision_cfg(
+    cfg: DictConfig, model_type: SupportedModel, only_eval: bool
+) -> None:
+    rollout_cfg = cfg.get("rollout") or {}
+    match_actor_precision = rollout_cfg.get("match_actor_precision", False)
+    if not isinstance(match_actor_precision, bool):
+        raise ValueError(
+            "Expected a boolean for rollout.match_actor_precision, "
+            f"got {match_actor_precision!r}."
+        )
+    if not match_actor_precision:
+        return
+
+    if only_eval:
+        raise ValueError(
+            "rollout.match_actor_precision=True is not supported when only_eval=True "
+            "or task_type='embodied_eval'."
+        )
+    if model_type not in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS:
+        supported = ", ".join(m.value for m in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS)
+        raise ValueError(
+            f"rollout.match_actor_precision=True currently only supports {supported}, "
+            f"got model_type={model_type.value!r}."
+        )
+    if rollout_cfg.get("rollout_backend", "huggingface") != "huggingface":
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            "rollout.rollout_backend='huggingface'."
+        )
+    actor_cfg = cfg.get("actor")
+    if actor_cfg is None or actor_cfg.get("training_backend") != "fsdp":
+        raise ValueError(
+            "rollout.match_actor_precision=True requires actor.training_backend='fsdp'."
+        )
+
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    if fsdp_cfg.get("strategy", "fsdp") != "fsdp":
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            "actor.fsdp_config.strategy='fsdp'."
+        )
+    if OmegaConf.select(cfg, "actor.fsdp_config.amp_autocast.enabled", default=False):
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            "actor.fsdp_config.amp_autocast.enabled=False."
+        )
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    if torch_dtype_from_precision(mp_cfg.get("param_dtype", None)) is not None and (
+        mp_cfg.get("cast_root_forward_inputs", True)
+        or mp_cfg.get("cast_forward_inputs", True)
+    ):
+        raise ValueError(
+            "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
+            "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
+            "and cast_forward_inputs=False."
+        )
+
+    weight_syncer_cfg = cfg.get("weight_syncer") or {}
+    if weight_syncer_cfg.get("type", "bucket") == "bucket":
+        bucket_dtype = OmegaConf.select(
+            cfg, "weight_syncer.bucket.bucket_dtype", default=None
+        )
+        if (
+            bucket_dtype is not None
+            and torch_dtype_from_precision(bucket_dtype) != torch.float32
+        ):
+            raise ValueError(
+                "rollout.match_actor_precision=True with bucket weight sync requires "
+                "weight_syncer.bucket.bucket_dtype to be null or fp32, "
+                f"got {bucket_dtype!r}."
+            )
+
+    actor_model_cfg = actor_cfg.model
+    rollout_model_cfg = rollout_cfg.get("model") or {}
+    actor_precision = torch_dtype_from_precision(actor_model_cfg.get("precision", None))
+    if "precision" in rollout_model_cfg:
+        rollout_precision = torch_dtype_from_precision(
+            rollout_model_cfg.get("precision")
+        )
+        if rollout_precision != actor_precision:
+            raise ValueError(
+                "rollout.match_actor_precision=True requires rollout.model.precision "
+                f"({rollout_model_cfg.get('precision')!r}) to match "
+                f"actor.model.precision ({actor_model_cfg.get('precision')!r})."
+            )
+    if model_type == SupportedModel.OPENPI:
+        rollout_openpi_cfg = rollout_model_cfg.get("openpi") or {}
+        if "embed_dtype" in rollout_openpi_cfg:
+            rollout_embed = rollout_openpi_cfg.get("embed_dtype")
+            actor_embed = OmegaConf.select(
+                cfg, "actor.model.openpi.embed_dtype", default=None
+            )
+            actor_embed_dtype = _effective_openpi_embed_dtype(
+                actor_embed, actor_precision
+            )
+            rollout_embed_dtype = _effective_openpi_embed_dtype(
+                rollout_embed, actor_precision
+            )
+            if rollout_embed_dtype != actor_embed_dtype:
+                raise ValueError(
+                    "rollout.match_actor_precision=True requires "
+                    f"rollout.model.openpi.embed_dtype ({rollout_embed!r}) to match "
+                    f"actor effective embed_dtype ({actor_embed_dtype})."
+                )
+
+
 def validate_embodied_cfg(cfg):
     only_eval = (
         cfg.runner.get("only_eval", False)
@@ -1578,6 +1698,7 @@ def validate_embodied_cfg(cfg):
         f"Supported embodied models: {sorted([x.value for x in EMBODIED_MODEL])}; "
         f"supported diffusion models: {sorted([x.value for x in DIFFUSION_MODELS])}."
     )
+    _validate_rollout_precision_cfg(cfg, model_type, only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
         assert adapter.get("path"), (

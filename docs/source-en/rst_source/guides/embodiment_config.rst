@@ -269,6 +269,13 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
      - Model checkpoint path used by rollout (may match the actor).
    * - ``rollout.model.precision``
      - Inference precision for rollout.
+   * - ``rollout.match_actor_precision``
+     - Mirror the FSDP1 actor's mixed-precision policies (including per-wrapper
+       ``wrappers`` and ``mixed_precision_rules``) onto the unsharded Hugging Face
+       rollout replica before weight sync (default ``false``). Currently only
+       supported for OpenPI (``openpi``) with FSDP1, AMP disabled, root input
+       casts disabled, and matching rollout/actor storage precision. See
+       :doc:`../examples/embodied/pi0`.
 
 actor
 ---------------

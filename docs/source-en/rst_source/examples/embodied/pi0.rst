@@ -456,6 +456,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
+   - **Rollout/actor FSDP mixed-precision alignment**: When the actor uses ``hybrid_engines/openpi_fsdp`` (or custom per-wrapper ``mixed_precision_rules``) with ``actor.model.precision: fp32``, set ``rollout.match_actor_precision: true`` and ``rollout.model.precision: fp32`` so the unsharded Hugging Face rollout replica mirrors each FSDP1 wrapper's parameter/buffer dtypes and input casts before weight sync. Requires FSDP1 with AMP disabled, root ``cast_root_forward_inputs: false`` and ``cast_forward_inputs: false``, and (for bucket weight sync) ``bucket_dtype: null`` or ``fp32``; currently supported for OpenPI only.
 
    **Minimum test case and OOM tuning**
 

@@ -258,6 +258,12 @@ rollout
      - rollout 使用的模型检查点路径（可与 Actor 相同）。
    * - ``rollout.model.precision``
      - rollout 的推理精度。
+   * - ``rollout.match_actor_precision``
+     - 在权重同步前将 FSDP1 actor 的混合精度策略（包括按 wrapper 配置的
+       ``wrappers`` 与 ``mixed_precision_rules``）镜像到未分片的 Hugging Face
+       rollout 模型（默认 ``false``）。当前仅开放给 OpenPI（``openpi``），要求
+       FSDP1、关闭 AMP、关闭根级输入转换且 rollout 与 actor 存储精度一致。参见
+       :doc:`../examples/embodied/pi0`。
 
 actor
 ---------------

@@ -228,6 +228,11 @@ class MultiStepRolloutWorker(Worker):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             self.hf_model.load_state_dict(model_dict)
 
+        if self.cfg.rollout.get("match_actor_precision", False):
+            from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+            apply_mixed_precision(self.hf_model, self.cfg.actor)
+
         self.prefix_runtime = PrefixRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"
         )
