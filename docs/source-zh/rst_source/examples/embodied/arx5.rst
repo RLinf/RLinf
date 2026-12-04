@@ -1,5 +1,5 @@
-ARX X5 配置与 OpenPI 微调
-==========================
+ARX X5
+======
 
 .. figure:: https://arx-global.us/assets/img/x5.webp
    :align: center
