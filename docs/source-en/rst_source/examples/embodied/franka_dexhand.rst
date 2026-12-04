@@ -156,7 +156,7 @@ Setup and Run
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` accepts either an inline mapping (shown above) or the path to a YAML file containing the independent ``glove``, ``retargeting``, and ``hand`` sections. The package bundles a ``psiglove_1`` example as ``builtin:psiglove_1_ruiyan_left``. A ``psiglove_2`` glove needs a ``retargeting.mapping_file`` with ADC endpoints measured on that glove.
+      ``pipeline_config`` accepts either an inline mapping (shown above) or the path to a YAML file containing the independent ``glove``, ``retargeting``, and ``hand`` sections. The package bundles ``builtin:psiglove_1_ruiyan_left`` and ``builtin:psiglove_2_ruiyan_left``. The ``psiglove_2`` calibration holds reference ADC endpoints measured on one glove; copy the config and re-measure ``retargeting.mapping_file`` for your own glove.
 
       During teleoperation, the SpaceMouse puck drives 6-D arm motion and the data glove drives 6-D finger articulation:
 
@@ -211,7 +211,7 @@ Setup and Run
               require_feedback: true
 
             glove_config:
-              pipeline_config: builtin:psiglove_1_ruiyan_left
+              pipeline_config: builtin:psiglove_2_ruiyan_left
               frequency: 60
               joint_lower_limits: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
               joint_upper_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
