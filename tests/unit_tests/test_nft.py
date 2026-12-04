@@ -383,6 +383,7 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
 ):
     import torch.nn as nn
 
+    import rlinf.hybrid_engines.fsdp.mixed_precision as mp_mod
     import rlinf.workers.actor.fsdp_nft_policy_worker as nft_worker_mod
     from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
 
@@ -400,6 +401,14 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
             return {"v_theta": self.head(h.to(self.head.weight.dtype))}
 
     monkeypatch.setattr(nft_worker_mod, "clear_memory", lambda sync=True: None)
+    seen_requires_grad: list[list[bool]] = []
+    orig_apply_mixed_precision = mp_mod.apply_mixed_precision
+
+    def spy_apply_mixed_precision(model, actor_cfg):
+        seen_requires_grad.append([p.requires_grad for p in model.parameters()])
+        return orig_apply_mixed_precision(model, actor_cfg)
+
+    monkeypatch.setattr(mp_mod, "apply_mixed_precision", spy_apply_mixed_precision)
 
     cfg_dict = {
         "actor": {
@@ -449,6 +458,13 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
 
     assert v_old.shape == (2, 4)
     assert worker._cached_ref_model is not None
+    if match_actor_precision is True:
+        assert len(seen_requires_grad) == 1
+        assert all(seen_requires_grad[0])
+    else:
+        assert seen_requires_grad == []
+    assert all(not p.requires_grad for p in worker._cached_ref_model.parameters())
+    assert not worker._cached_ref_model.training
     expected_backbone_dtype = (
         torch.bfloat16 if match_actor_precision is True else torch.float32
     )

@@ -1613,6 +1613,11 @@ def _validate_rollout_precision_cfg(
             "rollout.match_actor_precision=True requires "
             f"actor.fsdp_config.strategy in ('fsdp', 'fsdp2'), got {strategy!r}."
         )
+    if model_type == SupportedModel.OPENPI and strategy == "fsdp2":
+        raise ValueError(
+            "rollout.match_actor_precision=True for model_type='openpi' requires "
+            "actor.fsdp_config.strategy='fsdp'; got 'fsdp2'."
+        )
     if OmegaConf.select(cfg, "actor.fsdp_config.amp_autocast.enabled", default=False):
         raise ValueError(
             "rollout.match_actor_precision=True requires "
@@ -1622,8 +1627,8 @@ def _validate_rollout_precision_cfg(
     root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
     if strategy == "fsdp":
         if root_param_dtype is not None and (
-            mp_cfg.get("cast_root_forward_inputs", True)
-            or mp_cfg.get("cast_forward_inputs", True)
+            mp_cfg.get("cast_root_forward_inputs", True) is not False
+            or mp_cfg.get("cast_forward_inputs", True) is not False
         ):
             raise ValueError(
                 "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
@@ -1631,7 +1636,10 @@ def _validate_rollout_precision_cfg(
                 "and cast_forward_inputs=False."
             )
     else:
-        if root_param_dtype is not None and mp_cfg.get("cast_forward_inputs", True):
+        if (
+            root_param_dtype is not None
+            and mp_cfg.get("cast_forward_inputs", True) is not False
+        ):
             raise ValueError(
                 "rollout.match_actor_precision=True with FSDP2 mixed_precision.param_dtype "
                 "requires actor.fsdp_config.mixed_precision.cast_forward_inputs=False."

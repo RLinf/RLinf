@@ -489,11 +489,17 @@ class FSDP2Plan:
 def build_fsdp2_mixed_precision(config: Mapping | None) -> MixedPrecisionPolicy:
     """Build FSDP2 ``MixedPrecisionPolicy`` from an ``fsdp_config`` mapping."""
     mp_cfg = (config or {}).get("mixed_precision") or {}
+    cast_forward_inputs = mp_cfg.get("cast_forward_inputs", True)
+    if not isinstance(cast_forward_inputs, bool):
+        raise ValueError(
+            "MixedPrecisionPolicy.cast_forward_inputs must be a boolean, "
+            f"got {cast_forward_inputs!r}."
+        )
     return MixedPrecisionPolicy(
         param_dtype=torch_dtype_from_precision(mp_cfg.get("param_dtype", None)),
         reduce_dtype=torch_dtype_from_precision(mp_cfg.get("reduce_dtype", None)),
         output_dtype=torch_dtype_from_precision(mp_cfg.get("output_dtype", None)),
-        cast_forward_inputs=mp_cfg.get("cast_forward_inputs", True),
+        cast_forward_inputs=cast_forward_inputs,
     )
 
 

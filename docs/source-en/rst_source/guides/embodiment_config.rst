@@ -270,14 +270,13 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
    * - ``rollout.model.precision``
      - Inference precision for rollout.
    * - ``rollout.match_actor_precision``
-     - Mirror the FSDP1 or FSDP2 actor's mixed-precision policies under
-       ``actor.fsdp_config`` onto the unsharded Hugging Face rollout replica
-       before weight sync (default ``false``). This mode requires AMP autocast
-       and root input/output casts to be disabled, ``rollout.model.precision``
-       to match ``actor.model.precision``, and
-       ``weight_syncer.bucket.bucket_dtype`` to stay unset or FP32 for bucket
-       weight sync. It supports OpenPI; see :doc:`../examples/embodied/pi0` for
-       the full configuration.
+     - Apply the OpenPI actor's FSDP1 mixed-precision configuration under
+       ``actor.fsdp_config`` to the unsharded Hugging Face rollout model before
+       weight sync (default ``false``). Disable AMP autocast and root
+       input/output casts, and match rollout and actor model precision. For
+       bucket weight sync, set ``weight_syncer.bucket.bucket_dtype`` to
+       ``null`` or ``fp32``. See :doc:`../examples/embodied/pi0` for the
+       OpenPI FSDP1 configuration.
 
 actor
 ---------------

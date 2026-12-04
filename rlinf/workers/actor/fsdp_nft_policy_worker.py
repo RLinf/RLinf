@@ -375,8 +375,6 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 # Compiling the reference model adds repeated compilation and cache overhead.
                 if hasattr(ref_config, "compile_transformer_forward"):
                     ref_config.compile_transformer_forward = False
-                ref_model.eval()
-                ref_model.requires_grad_(False)
                 if OmegaConf.select(
                     self.cfg, "rollout.match_actor_precision", default=False
                 ):
@@ -385,6 +383,8 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                     )
 
                     apply_mixed_precision(ref_model, self.cfg.actor)
+                ref_model.requires_grad_(False)
+                ref_model.eval()
                 prepare_reference = getattr(
                     ref_model, "prepare_nft_reference_model", None
                 )

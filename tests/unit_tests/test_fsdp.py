@@ -2812,8 +2812,10 @@ def test_apply_mixed_precision_weight_sync_roundtrip():
         )
 
 
-def test_validate_rollout_match_actor_precision_config():
+def test_validate_rollout_match_actor_precision_config(monkeypatch):
+    import rlinf.config as config_mod
     from rlinf.config import SupportedModel, _validate_rollout_precision_cfg
+    from rlinf.hybrid_engines.fsdp.utils import build_fsdp2_mixed_precision
 
     def make_cfg(**overrides):
         base = {
@@ -2832,6 +2834,8 @@ def test_validate_rollout_match_actor_precision_config():
                 },
                 "fsdp_config": {
                     "strategy": "fsdp",
+                    "sharding_strategy": "full_shard",
+                    "use_orig_params": True,
                     "amp_autocast": {"enabled": False},
                     "mixed_precision": {
                         "param_dtype": "bf16",
@@ -2840,14 +2844,30 @@ def test_validate_rollout_match_actor_precision_config():
                         "cast_forward_inputs": False,
                         "cast_root_forward_inputs": False,
                     },
+                    "wrappers": {
+                        "projections": {"module_names": ["action_*proj"]},
+                    },
+                    "mixed_precision_policies": {
+                        "fp32": {
+                            "param_dtype": "fp32",
+                            "reduce_dtype": "fp32",
+                            "buffer_dtype": "fp32",
+                        }
+                    },
+                    "mixed_precision_rules": {"projections": "fp32"},
                 },
             },
             "weight_syncer": {"type": "patch"},
         }
         return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
 
-    # Valid OpenPI + FSDP1 mixed-precision config passes.
-    _validate_rollout_precision_cfg(make_cfg(), SupportedModel.OPENPI, only_eval=False)
+    # Valid OpenPI + FSDP1 mixed-precision config passes both validate_fsdp_cfg
+    # and _validate_rollout_precision_cfg.
+    valid_openpi_cfg = make_cfg()
+    validate_fsdp_cfg(valid_openpi_cfg.actor)
+    _validate_rollout_precision_cfg(
+        valid_openpi_cfg, SupportedModel.OPENPI, only_eval=False
+    )
     # Omitted/empty rollout.model and weight_syncer branches do not crash OmegaConf.select.
     minimal_cfg = OmegaConf.create(
         {
@@ -2888,8 +2908,9 @@ def test_validate_rollout_match_actor_precision_config():
             SupportedModel.OPENPI,
             only_eval=False,
         )
-    # Valid FSDP2 config (without FSDP1-only cast_root_forward_inputs).
-    fsdp2_cfg = OmegaConf.create(
+
+    # OpenPI + FSDP2 is rejected by _validate_rollout_precision_cfg regardless of param_dtype.
+    openpi_fsdp2_cfg = OmegaConf.create(
         {
             "runner": {"task_type": "embodied", "only_eval": False},
             "rollout": {
@@ -2916,24 +2937,6 @@ def test_validate_rollout_match_actor_precision_config():
             },
             "weight_syncer": {"type": "patch"},
         }
-    )
-    _validate_rollout_precision_cfg(fsdp2_cfg, SupportedModel.OPENPI, only_eval=False)
-    _validate_rollout_precision_cfg(
-        OmegaConf.merge(
-            fsdp2_cfg,
-            {
-                "actor": {
-                    "fsdp_config": {
-                        "mixed_precision": {
-                            "param_dtype": None,
-                            "cast_forward_inputs": True,
-                        }
-                    }
-                }
-            },
-        ),
-        SupportedModel.OPENPI,
-        only_eval=False,
     )
 
     invalid_cases = [
@@ -2974,71 +2977,55 @@ def test_validate_rollout_match_actor_precision_config():
             "actor.fsdp_config.strategy in",
         ),
         (
+            openpi_fsdp2_cfg,
+            SupportedModel.OPENPI,
+            False,
+            "for model_type='openpi' requires actor.fsdp_config.strategy='fsdp'",
+        ),
+        (
+            OmegaConf.merge(
+                openpi_fsdp2_cfg,
+                {"actor": {"fsdp_config": {"mixed_precision": {"param_dtype": None}}}},
+            ),
+            SupportedModel.OPENPI,
+            False,
+            "for model_type='openpi' requires actor.fsdp_config.strategy='fsdp'",
+        ),
+        (
             make_cfg(actor={"fsdp_config": {"amp_autocast": {"enabled": True}}}),
             SupportedModel.OPENPI,
             False,
             "amp_autocast.enabled=False",
         ),
-        (
-            make_cfg(
-                actor={
-                    "fsdp_config": {"mixed_precision": {"cast_forward_inputs": True}}
-                }
-            ),
-            SupportedModel.OPENPI,
-            False,
-            "cast_root_forward_inputs=False and cast_forward_inputs=False",
-        ),
-        (
-            OmegaConf.merge(
-                fsdp2_cfg,
-                {
-                    "actor": {
+        *(
+            (
+                make_cfg(
+                    actor={
                         "fsdp_config": {
-                            "mixed_precision": {"cast_forward_inputs": True}
+                            "mixed_precision": {"cast_forward_inputs": bad_flag}
                         }
                     }
-                },
-            ),
-            SupportedModel.OPENPI,
-            False,
-            "FSDP2 mixed_precision.param_dtype requires .*cast_forward_inputs=False",
+                ),
+                SupportedModel.OPENPI,
+                False,
+                "cast_root_forward_inputs=False and cast_forward_inputs=False",
+            )
+            for bad_flag in (True, None, 0)
         ),
-        (
-            OmegaConf.merge(
-                fsdp2_cfg,
-                {
-                    "actor": {
-                        "fsdp_config": {"mixed_precision": {"output_dtype": "fp32"}}
+        *(
+            (
+                make_cfg(
+                    actor={
+                        "fsdp_config": {
+                            "mixed_precision": {"cast_root_forward_inputs": bad_flag}
+                        }
                     }
-                },
-            ),
-            SupportedModel.OPENPI,
-            False,
-            "output_dtype=null",
-        ),
-        (
-            OmegaConf.merge(
-                fsdp2_cfg,
-                {"actor": {"fsdp_config": {"amp_autocast": {"enabled": True}}}},
-            ),
-            SupportedModel.OPENPI,
-            False,
-            "amp_autocast.enabled=False",
-        ),
-        (
-            OmegaConf.merge(
-                fsdp2_cfg,
-                {
-                    "weight_syncer": {
-                        "type": "bucket",
-                        "bucket": {"bucket_dtype": "bf16"},
-                    }
-                },
-            ),
-            SupportedModel.OPENPI,
-            False,
-            "bucket_dtype to be null or fp32",
+                ),
+                SupportedModel.OPENPI,
+                False,
+                "cast_root_forward_inputs=False and cast_forward_inputs=False",
+            )
+            for bad_flag in (True, None, 0)
         ),
         *(
             (
@@ -3076,6 +3063,139 @@ def test_validate_rollout_match_actor_precision_config():
     for cfg, model_type, only_eval, pattern in invalid_cases:
         with pytest.raises(ValueError, match=pattern):
             _validate_rollout_precision_cfg(cfg, model_type, only_eval=only_eval)
+
+    # build_fsdp2_mixed_precision rejects non-boolean cast_forward_inputs.
+    assert (
+        build_fsdp2_mixed_precision(
+            {"mixed_precision": {"cast_forward_inputs": False}}
+        ).cast_forward_inputs
+        is False
+    )
+    assert (
+        build_fsdp2_mixed_precision(
+            {"mixed_precision": {"cast_forward_inputs": True}}
+        ).cast_forward_inputs
+        is True
+    )
+    for bad_flag in (None, 0, 1, "false"):
+        with pytest.raises(
+            ValueError,
+            match="MixedPrecisionPolicy.cast_forward_inputs must be a boolean",
+        ):
+            build_fsdp2_mixed_precision(
+                {"mixed_precision": {"cast_forward_inputs": bad_flag}}
+            )
+
+    # Exercise the model-agnostic FSDP2 validation branch with an FSDP2-capable model.
+    monkeypatch.setattr(
+        config_mod,
+        "_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS",
+        (SupportedModel.OPENPI, SupportedModel.OPENVLA_OFT),
+    )
+    fsdp2_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied", "only_eval": False},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "match_actor_precision": True,
+                "model": {"precision": "fp32"},
+            },
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {
+                    "model_type": "openvla_oft",
+                    "precision": "fp32",
+                },
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "amp_autocast": {"enabled": False},
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": None,
+                        "cast_forward_inputs": False,
+                    },
+                },
+            },
+            "weight_syncer": {"type": "patch"},
+        }
+    )
+    validate_fsdp_cfg(OmegaConf.create(OmegaConf.to_container(fsdp2_cfg.actor)))
+    _validate_rollout_precision_cfg(
+        fsdp2_cfg, SupportedModel.OPENVLA_OFT, only_eval=False
+    )
+    fsdp2_no_param_cfg = OmegaConf.merge(
+        fsdp2_cfg,
+        {
+            "actor": {
+                "fsdp_config": {
+                    "mixed_precision": {
+                        "param_dtype": None,
+                        "cast_forward_inputs": True,
+                    }
+                }
+            }
+        },
+    )
+    validate_fsdp_cfg(
+        OmegaConf.create(OmegaConf.to_container(fsdp2_no_param_cfg.actor))
+    )
+    _validate_rollout_precision_cfg(
+        fsdp2_no_param_cfg, SupportedModel.OPENVLA_OFT, only_eval=False
+    )
+    fsdp2_invalid_cases = [
+        *(
+            (
+                OmegaConf.merge(
+                    fsdp2_cfg,
+                    {
+                        "actor": {
+                            "fsdp_config": {
+                                "mixed_precision": {"cast_forward_inputs": bad_flag}
+                            }
+                        }
+                    },
+                ),
+                "FSDP2 mixed_precision.param_dtype requires .*cast_forward_inputs=False",
+            )
+            for bad_flag in (True, None, 0)
+        ),
+        (
+            OmegaConf.merge(
+                fsdp2_cfg,
+                {
+                    "actor": {
+                        "fsdp_config": {"mixed_precision": {"output_dtype": "fp32"}}
+                    }
+                },
+            ),
+            "output_dtype=null",
+        ),
+        (
+            OmegaConf.merge(
+                fsdp2_cfg,
+                {"actor": {"fsdp_config": {"amp_autocast": {"enabled": True}}}},
+            ),
+            "amp_autocast.enabled=False",
+        ),
+        (
+            OmegaConf.merge(
+                fsdp2_cfg,
+                {
+                    "weight_syncer": {
+                        "type": "bucket",
+                        "bucket": {"bucket_dtype": "bf16"},
+                    }
+                },
+            ),
+            "bucket_dtype to be null or fp32",
+        ),
+    ]
+    for cfg, pattern in fsdp2_invalid_cases:
+        with pytest.raises(ValueError, match=pattern):
+            _validate_rollout_precision_cfg(
+                cfg, SupportedModel.OPENVLA_OFT, only_eval=False
+            )
 
 
 def test_apply_mixed_precision_fsdp2_mirror_and_ignored_params(monkeypatch):
@@ -3150,7 +3270,7 @@ def test_apply_mixed_precision_fsdp2_mirror_and_ignored_params(monkeypatch):
     )
     actor_cfg = OmegaConf.create(
         {
-            "model": {"model_type": "openpi", "is_lora": False},
+            "model": {"model_type": "openvla_oft", "is_lora": False},
             "fsdp_config": {
                 "strategy": "fsdp2",
                 "ignored_module_classes": ["IgnoredTower"],
@@ -3240,7 +3360,7 @@ def test_apply_mixed_precision_fsdp2_parity_and_dtensor_sync(tmp_path):
 
     actor_cfg = OmegaConf.create(
         {
-            "model": {"model_type": "openpi", "is_lora": False},
+            "model": {"model_type": "openvla_oft", "is_lora": False},
             "fsdp_config": {
                 "strategy": "fsdp2",
                 "mixed_precision": {
@@ -3416,12 +3536,40 @@ def test_validate_cfg_and_offline_rollout_match_actor_precision(monkeypatch):
         return OmegaConf.merge(OmegaConf.create(base), OmegaConf.create(overrides))
 
     validate_offline_cfg(make_offline_cfg())
-    validate_offline_cfg(
-        make_offline_cfg(
-            rollout={"match_actor_precision": True},
-            actor={"model": {"model_type": "openpi"}},
-        )
+    valid_openpi_offline_cfg = make_offline_cfg(
+        rollout={"match_actor_precision": True},
+        actor={
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "sharding_strategy": "full_shard",
+                "use_orig_params": True,
+                "wrappers": {"projections": {"module_names": ["action_*proj"]}},
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    }
+                },
+                "mixed_precision_rules": {"projections": "fp32"},
+            },
+        },
     )
+    validate_offline_cfg(valid_openpi_offline_cfg)
+    validate_fsdp_cfg(valid_openpi_offline_cfg.actor)
+    with pytest.raises(
+        ValueError,
+        match="for model_type='openpi' requires actor.fsdp_config.strategy='fsdp'",
+    ):
+        validate_offline_cfg(
+            make_offline_cfg(
+                rollout={"match_actor_precision": True},
+                actor={
+                    "model": {"model_type": "openpi"},
+                    "fsdp_config": {"strategy": "fsdp2"},
+                },
+            )
+        )
     with pytest.raises(
         ValueError, match="Expected a boolean for rollout.match_actor_precision"
     ):
