@@ -112,6 +112,12 @@ def update(worker, rows_file: str, critic: bool) -> dict:
 
 
 class AlignedActor(MAMegatronActor):
+    def init_worker_customize(self):
+        # Skip rollout weight-reshard setup; this alignment check only runs
+        # forward/backward/optimizer updates on saved rows (works for both
+        # Qwen3-VL and Qwen3.5 checkpoints).
+        self.rollout_weights_reshard = None
+
     def update_images(self, rows_file: str) -> dict:
         return update(self, rows_file, False)
 

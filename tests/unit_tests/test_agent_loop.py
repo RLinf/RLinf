@@ -231,9 +231,9 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
     seen_threads: list[int] = []
 
     class _ThreadTrackingImageProcessor(_FakeImageProcessor):
-        def __call__(self, images, return_tensors="pt"):
+        def __call__(self, images, return_tensors="pt", size=None):
             seen_threads.append(threading.get_ident())
-            return super().__call__(images, return_tensors=return_tensors)
+            return super().__call__(images, return_tensors=return_tensors, size=size)
 
     async def _run_async_append():
         loop_tid = threading.get_ident()
