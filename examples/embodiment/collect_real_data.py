@@ -64,6 +64,8 @@ from rlinf.utils.logging import get_logger
 class DataCollector(Worker):
     """Step a real robot and write the enabled demonstration stores."""
 
+    pause_between_episodes = False
+
     def __init__(self, cfg):
         super().__init__()
 
