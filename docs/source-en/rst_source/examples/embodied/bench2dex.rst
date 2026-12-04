@@ -148,7 +148,7 @@ Setup and Run
            bench2dex_task22_openpi_pi05_eval --output-root ./results/task22-eval \
            --gpu-id 0,1,2,3,4,5,6,7 --num-envs 32 --num-episodes 32
 
-      Evaluating ``$BENCH2DEX_PI05_PATH`` needs no model overrides. To evaluate a trained checkpoint instead, append ``"rollout.model.model_path=<path/to/full_weights.pt>"`` and ``"+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"``, because ``full_weights.pt`` has no adjacent normalization statistics.
+      Evaluating ``$BENCH2DEX_PI05_PATH`` needs no model overrides. To evaluate a trained checkpoint instead, append ``rollout.model.model_path=<path/to/full_weights.pt>`` and ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``, because ``full_weights.pt`` has no adjacent normalization statistics.
 
    .. tab-item:: Task64 (PPO)
       :sync: bench2dex-task64
@@ -213,7 +213,7 @@ Setup and Run
            bench2dex_task64_openpi_pi05_eval --output-root ./results/task64-eval \
            --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50
 
-      Evaluating ``$BENCH2DEX_PI05_PATH`` needs no model overrides. To evaluate a trained checkpoint instead, append ``"rollout.model.model_path=<path/to/full_weights.pt>"`` and ``"+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"``, because ``full_weights.pt`` has no adjacent normalization statistics.
+      Evaluating ``$BENCH2DEX_PI05_PATH`` needs no model overrides. To evaluate a trained checkpoint instead, append ``rollout.model.model_path=<path/to/full_weights.pt>`` and ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``, because ``full_weights.pt`` has no adjacent normalization statistics.
 
 The four-channel evaluation runner sweeps the following generalization channels:
 
@@ -234,7 +234,7 @@ The four-channel evaluation runner sweeps the following generalization channels:
 
 .. dropdown:: Other training configs (Async PPO & GRPO)
 
-   Replace the config name in the launch command to run asynchronous PPO (via ``examples/embodiment/run_async.sh``) or GRPO (via ``examples/embodiment/run_embodiment.sh``). Each config reads ``BENCH2DEX_PI05_PATH`` directly:
+   Replace the config name in the launch command to run asynchronous PPO (via ``examples/embodiment/run_async.sh``) or GRPO (via ``examples/embodiment/run_embodiment.sh``). These configs reuse the exported environment variables from their task tab and start directly from ``$BENCH2DEX_PI05_PATH`` without a critic warmup checkpoint:
 
    .. list-table::
       :header-rows: 1

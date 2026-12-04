@@ -1114,6 +1114,8 @@ def test_bench2dex_e2e_evaluation_recipe(compose_bench2dex_recipe):
     assert cfg.runner.only_eval is True
     assert cfg.runner.task_type == "embodied_eval"
     assert cfg.runner.save_interval == -1
+    assert cfg.runner.logger.logger_backends is None
+    assert cfg.runner.logger.log_path == "../results/bench2dex-eval"
     assert cfg.env.eval.total_num_envs * cfg.env.eval.rollout_epoch == 4
     assert cfg.env.eval.max_episode_steps == 60
     assert cfg.env.eval.max_steps_per_rollout_epoch == 60
@@ -1391,3 +1393,51 @@ def test_launch_bench2dex_app_sets_eula_defaults_and_dataset_root(
     assert captured["DEX2BENCH_DATASET_ROOT"] == str(
         tmp_path / "assets" / "dex2bench_dataset"
     )
+
+
+def test_bench2dex_validation_skips_unused_eval_when_eval_disabled(
+    compose_bench2dex_recipe, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import rlinf.config as rlinf_config
+    from rlinf.envs.sim.bench2dex.spec import Bench2DexSpec
+
+    class _ThreeGpuPlacement:
+        def __init__(self, _cfg, _cluster):
+            pass
+
+        def get_world_size(self, _name: str) -> int:
+            return 3
+
+    monkeypatch.setattr(rlinf_config, "Cluster", lambda: None)
+    monkeypatch.setattr(rlinf_config, "HybridComponentPlacement", _ThreeGpuPlacement)
+    monkeypatch.setattr(
+        Bench2DexSpec,
+        "from_config",
+        classmethod(
+            lambda cls, _cfg, **_kwargs: SimpleNamespace(
+                robot_key="multi_panda_with_allegro",
+                action_dim=32,
+                max_control_steps=int(_kwargs["fallback_control_steps"]),
+                extra_cameras=("cam_stereo_right",),
+                wrist_cameras=("cam_wrist_left", "cam_wrist_right"),
+            )
+        ),
+    )
+
+    cfg = compose_bench2dex_recipe(
+        "examples/embodiment/config", "bench2dex_task64_ppo_openpi_pi05"
+    )
+    cfg.runner.val_check_interval = -1
+    cfg.cluster.component_placement = {"actor,env,rollout": "0-2"}
+    cfg.env.train.total_num_envs = 12
+    cfg.actor.global_batch_size = 102
+    # Unused env.eval.total_num_envs (16) is not divisible by 3 workers,
+    # which must be ignored when validation is disabled.
+    assert cfg.env.eval.total_num_envs == 16
+    rlinf_config.validate_embodied_cfg(cfg)
+
+    cfg.runner.val_check_interval = 1
+    with pytest.raises(ValueError, match="divisible by env worker count 3, got 16"):
+        rlinf_config.validate_embodied_cfg(cfg)

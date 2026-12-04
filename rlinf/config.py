@@ -1659,7 +1659,12 @@ def validate_embodied_cfg(cfg):
         if not only_eval:
             build_prefix_off_policy_algorithm(cfg)
     if model_type == SupportedModel.OPENPI:
-        validate_openpi_rl_cfg(model_cfg, None if only_eval else cfg.rollout.model)
+        validate_openpi_rl_cfg(
+            model_cfg,
+            None
+            if only_eval or cfg.rollout.get("rollout_backend") == "phyai"
+            else cfg.rollout.model,
+        )
         if only_eval and model_cfg.openpi.get("short_memory", False):
             eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
             for env_path, env_cfg in eval_env_cfgs.items():
@@ -1908,6 +1913,10 @@ def validate_embodied_cfg(cfg):
             assert math.isfinite(noise_level) and noise_level >= 0, (
                 "Expected a finite, non-negative actor.model.openpi.noise_level "
                 f"for PhyAI training, got {noise_level}."
+            )
+            assert openpi_cfg.get("stochastic_step_range") is None, (
+                "Expected actor.model.openpi.stochastic_step_range=None for "
+                f"PhyAI training, got {openpi_cfg.get('stochastic_step_range')!r}."
             )
     with open_dict(cfg):
         cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
@@ -2241,7 +2250,9 @@ def validate_embodied_cfg(cfg):
             "enable_decoupled_mode requires rollout.pipeline_stage_num to be 1"
         )
 
-    for split in ("eval",) if only_eval else ("train", "eval"):
+    for split in (
+        ("eval",) if only_eval else (("train", "eval") if enable_eval else ("train",))
+    ):
         path = f"env.{split}"
         mode_cfg = cfg.env.get(split)
         env_cfgs = EnvLayout.env_cfgs(mode_cfg, path)

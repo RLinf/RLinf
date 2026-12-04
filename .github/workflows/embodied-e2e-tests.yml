@@ -2045,7 +2045,7 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run.sh bench2dex_ppo_openpi_pi05
-          test -s "${RUNNER_TEMP:-/tmp}/bench2dex-sync/bench2dex_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
+          test -s "../results/bench2dex-sync/bench2dex_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex asynchronous PPO test
         timeout-minutes: 60
@@ -2054,7 +2054,7 @@ jobs:
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
           bash tests/e2e_tests/embodied/run_async.sh bench2dex_async_ppo_openpi_pi05
-          test -s "${RUNNER_TEMP:-/tmp}/bench2dex-async/bench2dex_async_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
+          test -s "../results/bench2dex-async/bench2dex_async_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex evaluation test
         timeout-minutes: 30
@@ -2065,10 +2065,9 @@ jobs:
           bash tests/e2e_tests/evaluations/run.sh bench2dex_openpi_pi05_eval
           python - <<'PY_EVAL'
           import json
-          import os
           from pathlib import Path
 
-          output = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "bench2dex-eval/benchmark"
+          output = Path("../results/bench2dex-eval/benchmark")
           rows = [json.loads(line) for line in (output / "per_episode.jsonl").read_text().splitlines() if line.strip()]
           assert len(rows) == 4
           assert {row["episode_index"] for row in rows} == {1, 2, 3, 4}

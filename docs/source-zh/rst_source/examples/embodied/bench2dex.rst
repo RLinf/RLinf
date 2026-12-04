@@ -148,7 +148,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            bench2dex_task22_openpi_pi05_eval --output-root ./results/task22-eval \
            --gpu-id 0,1,2,3,4,5,6,7 --num-envs 32 --num-episodes 32
 
-      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``"rollout.model.model_path=<path/to/full_weights.pt>"`` 和 ``"+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"``，因为 ``full_weights.pt`` 旁边没有归一化统计文件。
+      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``rollout.model.model_path=<path/to/full_weights.pt>`` 和 ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``，因为 ``full_weights.pt`` 所在目录不包含归一化统计文件。
 
    .. tab-item:: Task64（PPO）
       :sync: bench2dex-task64
@@ -213,7 +213,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
            bench2dex_task64_openpi_pi05_eval --output-root ./results/task64-eval \
            --gpu-id 0,1,2,3 --num-envs 16 --num-episodes 50
 
-      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``"rollout.model.model_path=<path/to/full_weights.pt>"`` 和 ``"+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json"``，因为 ``full_weights.pt`` 旁边没有归一化统计文件。
+      评测 ``$BENCH2DEX_PI05_PATH`` 无需额外覆盖模型配置。评测训练得到的 checkpoint 时，追加 ``rollout.model.model_path=<path/to/full_weights.pt>`` 和 ``+rollout.model.openpi_data.norm_stats_path=$BENCH2DEX_PI05_PATH/assets/dex2bench/norm_stats.json``，因为 ``full_weights.pt`` 所在目录不包含归一化统计文件。
 
 四通道评测脚本依次运行以下四个泛化通道：
 
@@ -234,7 +234,7 @@ policy 根据双目和腕部 RGB 图像以及关节位置，输出各关节的�
 
 .. dropdown:: 其他训练配置（异步 PPO 与 GRPO）
 
-   异步 PPO 使用 ``examples/embodiment/run_async.sh``，GRPO 使用 ``examples/embodiment/run_embodiment.sh``，传入下表对应的配置名即可切换算法。各配置均直接读取 ``BENCH2DEX_PI05_PATH``：
+   异步 PPO 使用 ``examples/embodiment/run_async.sh``，GRPO 使用 ``examples/embodiment/run_embodiment.sh``，传入下表对应的配置名即可切换算法。这些配置复用对应任务标签页导出的环境变量，直接从 ``$BENCH2DEX_PI05_PATH`` 启动，无需 critic 预热 checkpoint：
 
    .. list-table::
       :header-rows: 1

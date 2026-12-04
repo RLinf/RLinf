@@ -17,7 +17,7 @@ runner:
   save_interval: 2
   ckpt_path: null
   logger:
-    log_path: ${oc.env:RUNNER_TEMP,/tmp}/bench2dex-async
+    log_path: ../results/bench2dex-async
     experiment_name: bench2dex_async_ppo_openpi_pi05
 
 algorithm:

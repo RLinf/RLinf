@@ -4293,12 +4293,17 @@ def test_phyai_training_rejects_unsupported_algorithms(phyai_example_cfg, path, 
         ("actor.model.openpi.noise_level", -0.1, "noise_level.*got -0.1"),
         ("actor.model.openpi.noise_level", float("nan"), "noise_level.*got nan"),
         ("actor.model.openpi.num_images_in_input", 1, "num_images_in_input=2"),
+        (
+            "actor.model.openpi.stochastic_step_range",
+            [0, 2],
+            "stochastic_step_range=None",
+        ),
     ],
 )
 def test_phyai_training_validates_the_actor_model(
     phyai_example_cfg, path, value, message
 ):
-    OmegaConf.update(phyai_example_cfg, path, value)
+    OmegaConf.update(phyai_example_cfg, path, value, force_add=True)
 
     with pytest.raises(AssertionError, match=message):
         validate_embodied_cfg(phyai_example_cfg)

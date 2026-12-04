@@ -26,10 +26,10 @@ runner:
   resume_dir: null
   ckpt_path: null
   logger:
-    log_path: ${oc.env:RUNNER_TEMP,/tmp}/bench2dex-eval
+    log_path: ../results/bench2dex-eval
     project_name: rlinf
     experiment_name: bench2dex_openpi_pi05_eval
-    logger_backends: [tensorboard]
+    logger_backends: null
 
 env:
   group_name: EnvGroup
