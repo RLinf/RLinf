@@ -248,9 +248,12 @@ def compute_grpo_advantages(
     grouped_reward_mean = grouped_rewards.mean(dim=-1, keepdim=True).expand_as(
         grouped_rewards
     )
-    grouped_reward_std = grouped_rewards.std(dim=-1, keepdim=True).expand_as(
-        grouped_rewards
-    )
+    if group_size > 1:
+        grouped_reward_std = grouped_rewards.std(dim=-1, keepdim=True).expand_as(
+            grouped_rewards
+        )
+    else:
+        grouped_reward_std = torch.zeros_like(grouped_rewards)
 
     advantages = grouped_rewards - grouped_reward_mean
     advantages = advantages / (grouped_reward_std + 1e-6)
@@ -292,10 +295,18 @@ def compute_grpo_video_advantages(
     advantage_mode = kwargs.get("advantage_mode")
     if advantage_mode == "frame":
         grouped_reward_mean = grouped_rewards.mean(dim=-1, keepdim=True)
-        grouped_reward_std = grouped_rewards.std(dim=-1, keepdim=True)
+        grouped_reward_std = (
+            grouped_rewards.std(dim=-1, keepdim=True)
+            if group_size > 1
+            else torch.zeros_like(grouped_reward_mean)
+        )
     elif advantage_mode == "video":
         grouped_reward_mean = grouped_rewards.mean(dim=(0, 2), keepdim=True)
-        grouped_reward_std = grouped_rewards.std(dim=(0, 2), keepdim=True)
+        grouped_reward_std = (
+            grouped_rewards.std(dim=(0, 2), keepdim=True)
+            if num_steps * group_size > 1
+            else torch.zeros_like(grouped_reward_mean)
+        )
     else:
         raise ValueError(f"Unsupported grpo_video advantage_mode: {advantage_mode}")
     advantages = (grouped_rewards - grouped_reward_mean) / (grouped_reward_std + 1e-6)
@@ -351,8 +362,10 @@ def compute_grpo_turn_advantages(
         per_question_mean = trajectory_rewards_grouped.mean(
             dim=-1, keepdim=True
         )  # [num_questions, 1]
-        per_question_std = trajectory_rewards_grouped.std(
-            dim=-1, keepdim=True
+        per_question_std = (
+            trajectory_rewards_grouped.std(dim=-1, keepdim=True)
+            if group_size > 1
+            else torch.zeros_like(per_question_mean)
         )  # [num_questions, 1]
 
         # Step 4: normalize within each question group.
@@ -379,6 +392,8 @@ def compute_grpo_turn_advantages(
         for question_idx in range(num_questions):
             question_mask = turn_to_question == question_idx
             question_turn_rewards = rewards_flat[question_mask]
+            if question_turn_rewards.numel() <= 1:
+                continue
 
             # Step 3: compute mean and std for all turns in this question.
             question_mean = question_turn_rewards.mean()
@@ -583,8 +598,6 @@ def compute_raw_advantages(
 
     # Simple baseline subtraction (mean of valid advantages)
     if normalize_advantages:
-        valid = advantages[loss_mask.bool()]
-        if valid.numel() > 0:
-            advantages = (advantages - valid.mean()) / (valid.std() + 1e-5)
+        advantages = safe_normalize(advantages, loss_mask=loss_mask.bool())
 
     return advantages, None
