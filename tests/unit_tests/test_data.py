@@ -6583,15 +6583,9 @@ def test_epoch_aware_openpi_dataloader_advances_distributed_sampler(monkeypatch)
         def from_dict(d):
             return d["idx"]
 
-    fake_openpi_model = types.ModuleType("openpi.models.model")
-    fake_openpi_model.Observation = _FakeObservation
-    fake_openpi_models = types.ModuleType("openpi.models")
-    fake_openpi_models.model = fake_openpi_model
-    fake_openpi = types.ModuleType("openpi")
-    fake_openpi.models = fake_openpi_models
-    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
-    monkeypatch.setitem(sys.modules, "openpi.models", fake_openpi_models)
-    monkeypatch.setitem(sys.modules, "openpi.models.model", fake_openpi_model)
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+
+    monkeypatch.setattr(openpi_model, "Observation", _FakeObservation)
 
     dataset = _IndexDataset()
     sampler = DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True, seed=0)
@@ -6684,17 +6678,8 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
         assets_dirs="assets",
         data=_FakeDataFactory(),
     )
-    fake_transforms = types.ModuleType("openpi.transforms")
-    fake_transforms.InjectDefaultPrompt = lambda x: ("inject", x)
-    fake_transforms.Normalize = lambda stats, use_quantiles=False: ("norm", stats)
-    fake_transforms.Unnormalize = lambda stats, use_quantiles=False: ("unnorm", stats)
-    fake_openpi = types.ModuleType("openpi")
-    fake_openpi.__path__ = []
-    fake_openpi.transforms = fake_transforms
     fake_dataconfig = types.ModuleType("rlinf.models.embodiment.openpi.dataconfig")
     fake_dataconfig.get_openpi_config = lambda *args, **kwargs: fake_train_cfg
-    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
-    monkeypatch.setitem(sys.modules, "openpi.transforms", fake_transforms)
     monkeypatch.setitem(
         sys.modules, "rlinf.models.embodiment.openpi.dataconfig", fake_dataconfig
     )
@@ -6708,3 +6693,63 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert len(seen_models) == 1
     assert seen_models[0].discrete_state_input is False
     assert seen_models[0].max_token_len == 128
+
+
+def test_openpi_fake_torch_data_loader_yields_observation_and_actions():
+    from rlinf.data.datasets.openpi import torch_data_loader as rlinf_loader
+    from rlinf.models.embodiment.openpi.dataconfig.base import TrainConfig
+    from rlinf.models.embodiment.openpi.modules import model as rlinf_model
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    config = TrainConfig(
+        name="fake_test",
+        model=Pi0Config(pi05=True, action_horizon=8, action_dim=14, max_token_len=32),
+        batch_size=4,
+        num_workers=0,
+    )
+    loader = rlinf_loader.create_data_loader(
+        config, framework="pytorch", num_batches=2, skip_norm_stats=True
+    )
+    batches = list(loader)
+    assert len(batches) == 2
+    obs, actions = batches[0]
+    assert isinstance(obs, rlinf_model.Observation)
+    assert actions.shape == (4, 8, 14)
+    assert obs.state.shape == (4, 14)
+    assert obs.tokenized_prompt.shape == (4, 32)
+    assert set(obs.images.keys()) == set(rlinf_model.IMAGE_KEYS)
+
+
+def test_openpi_torch_dataloader_advances_distributed_sampler_across_epochs():
+    from torch.utils.data import DistributedSampler
+
+    from rlinf.data.datasets.openpi.torch_data_loader import (
+        DataLoaderImpl,
+        TorchDataLoader,
+    )
+    from rlinf.models.embodiment.openpi.dataconfig.base import DataConfig
+
+    class _IndexDataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, idx):
+            return {"idx": idx}
+
+    dataset = _IndexDataset()
+    sampler = DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True, seed=0)
+    loader = TorchDataLoader(
+        dataset,
+        local_batch_size=2,
+        sampler=sampler,
+        num_batches=4,
+    )
+    batches = [b["idx"].tolist() for b in loader]
+    epoch0 = [x for batch in batches[:2] for x in batch]
+    epoch1 = [x for batch in batches[2:] for x in batch]
+    assert len(epoch0) == 4 and len(epoch1) == 4
+    assert epoch0 != epoch1
+
+    wrapped = DataLoaderImpl(DataConfig(), loader)
+    wrapped.set_epoch(5)
+    assert sampler.epoch == 5

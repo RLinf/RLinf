@@ -52,7 +52,6 @@ def main() -> None:
         import omni.kit.app
         import omni.timeline
         import robolab.constants
-        from openpi_client import image_tools
         from robolab.constants import set_output_dir
         from robolab.core.environments.runtime import create_env, end_episode
         from robolab.core.logging.results import get_current_subtask_info
@@ -60,6 +59,8 @@ def main() -> None:
         from robolab.registrations.droid.auto_env_registrations_jointpos import (
             auto_register_droid_envs,
         )
+
+        from rlinf.models.embodiment.openpi.transforms import image_tools
 
         enable_subtask = bool(settings.get("enable_subtask", True))
         robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = enable_subtask

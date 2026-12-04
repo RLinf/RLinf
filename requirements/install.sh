@@ -1734,12 +1734,6 @@ apply_model_default_torch() {
     [ -z "$TORCH_VERSION" ] || return 0
     local model_torch="-"
     case "$MODEL" in
-        openpi)
-            if [ "$ENV_NAME" = "yam" ]; then
-                # OpenPI 0.1.1 requires torch 2.7.1; sync its matching vision/codec stack.
-                model_torch="2.7.1"
-            fi
-            ;;
         sglang) model_torch=$(sglang_torch_version "${SGLANG_VERSION:-$EMBODIED_SGLANG_VERSION}") ;;
     esac
     [ "$model_torch" != "-" ] || return 0
@@ -2671,57 +2665,21 @@ install_openpi_model() {
         geniesim)
             create_and_sync_venv
             install_common_embodied_deps
-            local index_args=()
-            mapfile -t index_args < <(platform_index_args)
-            # uv pip does not use uv sync's named sources. Keep OpenPI's
-            # transitive Torch pins on the platform versions selected above.
-            uv pip install "rlinf-openpi==0.1.1" "${index_args[@]}" \
-                --overrides <(sed -nE 's/^[[:space:]]*"(torch(vision|audio)?==[^"]+)".*/\1/p' "$PYPROJECT_FILE")
             install_flash_attn
             install_geniesim_env
             ;;
         yam)
             create_and_sync_venv
             install_common_embodied_deps
-            local yam_openpi_deps=(
-                "numpy<2" "transformers==4.53.2" "gym-aloha==0.1.3"
-                "mujoco==3.12.0" "dm-control==1.0.40"
-            )
-            (
-                local i2rt_spec i2rt_repo i2rt_build
-                i2rt_spec=$(sed -n 's/^i2rt @ git+//p' "$SCRIPT_DIR/embodied/envs/yam.txt")
-                i2rt_repo=$(clone_or_reuse_repo I2RT_PATH "$VENV_DIR/i2rt" "${i2rt_spec%@*}")
-                i2rt_build=$(mktemp -d)
-                trap 'rm -rf -- "$i2rt_build"' EXIT
-                git -C "$i2rt_repo" archive "${i2rt_spec##*@}" | tar -x -C "$i2rt_build"
-                # TODO(guozhen): relax these pinned OpenPI dependencies once rlinf-openpi-lite is adopted.
-                # OpenPI needs NumPy 1; Rerun is only used by SDK visualization examples.
-                python - "$i2rt_build" <<'EOF'
-from pathlib import Path
-import sys
-
-root = Path(sys.argv[1])
-project = root / "pyproject.toml"
-text = project.read_text()
-text = text.replace('"numpy==2.2.6"', '"numpy>=1.26.4,<=2.2.6"')
-text = text.replace('    "rerun-sdk>=0.32.2",\n', '')
-text = text.replace(
-    "[project.optional-dependencies]\n",
-    '[project.optional-dependencies]\nvisualization = ["rerun-sdk>=0.32.2"]\n',
-)
-project.write_text(text)
-(root / "override.txt").write_text(f"i2rt @ {root.as_uri()}\n")
-EOF
-                install_yam_env --override "$i2rt_build/override.txt" "${yam_openpi_deps[@]}"
-            )
-            uv pip install "rlinf-openpi==0.1.1" "${yam_openpi_deps[@]}"
+            # Keep huggingface-hub and datasets aligned with the embodied extra's
+            # transformers and LeRobot pins when install_lerobot resolves them.
+            install_yam_env "huggingface-hub>=0.34.0,<1.0" "datasets==3.6.0"
             install_flash_attn
             ;;
         behavior)
             PYTHON_VERSION="3.10"
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_behavior_env
             uv pip install "${RAY_COMPAT_DEPS[@]}"
             pushd ~ >/dev/null
@@ -2732,13 +2690,11 @@ EOF
             create_and_sync_venv
             install_common_embodied_deps
             install_${ENV_NAME}_env
-            uv pip install "rlinf-openpi==0.1.1"
             install_flash_attn
             ;;
         metaworld)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_flash_attn
             install_metaworld_env
             ;;
@@ -2747,55 +2703,42 @@ EOF
             install_common_embodied_deps
             install_flash_attn
             install_calvin_env
-            # Stock transformers and rlinf-transformer-openpi share the
-            # transformers/ dir but are different packages; uninstall first so
-            # 4.57/5.x leftovers are not scanned as mistral-common backends.
-            uv pip uninstall -y transformers || true
-            uv pip install "rlinf-openpi==0.1.1"
             ;;
         robocasa)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_flash_attn
             install_robocasa_env
             ;;
         robocasa365)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install git+${GITHUB_PREFIX}https://github.com/RLinf/openpi
             install_flash_attn
             install_robocasa365_env
             ;;
         robotwin)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_flash_attn
             install_robotwin_env
             ;;
         robodojo)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_flash_attn
-            # Keep the RoboDojo pins and the self-check last: OpenPI declares
-            # torch==2.7.1 and its own lerobot/opencv bounds.
             install_robodojo_env
             ;;
         isaaclab)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_isaaclab_env
             # Torch is modified in Isaac Lab, install flash-attn afterwards
             install_flash_attn
-            uv pip install numpydantic==1.7.0 pydantic==2.11.7 numpy==1.26.0
+            uv pip install pydantic==2.11.7 numpy==1.26.0
             ;;
         roboverse)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_flash_attn
             install_roboverse_env
             ;;
@@ -2803,13 +2746,11 @@ EOF
             create_and_sync_venv
             install_common_embodied_deps
             install_franka_franky_env
-            uv pip install "rlinf-openpi==0.1.1"
             install_flash_attn
             ;;
         so101)
             create_and_sync_venv
             install_common_embodied_deps
-            uv pip install "rlinf-openpi==0.1.1"
             install_so101_env
             install_flash_attn
             ;;
@@ -2817,21 +2758,18 @@ EOF
             create_and_sync_venv
             install_common_embodied_deps
             install_polaris_env
-            uv pip install "rlinf-openpi==0.1.1"
             ;;
         dexjoco)
             create_and_sync_venv
             install_common_embodied_deps
             install_dexjoco_env
-            install_dexjoco_lerobot "rlinf-openpi==0.1.1" "dm-control==1.0.36"
+            install_dexjoco_lerobot
             install_flash_attn
             ;;
         robolab)
             create_and_sync_venv
             install_common_embodied_deps
             install_robolab_env
-            uv pip uninstall transformers || true
-            uv pip install "rlinf-openpi==0.1.1"
             ;;
         *)
             echo "Environment '$ENV_NAME' is not supported for OpenPI model." >&2
@@ -2839,30 +2777,19 @@ EOF
             ;;
     esac
 
-    # Enforce RLinf-compatible runtime pins to avoid known breakages.
-    # openpi/orbax require jax.experimental.layout.DeviceLocalLayout (removed in jax>=0.7.0).
+    # Install minimal runtime dependencies for RLinf's built-in OpenPI stack.
     uv pip install -r "$SCRIPT_DIR/embodied/models/openpi.txt"
+    # Provide LeRobot dataset support for SFT/RECAP without overwriting an
+    # env-provided LeRobot or the env's torch/numpy/datasets/transformers pins.
+    if ! python -c "import lerobot" >/dev/null 2>&1; then
+        uv pip install "av>=14.2.0,<16.0.0" "jsonlines>=4.0.0" "draccus==0.10.0"
+        install_lerobot --no-deps
+    fi
     if [ "$PLATFORM" = "ascend" ]; then
         uv pip install -r "$SCRIPT_DIR/embodied/models/ascend/openpi.txt"
     fi
 
-    # Replace transformers models with OpenPI's modified versions
-    local py_major_minor
-    py_major_minor=$(python - <<'EOF'
-import sys
-print(f"{sys.version_info.major}.{sys.version_info.minor}")
-EOF
-)
-    cp -r --remove-destination "$VENV_DIR/lib/python${py_major_minor}/site-packages/openpi/models_pytorch/transformers_replace/"* \
-        "$VENV_DIR/lib/python${py_major_minor}/site-packages/transformers/"
-    
     bash $SCRIPT_DIR/embodied/download_assets.sh --assets openpi
-    # rlinf-openpi pulls rlinf-transformer-openpi (a transformers 4.53 fork) into
-    # the same package dir as the stock transformers, so two distributions claim
-    # `transformers` with conflicting tokenizers bounds. The fork's files win at
-    # runtime, so re-assert its bound; otherwise a later resolve drifts tokenizers
-    # past 0.22 and transformers refuses to import.
-    uv pip install "tokenizers>=0.21,<0.22"
     uv pip uninstall pynvml || true
 }
 
@@ -4070,7 +3997,6 @@ install_robolab_env() {
     # Isaac Sim resolves sibling extensions relative to realpath(__file__).
     materialize_package_files isaacsim-kernel
     materialize_package_files omniverse-kit
-    uv pip install openpi-client
 }
 
 install_simple_env() {

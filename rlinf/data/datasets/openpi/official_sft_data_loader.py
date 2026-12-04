@@ -85,7 +85,7 @@ class _EpochAwareOpenPIDataLoader:
         if self._torch_loader is None:
             yield from self._wrapped
             return
-        import openpi.models.model as openpi_model
+        from rlinf.models.embodiment.openpi.modules import model as openpi_model
 
         for batch in self._torch_loader:
             batch = _to_tensor_tree(batch)
@@ -101,7 +101,7 @@ def build_official_openpi_sft_dataloader(
 ) -> tuple[Any, Any]:
     """Build the SFT loader provided by OpenPI for a LeRobot dataset."""
     del rank
-    import openpi.training.data_loader as openpi_data_loader
+    from rlinf.data.datasets.openpi import torch_data_loader as openpi_data_loader
 
     config = build_official_openpi_sft_config(cfg, world_size, data_paths, eval_dataset)
     raw_loader = openpi_data_loader.create_data_loader(
