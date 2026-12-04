@@ -25,6 +25,8 @@ runner:
 env:
   train:
     total_num_envs: 4
+    # The shipped config leaves a placeholder; CI exports the checkout here.
+    assets_path: ${oc.env:ROBOTWIN_ASSETS_PATH}
     max_episode_steps: 100
     max_steps_per_rollout_epoch: 100
     video_cfg:
@@ -33,6 +35,7 @@ env:
       step_lim: 100
   eval:
     total_num_envs: 4
+    assets_path: ${oc.env:ROBOTWIN_ASSETS_PATH}
     video_cfg:
       save_video: false
 
