@@ -139,6 +139,8 @@ SupportedModel.WAN22_TI2V_5B = SupportedModel.register("wan22_ti2v_5b", force=Tr
 SupportedModel.QWEN2_5_VL_SFT = SupportedModel.register("qwen2.5_vl", force=True)
 SupportedModel.QWEN3_VL_SFT = SupportedModel.register("qwen3_vl", force=True)
 SupportedModel.QWEN3_VL_MOE_SFT = SupportedModel.register("qwen3_vl_moe", force=True)
+SupportedModel.QWEN3_5_SFT = SupportedModel.register("qwen3_5", force=True)
+SupportedModel.QWEN3_8 = SupportedModel.register("qwen3_8", force=True)
 SupportedModel.GR00T_N1D6 = SupportedModel.register("gr00t_n1d6", force=True)
 SupportedModel.DEEPSEEK_V3 = SupportedModel.register("deepseek_v3", force=True)
 # GLM-4.7-Flash: MLA (DeepSeek-V3-style) + GLM MoE + MTP, via Megatron-Bridge
@@ -531,7 +533,7 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
     model_type = cfg.model.get("model_type")
     text_config = (
         hf_config.text_config
-        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5")
+        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_8")
         else hf_config
     )
 
