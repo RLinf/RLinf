@@ -1609,10 +1609,11 @@ def _validate_rollout_precision_cfg(
         )
 
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
-    if fsdp_cfg.get("strategy", "fsdp") != "fsdp":
+    strategy = str(fsdp_cfg.get("strategy", "fsdp")).lower()
+    if strategy not in ("fsdp", "fsdp2"):
         raise ValueError(
             "rollout.match_actor_precision=True requires "
-            "actor.fsdp_config.strategy='fsdp'."
+            f"actor.fsdp_config.strategy in ('fsdp', 'fsdp2'), got {strategy!r}."
         )
     if OmegaConf.select(cfg, "actor.fsdp_config.amp_autocast.enabled", default=False):
         raise ValueError(
@@ -1620,15 +1621,28 @@ def _validate_rollout_precision_cfg(
             "actor.fsdp_config.amp_autocast.enabled=False."
         )
     mp_cfg = fsdp_cfg.get("mixed_precision") or {}
-    if torch_dtype_from_precision(mp_cfg.get("param_dtype", None)) is not None and (
-        mp_cfg.get("cast_root_forward_inputs", True)
-        or mp_cfg.get("cast_forward_inputs", True)
-    ):
-        raise ValueError(
-            "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
-            "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
-            "and cast_forward_inputs=False."
-        )
+    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
+    if strategy == "fsdp":
+        if root_param_dtype is not None and (
+            mp_cfg.get("cast_root_forward_inputs", True)
+            or mp_cfg.get("cast_forward_inputs", True)
+        ):
+            raise ValueError(
+                "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
+                "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
+                "and cast_forward_inputs=False."
+            )
+    else:
+        if root_param_dtype is not None and mp_cfg.get("cast_forward_inputs", True):
+            raise ValueError(
+                "rollout.match_actor_precision=True with FSDP2 mixed_precision.param_dtype "
+                "requires actor.fsdp_config.mixed_precision.cast_forward_inputs=False."
+            )
+        if torch_dtype_from_precision(mp_cfg.get("output_dtype", None)) is not None:
+            raise ValueError(
+                "rollout.match_actor_precision=True with FSDP2 requires "
+                "actor.fsdp_config.mixed_precision.output_dtype=null."
+            )
 
     weight_syncer_cfg = cfg.get("weight_syncer") or {}
     if weight_syncer_cfg.get("type", "bucket") == "bucket":

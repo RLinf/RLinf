@@ -453,7 +453,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
-   - **Rollout 与 Actor 的 FSDP 混合精度对齐**：当 actor 使用 ``hybrid_engines/openpi_fsdp``\ （或自定义 per-wrapper ``mixed_precision_rules``）且 ``actor.model.precision: fp32`` 时，设置 ``rollout.match_actor_precision: true`` 与 ``rollout.model.precision: fp32``，可在权重同步前把各 FSDP1 wrapper 的参数/buffer 精度及子模块输入转换精确镜像到未分片的 Hugging Face rollout 模型。该开关要求 FSDP1、关闭 AMP、根级 ``cast_root_forward_inputs: false`` 与 ``cast_forward_inputs: false``，使用 bucket 权重同步时 ``bucket_dtype`` 需为 ``null`` 或 ``fp32``；当前仅开放给 OpenPI。
+   - **Rollout 与 Actor 的 FSDP 混合精度对齐**：当 actor 使用 ``hybrid_engines/openpi_fsdp``\ （或自定义 per-wrapper ``mixed_precision_rules``）且 ``actor.model.precision: fp32`` 时，设置 ``rollout.match_actor_precision: true`` 与 ``rollout.model.precision: fp32``，可在权重同步前把各 FSDP wrapper 的参数/buffer 精度及子模块输入转换精确镜像到未分片的 Hugging Face rollout 模型。该开关同时支持 FSDP1（关闭 AMP 及根级 ``cast_root_forward_inputs: false``、``cast_forward_inputs: false``）和 FSDP2（关闭 AMP、``cast_forward_inputs: false``、``output_dtype: null``；注：OpenPI 本身在分片或低精度混合精度训练下目前仍要求 FSDP1），使用 bucket 权重同步时 ``bucket_dtype`` 需为 ``null`` 或 ``fp32``；当前仅开放给 OpenPI。
 
    **最小测试配置与 OOM 排查**
 
