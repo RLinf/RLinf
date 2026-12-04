@@ -213,6 +213,8 @@ jobs:
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
+              # The fastwam recipe unit tests read the recipe yaml.
+              - 'examples/sft/config/libero_sft_fastwam.yaml'
               - 'rlinf/models/embodiment/prefix_features.py'
               - 'toolkits/rlt/**'
               - 'rlinf/robotics/**'

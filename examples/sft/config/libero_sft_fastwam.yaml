@@ -48,9 +48,13 @@ data:
 actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
-  # Official per-rank batch size and eight-rank global batch size.
-  micro_batch_size: 16
-  global_batch_size: 128
+  # Per-rank and eight-rank global batch sizes, doubled from the upstream
+  # recipe (16 / 128). The extra activation memory is paid for by gradient
+  # checkpointing (see fsdp_config.gradient_checkpointing below), which
+  # keeps the memory peak near the micro-batch 16 default while the doubled
+  # micro-batch amortizes per-step overheads.
+  micro_batch_size: 32
+  global_batch_size: 256
   seed: 42
 
   model:
@@ -76,8 +80,9 @@ actor:
     wrap_policy:
       no_split_names: ["__none__"]
     use_orig_params: True
-    # Match the upstream disabled checkpointing path.
-    gradient_checkpointing: False
+    # Enabled to fund the doubled micro-batch above: recompute replaces the
+    # activation memory the larger per-rank batch would otherwise need.
+    gradient_checkpointing: True
     gradient_checkpointing_use_reentrant: False
     limit_all_gathers: False
     forward_prefetch: True
