@@ -7425,8 +7425,8 @@ def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
 @pytest.mark.parametrize("stacked", [False, True])
 def test_arx5_sft_and_eval_preserve_camera_identity(main_key, stacked):
     pytest.importorskip("openpi")
-    from rlinf.models.embodiment.openpi.policies.dual_arx5_tcp_rot6d_policy import (
-        DualARX5TcpRot6dInputs,
+    from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
+        DualArmTcpRot6dInputs,
     )
 
     names = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
@@ -7446,12 +7446,25 @@ def test_arx5_sft_and_eval_preserve_camera_identity(main_key, stacked):
             raw[f"observation/extra_view_image-{i}"] = (
                 image.transpose(2, 0, 1).astype(np.float32) / 255
             )
-    result = DualARX5TcpRot6dInputs(main_image_key=main_key)(raw)
+    result = DualArmTcpRot6dInputs(main_image_key=main_key, pad_in_input=False)(raw)
     for key in names:
         np.testing.assert_array_equal(result["image"][key], images[key])
     np.testing.assert_array_equal(result["state"], np.r_[2:11, 0:1, 11:20, 1:2])
     assert result["prompt"] == "pick up"
     assert all(result["image_mask"].values())
+
+    if main_key == "left_wrist_0_rgb" and not stacked:
+        from rlinf.models.embodiment.openpi.policies.dual_franka_tcp_rot6d_policy import (
+            DualFrankaTcpRot6dInputs,
+        )
+
+        padded = DualFrankaTcpRot6dInputs(action_dim=32)(
+            {**raw, "actions": np.zeros((2, 20), dtype=np.float32)}
+        )
+        assert padded["state"].shape == (32,)
+        assert padded["actions"].shape == (2, 32)
+        for key in names:
+            np.testing.assert_array_equal(padded["image"][key], images[key])
 
 
 def test_arx5_sft_delta_normalization_round_trips_to_eval_actions():
@@ -7460,9 +7473,9 @@ def test_arx5_sft_delta_normalization_round_trips_to_eval_actions():
     from openpi.shared.normalize import NormStats
     from scipy.spatial.transform import Rotation
 
-    from rlinf.models.embodiment.openpi.policies.dual_arx5_tcp_rot6d_policy import (
-        DualARX5TcpRot6dInputs,
-        DualARX5TcpRot6dOutputs,
+    from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
+        DualArmTcpRot6dInputs,
+        DualArmTcpRot6dOutputs,
     )
     from rlinf.models.embodiment.openpi.transforms.rigid_body_delta import (
         DUAL_ARM_ROT6D_LAYOUT,
@@ -7481,7 +7494,9 @@ def test_arx5_sft_delta_normalization_round_trips_to_eval_actions():
         "observation/image": np.zeros((8, 8, 3), dtype=np.uint8),
         "observation/extra_view_image": np.zeros((2, 8, 8, 3), dtype=np.uint8),
     }
-    mapped = DualARX5TcpRot6dInputs()(frame)
+    mapped = DualArmTcpRot6dInputs(main_image_key="base_0_rgb", pad_in_input=False)(
+        frame
+    )
     absolute = np.tile(mapped["state"], (4, 1))
     absolute[:, :3] += [0.05, -0.02, 0.03]
     absolute[:, 13:19] = matrix_to_rot6d(Rotation.from_euler("y", 0.3).as_matrix())
@@ -7509,7 +7524,7 @@ def test_arx5_sft_delta_normalization_round_trips_to_eval_actions():
         [
             transforms.Unnormalize(stats, use_quantiles=True),
             RigidBodyAbsoluteActions(DUAL_ARM_ROT6D_LAYOUT),
-            DualARX5TcpRot6dOutputs(),
+            DualArmTcpRot6dOutputs(),
         ]
     )
     recovered = outputs(encoded)["actions"]

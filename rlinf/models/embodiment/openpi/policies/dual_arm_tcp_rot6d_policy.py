@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Policy transforms for dual-ARX5 TCP rot6d SFT.
+"""Policy transforms for dual-arm TCP rot6d SFT and evaluation.
 
 state = [L_grip, R_grip, L_xyz(3), L_rot6d(6), R_xyz(3), R_rot6d(6)].
 actions[:20] = per-arm [xyz(3), rot6d(6), grip(1)] (training layout).
@@ -24,7 +24,8 @@ import numpy as np
 from openpi import transforms
 from openpi.models import model as _model
 
-_STATE_SLICE_DIM = 20  # Model padding happens after normalization.
+_STATE_SLICE_DIM = 20
+_CAMERA_NAMES = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
 
 
 def _parse_image(image) -> np.ndarray:
@@ -37,7 +38,12 @@ def _parse_image(image) -> np.ndarray:
 
 
 def _rearrange_state(state: np.ndarray) -> np.ndarray:
-    # Match the per-arm action layout before normalization.
+    # RealWorldEnv._wrap_obs concatenates the env state dict in alphabetical
+    # key order, so the rot6d env emits [L_grip, R_grip, L_xyz, L_rot6d,
+    # R_xyz, R_rot6d] (gripper_position < tcp_pose_rot6d). Reorder to
+    # training-time [L_xyz, L_rot6d, L_grip, R_xyz, R_rot6d, R_grip] so
+    # RigidBodyDeltaActions sees state and actions in identical slot order.
+    # The slice is a compatibility guard for old 68-D backfilled datasets.
     s = np.asarray(state)[..., :_STATE_SLICE_DIM]
     return np.concatenate(
         [s[..., 2:11], s[..., 0:1], s[..., 11:20], s[..., 1:2]], axis=-1
@@ -57,43 +63,44 @@ def _extract_extra_views(data: dict) -> tuple[np.ndarray, np.ndarray]:
 
 
 @dataclasses.dataclass(frozen=True)
-class DualARX5TcpRot6dInputs(transforms.DataTransformFn):
-    """Reorder observations while leaving model padding to the model transforms."""
+class DualArmTcpRot6dInputs(transforms.DataTransformFn):
+    """Feed dual-arm TCP rot6d observations into pi0 / pi05."""
 
+    action_dim: int | None = None
     model_type: _model.ModelType = _model.ModelType.PI0
-    main_image_key: str = "base_0_rgb"
+    main_image_key: str = "left_wrist_0_rgb"
+    pad_in_input: bool = True
 
     def __post_init__(self) -> None:
-        if self.main_image_key not in (
-            "base_0_rgb",
-            "left_wrist_0_rgb",
-            "right_wrist_0_rgb",
-        ):
+        if self.main_image_key not in _CAMERA_NAMES:
             raise ValueError(
-                f"Expected an ARX5 RGB camera name, got {self.main_image_key!r}."
+                f"Expected main_image_key in {_CAMERA_NAMES}, "
+                f"got {self.main_image_key!r}."
             )
+        if self.pad_in_input and self.action_dim is None:
+            raise ValueError("action_dim is required when pad_in_input is True.")
 
     def __call__(self, data: dict) -> dict:
         state = _rearrange_state(data["observation/state"])
+        if self.pad_in_input:
+            state = transforms.pad_to_dim(state, self.action_dim)
 
         # Collection stores the main camera separately and sorts the other names.
-        camera_names = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
-        extra_names = [key for key in camera_names if key != self.main_image_key]
+        extra_names = [key for key in _CAMERA_NAMES if key != self.main_image_key]
         images = {self.main_image_key: _parse_image(data["observation/image"])}
         images.update(zip(extra_names, _extract_extra_views(data), strict=True))
 
         inputs = {
             "state": state,
-            "image": {key: images[key] for key in camera_names},
-            "image_mask": {
-                "base_0_rgb": np.True_,
-                "left_wrist_0_rgb": np.True_,
-                "right_wrist_0_rgb": np.True_,
-            },
+            "image": {key: images[key] for key in _CAMERA_NAMES},
+            "image_mask": dict.fromkeys(_CAMERA_NAMES, np.True_),
         }
 
         if "actions" in data:
-            inputs["actions"] = np.asarray(data["actions"])
+            actions = np.asarray(data["actions"])
+            if self.pad_in_input:
+                actions = transforms.pad_to_dim(actions, self.action_dim)
+            inputs["actions"] = actions
 
         if "prompt" in data:
             prompt = data["prompt"]
@@ -105,7 +112,7 @@ class DualARX5TcpRot6dInputs(transforms.DataTransformFn):
 
 
 @dataclasses.dataclass(frozen=True)
-class DualARX5TcpRot6dOutputs(transforms.DataTransformFn):
+class DualArmTcpRot6dOutputs(transforms.DataTransformFn):
     """Recover 20-d rot6d action from padded model output."""
 
     output_action_dim: int = 20

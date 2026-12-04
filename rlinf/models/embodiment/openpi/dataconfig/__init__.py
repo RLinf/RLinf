@@ -37,11 +37,8 @@ from rlinf.models.embodiment.openpi.dataconfig.calvin_dataconfig import (
 from rlinf.models.embodiment.openpi.dataconfig.dexjoco_dataconfig import (
     LeRobotDexJoCoDataConfig,
 )
-from rlinf.models.embodiment.openpi.dataconfig.dual_arx5_tcp_rot6d_dataconfig import (
-    DualARX5TcpRot6dDataConfig,
-)
-from rlinf.models.embodiment.openpi.dataconfig.dual_franka_tcp_rot6d_dataconfig import (
-    DualFrankaTcpRot6dDataConfig,
+from rlinf.models.embodiment.openpi.dataconfig.dual_arm_tcp_rot6d_dataconfig import (
+    DualArmTcpRot6dDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.franka_co_training_dataconfig import (
     LeRobotFrankaEEDataConfig,
@@ -609,7 +606,7 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(
             pi05=True, action_horizon=20, discrete_state_input=False
         ),
-        data=DualFrankaTcpRot6dDataConfig(
+        data=DualArmTcpRot6dDataConfig(
             repo_id="",
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_base/assets"),
@@ -622,10 +619,13 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(
             pi05=True, action_horizon=20, discrete_state_input=False
         ),
-        data=DualARX5TcpRot6dDataConfig(
+        data=DualArmTcpRot6dDataConfig(
             repo_id="",
             base_config=DataConfig(prompt_from_task=False),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_base/assets"),
+            prompt_key="task",
+            main_image_key="base_0_rgb",
+            pad_in_input=False,
             extra_delta_transform=True,
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",

@@ -1,5 +1,5 @@
-ARX X5 数据采集
-===============
+ARX X5 配置与 OpenPI 微调
+==========================
 
 .. figure:: https://arx-global.us/assets/img/x5.webp
    :align: center
@@ -8,12 +8,12 @@ ARX X5 数据采集
 
    ARX X5 机械臂。
 
-在一台 Ubuntu 24.04 主机上用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，合并、预览导出的 LeRobot 数据集。
+用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，合并 LeRobot 数据集后在 GPU 主机上微调 OpenPI π₀.₅，再在双臂上完成真机评估。
 
 概览
 ----
 
-本示例在单台 Ubuntu 24.04 主机上同时运行双臂 ARX X5 控制、三路 V4L2 RGB 相机数据读取与 PICO 遥操作，将成功轨迹直接保存为 LeRobot shard。
+本示例在 Ubuntu 24.04 控制主机上完成双臂 ARX X5 数据采集，在 GPU 主机上完成 OpenPI π₀.₅ 监督微调与真机评估（支持单工作站或双节点 Ray 集群）。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -31,12 +31,12 @@ ARX X5 数据采集
    .. grid-item-card:: 工作流
       :text-align: center
 
-      PICO 数据采集 → 合并 LeRobot → 可视化预览
+      PICO 数据采集 → OpenPI π₀.₅ SFT → 真机评估
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      1 台 Ubuntu 24.04 主机 · 2 个 CAN 适配器
+      Ubuntu 24.04 控制主机 · 2 个 CAN 适配器 · GPU 主机（SFT 与评估）
 
 观测与动作
 ~~~~~~~~~~
@@ -140,35 +140,93 @@ ARX X5 数据采集
              --output-dir "$RUN/formatted_samples" \
              --export-mp4 --mp4-fps 30
 
-   .. tab-item:: 3. 训练与评估 OpenPI
+   .. tab-item:: 3. 训练 OpenPI
 
-      在 GPU 主机上安装 OpenPI，按 :doc:`sft_openpi` 准备 Pi0.5 基础权重。使用采集后合并的数据集：
+      **1. 在 GPU 主机上安装环境**
+
+      在 GPU 主机上克隆仓库并安装 ARX5 的 OpenPI 运行环境（``no_shard`` 推荐 80 GB 显存）：
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env arx5 --model openpi
-         source .venv/bin/activate
-         RUN=$(realpath "$RUN")
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --env arx5 --model openpi && source .venv/bin/activate
+
+      **2. 同步合并数据集并计算归一化统计**
+
+      将控制主机上合并后的数据集复制到 GPU 主机（或让 ``ARX5_DATASET`` 指向共享存储），再使用 ``pi05_dualarx5_tcp_rot6d`` 生成 ``norm_stats.json``。将下方命令中的 SSH 用户名、主机 IP 与源路径替换为控制主机的实际信息：
+
+      .. code-block:: bash
+
+         mkdir -p ./arx5-data
+         scp -r 'user@192.168.1.20:~/RLinf/logs/arx5_run/lerobot_merged' ./arx5-data/lerobot_merged
+         export ARX5_DATASET="$(realpath ./arx5-data/lerobot_merged)"
          python -m toolkits.lerobot.calculate_norm_stats \
-             --config-name pi05_dualarx5_tcp_rot6d --repo-id "$RUN/lerobot_merged"
+             --config-name pi05_dualarx5_tcp_rot6d \
+             --repo-id "$ARX5_DATASET"
+
+      **3. 将 Pi0.5 基座权重转为 FP32**
+
+      下载官方 JAX ``pi05_base`` 权重，并以 ``--action-horizon 20`` 转换为 RLinf OpenPI FP32 格式（FP32 主权重对齐与 EMA 说明见 :doc:`sft_openpi`）：
+
+      .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+             --input-model ./checkpoints/jax/pi05_base \
+             --input-norm-stats "$ARX5_DATASET/norm_stats.json" \
+             --output-model ./pi05_base_openpi \
+             --output-norm-stats ./pi05_base_openpi/arx5/norm_stats.json \
+             --action-dim 32 --action-horizon 20 --max-token-len 200
+
+      **4. 启动 OpenPI SFT**
+
+      在 GPU 主机的仓库根目录启动训练（每 1,000 步保存一次 checkpoint，默认训练至 ``global_step_30000``）：
+
+      .. code-block:: bash
+
          bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_arx5_tcp_rot6d \
-             data.train_data_paths="$RUN/lerobot_merged" \
+             data.train_data_paths="$ARX5_DATASET" \
              runner.logger.log_path=./logs/arx5_sft \
-             actor.model.model_path=./checkpoints/torch/pi05_base \
-             actor.model.openpi_data.norm_stats_path="$RUN/lerobot_merged/norm_stats.json"
+             actor.model.model_path=./pi05_base_openpi \
+             actor.model.openpi_data.norm_stats_path="$ARX5_DATASET/norm_stats.json"
 
-      将 ``./checkpoints/torch/pi05_base`` 替换为转换后的基础权重目录。训练每 1,000 步保存一次 checkpoint。使用离散状态输入时，设置 ``actor.model.openpi.discrete_state_input=true``，评估时相应设置 ``rollout.model.openpi.discrete_state_input=true``。
+      .. dropdown:: 可选调优（48 GB 显存 / 离散状态输入）
 
-      在 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中配置真机与 GPU 主机的 CAN 接口、相机路径和 placement。评估前设置训练权重文件路径、归一化文件和数据采集时的任务描述：
+         - **48 GB 显存：** 保持 FP32 主权重，调低 ``actor.micro_batch_size``、开启 ``gradient_checkpointing`` 或多卡启用 ``full_shard``\ （详见 :doc:`sft_openpi`）。
+         - **离散状态输入 π₀.₅：** 训练传入 ``actor.model.openpi.discrete_state_input=true``，评估传入 ``rollout.model.openpi.discrete_state_input=true``。
+
+   .. tab-item:: 4. 真机评估
+
+      更新 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中的 CAN 接口与 V4L2 相机路径。该配置默认 ``cluster.num_nodes: 1``，供直连双臂的单工作站直接运行（自动启动 Ray）。
+
+      将 ``ARX5_SFT_CHECKPOINT`` 指向待评估的步数（将 ``global_step_30000`` 替换为目标 checkpoint），保持 ``ARX5_NORM_STATS`` 与 ``ARX5_TASK_DESCRIPTION`` 与训练一致后启动评估：
 
       .. code-block:: bash
 
          export ARX5_SFT_CHECKPOINT=./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt
-         export ARX5_NORM_STATS="$RUN/lerobot_merged/norm_stats.json"
+         export ARX5_NORM_STATS="$ARX5_DATASET/norm_stats.json"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
 
-      按 **B** 开始，**X** 标记成功，**A** 标记失败。终端输出已打分回合的成功率。按 Ctrl+C 后，程序等待机械臂回位再退出。
+      使用 PICO 手柄按键控制评估：按 **B** 开始回合，按 **X** 记为成功，按 **A** 记为失败。终端输出已打分回合的成功率。按 Ctrl+C 请求停止后，程序会等待双臂回位再退出。
+
+      .. dropdown:: 双节点 Ray 评估（可选）
+
+         若将 GPU 推理（rank 0）与 ARX X5 控制（rank 1）分部署到两台主机，在评估 YAML 中将 ``cluster.num_nodes`` 改为 2，并把 ``arx5`` 节点组及硬件配置改到 rank 1。两台主机激活 ``.venv``，控制主机在启动 Ray 前将 ARX5_beta 目录加入 ``PYTHONPATH``，再在 GPU 主机启动评估：
+
+         .. code-block:: bash
+
+            # GPU 主机（rank 0，替换为实际 GPU 主机 IP）
+            export RLINF_NODE_RANK=0
+            ray start --head --port=6379 --node-ip-address=192.168.1.10
+
+            # 控制主机（rank 1，替换为实际 ARX5_beta 路径与主机 IP）
+            export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+            export RLINF_NODE_RANK=1
+            ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+
+         在 GPU 主机执行 ``ray status`` 确认两个节点在线（多网卡配置见 :doc:`../../guides/multi_node`）。
 
 结果与常见问题
 --------------

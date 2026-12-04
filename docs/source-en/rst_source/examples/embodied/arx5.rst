@@ -1,5 +1,5 @@
-ARX X5 Data Collection
-======================
+ARX X5 Setup & OpenPI SFT
+=========================
 
 .. figure:: https://arx-global.us/assets/img/x5.webp
    :align: center
@@ -8,12 +8,12 @@ ARX X5 Data Collection
 
    ARX X5 robot arms. Image: ARX.
 
-Collect dual-arm ARX X5 demonstrations with two PICO controllers and three V4L2 RGB cameras on a single Ubuntu 24.04 host, then merge and visualize the exported LeRobot dataset.
+Collect dual-arm ARX X5 demonstrations with two PICO controllers and three V4L2 RGB cameras, merge the LeRobot dataset, fine-tune OpenPI π₀.₅ on a GPU host, and evaluate checkpoints on the arms.
 
 Overview
 --------
 
-This recipe runs dual-arm ARX X5 control, three V4L2 RGB cameras, and PICO teleoperation on one Ubuntu 24.04 machine, exporting successful episodes directly as LeRobot shards.
+This guide runs dual-arm ARX X5 data collection on an Ubuntu 24.04 robot host and runs OpenPI π₀.₅ supervised fine-tuning and real-world evaluation using a GPU host (single workstation or two-node Ray cluster).
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -31,12 +31,12 @@ This recipe runs dual-arm ARX X5 control, three V4L2 RGB cameras, and PICO teleo
    .. grid-item-card:: Workflow
       :text-align: center
 
-      PICO Collect → Merge LeRobot → Visualize
+      PICO Collect → OpenPI π₀.₅ SFT → Real-World Eval
 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      1× Ubuntu 24.04 host · 2× CAN adapters
+      Ubuntu 24.04 robot host · 2× CAN adapters · GPU host for SFT & eval
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -140,35 +140,93 @@ Setup and Run
              --output-dir "$RUN/formatted_samples" \
              --export-mp4 --mp4-fps 30
 
-   .. tab-item:: 3. Train and Evaluate OpenPI
+   .. tab-item:: 3. Train OpenPI
 
-      On the GPU host, install OpenPI and prepare Pi0.5 base weights as described in :doc:`sft_openpi`. Use the merged dataset from collection:
+      **1. Install on the GPU host**
+
+      Clone RLinf and install the ARX5 OpenPI environment on the GPU host (80 GB GPU memory recommended with ``no_shard``):
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env arx5 --model openpi
-         source .venv/bin/activate
-         RUN=$(realpath "$RUN")
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --env arx5 --model openpi && source .venv/bin/activate
+
+      **2. Copy the merged dataset and compute normalization stats**
+
+      Copy the merged dataset from the robot host to the GPU host (or point ``ARX5_DATASET`` at shared storage), then compute ``norm_stats.json`` with ``pi05_dualarx5_tcp_rot6d`` before converting base weights. Replace the SSH user, host IP, and source path below with your robot host details:
+
+      .. code-block:: bash
+
+         mkdir -p ./arx5-data
+         scp -r 'user@192.168.1.20:~/RLinf/logs/arx5_run/lerobot_merged' ./arx5-data/lerobot_merged
+         export ARX5_DATASET="$(realpath ./arx5-data/lerobot_merged)"
          python -m toolkits.lerobot.calculate_norm_stats \
-             --config-name pi05_dualarx5_tcp_rot6d --repo-id "$RUN/lerobot_merged"
+             --config-name pi05_dualarx5_tcp_rot6d \
+             --repo-id "$ARX5_DATASET"
+
+      **3. Convert Pi0.5 base weights to FP32**
+
+      Download the official JAX ``pi05_base`` weights and convert them to RLinf OpenPI FP32 format with ``--action-horizon 20`` (see :doc:`sft_openpi` for FP32 master-weight alignment and EMA details):
+
+      .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+             --input-model ./checkpoints/jax/pi05_base \
+             --input-norm-stats "$ARX5_DATASET/norm_stats.json" \
+             --output-model ./pi05_base_openpi \
+             --output-norm-stats ./pi05_base_openpi/arx5/norm_stats.json \
+             --action-dim 32 --action-horizon 20 --max-token-len 200
+
+      **4. Launch OpenPI SFT**
+
+      Run SFT from the repository root on the GPU host (saves a checkpoint every 1,000 steps up to ``global_step_30000``):
+
+      .. code-block:: bash
+
          bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_arx5_tcp_rot6d \
-             data.train_data_paths="$RUN/lerobot_merged" \
+             data.train_data_paths="$ARX5_DATASET" \
              runner.logger.log_path=./logs/arx5_sft \
-             actor.model.model_path=./checkpoints/torch/pi05_base \
-             actor.model.openpi_data.norm_stats_path="$RUN/lerobot_merged/norm_stats.json"
+             actor.model.model_path=./pi05_base_openpi \
+             actor.model.openpi_data.norm_stats_path="$ARX5_DATASET/norm_stats.json"
 
-      Replace ``./checkpoints/torch/pi05_base`` with the converted base weights directory. Training saves a checkpoint every 1,000 steps. For state-conditioned Pi0.5, set ``actor.model.openpi.discrete_state_input=true`` during training and ``rollout.model.openpi.discrete_state_input=true`` during evaluation.
+      .. dropdown:: Optional tuning (48 GB GPU / discrete state)
 
-      Configure the CAN ports, camera paths, and placement in ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` for the robot and GPU hosts. Set the trained checkpoint file, normalization file, and collection prompt before evaluating:
+         - **48 GB GPU memory:** keep FP32 master weights, lower ``actor.micro_batch_size``, enable ``gradient_checkpointing``, or use ``full_shard`` across multiple GPUs (see :doc:`sft_openpi`).
+         - **State-conditioned π₀.₅:** pass ``actor.model.openpi.discrete_state_input=true`` during training and ``rollout.model.openpi.discrete_state_input=true`` during evaluation.
+
+   .. tab-item:: 4. Evaluate on Robot
+
+      Update the CAN ports and V4L2 camera paths in ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml``. The config defaults to ``cluster.num_nodes: 1`` for a single workstation wired to both arms (auto-starts Ray).
+
+      Point ``ARX5_SFT_CHECKPOINT`` to the checkpoint step you want to evaluate (replace ``global_step_30000`` with your chosen step), match ``ARX5_NORM_STATS`` and ``ARX5_TASK_DESCRIPTION`` to training, and launch:
 
       .. code-block:: bash
 
          export ARX5_SFT_CHECKPOINT=./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt
-         export ARX5_NORM_STATS="$RUN/lerobot_merged/norm_stats.json"
+         export ARX5_NORM_STATS="$ARX5_DATASET/norm_stats.json"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
 
-      Press **B** to start, **X** for success, or **A** for failure. The terminal reports the scored success rate. Ctrl+C requests shutdown and waits for the arms to park.
+      On the PICO controllers, press **B** to start an episode, **X** to score a success, or **A** to score a failure. The terminal prints the scored success rate. Press Ctrl+C to request shutdown and wait for both arms to park before exiting.
+
+      .. dropdown:: Two-node Ray evaluation (optional)
+
+         To split GPU rollout (rank 0) and ARX X5 control (rank 1) across two hosts, set ``cluster.num_nodes: 2`` and move the ``arx5`` node group and hardware config to rank 1 in the eval YAML. Activate ``.venv`` on both hosts, export the ARX5_beta directory on ``PYTHONPATH`` on the robot host, and start Ray before launching evaluation on the GPU host:
+
+         .. code-block:: bash
+
+            # GPU host (rank 0; replace with your GPU host IP)
+            export RLINF_NODE_RANK=0
+            ray start --head --port=6379 --node-ip-address=192.168.1.10
+
+            # Robot host (rank 1; replace with your ARX5_beta path and host IPs)
+            export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+            export RLINF_NODE_RANK=1
+            ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+
+         Confirm ``ray status`` on the GPU host lists both nodes before launching (see :doc:`../../guides/multi_node` for multi-NIC settings).
 
 Results and Troubleshooting
 ---------------------------

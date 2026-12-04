@@ -3204,9 +3204,12 @@ def test_replay_collector_skips_start_preview_and_aborted_transitions(
     collector.action_dim = 14
     collector.total_cnt = 0
     collector.manual_episode_control_only = True
+    collector._stop_requested = threading.Event()
+    collector._run_future = None
+    collector._resources_closed = False
     logs = []
     collector.log_info = logs.append
-    collector.run()
+    asyncio.run(collector.run())
     assert env.index == 10
     assert collector.total_cnt == 2
     assert len(saved) == 1
@@ -3251,9 +3254,12 @@ def test_lerobot_only_collector_does_not_build_replay_trajectories(monkeypatch):
     collector.action_dim = 14
     collector.total_cnt = 0
     collector.manual_episode_control_only = True
+    collector._stop_requested = threading.Event()
+    collector._run_future = None
+    collector._resources_closed = False
     logs = []
     collector.log_info = logs.append
-    collector.run()
+    asyncio.run(collector.run())
     assert collector.total_cnt == 1
     assert all("Replay buffer saved" not in message for message in logs)
 
@@ -4126,7 +4132,7 @@ def test_env_evaluate_uses_async_channel_receive():
     )
     env.finish_rollout = Mock()
 
-    metrics = env.evaluate(Mock(), Mock())
+    metrics = asyncio.run(env.evaluate(Mock(), Mock()))
 
     assert env.recv_from.call_args.kwargs["async_op"] is True
     recv_work.wait.assert_called_once_with()
@@ -6761,6 +6767,7 @@ def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, pha
         collector.env = SimpleNamespace(
             reset=reset,
             step=step,
+            supports_cooperative_stop=True,
             request_stop=Mock(side_effect=release.set),
             close=Mock(),
         )
@@ -6778,6 +6785,33 @@ def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, pha
         collector.replay_buffer.close.assert_called_once_with()
 
     asyncio.run(run())
+
+
+def test_collect_launcher_skips_cooperative_stop_for_blocking_envs(monkeypatch):
+    module = _load_real_data_collector(monkeypatch)
+    stop_called = False
+
+    def stop():
+        nonlocal stop_called
+        stop_called = True
+        return SimpleNamespace(wait=lambda: None)
+
+    def run():
+        def wait():
+            raise KeyboardInterrupt()
+
+        return SimpleNamespace(wait=wait)
+
+    collector = SimpleNamespace(
+        supports_cooperative_stop=lambda: SimpleNamespace(wait=lambda: [False]),
+        run=run,
+        stop=stop,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        module._run_collection(lambda: collector)
+
+    assert not stop_called
 
 
 def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
@@ -6942,11 +6976,16 @@ def test_collect_launcher_sigint(tmp_path):
 
                         c._run_collection = wait_for_b
                         c.env = SimpleNamespace(
-                            request_stop=release.set, close=lambda: (markers / "parked").touch()
+                            supports_cooperative_stop=True,
+                            request_stop=release.set,
+                            close=lambda: (markers / "parked").touch(),
                         )
                         c.replay_buffer = SimpleNamespace(
                             close=lambda: (markers / "flushed").touch()
                         )
+
+                    def supports_cooperative_stop(self):
+                        return self.collector.supports_cooperative_stop()
 
                     async def run(self):
                         return await self.collector.run()
@@ -6975,7 +7014,11 @@ def test_collect_launcher_sigint(tmp_path):
 
                         _run_collection(
                             lambda: SimpleNamespace(
-                                run=lambda: handle(actor.run), stop=lambda: handle(actor.stop)
+                                supports_cooperative_stop=lambda: handle(
+                                    actor.supports_cooperative_stop
+                                ),
+                                run=lambda: handle(actor.run),
+                                stop=lambda: handle(actor.stop),
                             )
                         )
                         assert (markers / "parked").exists() and (markers / "flushed").exists()

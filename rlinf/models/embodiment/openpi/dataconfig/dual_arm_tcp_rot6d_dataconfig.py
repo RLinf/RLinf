@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Data config for dual-ARX5 TCP rot6d SFT — body-frame SE(3) delta on rot6d
+"""Data config for dual-arm TCP rot6d SFT — body-frame SE(3) delta on rot6d
 (component-wise subtraction would break on rotations)."""
 
 import dataclasses
@@ -22,7 +22,7 @@ import openpi.transforms as _transforms
 from openpi.training.config import DataConfig, DataConfigFactory, ModelTransformFactory
 from typing_extensions import override
 
-from rlinf.models.embodiment.openpi.policies import dual_arx5_tcp_rot6d_policy
+from rlinf.models.embodiment.openpi.policies import dual_arm_tcp_rot6d_policy
 from rlinf.models.embodiment.openpi.transforms.rigid_body_delta import (
     DUAL_ARM_ROT6D_LAYOUT,
     RigidBodyAbsoluteActions,
@@ -31,10 +31,11 @@ from rlinf.models.embodiment.openpi.transforms.rigid_body_delta import (
 
 
 @dataclasses.dataclass(frozen=True)
-class DualARX5TcpRot6dDataConfig(DataConfigFactory):
+class DualArmTcpRot6dDataConfig(DataConfigFactory):
     default_prompt: str | None = None
-    # Must match the main_image_key used to collect the dataset and evaluate it.
-    main_image_key: str = "base_0_rgb"
+    prompt_key: str = "prompt"
+    main_image_key: str = "left_wrist_0_rgb"
+    pad_in_input: bool = True
 
     # SE(3) delta at train, absolute recovery at inference. pi0/pi05 trains
     # on deltas, so default True.
@@ -53,7 +54,7 @@ class DualARX5TcpRot6dDataConfig(DataConfigFactory):
                         "observation/extra_view_image-1": "extra_view_image-1",
                         "observation/state": "state",
                         "actions": "actions",
-                        "prompt": "task",
+                        "prompt": self.prompt_key,
                     }
                 )
             ]
@@ -61,12 +62,14 @@ class DualARX5TcpRot6dDataConfig(DataConfigFactory):
 
         data_transforms = _transforms.Group(
             inputs=[
-                dual_arx5_tcp_rot6d_policy.DualARX5TcpRot6dInputs(
+                dual_arm_tcp_rot6d_policy.DualArmTcpRot6dInputs(
+                    action_dim=model_config.action_dim,
                     model_type=model_config.model_type,
                     main_image_key=self.main_image_key,
+                    pad_in_input=self.pad_in_input,
                 )
             ],
-            outputs=[dual_arx5_tcp_rot6d_policy.DualARX5TcpRot6dOutputs()],
+            outputs=[dual_arm_tcp_rot6d_policy.DualArmTcpRot6dOutputs()],
         )
 
         if self.extra_delta_transform:

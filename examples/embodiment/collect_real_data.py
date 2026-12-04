@@ -331,7 +331,15 @@ class DataCollector(Worker):
             f"Finished. Replay buffer saved in: {self.replay_buffer.auto_save_path}"
         )
 
+    def supports_cooperative_stop(self) -> bool:
+        return bool(get_env_attr(self.env, "supports_cooperative_stop", False))
+
     async def run(self):
+        if not self.supports_cooperative_stop():
+            try:
+                return self._run_collection()
+            finally:
+                self._close_resources()
         if self._stop_requested.is_set():
             return
         self._run_future = asyncio.get_running_loop().run_in_executor(
@@ -474,8 +482,12 @@ def main(cfg):
 
 
 def _run_collection(launch):
+    collector = launch()
+    if not all(collector.supports_cooperative_stop().wait()):
+        collector.run().wait()
+        return
+
     # Keep the Ray owner alive until the hardware worker acknowledges shutdown.
-    # A signal during actor construction is latched before we have its handle.
     interrupted = False
 
     def request_stop(signum, frame):
@@ -484,7 +496,6 @@ def _run_collection(launch):
 
     previous = signal.signal(signal.SIGINT, request_stop)
     try:
-        collector = launch()
         try:
             if not interrupted:
                 handle = collector.run()
