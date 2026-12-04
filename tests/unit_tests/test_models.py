@@ -44,6 +44,7 @@ from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
+from rlinf.models.embodiment.modules.kv_reuse import reuse_kv_projections
 from rlinf.models.embodiment.modules.rlt_token_transformer import (
     RLTTokenTransformer,
 )
@@ -5028,6 +5029,113 @@ def test_steam_gate_maps_processor_cameras_to_env_observations():
         )
     with pytest.raises(ValueError, match="routing_gate.main_image_key"):
         SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg(main_image_key="image"))
+
+
+class _ToyCrossAttention(torch.nn.Module):
+    # Projection names follow diffusers' Attention, used by the GR00T and
+    # starVLA DiTs.
+    def __init__(self, dim: int = 8, context_dim: int = 6):
+        super().__init__()
+        self.to_q = torch.nn.Linear(dim, dim)
+        self.to_k = torch.nn.Linear(context_dim, dim)
+        self.to_v = torch.nn.Linear(context_dim, dim)
+
+    def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        scores = self.to_q(x) @ self.to_k(context).transpose(1, 2)
+        return x + torch.softmax(scores, dim=-1) @ self.to_v(context)
+
+
+class _ToyDenoiser(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.blocks = torch.nn.ModuleList(_ToyCrossAttention() for _ in range(2))
+
+    def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            x = block(x, context)
+        return x
+
+    def projections(self) -> list[torch.nn.Module]:
+        return [proj for block in self.blocks for proj in (block.to_k, block.to_v)]
+
+
+def test_reuse_kv_projections_matches_eager_and_projects_the_context_once():
+    model = _ToyDenoiser()
+    originals = model.projections()
+    x, context = torch.randn(3, 4, 8), torch.randn(3, 5, 6)
+    with torch.no_grad():
+        expected = [x]
+        for _ in range(4):
+            expected.append(model(expected[-1], context))
+    calls = []
+    for proj in originals:
+        proj.register_forward_hook(lambda *_: calls.append(None))
+
+    with torch.no_grad(), reuse_kv_projections(model, num_calls=4):
+        steps = [x]
+        for _ in range(4):
+            steps.append(model(steps[-1], context))
+
+    assert all(torch.equal(got, want) for got, want in zip(steps, expected))
+    assert len(calls) == len(originals)
+    assert model.projections() == originals
+
+
+def test_reuse_kv_projections_recomputes_for_a_new_or_modified_input():
+    model = _ToyDenoiser()
+    x, context = torch.randn(3, 4, 8), torch.randn(3, 5, 6)
+    with torch.no_grad():
+        with reuse_kv_projections(model, num_calls=3):
+            model(x, context)
+            context.mul_(2.0)
+            after_in_place = model(x, context)
+            replaced = model(x, context + 1.0)
+        assert torch.equal(after_in_place, model(x, context))
+        assert torch.equal(replaced, model(x, context + 1.0))
+
+
+def test_reuse_kv_projections_projects_inference_tensors_on_every_call():
+    model = _ToyDenoiser()
+    originals = model.projections()
+    with torch.inference_mode():
+        x, context = torch.randn(3, 4, 8), torch.randn(3, 5, 6)
+    with torch.no_grad():
+        expected = model(x, context)
+    calls = []
+    for proj in originals:
+        proj.register_forward_hook(lambda *_: calls.append(None))
+
+    with torch.no_grad(), reuse_kv_projections(model, num_calls=2):
+        first, second = model(x, context), model(x, context)
+
+    assert torch.equal(first, expected)
+    assert torch.equal(second, expected)
+    assert len(calls) == 2 * len(originals)
+
+
+def test_reuse_kv_projections_restores_the_projections_after_an_error():
+    model = _ToyDenoiser()
+    originals = model.projections()
+    with torch.no_grad(), pytest.raises(RuntimeError, match="step failed"):
+        with reuse_kv_projections(model, num_calls=2):
+            assert model.projections() != originals
+            raise RuntimeError("step failed")
+    assert model.projections() == originals
+
+
+@pytest.mark.parametrize("mode", ["grad", "single_call", "inference"])
+def test_reuse_kv_projections_leaves_the_model_alone_when_it_cannot_reuse(mode):
+    model = _ToyDenoiser()
+    originals = model.projections()
+    grad_mode = {
+        "grad": torch.enable_grad(),
+        "single_call": torch.no_grad(),
+        "inference": torch.inference_mode(),
+    }[mode]
+    num_calls = 1 if mode == "single_call" else 4
+    with grad_mode, reuse_kv_projections(model, num_calls=num_calls):
+        assert model.projections() == originals
 
 
 def _gr00t_npu_patch_modules():
