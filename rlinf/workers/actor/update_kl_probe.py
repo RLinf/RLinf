@@ -102,6 +102,10 @@ class UpdateKLProbe:
         valid_count = valid.sum()
         dist.all_reduce(valid_count, group=self._group)
         self.valid_count = int(valid_count.item())
+        if self.valid_count == 0:
+            self._reference = None
+            self._captured.clear()
+            return
         self._reference = _ProbeReference(
             batches=[(batch.inputs, batch.mean.size(0)) for batch in self._captured],
             mean=torch.cat([batch.mean for batch in self._captured]),
