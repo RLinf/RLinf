@@ -131,7 +131,7 @@ SFT 在 GPU 节点运行。真机评估使用双节点 Ray 集群：GPU 节点�
          * - ``actor.model.openpi_data.norm_stats_path``
            - ``YAM_DATASET/norm_stats.json``。
 
-      该配置采用 FP32 参数、BF16 计算与 ``no_shard``\ （见 :doc:`sft_openpi`），每张 actor GPU 均保存完整模型、梯度与优化器状态。单张 48 GB GPU 建议先设为 ``actor.micro_batch_size: 1``、``actor.global_batch_size: 1`` 与 ``actor.model.precision: bf16``\ （按任务验证质量，且全局批量须能被微批量与 actor 进程数的乘积整除）。
+      该配置采用 FP32 主权重、BF16 计算与 ``no_shard``\ （见 :doc:`sft_openpi`），每张 actor GPU 均保存完整模型、梯度与优化器状态。显存紧张时（如单张 48 GB GPU 或多卡小显存），请保持 FP32 主权重，通过调小 ``micro_batch_size``、开启梯度检查点与多卡 ``full_shard`` 降低显存占用，不要把精度降为 BF16；同时建议开启 ``ema_decay: 0.99`` 提升真机部署稳定性。
 
       **启动 SFT 并查找已保存的 checkpoint：**
 
@@ -197,7 +197,7 @@ SFT 在 GPU 节点运行。真机评估使用双节点 Ray 集群：GPU 节点�
    * - 现象
      - 处理方法
    * - 48 GB 单卡 SFT 显存不足（OOM）
-     - 在 SFT 配置中先设为 ``actor.micro_batch_size: 1``、``actor.global_batch_size: 1`` 与 ``actor.model.precision: bf16``，用 ``nvidia-smi`` 排查空闲显存，跑通完整更新步后再增大批量。
+     - 保持 ``actor.model.precision: fp32``\ （确保 FP32 主权重与优化器状态），先设为 ``actor.micro_batch_size: 1``、``actor.global_batch_size: 1``，并在 ``actor.fsdp_config`` 中开启 ``gradient_checkpointing: true``\ （多卡训练时配合 ``sharding_strategy: full_shard``），用 ``nvidia-smi`` 排查空闲显存，跑通完整更新步后再增大批量。
    * - Ray worker 无法加入 head 节点
      - 检查 ``GPU_IP`` 与 ``CONTROL_IP`` 双向 ``ping -c 1``，确认两机 ``RAY_AUTH_MODE=token`` 配置了完全一致的认证 token，并用 ``ray status`` 复核。
    * - 评估启动时夹爪自动开合

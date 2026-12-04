@@ -1160,6 +1160,156 @@ def test_attn_implementation_passes_through_non_flash_choices(monkeypatch):
     assert resolve_attn_implementation("eager") == "eager"
 
 
+def test_msgpack_codec_roundtrips_numpy_payloads():
+    import numpy as np
+
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+    contiguous = np.arange(6, dtype=np.uint8).reshape(2, 3)
+    non_contiguous = contiguous[:, ::2]
+    payload = {
+        "codec": "ok",
+        "contiguous": contiguous,
+        "non_contiguous": non_contiguous,
+        "scalar": np.float32(1.5),
+        "zero_dim": np.array(7, dtype=np.int32),
+        "empty": np.zeros((0, 4), dtype=np.float16),
+        "nested": {"images": [np.ones((2, 2, 3), dtype=np.uint8)]},
+    }
+
+    decoded = unpack_msgpack(pack_msgpack(payload))
+
+    assert decoded["codec"] == "ok"
+    assert decoded["contiguous"].dtype == contiguous.dtype
+    assert decoded["contiguous"].flags.writeable
+    assert np.array_equal(decoded["contiguous"], contiguous)
+    assert np.array_equal(decoded["non_contiguous"], non_contiguous)
+    assert isinstance(decoded["scalar"], np.float32)
+    assert float(decoded["scalar"]) == pytest.approx(1.5)
+    assert decoded["zero_dim"].shape == ()
+    assert int(decoded["zero_dim"]) == 7
+    assert decoded["empty"].shape == (0, 4) and decoded["empty"].dtype == np.float16
+    assert np.array_equal(
+        decoded["nested"]["images"][0], payload["nested"]["images"][0]
+    )
+
+
+def test_msgpack_codec_matches_the_gateway_wire_format():
+    import msgpack
+    import numpy as np
+
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+    array = np.arange(4, dtype=np.float32)
+    raw = msgpack.unpackb(pack_msgpack({"x": array}), raw=False)
+
+    assert raw["x"][b"__ndarray__"] is True
+    assert raw["x"][b"dtype"] == array.dtype.str
+    assert tuple(raw["x"][b"shape"]) == (4,)
+    assert raw["x"][b"data"] == array.tobytes()
+
+    # The Gateway may emit string keys; both spellings must decode.
+    string_keyed = msgpack.packb(
+        {
+            "x": {
+                "__ndarray__": True,
+                "data": array.tobytes(),
+                "dtype": array.dtype.str,
+                "shape": [4],
+            }
+        },
+        use_bin_type=True,
+    )
+    assert np.array_equal(unpack_msgpack(string_keyed)["x"], array)
+
+
+def test_msgpack_codec_rejects_unsupported_dtypes():
+    import numpy as np
+
+    from rlinf.utils.msgpack_codec import pack_msgpack
+
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        pack_msgpack({"x": np.array([1 + 2j], dtype=np.complex64)})
+
+
+def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
+    import sys
+    import types
+
+    import numpy as np
+
+    from rlinf.utils import http_client as http_client_module
+    from rlinf.utils.msgpack_codec import pack_msgpack
+
+    class BlockSglang:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "sglang" or fullname.startswith("sglang."):
+                raise ImportError(f"blocked sglang import: {fullname}")
+            return None
+
+    for name in [m for m in sys.modules if m == "sglang" or m.startswith("sglang.")]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [BlockSglang(), *sys.meta_path])
+
+    captured = {}
+    response_actions = np.zeros((2, 5, 7), dtype=np.float32)
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        body = pack_msgpack({"actions": response_actions})
+        return types.SimpleNamespace(
+            ok=True,
+            status_code=200,
+            content=body,
+            headers={"content-type": "application/msgpack"},
+        )
+
+    monkeypatch.setattr(http_client_module.requests, "post", fake_post)
+    client = http_client_module.InferenceHTTPClient("http://localhost:30000")
+    request_actions = np.zeros((2, 8), dtype=np.float32)
+
+    decoded = client.post(
+        "/v1/actions/generations",
+        {"observation": {"states": request_actions}},
+        msgpack=True,
+        timeout_s=5.0,
+        max_retries=0,
+    )
+
+    assert captured["url"] == "http://localhost:30000/v1/actions/generations"
+    assert isinstance(captured["kwargs"]["data"], bytes)
+    assert captured["kwargs"]["headers"]["Content-Type"] == "application/msgpack"
+    assert captured["kwargs"]["timeout"] == 5.0
+    assert np.array_equal(decoded["actions"], response_actions)
+
+
+def test_no_proxy_env_strips_http_and_grpc_proxies_and_restores_them(monkeypatch):
+    from rlinf.utils.http_client import no_proxy_env
+
+    proxy_vars = (
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "grpc_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "GRPC_PROXY",
+    )
+    for var in proxy_vars:
+        monkeypatch.setenv(var, f"http://proxy.invalid/{var}")
+    monkeypatch.setenv("RLINF_UNRELATED_VAR", "keep")
+
+    with no_proxy_env():
+        for var in proxy_vars:
+            assert var not in os.environ
+        assert os.environ["RLINF_UNRELATED_VAR"] == "keep"
+
+    for var in proxy_vars:
+        assert os.environ[var] == f"http://proxy.invalid/{var}"
+
+
 def test_loss_weights_count_every_step_of_an_unmasked_trajectory_and_keep_filters():
     from rlinf.utils.utils import add_loss_weights
 
@@ -1734,11 +1884,16 @@ def megatron_cpu(monkeypatch, tmp_path):
         worker.tokenizer = SimpleNamespace(eos_token_id=0)
         worker.transformer_config = SimpleNamespace(sequence_parallel=False)
         worker.return_loss = True
+        worker.trains_mtp = False
+        worker.torch_platform = SimpleNamespace(
+            current_device=lambda: torch.device("cpu")
+        )
         worker.loss_agg_func = masked_mean
         worker.calculate_entropy = False
         worker.kl_beta = 0
         worker.clip_ratio_c = None
         worker.clip_ratio_low = worker.clip_ratio_high = 0.2
+        worker.lm_head_chunk_size = 0
         worker.value_clip = 0.5
         worker.num_microbatches = 1
         return worker
@@ -2154,3 +2309,577 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
         nprocs=2,
         join=True,
     )
+
+
+class TestMegatronModelConfig:
+    @pytest.fixture(autouse=True)
+    def model_config_dependencies(self):
+        pytest.importorskip("megatron.training")
+        pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
+
+    @pytest.mark.parametrize(
+        "load_mtp,sglang_options,accepted",
+        [
+            (None, {}, True),
+            (True, {}, True),
+            (False, {}, True),
+            (True, {"speculative_algorithm": None}, True),
+            (
+                False,
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_model_path": "/old/checkpoint",
+                },
+                False,
+            ),
+            (
+                True,
+                {
+                    "speculative_algorithm": "STANDALONE",
+                },
+                False,
+            ),
+            (False, {"speculative_algorithm": "NEXTN"}, False),
+            (
+                False,
+                {
+                    "speculative_algorithm": "EAGLE",
+                    "speculative_draft_model_path": "/unused/checkpoint",
+                },
+                False,
+            ),
+            (
+                False,
+                {
+                    "speculative_algorithm": "STANDALONE",
+                    "speculative_draft_model_path": "/external/draft",
+                },
+                False,
+            ),
+            (
+                True,
+                {
+                    "speculative_algorithm": "eagle",
+                    "speculative_num_steps": 3,
+                    "speculative_num_draft_tokens": 8,
+                    "speculative_eagle_topk": 2,
+                },
+                True,
+            ),
+            (True, {"speculative_draft_model_path": "/compatible/draft"}, False),
+            (
+                True,
+                {
+                    "mamba_scheduler_strategy": "extra_buffer",
+                    "disable_radix_cache": False,
+                },
+                True,
+            ),
+            (True, {"mamba_scheduler_strategy": "extra_buffer"}, True),
+            (True, {"disable_radix_cache": False}, True),
+            (False, {"disable_radix_cache": False}, True),
+            ("false", {}, False),
+        ],
+    )
+    def test_qwen35_mtp_loading_needs_only_one_switch(
+        self, load_mtp, sglang_options, accepted
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_megatron_cfg, validate_rollout_cfg
+
+        actor = OmegaConf.create(
+            {
+                "training_backend": "megatron",
+                "megatron": {"mbridge": True, "use_hf_ckpt": True},
+                "optim": {},
+                "lr_sched": {},
+                "model": {
+                    "model_type": "qwen3_5",
+                    "tensor_model_parallel_size": 2,
+                    "precision": "bf16",
+                    "activation": "swiglu",
+                    "normalization": "rmsnorm",
+                },
+            }
+        )
+        if load_mtp is not None:
+            actor.model.load_mtp = load_mtp
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen3_5", "model_path": "/unused/checkpoint"},
+                "sglang": sglang_options,
+                "vllm": {},
+                "enforce_eager": False,
+                "tensor_parallel_size": 4,
+                "return_logprobs": True,
+            }
+        )
+        if accepted:
+            validate_megatron_cfg(actor)
+            original_actor = OmegaConf.to_container(actor, resolve=True)
+            result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+            assert OmegaConf.to_container(actor, resolve=True) == original_actor
+            assert result.sync_mtp is (load_mtp is True)
+            for name, value in sglang_options.items():
+                if value is not None:
+                    assert result.sglang[name] == value
+            assert actor.model.load_mtp is (load_mtp is True)
+            assert actor.model.mtp_loss_scaling_factor == 0.1
+            if load_mtp is True:
+                assert result.sglang.speculative_algorithm.upper() in ("NEXTN", "EAGLE")
+                assert result.sglang.speculative_draft_model_path == sglang_options.get(
+                    "speculative_draft_model_path", rollout.model.model_path
+                )
+                assert result.sglang.disable_radix_cache is sglang_options.get(
+                    "disable_radix_cache",
+                    sglang_options.get("mamba_scheduler_strategy", "no_buffer")
+                    == "no_buffer",
+                )
+            elif not sglang_options:
+                assert "speculative_algorithm" not in result.sglang
+                assert "disable_radix_cache" not in result.sglang
+            normalized = OmegaConf.to_container(result, resolve=True)
+            validate_rollout_cfg(result, OmegaConf.create({}), actor)
+            assert OmegaConf.to_container(result, resolve=True) == normalized
+        else:
+            error = (
+                "requires NEXTN or its EAGLE alias"
+                if load_mtp is True
+                and sglang_options.get("speculative_algorithm") == "STANDALONE"
+                else "load_mtp|external draft"
+            )
+            with pytest.raises(AssertionError, match=error):
+                validate_megatron_cfg(actor)
+                validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+
+    @pytest.mark.placement
+    @pytest.mark.parametrize("backend", ["sglang", "vllm"])
+    @pytest.mark.parametrize("actor_present", [False, True])
+    @pytest.mark.parametrize("rollout_path", ["explicit", "missing", "null"])
+    def test_reasoning_eval_ignores_inherited_actor_training_options(
+        self, actor_present, rollout_path, backend
+    ):
+        from rlinf.config import validate_cfg
+
+        cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning_eval", "seq_length": 128},
+                "data": {"max_prompt_length": 32},
+                "cluster": {"num_nodes": 1, "component_placement": {}},
+                "algorithm": {},
+                "rollout": {
+                    "model": {"model_type": "qwen3_5"},
+                    "return_logprobs": True,
+                    "rollout_backend": backend,
+                    "vllm": {},
+                    "sglang": {},
+                },
+            }
+        )
+        if actor_present:
+            cfg.actor = {
+                "training_backend": "megatron",
+                "model": {
+                    "model_type": "qwen2.5",
+                    "model_path": "/inherited/checkpoint",
+                    "load_mtp": True,
+                },
+            }
+        if rollout_path == "explicit":
+            cfg.rollout.model.model_path = "/evaluation/checkpoint"
+        elif rollout_path == "null":
+            cfg.rollout.model.model_path = None
+        if not actor_present and rollout_path != "explicit":
+            with pytest.raises(AssertionError, match="model_path"):
+                validate_cfg(cfg)
+            return
+        original_actor = (
+            OmegaConf.to_container(cfg.get("actor")) if actor_present else None
+        )
+        result = validate_cfg(cfg)
+        assert result.rollout.model.model_path == (
+            "/evaluation/checkpoint"
+            if rollout_path == "explicit"
+            else "/inherited/checkpoint"
+        )
+        assert result.rollout.sync_mtp is False
+        assert "speculative_algorithm" not in result.rollout.sglang
+        if actor_present:
+            assert OmegaConf.to_container(result.actor) == original_actor
+
+    @pytest.mark.placement
+    @pytest.mark.parametrize("task", ["sft", "reasoning"])
+    @pytest.mark.parametrize("explicit_null", [False, True])
+    def test_missing_megatron_model_path_fails_before_hf_loading(
+        self, task, explicit_null, monkeypatch
+    ):
+        from transformers import AutoConfig
+
+        from rlinf.config import validate_cfg
+
+        def unexpected_load(*args, **kwargs):
+            pytest.fail("AutoConfig must not load a missing checkpoint path")
+
+        monkeypatch.setattr(AutoConfig, "from_pretrained", unexpected_load)
+        cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": task},
+                "cluster": {"num_nodes": 1, "component_placement": {}},
+                "actor": {"training_backend": "megatron", "model": {}},
+                "rollout": {"model": {}},
+            }
+        )
+        if explicit_null:
+            cfg.actor.model.model_path = None
+            cfg.rollout.model.model_path = None
+        field = "actor" if task == "sft" else "rollout"
+        with pytest.raises(
+            ValueError, match=field + r"\.model\.model_path must be specified"
+        ):
+            validate_cfg(cfg)
+
+    @pytest.mark.parametrize(
+        "model_type,hf_class,architecture",
+        [
+            ("qwen3_5", "Qwen3_5Config", "Qwen3_5ForConditionalGeneration"),
+            ("qwen3_vl", "Qwen3VLConfig", "Qwen3VLForConditionalGeneration"),
+            ("qwen3_vl_moe", "Qwen3VLMoeConfig", "Qwen3VLMoeForConditionalGeneration"),
+            ("qwen3", "Qwen3Config", "Qwen3ForCausalLM"),
+        ],
+    )
+    @pytest.mark.parametrize("bias", [False, True])
+    @pytest.mark.parametrize(
+        "rope_type,expected", [("default", 7.0), ("linear", 2.0), ("mrope", None)]
+    )
+    def test_language_config_bias_and_rope(
+        self, model_type, hf_class, architecture, bias, rope_type, expected
+    ):
+        import transformers
+
+        from rlinf.config import validate_model_cfg_by_hf_config
+
+        options = (
+            {} if model_type == "qwen3" else {"text_config": {"intermediate_size": 128}}
+        )
+        hf = getattr(transformers, hf_class)(architectures=[architecture], **options)
+        text = hf if model_type == "qwen3" else hf.text_config
+        text.attention_bias = bias
+        text.rope_parameters = {"rope_type": rope_type, "rope_theta": 12345.0}
+        if rope_type == "linear":
+            text.rope_parameters["factor"] = 2.0
+        cfg = OmegaConf.create(
+            {"model": {"model_type": model_type, "seq_len_interpolation_factor": 7.0}}
+        )
+        result = validate_model_cfg_by_hf_config(cfg, "unused", hf_config=hf)
+        assert result.model.add_qkv_bias is bias
+        assert result.model.seq_len_interpolation_factor == expected
+        assert result.model.rotary_base == 12345.0
+        assert result.model.hidden_size == text.hidden_size
+        assert result.model.qk_layernorm is True
+
+    @pytest.mark.parametrize("model_type", ["qwen3_5", "deepseek_v3", "glm4_moe_lite"])
+    @pytest.mark.parametrize("backend", ["sglang", "vllm"])
+    @pytest.mark.parametrize("load_mtp", [False, True])
+    def test_mtp_backend_capability(self, model_type, backend, load_mtp):
+        from rlinf.config import validate_rollout_cfg
+
+        actor = OmegaConf.create(
+            {
+                "training_backend": "megatron",
+                "model": {
+                    "model_type": model_type,
+                    "load_mtp": load_mtp,
+                },
+            }
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": model_type, "model_path": "/unused/checkpoint"},
+                "rollout_backend": backend,
+                "return_logprobs": True,
+                "sglang": {},
+                "vllm": {},
+            }
+        )
+        if model_type == "qwen3_5" and load_mtp and backend == "vllm":
+            with pytest.raises(
+                ValueError, match="MTP weight synchronization requires.*sglang"
+            ):
+                validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+        else:
+            result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+            assert result.sync_mtp is (model_type == "qwen3_5" and load_mtp)
+
+    @pytest.mark.parametrize(
+        "model_type,mbridge",
+        [
+            ("qwen3_5", None),
+            ("qwen3_5", False),
+            ("qwen3_5", True),
+            ("qwen2.5", False),
+            ("glm4_moe_lite", True),
+            ("deepseek_v3", True),
+        ],
+    )
+    def test_megatron_bridge_requirement_at_config_boundary(self, model_type, mbridge):
+        pytest.importorskip("megatron.training")
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_megatron_cfg
+
+        cfg = OmegaConf.create(
+            {
+                "model": {
+                    "model_type": model_type,
+                    "precision": "bf16",
+                    "activation": "swiglu",
+                    "normalization": "rmsnorm",
+                },
+                "megatron": {"use_hf_ckpt": True},
+                "optim": {},
+                "lr_sched": {},
+            }
+        )
+        if mbridge is not None:
+            cfg.megatron.mbridge = mbridge
+        if model_type == "qwen3_5" and not mbridge:
+            with pytest.raises(AssertionError, match="mbridge=True"):
+                validate_megatron_cfg(cfg)
+        else:
+            result = validate_megatron_cfg(cfg)
+            assert result.model.model_type == model_type
+            assert result.megatron.get("mbridge", False) is bool(mbridge)
+
+    @pytest.mark.placement
+    @pytest.mark.parametrize("explicit_type", [False, True])
+    @pytest.mark.parametrize(
+        "checkpoint_type,mbridge,mtp_options,error",
+        [
+            ("qwen3_5", True, {}, None),
+            ("qwen3_5", True, {"load_mtp": False}, None),
+            ("qwen3_5", True, {"load_mtp": True, "mtp_loss_scaling_factor": 0.2}, None),
+            ("qwen3_5", False, {}, "mbridge=True"),
+            ("qwen3_5", True, {"load_mtp": "false"}, "load_mtp"),
+            (
+                "qwen3_5",
+                True,
+                {"mtp_loss_scaling_factor": "invalid"},
+                "mtp_loss_scaling_factor",
+            ),
+            ("qwen2.5", False, {}, None),
+            ("qwen2.5", True, {}, None),
+        ],
+    )
+    def test_critic_model_identity_before_megatron_validation(
+        self, tmp_path, explicit_type, checkpoint_type, mbridge, mtp_options, error
+    ):
+        from transformers import Qwen2Config, Qwen3_5Config
+
+        from rlinf.config import validate_cfg
+
+        actor_path = tmp_path / "actor"
+        critic_path = tmp_path / "critic"
+        Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(actor_path)
+        hf = (
+            Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
+            if checkpoint_type == "qwen3_5"
+            else Qwen2Config(architectures=["Qwen2ForCausalLM"])
+        )
+        hf.save_pretrained(critic_path)
+        actor = {
+            "training_backend": "megatron",
+            "global_batch_size": 1,
+            "micro_batch_size": 1,
+            "model": {
+                "model_type": "qwen2.5",
+                "model_path": str(actor_path),
+                "precision": "bf16",
+                "activation": "swiglu",
+                "normalization": "rmsnorm",
+            },
+            "megatron": {"mbridge": True, "use_hf_ckpt": True},
+            "optim": {},
+            "lr_sched": {},
+        }
+        critic = copy.deepcopy(actor)
+        critic["use_critic_model"] = True
+        critic["model"]["model_path"] = str(critic_path)
+        if explicit_type:
+            critic["model"]["model_type"] = checkpoint_type
+        else:
+            del critic["model"]["model_type"]
+        critic["model"].update(mtp_options)
+        critic["megatron"]["mbridge"] = mbridge
+        cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "sft"},
+                "cluster": {"num_nodes": 1, "component_placement": {}},
+                "data": {"train_data_paths": ["unused"]},
+                "actor": actor,
+                "critic": critic,
+                "rollout": {"model": {"model_path": str(critic_path)}},
+            }
+        )
+        if error:
+            with pytest.raises(AssertionError, match=error):
+                validate_cfg(cfg)
+            return
+        result = validate_cfg(cfg).critic
+        text = hf.text_config if checkpoint_type == "qwen3_5" else hf
+        assert result.model.hidden_size == text.hidden_size
+        assert result.megatron.mbridge is mbridge
+        if checkpoint_type == "qwen3_5":
+            assert result.model.model_type == checkpoint_type
+            assert result.model.load_mtp is mtp_options.get("load_mtp", False)
+            assert result.model.mtp_loss_scaling_factor == mtp_options.get(
+                "mtp_loss_scaling_factor", 0.1
+            )
+        else:
+            assert result.model.get("model_type") == (
+                checkpoint_type if explicit_type else None
+            )
+            assert "load_mtp" not in result.model
+            assert "mtp_loss_scaling_factor" not in result.model
+
+    def test_qwen35_rejects_text_only_architecture(self, tmp_path):
+        import transformers
+        from omegaconf import OmegaConf
+
+        Qwen3_5TextConfig = getattr(transformers, "Qwen3_5TextConfig", None)
+        if Qwen3_5TextConfig is None:
+            pytest.skip("transformers does not define Qwen3_5TextConfig")
+
+        from rlinf.config import validate_model_cfg_by_hf_config
+
+        Qwen3_5TextConfig(architectures=["Qwen3_5ForCausalLM"]).save_pretrained(
+            tmp_path
+        )
+        cfg = OmegaConf.create({"model": {"model_type": "qwen3_5"}})
+        with pytest.raises(ValueError, match="architectures=.*Qwen3_5ForCausalLM"):
+            validate_model_cfg_by_hf_config(cfg, str(tmp_path))
+
+    @pytest.mark.parametrize("model_type", [None, "qwen3_5", "qwen2.5"])
+    @pytest.mark.parametrize("checkpoint_type", ["qwen3_5", "qwen2.5"])
+    @pytest.mark.parametrize("preloaded", [False, True])
+    def test_megatron_model_identity_from_checkpoint(
+        self, tmp_path, model_type, checkpoint_type, preloaded
+    ):
+        from omegaconf import OmegaConf
+        from transformers import Qwen2Config, Qwen3_5Config
+
+        from rlinf.config import (
+            validate_megatron_cfg,
+            validate_model_cfg_by_hf_config,
+            validate_rollout_cfg,
+        )
+
+        hf = (
+            Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
+            if checkpoint_type == "qwen3_5"
+            else Qwen2Config(architectures=["Qwen2ForCausalLM"])
+        )
+        hf.save_pretrained(tmp_path)
+        config_path = "/not-read-when-preloaded" if preloaded else str(tmp_path)
+        options = {"hf_config": hf} if preloaded else {}
+        actor = OmegaConf.create({"training_backend": "megatron", "model": {}})
+        if model_type is not None:
+            actor.model.model_type = model_type
+        if model_type is not None and model_type != checkpoint_type:
+            with pytest.raises((ValueError, AssertionError), match="model_type"):
+                validate_model_cfg_by_hf_config(actor, config_path, **options)
+            return
+        validate_model_cfg_by_hf_config(actor, config_path, **options)
+        expected_type = "qwen3_5" if checkpoint_type == "qwen3_5" else model_type
+        assert actor.model.get("model_type") == expected_type
+        text = hf.text_config if checkpoint_type == "qwen3_5" else hf
+        assert actor.model.padded_vocab_size == text.vocab_size
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": checkpoint_type, "model_path": str(tmp_path)},
+                "sglang": {},
+                "return_logprobs": True,
+            }
+        )
+        actor.megatron = {"mbridge": True, "use_hf_ckpt": True}
+        actor.optim = {}
+        actor.lr_sched = {}
+        actor.model.precision = "bf16"
+        actor.model.activation = "swiglu"
+        actor.model.normalization = "rmsnorm"
+        validate_megatron_cfg(actor)
+        original_actor = OmegaConf.to_container(actor, resolve=True)
+        validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+        assert OmegaConf.to_container(actor, resolve=True) == original_actor
+        if checkpoint_type == "qwen3_5":
+            assert actor.model.load_mtp is False
+
+    @pytest.mark.parametrize(
+        "actor_type,rollout_type",
+        [(None, "qwen3_5"), ("qwen2.5", "qwen3_5"), ("qwen3_5", "qwen2.5")],
+    )
+    def test_rollout_rejects_unresolved_or_conflicting_megatron_type(
+        self, actor_type, rollout_type
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor = OmegaConf.create(
+            {"training_backend": "megatron", "model": {"model_type": actor_type}}
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": rollout_type, "model_path": "/unused"},
+                "sglang": {},
+                "return_logprobs": True,
+            }
+        )
+        with pytest.raises(AssertionError, match="model_type must match"):
+            validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+
+    @pytest.mark.parametrize(
+        "load_mtp,scale,valid",
+        [
+            (False, 0.0, True),
+            (True, 0.1, True),
+            (True, 2.0, True),
+            ("false", 0.1, False),
+            (1, 0.1, False),
+            (True, "0.1", False),
+            (True, -0.1, True),
+            (True, float("nan"), False),
+            (True, float("inf"), False),
+            (True, True, False),
+        ],
+    )
+    def test_standalone_megatron_validates_mtp_options(self, load_mtp, scale, valid):
+        pytest.importorskip("megatron.training")
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_megatron_cfg
+
+        cfg = OmegaConf.create(
+            {
+                "model": {
+                    "model_type": "qwen3_5",
+                    "precision": "bf16",
+                    "activation": "swiglu",
+                    "normalization": "rmsnorm",
+                    "load_mtp": load_mtp,
+                    "mtp_loss_scaling_factor": scale,
+                },
+                "megatron": {"mbridge": True, "use_hf_ckpt": True},
+                "optim": {},
+                "lr_sched": {},
+            }
+        )
+        if valid:
+            validate_megatron_cfg(cfg)
+            assert cfg.model.load_mtp is load_mtp
+            assert cfg.model.mtp_loss_scaling_factor == scale
+        else:
+            with pytest.raises(
+                AssertionError, match="load_mtp|mtp_loss_scaling_factor"
+            ):
+                validate_megatron_cfg(cfg)

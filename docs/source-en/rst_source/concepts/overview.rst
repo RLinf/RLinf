@@ -35,7 +35,7 @@ Every RLinf run starts from one entry script that creates a Ray-backed ``Cluster
      - ``actor.*``
      - Updates policy and value weights with FSDP or Megatron, syncs weights back to rollout, and saves checkpoints.
 
-For internal execution details, see :doc:`execution_flow`, :doc:`worker`, and :doc:`channel`.
+For internal execution details, see :doc:`execution_flow`, :doc:`worker`, and :doc:`channel`. For multi-turn agent workflows, see :doc:`session_server_architecture`.
 
 Deployment Modes
 ----------------
