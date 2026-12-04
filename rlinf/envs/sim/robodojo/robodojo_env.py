@@ -56,11 +56,20 @@ import gymnasium as gym
 import numpy as np
 import ray
 import torch
-import yaml
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from PIL import Image
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from rlinf.envs.sim.robodojo.robodojo_process import (
+    UNSTABLE_RESET_ATTEMPTS,
+    RoboDojoCohortProcess,
+    RoboDojoProcess,
+    build_robodojo_runtime_env_vars,
+    build_robodojo_task_config,
+    create_curobo_configs,
+    failed_reset_indices,
+    is_unstable_scene,
+)
 from rlinf.envs.utils import (
     center_crop_image,
     list_of_dict_to_dict_of_list,
@@ -68,125 +77,14 @@ from rlinf.envs.utils import (
     valid_action_mask_from_counts,
 )
 
-__all__ = ["RoboDojoEnv"]
+__all__ = ["RoboDojoCohortProcess", "RoboDojoEnv", "RoboDojoProcess"]
 
 _NATIVE_ACTION_LABELS = ("left_arm", "right_arm", "left_gripper", "right_gripper")
 _ALOHA_ACTION_LABELS = ("left_arm", "left_gripper", "right_arm", "right_gripper")
 
-# Saved layouts occasionally fail RoboDojo's settle check: an object drifts past
-# its 4 cm / 5 degree threshold, differently on each replay of the same layout.
-# The official evaluator abandons such a layout and continues; here the reset is
-# retried instead, otherwise UnStableError reaches the worker and ends the run.
-UNSTABLE_RESET_ATTEMPTS = 8
-
-
-def _is_unstable_scene(exc: BaseException) -> bool:
-    """Whether a bridge error is the runtime's layout settle failure.
-
-    A single in-process slot raises ``UnStableError`` itself; a remote slot
-    re-raises it as a ``RuntimeError`` that carries the traceback text.
-    """
-    return type(exc).__name__ == "UnStableError" or "UnStableError" in str(exc)
-
-
-def _failed_reset_indices(exc: BaseException) -> list[int] | None:
-    """Extract failing slot indices from a bridge PartialResetError or Ray wrapper."""
-    for candidate in (exc, getattr(exc, "cause", None), exc.__cause__):
-        indices = getattr(candidate, "failed_indices", None)
-        if indices:
-            return list(indices)
-    return None
-
-
-def _curobo_config_resolves(config: Path) -> bool:
-    """Whether a curobo config's asset root and URDF exist on this machine."""
-    try:
-        kinematics = yaml.safe_load(config.read_text())["robot_cfg"]["kinematics"]
-        asset_root = kinematics["asset_root_path"]
-        urdf_path = kinematics["urdf_path"]
-    except (OSError, KeyError, TypeError, yaml.YAMLError):
-        return False
-    return os.path.isdir(asset_root) and os.path.isfile(urdf_path)
-
-
-def _create_curobo_configs(assets_path: str) -> None:
-    """Make each robot's ``curobo.yml`` readable by the runtime.
-
-    The dataset publishes ``curobo_tmp.yml`` templates whose ``${ASSETS_PATH}``
-    placeholder the runtime does not expand, while the runtime opens
-    ``curobo.yml`` directly. Render a missing file, and rerender one whose paths
-    do not resolve (for example after moving the asset tree); keep a usable file
-    because it may carry local edits.
-    """
-    for robot in sorted((Path(assets_path) / "Assets" / "Robots").iterdir()):
-        if not robot.is_dir():
-            continue
-        config = robot / "curobo.yml"
-        if config.is_file() and _curobo_config_resolves(config):
-            continue
-        template = robot / "curobo_tmp.yml"
-        if not template.is_file():
-            raise FileNotFoundError(
-                f"{robot} has no usable curobo.yml and no curobo_tmp.yml "
-                "template; the RoboDojo runtime cannot build its motion planner."
-            )
-        content = template.read_text().replace("${ASSETS_PATH}", assets_path)
-        temporary = config.with_name(f".{config.name}.{os.getpid()}.tmp")
-        temporary.write_text(content)
-        if config.exists():
-            os.replace(temporary, config)
-        else:
-            try:
-                os.link(temporary, config)
-            except FileExistsError:
-                pass
-            finally:
-                temporary.unlink()
-
-
-@ray.remote(
-    num_cpus=1, num_gpus=0, max_concurrency=1, max_restarts=0, max_task_retries=0
-)
-class RoboDojoProcess:
-    """Own a RoboDojo bridge on a synchronous Ray actor's main thread.
-
-    The runtime builds an in-process Isaac application when ``n_envs == 1``,
-    which must be created and torn down on the interpreter's main thread. An
-    EnvWorker is an async Ray actor, so it cannot host the bridge directly.
-    """
-
-    def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
-        from robodojo_runtime.bridge import VectorEnv
-
-        self.venv = VectorEnv(
-            task_config=task_config, n_envs=n_envs, env_seeds=env_seeds
-        )
-
-    def ready(self) -> None:
-        """Confirm construction without touching the scene."""
-
-    def reset(self, env_idx: Any = None, env_seeds: list[int] | None = None) -> None:
-        self.venv.reset(env_idx=env_idx, env_seeds=env_seeds)
-
-    def reset_and_get_obs(
-        self, env_idx: Any = None, env_seeds: list[int] | None = None
-    ) -> list[dict]:
-        if hasattr(self.venv, "reset_and_get_obs"):
-            return self.venv.reset_and_get_obs(env_idx=env_idx, env_seeds=env_seeds)
-        self.venv.reset(env_idx=env_idx, env_seeds=env_seeds)
-        return self.venv.get_obs()
-
-    def get_obs(self) -> list[dict]:
-        return self.venv.get_obs()
-
-    def step(self, actions: np.ndarray) -> tuple:
-        return self.venv.step(actions)
-
-    def check_seeds(self, seeds: list[int]) -> list[bool]:
-        return self.venv.check_seeds(seeds)
-
-    def close(self, clear_cache: bool = True) -> None:
-        self.venv.close(clear_cache)
+_is_unstable_scene = is_unstable_scene
+_failed_reset_indices = failed_reset_indices
+_create_curobo_configs = create_curobo_configs
 
 
 def state_action_permutations(action_order: str, action_dims):
@@ -287,6 +185,9 @@ class RoboDojoEnv(gym.Env):
         self.record_metrics = record_metrics
         self._is_start = True
         self._process = None
+        self._cohort_processes: list[Any] = []
+        self._cohort_slices: list[tuple[int, int]] = []
+        self._last_cohort_obs: list[list[dict] | None] = []
         self._generator = torch.Generator().manual_seed(self.seed)
         self.success_seeds = None
         self._current_seed_index = 0
@@ -324,42 +225,56 @@ class RoboDojoEnv(gym.Env):
         )
         if assets_root is not None:
             _create_curobo_configs(str(assets_root))
-        env_vars = {
-            key: os.environ[key]
-            for key in (
-                "CUDA_VISIBLE_DEVICES",
-                "NVIDIA_VISIBLE_DEVICES",
-                "ROBODOJO_ASSETS_ROOT",
-                "OMNI_KIT_ACCEPT_EULA",
-                "ISAAC_PATH",
-                "EXP_PATH",
-                "CARB_APP_PATH",
-            )
-            if key in os.environ
-        }
-        if self.cfg.get("assets_path") is not None:
-            env_vars["ROBODOJO_ASSETS_ROOT"] = str(self.cfg.assets_path)
-        env_vars.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
-        # RLinf assigns GPU visibility independently of Ray GPU resources.
-        env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
-        task_config = OmegaConf.to_container(self.cfg.task_config, resolve=True)
-        # RLinf only consumes RGB, joint state, and instruction; skip depth
-        # annotators, calibration matrices, redundant vision payloads, and eager
-        # cuRobo planner construction unless explicitly requested.
-        task_config.setdefault("include_depth", False)
-        task_config.setdefault("include_camera_calibration", False)
-        task_config.setdefault("include_vision_dict", False)
-        task_config.setdefault("lazy_planner", True)
+        env_vars = build_robodojo_runtime_env_vars(self.cfg.get("assets_path"))
+        task_config = build_robodojo_task_config(self.cfg.task_config)
+        cohort_size = int(task_config.get("cohort_size", 1))
+        node_strategy = NodeAffinitySchedulingStrategy(
+            node_id=ray.get_runtime_context().get_node_id(), soft=False
+        )
+        seeds = self.reset_state_ids.tolist()
+        if cohort_size > 1:
+            effective_cohort = min(cohort_size, self.num_envs)
+            self._process = None
+            self._cohort_slices = [
+                (start, min(start + effective_cohort, self.num_envs))
+                for start in range(0, self.num_envs, effective_cohort)
+            ]
+            self._last_cohort_obs = [None] * len(self._cohort_slices)
+            base_save_dir = Path(task_config.get("save_dir", os.getcwd()))
+            self._cohort_processes = []
+            try:
+                for index, (start, end) in enumerate(self._cohort_slices):
+                    cohort_cfg = dict(task_config)
+                    cohort_cfg["save_dir"] = str(base_save_dir / f"cohort_{index}")
+                    actor = RoboDojoCohortProcess.options(
+                        name=f"RoboDojoCohortProcess-{index}-{uuid4().hex}",
+                        scheduling_strategy=node_strategy,
+                        runtime_env={"env_vars": env_vars},
+                    ).remote(
+                        cohort_cfg,
+                        end - start,
+                        seeds[start:end],
+                    )
+                    self._cohort_processes.append(actor)
+                ready_refs = [actor.ready.remote() for actor in self._cohort_processes]
+                for ref in ready_refs:
+                    ray.get(ref)
+            except BaseException:
+                self._kill_process()
+                raise
+            return
+
+        self._cohort_processes = []
+        self._cohort_slices = []
+        self._last_cohort_obs = []
         self._process = RoboDojoProcess.options(
             name=f"RoboDojoProcess-{uuid4().hex}",
-            scheduling_strategy=NodeAffinitySchedulingStrategy(
-                node_id=ray.get_runtime_context().get_node_id(), soft=False
-            ),
+            scheduling_strategy=node_strategy,
             runtime_env={"env_vars": env_vars},
         ).remote(
             task_config,
             self.num_envs,
-            self.reset_state_ids.tolist(),
+            seeds,
         )
         try:
             ray.get(self._process.ready.remote())
@@ -369,12 +284,38 @@ class RoboDojoEnv(gym.Env):
             raise
 
     def _kill_process(self) -> None:
-        process, self._process = self._process, None
-        if process is not None and ray.is_initialized():
-            try:
-                ray.kill(process, no_restart=True)
-            except ray.exceptions.RayActorError:
-                pass
+        processes: list[Any] = []
+        if self._process is not None:
+            processes.append(self._process)
+            self._process = None
+        if self._cohort_processes:
+            processes.extend(self._cohort_processes)
+            self._cohort_processes = []
+        if processes and ray.is_initialized():
+            for process in processes:
+                try:
+                    ray.kill(process, no_restart=True)
+                except ray.exceptions.RayActorError:
+                    pass
+
+    def _resolve_cohort_indices(self, env_idx: int | list[int] | None) -> list[int]:
+        """Map global slot indices to whole cohorts, rejecting partial slices."""
+        if env_idx is None:
+            return list(range(len(self._cohort_slices)))
+        indices = [env_idx] if isinstance(env_idx, (int, np.integer)) else list(env_idx)
+        reset_set = set(indices)
+        selected: list[int] = []
+        for c_idx, (start, end) in enumerate(self._cohort_slices):
+            in_slice = [slot for slot in range(start, end) if slot in reset_set]
+            if not in_slice:
+                continue
+            if len(in_slice) != end - start:
+                raise ValueError(
+                    f"Cohort {c_idx} owns slots [{start}, {end}) and must be reset "
+                    f"as a whole cohort; got partial indices {in_slice}."
+                )
+            selected.append(c_idx)
+        return selected
 
     @property
     def elapsed_steps(self) -> torch.Tensor:
@@ -474,36 +415,109 @@ class RoboDojoEnv(gym.Env):
             "task_descriptions": [obs["instruction"] for obs in raw_obs],
         }
 
+    def _reset_cohorts(
+        self,
+        env_idx: int | list[int] | None,
+        env_seeds: list[int] | None,
+    ) -> list[dict]:
+        seeds = self.reset_state_ids.tolist() if env_seeds is None else list(env_seeds)
+        pending_cohorts = self._resolve_cohort_indices(env_idx)
+        for attempt in range(UNSTABLE_RESET_ATTEMPTS):
+            refs = [
+                (
+                    c_idx,
+                    self._cohort_processes[c_idx].reset_and_get_obs.remote(
+                        seeds[
+                            self._cohort_slices[c_idx][0] : self._cohort_slices[c_idx][
+                                1
+                            ]
+                        ]
+                    ),
+                )
+                for c_idx in pending_cohorts
+            ]
+            failed_cohorts: list[int] = []
+            first_exc: BaseException | None = None
+            non_unstable_exc: BaseException | None = None
+            for c_idx, ref in refs:
+                try:
+                    self._last_cohort_obs[c_idx] = ray.get(ref)
+                except Exception as exc:
+                    if first_exc is None:
+                        first_exc = exc
+                    if not _is_unstable_scene(exc) and non_unstable_exc is None:
+                        non_unstable_exc = exc
+                    failed_cohorts.append(c_idx)
+            if not failed_cohorts:
+                break
+            if non_unstable_exc is not None:
+                raise non_unstable_exc
+            if attempt == UNSTABLE_RESET_ATTEMPTS - 1:
+                assert first_exc is not None
+                raise first_exc
+            pending_cohorts = failed_cohorts
+            if env_seeds is None:
+                failed_slots = [
+                    slot
+                    for c_idx in failed_cohorts
+                    for slot in range(*self._cohort_slices[c_idx])
+                ]
+                self.update_reset_state_ids(failed_slots)
+                seeds = self.reset_state_ids.tolist()
+        missing = [
+            c_idx
+            for c_idx, cached in enumerate(self._last_cohort_obs)
+            if cached is None
+        ]
+        if missing:
+            obs_refs = [
+                (c_idx, self._cohort_processes[c_idx].get_obs.remote())
+                for c_idx in missing
+            ]
+            for c_idx, ref in obs_refs:
+                self._last_cohort_obs[c_idx] = ray.get(ref)
+        return [
+            item
+            for batch in self._last_cohort_obs
+            if batch is not None
+            for item in batch
+        ]
+
     def reset(
         self, env_idx: int | list[int] | None = None, env_seeds: list[int] | None = None
     ) -> tuple[dict, dict]:
         """Reset selected slots and return all slots' observations and empty infos."""
-        seeds = self.reset_state_ids.tolist() if env_seeds is None else list(env_seeds)
-        pending_idx = env_idx
-        for attempt in range(UNSTABLE_RESET_ATTEMPTS):
-            try:
-                raw_obs = ray.get(
-                    self._process.reset_and_get_obs.remote(
-                        env_idx=pending_idx, env_seeds=seeds
+        if self._cohort_processes:
+            raw_obs = self._reset_cohorts(env_idx, env_seeds)
+        else:
+            seeds = (
+                self.reset_state_ids.tolist() if env_seeds is None else list(env_seeds)
+            )
+            pending_idx = env_idx
+            for attempt in range(UNSTABLE_RESET_ATTEMPTS):
+                try:
+                    raw_obs = ray.get(
+                        self._process.reset_and_get_obs.remote(
+                            env_idx=pending_idx, env_seeds=seeds
+                        )
                     )
-                )
-                break
-            except Exception as exc:
-                if (
-                    not _is_unstable_scene(exc)
-                    or attempt == UNSTABLE_RESET_ATTEMPTS - 1
-                ):
-                    raise
-                failed_idx = _failed_reset_indices(exc)
-                if failed_idx is not None:
-                    pending_idx = failed_idx
-                # A saved layout failed the runtime's settle check. Draw the
-                # next layout only for failed slots when this call owns the
-                # seeds; otherwise replay the requested ones, since the check is
-                # not deterministic.
-                if env_seeds is None:
-                    self.update_reset_state_ids(pending_idx)
-                    seeds = self.reset_state_ids.tolist()
+                    break
+                except Exception as exc:
+                    if (
+                        not _is_unstable_scene(exc)
+                        or attempt == UNSTABLE_RESET_ATTEMPTS - 1
+                    ):
+                        raise
+                    failed_idx = _failed_reset_indices(exc)
+                    if failed_idx is not None:
+                        pending_idx = failed_idx
+                    # A saved layout failed the runtime's settle check. Draw the
+                    # next layout only for failed slots when this call owns the
+                    # seeds; otherwise replay the requested ones, since the check is
+                    # not deterministic.
+                    if env_seeds is None:
+                        self.update_reset_state_ids(pending_idx)
+                        seeds = self.reset_state_ids.tolist()
         observations = self._extract_obs_image(raw_obs)
         self._reset_metrics(env_idx)
         self._is_start = False
@@ -533,9 +547,33 @@ class RoboDojoEnv(gym.Env):
             )
         if self._action_perm is not None:
             actions = actions[..., self._action_perm]
-        raw_obs, reward, terminated, truncated, info_list = ray.get(
-            self._process.step.remote(actions)
-        )
+        if self._cohort_processes:
+            refs = [
+                proc.step.remote(actions[start:end])
+                for proc, (start, end) in zip(
+                    self._cohort_processes, self._cohort_slices
+                )
+            ]
+            raw_obs: list[dict] = []
+            reward_parts: list[np.ndarray] = []
+            terminated_parts: list[np.ndarray] = []
+            truncated_parts: list[np.ndarray] = []
+            info_list: list[dict] = []
+            for c_idx, ref in enumerate(refs):
+                obs_c, rew_c, term_c, trunc_c, info_c = ray.get(ref)
+                self._last_cohort_obs[c_idx] = obs_c
+                raw_obs.extend(obs_c)
+                reward_parts.append(np.asarray(rew_c, dtype=np.float32))
+                terminated_parts.append(np.asarray(term_c, dtype=bool))
+                truncated_parts.append(np.asarray(trunc_c, dtype=bool))
+                info_list.extend(info_c)
+            reward = np.concatenate(reward_parts, axis=0)
+            terminated = np.concatenate(terminated_parts, axis=0)
+            truncated = np.concatenate(truncated_parts, axis=0)
+        else:
+            raw_obs, reward, terminated, truncated, info_list = ray.get(
+                self._process.step.remote(actions)
+            )
         obs = self._extract_obs_image(raw_obs)
         infos = list_of_dict_to_dict_of_list(info_list)
         active = (
@@ -716,22 +754,42 @@ class RoboDojoEnv(gym.Env):
 
     def check_seeds(self, seeds: list[int]) -> list[bool]:
         """Delegate seed validity checks to the runtime."""
-        return ray.get(self._process.check_seeds.remote(seeds))
+        target = self._cohort_processes[0] if self._cohort_processes else self._process
+        return ray.get(target.check_seeds.remote(seeds))
 
     def offload(self, clear_cache: bool = True) -> None:
-        """Release the owned bridge once; repeated calls are harmless."""
-        if self._process is None:
+        """Release all owned bridges once; repeated calls are harmless."""
+        processes: list[Any] = []
+        if self._process is not None:
+            processes.append(self._process)
+            self._process = None
+        if self._cohort_processes:
+            processes.extend(self._cohort_processes)
+            self._cohort_processes = []
+            self._last_cohort_obs = []
+        if not processes:
             return
-        process, self._process = self._process, None
+        close_refs = [proc.close.remote(clear_cache) for proc in processes]
         try:
-            ray.get(process.close.remote(clear_cache))
-        except ray.exceptions.RayActorError:
-            pass
+            if ray.is_initialized():
+                ready_refs, _ = ray.wait(
+                    close_refs,
+                    num_returns=len(close_refs),
+                    timeout=5.0,
+                )
+            else:
+                ready_refs = close_refs
+            for ref in ready_refs:
+                try:
+                    ray.get(ref)
+                except ray.exceptions.RayActorError:
+                    pass
         finally:
-            try:
-                ray.kill(process, no_restart=True)
-            except ray.exceptions.RayActorError:
-                pass
+            for proc in processes:
+                try:
+                    ray.kill(proc, no_restart=True)
+                except ray.exceptions.RayActorError:
+                    pass
 
     def close(self) -> None:
         """Release simulator resources using Gymnasium's lifecycle convention."""

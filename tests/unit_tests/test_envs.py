@@ -1254,6 +1254,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
         step = Step()
 
     env._process = FakeProcess()
+    env._cohort_processes = []
     monkeypatch.setattr(
         "rlinf.envs.sim.robodojo.robodojo_env.ray.get", lambda value: value
     )
@@ -1322,6 +1323,7 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatc
         env._elapsed_steps = torch.zeros(1, dtype=torch.long)
         env.prev_step_reward = torch.zeros(1)
         env._done = torch.zeros(1, dtype=torch.bool)
+        env._cohort_processes = []
         env._init_metrics()
         return env
 
@@ -1518,6 +1520,7 @@ def test_robodojo_reset_retries_only_failed_slots(monkeypatch):
     env._process = SimpleNamespace(
         reset_and_get_obs=SimpleNamespace(remote=fake_reset_and_get_obs)
     )
+    env._cohort_processes = []
     obs, info = env.reset()
     assert info == {}
     assert obs["main_images"].shape == (3, 2, 2, 3)
@@ -1554,9 +1557,70 @@ def test_robodojo_cohort_rejects_auto_reset_and_forwards_config(monkeypatch):
     with pytest.raises(ValueError, match="positive task_config.cohort_size"):
         RoboDojoEnv(bad_cfg, 8, 0, 1, None, record_metrics=False)
 
-    seen = {}
+    spawned = []
+    killed = []
+    img0 = np.full((2, 2, 3), 1, dtype=np.uint8)
+    img1 = np.full((2, 2, 3), 2, dtype=np.uint8)
 
-    class FakeProcess:
+    class FakeCohortActor:
+        def __init__(self, idx, task_config, num_envs, seeds):
+            self.idx = idx
+            self.task_config = task_config
+            self.num_envs = num_envs
+            self.seeds = list(seeds)
+            self.reset_calls = []
+            self.step_calls = []
+            self.closed = []
+            self.fail_next_reset = False
+            self.ready = SimpleNamespace(remote=lambda: None)
+            self.reset_and_get_obs = SimpleNamespace(remote=self._reset_and_get_obs)
+            self.get_obs = SimpleNamespace(remote=self._get_obs)
+            self.step = SimpleNamespace(remote=self._step)
+            self.check_seeds = SimpleNamespace(remote=lambda s: [x >= 0 for x in s])
+            self.close = SimpleNamespace(remote=self._close)
+
+        def _obs(self):
+            img = img0 if self.idx == 0 else img1
+            return [
+                {
+                    "full_image": img,
+                    "state": np.full(14, float(self.idx), dtype=np.float32),
+                    "instruction": f"cohort-{self.idx}",
+                }
+                for _ in range(self.num_envs)
+            ]
+
+        def _reset_and_get_obs(self, env_seeds):
+            self.reset_calls.append(list(env_seeds))
+            if self.fail_next_reset:
+                self.fail_next_reset = False
+                return RuntimeError("UnStableError: cohort drifted")
+            self.seeds = list(env_seeds)
+            return self._obs()
+
+        def _get_obs(self):
+            return self._obs()
+
+        def _step(self, actions):
+            self.step_calls.append(actions.shape)
+            return (
+                self._obs(),
+                np.full(self.num_envs, float(self.idx + 1), dtype=np.float32),
+                np.array([self.idx == 0] + [False] * (self.num_envs - 1)),
+                np.zeros(self.num_envs, dtype=bool),
+                [
+                    {
+                        "success": self.idx == 0 and i == 0,
+                        "executed_steps": actions.shape[1],
+                    }
+                    for i in range(self.num_envs)
+                ],
+            )
+
+        def _close(self, clear_cache):
+            self.closed.append(clear_cache)
+
+    class FakeCohortProcess:
         @staticmethod
         def options(**kwargs):
             del kwargs
@@ -1564,30 +1628,94 @@ def test_robodojo_cohort_rejects_auto_reset_and_forwards_config(monkeypatch):
             class Remote:
                 @staticmethod
                 def remote(task_config, num_envs, seeds):
-                    seen["task_config"] = task_config
-                    seen["num_envs"] = num_envs
-                    seen["seeds"] = seeds
-                    return SimpleNamespace(ready=SimpleNamespace(remote=lambda: None))
+                    actor = FakeCohortActor(len(spawned), task_config, num_envs, seeds)
+                    spawned.append(actor)
+                    return actor
 
             return Remote
 
     monkeypatch.setattr(
-        "rlinf.envs.sim.robodojo.robodojo_env.RoboDojoProcess", FakeProcess
+        "rlinf.envs.sim.robodojo.robodojo_env.RoboDojoCohortProcess", FakeCohortProcess
+    )
+    monkeypatch.setattr(
+        "rlinf.envs.sim.robodojo.robodojo_env.RoboDojoProcess",
+        SimpleNamespace(
+            options=lambda **kw: pytest.fail(
+                "cohort_size > 1 must use RoboDojoCohortProcess"
+            )
+        ),
     )
     monkeypatch.setattr(
         "rlinf.envs.sim.robodojo.robodojo_env.ray.get_runtime_context",
         lambda: SimpleNamespace(get_node_id=lambda: "a" * 56),
     )
+
+    def _fake_ray_get(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr("rlinf.envs.sim.robodojo.robodojo_env.ray.get", _fake_ray_get)
     monkeypatch.setattr(
-        "rlinf.envs.sim.robodojo.robodojo_env.ray.get", lambda value: value
+        "rlinf.envs.sim.robodojo.robodojo_env.ray.kill",
+        lambda actor, no_restart=True: killed.append((actor.idx, no_restart)),
     )
 
-    ok_cfg = OmegaConf.create({**base_cfg, "auto_reset": False})
+    ok_cfg = OmegaConf.create(
+        {
+            **base_cfg,
+            "auto_reset": False,
+            "max_episode_steps": 10,
+            "video_cfg": {"save_video": False},
+        }
+    )
     env = RoboDojoEnv(ok_cfg, 16, 0, 1, None, record_metrics=False)
     assert env.cohort_size == 8
-    assert seen["num_envs"] == 16
-    assert seen["task_config"]["cohort_size"] == 8
-    assert seen["task_config"]["use_fabric"] is True
+    assert len(spawned) == 2
+    assert [a.num_envs for a in spawned] == [8, 8]
+    assert spawned[0].task_config["save_dir"].endswith("cohort_0")
+    assert spawned[1].task_config["save_dir"].endswith("cohort_1")
+    assert spawned[0].task_config["use_fabric"] is True
+    assert spawned[0].task_config["lazy_planner"] is True
+
+    # Partial slice inside a cohort is rejected cleanly.
+    with pytest.raises(ValueError, match="whole cohort"):
+        env.reset(env_idx=[0, 1])
+
+    # Cohort 1 fails UnStableError -> only cohort 1 is retried; cohort 0 is not reset twice.
+    spawned[1].fail_next_reset = True
+    obs, info = env.reset()
+    assert info == {}
+    assert len(spawned[0].reset_calls) == 1
+    assert len(spawned[1].reset_calls) == 2
+    assert obs["main_images"].shape == (16, 2, 2, 3)
+    assert obs["main_images"][0, 0, 0, 0].item() == 1
+    assert obs["main_images"][8, 0, 0, 0].item() == 2
+
+    # Partial reset of cohort 1 reuses cohort 0's cached obs without touching cohort 0.
+    obs2, _ = env.reset(env_idx=list(range(8, 16)))
+    assert len(spawned[0].reset_calls) == 1
+    assert len(spawned[1].reset_calls) == 3
+    assert obs2["main_images"][0, 0, 0, 0].item() == 1
+
+    # Step fans out (8, 3, 14) per cohort and concatenates results in slot order.
+    step_obs, rew, term, trunc, step_infos = env.step(
+        np.zeros((16, 3, 14), dtype=np.float32)
+    )
+    assert spawned[0].step_calls == [(8, 3, 14)]
+    assert spawned[1].step_calls == [(8, 3, 14)]
+    assert step_obs["states"][0, 0].item() == 0.0
+    assert step_obs["states"][8, 0].item() == 1.0
+    assert rew[:8].eq(1.0).all() and rew[8:].eq(2.0).all()
+    assert term[0].item() is True and not term[1:].any()
+    assert not trunc.any()
+    assert len(step_infos["success"]) == 16
+    assert env.check_seeds([1, -1]) == [True, False]
+
+    env.offload(clear_cache=False)
+    assert spawned[0].closed == [False]
+    assert spawned[1].closed == [False]
+    assert killed == [(0, True), (1, True)]
 
 
 def test_hetero_model_envs_config_validation(monkeypatch):
