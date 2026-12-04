@@ -103,17 +103,9 @@ Setup and Run
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh embodied --env franka && source .venv/bin/activate
 
-      If you reuse an older ``franka`` environment, upgrade the external hand package so the decoupled pipeline and feedback pacing options are available:
-
-      .. code-block:: bash
-
-         pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"
-
-      The Franka arm backend defaults to ``franky``. To run on ROS Noetic with ``serl_franka_controllers``, install the ``franka-ros`` environment on the control node per :doc:`franka` and set ``backend: franka_ros`` under ``cluster.node_groups[*].hardware.configs[*]``.
-
       **2. Verify hardware and configure teleoperation**
 
-      Put the Franka arm into programming mode, move it to the task target pose, unlock FCI in Franka Desk, and run the controller check (enter ``getpos_euler`` at the prompt; add ``--backend franka_ros`` if you use the ROS backend):
+      Put the Franka arm into programming mode, move it to the task target pose, unlock FCI in Franka Desk, and run the controller check (enter ``getpos_euler`` at the prompt):
 
       .. code-block:: bash
 
@@ -135,7 +127,6 @@ Setup and Run
                  configs:
                    - robot_ip: ROBOT_IP
                      node_rank: 1
-                     # backend: franka_ros  # Optional: defaults to franky
                      end_effector_type: ruiyan_hand
                      end_effector_config: {port: /dev/ttyUSB0, require_feedback: true}
 
