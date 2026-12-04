@@ -156,7 +156,7 @@ Franka 灵巧手
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` 既可直接写内联字典（如上），也可填外部 YAML 文件路径，内部包含相互独立的 ``glove``、``retargeting`` 与 ``hand`` 三段配置。依赖包自带一份 ``psiglove_1`` 示例配置，可写成 ``builtin:psiglove_1_ruiyan_left``；``psiglove_2`` 手套需要在 ``retargeting.mapping_file`` 中提供在该手套上实测的 ADC 端点。
+      ``pipeline_config`` 既可直接写内联字典（如上），也可填外部 YAML 文件路径，内部包含相互独立的 ``glove``、``retargeting`` 与 ``hand`` 三段配置。依赖包自带 ``builtin:psiglove_1_ruiyan_left`` 与 ``builtin:psiglove_2_ruiyan_left`` 两份示例配置。``psiglove_2`` 的标定是在一副手套上实测的参考 ADC 端点，使用自己的手套时请复制配置并重新测量 ``retargeting.mapping_file``。
 
       遥操作中，SpaceMouse 旋钮控制机械臂 6 维笛卡尔运动，数据手套控制 6 维手指动作：
 
@@ -211,7 +211,7 @@ Franka 灵巧手
               require_feedback: true
 
             glove_config:
-              pipeline_config: builtin:psiglove_1_ruiyan_left
+              pipeline_config: builtin:psiglove_2_ruiyan_left
               frequency: 60
               joint_lower_limits: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
               joint_upper_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
