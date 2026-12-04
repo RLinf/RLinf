@@ -11,6 +11,8 @@ video_cfg:
   video_base_dir: ./logs/robolab/video
 init_params:
   task: BananaInBowlTask
+  tasks: null
+  task_slot_counts: null
   device: cuda:0
   output_dir: ./logs/robolab_native/BananaInBowlTask
   instruction_type: null

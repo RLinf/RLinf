@@ -16,14 +16,114 @@
 
 from __future__ import annotations
 
+import fcntl
+import math
 import os
+import tempfile
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 import ray
 import torch
+import torch.nn.functional as F
 
 from rlinf.utils.logging import get_logger
+
+
+def _resize_with_pad_gpu(
+    images: torch.Tensor, height: int = 224, width: int = 224
+) -> np.ndarray:
+    """Resize and zero-pad an NHWC uint8 CUDA batch on GPU before host copy."""
+    batch, cur_h, cur_w, channels = images.shape
+    if cur_h == height and cur_w == width:
+        return images.detach().cpu().numpy()
+    ratio = max(cur_w / width, cur_h / height)
+    resized_h = int(cur_h / ratio)
+    resized_w = int(cur_w / ratio)
+    nchw = images.permute(0, 3, 1, 2).float()
+    resized = (
+        F.interpolate(
+            nchw,
+            size=(resized_h, resized_w),
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        )
+        .round()
+        .clamp(0.0, 255.0)
+        .to(torch.uint8)
+        .permute(0, 2, 3, 1)
+    )
+    out = torch.zeros(
+        (batch, height, width, channels), dtype=torch.uint8, device=images.device
+    )
+    pad_h0 = (height - resized_h) // 2
+    pad_w0 = (width - resized_w) // 2
+    out[:, pad_h0 : pad_h0 + resized_h, pad_w0 : pad_w0 + resized_w, :] = resized
+    return out.cpu().numpy()
+
+
+def resolve_task_settings(settings: dict) -> tuple[list[str], list[int] | None, int]:
+    """Validate and resolve RoboLab task names, optional slot counts, and group size."""
+    raw_tasks = settings.get("tasks")
+    if raw_tasks is not None:
+        if isinstance(raw_tasks, (str, bytes)) or not isinstance(raw_tasks, Sequence):
+            raise ValueError(
+                f"Expected init_params.tasks to be a sequence of task names, found {raw_tasks!r}"
+            )
+        tasks = [str(task) for task in raw_tasks]
+        if not tasks:
+            raise ValueError("Expected non-empty init_params.tasks, found empty list")
+    else:
+        task = settings.get("task")
+        if not task:
+            raise ValueError("Expected init_params.task or init_params.tasks to be set")
+        tasks = [str(task)]
+
+    num_envs = int(settings["num_envs"])
+    group_size = int(settings.get("group_size", 1))
+    if num_envs <= 0:
+        raise ValueError(f"Expected num_envs > 0, found {num_envs}")
+    if group_size <= 0:
+        raise ValueError(f"Expected group_size > 0, found {group_size}")
+    if num_envs % group_size != 0:
+        raise ValueError(
+            f"Expected num_envs ({num_envs}) to be divisible by group_size ({group_size})"
+        )
+
+    raw_counts = settings.get("task_slot_counts")
+    slot_counts: list[int] | None = None
+    if raw_counts is not None:
+        if isinstance(raw_counts, (str, bytes)) or not isinstance(raw_counts, Sequence):
+            raise ValueError(
+                f"Expected init_params.task_slot_counts to be a sequence of ints, found {raw_counts!r}"
+            )
+        slot_counts = [int(count) for count in raw_counts]
+        if len(slot_counts) != len(tasks):
+            raise ValueError(
+                f"Expected task_slot_counts length {len(tasks)} to match tasks, found {len(slot_counts)}"
+            )
+        if any(count <= 0 for count in slot_counts):
+            raise ValueError(f"Expected all task_slot_counts > 0, found {slot_counts}")
+        if sum(slot_counts) != num_envs:
+            raise ValueError(
+                f"Expected sum(task_slot_counts) == num_envs ({num_envs}), "
+                f"found {sum(slot_counts)} ({slot_counts})"
+            )
+        if any(count % group_size != 0 for count in slot_counts):
+            raise ValueError(
+                f"Expected every task_slot_count to be a multiple of group_size ({group_size}), "
+                f"found {slot_counts}"
+            )
+    elif len(tasks) > 1:
+        num_groups = num_envs // group_size
+        if num_groups < len(tasks):
+            raise ValueError(
+                f"Expected at least {len(tasks)} groups (num_envs // group_size) for "
+                f"{len(tasks)} tasks, found {num_groups} (num_envs={num_envs}, group_size={group_size})"
+            )
+    return tasks, slot_counts, group_size
 
 
 @ray.remote(
@@ -51,13 +151,21 @@ class RoboLabProcess:
         self.env = None
         self._closed = False
         try:
-            self.app = AppLauncher(
-                headless=True,
-                enable_cameras=True,
-                device=settings.get("device", "cuda:0"),
-                renderer=settings.get("renderer", "realtime"),
-                kit_args=settings.get("kit_args", ""),
-            ).app
+            lock_path = os.path.join(
+                tempfile.gettempdir(), "rlinf_robolab_kit_init.lock"
+            )
+            with open(lock_path, "w") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    self.app = AppLauncher(
+                        headless=True,
+                        enable_cameras=True,
+                        device=settings.get("device", "cuda:0"),
+                        renderer=settings.get("renderer", "realtime"),
+                        kit_args=settings.get("kit_args", ""),
+                    ).app
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
             self._init_env(settings)
         except BaseException:
             self.close()
@@ -80,12 +188,26 @@ class RoboLabProcess:
         self._end_episode = end_episode
         self._get_current_subtask_info = get_current_subtask_info
         self.enable_subtask = bool(settings.get("enable_subtask", True))
+        self.render_on_visual_request = bool(
+            settings.get("render_on_visual_request", True)
+        )
+        self.record_hdf5 = bool(settings.get("record_hdf5", False))
+        self.slim_physx = bool(settings.get("slim_physx", True))
+        self.drop_unused_sensors = bool(settings.get("drop_unused_sensors", True))
+        self.gpu_resize = bool(settings.get("gpu_resize", True))
         robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = self.enable_subtask
-        self.task = settings["task"]
-        auto_register_droid_envs(task=self.task)
+        self.tasks, slot_counts, group_size = resolve_task_settings(settings)
+        self.task = self.tasks[0]
+        unique_tasks = list(dict.fromkeys(self.tasks))
+        auto_register_droid_envs(
+            task=unique_tasks if len(unique_tasks) > 1 else unique_tasks[0]
+        )
         set_output_dir(settings["output_dir"])
+        scene_arg = (
+            self.tasks if len(self.tasks) > 1 or slot_counts is not None else self.task
+        )
         self.env, env_cfg = create_env(
-            self.task,
+            scene_arg,
             device=settings.get("device", "cuda:0"),
             seed=settings["seed"],
             num_envs=settings["num_envs"],
@@ -93,11 +215,33 @@ class RoboLabProcess:
             policy="rlinf",
             renderer=settings.get("renderer", "realtime"),
             rendering_mode=settings.get("rendering_mode"),
+            render_on_visual_request=self.render_on_visual_request,
+            record_hdf5=self.record_hdf5,
+            slim_physx=self.slim_physx,
+            drop_unused_sensors=self.drop_unused_sensors,
+            slot_counts=slot_counts,
+            group_size=group_size,
         )
-        self.prompt = instruction_text(env_cfg.instruction)
+        self.num_envs = settings["num_envs"]
+        slot_instructions = getattr(env_cfg, "slot_instructions", None)
+        if slot_instructions is not None:
+            self.prompts = [instruction_text(instr) for instr in slot_instructions]
+        else:
+            self.prompts = [instruction_text(env_cfg.instruction)] * self.num_envs
+        self.prompt = self.prompts[0]
+        self.slot_task_names = list(
+            getattr(env_cfg, "slot_task_names", None) or ([self.task] * self.num_envs)
+        )
+        slot_ep_len_s = getattr(env_cfg, "slot_episode_length_s", None)
+        if slot_ep_len_s is not None:
+            self.slot_step_limits = [
+                int(math.ceil(float(length_s) / float(self.env.step_dt)))
+                for length_s in slot_ep_len_s
+            ]
+        else:
+            self.slot_step_limits = [int(self.env.max_episode_length)] * self.num_envs
         self.timeline = omni.timeline.get_timeline_interface()
         self.kit_app = omni.kit.app.get_app()
-        self.num_envs = settings["num_envs"]
         self.max_steps = settings["max_episode_steps"]
         self.auto_reset = bool(settings.get("auto_reset", False))
         self.steps = np.zeros(self.num_envs, dtype=np.int32)
@@ -112,7 +256,8 @@ class RoboLabProcess:
     def ready(self) -> dict:
         """Return metadata after Isaac and the RoboLab environment are ready."""
         return {
-            "task_descriptions": [self.prompt] * self.num_envs,
+            "task_descriptions": list(self.prompts),
+            "slot_task_names": list(self.slot_task_names),
             "max_episode_length": int(self.env.max_episode_length),
             "action_bounds": {
                 "low": np.asarray(self.env.single_action_space.low),
@@ -167,52 +312,81 @@ class RoboLabProcess:
         active_mask &= ~self.finished
         images = raw["image_obs"]
         proprio = raw["proprio_obs"]
-        main_images = images["over_shoulder_left_camera"].detach().cpu().numpy()
-        wrist_images = images["wrist_cam"].detach().cpu().numpy()
         arm_joint_pos = proprio["arm_joint_pos"].detach().cpu().numpy()
         gripper_pos = proprio["gripper_pos"].detach().cpu().numpy()
-        if slot_overrides:
-            main_images = main_images.copy()
-            wrist_images = wrist_images.copy()
-            arm_joint_pos = arm_joint_pos.copy()
-            gripper_pos = gripper_pos.copy()
-            for env_id, slot in slot_overrides.items():
-                main_images[env_id] = slot["main_image"]
-                wrist_images[env_id] = slot["wrist_image"]
-                arm_joint_pos[env_id] = slot["arm_joint_pos"]
-                gripper_pos[env_id] = slot["gripper_pos"]
-        return {
-            "main_images": np.stack(
+        if self.gpu_resize:
+            main_resized = _resize_with_pad_gpu(
+                images["over_shoulder_left_camera"], 224, 224
+            )
+            wrist_resized = _resize_with_pad_gpu(images["wrist_cam"], 224, 224)
+            if slot_overrides:
+                main_resized = main_resized.copy()
+                wrist_resized = wrist_resized.copy()
+                arm_joint_pos = arm_joint_pos.copy()
+                gripper_pos = gripper_pos.copy()
+                for env_id, slot in slot_overrides.items():
+                    main_resized[env_id] = slot["main_image"]
+                    wrist_resized[env_id] = slot["wrist_image"]
+                    arm_joint_pos[env_id] = slot["arm_joint_pos"]
+                    gripper_pos[env_id] = slot["gripper_pos"]
+        else:
+            main_images = images["over_shoulder_left_camera"].detach().cpu().numpy()
+            wrist_images = images["wrist_cam"].detach().cpu().numpy()
+            if slot_overrides:
+                main_images = main_images.copy()
+                wrist_images = wrist_images.copy()
+                arm_joint_pos = arm_joint_pos.copy()
+                gripper_pos = gripper_pos.copy()
+                for env_id, slot in slot_overrides.items():
+                    main_images[env_id] = slot["main_image"]
+                    wrist_images[env_id] = slot["wrist_image"]
+                    arm_joint_pos[env_id] = slot["arm_joint_pos"]
+                    gripper_pos[env_id] = slot["gripper_pos"]
+            main_resized = np.stack(
                 [
                     self._image_tools.resize_with_pad(image, 224, 224)
                     for image in main_images
                 ]
-            ),
-            "wrist_images": np.stack(
+            )
+            wrist_resized = np.stack(
                 [
                     self._image_tools.resize_with_pad(image, 224, 224)
                     for image in wrist_images
                 ]
-            ),
+            )
+        return {
+            "main_images": main_resized,
+            "wrist_images": wrist_resized,
             "states": np.concatenate(
                 [arm_joint_pos, gripper_pos],
                 axis=-1,
             ).astype(np.float32),
-            "task_descriptions": [self.prompt] * self.num_envs,
+            "task_descriptions": list(self.prompts),
             "active_mask": active_mask,
         }
 
-    @staticmethod
-    def _snapshot_slot_obs(raw, env_id: int) -> dict[str, np.ndarray]:
+    def _snapshot_slot_obs(self, raw, env_id: int) -> dict[str, np.ndarray]:
         images = raw["image_obs"]
         proprio = raw["proprio_obs"]
+        if self.gpu_resize:
+            main_img = _resize_with_pad_gpu(
+                images["over_shoulder_left_camera"][env_id : env_id + 1], 224, 224
+            )[0]
+            wrist_img = _resize_with_pad_gpu(
+                images["wrist_cam"][env_id : env_id + 1], 224, 224
+            )[0]
+        else:
+            main_img = (
+                images["over_shoulder_left_camera"][env_id]
+                .detach()
+                .cpu()
+                .numpy()
+                .copy()
+            )
+            wrist_img = images["wrist_cam"][env_id].detach().cpu().numpy().copy()
         return {
-            "main_image": images["over_shoulder_left_camera"][env_id]
-            .detach()
-            .cpu()
-            .numpy()
-            .copy(),
-            "wrist_image": images["wrist_cam"][env_id].detach().cpu().numpy().copy(),
+            "main_image": main_img,
+            "wrist_image": wrist_img,
             "arm_joint_pos": proprio["arm_joint_pos"][env_id]
             .detach()
             .cpu()
@@ -226,12 +400,13 @@ class RoboLabProcess:
         if env_ids is None:
             self._finish_episode()
             self.env.reset_eval_state()
-            # RoboLab's evaluator resets twice before taking the first action.
-            self.last_obs, _ = self.env.reset(seed=seed)
+            # RoboLab's evaluator resets twice before taking the first action;
+            # skip discarded render and observation computation on the first reset.
+            self.env.reset(seed=seed, compute_obs=False)
             self.last_obs, _ = self.env.reset()
             self.run_index += 1
             self.episode_indices[:] = np.arange(self.num_envs)
-            if self.env.recorder_manager is not None:
+            if self.record_hdf5 and self.env.recorder_manager is not None:
                 self.env.recorder_manager.set_hdf5_file(f"run_{self.run_index}.hdf5")
                 for env_id in range(self.num_envs):
                     self.env.recorder_manager.set_episode_index(
@@ -264,15 +439,24 @@ class RoboLabProcess:
         newly_finished = np.zeros(self.num_envs, dtype=bool)
         terminal_slots: dict[int, dict[str, np.ndarray]] = {}
         frames: list[np.ndarray] = []
+        actions_t = torch.tensor(actions, dtype=torch.float32, device=self.env.device)
+        defer_render = self.render_on_visual_request and not collect_frames
         for index in range(horizon):
             if self.finished.all():
                 break
             while not self.timeline.is_playing():
                 self.kit_app.update()
             active = ~self.finished
-            action = torch.as_tensor(actions[:, index], device=self.env.device)
-            action[~torch.as_tensor(active, device=self.env.device)] = 0
-            self.last_obs, _, _, _, _ = self.env.step(action)
+            action = actions_t[:, index]
+            if not active.all():
+                action = action.clone()
+                action[~torch.as_tensor(active, device=self.env.device)] = 0
+            if defer_render:
+                self.last_obs, _, _, _, _ = self.env.step(
+                    action, render=False, compute_obs=False
+                )
+            else:
+                self.last_obs, _, _, _, _ = self.env.step(action)
             if collect_frames:
                 frames.append(self._main_frame(self.last_obs))
             self.steps[active] += 1
@@ -290,7 +474,7 @@ class RoboLabProcess:
                 # record them while other slots remain active.
                 self.env._frozen_envs[env_id] = True
                 newly_finished[env_id] = True
-                if self.auto_reset:
+                if self.auto_reset and not defer_render:
                     terminal_slots[env_id] = self._snapshot_slot_obs(
                         self.last_obs, env_id
                     )
@@ -301,7 +485,7 @@ class RoboLabProcess:
                     )
                     if subtask_info is None or subtask_info.get("score") is None:
                         raise RuntimeError(
-                            f"Expected a subtask score for {self.task}, env "
+                            f"Expected a subtask score for {self.slot_task_names[env_id]}, env "
                             f"{env_id}, but received {subtask_info}"
                         )
                     self.score[env_id] = (
@@ -312,8 +496,16 @@ class RoboLabProcess:
                 truncations[env_id, index] = not terminations[env_id, index]
 
         did_auto_reset = self.auto_reset and bool(newly_finished.any())
+        # Under deferred rendering, render once at chunk end instead of forcing
+        # an RTX pass on every substep where any slot finishes mid-chunk.
+        if defer_render:
+            self.last_obs = self.env.render_visual_observation(compute_obs=True)
+
         final_observation = (
-            self._pack_obs(self.last_obs, slot_overrides=terminal_slots)
+            self._pack_obs(
+                self.last_obs,
+                slot_overrides=terminal_slots if terminal_slots else None,
+            )
             if did_auto_reset
             else None
         )
@@ -365,10 +557,11 @@ class RoboLabProcess:
             native_success = result["success"]
             statuses.append(
                 {
+                    "task_name": self.slot_task_names[env_id],
                     "steps": int(result["step"])
                     if native_success is not None
                     else int(self.env.episode_length_buf[env_id].item()),
-                    "step_limit": int(self.env.max_episode_length),
+                    "step_limit": self.slot_step_limits[env_id],
                     "success": native_success,
                     "terminated": bool(self.finished[env_id] and self.success[env_id]),
                     "truncated": bool(

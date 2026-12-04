@@ -31,7 +31,10 @@ import torch
 from omegaconf import OmegaConf
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from rlinf.envs.sim.robolab.robolab_process import RoboLabProcess
+from rlinf.envs.sim.robolab.robolab_process import (
+    RoboLabProcess,
+    resolve_task_settings,
+)
 from rlinf.envs.utils import valid_action_mask_from_counts
 
 
@@ -73,6 +76,7 @@ def _actor_environment(settings: dict) -> dict[str, str]:
             "ISAAC_PATH",
             "EXP_PATH",
             "CARB_APP_PATH",
+            "PYTHONPATH",
         )
         if key in os.environ
     }
@@ -101,9 +105,28 @@ def _actor_environment(settings: dict) -> dict[str, str]:
             # renderer is given the physical index.
             physical = int(devices[ordinal])
     settings["device"] = f"cuda:{ordinal}"
-    settings["kit_args"] = (
-        settings.get("kit_args", "") + f" --/renderer/activeGpu={physical}"
-    )
+    kit_args = settings.get("kit_args", "")
+    extra_kit = [f"--/renderer/activeGpu={physical}"]
+    if "livestream" not in kit_args:
+        extra_kit.append("--/app/livestream/enabled=false")
+    if "hangDetector" not in kit_args:
+        extra_kit.append("--/app/hangDetector/enabled=false")
+    if "multiGpu/autoEnable" not in kit_args:
+        extra_kit.append("--/renderer/multiGpu/autoEnable=false")
+    if "rtx-transient/resourcemanager/memoryBudget" not in kit_args:
+        extra_kit.append("--/rtx-transient/resourcemanager/memoryBudget=0.04")
+    output_dir = settings.get("output_dir")
+    if output_dir:
+        if "app/userDataDir" not in kit_args:
+            kit_data_dir = os.path.join(output_dir, f"_kit_data_{physical}")
+            os.makedirs(kit_data_dir, exist_ok=True)
+            extra_kit.append(f"--/app/userDataDir={kit_data_dir}")
+        if "/log/file" not in kit_args:
+            os.makedirs(output_dir, exist_ok=True)
+            extra_kit.append(
+                f"--/log/file={os.path.join(output_dir, f'_kit_{physical}.log')}"
+            )
+    settings["kit_args"] = (kit_args + " " + " ".join(extra_kit)).strip()
     return env_vars
 
 
@@ -141,7 +164,9 @@ class RoboLabEnv:
             seed=self.seed,
             max_episode_steps=cfg.max_episode_steps,
             auto_reset=self.auto_reset,
+            group_size=int(cfg.get("group_size", 1)),
         )
+        resolve_task_settings(settings)
         self._start_process(_resolve_robolab_dir(), settings)
 
     def _start_process(self, robolab_dir: Path, settings: dict) -> None:
@@ -156,6 +181,7 @@ class RoboLabEnv:
         try:
             metadata = ray.get(self._process.ready.remote(), timeout=1800)
             self.task_descriptions = metadata["task_descriptions"]
+            self.slot_task_names = metadata["slot_task_names"]
             self.max_episode_length = metadata["max_episode_length"]
             self.action_bounds = metadata["action_bounds"]
         except BaseException:

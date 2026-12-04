@@ -1009,7 +1009,13 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
         proc._end_episode = lambda env: events.append(("end_episode", None))
         proc._get_current_subtask_info = lambda env, env_id=0: {"score": 0.5}
         proc.enable_subtask = False
+        proc.render_on_visual_request = False
+        proc.record_hdf5 = True
+        proc.gpu_resize = False
         proc.prompt = "pick"
+        proc.prompts = ["pick"]
+        proc.slot_task_names = ["BananaInBowlTask"]
+        proc.slot_step_limits = [max_steps or 100]
         proc.timeline = SimpleNamespace(is_playing=lambda: True)
         proc.kit_app = SimpleNamespace(update=lambda: None)
         proc.num_envs = 1
@@ -1118,7 +1124,13 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     multi_proc._end_episode = lambda env: None
     multi_proc._get_current_subtask_info = lambda env, env_id=0: {"score": 0.5}
     multi_proc.enable_subtask = False
+    multi_proc.render_on_visual_request = False
+    multi_proc.record_hdf5 = True
+    multi_proc.gpu_resize = False
     multi_proc.prompt = "pick"
+    multi_proc.prompts = ["pick", "pick"]
+    multi_proc.slot_task_names = ["BananaInBowlTask", "BananaInBowlTask"]
+    multi_proc.slot_step_limits = [4, 4]
     multi_proc.timeline = SimpleNamespace(is_playing=lambda: True)
     multi_proc.kit_app = SimpleNamespace(update=lambda: None)
     multi_proc.num_envs = 2
@@ -1139,6 +1151,96 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     assert multi_res["final_observation"]["states"][0, 0].item() == 20.0
     assert multi_res["observation"]["states"][0, 0].item() == 99.0
     assert multi_res["observation"]["states"][1, 0].item() == 3.0
+
+
+def test_robolab_multi_task_slot_settings_and_prompts_contract():
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robolab.robolab_process import (
+        RoboLabProcess,
+        resolve_task_settings,
+    )
+
+    tasks, counts, group_size = resolve_task_settings(
+        {"task": "BananaInBowlTask", "num_envs": 4, "group_size": 2}
+    )
+    assert tasks == ["BananaInBowlTask"]
+    assert counts is None
+    assert group_size == 2
+
+    tasks, counts, group_size = resolve_task_settings(
+        {
+            "task": "BananaInBowlTask",
+            "tasks": ["BananaThenRubiksCubeTask", "RubiksCubeAndBananaTask"],
+            "num_envs": 16,
+            "group_size": 8,
+        }
+    )
+    assert tasks == ["BananaThenRubiksCubeTask", "RubiksCubeAndBananaTask"]
+    assert counts is None
+    assert group_size == 8
+
+    with pytest.raises(ValueError, match="at least 3 groups"):
+        resolve_task_settings(
+            {
+                "tasks": ["T0", "T1", "T2"],
+                "num_envs": 16,
+                "group_size": 8,
+            }
+        )
+
+    with pytest.raises(ValueError, match="multiple of group_size"):
+        resolve_task_settings(
+            {
+                "tasks": ["T0", "T1"],
+                "task_slot_counts": [6, 2],
+                "num_envs": 8,
+                "group_size": 4,
+            }
+        )
+
+    process_cls = RoboLabProcess.__ray_metadata__.modified_class
+    proc = object.__new__(process_cls)
+    proc.num_envs = 2
+    proc.prompts = ["Put banana then cube in bowl", "Put cube and banana in bowl"]
+    proc.prompt = proc.prompts[0]
+    proc.slot_task_names = ["BananaThenRubiksCubeTask", "RubiksCubeAndBananaTask"]
+    proc.slot_step_limits = [450, 900]
+    proc.gpu_resize = False
+    proc._image_tools = SimpleNamespace(resize_with_pad=lambda img, h, w: img)
+    proc.finished = np.zeros(2, dtype=bool)
+    proc.success = np.zeros(2, dtype=np.float32)
+    proc.env = SimpleNamespace(
+        active_env_ids=[0, 1],
+        max_episode_length=900,
+        episode_length_buf=torch.tensor([3, 5], dtype=torch.long),
+        single_action_space=SimpleNamespace(
+            low=np.zeros(8, dtype=np.float32),
+            high=np.ones(8, dtype=np.float32),
+        ),
+        get_env_results=lambda: [
+            {"env_id": 0, "success": None, "step": None},
+            {"env_id": 1, "success": True, "step": 5},
+        ],
+    )
+    raw = {
+        "image_obs": {
+            "over_shoulder_left_camera": torch.zeros((2, 4, 4, 3), dtype=torch.uint8),
+            "wrist_cam": torch.zeros((2, 4, 4, 3), dtype=torch.uint8),
+        },
+        "proprio_obs": {
+            "arm_joint_pos": torch.zeros((2, 7), dtype=torch.float32),
+            "gripper_pos": torch.zeros((2, 1), dtype=torch.float32),
+        },
+    }
+    meta = proc.ready()
+    assert meta["task_descriptions"] == proc.prompts
+    assert meta["slot_task_names"] == proc.slot_task_names
+    packed = proc._pack_obs(raw)
+    assert packed["task_descriptions"] == proc.prompts
+    statuses = proc.get_status()
+    assert [s["task_name"] for s in statuses] == proc.slot_task_names
+    assert [s["step_limit"] for s in statuses] == [450, 900]
 
 
 def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
