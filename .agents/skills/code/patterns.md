@@ -23,6 +23,7 @@ Expect the change to extend an existing mechanism so that the new case falls out
 Flag:
 
 - `if model_type == ...`, `if env_type in (...)`, `if "foo" in name`, or an accelerator check in a runner, worker, scheduler, or shared utility.
+- Overloading an existing capability flag or hook in shared code to trigger unrelated component behavior (one hook, one responsibility).
 - A new flag or config key whose only job is to switch one feature's path on.
 - A copy of an existing function or class with a few lines changed for the new case, instead of a parameter or hook on the original.
 - Two code paths that do the same thing for two backends.
@@ -61,6 +62,7 @@ Flag:
 - Wrapper functions or classes that only forward one call.
 - Parallel vocabularies: two names, classes, or config keys for one concept.
 - Dynamic machinery where a direct constructor or method works: string dispatch through `getattr`, `setattr` patching, `importlib` tricks, monkey-patches.
+- Mutable process-wide singletons or global monkey-patches on third-party classes where an instance-owned object works.
 - Reaching into private attributes (`obj._driver`, `obj._conn`) or extracting an owner's handle to bypass its interface.
 
 ### Fix at the owning layer
