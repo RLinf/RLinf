@@ -126,6 +126,8 @@ Both FSDP and Megatron multi-agent workers pass the same batch and config fields
    * - ``algorithm_cfg``
      - Full ``algorithm`` config mapping for reading estimator-specific YAML parameters.
 
+For example, a custom estimator can combine per-turn rewards with step signals stored in ``DynamicRolloutResult.extra_fields_train["step_signal"]``:
+
 .. code-block:: python
 
    from collections.abc import Mapping
@@ -136,7 +138,7 @@ Both FSDP and Megatron multi-agent workers pass the same batch and config fields
    from rlinf.algorithms.registry import register_advantage
 
 
-   @register_advantage("step_weighted", dynamic=True, requires_group_baseline=True)
+   @register_advantage("step_weighted", dynamic=True)
    def compute_step_weighted_advantages(
        rewards: torch.Tensor,
        loss_mask: list[torch.Tensor],

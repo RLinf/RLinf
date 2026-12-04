@@ -126,6 +126,8 @@ FSDP 与 Megatron 多 Agent worker 会把同一套 batch 字段与配置传入�
    * - ``algorithm_cfg``
      - 完整的 ``algorithm`` 配置字典，便于读取自定义 YAML 超参数。
 
+下面示例将每轮奖励与来自 ``DynamicRolloutResult.extra_fields_train["step_signal"]`` 的步级信号组合计算优势：
+
 .. code-block:: python
 
    from collections.abc import Mapping
@@ -136,7 +138,7 @@ FSDP 与 Megatron 多 Agent worker 会把同一套 batch 字段与配置传入�
    from rlinf.algorithms.registry import register_advantage
 
 
-   @register_advantage("step_weighted", dynamic=True, requires_group_baseline=True)
+   @register_advantage("step_weighted", dynamic=True)
    def compute_step_weighted_advantages(
        rewards: torch.Tensor,
        loss_mask: list[torch.Tensor],
