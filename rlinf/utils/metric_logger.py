@@ -63,6 +63,8 @@ class MetricLogger:
     supported_logger = ["wandb", "swanlab", "tensorboard"]
 
     def __init__(self, cfg: DictConfig):
+        self._all_loggers = []
+        self._worker_loggers: dict[tuple[str, int], dict] = {}
         self.cfg = cfg
         logger_cfg = cfg.runner.logger
 
@@ -71,8 +73,8 @@ class MetricLogger:
         self.experiment_name = logger_cfg.get("experiment_name", "default")
         self.per_worker_log = bool(cfg.runner.get("per_worker_log", False))
         self.per_worker_log_root = cfg.runner.get(
-            "per_worker_log_path", os.path.join(self.log_path, "worker_logs")
-        )
+            "per_worker_log_path"
+        ) or os.path.join(self.log_path, "worker_logs")
 
         logger_backends = logger_cfg.get("logger_backends", ["tensorboard"])
         if isinstance(logger_backends, str):
@@ -89,10 +91,15 @@ class MetricLogger:
             assert all(
                 backend in self.supported_logger for backend in self.logger_backends
             ), f"Unsupported logger backend: {self.logger_backends}"
+        if self.per_worker_log and "swanlab" in self.logger_backends:
+            raise ValueError(
+                "runner.per_worker_log=True is not supported with the 'swanlab' "
+                "backend because SwanLab allows only one active run per process; "
+                f"got logger_backends={list(self.logger_backends)}. "
+                "Use 'wandb' or 'tensorboard' instead."
+            )
 
         self.config = OmegaConf.to_container(cfg, resolve=True)
-        self._all_loggers = []
-        self._worker_loggers: dict[tuple[str, int], dict] = {}
         self.logger = self._create_logger_bundle(
             log_path=self.log_path,
             experiment_name=self.experiment_name,
@@ -103,51 +110,73 @@ class MetricLogger:
         self, log_path: str, experiment_name: str, log_path_suffix: str = ""
     ) -> dict:
         logger = {}
-        if "wandb" in self.logger_backends:
-            import wandb
+        try:
+            if "wandb" in self.logger_backends:
+                import wandb
 
-            wandb_log_path = os.path.join(log_path, "wandb", log_path_suffix)
-            os.makedirs(wandb_log_path, exist_ok=True)
+                wandb_log_path = os.path.join(log_path, "wandb", log_path_suffix)
+                os.makedirs(wandb_log_path, exist_ok=True)
 
-            settings = None
-            if self.wandb_proxy:
-                settings = wandb.Settings(https_proxy=self.wandb_proxy)
-            wandb.init(
-                entity=self.wandb_entity,
-                project=self.project_name,
-                name=experiment_name,
-                config=self.config,
-                settings=settings,
-                dir=wandb_log_path,
-                reinit=True,
-            )
-            logger["wandb"] = wandb
+                settings = None
+                if self.wandb_proxy:
+                    settings = wandb.Settings(https_proxy=self.wandb_proxy)
+                # Use create_new when per-worker runs coexist in one process;
+                # reinit=True finishes prior active runs.
+                reinit = "create_new" if self.per_worker_log else True
+                try:
+                    logger["wandb"] = wandb.init(
+                        entity=self.wandb_entity,
+                        project=self.project_name,
+                        name=experiment_name,
+                        config=self.config,
+                        settings=settings,
+                        dir=wandb_log_path,
+                        reinit=reinit,
+                    )
+                except (ValueError, TypeError) as exc:
+                    if self.per_worker_log and "reinit" in str(exc).lower():
+                        raise RuntimeError(
+                            "runner.per_worker_log=True with the 'wandb' backend "
+                            "requires wandb>=0.19.10 supporting reinit='create_new'."
+                        ) from exc
+                    raise
 
-        if "swanlab" in self.logger_backends:
-            import swanlab
+            if "swanlab" in self.logger_backends:
+                import swanlab
 
-            swanlab_log_path = os.path.join(log_path, "swanlab", log_path_suffix)
-            os.makedirs(swanlab_log_path, exist_ok=True)
+                swanlab_log_path = os.path.join(log_path, "swanlab", log_path_suffix)
+                os.makedirs(swanlab_log_path, exist_ok=True)
 
-            swanlab.init(
-                project=self.project_name,
-                experiment_name=experiment_name,
-                config=self.config,
-                logdir=swanlab_log_path,
-                mode=self.swanlab_mode,
-            )
-            logger["swanlab"] = swanlab
+                logger["swanlab"] = swanlab.init(
+                    project=self.project_name,
+                    experiment_name=experiment_name,
+                    config=self.config,
+                    logdir=swanlab_log_path,
+                    mode=self.swanlab_mode,
+                )
 
-        if "tensorboard" in self.logger_backends:
-            tensorboard_log_path = os.path.join(
-                log_path, "tensorboard", log_path_suffix
-            )
-            os.makedirs(tensorboard_log_path, exist_ok=True)
+            if "tensorboard" in self.logger_backends:
+                tensorboard_log_path = os.path.join(
+                    log_path, "tensorboard", log_path_suffix
+                )
+                os.makedirs(tensorboard_log_path, exist_ok=True)
 
-            config_yaml_path = os.path.join(tensorboard_log_path, "config.yaml")
-            OmegaConf.save(self.cfg, config_yaml_path, resolve=True)
+                config_yaml_path = os.path.join(tensorboard_log_path, "config.yaml")
+                OmegaConf.save(self.cfg, config_yaml_path, resolve=True)
 
-            logger["tensorboard"] = _TensorboardLogger(tensorboard_log_path)
+                logger["tensorboard"] = _TensorboardLogger(tensorboard_log_path)
+        except Exception:
+            from rlinf.utils.logging import get_logger
+
+            for backend_name, logger_instance in logger.items():
+                try:
+                    logger_instance.finish()
+                except Exception as cleanup_exc:
+                    get_logger().warning(
+                        f"Failed to close '{backend_name}' logger during rollback: {cleanup_exc}"
+                    )
+            raise
+
         self._all_loggers.append(logger)
         return logger
 
@@ -191,7 +220,9 @@ class MetricLogger:
 
     def log_table(self, df_data, name, step):
         if "wandb" in self.logger_backends:
-            table = self.logger["wandb"].Table(dataframe=df_data)
+            import wandb
+
+            table = wandb.Table(dataframe=df_data)
             self.logger["wandb"].log({name: table}, step=step)
         else:
             raise ValueError(f"Unsupported log table for {self.logger_backends}")
@@ -200,6 +231,16 @@ class MetricLogger:
         self.finish()
 
     def finish(self):
-        for logger in self._all_loggers:
+        loggers = self._all_loggers
+        self._all_loggers = []
+        self._worker_loggers.clear()
+        first_error = None
+        for logger in loggers:
             for logger_instance in logger.values():
-                logger_instance.finish()
+                try:
+                    logger_instance.finish()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
