@@ -96,7 +96,7 @@ Franka 灵巧手
 
       **1. 安装依赖**
 
-      在 Franka 控制节点与 GPU 训练节点安装 ``franka`` 环境。安装脚本会自动拉取外部依赖包 ``RLinf-dexterous-hands[glove]>=0.2.0``，提供解耦的数据手套驱动、重定向管线以及睿研灵巧手实测反馈接口：
+      在 Franka 控制节点与 GPU 训练节点安装 ``franka`` 环境。安装脚本会自动拉取外部依赖包 ``RLinf-dexterous-hands[glove]>=0.2.0``：
 
       .. code-block:: bash
 
@@ -147,7 +147,7 @@ Franka 灵巧手
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` 既可直接写内联字典（如上），也可填外部 YAML 文件路径，内部包含相互独立的 ``glove``、``retargeting`` 与 ``hand`` 三段配置。依赖包自带 ``builtin:psiglove_1_ruiyan_left`` 与 ``builtin:psiglove_2_ruiyan_left`` 两份示例配置。``psiglove_2`` 的标定是在一副手套上实测的参考 ADC 端点，使用自己的手套时请复制配置并重新测量 ``retargeting.mapping_file``。
+      ``pipeline_config`` 也可填外部 YAML 路径或内置配置（如 ``builtin:psiglove_2_ruiyan_left``）。换用其他手套时需重新标定 ``retargeting.mapping_file``。
 
       遥操作中，SpaceMouse 旋钮控制机械臂 6 维笛卡尔运动，数据手套控制 6 维手指动作：
 
@@ -156,15 +156,13 @@ Franka 灵巧手
 
       **3. 采集数据并启动在线 RLPD**
 
-      按 :doc:`dexhand_collection` 依次完成多视角奖励帧采集、离线检查与裁剪、多视角 ResNet 奖励模型训练以及示教数据采集。
+      按 :doc:`dexhand_collection` 依次完成多视角奖励帧采集、离线数据检查、多视角 ResNet 奖励模型训练以及示教数据采集。
 
-      ``realworld_dexpnp_rlpd_cnn_async.yaml`` 默认使用 **2 节点**\ （``cluster.num_nodes: 2``：GPU 训练节点为 rank 0，Franka 控制节点为 rank 1）。填好机械臂 IP、串口、相机序列号、示教 buffer 路径与多视角奖励权重（确认 ``reward.model.camera_keys`` 一致且开启 ``reward.standalone_realworld: True``），按 :doc:`franka` 拉起双节点 Ray 集群后，在 GPU 主节点启动训练：
+      ``realworld_dexpnp_rlpd_cnn_async.yaml`` 默认使用 **2 节点**\ （``cluster.num_nodes: 2``：GPU 训练节点为 rank 0，Franka 控制节点为 rank 1）。填好机械臂 IP、串口、相机序列号、示教 buffer 路径与多视角奖励权重（``reward.model.camera_keys`` 须与奖励训练一致），按 :doc:`franka` 拉起双节点 Ray 集群后，在 GPU 主节点启动训练：
 
       .. code-block:: bash
 
          bash examples/embodiment/run_realworld_async.sh realworld_dexpnp_rlpd_cnn_async
-
-      配置了 ``reward.model.camera_keys`` 后，RLinf 会自动将这组有序相机名称透传为环境的 ``reward_camera_keys``，确保奖励推理读取的视角与训练一致。
 
       .. dropdown:: 进阶配置（可选）
 
@@ -187,30 +185,7 @@ Franka 灵巧手
             * - ``examples/embodiment/config/env/realworld_dex_pnp.yaml``
               - 灵巧手抓放环境默认配置（``main_image_key: wrist_1``）。
 
-         **灵巧手与数据手套完整调优示例**
-
-         .. code-block:: yaml
-
-            end_effector_config:
-              port: /dev/ttyUSB0
-              baudrate: 460800
-              motor_ids: [1, 2, 3, 4, 5, 6]
-              default_velocity: 2000
-              default_current: 800
-              default_state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-              command_interval_s: 0.001
-              require_feedback: true
-
-            glove_config:
-              pipeline_config: builtin:psiglove_2_ruiyan_left
-              frequency: 60
-              joint_lower_limits: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-              joint_upper_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-              max_delta_per_step: 0.1
-              release_behavior: hold
-              intervention_mode: relative
-
-         **灵巧手与数据手套关键配置项**
+         **数据手套干预行为**
 
          .. list-table::
             :header-rows: 1
@@ -218,22 +193,14 @@ Franka 灵巧手
 
             * - 配置项
               - 作用
-            * - ``command_interval_s``
-              - 电机串口指令之间的间隔秒数（默认 ``0.001``）。
-            * - ``require_feedback``
-              - 任一电机缺少实测反馈或数据过期时立即报错（默认 ``false``）。
-            * - ``joint_lower_limits`` / ``joint_upper_limits``
-              - 长度为 6 的 ``[0, 1]`` 归一化关节限位，约束重定向后的手指目标。
-            * - ``max_delta_per_step``
-              - 单环境步允许的手指最大归一化变化量。
-            * - ``release_behavior``
+            * - ``glove_config.release_behavior``
               - ``hold`` 在空闲时保持最后一次手套指令；``policy`` 在松开干预后交回 policy 控制。
-            * - ``intervention_mode``
+            * - ``glove_config.intervention_mode``
               - ``relative`` 接管时以当前实测手部位置叠加手套增量；``absolute`` 直接跟踪手套目标。
 
          **相机命名与裁剪区域**
 
-         未填写 ``camera_names`` 时，已启用的相机按 ``camera_serials`` 顺序命名为 ``wrist_1``、``wrist_2`` 等。按序列号自定义名称与裁剪区域：
+         按相机序列号自定义名称与裁剪区域：
 
          .. code-block:: yaml
 
@@ -259,8 +226,8 @@ Franka 灵巧手
    * - 打开 ``/dev/ttyUSB0`` 或 ``/dev/ttyACM0`` 提示权限不足
      - 将当前用户加入 ``dialout`` 组（``sudo usermod -aG dialout "$USER"``）并重新登录，再核对 ``end_effector_config`` 与 ``glove_config.pipeline_config`` 中的串口路径。
    * - 灵巧手手指不跟随数据手套动作
-     - 触发 SpaceMouse 左键（按 ``left_button_mode`` 长按或点按切换），并检查 ``glove_config.pipeline_config`` 中的手套型号、左右手设置与串口是否正确。
-   * - 启动时提示需要 ``RLinf-dexterous-hands>=0.2.0``，或因 ``command_interval_s``、``require_feedback`` 报错
-     - 在控制节点执行 ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"``；如提示实测反馈过期或缺失，检查串口连线与电机 ID 配置。
+     - 触发 SpaceMouse 左键（按 ``left_button_mode`` 长按或点按切换），并检查 ``glove_config.pipeline_config`` 中的手套型号、左右手设置与串口是否正确；若提示实测反馈缺失或过期，检查灵巧手串口连线与电机 ID。
+   * - 启动时提示需要 ``RLinf-dexterous-hands>=0.2.0``
+     - 在控制节点执行 ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"``。
    * - 奖励模型拒绝加载权重或读取视角错位
      - 确认 ``reward.model.camera_keys`` 与奖励训练时的相机名称及顺序完全一致，且所有目标相机均列在 ``camera_serials`` 中。

@@ -92,7 +92,7 @@ Configure optional depth cameras, grippers, and dexterous hands on your Franka r
       :link: dexhand_collection
       :link-type: doc
 
-      Collect multi-view reward frames, review and crop data, train a reward model, and collect Ruiyan hand demos.
+      Collect multi-view reward frames, review data, train a reward model, and collect Ruiyan hand demos.
 
 .. toctree::
    :hidden:

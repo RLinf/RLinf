@@ -96,7 +96,7 @@ Setup and Run
 
       **1. Install**
 
-      Install the ``franka`` environment on both the Franka control node and the GPU training node. This installs the external ``RLinf-dexterous-hands[glove]>=0.2.0`` package, which provides the decoupled glove driver, retargeting pipeline, and Ruiyan measured-feedback APIs:
+      Install the ``franka`` environment on both the Franka control node and the GPU training node. This installs the external ``RLinf-dexterous-hands[glove]>=0.2.0`` package:
 
       .. code-block:: bash
 
@@ -147,7 +147,7 @@ Setup and Run
                release_behavior: policy
                intervention_mode: relative
 
-      ``pipeline_config`` accepts either an inline mapping (shown above) or the path to a YAML file containing the independent ``glove``, ``retargeting``, and ``hand`` sections. The package bundles ``builtin:psiglove_1_ruiyan_left`` and ``builtin:psiglove_2_ruiyan_left``. The ``psiglove_2`` calibration holds reference ADC endpoints measured on one glove; copy the config and re-measure ``retargeting.mapping_file`` for your own glove.
+      ``pipeline_config`` also accepts a YAML file path or a bundled config such as ``builtin:psiglove_2_ruiyan_left``. Recalibrate ``retargeting.mapping_file`` when using a different glove.
 
       During teleoperation, the SpaceMouse puck drives 6-D arm motion and the data glove drives 6-D finger articulation:
 
@@ -156,15 +156,13 @@ Setup and Run
 
       **3. Collect data and launch online RLPD**
 
-      Follow :doc:`dexhand_collection` to collect multi-view reward frames, review and crop the dataset, train the multi-view ResNet reward model, and collect expert demonstrations.
+      Follow :doc:`dexhand_collection` to collect multi-view reward frames, review the dataset, train the multi-view ResNet reward model, and collect expert demonstrations.
 
-      ``realworld_dexpnp_rlpd_cnn_async.yaml`` uses **2 nodes** (``cluster.num_nodes: 2``: GPU training node as rank 0, Franka control node as rank 1). Set your robot IP, serial ports, camera serials, demo buffer path, and trained multi-view reward checkpoint (with matching ``reward.model.camera_keys`` and ``reward.standalone_realworld: True``), start the two-node Ray cluster per :doc:`franka`, and launch training on the GPU head node:
+      ``realworld_dexpnp_rlpd_cnn_async.yaml`` uses **2 nodes** (``cluster.num_nodes: 2``: GPU training node as rank 0, Franka control node as rank 1). Set your robot IP, serial ports, camera serials, demo buffer path, and trained multi-view reward checkpoint (``reward.model.camera_keys`` must match reward training), start the two-node Ray cluster per :doc:`franka`, and launch training on the GPU head node:
 
       .. code-block:: bash
 
          bash examples/embodiment/run_realworld_async.sh realworld_dexpnp_rlpd_cnn_async
-
-      When ``reward.model.camera_keys`` is set, RLinf automatically forwards those ordered camera names to the environment as ``reward_camera_keys`` so reward inference reads the same views used in training.
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -187,30 +185,7 @@ Setup and Run
             * - ``examples/embodiment/config/env/realworld_dex_pnp.yaml``
               - Dexterous pick-and-place environment defaults (``main_image_key: wrist_1``).
 
-         **Full hand and glove tuning example**
-
-         .. code-block:: yaml
-
-            end_effector_config:
-              port: /dev/ttyUSB0
-              baudrate: 460800
-              motor_ids: [1, 2, 3, 4, 5, 6]
-              default_velocity: 2000
-              default_current: 800
-              default_state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-              command_interval_s: 0.001
-              require_feedback: true
-
-            glove_config:
-              pipeline_config: builtin:psiglove_2_ruiyan_left
-              frequency: 60
-              joint_lower_limits: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-              joint_upper_limits: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-              max_delta_per_step: 0.1
-              release_behavior: hold
-              intervention_mode: relative
-
-         **Hand and glove configuration keys**
+         **Glove intervention behavior**
 
          .. list-table::
             :header-rows: 1
@@ -218,22 +193,14 @@ Setup and Run
 
             * - Key
               - Effect
-            * - ``command_interval_s``
-              - Delay in seconds between per-motor serial commands (default ``0.001``).
-            * - ``require_feedback``
-              - Fail fast when any motor feedback is missing or stale (default ``false``).
-            * - ``joint_lower_limits`` / ``joint_upper_limits``
-              - Six normalized per-joint bounds in ``[0, 1]`` applied to retargeted finger targets.
-            * - ``max_delta_per_step``
-              - Maximum normalized finger movement allowed in one environment step.
-            * - ``release_behavior``
+            * - ``glove_config.release_behavior``
               - ``hold`` keeps the last glove target when idle; ``policy`` returns finger control to the policy on release.
-            * - ``intervention_mode``
+            * - ``glove_config.intervention_mode``
               - ``relative`` adds glove deltas to the current measured hand state on takeover; ``absolute`` tracks glove targets directly.
 
          **Camera naming and crop regions**
 
-         Enabled cameras follow ``camera_serials`` order (``wrist_1``, ``wrist_2``, ...) unless mapped in ``override_cfg.camera_names``. To name and crop cameras by serial number:
+         Name and crop cameras by serial number:
 
          .. code-block:: yaml
 
@@ -259,8 +226,8 @@ Monitor ``env/success_once``, reward-model probabilities, and SAC losses in Tens
    * - Permission denied opening ``/dev/ttyUSB0`` or ``/dev/ttyACM0``
      - Add your user to the ``dialout`` group (``sudo usermod -aG dialout "$USER"``) and re-login, then check the serial paths in ``end_effector_config`` and ``glove_config.pipeline_config``.
    * - Hand fingers do not follow the data glove
-     - Engage the SpaceMouse left button (hold or toggle per ``left_button_mode``) and verify that ``glove_config.pipeline_config`` matches the glove type, hand side, and serial port.
-   * - Startup reports that ``RLinf-dexterous-hands>=0.2.0`` is required, or fails on ``command_interval_s`` or ``require_feedback``
-     - Run ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"`` on the control node, and check serial wiring and motor IDs if measured feedback is reported stale or missing.
+     - Engage the SpaceMouse left button (hold or toggle per ``left_button_mode``) and verify that ``glove_config.pipeline_config`` matches the glove type, hand side, and serial port. If measured feedback is reported missing or stale, check the hand serial wiring and motor IDs.
+   * - Startup reports that ``RLinf-dexterous-hands>=0.2.0`` is required
+     - Run ``pip install -U "RLinf-dexterous-hands[glove]>=0.2.0"`` on the control node.
    * - Reward model rejects checkpoint or reads the wrong camera view
      - Confirm ``reward.model.camera_keys`` matches the camera names and order recorded during reward training, and that every named camera is enabled in ``camera_serials``.
