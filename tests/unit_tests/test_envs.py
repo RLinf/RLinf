@@ -1259,9 +1259,7 @@ def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
     ]
 
 
-def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
-    monkeypatch,
-):
+def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot():
     from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
 
     env = object.__new__(RoboDojoEnv)
@@ -1297,33 +1295,27 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
         for _ in range(2)
     ]
 
-    class FakeProcess:
-        class Step:
-            def remote(self, actions):
-                del actions
-                calls["n"] += 1
-                # Slot 0 latches terminated at step 2; slot 1 runs until RLinf max_episode_steps=3.
-                slot0_done = calls["n"] >= 2
-                return (
-                    raw_obs,
-                    [0.0, 0.0],
-                    [slot0_done, False],
-                    [False, False],
-                    [
-                        {
-                            "success": slot0_done,
-                            "executed_steps": 0 if calls["n"] > 2 else 1,
-                        },
-                        {"success": False, "executed_steps": 1},
-                    ],
-                )
+    class FakeVenv:
+        def step(self, actions):
+            del actions
+            calls["n"] += 1
+            # Slot 0 latches terminated at step 2; slot 1 runs until RLinf max_episode_steps=3.
+            slot0_done = calls["n"] >= 2
+            return (
+                raw_obs,
+                [0.0, 0.0],
+                [slot0_done, False],
+                [False, False],
+                [
+                    {
+                        "success": slot0_done,
+                        "executed_steps": 0 if calls["n"] > 2 else 1,
+                    },
+                    {"success": False, "executed_steps": 1},
+                ],
+            )
 
-        step = Step()
-
-    env._process = FakeProcess()
-    monkeypatch.setattr(
-        "rlinf.envs.sim.robodojo.robodojo_env.ray.get", lambda value: value
-    )
+    env.venv = FakeVenv()
 
     obs_list, rewards, terminations, truncations, infos = env.chunk_step(
         np.zeros((2, 5, 14), dtype=np.float32)
@@ -1381,7 +1373,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     ignore_env._done = torch.zeros(2, dtype=torch.bool)
     ignore_env._init_metrics()
     calls["n"] = 0
-    ignore_env._process = FakeProcess()
+    ignore_env.venv = FakeVenv()
     obs_ign, rew_ign, term_ign, trunc_ign, infos_ign = ignore_env.chunk_step(
         np.zeros((2, 5, 14), dtype=np.float32)
     )
@@ -1418,7 +1410,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     wristless_env._done = torch.zeros(2, dtype=torch.bool)
     wristless_env._init_metrics()
     calls["n"] = 0
-    wristless_env._process = FakeProcess()
+    wristless_env.venv = FakeVenv()
     captured: dict[str, Any] = {}
 
     def _capture_auto_reset(self, dones, final_obs, final_info):
@@ -1439,7 +1431,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     assert infos_wl[-1]["final_observation"]["wrist_images"] is None
 
 
-def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatch):
+def test_robodojo_no_video_separates_natural_termination_from_timeout():
     from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
 
     raw_obs = [
@@ -1475,28 +1467,21 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatc
         env._init_metrics()
         return env
 
-    class NaturalTermProcess:
-        class Step:
-            def remote(self, actions):
-                del actions
-                return (
-                    raw_obs,
-                    [0.0],
-                    [True],
-                    [False],
-                    [{"success": True, "executed_steps": 2}],
-                )
-
-        step = Step()
-
-    monkeypatch.setattr(
-        "rlinf.envs.sim.robodojo.robodojo_env.ray.get", lambda value: value
-    )
+    class NaturalTermVenv:
+        def step(self, actions):
+            del actions
+            return (
+                raw_obs,
+                [0.0],
+                [True],
+                [False],
+                [{"success": True, "executed_steps": 2}],
+            )
 
     # save_video=False, ignore_terminations=False: natural termination at step 2 on a
     # 5-step chunk with max_episode_steps=5 must not mark truncated=True and counts 2 steps.
     env_train = _make_env(ignore_terminations=False, max_episode_steps=5)
-    env_train._process = NaturalTermProcess()
+    env_train.venv = NaturalTermVenv()
     _, _, terminations, truncations, infos = env_train.chunk_step(
         np.zeros((1, 5, 14), dtype=np.float32)
     )
@@ -1507,7 +1492,7 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatc
     # save_video=False, ignore_terminations=True (eval): after success, elapsed_steps still
     # advances by full chunk horizon and emits truncated=True at max_episode_steps.
     env_eval = _make_env(ignore_terminations=True, max_episode_steps=5)
-    env_eval._process = NaturalTermProcess()
+    env_eval.venv = NaturalTermVenv()
     _, _, eval_term, eval_trunc, eval_infos = env_eval.chunk_step(
         np.zeros((1, 5, 14), dtype=np.float32)
     )
@@ -1545,6 +1530,7 @@ def test_robodojo_init_env_defaults_eula(monkeypatch):
     env = object.__new__(robodojo_env.RoboDojoEnv)
     env.cfg = OmegaConf.create({"task_config": {"task_name": "t"}})
     env.num_envs = 1
+    env.worker_info = SimpleNamespace(rank=0)
     env.reset_state_ids = torch.tensor([0])
     env._init_env()
 
