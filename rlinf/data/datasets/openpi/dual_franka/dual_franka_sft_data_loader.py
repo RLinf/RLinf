@@ -19,7 +19,7 @@ openpi ``Observation`` type. Input semantics come from the canonical
 RLinf OpenPI config selected by ``config_name``::
 
     repack LeRobot keys
-    -> DualFrankaTcpRot6dInputs (state reorder, camera map, pad)
+    -> DualArmTcpRot6dInputs (state reorder, camera map, pad)
     -> RigidBodyDeltaActions (body-frame SE(3); grippers absolute)
     -> quantile Normalize
     -> ModelTransformFactory (resize + tokenize)

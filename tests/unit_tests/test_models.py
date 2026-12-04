@@ -8349,11 +8349,7 @@ def test_arx5_sft_and_eval_preserve_camera_identity(main_key, stacked):
     assert all(result["image_mask"].values())
 
     if main_key == "left_wrist_0_rgb" and not stacked:
-        from rlinf.models.embodiment.openpi.policies.dual_franka_tcp_rot6d_policy import (
-            DualFrankaTcpRot6dInputs,
-        )
-
-        padded = DualFrankaTcpRot6dInputs(action_dim=32)(
+        padded = DualArmTcpRot6dInputs(action_dim=32)(
             {**raw, "actions": np.zeros((2, 20), dtype=np.float32)}
         )
         assert padded["state"].shape == (32,)
