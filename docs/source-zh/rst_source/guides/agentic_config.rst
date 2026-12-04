@@ -600,9 +600,9 @@ actor
    * - ``actor.fsdp_config.strategy``
      - FSDP 策略：``fsdp`` 或 ``fsdp2``\ （不区分大小写）。
    * - ``actor.fsdp_config.sharding_strategy``
-     - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard`` 或 ``no_shard``。
+     - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard``\ （仅 FSDP1）或 ``no_shard``。
    * - ``actor.fsdp_config.hybrid_shard_size``
-     - FSDP1：``sharding_strategy`` 为 ``hybrid_shard`` 时，每个分片组的 actor rank 数（不小于 2 的整数，且须整除 actor rank 总数）。
+     - FSDP1：每个分片组的 actor rank 数（不小于 2 的整数，且须整除 actor rank 总数）。``sharding_strategy`` 为 ``hybrid_shard`` 时必填，其余策略下须保持 ``null``。
    * - ``actor.fsdp_config.cpu_offload``
      - FSDP2：参数保留在 CPU，仅在需要时移到 GPU。
    * - ``actor.fsdp_config.offload_pin_memory``

@@ -681,6 +681,72 @@ def test_sync_inference_rejects_non_1d_dtensor(tmp_path):
         dist.destroy_process_group()
 
 
+def test_disaggregated_actor_and_inference_reject_non_1d_mesh_on_init(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.inference.fsdp_inference_worker import FSDPInference
+
+    mesh_2d = SimpleNamespace(ndim=2, mesh_dim_names=("ddp", "fsdp"))
+
+    def _fake_manager_init(self, cfg_fsdp, world_size, rank):
+        self._device_mesh = mesh_2d
+
+    monkeypatch.setattr(Worker, "__init__", lambda self: None)
+    monkeypatch.setattr(FSDPModelManager, "__init__", _fake_manager_init)
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "task_type": "reasoning",
+                "enable_dynamic_batch_size": False,
+                "max_tokens_per_mbs": 2048,
+            },
+            "data": {"max_prompt_length": 512, "rollout_batch_size": 4},
+            "algorithm": {
+                "group_size": 2,
+                "n_minibatches": 1,
+                "calculate_entropy": False,
+                "entropy_bonus": 0.0,
+                "kl_beta": 0.0,
+                "kl_penalty_type": "low_var_kl",
+                "loss_agg_func": "token-mean",
+            },
+            "rollout": {"group_name": "RolloutGroup"},
+            "inference": {"group_name": "InferenceGroup"},
+            "actor": {
+                "group_name": "ActorGroup",
+                "micro_batch_size": 1,
+                "model": {"encoder_seq_length": 1024},
+            },
+        }
+    )
+
+    dedicated_placement = SimpleNamespace(
+        is_disaggregated=True,
+        has_dedicated_actor_inference=True,
+        get_world_size=lambda role: 2,
+    )
+    for worker_cls in (FSDPActor, FSDPInference):
+        worker = worker_cls.__new__(worker_cls)
+        worker._world_size = 4
+        worker._rank = 0
+        with pytest.raises(NotImplementedError, match="1-D FSDP meshes"):
+            worker_cls.__init__(worker, cfg, dedicated_placement)
+
+    no_inference_placement = SimpleNamespace(
+        is_disaggregated=True,
+        has_dedicated_actor_inference=False,
+        get_world_size=lambda role: 4,
+    )
+    actor = FSDPActor.__new__(FSDPActor)
+    actor._world_size = 4
+    actor._rank = 0
+    FSDPActor.__init__(actor, cfg, no_inference_placement)
+    assert actor._inference_group_name is None
+
+
 @pytest.mark.parametrize(
     ("selector", "targets"),
     [
