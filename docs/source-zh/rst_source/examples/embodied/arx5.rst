@@ -213,7 +213,7 @@ ARX X5 配置与 OpenPI 微调
 
       .. dropdown:: 双节点 Ray 评估（可选）
 
-         若将 GPU 推理（rank 0）与 ARX X5 控制（rank 1）分部署到两台主机，在评估 YAML 中将 ``cluster.num_nodes`` 改为 2，并把 ``arx5`` 节点组及硬件配置改到 rank 1。两台主机激活 ``.venv``，控制主机在启动 Ray 前将 ARX5_beta 目录加入 ``PYTHONPATH``，再在 GPU 主机启动评估：
+         若将 GPU 推理（rank 0）与 ARX X5 控制（rank 1）分别部署到两台主机，在评估 YAML 中将 ``cluster.num_nodes`` 改为 2，并把 ``arx5`` 节点组及硬件配置改到 rank 1。两台主机激活 ``.venv``，控制主机在启动 Ray 前将 ``ARX5_beta`` 目录加入 ``PYTHONPATH``，再在 GPU 主机启动评估：
 
          .. code-block:: bash
 

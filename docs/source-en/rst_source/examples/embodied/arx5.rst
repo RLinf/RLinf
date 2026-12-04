@@ -213,7 +213,7 @@ Setup and Run
 
       .. dropdown:: Two-node Ray evaluation (optional)
 
-         To split GPU rollout (rank 0) and ARX X5 control (rank 1) across two hosts, set ``cluster.num_nodes: 2`` and move the ``arx5`` node group and hardware config to rank 1 in the eval YAML. Activate ``.venv`` on both hosts, export the ARX5_beta directory on ``PYTHONPATH`` on the robot host, and start Ray before launching evaluation on the GPU host:
+         To split GPU rollout (rank 0) and ARX X5 control (rank 1) across two hosts, set ``cluster.num_nodes: 2`` and move the ``arx5`` node group and hardware config to rank 1 in the eval YAML. Activate ``.venv`` on both hosts, export the ``ARX5_beta`` directory on ``PYTHONPATH`` on the robot host, and start Ray before launching evaluation on the GPU host:
 
          .. code-block:: bash
 
