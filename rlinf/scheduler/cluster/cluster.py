@@ -144,6 +144,13 @@ class Cluster:
         "PKG_CONFIG_PATH",
         "CPATH",
     }
+    # Ray starts a 0-GPU actor with CUDA_VISIBLE_DEVICES cleared. These must be
+    # forwarded even when they match the node default, or the worker's first
+    # CUDA call does not see the placement mask.
+    _ACCELERATOR_ENV_VARS = {
+        "CUDA_VISIBLE_DEVICES",
+        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
+    }
 
     class NamespaceConflictError(Exception):
         """Raised when there is a namespace conflict in Ray initialization."""
@@ -852,7 +859,8 @@ class Cluster:
         runtime_env_vars = {
             key: value
             for key, value in merged_env_vars.items()
-            if node.default_env_vars.get(key) != value
+            if key in Cluster._ACCELERATOR_ENV_VARS
+            or node.default_env_vars.get(key) != value
         }
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(

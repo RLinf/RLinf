@@ -301,11 +301,19 @@ class NodeProbe:
         for node_info in node_infos:
             node_ray_id = node_info["NodeID"]
             try:
+                # Keep the launcher mask. Ray otherwise clears
+                # CUDA_VISIBLE_DEVICES on this CPU actor, and enumeration then
+                # counts every board from ixsmi.
+                probe_env = {"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1"}
+                parent_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+                if parent_mask is not None and parent_mask.strip() != "":
+                    probe_env["CUDA_VISIBLE_DEVICES"] = parent_mask
                 probe = _RemoteNodeProbe.options(
                     scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                         node_id=node_ray_id, soft=False
                     ),
                     name=f"NodeProbe_{node_ray_id}",
+                    runtime_env={"env_vars": probe_env},
                 ).remote(
                     node_info,
                     num_nodes,

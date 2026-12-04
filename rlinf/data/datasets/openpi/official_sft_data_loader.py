@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from typing import Any
 
+import torch
 from omegaconf import OmegaConf
 
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
@@ -108,6 +110,9 @@ def build_official_openpi_sft_dataloader(
         config, framework="pytorch", shuffle=not eval_dataset
     )
     data_loader = _EpochAwareOpenPIDataLoader(raw_loader)
+    # Quantile norm stats can leave state/actions in float64.
+    if os.environ.get("RLINF_FP64_TO_FP32") == "1":
+        data_loader = _Float32BatchLoader(data_loader)
     return data_loader, data_loader.data_config()
 
 
@@ -161,6 +166,41 @@ def build_official_openpi_sft_config(
     _validate_openpi_model_shape(model_cfg, config)
 
     return config
+
+
+def _cast_float64_to_float32(value: Any) -> Any:
+    """Keep floating batches in float32. Integer and bool tensors stay put."""
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.float64:
+            return value.to(dtype=torch.float32)
+        return value
+    if isinstance(value, dict):
+        return {key: _cast_float64_to_float32(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return type(value)(_cast_float64_to_float32(item) for item in value)
+    if isinstance(value, list):
+        return [_cast_float64_to_float32(item) for item in value]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        updates = {
+            field.name: _cast_float64_to_float32(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        }
+        return dataclasses.replace(value, **updates)
+    return value
+
+
+class _Float32BatchLoader:
+    """Delegate to an OpenPI loader and yield float32 floating tensors."""
+
+    def __init__(self, loader: Any) -> None:
+        self._loader = loader
+
+    def __iter__(self):
+        for batch in self._loader:
+            yield _cast_float64_to_float32(batch)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loader, name)
 
 
 def get_official_openpi_sft_num_batches(data_loader: Any) -> int:
