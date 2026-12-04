@@ -17,12 +17,16 @@
 import dataclasses
 import pathlib
 
-import openpi.models.model as _model
-import openpi.transforms as _transforms
-from openpi.training.config import DataConfig, DataConfigFactory, ModelTransformFactory
 from typing_extensions import override
 
+from rlinf.models.embodiment.openpi.dataconfig.base import (
+    DataConfig,
+    DataConfigFactory,
+    ModelTransformFactory,
+)
+from rlinf.models.embodiment.openpi.modules import model as _model
 from rlinf.models.embodiment.openpi.policies import dual_franka_tcp_rot6d_policy
+from rlinf.models.embodiment.openpi.transforms import core as _transforms
 from rlinf.models.embodiment.openpi.transforms.rigid_body_delta import (
     DUAL_ARM_ROT6D_LAYOUT,
     RigidBodyAbsoluteActions,

@@ -842,10 +842,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     "LeRobot repo id when enable_sft_co_train=True."
                 )
 
-            import openpi.training.data_loader as _data
+            import dataclasses
 
+            from rlinf.data.datasets.openpi import torch_data_loader as _data
             from rlinf.models.embodiment.openpi.dataconfig import (
                 get_openpi_config,
+            )
+            from rlinf.models.embodiment.openpi.transforms.pipeline import (
+                apply_openpi_model_overrides,
+                extract_openpi_model_overrides,
             )
 
             training_config_name = OmegaConf.select(
@@ -861,6 +866,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 repo_id=repo_id,
                 data_kwargs=getattr(self.cfg.actor.model, "openpi_data", None),
             )
+            model_overrides = extract_openpi_model_overrides(
+                OmegaConf.select(self.cfg.actor.model, "openpi", default=None)
+            )
+            overridden_model = apply_openpi_model_overrides(
+                data_loader_config.model, model_overrides
+            )
+            if overridden_model is not data_loader_config.model:
+                data_loader_config = dataclasses.replace(
+                    data_loader_config, model=overridden_model
+                )
             self.data_loader = _data.create_data_loader(
                 data_loader_config, framework="pytorch", shuffle=True
             )
