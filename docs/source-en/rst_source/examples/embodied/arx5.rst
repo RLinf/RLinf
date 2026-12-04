@@ -198,14 +198,16 @@ Setup and Run
 
    .. tab-item:: 4. Evaluate on Robot
 
-      Update the CAN ports and V4L2 camera paths in ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml``. The config defaults to ``cluster.num_nodes: 1`` for a single workstation wired to both arms (auto-starts Ray).
+      Update the CAN ports and V4L2 camera paths in ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml``. The config defaults to ``cluster.num_nodes: 1`` (auto-starts Ray) for a single GPU workstation wired to both arms.
+
+      Single-workstation runs require the ``--env arx5 --model openpi`` environment from Tab 3 with ``ARX5_beta`` on ``PYTHONPATH``. If you split robot control and GPU inference across two hosts as in Tabs 1 and 3, start the two-node Ray cluster in the dropdown below first.
 
       Point ``ARX5_SFT_CHECKPOINT`` to the checkpoint step you want to evaluate (replace ``global_step_30000`` with your chosen step), match ``ARX5_NORM_STATS`` and ``ARX5_TASK_DESCRIPTION`` to training, and launch:
 
       .. code-block:: bash
 
          export ARX5_SFT_CHECKPOINT=./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt
-         export ARX5_NORM_STATS="$ARX5_DATASET/norm_stats.json"
+         export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
 
@@ -231,7 +233,7 @@ Setup and Run
 Results and Troubleshooting
 ---------------------------
 
-Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality.
+Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality. Monitor SFT progress with ``tensorboard --logdir ./logs/arx5_sft --port 6006``, and see :doc:`../../reference/metrics` and :doc:`../../evaluations/guides/realworld` for metric definitions and standalone evaluation options.
 
 .. list-table::
    :header-rows: 1

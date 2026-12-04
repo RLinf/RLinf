@@ -198,14 +198,16 @@ ARX X5 配置与 OpenPI 微调
 
    .. tab-item:: 4. 真机评估
 
-      更新 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中的 CAN 接口与 V4L2 相机路径。该配置默认 ``cluster.num_nodes: 1``，供直连双臂的单工作站直接运行（自动启动 Ray）。
+      更新 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中的 CAN 接口与 V4L2 相机路径。该配置默认 ``cluster.num_nodes: 1``，供直连双臂的单台 GPU 工作站直接运行（自动启动 Ray）。
+
+      单机评估需要同时具备第 3 步的 ``--env arx5 --model openpi`` 环境，并将 ``ARX5_beta`` 加入 ``PYTHONPATH``。如果按第 1 步与第 3 步分两台主机部署，先按下方折叠栏启动双节点 Ray 集群，再执行评估命令。
 
       将 ``ARX5_SFT_CHECKPOINT`` 指向待评估的步数（将 ``global_step_30000`` 替换为目标 checkpoint），保持 ``ARX5_NORM_STATS`` 与 ``ARX5_TASK_DESCRIPTION`` 与训练一致后启动评估：
 
       .. code-block:: bash
 
          export ARX5_SFT_CHECKPOINT=./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt
-         export ARX5_NORM_STATS="$ARX5_DATASET/norm_stats.json"
+         export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
 
@@ -231,7 +233,7 @@ ARX X5 配置与 OpenPI 微调
 结果与常见问题
 --------------
 
-合并后的数据集保存在 ``$RUN/lerobot_merged``，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。
+合并后的数据集保存在 ``$RUN/lerobot_merged``，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。SFT 训练可用 ``tensorboard --logdir ./logs/arx5_sft --port 6006`` 查看曲线，指标说明与独立评估选项见 :doc:`../../reference/metrics` 和 :doc:`../../evaluations/guides/realworld`。
 
 .. list-table::
    :header-rows: 1

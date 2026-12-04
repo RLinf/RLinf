@@ -7567,3 +7567,5 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     )
     hardware = evaluation.cluster.node_groups[0].hardware.configs[0]
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
+    assert evaluation.env.eval.total_num_envs == 1
+    assert evaluation.cluster.component_placement.rollout == 0

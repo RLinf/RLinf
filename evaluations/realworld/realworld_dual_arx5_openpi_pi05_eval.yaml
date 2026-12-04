@@ -16,7 +16,7 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    rollout: all
+    rollout: 0
     env:
       node_group: arx5
       placement: 0
