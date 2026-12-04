@@ -152,6 +152,7 @@ Why RLinf
   Configure & Run <rst_source/guides/configure/index>
   Scale to a Cluster <rst_source/guides/launch-scale/index>
   Profile & Speed Up <rst_source/guides/performance/index>
+  Agentic Workflows <rst_source/guides/agent-workflows/index>
   Rollout Backends <rst_source/guides/rollout-engines/index>
 
 .. toctree::
@@ -162,12 +163,12 @@ Why RLinf
   :hidden:
 
   Overview <rst_source/extending/index>
-  Add a Model <rst_source/extending/models/index>
-  Add an Env or Robot <rst_source/extending/envs-robots/index>
-  Add an Algorithm <rst_source/extending/new_algorithm>
-  Add a Reward <rst_source/extending/rewards/index>
-  Add an Agent <rst_source/extending/agents/index>
   Add a Hardware Backend <rst_source/extending/new_accelerator>
+  Add an Env or Robot <rst_source/extending/envs-robots/index>
+  Add an Agent <rst_source/extending/agents/index>
+  Add a Model <rst_source/extending/models/index>
+  Add a Reward <rst_source/extending/rewards/index>
+  Add an Algorithm <rst_source/extending/new_algorithm>
 
 .. toctree::
   :caption: Concepts & Reference
