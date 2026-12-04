@@ -413,6 +413,7 @@ def prepare_actions(
         )
     elif env_type in (
         SupportedEnvType.ROBOTWIN,
+        SupportedEnvType.RMBENCH,
         SupportedEnvType.ROBODOJO,
         SupportedEnvType.EMBODICHAIN,
     ):

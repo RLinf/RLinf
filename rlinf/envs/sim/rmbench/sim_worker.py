@@ -181,7 +181,7 @@ class RMBenchSimulator:
         if self.active:
             self.active = False
             self.task.close_env(
-                clear_cache=(self.episode + 1) % self.args["clear_cache_freq"] == 0
+                clear_cache=self.episode % self.args["clear_cache_freq"] == 0
             )
 
 

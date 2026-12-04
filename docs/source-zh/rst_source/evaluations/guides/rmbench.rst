@@ -79,12 +79,12 @@ RMBench 评测
 
    - **切换任务：** 追加 ``env.eval.init_params.task_name=<task>``\ ，按 ``RMBench/env_cfg/task_config/_eval_step_limit.yml`` 设置 ``env.eval.max_episode_steps``\ ，并将 ``env.eval.max_steps_per_rollout_epoch`` 向上取整到 32 的倍数，使最后一个 action chunk 完整执行。
    - **当前帧对照：** 对无 Short Memory 的 checkpoint，追加 ``rollout.model.openpi.short_memory=false env.eval.short_memory=null``。
-   - **录制视频：** 追加 ``env.eval.video_cfg.save_video=true`` 将 MP4 保存到 ``logs/rmbench/``。
+   - **录制视频：** 追加 ``env.eval.video_cfg.save_video=true`` 将 MP4 保存到 ``logs/<timestamp>-rmbench_openpi_pi05_eval/video/``。
 
 结果与常见问题
 --------------
 
-终端会输出 ``eval/success_once``\ ，日志与视频保存在 ``logs/rmbench/``\ （详见 :doc:`../reference/results`\ ，也可用 ``tensorboard --logdir ./logs/rmbench`` 查看）。
+终端会输出 ``eval/success_once``\ ，日志与视频保存在 ``logs/<timestamp>-rmbench_openpi_pi05_eval/``\ （详见 :doc:`../reference/results`\ ，也可用 ``tensorboard --logdir ./logs`` 查看）。
 
 .. list-table::
    :header-rows: 1

@@ -79,12 +79,12 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
    - **Switch tasks:** Pass ``env.eval.init_params.task_name=<task>``, set ``env.eval.max_episode_steps`` to the task limit in ``RMBench/env_cfg/task_config/_eval_step_limit.yml``, and round ``env.eval.max_steps_per_rollout_epoch`` up to a multiple of 32 so the final action chunk completes.
    - **Current-frame checkpoint:** Append ``rollout.model.openpi.short_memory=false env.eval.short_memory=null``.
-   - **Record videos:** Append ``env.eval.video_cfg.save_video=true`` to save MP4s under ``logs/rmbench/``.
+   - **Record videos:** Append ``env.eval.video_cfg.save_video=true`` to save MP4s under ``logs/<timestamp>-rmbench_openpi_pi05_eval/video/``.
 
 Results and Troubleshooting
 ---------------------------
 
-The terminal prints ``eval/success_once``; logs and videos go to ``logs/rmbench/`` (see :doc:`../reference/results` or view them with ``tensorboard --logdir ./logs/rmbench``).
+The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timestamp>-rmbench_openpi_pi05_eval/`` (see :doc:`../reference/results` or view them with ``tensorboard --logdir ./logs``).
 
 .. list-table::
    :header-rows: 1

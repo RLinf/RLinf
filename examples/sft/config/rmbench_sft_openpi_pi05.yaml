@@ -50,7 +50,6 @@ actor:
       config_name: pi05_rmbench
       embed_dtype: bf16
       discrete_state_input: True
-      train_expert_only: False
       short_memory: True
       short_memory_temporal_layers: [3, 7, 11, 15]
       short_memory_drop_history_layer: 15

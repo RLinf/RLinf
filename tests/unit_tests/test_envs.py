@@ -75,6 +75,7 @@ def test_rmbench_screens_seeds_and_steps_episode(
 
         def __init__(self):
             self.setup_seeds = []
+            self.close_clear_cache = []
 
         def setup_demo(self, *, seed, **kwargs):
             self.setup_seeds.append(seed)
@@ -89,7 +90,7 @@ def test_rmbench_screens_seeds_and_steps_episode(
             return self.plan_success
 
         def close_env(self, clear_cache=False):
-            pass
+            self.close_clear_cache.append(clear_cache)
 
         def set_instruction(self, instruction):
             self.instruction = instruction
@@ -122,7 +123,7 @@ def test_rmbench_screens_seeds_and_steps_episode(
             UnStableError=RuntimeError,
             class_decorator=lambda name: task,
             load_task_args=lambda args: (
-                {"data_type": {}, "clear_cache_freq": 5},
+                {"data_type": {}, "clear_cache_freq": 2},
                 None,
             ),
             generate_episode_descriptions=lambda name, info, episodes: [
@@ -184,6 +185,7 @@ def test_rmbench_screens_seeds_and_steps_episode(
             obs["history"]["frame_mask"], [[False, False, True]]
         )
     simulator.close()
+    assert task.close_clear_cache == [False, False, False, False, True]
 
 
 def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
