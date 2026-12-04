@@ -1110,7 +1110,6 @@ def test_episode_boundaries_rejects_v30_meta_without_the_columns():
 def test_openpi_libero_config_maps_dataset_fields(
     config_name, image_key, wrist_key, state_key, action_key
 ):
-    pytest.importorskip("openpi")
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
     config = get_openpi_config(config_name)
@@ -3553,10 +3552,8 @@ def test_ur_collection_writes_rgb_state_and_executed_actions_to_lerobot(
 
 
 def test_ur_openpi_transforms_preserve_tcp_state_and_cartesian_delta_actions():
-    pytest.importorskip("openpi")
-    from openpi import transforms
-
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+    from rlinf.models.embodiment.openpi.transforms import core as transforms
 
     config = get_openpi_config("pi05_ur5e")
     data = config.data.create(config.assets_dirs, config.model)
@@ -7776,15 +7773,9 @@ def test_epoch_aware_openpi_dataloader_advances_distributed_sampler(monkeypatch)
         def from_dict(d):
             return d["idx"]
 
-    fake_openpi_model = types.ModuleType("openpi.models.model")
-    fake_openpi_model.Observation = _FakeObservation
-    fake_openpi_models = types.ModuleType("openpi.models")
-    fake_openpi_models.model = fake_openpi_model
-    fake_openpi = types.ModuleType("openpi")
-    fake_openpi.models = fake_openpi_models
-    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
-    monkeypatch.setitem(sys.modules, "openpi.models", fake_openpi_models)
-    monkeypatch.setitem(sys.modules, "openpi.models.model", fake_openpi_model)
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+
+    monkeypatch.setattr(openpi_model, "Observation", _FakeObservation)
 
     dataset = _IndexDataset()
     sampler = DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True, seed=0)
@@ -7892,17 +7883,8 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
         assets_dirs="assets",
         data=_FakeDataFactory(),
     )
-    fake_transforms = types.ModuleType("openpi.transforms")
-    fake_transforms.InjectDefaultPrompt = lambda x: ("inject", x)
-    fake_transforms.Normalize = lambda stats, use_quantiles=False: ("norm", stats)
-    fake_transforms.Unnormalize = lambda stats, use_quantiles=False: ("unnorm", stats)
-    fake_openpi = types.ModuleType("openpi")
-    fake_openpi.__path__ = []
-    fake_openpi.transforms = fake_transforms
     fake_dataconfig = types.ModuleType("rlinf.models.embodiment.openpi.dataconfig")
     fake_dataconfig.get_openpi_config = lambda *args, **kwargs: fake_train_cfg
-    monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
-    monkeypatch.setitem(sys.modules, "openpi.transforms", fake_transforms)
     monkeypatch.setitem(
         sys.modules, "rlinf.models.embodiment.openpi.dataconfig", fake_dataconfig
     )
@@ -8017,10 +7999,8 @@ def test_collect_launcher_skips_cooperative_stop_for_blocking_envs(monkeypatch):
 def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
     tmp_path, monkeypatch
 ):
-    pytest.importorskip("openpi")
     pytest.importorskip("lerobot")
     import sentencepiece
-    from openpi.shared import download, normalize
 
     try:
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -8029,6 +8009,7 @@ def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
 
     from rlinf.data.datasets.openpi import build_openpi_sft_dataloader
     from rlinf.data.storage.lerobot.compat import add_frame_to_dataset
+    from rlinf.models.embodiment.openpi.transforms import download, normalize
 
     # Replace only the remote tokenizer asset with a real, small SentencePiece model.
     corpus = tmp_path / "corpus.txt"
@@ -8438,3 +8419,63 @@ def test_dynamic_rollout_result_topk_roundtrip_pack_and_zero_response_padding(
         degen_batch, divisor=4, dp_group=None, device="cpu"
     )
     assert padded_degen["rollout_topk_ids"][3].shape == (0, 2)
+
+
+def test_openpi_fake_torch_data_loader_yields_observation_and_actions():
+    from rlinf.data.datasets.openpi import torch_data_loader as rlinf_loader
+    from rlinf.models.embodiment.openpi.dataconfig.base import TrainConfig
+    from rlinf.models.embodiment.openpi.modules import model as rlinf_model
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    config = TrainConfig(
+        name="fake_test",
+        model=Pi0Config(pi05=True, action_horizon=8, action_dim=14, max_token_len=32),
+        batch_size=4,
+        num_workers=0,
+    )
+    loader = rlinf_loader.create_data_loader(
+        config, framework="pytorch", num_batches=2, skip_norm_stats=True
+    )
+    batches = list(loader)
+    assert len(batches) == 2
+    obs, actions = batches[0]
+    assert isinstance(obs, rlinf_model.Observation)
+    assert actions.shape == (4, 8, 14)
+    assert obs.state.shape == (4, 14)
+    assert obs.tokenized_prompt.shape == (4, 32)
+    assert set(obs.images.keys()) == set(rlinf_model.IMAGE_KEYS)
+
+
+def test_openpi_torch_dataloader_advances_distributed_sampler_across_epochs():
+    from torch.utils.data import DistributedSampler
+
+    from rlinf.data.datasets.openpi.torch_data_loader import (
+        DataLoaderImpl,
+        TorchDataLoader,
+    )
+    from rlinf.models.embodiment.openpi.dataconfig.base import DataConfig
+
+    class _IndexDataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, idx):
+            return {"idx": idx}
+
+    dataset = _IndexDataset()
+    sampler = DistributedSampler(dataset, num_replicas=2, rank=0, shuffle=True, seed=0)
+    loader = TorchDataLoader(
+        dataset,
+        local_batch_size=2,
+        sampler=sampler,
+        num_batches=4,
+    )
+    batches = [b["idx"].tolist() for b in loader]
+    epoch0 = [x for batch in batches[:2] for x in batch]
+    epoch1 = [x for batch in batches[2:] for x in batch]
+    assert len(epoch0) == 4 and len(epoch1) == 4
+    assert epoch0 != epoch1
+
+    wrapped = DataLoaderImpl(DataConfig(), loader)
+    wrapped.set_epoch(5)
+    assert sampler.epoch == 5
