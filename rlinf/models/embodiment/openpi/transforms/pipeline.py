@@ -59,11 +59,7 @@ def apply_openpi_model_overrides(
         if key not in valid_fields:
             continue
         if key == "max_token_len":
-            pi05 = bool(
-                model_overrides.get(
-                    "pi05", getattr(upstream_model_config, "pi05", False)
-                )
-            )
+            pi05 = bool(getattr(upstream_model_config, "pi05", False))
             template_default = 200 if pi05 else 48
             upstream_len = getattr(upstream_model_config, "max_token_len", None)
             if (

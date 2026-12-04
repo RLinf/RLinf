@@ -1146,10 +1146,7 @@ class MultiStepRolloutWorker(Worker):
                 f"{len(split_sizes)} split sizes."
             )
         self.batch_router[tag] = []
-        buckets: dict[tuple[int, ...], list[int]] = {}
-        for position, shape in enumerate(shapes):
-            buckets.setdefault(shape, []).append(position)
-        for positions in buckets.values():
+        for positions in self._group_indices(shapes).values():
             self.batch_router[tag] = [routes[position] for position in positions]
             payload = _merge([actions_list[position] for position in positions])
             self.send_to_recorded_batch_routes(
@@ -1203,10 +1200,7 @@ class MultiStepRolloutWorker(Worker):
                 "Policy replies have different action widths "
                 f"{sorted(set(shapes))}, so each reply needs its own destination rank."
             )
-        buckets: dict[tuple[int, ...], list[int]] = {}
-        for position, shape in enumerate(shapes):
-            buckets.setdefault(shape, []).append(position)
-        for positions in buckets.values():
+        for positions in self._group_indices(shapes).values():
             self._send_actions(
                 output_channel,
                 merge_batch_values([actions_list[position] for position in positions]),

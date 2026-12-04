@@ -51,7 +51,7 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
 
 每份配置需占满整数个 env worker，其 GRPO group 数需能被 actor worker 数整除。可通过 ``cluster.component_placement.env`` 将 worker 放到指定 GPU 或真机节点（见 :doc:`hetero` ）。调整 ``envs`` 顺序或环境数会改变 worker 分配，修改后请重新核对 placement。
 
-同一节点上的 worker 可以运行不同仿真器，并在各自独立的 Python 环境中启动。三个环境各分配 2 个 worker 时，在 placement 中指定 6 个 rank（例如 ``env: 1-6``），并为每个环境配置 ``num_workers`` 和 ``python_interpreter_path``：
+同一节点上的 worker 可以运行不同仿真器，并在各自独立的 Python 环境中启动。三个环境各分配 2 个 worker 时，在 placement 中指定 6 个 rank（例如 ``env: 1-6``），为每个环境设置相同的 ``total_num_envs``，并分别配置 ``python_interpreter_path``：
 
 .. code-block:: yaml
 
@@ -60,10 +60,7 @@ env worker 按列出顺序根据 ``total_num_envs`` 的比例分配：
        envs:
          libero:
            total_num_envs: 2
-           num_workers: 2
            python_interpreter_path: /opt/venv/libero/bin/python
-
-``num_workers`` 须全部显式配置，或全部省略。显式配置时，各环境的 ``num_workers`` 之和必须等于 ``env`` placement 的 worker 数，``total_num_envs`` 须能被 ``num_workers`` 整除，且每个 worker 承载的环境数相同。
 
 ``python_interpreter_path`` 在 ``env.train.envs`` 下必须全部指定或全部省略（省略时使用节点默认 Python）；开启验证或评估时，``env.eval.envs`` 遵循同样规则。同一 env rank 上的 train 与 eval 共用同一进程，两者的 ``python_interpreter_path`` 必须一致（或同时省略）。每个解释器都需要安装 ``rlinf``、Ray 及对应仿真器，且各虚拟环境的 Ray 版本应保持一致，避免 worker 启动报错。
 

@@ -76,7 +76,7 @@ def _actor_environment(settings: dict) -> dict[str, str]:
         )
         if key in os.environ
     }
-    env_vars["OMNI_KIT_ACCEPT_EULA"] = "Y"
+    env_vars.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
     env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
 
     device = settings.get("device", "cuda:0")

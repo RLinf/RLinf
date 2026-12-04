@@ -51,7 +51,7 @@ Env workers are assigned in listing order in proportion to ``total_num_envs``:
 
 Each env configuration must fill whole env workers, and its GRPO groups must divide evenly across actor workers. Use ``cluster.component_placement.env`` to place workers on specific GPUs or robot nodes (see :doc:`hetero`). Reordering ``envs`` or changing env counts shifts worker assignments, so recheck placement after either change.
 
-Workers on one node can host different simulators in separate Python environments. With three environments and two workers each, give ``env`` six ranks (for example ``env: 1-6``) and set ``num_workers`` and ``python_interpreter_path`` on every environment:
+Workers on one node can host different simulators in separate Python environments. With three environments and two workers each, give ``env`` six ranks (for example ``env: 1-6``), give each environment the same ``total_num_envs``, and set ``python_interpreter_path`` on every environment:
 
 .. code-block:: yaml
 
@@ -60,10 +60,7 @@ Workers on one node can host different simulators in separate Python environment
        envs:
          libero:
            total_num_envs: 2
-           num_workers: 2
            python_interpreter_path: /opt/venv/libero/bin/python
-
-Either every environment sets ``num_workers`` or none do. When set, their sum equals the number of workers in the ``env`` placement, ``total_num_envs`` is divisible by ``num_workers``, and every worker hosts the same number of environments.
 
 Set ``python_interpreter_path`` on every environment under ``env.train.envs``, or omit it on all of them to use the node's default Python. The same rule applies to ``env.eval.envs`` when validation or evaluation is enabled. Because train and eval on the same env rank share one process, both must set the same ``python_interpreter_path`` (or neither sets one). Each interpreter needs ``rlinf``, Ray, and its simulator installed, and all virtual environments should use the same Ray version to avoid worker startup errors.
 

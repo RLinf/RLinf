@@ -88,7 +88,6 @@ env:
     envs:
       libero:
         total_num_envs: 2
-        num_workers: 1
         python_interpreter_path: /path/to/.venv-libero/bin/python
         rollout_epoch: 1
         max_episode_steps: 80
@@ -101,7 +100,6 @@ env:
           video_base_dir: ${runner.logger.log_path}/video/train
       robodojo:
         total_num_envs: 2
-        num_workers: 1
         python_interpreter_path: /path/to/.venv-robodojo/bin/python
         rollout_epoch: 1
         auto_reset: true
@@ -121,7 +119,6 @@ env:
           video_base_dir: ${runner.logger.log_path}/video/train
       robolab:
         total_num_envs: 2
-        num_workers: 1
         python_interpreter_path: /path/to/.venv-robolab/bin/python
         rollout_epoch: 1
         auto_reset: true
@@ -141,7 +138,6 @@ env:
     envs:
       libero:
         total_num_envs: 2
-        num_workers: 1
         python_interpreter_path: /path/to/.venv-libero/bin/python
         auto_reset: true
         ignore_terminations: true
@@ -153,7 +149,6 @@ env:
           save_video: false
       robodojo:
         total_num_envs: 2
-        num_workers: 1
         python_interpreter_path: /path/to/.venv-robodojo/bin/python
         auto_reset: true
         ignore_terminations: false
@@ -170,7 +165,6 @@ env:
           video_base_dir: ${runner.logger.log_path}/video/eval
       robolab:
         total_num_envs: 2
-        num_workers: 1
         python_interpreter_path: /path/to/.venv-robolab/bin/python
         auto_reset: false
         ignore_terminations: false

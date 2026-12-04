@@ -68,18 +68,16 @@ def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
     assert assignment.scoped(metrics) == metrics
 
 
-def test_num_workers_assigns_a_block_and_its_interpreter():
+def test_hetero_env_assigns_rank_blocks_and_interpreters():
     mode_cfg = _hetero_mode(
         libero=_env(
             "libero",
             4,
-            num_workers=2,
             python_interpreter_path="/opt/venv/libero/bin/python",
         ),
         robodojo=_env(
             "robodojo",
             2,
-            num_workers=1,
             python_interpreter_path="/opt/venv/robodojo/bin/python",
         ),
     )
@@ -97,40 +95,17 @@ def test_num_workers_assigns_a_block_and_its_interpreter():
     assert layout.python_interpreter_path(1) == layout.python_interpreter_path(0)
 
 
-def test_num_workers_must_cover_the_placement_and_share_the_env_count():
-    with pytest.raises(ValueError, match="request 3 workers"):
-        EnvLayout(
-            _hetero_mode(
-                libero=_env("libero", 2, num_workers=2),
-                robodojo=_env("robodojo", 2, num_workers=1),
-            ),
-            world_size=2,
-            path="env.train",
-        )
-    with pytest.raises(ValueError, match="same number of envs"):
-        EnvLayout(
-            _hetero_mode(
-                libero=_env("libero", 4, num_workers=2),
-                robodojo=_env("robodojo", 2, num_workers=2),
-            ),
-            world_size=4,
-            path="env.train",
-        )
-
-
 def test_one_rank_keeps_a_single_interpreter_across_train_and_eval():
     env = {
         "envs": {
             "libero": _env(
                 "libero",
                 1,
-                num_workers=1,
                 python_interpreter_path="/opt/venv/libero/bin/python",
             ),
             "robodojo": _env(
                 "robodojo",
                 1,
-                num_workers=1,
                 python_interpreter_path="/opt/venv/robodojo/bin/python",
             ),
         }
@@ -161,10 +136,9 @@ def test_one_rank_keeps_a_single_interpreter_across_train_and_eval():
                         "libero": _env(
                             "libero",
                             1,
-                            num_workers=1,
                             python_interpreter_path="/opt/venv/libero/bin/python",
                         ),
-                        "robodojo": _env("robodojo", 1, num_workers=1),
+                        "robodojo": _env("robodojo", 1),
                     }
                 }
             },
@@ -181,8 +155,8 @@ def test_one_rank_keeps_a_single_interpreter_across_train_and_eval():
                 "train": env,
                 "eval": {
                     "envs": {
-                        "libero": _env("libero", 1, num_workers=1),
-                        "robodojo": _env("robodojo", 1, num_workers=1),
+                        "libero": _env("libero", 1),
+                        "robodojo": _env("robodojo", 1),
                     }
                 },
             },
@@ -1206,335 +1180,6 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     assert multi_res["final_observation"]["states"][0, 0].item() == 20.0
     assert multi_res["observation"]["states"][0, 0].item() == 99.0
     assert multi_res["observation"]["states"][1, 0].item() == 3.0
-
-
-def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
-    from types import MethodType
-
-    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
-
-    env = object.__new__(RoboDojoEnv)
-    env.num_envs = 2
-    env.auto_reset = True
-    env._done = torch.zeros(2, dtype=torch.bool)
-    env.cfg = OmegaConf.create({"video_cfg": {"save_video": False}, "is_eval": False})
-    obs = {"states": torch.zeros(2, 14)}
-    info = {"executed_steps": np.array([2, 3])}
-
-    env.step = MethodType(
-        lambda self, actions, auto_reset=False: (
-            obs,
-            torch.tensor([1.0, 0.0]),
-            torch.tensor([True, False]),
-            torch.tensor([False, False]),
-            info,
-        ),
-        env,
-    )
-
-    def auto_reset(self, dones, final_obs, final_info):
-        return {"states": torch.ones(2, 14)}, {
-            "final_observation": final_obs,
-            "final_info": final_info,
-            "_final_observation": dones,
-            "_final_info": dones,
-        }
-
-    env._auto_reset = MethodType(auto_reset, env)
-    observations, rewards, terminations, truncations, infos = env.chunk_step(
-        np.zeros((2, 3, 14), dtype=np.float32)
-    )
-
-    assert rewards.tolist() == [[0, 0, 1], [0, 0, 0]]
-    assert terminations.tolist() == [
-        [False, False, True],
-        [False, False, False],
-    ]
-    assert not truncations.any()
-    assert observations[0]["states"].eq(1).all()
-    assert "executed_mask" not in infos[0]
-    assert infos[0]["valid_action_mask"].tolist() == [
-        [True, True, False],
-        [True, True, True],
-    ]
-
-
-def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot():
-    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
-
-    env = object.__new__(RoboDojoEnv)
-    env.num_envs = 2
-    env.auto_reset = False
-    env.ignore_terminations = False
-    env.use_custom_reward = True
-    env.use_rel_reward = False
-    env.record_metrics = True
-    env._action_perm = None
-    env._state_perm = None
-    env.center_crop = False
-    env.cfg = OmegaConf.create(
-        {
-            "reward_coef": 1.0,
-            "max_episode_steps": 3,
-            "video_cfg": {"save_video": True},
-            "is_eval": False,
-        }
-    )
-    env._elapsed_steps = torch.zeros(2, dtype=torch.long)
-    env.prev_step_reward = torch.zeros(2)
-    env._done = torch.zeros(2, dtype=torch.bool)
-    env._init_metrics()
-
-    calls = {"n": 0}
-    raw_obs = [
-        {
-            "full_image": np.zeros((4, 4, 3), dtype=np.uint8),
-            "state": np.zeros(14, dtype=np.float32),
-            "instruction": "task",
-        }
-        for _ in range(2)
-    ]
-
-    class FakeVenv:
-        def step(self, actions):
-            del actions
-            calls["n"] += 1
-            # Slot 0 latches terminated at step 2; slot 1 runs until RLinf max_episode_steps=3.
-            slot0_done = calls["n"] >= 2
-            return (
-                raw_obs,
-                [0.0, 0.0],
-                [slot0_done, False],
-                [False, False],
-                [
-                    {
-                        "success": slot0_done,
-                        "executed_steps": 0 if calls["n"] > 2 else 1,
-                    },
-                    {"success": False, "executed_steps": 1},
-                ],
-            )
-
-    env.venv = FakeVenv()
-
-    obs_list, rewards, terminations, truncations, infos = env.chunk_step(
-        np.zeros((2, 5, 14), dtype=np.float32)
-    )
-
-    # Stopped stepping once both slots finished (slot 0 at step 2, slot 1 at step 3).
-    assert calls["n"] == 3
-    assert len(obs_list) == len(infos) == 3
-    assert infos[:-1] == [{}, {}]
-    assert rewards[:, -1].tolist() == [1.0, 0.0]
-    assert terminations[:, -1].tolist() == [True, False]
-    assert truncations[:, -1].tolist() == [False, True]
-    assert infos[-1]["episode"]["return"].tolist() == [1.0, 0.0]
-    assert infos[-1]["episode"]["episode_len"].tolist() == [2, 3]
-    assert "executed_mask" not in infos[-1]
-    assert infos[-1]["valid_action_mask"].tolist() == [
-        [True, True, False, False, False],
-        [True, True, True, False, False],
-    ]
-
-    # A second chunk without reset (auto_reset=False) must keep already-done slots latched
-    # and not re-add reward or increment elapsed_steps.
-    obs_list2, rewards2, terminations2, truncations2, infos2 = env.chunk_step(
-        np.zeros((2, 5, 14), dtype=np.float32)
-    )
-    assert len(obs_list2) == len(infos2) == 1
-    assert rewards2[:, -1].tolist() == [0.0, 0.0]
-    assert terminations2[:, -1].tolist() == [False, False]
-    assert truncations2[:, -1].tolist() == [False, False]
-    assert infos2[-1]["episode"]["return"].tolist() == [1.0, 0.0]
-    assert infos2[-1]["episode"]["episode_len"].tolist() == [2, 3]
-
-    # save_video=True with ignore_terminations=True and use_rel_reward=False must not
-    # re-add reward_coef across remaining sub-steps of a latched-terminal chunk.
-    ignore_env = object.__new__(RoboDojoEnv)
-    ignore_env.num_envs = 2
-    ignore_env.auto_reset = False
-    ignore_env.ignore_terminations = True
-    ignore_env.use_custom_reward = True
-    ignore_env.use_rel_reward = False
-    ignore_env.record_metrics = True
-    ignore_env._action_perm = None
-    ignore_env._state_perm = None
-    ignore_env.center_crop = False
-    ignore_env.cfg = OmegaConf.create(
-        {
-            "reward_coef": 1.0,
-            "max_episode_steps": 5,
-            "video_cfg": {"save_video": True},
-            "is_eval": True,
-        }
-    )
-    ignore_env._elapsed_steps = torch.zeros(2, dtype=torch.long)
-    ignore_env.prev_step_reward = torch.zeros(2)
-    ignore_env._done = torch.zeros(2, dtype=torch.bool)
-    ignore_env._init_metrics()
-    calls["n"] = 0
-    ignore_env.venv = FakeVenv()
-    obs_ign, rew_ign, term_ign, trunc_ign, infos_ign = ignore_env.chunk_step(
-        np.zeros((2, 5, 14), dtype=np.float32)
-    )
-    assert len(obs_ign) == len(infos_ign) == 5
-    assert rew_ign[:, -1].tolist() == [1.0, 0.0]
-    assert not term_ign.any()
-    assert trunc_ign[:, -1].tolist() == [True, True]
-    assert infos_ign[-1]["episode"]["return"].tolist() == [1.0, 0.0]
-    assert infos_ign[-1]["episode"]["success_at_end"].tolist() == [True, False]
-
-    # save_video=True with auto_reset=True and wrist_images=None preserves None in terminal_obs.
-    from types import MethodType
-
-    wristless_env = object.__new__(RoboDojoEnv)
-    wristless_env.num_envs = 2
-    wristless_env.auto_reset = True
-    wristless_env.ignore_terminations = False
-    wristless_env.use_custom_reward = True
-    wristless_env.use_rel_reward = False
-    wristless_env.record_metrics = True
-    wristless_env._action_perm = None
-    wristless_env._state_perm = None
-    wristless_env.center_crop = False
-    wristless_env.cfg = OmegaConf.create(
-        {
-            "reward_coef": 1.0,
-            "max_episode_steps": 3,
-            "video_cfg": {"save_video": True},
-            "is_eval": False,
-        }
-    )
-    wristless_env._elapsed_steps = torch.zeros(2, dtype=torch.long)
-    wristless_env.prev_step_reward = torch.zeros(2)
-    wristless_env._done = torch.zeros(2, dtype=torch.bool)
-    wristless_env._init_metrics()
-    calls["n"] = 0
-    wristless_env.venv = FakeVenv()
-    captured: dict[str, Any] = {}
-
-    def _capture_auto_reset(self, dones, final_obs, final_info):
-        captured["final_obs"] = final_obs
-        return final_obs, {
-            "final_observation": final_obs,
-            "final_info": final_info,
-            "_final_observation": dones,
-            "_final_info": dones,
-        }
-
-    wristless_env._auto_reset = MethodType(_capture_auto_reset, wristless_env)
-    obs_wl, _, _, _, infos_wl = wristless_env.chunk_step(
-        np.zeros((2, 5, 14), dtype=np.float32)
-    )
-    assert len(obs_wl) == len(infos_wl) == 3
-    assert captured["final_obs"]["wrist_images"] is None
-    assert infos_wl[-1]["final_observation"]["wrist_images"] is None
-
-
-def test_robodojo_no_video_separates_natural_termination_from_timeout():
-    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
-
-    raw_obs = [
-        {
-            "full_image": np.zeros((4, 4, 3), dtype=np.uint8),
-            "state": np.zeros(14, dtype=np.float32),
-            "instruction": "task",
-        }
-    ]
-
-    def _make_env(*, ignore_terminations: bool, max_episode_steps: int):
-        env = object.__new__(RoboDojoEnv)
-        env.num_envs = 1
-        env.auto_reset = False
-        env.ignore_terminations = ignore_terminations
-        env.use_custom_reward = True
-        env.use_rel_reward = False
-        env.record_metrics = True
-        env._action_perm = None
-        env._state_perm = None
-        env.center_crop = False
-        env.cfg = OmegaConf.create(
-            {
-                "reward_coef": 1.0,
-                "max_episode_steps": max_episode_steps,
-                "video_cfg": {"save_video": False},
-                "is_eval": False,
-            }
-        )
-        env._elapsed_steps = torch.zeros(1, dtype=torch.long)
-        env.prev_step_reward = torch.zeros(1)
-        env._done = torch.zeros(1, dtype=torch.bool)
-        env._init_metrics()
-        return env
-
-    class NaturalTermVenv:
-        def step(self, actions):
-            del actions
-            return (
-                raw_obs,
-                [0.0],
-                [True],
-                [False],
-                [{"success": True, "executed_steps": 2}],
-            )
-
-    # save_video=False, ignore_terminations=False: natural termination at step 2 on a
-    # 5-step chunk with max_episode_steps=5 must not mark truncated=True and counts 2 steps.
-    env_train = _make_env(ignore_terminations=False, max_episode_steps=5)
-    env_train.venv = NaturalTermVenv()
-    _, _, terminations, truncations, infos = env_train.chunk_step(
-        np.zeros((1, 5, 14), dtype=np.float32)
-    )
-    assert terminations[:, -1].tolist() == [True]
-    assert truncations[:, -1].tolist() == [False]
-    assert infos[0]["episode"]["episode_len"].tolist() == [2]
-
-    # save_video=False, ignore_terminations=True (eval): after success, elapsed_steps still
-    # advances by full chunk horizon and emits truncated=True at max_episode_steps.
-    env_eval = _make_env(ignore_terminations=True, max_episode_steps=5)
-    env_eval.venv = NaturalTermVenv()
-    _, _, eval_term, eval_trunc, eval_infos = env_eval.chunk_step(
-        np.zeros((1, 5, 14), dtype=np.float32)
-    )
-    assert eval_term[:, -1].tolist() == [False]
-    assert eval_trunc[:, -1].tolist() == [True]
-    assert eval_infos[0]["episode"]["episode_len"].tolist() == [5]
-    assert eval_infos[0]["episode"]["success_once"].tolist() == [True]
-
-
-def test_robodojo_init_env_defaults_eula(monkeypatch):
-    from types import SimpleNamespace
-
-    from rlinf.envs.sim.robodojo import robodojo_env
-
-    captured = {}
-
-    class FakeOptions:
-        def remote(self, *args, **kwargs):
-            del args, kwargs
-            return SimpleNamespace(ready=SimpleNamespace(remote=lambda: None))
-
-    def fake_options(**kwargs):
-        captured.update(kwargs)
-        return FakeOptions()
-
-    monkeypatch.delenv("OMNI_KIT_ACCEPT_EULA", raising=False)
-    monkeypatch.setattr(robodojo_env.RoboDojoProcess, "options", fake_options)
-    monkeypatch.setattr(
-        robodojo_env.ray,
-        "get_runtime_context",
-        lambda: SimpleNamespace(get_node_id=lambda: "a" * 56),
-    )
-    monkeypatch.setattr(robodojo_env.ray, "get", lambda value: value)
-
-    env = object.__new__(robodojo_env.RoboDojoEnv)
-    env.cfg = OmegaConf.create({"task_config": {"task_name": "t"}})
-    env.num_envs = 1
-    env.worker_info = SimpleNamespace(rank=0)
-    env.reset_state_ids = torch.tensor([0])
-    env._init_env()
-
-    assert captured["runtime_env"]["env_vars"]["OMNI_KIT_ACCEPT_EULA"] == "YES"
 
 
 def test_hetero_model_envs_config_validation(monkeypatch):

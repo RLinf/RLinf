@@ -144,13 +144,11 @@ class EnvAssignment:
 class EnvLayout:
     """Splits the env worker ranks of one mode among the envs it lists.
 
-    Each listed env gets a contiguous block of ranks, in listing order. Without
-    ``num_workers`` the block is sized by that env's share of ``total_num_envs``.
-    With ``num_workers`` on every env, the block is that many workers and the
-    placement list is consumed in the same order. Every rank still hosts the
-    same number of envs, because the env-rollout channel splits batches evenly
-    across ranks. ``python_interpreter_path`` on an env config is the interpreter
-    those workers start with; unset means the node interpreter.
+    Each listed env gets a contiguous block of ranks sized by its share of
+    ``total_num_envs``, in listing order. Every rank hosts the same number of
+    envs, because the env-rollout channel splits batches evenly across ranks.
+    ``python_interpreter_path`` on an env config is the interpreter those
+    workers start with; unset means the node interpreter.
     """
 
     ENVS_KEY: ClassVar[str] = "envs"
@@ -333,54 +331,6 @@ class EnvLayout:
 
     def _assign_rank_blocks(self, envs: dict[str, DictConfig]) -> list[EnvSpec]:
         """Return one spec per env, covering ``world_size`` ranks in order."""
-        counts = [env_cfg.get("num_workers") for env_cfg in envs.values()]
-        if any(count is not None for count in counts):
-            widths = self._explicit_worker_counts(envs)
-        else:
-            widths = self._shared_worker_counts(envs)
-        specs = []
-        first_rank = 0
-        for (name, env_cfg), width in zip(envs.items(), widths, strict=True):
-            specs.append(EnvSpec(name, env_cfg, range(first_rank, first_rank + width)))
-            first_rank += width
-        return specs
-
-    def _explicit_worker_counts(self, envs: dict[str, DictConfig]) -> list[int]:
-        """Read ``num_workers`` from every env and check the blocks tile the ranks."""
-        path = self._path
-        counts: list[int] = []
-        hosted: dict[str, int] = {}
-        for name, env_cfg in envs.items():
-            count = env_cfg.get("num_workers")
-            if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
-                raise ValueError(
-                    f"{path}.envs.{name}.num_workers must be a positive int on "
-                    f"every env once one env sets it, got {count!r}."
-                )
-            if env_cfg.total_num_envs % count != 0:
-                raise ValueError(
-                    f"{path}.envs.{name}.total_num_envs ({env_cfg.total_num_envs}) "
-                    f"must be divisible by num_workers ({count})."
-                )
-            counts.append(count)
-            hosted[name] = env_cfg.total_num_envs // count
-        if sum(counts) != self._world_size:
-            requested = {name: env_cfg.num_workers for name, env_cfg in envs.items()}
-            raise ValueError(
-                f"{path}.envs request {sum(counts)} workers via num_workers "
-                f"({requested}), but env placement has {self._world_size}. "
-                "The two must match."
-            )
-        if len(set(hosted.values())) != 1:
-            raise ValueError(
-                f"Each env worker hosts the same number of envs, but {path}.envs "
-                f"give {hosted}. Scale total_num_envs with num_workers so the "
-                "quotient is the same for every env."
-            )
-        return counts
-
-    def _shared_worker_counts(self, envs: dict[str, DictConfig]) -> list[int]:
-        """Size each env's block by its share of ``total_num_envs``."""
         path = self._path
         world_size = self._world_size
         total_num_envs = sum(env_cfg.total_num_envs for env_cfg in envs.values())
@@ -390,7 +340,8 @@ class EnvLayout:
                 f"divisible by the {world_size} env workers."
             )
         envs_per_rank = total_num_envs // world_size
-        counts = []
+        specs = []
+        first_rank = 0
         for name, env_cfg in envs.items():
             if env_cfg.total_num_envs % envs_per_rank != 0:
                 raise ValueError(
@@ -400,8 +351,10 @@ class EnvLayout:
                     "hosts one env, so give every env a whole number of workers "
                     "(several workers can share a GPU, e.g. 'env: 0:0-1')."
                 )
-            counts.append(env_cfg.total_num_envs // envs_per_rank)
-        return counts
+            width = env_cfg.total_num_envs // envs_per_rank
+            specs.append(EnvSpec(name, env_cfg, range(first_rank, first_rank + width)))
+            first_rank += width
+        return specs
 
     def _check_envs(self, mode_cfg: DictConfig) -> dict[str, DictConfig]:
         path = self._path

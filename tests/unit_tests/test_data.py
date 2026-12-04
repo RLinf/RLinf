@@ -6960,6 +6960,21 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
         == 96
     )
 
+    # Cross-family overrides (e.g. shared pi0.5 network on a pi0 upstream
+    # TrainConfig, or vice versa) must still apply the target max_token_len.
+    pi0_libero_model = _FakeModelCfg(pi05=False, max_token_len=48)
+    cross_to_pi05 = apply_openpi_model_overrides(
+        pi0_libero_model, {"pi05": True, "max_token_len": 200}
+    )
+    assert cross_to_pi05.pi05 is True
+    assert cross_to_pi05.max_token_len == 200
+    pi05_robolab_model = _FakeModelCfg(pi05=True, max_token_len=200)
+    cross_to_pi0 = apply_openpi_model_overrides(
+        pi05_robolab_model, {"pi05": False, "max_token_len": 48}
+    )
+    assert cross_to_pi0.pi05 is False
+    assert cross_to_pi0.max_token_len == 48
+
     # 3. build_openpi_transforms (used by eval/RL/DAgger) forwards overrides to data.create.
     seen_models = []
 

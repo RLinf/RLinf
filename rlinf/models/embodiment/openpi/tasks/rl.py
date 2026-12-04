@@ -169,7 +169,6 @@ class Pi0RL(EnvIO, Pi0):
         del kwargs
         io_spec = self._env_io(env_name)
         repack_name = self.config_name if io_spec is None else io_spec.config_name
-        action_env_dim = None if io_spec is None else io_spec.action_env_dim
         repacked = repack_env_obs(
             repack_name,
             env_obs,
@@ -188,7 +187,6 @@ class Pi0RL(EnvIO, Pi0):
             rng=rng,
             compute_values=compute_values,
             env_name=env_name,
-            action_env_dim=action_env_dim,
         )
         # Match OpenPI: stash raw env obs so the actor can re-transform.
         result["forward_inputs"].update(_clone_replay_obs(repacked))
@@ -202,11 +200,11 @@ class Pi0RL(EnvIO, Pi0):
         rng: torch.Generator | None,
         compute_values: bool,
         env_name: str | None = None,
-        action_env_dim: int | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         rl_cfg = self.rl_cfg
         device = self.device
-        env_dim = self.action_env_dim if action_env_dim is None else action_env_dim
+        io_spec = self._env_io(env_name)
+        env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
         observation = preprocess_observation(observation, train=False)
         B = observation.state.shape[0]
         num_steps = self.num_steps

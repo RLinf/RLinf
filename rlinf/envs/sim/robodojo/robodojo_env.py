@@ -38,10 +38,12 @@ left_arm_joint_state, right_arm_joint_state, left_ee_joint_state and
 right_ee_joint_state action keys. Joint ordering and widths belong to task_config;
 the wrapper does not assume a particular robot or import simulator code.
 
-step returns batched observations and (N,) tensors. chunk_step returns one final
-observation/info entry and (N, H) tensors: aggregate reward and terminal flags
-occupy the last column. elapsed_steps counts submitted control steps, including
-the padded remainder after early termination; simulator step limits are conveyed
+step returns batched observations and (N,) tensors. chunk_step returns
+observation/info lists (one entry normally, or one per simulated step when
+save_video is enabled) and (N, H) tensors: aggregate reward and terminal
+flags occupy the last column. elapsed_steps counts executed steps when the
+runtime reports executed_steps and ignore_terminations is false, and
+submitted control steps otherwise; simulator step limits are conveyed
 through truncations. RLinf also enforces cfg.max_episode_steps.
 Keep enable_offload false: this adapter exposes terminal offload, not suspend/resume.
 """
@@ -379,6 +381,7 @@ class RoboDojoEnv(gym.Env):
         if self.worker_info is None:
             if resolved_assets is not None:
                 os.environ["ROBODOJO_ASSETS_ROOT"] = resolved_assets
+            os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
             from robodojo_runtime.bridge import VectorEnv
 
             self.venv = VectorEnv(
@@ -408,7 +411,7 @@ class RoboDojoEnv(gym.Env):
 
     @property
     def elapsed_steps(self) -> torch.Tensor:
-        """Return submitted control-step counts for each slot."""
+        """Return elapsed control-step counts for each slot."""
         return self._elapsed_steps
 
     @property
@@ -675,15 +678,10 @@ class RoboDojoEnv(gym.Env):
                     **step_kwargs,
                 )
                 obs_list.append(obs)
-                reward_mask = (
-                    active & ~custom_reward_paid if latch_custom_reward else active
-                )
-                reward = reward + torch.where(
-                    reward_mask, reward_t, torch.zeros_like(reward_t)
-                )
+                reward = reward + reward_t
                 if latch_custom_reward:
                     custom_reward_paid = custom_reward_paid | (reward_t != 0)
-                newly_done = (terminated_t | truncated_t) & active
+                newly_done = terminated_t | truncated_t
                 if self.auto_reset and newly_done.any():
                     if terminal_obs is None:
                         terminal_obs = {
@@ -708,14 +706,10 @@ class RoboDojoEnv(gym.Env):
                             else:
                                 for idx in done_ids:
                                     terminal_obs[k][idx] = v[idx]
-                terminated = terminated | (terminated_t & active)
-                truncated = truncated | (truncated_t & active)
+                terminated = terminated | terminated_t
+                truncated = truncated | truncated_t
                 executed_t = infos.pop("executed_steps", None)
                 if executed_t is not None:
-                    executed_t = torch.as_tensor(executed_t).reshape(self.num_envs)
-                    executed_t = torch.where(
-                        active, executed_t, torch.zeros_like(executed_t)
-                    )
                     executed_action_count = (
                         executed_t
                         if executed_action_count is None
