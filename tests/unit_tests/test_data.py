@@ -1481,6 +1481,78 @@ def test_infer_obs_batch_size_raises_when_unbatched():
         infer_obs_batch_size({"obs": {}})
 
 
+@pytest.mark.parametrize("auto_reset", [False, True])
+@pytest.mark.parametrize("has_value", [False, True])
+@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
+def test_standard_bootstrap_preserves_terminal_and_nonterminal_rewards(
+    auto_reset, has_value, bootstrap_type
+):
+    transition = EnvTransition(
+        rewards=torch.ones(3, 2),
+        dones=torch.tensor([[False, True], [False, True], [False, False]]),
+        truncations=torch.tensor([[False, True], [False, False], [False, False]]),
+        terminations=torch.tensor([[False, False], [False, True], [False, False]]),
+    )
+    rewards = transition.compute_rewards(
+        bootstrap_values=torch.full((3, 1), 4.0) if has_value else None,
+        env_reward_weight=1.0,
+        reward_weight=1.0,
+        reward_scale=1.0,
+        auto_reset=auto_reset,
+        bootstrap_type=bootstrap_type,
+        gamma=0.5,
+        previous_dones=torch.zeros(3, 2, dtype=torch.bool),
+    )
+    expected = torch.ones(3, 2)
+    if has_value and (auto_reset or bootstrap_type == "standard_non_reset"):
+        expected[0, -1] = 3.0
+    assert torch.equal(rewards, expected)
+    assert torch.equal(transition.rewards, torch.ones(3, 2))
+
+
+@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
+def test_nonreset_bootstrap_uses_first_terminal_action_and_skips_padding(
+    bootstrap_type,
+):
+    truncations = torch.tensor(
+        [
+            [False, True, True, True],
+            [True, True, True, True],
+            [True, True, True, True],
+            [False, True, True, True],
+        ]
+    )
+    transition = EnvTransition(
+        rewards=torch.zeros(4, 4),
+        dones=truncations.clone(),
+        truncations=truncations,
+        terminations=torch.tensor(
+            [
+                [False, False, False, False],
+                [False, False, False, False],
+                [False, False, False, False],
+                [False, True, True, True],
+            ]
+        ),
+    )
+    previous = torch.zeros(4, 4, dtype=torch.bool)
+    previous[2] = True
+    rewards = transition.compute_rewards(
+        bootstrap_values=torch.tensor([[4.0], [6.0], [8.0], [10.0]]),
+        env_reward_weight=1.0,
+        reward_weight=1.0,
+        reward_scale=1.0,
+        auto_reset=False,
+        bootstrap_type=bootstrap_type,
+        gamma=0.5,
+        previous_dones=previous,
+    )
+    expected = torch.zeros(4, 4)
+    if bootstrap_type == "standard_non_reset":
+        expected[0, 1], expected[1, 0] = 2.0, 3.0
+    assert torch.equal(rewards, expected)
+
+
 def test_env_output_composes_one_transition_object():
     transition = EnvTransition(
         rewards=torch.ones(2, 1),
@@ -2517,6 +2589,40 @@ def test_rollout_materializes_each_epoch_boundary_and_final_value_in_order():
     )
 
 
+@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
+def test_nonreset_collector_bootstraps_once_per_episode_after_reset(bootstrap_type):
+    cfg = _config(
+        algorithm={"bootstrap_type": bootstrap_type},
+        env={
+            "train": {
+                "auto_reset": False,
+                "rollout_epoch": 2,
+                "max_steps_per_rollout_epoch": 3,
+            }
+        },
+    )
+    collector = _make(cfg)
+    outputs = []
+    for epoch in range(2):
+        for chunk in range(3):
+            key = TrajectoryKey(3, epoch, 0, 0, chunk)
+            initial = EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool))
+            env = _env_part(key, initial_transition=initial if chunk == 0 else None)
+            env.transition.rewards = torch.tensor([[1.0, 2.0, 0.0][chunk]]).reshape(
+                1, 1
+            )
+            env.transition.dones[:] = chunk > 0
+            env.transition.truncations[:] = chunk > 0
+            env.bootstrap_values = torch.tensor([[4.0 if chunk == 1 else 9.0]])
+            outputs.extend(_collect(collector, _policy(key), env))
+    [(_, trajectory)] = outputs
+    terminal_reward = 4.0 if bootstrap_type == "standard_non_reset" else 2.0
+    assert torch.equal(
+        trajectory.rewards[:, 0, 0],
+        torch.tensor([1.0, terminal_reward, 0.0, 1.0, terminal_reward, 0.0]),
+    )
+
+
 def test_rollout_omits_policy_statistics_when_collection_is_disabled():
     collector = _make(_config(rollout={"collect_prev_infos": False}))
     key = TrajectoryKey(3, 0, 0, 0, 0)
@@ -2570,6 +2676,38 @@ def test_history_reward_assignment_matches_main_across_chunks():
 
     # Current reward: 1 + 2 * 3. History assignment adds 2 * 3 to step 0.
     assert torch.equal(trajectory.rewards, torch.tensor([[[7.0]], [[7.0]]]))
+
+
+def test_bench2dex_history_reward_assignment_includes_timeout_bootstrap():
+    cfg = _config(
+        algorithm={"bootstrap_type": "standard_non_reset"},
+        env={
+            "train": {
+                "auto_reset": False,
+                "env_type": "bench2dex",
+                "max_steps_per_rollout_epoch": 2,
+            }
+        },
+        reward={
+            "env_reward_weight": 1.0,
+            "history_reward_assign": True,
+            "reward_mode": "history_buffer",
+            "reward_weight": 2.0,
+        },
+    )
+    collector = _make(cfg)
+    first_key = TrajectoryKey(3, 0, 0, 0, 0)
+    second_key = TrajectoryKey(3, 0, 0, 0, 1)
+    initial = EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool))
+    first_env = _env_part(first_key, initial_transition=initial)
+    first_env.transition.dones[:] = False
+    first_env.transition.truncations[:] = False
+    second_env = _env_part(second_key)
+    second_env.transition.reward_model_output = torch.tensor([[3.0]])
+    second_env.transition.reward_assign_lengths = [2]
+    assert _collect(collector, _policy(first_key), first_env) == []
+    [(_, trajectory)] = _collect(collector, second_env, _policy(second_key))
+    assert torch.equal(trajectory.rewards, torch.tensor([[[7.0]], [[9.0]]]))
 
 
 @pytest.mark.parametrize(
@@ -6708,3 +6846,117 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert len(seen_models) == 1
     assert seen_models[0].discrete_state_input is False
     assert seen_models[0].max_token_len == 128
+
+
+def test_embodied_runner_waits_for_env_offload_before_training():
+    from contextlib import nullcontext
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    events = []
+
+    class Handle:
+        def __init__(self, finish=lambda: {}):
+            self.finish = finish
+            self.completed = False
+
+        def wait(self):
+            if not self.completed:
+                self.result = self.finish()
+                self.completed = True
+            return self.result
+
+    def ready(*args, **kwargs):
+        return Handle()
+
+    def interact(**kwargs):
+        events.append("start:env")
+        return Handle(lambda: events.append("offload:env") or {})
+
+    def train():
+        events.append("start:train")
+        return Handle()
+
+    runner = object.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create(
+        {"runner": {}, "env": {"train": {"enable_offload": True}}}
+    )
+    runner.actor = SimpleNamespace(
+        set_global_step=ready,
+        recv_rollout_trajectories=ready,
+        compute_advantages_and_returns=ready,
+        run_training=train,
+    )
+    runner.rollout = SimpleNamespace(set_global_step=ready, generate=ready)
+    runner.env = SimpleNamespace(set_global_step=ready, interact=interact)
+    runner.reward = None
+    runner.global_step = 0
+    runner.max_steps = 2
+    runner.weight_sync_interval = 1
+    runner.overlap_env_bootstrap = False
+    runner.env_channel = runner.rollout_channel = runner.actor_channel = None
+    runner.reward_channel = None
+    runner.timer = lambda *args, **kwargs: nullcontext()
+    runner._should_profile_step = lambda step: False
+    runner.update_rollout_weights = lambda: None
+    runner._maybe_eval_and_checkpoint = lambda step: {}
+    runner._log_step_metrics = lambda **kwargs: None
+    runner._finish_run = lambda: None
+    runner.run()
+    assert runner.global_step == 2
+    assert events == ["start:env", "offload:env", "start:train"] * 2
+
+
+def test_embodied_runner_preserves_env_overlap_when_offload_disabled():
+    from contextlib import nullcontext
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    events = []
+
+    class Handle:
+        def __init__(self, name):
+            self.name = name
+
+        def wait(self):
+            events.append(f"wait:{self.name}")
+            return []
+
+    def ready(*args, **kwargs):
+        return Handle("ready")
+
+    def interact(**kwargs):
+        events.append("start:env")
+        return Handle("env")
+
+    def train():
+        events.append("start:train")
+        return Handle("train")
+
+    runner = object.__new__(EmbodiedRunner)
+    runner.cfg = OmegaConf.create(
+        {"runner": {}, "env": {"train": {"enable_offload": False}}}
+    )
+    runner.actor = SimpleNamespace(
+        set_global_step=ready,
+        recv_rollout_trajectories=ready,
+        compute_advantages_and_returns=ready,
+        run_training=train,
+    )
+    runner.rollout = SimpleNamespace(set_global_step=ready, generate=ready)
+    runner.env = SimpleNamespace(set_global_step=ready, interact=interact)
+    runner.reward = None
+    runner.global_step = 0
+    runner.max_steps = 1
+    runner.weight_sync_interval = 1
+    runner.overlap_env_bootstrap = False
+    runner.env_channel = runner.rollout_channel = runner.actor_channel = None
+    runner.reward_channel = None
+    runner.timer = lambda *args, **kwargs: nullcontext()
+    runner._should_profile_step = lambda step: False
+    runner.update_rollout_weights = lambda: None
+    runner._maybe_eval_and_checkpoint = lambda step: {}
+    runner._log_step_metrics = lambda **kwargs: kwargs["env_handle"].wait()
+    runner._finish_run = lambda: None
+    runner.run()
+    assert events.index("start:train") < events.index("wait:env")

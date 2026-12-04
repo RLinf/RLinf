@@ -90,7 +90,7 @@ Embodied PPO presets live in ``examples/embodiment/config/algorithm/ppo.yaml``. 
       entropy_bonus: 0          # Optional: encourage exploration
       clip_ratio_high: 0.2      # PPO clipping parameter (epsilon)
       clip_ratio_low: 0.2       # Should match clip_ratio_high
-      clip_ratio_c: 3.0         # Dual-clip bound
+      clip_ratio_c: 3.0         # Dual-clip bound (ignored by most sync models unless use_dual_clip: true)
       value_clip: 0.2           # Stabilizes value function updates
 
       gamma: 0.99               # Discount factor for GAE
@@ -124,6 +124,25 @@ This mode requires synchronous, non-pipelined embodied training with
 ``actor/importance_sampling_weight``, ``actor/importance_sampling_clip_fraction``,
 ``actor/behav_approx_kl``, and ``actor/recomputed_logprob_abs_diff`` to measure
 rollout-actor divergence.
+
+Dual-Clip PPO
+^^^^^^^^^^^^^
+
+Dual-clip PPO bounds the policy loss for negative-advantage samples when the importance ratio exceeds ``clip_ratio_c``. Configure it under ``algorithm`` for synchronous embodied PPO (for asynchronous PPO defaults, see :doc:`Async PPO <async_ppo>`):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 24 50
+
+   * - Setting
+     - Default
+     - Behavior
+   * - ``algorithm.use_dual_clip``
+     - ``false`` (most models; see Behavior)
+     - Enables or disables dual clipping. When omitted, most synchronous PPO models default to disabled; ``gr00t_n1d6``, ``gr00t_n1d7``, ``pi0_fast``, and ``lingbotvlav2`` enable it by default with ``clip_ratio_c: 3.0``. Enabling ``algorithm.use_dual_clip`` with a non-null ``clip_ratio_c`` also logs ``train/actor/dual_clip_fraction``.
+   * - ``algorithm.clip_ratio_c``
+     - ``3.0`` (when enabled)
+     - Finite upper bound greater than ``1``. Set to ``null`` to disable the bound.
 
 3.2. LLM Reasoning Tasks
 ~~~~~~~~~~~~~~~~~~~~~~~~

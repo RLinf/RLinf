@@ -114,8 +114,7 @@ algorithm
    * - ``algorithm.loss_agg_func``
      - token 损失的聚合方式（例如 ``token-mean``）。
    * - ``algorithm.bootstrap_type``
-     - 在 episode 边界如何对 Q 值进行自举：``standard`` 仅在截断时自举；``always`` 在
-       截断或终止时都自举。
+     - 在 episode 边界如何自举价值：``standard`` 在启用 ``auto_reset`` 时仅对截断自举；``standard_non_reset`` 在关闭 ``auto_reset`` 时也会对首个截断 chunk 自举；``always`` 在截断或终止时都自举。
    * - ``algorithm.kl_beta``
      - 加入奖励的 KL 惩罚权重。
    * - ``algorithm.entropy_bonus``
@@ -349,7 +348,7 @@ actor
    * - ``actor.model.action_dim``
      - 动作空间维度。
    * - ``actor.model.num_action_chunks``
-     - 环境实际执行的动作块长度。对 OpenPI（``openpi``）而言，这 **不是** 网络 horizon：后者优先用 ``openpi.action_horizon``，否则用 ``openpi.config_name`` 对应官方 OpenPI ``TrainConfig.model.action_horizon``。参见 :doc:`../examples/embodied/pi0`。
+     - 环境实际执行的动作块长度。OpenPI（``openpi``）每次预测 ``actor.model.openpi.action_horizon`` 个动作（未设置时使用 ``actor.model.openpi.config_name`` 定义的长度），环境执行其中前 ``num_action_chunks`` 个。参见 :doc:`../examples/embodied/pi0`。
    * - ``actor.model.use_proprio``
      - 是否向模型输入本体感受状态。
    * - ``actor.model.use_film``

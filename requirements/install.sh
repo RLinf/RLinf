@@ -139,7 +139,7 @@ NO_INSTALL_RLINF_CMD="--no-install-project"
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
 SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
 SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
-SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
+SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "bench2dex" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
 
 #=======================Utility Functions=======================
 
@@ -1188,6 +1188,7 @@ apply_env_default_torch() {
             esac
             ;;
         robolab) env_torch="2.7.1" ;;
+        bench2dex) env_torch="2.7.0" ;;
         simple) env_torch="2.7.0" ;;
         robodojo) env_torch="2.7.0" ;;
     esac
@@ -1202,6 +1203,22 @@ apply_env_default_torch() {
 # resolves the ROCm version these indexes are named after.
 apply_env_torch_source() {
     case "$ENV_NAME:$PLATFORM" in
+        bench2dex:nvidia)
+            # Bench2Dex publishes torch 2.7.0+cu128; `uv sync` needs the index
+            # because it ignores UV_TORCH_BACKEND.
+            local index_base="https://download.pytorch.org/whl"
+            if [ "$USE_MIRRORS" -eq 1 ]; then
+                index_base="https://mirrors.tencent.com/pytorch-wheels/whl"
+            fi
+            PLATFORM_CUDA_TAG="cu128"
+            PLATFORM_TORCH_STR="+cu128"
+            PLATFORM_TORCH_INDEX="${index_base}/cu128"
+            PLATFORM_TORCH_INDEX_FORMAT="simple"
+            PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio")
+            if [ "${UV_TORCH_BACKEND:-auto}" = "auto" ]; then
+                export UV_TORCH_BACKEND="cu128"
+            fi
+            ;;
         supermimic:amd)
             # Radeon wheels carry build-specific local versions, unlike PyTorch's
             # +rocmX.Y tags. Public version pins accept those local suffixes.
@@ -2668,6 +2685,16 @@ install_openvla_oft_model() {
 
 install_openpi_model() {
     case "$ENV_NAME" in
+        bench2dex)
+            create_and_sync_venv
+            install_common_embodied_deps
+            local index_args=()
+            mapfile -t index_args < <(platform_index_args)
+            uv pip install "rlinf-openpi==0.1.1" "${index_args[@]}" \
+                --overrides <(sed -nE 's/^[[:space:]]*"(torch(vision|audio)?==[^"]+)".*/\1/p' "$PYPROJECT_FILE")
+            install_bench2dex_env
+            install_flash_attn
+            ;;
         geniesim)
             create_and_sync_venv
             install_common_embodied_deps
@@ -3631,6 +3658,10 @@ install_env_only() {
         d4rl)
             install_d4rl_env
             ;;
+        bench2dex)
+            install_common_embodied_deps
+            install_bench2dex_env
+            ;;
         mujoco_warp)
             install_common_embodied_deps
             install_mujoco_warp_env
@@ -3731,7 +3762,7 @@ install_dummy_env() {
 materialize_package_files() {
     local dist="$1" ver
     shift
-    ver=$(uv pip show "$dist" 2>/dev/null | sed -n 's/^Version: //p')
+    ver=$(uv pip show "$dist" 2>/dev/null | sed -n 's/^Version: //p' || true)
     [ -n "$ver" ] || return 0
     UV_LINK_MODE=copy uv pip install --force-reinstall --no-deps "$@" "${dist}==${ver}"
 }
@@ -4071,6 +4102,46 @@ install_robolab_env() {
     materialize_package_files isaacsim-kernel
     materialize_package_files omniverse-kit
     uv pip install openpi-client
+}
+
+install_bench2dex_env() {
+    if [[ "$PYTHON_VERSION" != 3.11* || "$PLATFORM" != "nvidia" ]]; then
+        echo "Bench2Dex uses Isaac Sim 5.1.0: select --python 3.11.14 --platform nvidia." >&2
+        exit 1
+    fi
+    local isaaclab_dir bench2dex_dir current caller_checkout=0
+    local revision="fd90dcc625b66c2e535a8b25bcf75bc81c7b080d"
+    # Only an existing BENCH2DEX_PATH is caller-managed; clones made here are pinned.
+    [ -n "${BENCH2DEX_PATH:-}" ] && [ -d "$BENCH2DEX_PATH" ] && caller_checkout=1
+    isaaclab_dir=$(clone_or_reuse_repo BENCH2DEX_ISAACLAB_PATH "$VENV_DIR/isaaclab" https://github.com/isaac-sim/IsaacLab.git -b v2.3.0 --depth 1)
+    bench2dex_dir=$(clone_or_reuse_repo BENCH2DEX_PATH "$VENV_DIR/bench2dex" https://github.com/Bench2Dex/Bench2Dex.git -b main)
+    if [ "$caller_checkout" -eq 0 ]; then
+        git -C "$bench2dex_dir" checkout --detach "$revision" >&2
+    fi
+    current=$(git -C "$bench2dex_dir" rev-parse HEAD 2>/dev/null || true)
+    if [ "$current" != "$revision" ]; then
+        echo "Bench2Dex expects revision $revision at $bench2dex_dir (found ${current:-no git checkout})." >&2
+        return 1
+    fi
+    # Install only the scene runtime; teleoperation and upstream model training
+    # have separate dependency stacks and are not used by this adapter.
+    uv pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
+    # Isaac Sim resolves sibling extensions relative to realpath(__file__).
+    materialize_package_files isaacsim-kernel --extra-index-url https://pypi.nvidia.com
+    uv pip install "flatdict==4.0.1" --no-build-isolation
+    uv pip install -e "$isaaclab_dir/source/isaaclab"
+    uv pip install -r "$SCRIPT_DIR/embodied/envs/bench2dex.txt"
+    export ACCEPT_EULA=Y
+    export OMNI_KIT_ACCEPT_EULA=YES
+    if ! grep -q '^export ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
+        echo "export ACCEPT_EULA=Y" >> "$VENV_DIR/bin/activate"
+    fi
+    if ! grep -q '^export OMNI_KIT_ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
+        echo "export OMNI_KIT_ACCEPT_EULA=YES" >> "$VENV_DIR/bin/activate"
+    fi
+    if ! grep -q '^export BENCH2DEX_PATH=' "$VENV_DIR/bin/activate" 2>/dev/null; then
+        printf '\nexport BENCH2DEX_PATH="${BENCH2DEX_PATH:-%s}"\n' "$bench2dex_dir" >> "$VENV_DIR/bin/activate"
+    fi
 }
 
 install_simple_env() {

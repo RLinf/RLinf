@@ -91,7 +91,7 @@ PPO 的目标函数定义如下：
       entropy_bonus: 0          # 可选：鼓励探索
       clip_ratio_high: 0.2      # PPO 裁剪参数 (epsilon)
       clip_ratio_low: 0.2       # 应与 clip_ratio_high 保持一致
-      clip_ratio_c: 3.0         # 双重裁剪上界
+      clip_ratio_c: 3.0         # 双重裁剪上界（大多数同步模型需配合 use_dual_clip: true 才生效）
       value_clip: 0.2           # 稳定价值函数更新
 
       gamma: 0.99               # GAE 折扣因子
@@ -113,6 +113,25 @@ Rollout 与 Actor 的重要性采样修正
 启用 ``algorithm.recompute_logprobs`` 后，actor 会在训练前重算旧 policy 的 log-probability。设 :math:`q` 为 rollout 的行为 policy，:math:`p` 为 actor 重放的 policy；修正时将 advantage 乘以 :math:`\min(p/q,\;c)`，并用 :math:`p` 作为 PPO 的旧 policy 锚点。概率比按 ``logprob_type`` 配置的粒度计算；value 预测和 GAE 仍使用 rollout 返回的 value。
 
 该模式要求使用同步、非流水线的具身训练，``loss_type`` 为 ``actor`` 或 ``actor_critic``。通过 ``actor/importance_sampling_weight``、``actor/importance_sampling_clip_fraction``、``actor/behav_approx_kl`` 和 ``actor/recomputed_logprob_abs_diff`` 监控 rollout 与 actor 的差异。
+
+Dual-Clip PPO
+^^^^^^^^^^^^^
+
+Dual-Clip PPO 在负 Advantage 样本的概率比超过 ``clip_ratio_c`` 时限制 policy loss 上界。同步具身 PPO 可在 ``algorithm`` 下配置（异步 PPO 的默认行为见 :doc:`Async PPO <async_ppo>`）：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 24 50
+
+   * - 配置项
+     - 默认值
+     - 说明
+   * - ``algorithm.use_dual_clip``
+     - 大多数模型为 ``false``\ （见说明）
+     - 启用或关闭双重裁剪。省略时，大多数同步 PPO 模型默认关闭；``gr00t_n1d6``、``gr00t_n1d7``、``pi0_fast`` 和 ``lingbotvlav2`` 默认启用，``clip_ratio_c`` 为 ``3.0``；开启 ``algorithm.use_dual_clip`` 且 ``clip_ratio_c`` 非空时会记录 ``train/actor/dual_clip_fraction``。
+   * - ``algorithm.clip_ratio_c``
+     - 启用时为 ``3.0``
+     - 大于 ``1`` 的有限上界；设为 ``null`` 可禁用该上界。
 
 3.2. LLM 推理任务
 ~~~~~~~~~~~~~~~~~
