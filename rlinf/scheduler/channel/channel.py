@@ -42,6 +42,10 @@ if TYPE_CHECKING:
 DEFAULT_KEY = "default_queue"
 
 
+class _QueueEmptySentinel:
+    """Wire sentinel returned by ``ChannelWorker.get(nowait=True)`` when empty."""
+
+
 class Channel:
     """A FIFO queue-like channel for inter-worker communication.
 
@@ -600,27 +604,34 @@ class Channel:
 
         if self._current_worker is not None:
             # Inside a worker, use send/recv
+            peer = (self._channel_name, target_rank)
+            prior_exc = AsyncChannelCommWork.get_peer_failure(peer)
+            if prior_exc is not None:
+                if async_op:
+                    return AsyncChannelCommWork.failed(
+                        prior_exc, peer=peer, channel_actor=target_actor
+                    )
+                raise prior_exc
             query_id = uuid.uuid4().int
             get_kwargs = {
                 "dst_addr": self._current_worker.worker_address,
                 "query_id": query_id,
                 "key": key,
             }
-            target_actor.get.remote(**get_kwargs)
+            call_future = target_actor.get.remote(**get_kwargs).future()
             async_comm_work = self._current_worker.recv(
                 self._channel_name, target_rank, async_op=True
             )
+            work = AsyncChannelCommWork(
+                async_comm_work=async_comm_work,
+                query_id=query_id,
+                channel_actor=target_actor,
+                peer=peer,
+                call_future=call_future,
+            )
             if async_op:
-                return AsyncChannelCommWork(
-                    async_comm_work=async_comm_work,
-                    query_id=query_id,
-                    channel_actor=target_actor,
-                    peer=(self._channel_name, target_rank),
-                )
-            else:
-                # query_id, data
-                data, _ = async_comm_work.wait()
-                return data
+                return work
+            return work.wait()
         else:
             # Outside a worker, use ray comm
             get_kwargs = {"key": key}
@@ -689,6 +700,10 @@ class Channel:
         target_actor = self._get_channel_actor(target_rank)
 
         if self._current_worker is not None:
+            peer = (self._channel_name, target_rank)
+            prior_exc = AsyncChannelCommWork.get_peer_failure(peer)
+            if prior_exc is not None:
+                raise prior_exc
             query_id = uuid.uuid4().int
             get_kwargs = {
                 "dst_addr": self._current_worker.worker_address,
@@ -696,9 +711,19 @@ class Channel:
                 "key": key,
                 "nowait": True,
             }
-            target_actor.get.remote(**get_kwargs)
-            data, query_id = self._current_worker.recv(self._channel_name, target_rank)
-            if query_id == asyncio.QueueEmpty:
+            call_future = target_actor.get.remote(**get_kwargs).future()
+            async_comm_work = self._current_worker.recv(
+                self._channel_name, target_rank, async_op=True
+            )
+            work = AsyncChannelCommWork(
+                async_comm_work=async_comm_work,
+                query_id=query_id,
+                channel_actor=target_actor,
+                peer=peer,
+                call_future=call_future,
+            )
+            data = work.wait()
+            if isinstance(data, _QueueEmptySentinel):
                 raise asyncio.QueueEmpty
             return data
         else:
@@ -733,6 +758,14 @@ class Channel:
         target_actor = self._get_channel_actor(target_rank)
 
         if self._current_worker is not None:
+            peer = (self._channel_name, target_rank)
+            prior_exc = AsyncChannelCommWork.get_peer_failure(peer)
+            if prior_exc is not None:
+                if async_op:
+                    return AsyncChannelCommWork.failed(
+                        prior_exc, peer=peer, channel_actor=target_actor
+                    )
+                raise prior_exc
             query_id = uuid.uuid4().int
             get_kwargs = {
                 "dst_addr": self._current_worker.worker_address,
@@ -740,21 +773,20 @@ class Channel:
                 "target_weight": target_weight,
                 "key": key,
             }
-            target_actor.get_batch.remote(**get_kwargs)
+            call_future = target_actor.get_batch.remote(**get_kwargs).future()
             async_comm_work = self._current_worker.recv(
                 self._channel_name, target_rank, async_op=True
             )
+            work = AsyncChannelCommWork(
+                async_comm_work=async_comm_work,
+                query_id=query_id,
+                channel_actor=target_actor,
+                peer=peer,
+                call_future=call_future,
+            )
             if async_op:
-                return AsyncChannelCommWork(
-                    async_comm_work=async_comm_work,
-                    query_id=query_id,
-                    channel_actor=target_actor,
-                    peer=(self._channel_name, target_rank),
-                )
-            else:
-                # query_id, data
-                data, _ = async_comm_work.wait()
-                return data
+                return work
+            return work.wait()
         else:
             get_kwargs = {"target_weight": target_weight, "key": key}
             async_channel_work = AsyncRayWork(

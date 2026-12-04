@@ -35,7 +35,7 @@
      - ``actor.*``
      - 使用 FSDP 或 Megatron 更新策略与价值权重，将新权重同步回 Rollout 并保存 checkpoint。
 
-深入执行层细节见 :doc:`execution_flow`、:doc:`worker` 与 :doc:`channel`。
+深入执行层细节见 :doc:`execution_flow`、:doc:`worker` 与 :doc:`channel`。多轮 Agent 任务的数据面与训练架构见 :doc:`session_server_architecture`。
 
 组件部署模式
 ------------
