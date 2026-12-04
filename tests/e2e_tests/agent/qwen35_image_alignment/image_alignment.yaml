@@ -18,7 +18,7 @@ runner:
     log_path: ${runner.output_dir}/${runner.experiment_name}
     project_name: rlinf
     experiment_name: ${runner.experiment_name}
-    logger_backends: ["tensorboard"]
+    logger_backends: null
   max_epochs: 1
   max_steps: -1
   val_check_interval: 25
@@ -28,7 +28,7 @@ runner:
   max_tokens_per_mbs: 1024
   resume_dir: null
   experiment_name: qwen35-image-alignment-check
-  output_dir: ./logs
+  output_dir: ../results
 
 algorithm:
   group_size: 1
@@ -78,7 +78,7 @@ rollout:
   group_name: "RolloutGroup"
   gpu_memory_utilization: 0.45
   model:
-    model_path: null
+    model_path: /workspace/dataset/Qwen3-VL-2B-Instruct
     model_type: null
     precision: ${actor.model.precision}
   enforce_eager: true
@@ -117,13 +117,12 @@ actor:
   offload_weight: false
   offload_optimizer: false
   offload_grad: false
-  model:
+  model: &learner_model
     model_type: null
     precision: bf16
     seq_length: ${runner.seq_length}
     encoder_seq_length: ${runner.seq_length}
     megatron_checkpoint: null
-    load_mtp: false
     activation: swiglu
     normalization: rmsnorm
     add_bias_linear: false
@@ -149,7 +148,7 @@ actor:
     # Vision encoder and projector stay frozen during this language-model update check.
     freeze_vision_model: true
     freeze_vision_projection: true
-  optim:
+  optim: &learner_optim
     optimizer: adam
     lr: 1.0e-6
     adam_beta1: 0.9
@@ -167,7 +166,7 @@ actor:
     fp16: false
     optimizer_cpu_offload: true
     optimizer_offload_fraction: 1.0
-  lr_sched:
+  lr_sched: &learner_lr_sched
     lr_warmup_fraction: null
     lr_warmup_init: 1.0e-6
     lr_warmup_iters: 0
@@ -175,12 +174,12 @@ actor:
     min_lr: 0.0
     lr_decay_style: constant
     lr_decay_iters: 10
-  tokenizer:
+  tokenizer: &learner_tokenizer
     tokenizer_model: ${rollout.model.model_path}
     use_fast: false
     trust_remote_code: true
     padding_side: "right"
-  megatron:
+  megatron: &learner_megatron
     ddp_bucket_size: null
     distributed_backend: nccl
     distributed_timeout_minutes: 30
@@ -205,78 +204,8 @@ critic:
   offload_weight: false
   offload_optimizer: false
   offload_grad: false
-  model:
-    model_type: null
-    precision: bf16
-    seq_length: ${runner.seq_length}
-    encoder_seq_length: ${runner.seq_length}
-    megatron_checkpoint: null
-    activation: swiglu
-    normalization: rmsnorm
-    add_bias_linear: false
-    position_embedding_type: rope
-    tensor_model_parallel_size: 2
-    pipeline_model_parallel_size: 1
-    context_parallel_size: 1
-    sequence_parallel: true
-    attention_backend: flash
-    recompute_method: null
-    recompute_granularity: null
-    recompute_num_layers: null
-    apply_rope_fusion: false
-    bias_dropout_fusion: false
-    persist_layer_norm: false
-    bias_activation_fusion: false
-    attention_softmax_in_fp32: true
-    batch_p2p_comm: false
-    variable_seq_lengths: true
-    gradient_accumulation_fusion: false
-    moe_token_dispatcher_type: alltoall
-    use_cpu_initialization: false
-    # Vision encoder and projector stay frozen during this value-head update check.
-    freeze_vision_model: true
-    freeze_vision_projection: true
-  optim:
-    optimizer: adam
-    lr: 1.0e-6
-    adam_beta1: 0.9
-    adam_beta2: 0.95
-    adam_eps: 1.0e-5
-    min_lr: 0.0
-    weight_decay: 0.01
-    clip_grad: 0.8
-    use_distributed_optimizer: true
-    overlap_grad_reduce: false
-    overlap_param_gather: false
-    optimizer_enable_pin: false
-    overlap_param_gather_with_optimizer_step: false
-    bf16: true
-    fp16: false
-    optimizer_cpu_offload: true
-    optimizer_offload_fraction: 1.0
-  lr_sched:
-    lr_warmup_fraction: null
-    lr_warmup_init: 1.0e-6
-    lr_warmup_iters: 0
-    max_lr: 1.0e-6
-    min_lr: 0.0
-    lr_decay_style: constant
-    lr_decay_iters: 10
-  tokenizer:
-    tokenizer_model: ${rollout.model.model_path}
-    use_fast: false
-    trust_remote_code: true
-    padding_side: "right"
-  megatron:
-    ddp_bucket_size: null
-    distributed_backend: nccl
-    distributed_timeout_minutes: 30
-    ckpt_format: torch
-    use_dist_ckpt: false
-    tp_comm_bootstrap_backend: nccl
-    tp_comm_overlap_cfg: null
-    mbridge: true
-    use_hf_ckpt: true
-    use_profiler: false
-    ckpt_convertor:
-      hf_model_path: ${rollout.model.model_path}
+  model: *learner_model
+  optim: *learner_optim
+  lr_sched: *learner_lr_sched
+  tokenizer: *learner_tokenizer
+  megatron: *learner_megatron
