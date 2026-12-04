@@ -2669,10 +2669,18 @@ install_openvla_oft_model() {
 install_openpi_model() {
     case "$ENV_NAME" in
         arx5)
+            if [ "$USER_SET_PYTHON" -eq 0 ]; then
+                # The distributed ARX5 SDK contains CPython 3.12 extensions.
+                PYTHON_VERSION="3.12"
+            fi
             create_and_sync_venv
             install_common_embodied_deps
             install_arx5_env
-            uv pip install -r "$SCRIPT_DIR/embodied/models/arx5_openpi.txt"
+            # Resolve OpenPI against the ARX5 SDK NumPy 1.x bound and match
+            # transformers metadata to rlinf-transformer-openpi.
+            uv pip install "rlinf-openpi==0.1.1" "transformers==4.53.2" \
+                -r "$SCRIPT_DIR/embodied/envs/arx5.txt"
+            use_opencv_gui_wheel
             ;;
         geniesim)
             create_and_sync_venv
@@ -3612,6 +3620,9 @@ install_franka_ros_realworld_env() {
 install_env_only() {
     if [ "$ENV_NAME" = "d4rl" ] || [ "$ENV_NAME" = "simple" ]; then
         PYTHON_VERSION="3.10"
+    elif [ "$ENV_NAME" = "arx5" ] && [ "$USER_SET_PYTHON" -eq 0 ]; then
+        # The distributed ARX5 SDK contains CPython 3.12 extensions.
+        PYTHON_VERSION="3.12"
     fi
     create_and_sync_venv
     SKIP_ROS=${SKIP_ROS:-0}
@@ -4280,6 +4291,7 @@ install_arx5_env() {
     install_lerobot -r "$requirements"
     # Resolve Diffusers/Hub against the Transformers pin from the embodied extra.
     uv pip install "diffusers>=0.27.2,<0.40" "huggingface-hub>=0.34.0,<1.0"
+    use_opencv_gui_wheel
 }
 
 install_piper_env() {
@@ -4979,12 +4991,6 @@ install_docs() {
 
 main() {
     parse_args "$@"
-    if [ "$TARGET" = "embodied" ] && [ "$ENV_NAME" = "arx5" ]; then
-        if [ "$USER_SET_PYTHON" -eq 0 ]; then
-            # The distributed ARX5 SDK contains CPython 3.12 extensions.
-            PYTHON_VERSION="3.12"
-        fi
-    fi
     if [ "$INSTALL_PADDLE_GPU" -eq 1 ] \
         && { [ "$TARGET" != "embodied" ] || [ "$MODEL" != "diffusion" ]; }; then
         echo "--paddle-gpu is only supported with 'embodied --model diffusion'." >&2
@@ -5118,10 +5124,6 @@ main() {
     # Env/model installs may have changed the protobuf runtime or gencode.
     echo "[install.sh] Ensuring ${RAY_COMPAT_DEPS[*]} for Ray dashboard/agent"
     uv pip install "${RAY_COMPAT_DEPS[@]}"
-    if [ "$ENV_NAME" = "arx5" ]; then
-        uv pip check
-        use_opencv_gui_wheel
-    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
