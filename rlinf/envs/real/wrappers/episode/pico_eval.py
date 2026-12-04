@@ -35,6 +35,19 @@ class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
         max_stale_s: Optional[float] = None,
     ) -> None:
         super().__init__(env)
+        self.set_eval_budget_steps(budget_steps)
+        self._reader_kwargs: dict[str, Any] = {
+            "calibration": {"enabled": False},
+        }
+        if zmq_addr is not None:
+            self._reader_kwargs["zmq_addr"] = zmq_addr
+        if max_stale_s is not None:
+            self._reader_kwargs["max_stale_s"] = max_stale_s
+        self._owned_reader: Any = None
+        self._closed = False
+
+    def set_eval_budget_steps(self, budget_steps: int) -> None:
+        """Update the shared evaluation step budget and reset counters."""
         if (
             not isinstance(budget_steps, int)
             or isinstance(budget_steps, bool)
@@ -44,18 +57,9 @@ class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
                 f"budget_steps must be a positive integer, got {budget_steps!r}."
             )
         self.budget_steps = budget_steps
-        self._reader_kwargs: dict[str, Any] = {
-            "calibration": {"enabled": False},
-        }
-        if zmq_addr is not None:
-            self._reader_kwargs["zmq_addr"] = zmq_addr
-        if max_stale_s is not None:
-            self._reader_kwargs["max_stale_s"] = max_stale_s
         self._steps = 0
         self._successes = 0
         self._scored = 0
-        self._owned_reader: Any = None
-        self._closed = False
 
     @classmethod
     def from_cfg(cls, env: gym.Env, cfg: Mapping[str, Any]) -> PicoEvalControlWrapper:
@@ -109,10 +113,6 @@ class PicoEvalControlWrapper(PicoEpisodeControlWrapper):
     def reset(
         self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None
     ) -> tuple[Any, dict[str, Any]]:
-        options = dict(options or {})
-        if "eval_budget_steps" in options:
-            self.budget_steps = options.pop("eval_budget_steps")
-            self._steps = self._successes = self._scored = 0
         if self._steps >= self.budget_steps:
             self._recording = False
             self._running = False

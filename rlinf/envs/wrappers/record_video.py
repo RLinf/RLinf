@@ -62,7 +62,13 @@ class RecordVideo(gym.Wrapper):
             ``video_cfg.fps``, environment config/metadata, then fallback ``30``.
     """
 
-    def __init__(self, env: gym.Env, video_cfg, fps: Optional[int] = None):
+    def __init__(
+        self,
+        env: gym.Env,
+        video_cfg,
+        fps: Optional[int] = None,
+        video_sub_dir: Optional[str] = None,
+    ):
         """Initialize the wrapper and set FPS/config."""
         if isinstance(env, gym.Env):
             super().__init__(env)
@@ -73,6 +79,9 @@ class RecordVideo(gym.Wrapper):
             raise AttributeError("Environment must have 'seed' attribute")
 
         self.video_cfg = video_cfg
+        self._seed = env.seed
+        self._default_video_sub_dir = video_sub_dir
+        self._closed = False
         self.render_images: list[np.ndarray] = []
         self.video_cnt = 0
         self._num_envs = getattr(env, "num_envs", 1)
@@ -449,11 +458,14 @@ class RecordVideo(gym.Wrapper):
         if not self.render_images:
             return
 
-        output_dir = os.path.join(
-            self.video_cfg.video_base_dir, f"seed_{self.env.seed}"
+        if not self._closed:
+            self._seed = self.env.seed
+        sub_dir = (
+            self._default_video_sub_dir if video_sub_dir is None else video_sub_dir
         )
-        if video_sub_dir is not None:
-            output_dir = os.path.join(output_dir, f"{video_sub_dir}")
+        output_dir = os.path.join(self.video_cfg.video_base_dir, f"seed_{self._seed}")
+        if sub_dir is not None:
+            output_dir = os.path.join(output_dir, f"{sub_dir}")
 
         os.makedirs(output_dir, exist_ok=True)
         mp4_path = os.path.join(output_dir, f"{self.video_cnt}.mp4")
@@ -490,12 +502,16 @@ class RecordVideo(gym.Wrapper):
         self._save_futures = [f for f in self._save_futures if not f.done()]
 
     def close(self):
-        """Wait for pending video writes before closing."""
+        """Close the wrapped environment, flush pending frames, and shut down the encoder."""
+        if self._closed:
+            return None
+        self._seed = self.env.seed
+        self._closed = True
         try:
             return super().close()
         finally:
             try:
-                self.flush_video()
+                self.flush_video(self._default_video_sub_dir)
             finally:
                 self._executor.shutdown(wait=True)
                 self._save_futures = []

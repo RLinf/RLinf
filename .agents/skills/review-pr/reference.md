@@ -22,13 +22,12 @@ A mismatch with RLinf conventions, bloated workaround, or dead boilerplate is a 
 - [ ] **Patterns**: follows [patterns.md § Design](../code/patterns.md#design) (no component branches in shared code, contained component files, single-owner abstractions, fix at owning layer, direct common path, preserved behavior).
 - [ ] **Test-driven guards**: no product code weakened for incomplete test mocks/stubs (replacing `obj.attr` with `getattr`/`hasattr` or adding fallback branches); fix the test instead.
 - [ ] **Extension points & interfaces**: plugs into existing registries/enums (`register_*`, `SupportedModel`, `SupportedEnvType`, `validate_cfg`) and sibling contracts (`Worker`, `BasePolicy`).
-- [ ] **Install style & layout**: `requirements/install.sh` keeps `main()` and shared helpers component-agnostic (no `$ENV_NAME`/`$MODEL` branches or component steps outside dispatchers and `apply_*_default_torch`) and keeps `install_<env>_env()` model-agnostic; `requirements/embodied/{models,envs}/` hold one file per model or env with no cross-product `<env>_<model>.txt` files or chained `-r` includes; new models/envs wire cleanly into `SUPPORTED_*`, `main()`, and `install_<model>_model()`/`install_env_only()` ([install § Conventions](../install/SKILL.md#conventions)).
 - [ ] **Dead code & scope creep**: every new function, field, and config key has a consumer; no unrelated reformatting, renames, or extra install/Docker/CI edits.
 - [ ] **YAML & hacks**: static YAML copied from a current sibling, overriding only non-default keys; user fields stay read-only; no hardcoded paths/GPUs, sleep sync, or monkey-patches.
 
 ## reuse
 
-- [ ] **Duplication**: reuses existing `main` helpers (`rlinf/utils/`, `rlinf/models/embodiment/`, `rlinf/envs/`, `rlinf/data/`, `requirements/install.sh` helpers such as `create_and_sync_venv`, `install_common_embodied_deps`, `clone_or_reuse_repo`, `install_flash_attn`, `install_apex`, `install_lerobot`, `use_opencv_gui_wheel`, `detect_cuda_major_minor`, `detect_rocm_version`, and `GITHUB_PREFIX`, plus shared doc setup pages/partials like `video_models.rst`, `_setup_common.rst`, `_model_path.rst`).
+- [ ] **Duplication**: reuses existing `main` helpers (`rlinf/utils/`, `rlinf/models/embodiment/`, `rlinf/envs/`, `rlinf/data/`, `requirements/install.sh` helpers, and shared doc setup pages/partials like `video_models.rst`, `_setup_common.rst`, `_model_path.rst`).
 - [ ] **Citation**: cite the existing helper as `main:<path>:<line>` when flagging reuse; name the closest comparison when nothing applies.
 
 ## tests, docs, and docs-style

@@ -147,10 +147,20 @@ class RealWorldEnv(gym.Env):
 
     @property
     def supports_cooperative_stop(self) -> bool:
-        return all(
+        return bool(self.env.envs) and all(
             callable(getattr(env.unwrapped, "request_stop", None))
             for env in self.env.envs
         )
+
+    def set_eval_budget_steps(self, budget_steps: int) -> None:
+        """Forward the evaluation step budget to any wrapped env that tracks one."""
+        for env in self.env.envs:
+            try:
+                setter = env.get_wrapper_attr("set_eval_budget_steps")
+            except AttributeError:
+                continue
+            if callable(setter):
+                setter(budget_steps)
 
     def request_stop(self) -> None:
         """Request cooperative interruption before closing robot resources."""

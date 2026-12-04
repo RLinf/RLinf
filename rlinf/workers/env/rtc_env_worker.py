@@ -55,9 +55,6 @@ class RTCEnvWorker(EnvWorker):
         self.eval_chunk_pause_seconds = float(rtc_cfg.get("chunk_pause_seconds", 0.0))
         self._assert_rtc_eval_supported()
 
-    def supports_cooperative_stop(self) -> bool:
-        return False
-
     def _assert_rtc_eval_supported(self):
         rtc_cfg = self.cfg.runner.get("rtc", {})
         if not rtc_cfg.get("enabled", False):

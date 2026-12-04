@@ -456,9 +456,12 @@ class DataCollector(Worker):
         if self._resources_closed:
             return
         self._resources_closed = True
-        self.log_info(
-            "Collection stopped; parking the robot and flushing completed episodes."
-        )
+        if self._stop_requested.is_set():
+            self.log_info(
+                "Collection interrupted; closing robot environment and flushing completed episodes."
+            )
+        else:
+            self.log_info("Closing robot environment and flushing completed episodes.")
         try:
             self.env.close()
         finally:

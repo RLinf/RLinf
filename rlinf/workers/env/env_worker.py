@@ -14,6 +14,7 @@
 
 import asyncio
 import copy
+import inspect
 import time
 from collections import defaultdict
 from typing import Any, Literal
@@ -79,6 +80,7 @@ class EnvWorker(Worker):
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
         self.should_stop = False
+        self._eval_envs_closed = False
         self._eval_future = None
 
         self.env_list = []
@@ -384,7 +386,7 @@ class EnvWorker(Worker):
             if insert_delay and self.cfg.env.get("delay_sampler", None):
                 env = InsertDelay(env, self.cfg.env.delay_sampler)
             if env_cfg.video_cfg.save_video:
-                env = RecordVideo(env, env_cfg.video_cfg)
+                env = RecordVideo(env, env_cfg.video_cfg, video_sub_dir=assignment.name)
             if env_cfg.get("data_collection", None) and getattr(
                 env_cfg.data_collection, "enabled", False
             ):
@@ -1373,20 +1375,28 @@ class EnvWorker(Worker):
         return env_metrics
 
     def supports_cooperative_stop(self) -> bool:
-        return bool(self.eval_env_list) and all(
-            get_env_attr(env, "supports_cooperative_stop", False)
-            for env in self.eval_env_list
+        return (
+            inspect.iscoroutinefunction(self.evaluate)
+            and bool(self.eval_env_list)
+            and all(
+                get_env_attr(env, "supports_cooperative_stop", False)
+                for env in self.eval_env_list
+            )
         )
 
     @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, rollout_channel: Channel):
-        self.should_stop = False
+        if self._eval_envs_closed or self.should_stop:
+            return {}
         if not self.supports_cooperative_stop():
             return self._evaluate(input_channel, rollout_channel)
         self._eval_future = asyncio.get_running_loop().run_in_executor(
             None, self._evaluate_stoppable, input_channel, rollout_channel
         )
-        return await asyncio.shield(self._eval_future)
+        try:
+            return await asyncio.shield(self._eval_future)
+        finally:
+            self._eval_future = None
 
     def _evaluate_stoppable(self, input_channel: Channel, rollout_channel: Channel):
         try:
@@ -1401,6 +1411,18 @@ class EnvWorker(Worker):
     ):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
+        eval_budget_steps = (
+            self.eval_rollout_epoch
+            * self.n_eval_chunk_steps
+            * self.model_cfg.num_action_chunks
+        )
+        if self.eval_rollout_epoch > 0:
+            for stage_id in range(self.stage_num):
+                set_budget = get_env_attr(
+                    self.eval_env_list[stage_id], "set_eval_budget_steps"
+                )
+                if callable(set_budget):
+                    set_budget(eval_budget_steps)
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
             if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
                 for stage_id in range(self.stage_num):
@@ -1408,16 +1430,7 @@ class EnvWorker(Worker):
                     self.eval_prev_done[stage_id] = torch.zeros(
                         self.eval_num_envs_per_stage, dtype=torch.bool
                     )
-                    reset_kwargs = {}
-                    if cooperative and eval_rollout_epoch == 0:
-                        reset_kwargs["options"] = {
-                            "eval_budget_steps": self.eval_rollout_epoch
-                            * self.n_eval_chunk_steps
-                            * self.model_cfg.num_action_chunks
-                        }
-                    extracted_obs, infos = self.eval_env_list[stage_id].reset(
-                        **reset_kwargs
-                    )
+                    extracted_obs, infos = self.eval_env_list[stage_id].reset()
                     env_output = EnvOutput(
                         obs=extracted_obs,
                         final_obs=(
@@ -1543,6 +1556,8 @@ class EnvWorker(Worker):
 
     async def close_eval_envs(self) -> None:
         self.should_stop = True
+        if self._eval_envs_closed:
+            return
         self.log_info("Closing evaluation environments.")
         for env in self.eval_env_list:
             request_stop = get_env_attr(env, "request_stop")
@@ -1552,6 +1567,7 @@ class EnvWorker(Worker):
             if self._eval_future is not None:
                 await asyncio.wait([self._eval_future])
         finally:
+            self._eval_envs_closed = True
             for env in self.eval_env_list:
                 close = getattr(env, "close", None)
                 if close is not None:
