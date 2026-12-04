@@ -37,7 +37,6 @@ DEFAULT_NO_TEST_MODULES = [
     "rlinf/hybrid_engines/sglang/common/embodied_scheduler.py",
     "rlinf/workers/sft/fsdp_cfg_worker.py",
     "rlinf/workers/sft/fsdp_value_sft_worker.py",
-    "rlinf/utils/ckpt_convertor/convert_openpi_jax_to_python.py",
 ]
 
 

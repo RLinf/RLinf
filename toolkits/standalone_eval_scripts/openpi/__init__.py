@@ -12,20 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import logging
 import os
 import pathlib
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-import openpi.policies.policy as _policy
-import openpi.shared.download as download
-import openpi.transforms as transforms
-import safetensors
-from openpi.models_pytorch import pi0_pytorch
-from openpi.training import checkpoints as _checkpoints
-from openpi.training import config as _config
+import numpy as np
+import torch
 
-from rlinf.models.embodiment.openpi.dataconfig import _CONFIGS_DICT
+from rlinf.models.embodiment.openpi.checkpoint import (
+    load_base_safetensors,
+    load_full_weights,
+    resolve_full_weights,
+    resolve_model_safetensors,
+)
+from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+from rlinf.models.embodiment.openpi.dataconfig.base import (
+    TrainConfig,
+    load_norm_stats,
+)
+from rlinf.models.embodiment.openpi.modules import model as _model
+from rlinf.models.embodiment.openpi.pi0 import Pi0
+from rlinf.models.embodiment.openpi.transforms import core as _transforms
+from rlinf.models.embodiment.openpi.transforms import download
+from rlinf.models.embodiment.openpi.transforms import normalize as _normalize
 
 
 def setup_logger(exp_name, log_dir):
@@ -41,66 +54,98 @@ def setup_logger(exp_name, log_dir):
     return logger
 
 
-def load_pytorch(train_config, weight_path: str):
-    model = pi0_pytorch.PI0Pytorch(config=train_config.model)
-    safetensors.torch.load_model(model, weight_path, strict=False)
+def _copy_containers(value: Any) -> Any:
+    """Recursively copy nested mappings so transforms cannot mutate caller dicts."""
+    if isinstance(value, Mapping):
+        return {k: _copy_containers(v) for k, v in value.items()}
+    return value
+
+
+def _to_batched_tensor(value: Any, device: str) -> Any:
+    if isinstance(value, dict):
+        return {k: _to_batched_tensor(v, device) for k, v in value.items()}
+    if isinstance(value, torch.Tensor):
+        return value.unsqueeze(0).to(device=device)
+    if isinstance(value, np.ndarray):
+        return (
+            torch.as_tensor(np.ascontiguousarray(value)).unsqueeze(0).to(device=device)
+        )
+    if isinstance(value, (bool, np.bool_)):
+        return torch.tensor([bool(value)], dtype=torch.bool, device=device)
+    return value
+
+
+class StandaloneOpenPIPolicy:
+    """Lightweight inference wrapper around RLinf's built-in ``Pi0`` model."""
+
+    def __init__(
+        self,
+        model: Pi0,
+        *,
+        transforms: Sequence[_transforms.DataTransformFn] = (),
+        output_transforms: Sequence[_transforms.DataTransformFn] = (),
+        sample_kwargs: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        pytorch_device: str = "cpu",
+    ) -> None:
+        self._model = model
+        self._input_transform = _transforms.compose(transforms)
+        self._output_transform = _transforms.compose(output_transforms)
+        self._sample_kwargs = dict(sample_kwargs or {})
+        self._metadata = dict(metadata or {})
+        self._device = pytorch_device
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return self._metadata
+
+    def reset(self) -> None:
+        """Reset episode state (no-op for stateless Pi0/Pi0.5 policies)."""
+
+    def infer(self, obs: dict[str, Any]) -> dict[str, Any]:
+        inputs = self._input_transform(_copy_containers(obs))
+        batched = _to_batched_tensor(inputs, self._device)
+        observation = _model.Observation.from_dict(batched)
+        with torch.inference_mode():
+            actions = self._model.sample_actions(observation, **self._sample_kwargs)
+        outputs = {
+            "state": np.asarray(inputs["state"]),
+            "actions": actions[0].to(dtype=torch.float32).cpu().numpy(),
+        }
+        return self._output_transform(outputs)
+
+
+def load_pytorch(train_config: TrainConfig, checkpoint_dir: pathlib.Path | str) -> Pi0:
+    model = Pi0(config=train_config.model)
+    full_weights_path = resolve_full_weights(checkpoint_dir)
+    safetensors_path = resolve_model_safetensors(checkpoint_dir)
+    if full_weights_path is not None:
+        load_full_weights(model, full_weights_path, expect_rlt=False)
+    elif safetensors_path is not None:
+        load_base_safetensors(model, safetensors_path)
+    else:
+        raise FileNotFoundError(
+            f"No PyTorch OpenPI checkpoint (model.safetensors or full_weights.pt) "
+            f"found under {checkpoint_dir}."
+        )
     return model
 
 
 def create_trained_policy(
-    train_config: _config.TrainConfig,
+    train_config: TrainConfig,
     checkpoint_dir: pathlib.Path | str,
     *,
-    repack_transforms: transforms.Group | None = None,
+    repack_transforms: _transforms.Group | None = None,
     sample_kwargs: dict[str, Any] | None = None,
     default_prompt: str | None = None,
-    norm_stats: dict[str, transforms.NormStats] | None = None,
+    norm_stats: dict[str, _normalize.NormStats] | None = None,
     pytorch_device: str | None = None,
-) -> _policy.Policy:
-    """Create a policy from a trained checkpoint.
+) -> StandaloneOpenPIPolicy:
+    """Create a standalone policy from a trained PyTorch OpenPI checkpoint."""
+    repack_transforms = repack_transforms or _transforms.Group()
+    checkpoint_path = download.maybe_download(str(checkpoint_dir))
 
-    Args:
-        train_config: The training config to use to create the model.
-        checkpoint_dir: The directory to load the model from.
-        repack_transforms: Optional transforms that will be applied before any other transforms.
-        sample_kwargs: The kwargs to pass to the `sample_actions` method. If not provided, the default
-            kwargs will be used.
-        default_prompt: The default prompt to use for the policy. Will inject the prompt into the input
-            data if it doesn't already exist.
-        norm_stats: The norm stats to use for the policy. If not provided, the norm stats will be loaded
-            from the checkpoint directory.
-        pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
-                      If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
-
-    Note:
-        The function automatically detects whether the model is PyTorch-based by checking for the
-        presence of "model.safensors" in the checkpoint directory.
-    """
-    repack_transforms = repack_transforms or transforms.Group()
-    checkpoint_dir = download.maybe_download(str(checkpoint_dir))
-
-    # Check if this is a PyTorch model by looking for model.safetensors
-    weight_path = os.path.join(checkpoint_dir, "model.safetensors")
-    is_pytorch = os.path.exists(weight_path)
-
-    logging.info("Loading model...")
-    if is_pytorch:
-        model = load_pytorch(train_config, weight_path)
-        model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
-    else:
-        assert False, "Only PyTorch models are supported for now"
-    data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
-    if norm_stats is None:
-        # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
-        # that the policy is using the same normalization stats as the original training process.
-        if data_config.asset_id is None:
-            raise ValueError("Asset id is required to load norm stats.")
-        norm_stats = _checkpoints.load_norm_stats(checkpoint_dir, data_config.asset_id)
-
-    # Determine the device to use for PyTorch models
-    if is_pytorch and pytorch_device is None:
-        import torch
-
+    if pytorch_device is None:
         if torch.cuda.is_available():
             pytorch_device = "cuda"
         elif hasattr(torch, "npu") and torch.npu.is_available():
@@ -108,20 +153,38 @@ def create_trained_policy(
         else:
             pytorch_device = "cpu"
 
-    return _policy.Policy(
+    logging.info("Loading model...")
+    model = load_pytorch(train_config, checkpoint_path)
+    model.to_bfloat16_for_selected_params("bfloat16")
+    model.to(device=pytorch_device)
+    model.eval()
+
+    data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
+    if norm_stats is None:
+        stats_root = (
+            checkpoint_path.parent if checkpoint_path.is_file() else checkpoint_path
+        )
+        if (stats_root / "norm_stats.json").is_file():
+            norm_stats = _normalize.load(stats_root)
+        else:
+            if data_config.asset_id is None:
+                raise ValueError("Asset id is required to load norm stats.")
+            norm_stats = load_norm_stats(stats_root, data_config.asset_id)
+
+    return StandaloneOpenPIPolicy(
         model,
         transforms=[
             *repack_transforms.inputs,
-            transforms.InjectDefaultPrompt(default_prompt),
+            _transforms.InjectDefaultPrompt(default_prompt),
             *data_config.data_transforms.inputs,
-            transforms.Normalize(
+            _transforms.Normalize(
                 norm_stats, use_quantiles=data_config.use_quantile_norm
             ),
             *data_config.model_transforms.inputs,
         ],
         output_transforms=[
             *data_config.model_transforms.outputs,
-            transforms.Unnormalize(
+            _transforms.Unnormalize(
                 norm_stats, use_quantiles=data_config.use_quantile_norm
             ),
             *data_config.data_transforms.outputs,
@@ -129,14 +192,12 @@ def create_trained_policy(
         ],
         sample_kwargs=sample_kwargs,
         metadata=train_config.policy_metadata,
-        is_pytorch=is_pytorch,
-        pytorch_device=pytorch_device if is_pytorch else None,
+        pytorch_device=pytorch_device,
     )
 
 
-# setup the policy
-def setup_policy(args):
-    config = _CONFIGS_DICT[args.config_name]
+def setup_policy(args) -> StandaloneOpenPIPolicy:
+    config = get_openpi_config(args.config_name)
     policy = create_trained_policy(
         config,
         args.pretrained_path,

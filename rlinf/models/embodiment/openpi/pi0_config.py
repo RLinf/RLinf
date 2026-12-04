@@ -56,6 +56,10 @@ class Pi0Config:
                 "batch_invariant_ops=True cannot be combined with pytorch_numerics=True."
             )
 
+    @property
+    def model_type(self) -> model.ModelType:
+        return model.ModelType.PI05 if self.pi05 else model.ModelType.PI0
+
     def fake_obs(self, batch_size: int = 1) -> model.Observation:
         image = torch.ones(batch_size, *model.IMAGE_RESOLUTION, 3)
         image_mask = torch.ones(batch_size, dtype=torch.bool)

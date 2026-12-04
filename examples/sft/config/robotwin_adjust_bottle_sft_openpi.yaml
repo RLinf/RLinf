@@ -31,8 +31,8 @@ runner:
 
 data:
   train_data_paths: "/path/to/robotwin-data"
-  # Passed to openpi.training.data_loader; all dataset semantics (including
-  # action timestamps) stay in the official OpenPI configuration.
+  # Passed to RLinf's OpenPI PyTorch data loader; all dataset semantics (including
+  # action timestamps) stay in the OpenPI TrainConfig.
   num_workers: 4
 
 actor:
