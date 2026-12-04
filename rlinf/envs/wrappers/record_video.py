@@ -79,8 +79,7 @@ class RecordVideo(gym.Wrapper):
             raise AttributeError("Environment must have 'seed' attribute")
 
         self.video_cfg = video_cfg
-        self._seed = env.seed
-        self._default_video_sub_dir = video_sub_dir
+        self._video_sub_dir = video_sub_dir
         self._closed = False
         self.render_images: list[np.ndarray] = []
         self.video_cnt = 0
@@ -458,12 +457,10 @@ class RecordVideo(gym.Wrapper):
         if not self.render_images:
             return
 
-        if not self._closed:
-            self._seed = self.env.seed
-        sub_dir = (
-            self._default_video_sub_dir if video_sub_dir is None else video_sub_dir
+        sub_dir = self._video_sub_dir if video_sub_dir is None else video_sub_dir
+        output_dir = os.path.join(
+            self.video_cfg.video_base_dir, f"seed_{self.env.seed}"
         )
-        output_dir = os.path.join(self.video_cfg.video_base_dir, f"seed_{self._seed}")
         if sub_dir is not None:
             output_dir = os.path.join(output_dir, f"{sub_dir}")
 
@@ -502,19 +499,18 @@ class RecordVideo(gym.Wrapper):
         self._save_futures = [f for f in self._save_futures if not f.done()]
 
     def close(self):
-        """Close the wrapped environment, flush pending frames, and shut down the encoder."""
+        """Flush buffered frames and close the wrapped environment."""
         if self._closed:
             return None
-        self._seed = self.env.seed
         self._closed = True
         try:
-            return super().close()
+            self.flush_video()
         finally:
             try:
-                self.flush_video(self._default_video_sub_dir)
-            finally:
                 self._executor.shutdown(wait=True)
                 self._save_futures = []
+            finally:
+                super().close()
 
     def update_reset_state_ids(self):
         if hasattr(self.env, "update_reset_state_ids"):

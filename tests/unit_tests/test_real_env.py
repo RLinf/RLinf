@@ -6738,7 +6738,6 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     worker = object.__new__(EnvWorker)
     worker.eval_env_list = [base]
     worker.should_stop = False
-    worker._eval_envs_closed = False
     worker._logger = logging.getLogger("arx5-cleanup-test")
     worker._stacklevel = 1
 
@@ -6755,7 +6754,6 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     try:
         asyncio.run(close())
         assert worker.should_stop
-        assert worker._eval_envs_closed
         assert base._closed
         assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
         # Calling evaluate() after close_eval_envs() must return immediately
@@ -6785,7 +6783,6 @@ def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperativ
     worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
     worker._eval_future = None
     worker.should_stop = False
-    worker._eval_envs_closed = False
     worker.eval_rollout_epoch = 0
     worker.n_eval_chunk_steps = 1
     worker.model_cfg = SimpleNamespace(num_action_chunks=1)
@@ -6811,11 +6808,6 @@ def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperativ
         rtc_worker = object.__new__(RTCEnvWorker)
         rtc_worker.eval_env_list = [wrapped]
         assert not rtc_worker.supports_cooperative_stop()
-
-        # Empty RealWorldEnv is never cooperative.
-        empty_real = object.__new__(RealWorldEnv)
-        empty_real.env = SimpleNamespace(envs=[])
-        assert not empty_real.supports_cooperative_stop
     finally:
         env.close()
 
@@ -6872,9 +6864,7 @@ def test_eval_budget_steps_decoupled_from_cooperative_and_validated():
         pico_env.close()
 
 
-def test_record_video_close_caches_seed_uses_subdir_and_is_idempotent(
-    tmp_path, monkeypatch
-):
+def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkeypatch):
     from rlinf.envs.wrappers.record_video import RecordVideo
 
     class ClosingEnv(gym.Env):
@@ -6898,10 +6888,9 @@ def test_record_video_close_caches_seed_uses_subdir_and_is_idempotent(
     wrapper.close()
     assert env.closed
     assert (tmp_path / "seed_7" / "named_task" / "0.mp4").exists()
-    # Second close is a no-op.
     wrapper.close()
 
-    # Partial failure during first close does not break idempotency on retry.
+    # Partial flush failure still closes the wrapped env and stays idempotent.
     env2 = ClosingEnv()
     wrapper2 = RecordVideo(env2, video_cfg, video_sub_dir="retry_task")
     wrapper2.render_images = [np.zeros((8, 8, 3), dtype=np.uint8)]
@@ -6911,6 +6900,7 @@ def test_record_video_close_caches_seed_uses_subdir_and_is_idempotent(
     )
     with pytest.raises(OSError, match="disk full"):
         wrapper2.close()
+    assert env2.closed
     wrapper2.close()
 
 

@@ -80,7 +80,6 @@ class EnvWorker(Worker):
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
         self.should_stop = False
-        self._eval_envs_closed = False
         self._eval_future = None
 
         self.env_list = []
@@ -1386,7 +1385,7 @@ class EnvWorker(Worker):
 
     @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, rollout_channel: Channel):
-        if self._eval_envs_closed or self.should_stop:
+        if self.should_stop:
             return {}
         if not self.supports_cooperative_stop():
             return self._evaluate(input_channel, rollout_channel)
@@ -1411,12 +1410,12 @@ class EnvWorker(Worker):
     ):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
-        eval_budget_steps = (
-            self.eval_rollout_epoch
-            * self.n_eval_chunk_steps
-            * self.model_cfg.num_action_chunks
-        )
         if self.eval_rollout_epoch > 0:
+            eval_budget_steps = (
+                self.eval_rollout_epoch
+                * self.n_eval_chunk_steps
+                * self.model_cfg.num_action_chunks
+            )
             for stage_id in range(self.stage_num):
                 set_budget = get_env_attr(
                     self.eval_env_list[stage_id], "set_eval_budget_steps"
@@ -1555,9 +1554,9 @@ class EnvWorker(Worker):
         return finalize_fn(self.cfg, env_results, step=step)
 
     async def close_eval_envs(self) -> None:
-        self.should_stop = True
-        if self._eval_envs_closed:
+        if self.should_stop:
             return
+        self.should_stop = True
         self.log_info("Closing evaluation environments.")
         for env in self.eval_env_list:
             request_stop = get_env_attr(env, "request_stop")
@@ -1567,7 +1566,6 @@ class EnvWorker(Worker):
             if self._eval_future is not None:
                 await asyncio.wait([self._eval_future])
         finally:
-            self._eval_envs_closed = True
             for env in self.eval_env_list:
                 close = getattr(env, "close", None)
                 if close is not None:
