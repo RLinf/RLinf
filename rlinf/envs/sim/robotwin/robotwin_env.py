@@ -512,10 +512,14 @@ class RoboTwinEnv(gym.Env):
         return np.random.randn(self.num_envs, self.horizon, 14)
 
     def _init_reset_state_ids(self):
-        if self.cfg.get("seeds_path", None) is not None and os.path.exists(
-            self.cfg.seeds_path
-        ):
-            with open(self.cfg.seeds_path, "r") as f:
+        seeds_path = self.cfg.get("seeds_path", None)
+        if seeds_path is None:
+            # Seed lists ship with RLinf, so a config can leave seeds_path unset.
+            is_eval = self.cfg.get("is_eval", False)
+            seed_file = "eval_seeds.json" if is_eval else "train_seeds.json"
+            seeds_path = os.path.join(os.path.dirname(__file__), "seeds", seed_file)
+        if os.path.exists(seeds_path):
+            with open(seeds_path, "r") as f:
                 data = json.load(f)
             success_seeds = data[self.task_name].get("success_seeds", None)
             if success_seeds is not None:

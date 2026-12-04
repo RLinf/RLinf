@@ -76,8 +76,10 @@ env:
     max_episode_steps: 400
     max_steps_per_rollout_epoch: 400
     group_size: ${algorithm.group_size}
-    assets_path: ${oc.env:ROBOTWIN_ASSETS_PATH}
-    seeds_path: ${oc.env:REPO_PATH}/rlinf/envs/sim/robotwin/seeds/train_seeds.json
+    # Parent directory of RoboTwin's assets/ (override per host).
+    assets_path: "/path/to/robotwin_assets"
+    # null uses the seed lists shipped in rlinf/envs/sim/robotwin/seeds.
+    seeds_path: null
     center_crop: False
     enable_offload: True
     task_config:
@@ -103,8 +105,10 @@ env:
     group_size: 1
     use_fixed_reset_state_ids: True
     is_eval: True
-    assets_path: ${oc.env:ROBOTWIN_ASSETS_PATH}
-    seeds_path: ${oc.env:REPO_PATH}/rlinf/envs/sim/robotwin/seeds/eval_seeds.json
+    # Parent directory of RoboTwin's assets/ (override per host).
+    assets_path: "/path/to/robotwin_assets"
+    # null uses the seed lists shipped in rlinf/envs/sim/robotwin/seeds.
+    seeds_path: null
     enable_offload: True
     video_cfg:
       save_video: True
@@ -171,6 +175,8 @@ actor:
   # Override the default values in hybrid_engines/fsdp
   fsdp_config:
     strategy: "fsdp2"
+    # Keep the fp32 6B actor's activation memory low in the shipped 4-GPU
+    # layout; disable it on GPUs with spare memory to trade memory for speed.
     gradient_checkpointing: True
     mixed_precision:
       param_dtype: bf16

@@ -7400,6 +7400,7 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
 def test_lingbotvlav2_grpo_smoke_config_composes(monkeypatch):
     from hydra import compose, initialize_config_dir
 
+    from rlinf.envs.layout import EnvLayout
     from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
         validate_actor_fsdp,
         validate_batch_shape,
@@ -7430,7 +7431,11 @@ def test_lingbotvlav2_grpo_smoke_config_composes(monkeypatch):
     ) % cfg.actor.model.forward_micro_batch_size == 0
     validate_actor_fsdp(cfg.actor)
     validate_batch_shape(
-        cfg, rollout_world_size=2, stage_num=cfg.rollout.pipeline_stage_num
+        cfg,
+        EnvLayout(cfg.env.train, 2, "env.train"),
+        rollout_world_size=2,
+        actor_world_size=2,
+        stage_num=cfg.rollout.pipeline_stage_num,
     )
 
 
@@ -7447,11 +7452,17 @@ def test_lingbotvlav2_grpo_smoke_config_composes(monkeypatch):
         ),
         ({"env.train.total_num_envs": 5}, "positive multiple"),
         ({"env.train.total_num_envs": 1}, "positive multiple"),
+        ({"actor.micro_batch_size": 0}, "positive int for actor.micro_batch_size"),
+        ({"actor.micro_batch_size": -2}, "positive int for actor.micro_batch_size"),
+        ({"actor.micro_batch_size": True}, "positive int for actor.micro_batch_size"),
+        ({"actor.global_batch_size": 3}, "divisible by the 2 actor workers"),
+        ({"actor.micro_batch_size": 8}, "multiple of actor.micro_batch_size"),
     ],
 )
 def test_lingbotvlav2_rejects_invalid_batch_shapes(monkeypatch, overrides, message):
     from hydra import compose, initialize_config_dir
 
+    from rlinf.envs.layout import EnvLayout
     from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
         validate_batch_shape,
     )
@@ -7470,8 +7481,78 @@ def test_lingbotvlav2_rejects_invalid_batch_shapes(monkeypatch, overrides, messa
     OmegaConf.resolve(cfg)
     with pytest.raises(ValueError, match=message):
         validate_batch_shape(
-            cfg, rollout_world_size=2, stage_num=cfg.rollout.pipeline_stage_num
+            cfg,
+            EnvLayout(cfg.env.train, 2, "env.train"),
+            rollout_world_size=2,
+            actor_world_size=2,
+            stage_num=cfg.rollout.pipeline_stage_num,
         )
+
+
+@pytest.mark.parametrize(
+    ("step_a", "step_b", "global_batch_size", "message"),
+    [
+        (100, 100, 8, None),
+        (50, 100, 4, "split evenly into the 3 global batches"),
+    ],
+)
+def test_lingbotvlav2_batch_shape_checks_each_env_pool(
+    step_a, step_b, global_batch_size, message
+):
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    def env_cfg(steps):
+        return {
+            "env_type": "robotwin",
+            "total_num_envs": 4,
+            "group_size": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": steps,
+            "max_episode_steps": steps,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+
+    # Two env formats put two pools of rows in front of the actor. Each global
+    # batch must take whole micro batches from each pool, not just in total.
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 2,
+                "global_batch_size": global_batch_size,
+                "model": {
+                    "forward_micro_batch_size": 2,
+                    "num_action_chunks": 50,
+                },
+            },
+            "rollout": {"model": {"forward_micro_batch_size": 2}},
+            "env": {
+                "train": {
+                    "total_num_envs": 8,
+                    "envs": {"alpha": env_cfg(step_a), "beta": env_cfg(step_b)},
+                }
+            },
+        }
+    )
+    layout = EnvLayout(cfg.env.train, 2, "env.train")
+
+    def call():
+        validate_batch_shape(
+            cfg,
+            layout,
+            rollout_world_size=2,
+            actor_world_size=2,
+            stage_num=1,
+        )
+
+    if message is None:
+        call()
+    else:
+        with pytest.raises(ValueError, match=message):
+            call()
 
 
 def test_lingbotvlav2_names_the_placeholder_path_it_cannot_find(tmp_path):

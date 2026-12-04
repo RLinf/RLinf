@@ -2164,6 +2164,8 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (
             "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"
         )
+        train_layout = EnvLayout(cfg.env.train, env_world_size, "env.train")
+        actor_world_size = component_placement.get_world_size("actor")
         if model_type == SupportedModel.LINGBOTVLAV2 and algorithm_cfg.get(
             "recompute_logprobs", False
         ):
@@ -2172,7 +2174,11 @@ def validate_embodied_cfg(cfg):
             )
 
             validate_batch_shape(
-                cfg, component_placement.get_world_size("rollout"), stage_num
+                cfg,
+                train_layout,
+                rollout_world_size=component_placement.get_world_size("rollout"),
+                actor_world_size=actor_world_size,
+                stage_num=stage_num,
             )
         train_envs_per_stage = (
             cfg.env.train.total_num_envs // env_world_size // stage_num
@@ -2194,9 +2200,9 @@ def validate_embodied_cfg(cfg):
             )
         validate_env_training_cfg(
             cfg,
-            EnvLayout(cfg.env.train, env_world_size, "env.train"),
+            train_layout,
             stage_num=stage_num,
-            actor_world_size=component_placement.get_world_size("actor"),
+            actor_world_size=actor_world_size,
         )
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)

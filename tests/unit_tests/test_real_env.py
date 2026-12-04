@@ -20,6 +20,7 @@ import dataclasses
 import importlib
 import importlib.util
 import io
+import json
 import os
 import pickle
 import re
@@ -5720,6 +5721,35 @@ def test_robotwin_eval_success_seed_order_is_controlled_by_base_seed():
 
     assert selected_seed_0 == selected_seed_0_again
     assert selected_seed_0 != selected_seed_1
+
+
+@pytest.mark.parametrize("is_eval", [False, True])
+def test_robotwin_env_uses_shipped_seeds_when_seeds_path_is_unset(is_eval):
+    # Configs may leave seeds_path unset; the env then reads the seed list that
+    # ships with RLinf for the run mode instead of falling back to random seeds.
+    seeds_file = (
+        Path(robotwin_env.__file__).parent
+        / "seeds"
+        / ("eval_seeds.json" if is_eval else "train_seeds.json")
+    )
+    expected_seeds = set(
+        json.loads(seeds_file.read_text())["click_bell"]["success_seeds"]
+    )
+
+    env = robotwin_env.RoboTwinEnv.__new__(robotwin_env.RoboTwinEnv)
+    env.cfg = OmegaConf.create({"seeds_path": None, "is_eval": is_eval})
+    env.base_seed = 0
+    env.seed_offset = 0
+    env.total_num_processes = 1
+    env.num_group = 8
+    env.seed = 0
+    env.task_name = "click_bell"
+    env.update_reset_state_ids = lambda: None
+
+    env._init_reset_state_ids()
+
+    assert env.success_seeds is not None
+    assert set(env.success_seeds.tolist()) <= expected_seeds
 
 
 def _wait_until(predicate: Any, timeout: float = 3.0) -> bool:
