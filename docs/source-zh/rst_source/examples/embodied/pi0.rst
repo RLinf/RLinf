@@ -453,7 +453,38 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
-   - **Rollout 与 Actor 的 FSDP 混合精度对齐**：当 actor 使用 ``hybrid_engines/openpi_fsdp``\ （或自定义 per-wrapper ``mixed_precision_rules``）且 ``actor.model.precision: fp32`` 时，设置 ``rollout.match_actor_precision: true`` 与 ``rollout.model.precision: fp32``，可在权重同步前把各 FSDP wrapper 的参数/buffer 精度及子模块输入转换精确镜像到未分片的 Hugging Face rollout 模型。该开关同时支持 FSDP1（关闭 AMP 及根级 ``cast_root_forward_inputs: false``、``cast_forward_inputs: false``）和 FSDP2（关闭 AMP、``cast_forward_inputs: false``、``output_dtype: null``；注：OpenPI 本身在分片或低精度混合精度训练下目前仍要求 FSDP1），使用 bucket 权重同步时 ``bucket_dtype`` 需为 ``null`` 或 ``fp32``；当前仅开放给 OpenPI。
+   - **Rollout 与 Actor 的 FSDP 混合精度对齐**：Actor 采用 FP32 主权重搭配 ``hybrid_engines/openpi_fsdp`` 混合精度配置时，开启 ``rollout.match_actor_precision: true`` 可在权重同步前将各 FSDP 包装单元的参数、缓冲区及输入精度同步到未分片的 Hugging Face rollout 模型。该模式面向 OpenPI，要求关闭 AMP 与根级输入/输出转换、保持 rollout 与 actor 存储精度一致，且使用 bucket 权重同步时将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``：
+
+     .. code-block:: yaml
+
+        defaults:
+          - hybrid_engines/openpi_fsdp@actor.fsdp_config
+          - _self_
+
+        rollout:
+          match_actor_precision: true
+          model:
+            precision: fp32
+
+        actor:
+          model:
+            precision: fp32
+            openpi:
+              embed_dtype: bf16
+          fsdp_config:
+            use_orig_params: true
+            mixed_precision:
+              param_dtype: bf16
+              reduce_dtype: fp32
+              buffer_dtype: fp32
+            wrappers:
+              state_projection:        # 仅 π₀ 需要；π₀.₅ 可省略
+                module_names: [state_proj]
+              value_head:              # 仅 PPO 需要；add_value_head 为 false 时可省略
+                module_names: [value_head]
+            mixed_precision_rules:
+              state_projection: fp32
+              value_head: fp32
 
    **最小测试配置与 OOM 排查**
 

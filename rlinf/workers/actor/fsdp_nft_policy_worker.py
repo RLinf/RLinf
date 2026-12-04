@@ -16,6 +16,7 @@ import os
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from rlinf.algorithms.diffusion.nft import (
     build_nft_schedule,
@@ -376,6 +377,14 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                     ref_config.compile_transformer_forward = False
                 ref_model.eval()
                 ref_model.requires_grad_(False)
+                if OmegaConf.select(
+                    self.cfg, "rollout.match_actor_precision", default=False
+                ):
+                    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+                        apply_mixed_precision,
+                    )
+
+                    apply_mixed_precision(ref_model, self.cfg.actor)
                 prepare_reference = getattr(
                     ref_model, "prepare_nft_reference_model", None
                 )

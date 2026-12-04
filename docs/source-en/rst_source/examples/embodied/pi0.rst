@@ -456,7 +456,38 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
-   - **Rollout/actor FSDP mixed-precision alignment**: When the actor uses ``hybrid_engines/openpi_fsdp`` (or custom per-wrapper ``mixed_precision_rules``) with ``actor.model.precision: fp32``, set ``rollout.match_actor_precision: true`` and ``rollout.model.precision: fp32`` so the unsharded Hugging Face rollout replica mirrors each FSDP wrapper's parameter/buffer dtypes and input casts before weight sync. Supports both FSDP1 (with AMP disabled and root ``cast_root_forward_inputs: false`` / ``cast_forward_inputs: false``) and FSDP2 (with AMP disabled, ``cast_forward_inputs: false``, and ``output_dtype: null``; note that OpenPI itself still requires FSDP1 for sharded or low-precision mixed-precision training), plus ``bucket_dtype: null`` or ``fp32`` for bucket weight sync; currently enabled for OpenPI only.
+   - **Rollout and actor FSDP mixed-precision alignment**: When the actor uses FP32 master weights with ``hybrid_engines/openpi_fsdp``, enable ``rollout.match_actor_precision: true`` so the unsharded Hugging Face rollout replica mirrors each FSDP wrapper's parameter, buffer, and input dtypes before weight sync. This mode supports OpenPI with AMP disabled, root input/output casts disabled, matching rollout and actor storage precision, and ``weight_syncer.bucket.bucket_dtype`` set to ``null`` or ``fp32`` for bucket weight sync:
+
+     .. code-block:: yaml
+
+        defaults:
+          - hybrid_engines/openpi_fsdp@actor.fsdp_config
+          - _self_
+
+        rollout:
+          match_actor_precision: true
+          model:
+            precision: fp32
+
+        actor:
+          model:
+            precision: fp32
+            openpi:
+              embed_dtype: bf16
+          fsdp_config:
+            use_orig_params: true
+            mixed_precision:
+              param_dtype: bf16
+              reduce_dtype: fp32
+              buffer_dtype: fp32
+            wrappers:
+              state_projection:        # π₀ only; omit for π₀.₅
+                module_names: [state_proj]
+              value_head:              # PPO only; omit when add_value_head is false
+                module_names: [value_head]
+            mixed_precision_rules:
+              state_projection: fp32
+              value_head: fp32
 
    **Minimum test case and OOM tuning**
 

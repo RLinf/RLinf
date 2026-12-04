@@ -38,6 +38,9 @@ from rlinf.utils.placement import (
     PlacementMode,
 )
 from rlinf.utils.precision import (
+    resolve_openpi_embed_dtype,
+)
+from rlinf.utils.precision import (
     torch_dtype_from_precision as torch_dtype_from_precision,
 )
 
@@ -1562,20 +1565,7 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
 _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
 
 
-def _effective_openpi_embed_dtype(
-    embed_precision, precision_dtype: torch.dtype | None
-) -> torch.dtype:
-    resolved = (
-        precision_dtype
-        if embed_precision is None
-        else torch_dtype_from_precision(embed_precision)
-    )
-    return torch.bfloat16 if resolved is None else resolved
-
-
-def _validate_rollout_precision_cfg(
-    cfg: DictConfig, model_type: SupportedModel, only_eval: bool
-) -> None:
+def _parse_rollout_match_actor_precision(cfg: DictConfig) -> bool:
     rollout_cfg = cfg.get("rollout") or {}
     match_actor_precision = rollout_cfg.get("match_actor_precision", False)
     if not isinstance(match_actor_precision, bool):
@@ -1583,8 +1573,15 @@ def _validate_rollout_precision_cfg(
             "Expected a boolean for rollout.match_actor_precision, "
             f"got {match_actor_precision!r}."
         )
-    if not match_actor_precision:
+    return match_actor_precision
+
+
+def _validate_rollout_precision_cfg(
+    cfg: DictConfig, model_type: Optional[SupportedModel], only_eval: bool
+) -> None:
+    if not _parse_rollout_match_actor_precision(cfg):
         return
+    rollout_cfg = cfg.get("rollout") or {}
 
     if only_eval:
         raise ValueError(
@@ -1593,9 +1590,10 @@ def _validate_rollout_precision_cfg(
         )
     if model_type not in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS:
         supported = ", ".join(m.value for m in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS)
+        got = model_type.value if model_type is not None else None
         raise ValueError(
             f"rollout.match_actor_precision=True currently only supports {supported}, "
-            f"got model_type={model_type.value!r}."
+            f"got model_type={got!r}."
         )
     if rollout_cfg.get("rollout_backend", "huggingface") != "huggingface":
         raise ValueError(
@@ -1646,13 +1644,20 @@ def _validate_rollout_precision_cfg(
 
     weight_syncer_cfg = cfg.get("weight_syncer") or {}
     if weight_syncer_cfg.get("type", "bucket") == "bucket":
+        from rlinf.utils.utils import normalize_dtype
+
         bucket_dtype = OmegaConf.select(
             cfg, "weight_syncer.bucket.bucket_dtype", default=None
         )
-        if (
-            bucket_dtype is not None
-            and torch_dtype_from_precision(bucket_dtype) != torch.float32
-        ):
+        try:
+            resolved_bucket_dtype = normalize_dtype(bucket_dtype)
+        except TypeError as exc:
+            raise ValueError(
+                "rollout.match_actor_precision=True with bucket weight sync requires "
+                "weight_syncer.bucket.bucket_dtype to be null or fp32, "
+                f"got {bucket_dtype!r}."
+            ) from exc
+        if resolved_bucket_dtype not in (None, torch.float32):
             raise ValueError(
                 "rollout.match_actor_precision=True with bucket weight sync requires "
                 "weight_syncer.bucket.bucket_dtype to be null or fp32, "
@@ -1679,10 +1684,8 @@ def _validate_rollout_precision_cfg(
             actor_embed = OmegaConf.select(
                 cfg, "actor.model.openpi.embed_dtype", default=None
             )
-            actor_embed_dtype = _effective_openpi_embed_dtype(
-                actor_embed, actor_precision
-            )
-            rollout_embed_dtype = _effective_openpi_embed_dtype(
+            actor_embed_dtype = resolve_openpi_embed_dtype(actor_embed, actor_precision)
+            rollout_embed_dtype = resolve_openpi_embed_dtype(
                 rollout_embed, actor_precision
             )
             if rollout_embed_dtype != actor_embed_dtype:
@@ -2517,6 +2520,17 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     with open_dict(cfg):
         cfg.runner.only_eval = bool(runner_only_eval)
     _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
+    raw_model_type = OmegaConf.select(
+        cfg,
+        "rollout.model.model_type"
+        if cfg.runner.only_eval
+        else "actor.model.model_type",
+        default=None,
+    )
+    if raw_model_type is None:
+        raw_model_type = OmegaConf.select(cfg, "actor.model.model_type", default=None)
+    model_type = SupportedModel(raw_model_type) if raw_model_type is not None else None
+    _validate_rollout_precision_cfg(cfg, model_type, cfg.runner.only_eval)
 
     if cfg.runner.val_check_interval > 0 or cfg.runner.only_eval:
         component_placement = HybridComponentPlacement(cfg, Cluster())
@@ -3421,6 +3435,12 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
     _validate_lm_head_chunk_size(cfg)
+    if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
+        if _parse_rollout_match_actor_precision(cfg):
+            raise ValueError(
+                "rollout.match_actor_precision=True is only supported for "
+                f"embodied and offline tasks, got task_type={cfg.runner.task_type!r}."
+            )
     actor_hf_config = None
     if OmegaConf.select(
         cfg, "actor.training_backend"

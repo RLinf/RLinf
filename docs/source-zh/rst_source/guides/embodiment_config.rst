@@ -259,14 +259,7 @@ rollout
    * - ``rollout.model.precision``
      - rollout 的推理精度。
    * - ``rollout.match_actor_precision``
-     - 在权重同步前将 FSDP1 或 FSDP2 actor 的混合精度策略（FSDP1 按 wrapper 配置的
-       ``wrappers`` / ``mixed_precision_rules``，或 FSDP2 的 ``MixedPrecisionPolicy``
-       与 ``ignored_module_classes``）镜像到未分片的 Hugging Face rollout 模型（默认
-       ``false``）。要求关闭 AMP、关闭根级输入/输出转换（FSDP1 需
-       ``cast_root_forward_inputs: false`` 与 ``cast_forward_inputs: false``；FSDP2 需
-       ``cast_forward_inputs: false`` 与 ``output_dtype: null``）、rollout 与 actor
-       存储精度一致，且 bucket 同步时 ``bucket_dtype`` 为 ``null`` 或 ``fp32``。当前仅开放给
-       OpenPI（``openpi``），参见 :doc:`../examples/embodied/pi0`。
+     - 在权重同步前将 ``actor.fsdp_config`` 下的 FSDP1 或 FSDP2 混合精度策略镜像到未分片的 Hugging Face rollout 副本（默认 ``false``）。开启该模式需关闭 AMP 自动混合精度与根级输入/输出转换，保持 ``rollout.model.precision`` 与 ``actor.model.precision`` 一致，且使用 bucket 权重同步时将 ``weight_syncer.bucket.bucket_dtype`` 留空或设为 FP32。该选项适用于 OpenPI，完整配置见 :doc:`../examples/embodied/pi0`。
 
 actor
 ---------------

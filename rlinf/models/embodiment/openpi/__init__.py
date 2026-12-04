@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from rlinf.config import torch_dtype_from_precision
 from rlinf.models.embodiment.openpi.checkpoint import (
     FULL_WEIGHTS_CANDIDATES,
     load_base_safetensors,
@@ -30,6 +29,10 @@ from rlinf.models.embodiment.openpi.modules.utils import (
 )
 from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
 from rlinf.utils.logging import get_logger
+from rlinf.utils.precision import (
+    resolve_openpi_embed_dtype,
+    torch_dtype_from_precision,
+)
 
 logger = get_logger()
 
@@ -67,11 +70,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         if torch_dtype is not None
         else torch_dtype_from_precision(cfg.precision)
     )
-    embed_precision = OmegaConf.select(model_cfg, "embed_dtype", default=None)
-    embed_dtype = (
-        target_dtype
-        if embed_precision is None
-        else torch_dtype_from_precision(embed_precision)
+    embed_dtype = resolve_openpi_embed_dtype(
+        OmegaConf.select(model_cfg, "embed_dtype", default=None),
+        target_dtype,
     )
 
     model_path = pathlib.Path(cfg.model_path).expanduser()

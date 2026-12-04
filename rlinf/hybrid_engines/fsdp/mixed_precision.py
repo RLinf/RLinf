@@ -455,21 +455,21 @@ def _apply_fsdp1_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> Non
     seen_params: set[int] = set()
     seen_buffers: set[int] = set()
 
-    def collect_owned(module: nn.Module, owner: nn.Module) -> None:
-        if module in policies:
-            owner = module
+    def collect_owned(module: nn.Module) -> None:
         for child in module.children():
-            collect_owned(child, owner)
-        for param in module.parameters(recurse=False):
+            collect_owned(child)
+        if module not in policies:
+            return
+        for param in module.parameters():
             if id(param) not in seen_params:
                 seen_params.add(id(param))
-                owned_params[owner].append(param)
-        for buf in module.buffers(recurse=False):
+                owned_params[module].append(param)
+        for buf in module.buffers():
             if id(buf) not in seen_buffers:
                 seen_buffers.add(id(buf))
-                owned_buffers[owner].append(buf)
+                owned_buffers[module].append(buf)
 
-    collect_owned(model, model)
+    collect_owned(model)
 
     for owner, policy in policies.items():
         if policy.param_dtype is not None:
