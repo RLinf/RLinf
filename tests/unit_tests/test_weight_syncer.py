@@ -1815,6 +1815,9 @@ def test_blocking_weight_sync_allows_bucket_syncer() -> None:
 
 
 def test_async_embodied_runner_startup_sync_is_blocking() -> None:
+    import queue
+    import threading
+
     runner = object.__new__(AsyncEmbodiedRunner)
     runner.global_step = 0
     runner.max_steps = 0
@@ -1828,6 +1831,10 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
     runner.actor_channel = None
     runner.env_metric_channel = None
     runner.rollout_metric_channel = None
+    runner.metric_logger = SimpleNamespace(finish=MagicMock())
+    runner.log_queue = queue.Queue()
+    runner.log_thread = threading.Thread(target=runner._log_worker, daemon=True)
+    runner.log_thread.start()
     runner.update_rollout_weights = MagicMock()
     runner.drain_pending_rollout_weight_sync = MagicMock()
 
@@ -1835,6 +1842,62 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
 
     runner.update_rollout_weights.assert_called_once_with()
     runner.drain_pending_rollout_weight_sync.assert_called_once_with()
+    runner.metric_logger.finish.assert_called_once_with()
+    assert not runner.log_thread.is_alive()
+
+
+def test_async_ppo_embodied_runner_forwards_reward_and_critic_by_name(
+    monkeypatch, tmp_path
+) -> None:
+    import rlinf.runners.async_ppo_embodied_runner as async_ppo_mod
+    import rlinf.runners.embodied_runner as embodied_mod
+
+    monkeypatch.setattr(
+        embodied_mod.Channel, "create", staticmethod(lambda name, **kw: f"ch:{name}")
+    )
+    monkeypatch.setattr(
+        async_ppo_mod.Channel, "create", staticmethod(lambda name, **kw: f"ch:{name}")
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {"sync_weight_no_wait": False},
+            "rollout": {"recompute_logprobs": False},
+            "env": {},
+            "cluster": {},
+            "runner": {
+                "weight_sync_interval": 1,
+                "max_epochs": 1,
+                "val_check_interval": -1,
+                "logger": {
+                    "log_path": str(tmp_path),
+                    "project_name": "test",
+                    "experiment_name": "async_ppo",
+                    "logger_backends": [],
+                },
+            },
+        }
+    )
+    actor = _LifecycleWorker()
+    rollout = _LifecycleWorker()
+    env = _LifecycleWorker()
+    critic = object()
+    reward = object()
+
+    runner = AsyncPPOEmbodiedRunner(
+        cfg=cfg,
+        actor=actor,
+        rollout=rollout,
+        env=env,
+        critic=critic,
+        reward=reward,
+    )
+    try:
+        assert runner.reward is reward
+        assert runner.critic is critic
+        assert runner.reward_channel == "ch:Reward"
+    finally:
+        runner._finish_run()
 
 
 def test_rollout_request_completes_only_after_weights_are_applied() -> None:
