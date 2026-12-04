@@ -16,9 +16,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from rlinf.workers.rollout.session_server.agentic_server_worker import (
-        AgenticSessionServerWorker,
-    )
+    from rlinf.workers.rollout.session_server.base import BaseSessionServerWorker
     from rlinf.workers.rollout.session_server.embodied_server_worker import (
         EmbodiedSessionServerWorker,
     )
@@ -27,13 +25,13 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     )
 
 _LAZY_ATTRS = {
+    "BaseSessionServerWorker": (
+        "rlinf.workers.rollout.session_server.base",
+        "BaseSessionServerWorker",
+    ),
     "SessionServerWorker": (
         "rlinf.workers.rollout.session_server.server_worker",
         "SessionServerWorker",
-    ),
-    "AgenticSessionServerWorker": (
-        "rlinf.workers.rollout.session_server.agentic_server_worker",
-        "AgenticSessionServerWorker",
     ),
     "EmbodiedSessionServerWorker": (
         "rlinf.workers.rollout.session_server.embodied_server_worker",
@@ -42,7 +40,7 @@ _LAZY_ATTRS = {
 }
 
 __all__ = [
-    "AgenticSessionServerWorker",
+    "BaseSessionServerWorker",
     "EmbodiedSessionServerWorker",
     "SessionServerWorker",
 ]

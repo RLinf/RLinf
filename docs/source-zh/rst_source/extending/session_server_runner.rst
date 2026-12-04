@@ -35,8 +35,8 @@ session server 对 runner 的要求
 
    # examples/agent/searchr1/train.py
    if OmegaConf.select(cfg, "session_server.enable", default=False):
-       from rlinf.workers.rollout.session_server.agentic_server_worker import (
-           AgenticSessionServerWorker,
+       from rlinf.workers.rollout.session_server.server_worker import (
+           SessionServerWorker,
        )
        from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
 
@@ -49,7 +49,7 @@ session server 对 runner 的要求
        # router 一个组，放在第一个 rollout 节点上。
        num_servers = cfg.session_server.num_servers
        session_servers = [
-           AgenticSessionServerWorker.create_group(cfg, server_index).launch(
+           SessionServerWorker.create_group(cfg, server_index).launch(
                cluster,
                name=(
                    cfg.session_server.group_name
@@ -224,7 +224,7 @@ buffer worker 下发组，再交付或释放每个组：
 按调用顺序说明
 --------------
 
-1. **创建 session server 和 router。** 入口脚本创建 ``session_server.num_servers`` 个 ``AgenticSessionServerWorker`` 组，分散在各 rollout 节点上，再创建一个 ``SGLangRouterWorker`` 组，作为 ``session_servers`` 和 ``session_router`` 传给 runner。
+1. **创建 session server 和 router。** 入口脚本创建 ``session_server.num_servers`` 个 ``SessionServerWorker`` 组，分散在各 rollout 节点上，再创建一个 ``SGLangRouterWorker`` 组，作为 ``session_servers`` 和 ``session_router`` 传给 runner。
 2. **创建 payload channel。** ``create_payload_channels`` 接收基础名称、shard 数和 session server 的 worker 组，返回每个 shard 一个 channel，放在这个 server 所在的节点上。runner 在 ``__init__`` 里、任何 session server 启动之前创建它们，因为 ``serve`` 要用到。
 3. **启动 router 和 session server。** rollout 引擎启动之后，``AgentRunner`` 会调用 ``_start_session_servers``。在这个方法里，runner：
 

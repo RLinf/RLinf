@@ -105,26 +105,32 @@ def launch_sglang_embodied_session_server(
     """Launch embodied SGLang session server and optional router groups.
 
     Places the CPU :class:`EmbodiedSessionServerWorker` group across the
-    rollout nodes under its own group name, and launches a
-    :class:`SGLangRouterWorker` only when ``cfg.rollout.sglang.launch_router``
-    is True.
+    rollout nodes under its own group name (defaulting to one session server
+    per rollout node when ``cfg.rollout.sglang.num_session_servers`` is unset),
+    and launches a :class:`SGLangRouterWorker` only when
+    ``cfg.rollout.sglang.launch_router`` is True.
     """
     from rlinf.workers.rollout.session_server.embodied_server_worker import (
         EmbodiedSessionServerWorker,
     )
 
     sglang_cfg = cfg.rollout.sglang
-    num_session_servers = int(sglang_cfg.get("num_session_servers", 1))
+    rollout_placements = rollout_placement.get_placement(cluster)
+    rollout_node_ranks = list(
+        dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
+    ) or [0]
+
+    raw_num_session_servers = sglang_cfg.get("num_session_servers", None)
+    num_session_servers = (
+        len(rollout_node_ranks)
+        if raw_num_session_servers is None
+        else int(raw_num_session_servers)
+    )
     if num_session_servers < 1:
         raise ValueError(
             "Expected rollout.sglang.num_session_servers >= 1, "
             f"got {num_session_servers}"
         )
-
-    rollout_placements = rollout_placement.get_placement(cluster)
-    rollout_node_ranks = list(
-        dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
-    ) or [0]
 
     session_node_group = sglang_cfg.get("session_server_node_group")
     if session_node_group is not None:

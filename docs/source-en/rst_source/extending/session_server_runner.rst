@@ -54,8 +54,8 @@ The entry script launches the session servers and the router:
 
    # examples/agent/searchr1/train.py
    if OmegaConf.select(cfg, "session_server.enable", default=False):
-       from rlinf.workers.rollout.session_server.agentic_server_worker import (
-           AgenticSessionServerWorker,
+       from rlinf.workers.rollout.session_server.server_worker import (
+           SessionServerWorker,
        )
        from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
 
@@ -68,7 +68,7 @@ The entry script launches the session servers and the router:
        # and one router group on the first rollout node.
        num_servers = cfg.session_server.num_servers
        session_servers = [
-           AgenticSessionServerWorker.create_group(cfg, server_index).launch(
+           SessionServerWorker.create_group(cfg, server_index).launch(
                cluster,
                name=(
                    cfg.session_server.group_name
@@ -245,7 +245,7 @@ The Calls in Order
 ------------------
 
 1. **Launch the session servers and the router.** The entry script launches
-   ``session_server.num_servers`` ``AgenticSessionServerWorker`` groups, spread over
+   ``session_server.num_servers`` ``SessionServerWorker`` groups, spread over
    the rollout nodes, and one ``SGLangRouterWorker`` group, and passes them to
    the runner as ``session_servers`` and ``session_router``.
 2. **Create the payload channels.** ``create_payload_channels`` takes a base

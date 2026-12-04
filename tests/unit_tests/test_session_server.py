@@ -16,7 +16,7 @@
 
 A mock sglang server (this directory's ``mock_sglang_server``,
 thread-hosted) stands in for the router's backend; the real
-``AgenticSessionServerWorker`` runs in a scheduler worker and forwards to it,
+``SessionServerWorker`` runs in a scheduler worker and forwards to it,
 and the payload channels are real (two shards on this node). Downstream,
 the real ``RolloutBufferWorker`` consumes the server's output. This
 driver plays the two ends the buffer connects: the agent loop (it takes
@@ -115,8 +115,8 @@ from rlinf.workers.rollout.session_server.payload import (  # noqa: E402
 )
 
 if _HAS_SESSION_SERVER_DEPS:
-    from rlinf.workers.rollout.session_server.agentic_server_worker import (  # noqa: E402
-        AgenticSessionServerWorker,
+    from rlinf.workers.rollout.session_server.server_worker import (  # noqa: E402
+        SessionServerWorker,
         _GroupState,
         _SessionState,
     )
@@ -317,7 +317,7 @@ def _build_env(
             for shard in range(2)
         ]
 
-    server = AgenticSessionServerWorker.create_group(server_cfg, 0).launch(
+    server = SessionServerWorker.create_group(server_cfg, 0).launch(
         cluster,
         name=f"SessionServer{suffix}",
         placement_strategy=NodePlacementStrategy([0]),
@@ -2338,7 +2338,7 @@ class TestStartupFailure:
         """
         if not _chat_model_dir("qwen"):
             pytest.skip("set RLINF_TEST_QWEN25_MODEL_DIR to run the chat tests")
-        server = AgenticSessionServerWorker.__new__(AgenticSessionServerWorker)
+        server = SessionServerWorker.__new__(SessionServerWorker)
         server._cfg = _minimal_server_cfg("no_such_family")
         server._server_index = 0
         server._host = "127.0.0.1"
@@ -2700,7 +2700,7 @@ class TestVoidCleanup:
         """Voiding drops each session's turns, prefix, chat conversation and
         declared verdict state, and the group's verification reference, so a
         discarded group holds no token buffers until its record expires."""
-        worker = AgenticSessionServerWorker.__new__(AgenticSessionServerWorker)
+        worker = SessionServerWorker.__new__(SessionServerWorker)
         recorded = []
 
         async def record_discard(group_id, reason):

@@ -15,7 +15,7 @@
 """The OpenAI chat-completions format: messages to token ids and back.
 
 The chat route lives on
-:class:`~rlinf.workers.rollout.session_server.agentic_server_worker.AgenticSessionServerWorker`,
+:class:`~rlinf.workers.rollout.session_server.server_worker.SessionServerWorker`,
 which owns the session state, the metrics and the error shapes. This module
 owns only the OpenAI side of that route: rendering messages with the model
 family's tokenizer, reusing the engine output of the previous turn where the

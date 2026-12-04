@@ -3675,16 +3675,16 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         worker._active_tasks = {}
         worker.sglang_adapter = _SlowAdapter()
 
-        orig_close = worker._close_backend_clients
-
-        async def _recording_close():
-            events.append("close_clients")
-            await orig_close()
-
-        worker._close_backend_clients = _recording_close
-
         try:
             await worker.set_backend_endpoints(server_urls=[f"http://127.0.0.1:{port}"])
+
+            orig_close = worker._close_backend_clients
+
+            async def _recording_close():
+                events.append("close_clients")
+                await orig_close()
+
+            worker._close_backend_clients = _recording_close
 
             async def _in_flight():
                 try:
@@ -3760,7 +3760,7 @@ def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypa
 
         def get_node_info(self, rank):
             del rank
-            return SimpleNamespace(num_accelerators=4)
+            return SimpleNamespace(num_accelerators=4, accelerator_type="NV_GPU")
 
     captured: dict = {}
 

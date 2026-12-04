@@ -38,10 +38,10 @@ from rlinf.data.schema.embodied_types import (
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.utils.obs_compression import decompress_obs, infer_obs_batch_size
 from rlinf.utils.placement import EmbodiedComponentPlacement
-from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
+from rlinf.workers.rollout.session_server.base import BaseSessionServerWorker
 
 
-class EmbodiedSessionServerWorker(SessionServerWorker):
+class EmbodiedSessionServerWorker(BaseSessionServerWorker):
     """Data-plane session server for SGLang-backed embodied training and eval."""
 
     def __init__(
