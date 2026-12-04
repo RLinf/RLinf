@@ -401,11 +401,15 @@ def compute_rollout_metrics(
         reduce_metrics.tolist()
     )
 
-    adv_max = torch.max(valid_adv).detach().item()
-    adv_min = torch.min(valid_adv).detach().item()
+    if valid_adv.numel() > 0:
+        adv_max = torch.max(valid_adv).detach().item()
+        neg_adv_min = -torch.min(valid_adv).detach().item()
+    else:
+        adv_max = float("-inf")
+        neg_adv_min = float("-inf")
     reduce_tensor = torch.as_tensor(
-        [-adv_min, adv_max],
-        device=Worker.torch_platform.current_device(),
+        [neg_adv_min, adv_max],
+        device=device,
         dtype=torch.float32,
     )
     torch.distributed.all_reduce(
@@ -413,30 +417,48 @@ def compute_rollout_metrics(
         torch.distributed.ReduceOp.MAX,
         group=data_parallel_group,
     )
-    adv_min, adv_max = reduce_tensor.tolist()
+    neg_adv_min, adv_max = reduce_tensor.tolist()
 
     values_metrics = None
     if "values" in rollout_batch:
         values = rollout_batch["values"].float().to(device=device)
         values = torch.masked_select(values, mask)
-        mean_value = torch.mean(values)
-        torch.distributed.all_reduce(mean_value, op=torch.distributed.ReduceOp.AVG)
-        max_value = torch.max(values).detach().item()
-        min_value = torch.min(values).detach().item()
-        reduce_value_tensor = torch.as_tensor(
-            [-min_value, max_value],
-            device=torch.cuda.current_device(),
+        sum_values = values.to(torch.float64).sum().detach().item()
+        n_valid_values = values.numel()
+        reduce_value_sum = torch.as_tensor(
+            [sum_values, n_valid_values],
+            device=device,
             dtype=torch.float32,
         )
         torch.distributed.all_reduce(
-            reduce_value_tensor, op=torch.distributed.ReduceOp.MAX
+            reduce_value_sum,
+            op=torch.distributed.ReduceOp.SUM,
+            group=data_parallel_group,
         )
-        min_value, max_value = reduce_value_tensor.tolist()
+        sum_values, n_valid_values = reduce_value_sum.tolist()
+
+        if values.numel() > 0:
+            max_value = torch.max(values).detach().item()
+            neg_min_value = -torch.min(values).detach().item()
+        else:
+            max_value = float("-inf")
+            neg_min_value = float("-inf")
+        reduce_value_tensor = torch.as_tensor(
+            [neg_min_value, max_value],
+            device=device,
+            dtype=torch.float32,
+        )
+        torch.distributed.all_reduce(
+            reduce_value_tensor,
+            op=torch.distributed.ReduceOp.MAX,
+            group=data_parallel_group,
+        )
+        neg_min_value, max_value = reduce_value_tensor.tolist()
 
         values_metrics = {
-            "values_mean": mean_value.item(),
-            "values_max": max_value,
-            "values_min": -min_value,
+            "values_mean": (sum_values / n_valid_values if n_valid_values > 0 else 0.0),
+            "values_max": max_value if n_valid_values > 0 else 0.0,
+            "values_min": -neg_min_value if n_valid_values > 0 else 0.0,
         }
 
     rollout_metrics = {
@@ -452,7 +474,7 @@ def compute_rollout_metrics(
         "fraction_of_samples_properly_ended": sum_end / num_seq,
         "advantages_mean": sum_adv / n_valid_token,
         "advantages_max": adv_max,
-        "advantages_min": -adv_min,
+        "advantages_min": -neg_adv_min,
     }
     if values_metrics is not None:
         rollout_metrics.update(values_metrics)

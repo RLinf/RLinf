@@ -1123,15 +1123,7 @@ class MultiAgentModelParallelComponentPlacement(ModelParallelComponentPlacement)
         Validates that components are correctly placed across available GPUs.
         Ensures shared components cover all GPUs and exclusive components do not overlap.
         """
-        import torch
-        import torch.distributed as dist
-
-        if dist.is_initialized():
-            total_world_size = dist.get_world_size()
-        else:
-            total_world_size = torch.cuda.device_count()
-
-        total_gpus = set(range(total_world_size))
+        total_gpus = set(range(self._cluster_num_gpus))
 
         exclusive_gpu_usage = set()
         shared_names = {"actor", "rollout", "reward", "inference"}

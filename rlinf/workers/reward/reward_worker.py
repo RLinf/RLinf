@@ -213,8 +213,8 @@ class EmbodiedRewardWorker(Worker):
         )
 
         # Device setup
-        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
-        self.device = torch.cuda.current_device()
+        self.torch_platform.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+        self.device = self.torch_platform.current_device()
 
         if not self._standalone_realworld:
             self.total_num_train_envs = cfg.env.train.total_num_envs
