@@ -138,6 +138,7 @@ jobs:
               - 'toolkits/cosmos3/**'
               - 'toolkits/supermimic/**'
               - 'toolkits/rlt/**'
+              - 'toolkits/mjlab/**'
               - 'toolkits/__init__.py'
             agent_reason_filter: &agent
               - *shared
