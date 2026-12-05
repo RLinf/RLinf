@@ -158,6 +158,35 @@ class FSDPStrategy(FSDPStrategyBase):
     ) -> tuple[list[nn.Parameter] | None, bool]:
         """Exclude frozen parameters and check whether a single root NO_SHARD unit is valid."""
         all_params = list(model.parameters())
+        has_accelerator = (
+            Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+            and Worker.torch_device_type not in (None, "cpu")
+        )
+        target_device = (
+            torch.device(f"{Worker.torch_device_type}:{local_rank}")
+            if has_accelerator
+            else torch.device("cpu")
+        )
+
+        # Keep meta-device checks symmetric across ranks so non-zero ranks
+        # initialized on meta tensors do not skip the broadcast below.
+        has_meta = any(param.is_meta for param in all_params)
+        if (
+            torch.distributed.is_initialized()
+            and self.world_size > 1
+            and self._dp_group is not None
+        ):
+            meta_flag = torch.tensor(
+                int(has_meta), dtype=torch.int32, device=target_device
+            )
+            torch.distributed.all_reduce(
+                meta_flag, op=torch.distributed.ReduceOp.MAX, group=self._dp_group
+            )
+            has_meta = bool(meta_flag.item())
+        if has_meta:
+            return None, False
+
         ignored_states: list[nn.Parameter] | None = None
         ignored_set: set[nn.Parameter] = set()
 
@@ -166,7 +195,6 @@ class FSDPStrategy(FSDPStrategyBase):
                 param
                 for param in all_params
                 if not param.requires_grad
-                and not param.is_meta
                 and (
                     mixed_precision.param_dtype is None
                     or param.dtype == mixed_precision.param_dtype
@@ -175,13 +203,7 @@ class FSDPStrategy(FSDPStrategyBase):
             if frozen_params:
                 ignored_states = frozen_params
                 ignored_set = set(frozen_params)
-                if (
-                    Worker.torch_platform is not None
-                    and Worker.torch_platform.is_available()
-                ):
-                    target_device = torch.device(
-                        f"{Worker.torch_device_type}:{local_rank}"
-                    )
+                if has_accelerator:
                     for param in ignored_states:
                         param.data = self._move_tensor(param.data, target_device)
                 if (
@@ -276,12 +298,21 @@ class FSDPStrategy(FSDPStrategyBase):
         )
 
         cpu_offload = CPUOffload(offload_params=self.cfg.fsdp_config.cpu_offload)
+        device_id = (
+            local_rank
+            if (
+                Worker.torch_platform is not None
+                and Worker.torch_platform.is_available()
+                and Worker.torch_device_type not in (None, "cpu")
+            )
+            else torch.device("cpu")
+        )
 
         fsdp_model = FSDP(
             module=model,
             param_init_fn=init_fn,
             auto_wrap_policy=auto_wrap_policy,
-            device_id=local_rank,
+            device_id=device_id,
             sharding_strategy=sharding_strategy,
             mixed_precision=mixed_precision,
             sync_module_states=True,

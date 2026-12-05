@@ -159,8 +159,9 @@ actor:
 
   # Override the default values in hybrid_engines/fsdp
   # On >=80 GB GPUs, you can set `enable_offload: False` on rollout/actor,
-  # `sharding_strategy: "no_shard"` (~89% of backbone parameters are frozen),
-  # and `gradient_checkpointing: False` for higher training throughput.
+  # `sharding_strategy: "no_shard"` with `use_orig_params: True` (~89% of model
+  # parameters are frozen), and `gradient_checkpointing: False` for higher
+  # training throughput.
   fsdp_config:
     strategy: "fsdp"
     gradient_checkpointing: True

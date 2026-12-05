@@ -443,13 +443,6 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         per_sample_loss = per_element_loss.detach().mean(dim=(-1, -2))
         return flow_loss, per_sample_loss
 
-    @staticmethod
-    def _masked_loss_sum(per_sample_loss: torch.Tensor, mask: torch.Tensor) -> float:
-        """Return the summed loss over a boolean mask."""
-        if mask.numel() == 0 or not torch.any(mask):
-            return 0.0
-        return (per_sample_loss * mask.float()).sum().item()
-
     def forward(
         self,
         data: dict[str, torch.Tensor],
@@ -590,33 +583,48 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             .tolist()
         )
 
+        per_sample_loss_f32 = per_sample_loss.float()
+        zero = per_sample_loss_f32.new_zeros(())
+        (
+            conditional_loss_sum,
+            unconditional_loss_sum,
+            positive_conditional_loss_sum,
+            positive_unconditional_loss_sum,
+            negative_conditional_loss_sum,
+            negative_unconditional_loss_sum,
+        ) = (
+            torch.stack(
+                [
+                    torch.where(mask, per_sample_loss_f32, zero).sum()
+                    for mask in (
+                        conditional_mask,
+                        ~conditional_mask,
+                        positive_conditional_mask,
+                        positive_unconditional_mask,
+                        negative_conditional_mask,
+                        negative_unconditional_mask,
+                    )
+                ]
+            )
+            .cpu()
+            .tolist()
+        )
+
         metrics = {
             "conditional_count": conditional_count,
             "unconditional_count": unconditional_count,
-            "conditional_loss_sum": self._masked_loss_sum(
-                per_sample_loss, conditional_mask
-            ),
-            "unconditional_loss_sum": self._masked_loss_sum(
-                per_sample_loss, ~conditional_mask
-            ),
+            "conditional_loss_sum": conditional_loss_sum,
+            "unconditional_loss_sum": unconditional_loss_sum,
             "positive_label_count": positive_label_count,
             "negative_label_count": negative_label_count,
             "positive_conditional_count": positive_conditional_count,
             "positive_unconditional_count": positive_unconditional_count,
             "negative_conditional_count": negative_conditional_count,
             "negative_unconditional_count": negative_unconditional_count,
-            "positive_conditional_loss_sum": self._masked_loss_sum(
-                per_sample_loss, positive_conditional_mask
-            ),
-            "positive_unconditional_loss_sum": self._masked_loss_sum(
-                per_sample_loss, positive_unconditional_mask
-            ),
-            "negative_conditional_loss_sum": self._masked_loss_sum(
-                per_sample_loss, negative_conditional_mask
-            ),
-            "negative_unconditional_loss_sum": self._masked_loss_sum(
-                per_sample_loss, negative_unconditional_mask
-            ),
+            "positive_conditional_loss_sum": positive_conditional_loss_sum,
+            "positive_unconditional_loss_sum": positive_unconditional_loss_sum,
+            "negative_conditional_loss_sum": negative_conditional_loss_sum,
+            "negative_unconditional_loss_sum": negative_unconditional_loss_sum,
         }
 
         return flow_loss, metrics

@@ -552,6 +552,9 @@ class FSDPModelManager:
             return False
         if self._cfg.fsdp_config.get("cpu_offload", False):
             return False
+        has_dtensor = any(isinstance(param, DTensor) for param in params)
+        if has_dtensor and not all(isinstance(param, DTensor) for param in params):
+            return False
         return (
             Worker.torch_device_type == "cuda"
             and Worker.torch_platform is not None

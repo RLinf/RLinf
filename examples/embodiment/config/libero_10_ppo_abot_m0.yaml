@@ -127,8 +127,10 @@ actor:
     critic_warmup_steps: 10
 
   # On >=80 GB GPUs, since >96% of abot_m0 parameters are frozen, you can set
-  # `sharding_strategy: "no_shard"` and `gradient_checkpointing: false` to avoid
-  # per-step frozen-backbone AllGather and activation recomputation.
+  # `sharding_strategy: "no_shard"`, `use_orig_params: true`, and
+  # `gradient_checkpointing: false`, and match `actor.model.precision` to
+  # `mixed_precision.param_dtype` (e.g. `"bf16"`) so frozen weights are excluded
+  # and FSDP avoids per-step frozen-backbone AllGather and activation recomputation.
   fsdp_config:
     strategy: "fsdp"
     gradient_checkpointing: true

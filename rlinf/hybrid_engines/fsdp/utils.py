@@ -257,36 +257,58 @@ def _module_has_single_floating_dtype(module: torch.nn.Module) -> bool:
     return dtype is not None
 
 
+def _collect_pi0_fast_wrap_modules(
+    root_module: torch.nn.Module,
+) -> set[torch.nn.Module]:
+    """Collect the coarsest non-root executable modules with one floating dtype."""
+    shared_params = _collect_shared_params(root_module)
+    wrap_modules: set[torch.nn.Module] = set()
+
+    def visit(module: torch.nn.Module, is_root: bool = False) -> None:
+        if (
+            isinstance(module, (torch.nn.ModuleList, torch.nn.ModuleDict))
+            or type(module).forward is torch.nn.Module.forward
+        ):
+            for child in module.children():
+                visit(child)
+            return
+
+        has_shared = bool(shared_params) and any(
+            param in shared_params for param in module.parameters()
+        )
+        has_layer_list = any(
+            isinstance(sub, torch.nn.ModuleList)
+            for sub in module.modules()
+            if sub is not module
+        )
+        if (
+            not is_root
+            and not has_shared
+            and not has_layer_list
+            and _module_has_single_floating_dtype(module)
+        ):
+            wrap_modules.add(module)
+            return
+
+        for child in module.children():
+            visit(child)
+
+    visit(root_module, is_root=True)
+    return wrap_modules
+
+
 def _pi0_fast_dtype_auto_wrap_policy(
     module: torch.nn.Module,
     recurse: bool,
     nonwrapped_numel: int,
     *,
-    root_module: torch.nn.Module | None = None,
-    shared_params: set[torch.nn.Parameter] | None = None,
+    wrap_modules: set[torch.nn.Module],
 ) -> bool:
-    if (
-        isinstance(module, (torch.nn.ModuleList, torch.nn.ModuleDict))
-        or type(module).forward is torch.nn.Module.forward
-    ):
-        return recurse
-    has_shared = bool(shared_params) and any(
-        param in shared_params for param in module.parameters()
-    )
-    has_layer_list = any(
-        isinstance(sub, torch.nn.ModuleList)
-        for sub in module.modules()
-        if sub is not module
-    )
+    # PyTorch's _recursive_wrap skips wrapping a module when recurse=True returns
+    # False, so keep recursing and select precomputed coarse targets on recurse=False.
     if recurse:
-        if root_module is not None and module is root_module:
-            return True
-        if has_shared or has_layer_list:
-            return True
-        return not _module_has_single_floating_dtype(module)
-    if nonwrapped_numel <= 0 or has_shared:
-        return False
-    return _module_has_single_floating_dtype(module)
+        return True
+    return nonwrapped_numel > 0 and module in wrap_modules
 
 
 def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
@@ -369,8 +391,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         policies.append(
             functools.partial(
                 _pi0_fast_dtype_auto_wrap_policy,
-                root_module=module,
-                shared_params=_collect_shared_params(module),
+                wrap_modules=_collect_pi0_fast_wrap_modules(module),
             )
         )
 
