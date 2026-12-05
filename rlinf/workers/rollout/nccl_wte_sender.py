@@ -1,0 +1,422 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Broadcast training weights to external vLLM receivers using the NCCL C ABI."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import ctypes
+import logging
+import os
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from itertools import accumulate
+from typing import Any, Optional
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+_NCCL_UNIQUE_ID_BYTES = 128
+
+_TORCH_TO_NCCL_DTYPE: dict[torch.dtype, int] = {
+    torch.int8: 0,
+    torch.uint8: 1,
+    torch.int32: 2,
+    torch.int64: 4,
+    torch.float16: 6,
+    torch.float32: 7,
+    torch.float64: 8,
+    torch.bfloat16: 9,
+}
+
+_NCCL_SUM = 0
+
+
+class _NcclUniqueId(ctypes.Structure):
+    _fields_ = [("internal", ctypes.c_byte * _NCCL_UNIQUE_ID_BYTES)]
+
+
+class _NcclConfig(ctypes.Structure):
+    """NCCL 2.14 versioned config ABI; later libraries accept this prefix."""
+
+    _fields_ = [
+        ("size", ctypes.c_size_t),
+        ("magic", ctypes.c_uint),
+        ("version", ctypes.c_uint),
+        ("blocking", ctypes.c_int),
+    ]
+
+
+_NCCL_IN_PROGRESS = 7
+
+
+def _resolve_nccl_lib_path(nccl_lib_path: Optional[str] = None) -> str:
+    if nccl_lib_path and os.path.exists(nccl_lib_path):
+        return nccl_lib_path
+    env_path = os.environ.get("RLINF_WTE_NCCL_LIB")
+    if env_path and os.path.exists(env_path):
+        return env_path
+    return "libnccl.so.2"
+
+
+@contextmanager
+def _receiver_posts(clients, path, payloads, deadline):
+    """Run cancellable HTTP requests while the caller drives CUDA collectives."""
+    loop = asyncio.new_event_loop()
+
+    def serve():
+        try:
+            loop.run_forever()
+        finally:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        futures = [
+            asyncio.run_coroutine_threadsafe(
+                client.post_collective(path, body, deadline), loop
+            )
+            for client, body in zip(clients, payloads, strict=True)
+        ]
+        yield futures
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+
+
+class NcclWteSender:
+    """Trainer-side (rank 0) NCCL WTE broadcaster compatible with vLLM & vLLM-Omni."""
+
+    def __init__(
+        self,
+        device_index: int = 0,
+        nccl_lib_path: Optional[str] = None,
+        timeout: float = 120.0,
+    ) -> None:
+        if timeout <= 0:
+            raise ValueError("Expected a positive NCCL timeout")
+        self.timeout = timeout
+        self.device_index = device_index
+        self.lib_path = _resolve_nccl_lib_path(nccl_lib_path)
+        self._lib = ctypes.CDLL(self.lib_path)
+        self._comm = ctypes.c_void_p(None)
+        self._clients = ()
+        self._setup_ctypes()
+
+    def _setup_ctypes(self) -> None:
+        self._lib.ncclGetUniqueId.argtypes = [ctypes.POINTER(_NcclUniqueId)]
+        self._lib.ncclGetUniqueId.restype = ctypes.c_int
+
+        self._lib.ncclCommInitRankConfig.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_int,
+            _NcclUniqueId,
+            ctypes.c_int,
+            ctypes.POINTER(_NcclConfig),
+        ]
+        self._lib.ncclCommGetAsyncError.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        self._lib.ncclCommGetAsyncError.restype = ctypes.c_int
+        self._lib.ncclCommInitRankConfig.restype = ctypes.c_int
+
+        self._lib.ncclAllReduce.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        self._lib.ncclAllReduce.restype = ctypes.c_int
+
+        self._lib.ncclBroadcast.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        self._lib.ncclBroadcast.restype = ctypes.c_int
+
+        self._lib.ncclCommDestroy.argtypes = [ctypes.c_void_p]
+        self._lib.ncclCommDestroy.restype = ctypes.c_int
+
+        self._lib.ncclCommAbort.argtypes = [ctypes.c_void_p]
+        self._lib.ncclCommAbort.restype = ctypes.c_int
+
+        self._lib.ncclGetErrorString.argtypes = [ctypes.c_int]
+        self._lib.ncclGetErrorString.restype = ctypes.c_char_p
+
+    def _check(self, rc: int, op: str) -> None:
+        if rc != 0:
+            msg = self._lib.ncclGetErrorString(rc).decode("utf-8", errors="replace")
+            raise RuntimeError(f"NCCL {op} failed (rc={rc}): {msg}")
+
+    @property
+    def is_initialized(self) -> bool:
+        return bool(self._comm.value)
+
+    def destroy(self, abort: bool = False) -> None:
+        if self._comm.value:
+            try:
+                fn = self._lib.ncclCommAbort if abort else self._lib.ncclCommDestroy
+                op = "ncclCommAbort" if abort else "ncclCommDestroy"
+                self._check(fn(self._comm), op)
+            finally:
+                self._comm = ctypes.c_void_p(None)
+                for client in self._clients:
+                    client._wte_initialized = False
+                self._clients = ()
+
+    def _wait_collective(self, result, requests, deadline, stream=None) -> None:
+        """Poll both NCCL and HTTP so a failed receiver can unblock rank 0."""
+        if result != _NCCL_IN_PROGRESS:
+            self._check(result, "collective")
+        status = ctypes.c_int()
+        while True:
+            for request in requests:
+                if request.done():
+                    request.result()
+            self._check(
+                self._lib.ncclCommGetAsyncError(self._comm, ctypes.byref(status)),
+                "ncclCommGetAsyncError",
+            )
+            if status.value != _NCCL_IN_PROGRESS:
+                self._check(status.value, "asynchronous operation")
+                if stream is None or stream.query():
+                    return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "Timed out waiting for the NCCL weight-transfer group"
+                )
+            time.sleep(0.005)
+
+    def init_group(
+        self,
+        clients: list[Any],
+        packed: bool = False,
+        rank_offset_start: int = 1,
+        receiver_world_sizes: Optional[list[int]] = None,
+    ) -> dict[str, Any]:
+        """Join trainer rank zero to every receiver worker.
+
+        Each HTTP endpoint defaults to one rank. Pass its WTE participant count
+        (e.g. two for a TP2 service) to allocate contiguous rank ranges.
+        """
+        sizes = (
+            [1] * len(clients) if receiver_world_sizes is None else receiver_world_sizes
+        )
+        if len(sizes) != len(clients) or any(
+            type(n) is not int or n < 1 for n in sizes
+        ):
+            raise ValueError("Expected one positive worker count per receiver")
+        if packed:
+            raise ValueError("Packed NCCL broadcasts are unsupported")
+        if not clients or rank_offset_start != 1:
+            raise ValueError("Expected at least one receiver starting at rank 1")
+        if self.is_initialized:
+            self.destroy(abort=True)
+
+        torch.cuda.set_device(self.device_index)
+        uid = _NcclUniqueId()
+        self._check(self._lib.ncclGetUniqueId(ctypes.byref(uid)), "ncclGetUniqueId")
+        uid_b64 = base64.b64encode(bytes(uid.internal)).decode("ascii")
+
+        world_size = 1 + sum(sizes)
+        rank_offsets = list(accumulate(sizes, initial=rank_offset_start))
+
+        payloads = [
+            {
+                "init_info": {
+                    "nccl_unique_id_b64": uid_b64,
+                    "rank_offset": offset,
+                    "world_size": world_size,
+                    "packed": packed,
+                }
+            }
+            for offset in rank_offsets[:-1]
+        ]
+        deadline = time.monotonic() + self.timeout
+        for client in clients:
+            client._wte_initialized = False
+        with _receiver_posts(
+            clients, "/init_weight_transfer_engine", payloads, deadline
+        ) as futs:
+            try:
+                config = _NcclConfig(ctypes.sizeof(_NcclConfig), 0xCAFE_BEEF, 21400, 0)
+                result = self._lib.ncclCommInitRankConfig(
+                    ctypes.byref(self._comm), world_size, uid, 0, ctypes.byref(config)
+                )
+                self._wait_collective(result, futs, deadline)
+                # Match the float warmup in PyNcclCommunicator.from_unique_id_bytes.
+                warmup = torch.zeros(
+                    1, dtype=torch.float32, device=f"cuda:{self.device_index}"
+                )
+                stream = torch.cuda.current_stream(self.device_index)
+                ptr = ctypes.c_void_p(warmup.data_ptr())
+                result = self._lib.ncclAllReduce(
+                    ptr,
+                    ptr,
+                    1,
+                    _TORCH_TO_NCCL_DTYPE[torch.float32],
+                    _NCCL_SUM,
+                    self._comm,
+                    ctypes.c_void_p(stream.cuda_stream),
+                )
+                self._wait_collective(result, futs, deadline, stream)
+                responses = [
+                    future.result(timeout=max(0, deadline - time.monotonic()))
+                    for future in futs
+                ]
+            except BaseException:
+                self.destroy(abort=True)
+                raise
+        for client in clients:
+            client._wte_initialized = True
+        self._clients = tuple(clients)
+
+        return {"world_size": world_size, "responses": responses}
+
+    def _check_receivers(self, clients: list[Any]) -> None:
+        if not self.is_initialized:
+            raise RuntimeError("Call init_group() before updating receivers")
+        if tuple(clients) != self._clients:
+            raise ValueError("Receivers differ from the initialized group")
+
+    def broadcast_tensors(
+        self,
+        tensors: dict[str, torch.Tensor],
+        clients: list[Any],
+    ) -> list[Any]:
+        """Broadcast a batch of CUDA tensors over NCCL concurrently with HTTP /update_weights."""
+        self._check_receivers(clients)
+        torch.cuda.set_device(self.device_index)
+
+        names: list[str] = []
+        dtype_names: list[str] = []
+        shapes: list[list[int]] = []
+        cuda_tensors: list[torch.Tensor] = []
+
+        for name, tensor in tensors.items():
+            if tensor.dtype not in _TORCH_TO_NCCL_DTYPE:
+                raise ValueError(f"Unsupported NCCL dtype for {name}: {tensor.dtype}")
+            t = tensor.detach().contiguous()
+            if not t.is_cuda or t.device.index != self.device_index:
+                t = t.to(device=f"cuda:{self.device_index}", non_blocking=False)
+            names.append(name)
+            dtype_names.append(str(t.dtype).replace("torch.", ""))
+            shapes.append(list(t.shape))
+            cuda_tensors.append(t)
+
+        update_info = {
+            "names": names,
+            "dtype_names": dtype_names,
+            "shapes": shapes,
+            "src": 0,
+        }
+
+        deadline = time.monotonic() + self.timeout
+        payloads = [{"update_info": update_info}] * len(clients)
+        with _receiver_posts(clients, "/update_weights", payloads, deadline) as futs:
+            stream = torch.cuda.current_stream(self.device_index)
+            stream_ptr = ctypes.c_void_p(stream.cuda_stream)
+            try:
+                for t in cuda_tensors:
+                    ptr = ctypes.c_void_p(t.data_ptr())
+                    result = self._lib.ncclBroadcast(
+                        ptr,
+                        ptr,
+                        t.numel(),
+                        _TORCH_TO_NCCL_DTYPE[t.dtype],
+                        0,
+                        self._comm,
+                        stream_ptr,
+                    )
+                    self._wait_collective(result, futs, deadline)
+                self._wait_collective(0, futs, deadline, stream)
+                return [
+                    future.result(timeout=max(0, deadline - time.monotonic()))
+                    for future in futs
+                ]
+            except BaseException:
+                self.destroy(abort=True)
+                raise
+
+    def sync_weights(
+        self,
+        tensors: dict[str, torch.Tensor],
+        clients: list[Any],
+        weight_version: Optional[str] = None,
+        lora_adapter: Optional[dict[str, Any]] = None,
+        reset_prefix_cache: Optional[bool] = None,
+        chunk_size: int = 128,
+    ) -> dict[str, Any]:
+        """Update each receiver; callers must quiesce inference during the transfer.
+
+        A finish error may leave receivers at different versions. Check each
+        receiver and restore a consistent checkpoint before resuming traffic.
+        """
+        self._check_receivers(clients)
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        update_id = uuid.uuid4().hex
+        pending = []
+        starts = []
+        finishes = []
+        try:
+            for client in clients:
+                starts.append(
+                    client.start_weight_update(
+                        weight_version=weight_version,
+                        lora_adapter=lora_adapter,
+                        update_id=update_id,
+                    )
+                )
+                pending.append(client)
+            items = list(tensors.items())
+            for i in range(0, len(items), chunk_size):
+                self.broadcast_tensors(dict(items[i : i + chunk_size]), clients)
+            for client in clients:
+                finishes.append(
+                    client.finish_weight_update(
+                        weight_version=weight_version,
+                        reset_prefix_cache=reset_prefix_cache,
+                        update_id=update_id,
+                    )
+                )
+                pending.remove(client)
+        except Exception:
+            for client in pending:
+                try:
+                    client.abort_weight_update(update_id=update_id)
+                except Exception:
+                    logger.exception("Could not abort receiver weight update")
+            raise
+        return {"starts": starts, "finishes": finishes}
