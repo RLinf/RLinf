@@ -2516,3 +2516,31 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+@pytest.mark.parametrize("strategy_name", ["FSDPStrategy", "FSDP2Strategy"])
+@pytest.mark.parametrize("capturable", [False, True])
+def test_onload_optimizer_keeps_cpu_step_unless_capturable(
+    strategy_name, capturable, monkeypatch
+):
+    """AdamW's CPU ``step`` must stay on CPU unless the optimizer is capturable."""
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    strategy_cls = {"FSDPStrategy": FSDPStrategy, "FSDP2Strategy": FSDP2Strategy}[
+        strategy_name
+    ]
+    for module in ("fsdp", "fsdp2"):
+        monkeypatch.setattr(
+            f"rlinf.hybrid_engines.fsdp.strategy.{module}.clear_memory", lambda: None
+        )
+    param = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([param], lr=1e-3)
+    optimizer.param_groups[0]["capturable"] = capturable
+    # Stepping a capturable AdamW needs a GPU, so build the state by hand.
+    state = optimizer.state[param]
+    state.update(step=torch.tensor(1.0), exp_avg=torch.zeros(2))
+    # Without a GPU, "meta" stands in for the accelerator device.
+    strategy_cls.onload_optimizer(None, optimizer, torch.device("meta"))
+    assert state["exp_avg"].device.type == "meta"
+    assert (state["step"].device.type == "meta") == capturable

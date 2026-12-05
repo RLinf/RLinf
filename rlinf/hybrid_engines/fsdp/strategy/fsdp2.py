@@ -144,14 +144,22 @@ class FSDP2Strategy(FSDPStrategyBase):
             - optimizer (Optimizer): The optimizer.
             - device (torch.device): The target device.
         """
-        for st in optimizer.state.values():
-            if not isinstance(st, dict):
-                continue
-            for k, v in list(st.items()):
-                if torch.is_tensor(v):
-                    if v.device != device:
-                        st[k] = v.detach().to(device, non_blocking=True)
-                        del v
+        target = torch.device(device)
+        for param_group in optimizer.param_groups:
+            # Non-fused, non-capturable optimizers keep ``step`` on CPU so that
+            # ``step.item()`` does not synchronize the GPU stream.
+            keep_step_on_cpu = not (
+                param_group.get("fused") or param_group.get("capturable")
+            )
+            for param in param_group["params"]:
+                st = optimizer.state.get(param)
+                if not isinstance(st, dict):
+                    continue
+                for k, v in list(st.items()):
+                    if k == "step" and keep_step_on_cpu:
+                        continue
+                    if torch.is_tensor(v) and v.device != target:
+                        st[k] = v.detach().to(target, non_blocking=True)
         clear_memory()
 
     def clip_grad_norm_(
