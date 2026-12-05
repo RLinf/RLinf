@@ -250,8 +250,10 @@ class MAFSDPActor(FSDPActor):
         self,
         batch: DynamicActorBatch,
         compute_ref_logprobs: bool,
-    ) -> tuple[TokenRows, Optional[TokenRows]]:
-        """Return detached CPU probability rows in the input sequence order."""
+        *,
+        recompute_logprobs: bool = True,
+    ) -> tuple[Optional[TokenRows], Optional[TokenRows]]:
+        """Compute selected policy/reference probability rows in input sequence order."""
         count = len(batch["input_ids"])
         # A DP peer can need more forward calls than this rank has real rows.
         batch = pad_actor_batch_rows(
@@ -278,9 +280,12 @@ class MAFSDPActor(FSDPActor):
                 rows = [rows[i] for i in get_reverse_idx(sum(dbs_indices, []))]
             return rows[:count]
 
-        recomputed_logprobs = forward_rows()
+        recomputed_logprobs = forward_rows() if recompute_logprobs else None
         ref_logprobs = None
         if compute_ref_logprobs:
+            assert self.ref_policy_state_dict is not None, (
+                "Reference policy state dict is required to compute reference logprobs"
+            )
             with cpu_weight_swap(self, self.ref_policy_state_dict, is_fsdp=True):
                 ref_logprobs = forward_rows()
         return recomputed_logprobs, ref_logprobs
@@ -356,12 +361,19 @@ class MAFSDPActor(FSDPActor):
         old_logprobs = m_batch.get("recomputed_logprobs")
         if old_logprobs is None:
             old_logprobs = m_batch["rollout_logprobs"]
-        advantages = m_batch["advantages"] * m_batch["loss_scales"]
+        loss_mask = self.get_response_loss_mask(m_batch)
+        loss_scales = m_batch["loss_scales"]
+        if "group_level" in self.cfg.algorithm.get("loss_scales", []):
+            if self.cfg.algorithm.loss_agg_func == "token-mean":
+                token_counts = loss_mask.sum(dim=-1, keepdim=True)
+                reduction_scale = token_counts.sum() / token_counts.clamp_min(1)
+            else:
+                reduction_scale = loss_mask.any(dim=-1).sum()
+            loss_scales = loss_scales * reduction_scale * self.gradient_accumulation
+        advantages = m_batch["advantages"] * loss_scales
         ref_logprobs = None
         if "ref_logprobs" in m_batch:
             ref_logprobs = m_batch["ref_logprobs"]
-
-        loss_mask = self.get_response_loss_mask(m_batch)
 
         clip_ratio = self.cfg.algorithm.ratio_clip_eps
         clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
@@ -388,14 +400,14 @@ class MAFSDPActor(FSDPActor):
 
         entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = self.loss_agg_func(entropy * loss_scales, mask=loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
         kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
-            kl_loss = self.loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
+            kl_loss = self.loss_agg_func(kld * loss_scales, loss_mask)
             loss = loss + kl_loss * self.kl_beta
 
         # add to log
@@ -469,6 +481,18 @@ class MAFSDPActor(FSDPActor):
             "recomputed_logprobs" in global_batch or "rollout_logprobs" in global_batch
         )
 
+        if (
+            self.kl_beta > 0 or self.reinpp_kl_beta > 0
+        ) and "ref_logprobs" not in global_batch:
+            self._load_weight_and_optimizer()
+            self.model.eval()
+            with self.worker_timer(), torch.no_grad():
+                _, global_batch["ref_logprobs"] = self.inference_step(
+                    global_batch,
+                    compute_ref_logprobs=True,
+                    recompute_logprobs=False,
+                )
+
         global_batch = self.compute_advantages_and_returns(global_batch)
         global_batch["loss_scales"] = [
             mask.float() for mask in global_batch["response_mask"]
@@ -490,6 +514,8 @@ class MAFSDPActor(FSDPActor):
 
         scale_context = {
             "folding_scale": [],
+            "group_scale_in_loss": True,
+            "loss_agg_func": self.cfg.algorithm.loss_agg_func,
             "enable_scale_of_group": False,
             "actor_global_batch_size": (
                 self.cfg.data.rollout_batch_size
@@ -534,12 +560,17 @@ class MAFSDPActor(FSDPActor):
         training_metrics_list = []
         with self.worker_timer("run_training"):
             for mini_batch in mini_batches:
-                if not mini_batch["input_ids"]:
+                valid_tokens = torch.tensor(
+                    sum(mask.sum().item() for mask in mini_batch["response_mask"]),
+                    device=self.torch_platform.current_device(),
+                )
+                torch.distributed.all_reduce(valid_tokens)
+                if valid_tokens.item() == 0:
                     continue
                 mean_metric_dict = self.training_step(batch=mini_batch)
                 training_metrics_list.append(mean_metric_dict)
 
-            if not self.lr_sched_sync_with_optim:
+            if training_metrics_list and not self.lr_sched_sync_with_optim:
                 self.lr_scheduler.step()
 
         return rollout_metrics, training_metrics_list

@@ -32,14 +32,15 @@ def group_scale(context: dict, batch: DynamicActorBatch) -> DynamicActorBatch:
 
     Concretely, it rescales the current advantages so that the effective batch
     contribution matches the configured actor global batch size after dynamic
-    batches are merged across data-parallel workers.
+    batches are merged across data-parallel workers. With `group_scale_in_loss`,
+    normalize summed row contributions for both policy and KL terms.
 
     Args:
         context (dict): Shared scaling context built in `run_training`.
         batch (dict): Dynamic rollout batch containing `idx_to_traj` and `advantages`.
 
     Returns:
-        dict: The input batch with group-normalized advantages.
+        dict: The input batch with group-normalized advantages or loss weights.
     """
     folding_scale = context["folding_scale"]
     assert "group_level" not in folding_scale, (
@@ -50,10 +51,13 @@ def group_scale(context: dict, batch: DynamicActorBatch) -> DynamicActorBatch:
 
     num_sequence = len(batch["idx_to_traj"])
     dp_world_size = context.get("data_parallel_world_size", 1)
-    # Convert the local dynamic-turn count back to the effective global batch
-    # normalization used by the actor update.
-    group_scale = num_sequence * dp_world_size / context["actor_global_batch_size"]
-    batch["advantages"] = [row * group_scale for row in batch["advantages"]]
+    group_scale = dp_world_size / context["actor_global_batch_size"]
+    if context.get("group_scale_in_loss", False):
+        batch["loss_scales"] = [row * group_scale for row in batch["loss_scales"]]
+    else:
+        batch["advantages"] = [
+            row * num_sequence * group_scale for row in batch["advantages"]
+        ]
     return batch
 
 
@@ -177,7 +181,7 @@ def turn_scale(
             masked_counts = [
                 batch["response_mask"][idx].sum().item() for idx in sub_traj_idxes
             ]
-            masked_count_all = sum(masked_counts)
+            masked_count_all = max(sum(masked_counts), 1)
             for i, idx in enumerate(sub_traj_idxes):
                 # `agent_scale` already applied 1 / T_{i,a}. Multiply by
                 # T_{i,a} * |o_t| / sum_t |o_t| so the combined factor becomes
@@ -195,7 +199,11 @@ def restore_source_dp_normalization(
     device: torch.device | str,
 ) -> None:
     """Retain source-DP loss weights after group redistribution and folding."""
-    if "group_level" not in context["folding_scale"] or "extra:source_dp" not in batch:
+    if (
+        context.get("group_scale_in_loss", False)
+        or "group_level" not in context["folding_scale"]
+        or "extra:source_dp" not in batch
+    ):
         return
     sources = batch["extra:source_dp"].long()
     counts = torch.bincount(

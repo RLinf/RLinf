@@ -1265,7 +1265,12 @@ class DynamicRolloutResult:
                     split_params["loss_scales"][idx].masked_fill(
                         ~split_params["response_mask"][idx], 0
                     )
-                    * (masked_count_all / masked_counts[i])
+                    * (
+                        masked_count_all / max(masked_counts[i], 1)
+                        if context.get("loss_agg_func", "token-mean")
+                        != "seq-mean-token-sum"
+                        else 1
+                    )
                     for i, idx in enumerate(idxes)
                 ]
                 split_params["loss_scales"][suffix] = torch.stack(value).sum(dim=0)
@@ -1306,7 +1311,9 @@ class DynamicRolloutResult:
         packed_batch["idx_to_traj"] = new_idx_to_traj
         num_sequence_after = len(new_idx_to_traj)
         folding_scale = context.get("folding_scale", [])
-        if "group_level" in folding_scale:
+        if "group_level" in folding_scale and not context.get(
+            "group_scale_in_loss", False
+        ):
             ratio = num_sequence_after / num_sequence
             packed_batch["loss_scales"] = [
                 row * ratio for row in packed_batch["loss_scales"]
