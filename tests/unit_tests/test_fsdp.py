@@ -2157,7 +2157,7 @@ def test_multi_turn_fsdp_receive_and_advantages_use_shared_rows(
 @pytest.mark.parametrize("dense", [False, True])
 def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-    from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl
+    from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl_sums
 
     batch = _multi_turn_batch()
     batch["rollout_logprobs"] = [
@@ -2168,8 +2168,59 @@ def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     ]
     if dense:
         batch = DynamicRolloutResult.materialize_actor_batch(batch, 32, 0)
-    gap = compute_rollout_train_kl(batch, batch["response_mask"])
-    torch.testing.assert_close(gap, torch.tensor((2 * 0.2 + 5 * 0.3 + 9 * 0.4) / 16))
+    gap_sum, tokens = compute_rollout_train_kl_sums(batch, batch["response_mask"])
+    torch.testing.assert_close(gap_sum, torch.tensor(2 * 0.2 + 5 * 0.3 + 9 * 0.4))
+    assert int(tokens) == 16
+
+
+def test_fsdp_rollout_train_kl_covers_every_micro_batch(tmp_path, monkeypatch):
+    import inspect
+    from types import SimpleNamespace
+
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    def micro_batch(mask, gap):
+        rollout = torch.full((1, 3), -1.0)
+        return {
+            "input_ids": torch.ones(1, 5, dtype=torch.long),
+            "response_mask": torch.tensor([[True, True] + mask]),
+            "rollout_logprobs": rollout,
+            "recomputed_logprobs": rollout + gap,
+        }
+
+    micro_batches = [
+        micro_batch([True, True, False], 0.1),
+        micro_batch([True, True, True], 0.4),
+    ]
+    actor = object.__new__(FSDPActor)
+    actor.micro_batch_size = 1
+    actor.response_len = 3
+    actor.enable_dynamic_batch_size = False
+    actor.max_tokens_per_mbs = None
+    actor.lr_sched_sync_with_optim = False
+    actor.optimizer = SimpleNamespace(zero_grad=lambda: None)
+    actor._split_to_micro_batch = lambda *args, **kwargs: (
+        iter(micro_batches),
+        len(micro_batches),
+        None,
+    )
+    actor.forward_backward_batch = lambda idx, m_batch, cnt: {
+        "actor/final_loss": torch.tensor(0.0)
+    }
+    actor.optimizer_step = lambda: (0.0, [1e-5])
+
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1
+    )
+    try:
+        metrics = inspect.unwrap(FSDPActor.training_step)(
+            actor, {"input_ids": torch.ones(2, 5, dtype=torch.long)}
+        )
+    finally:
+        dist.destroy_process_group()
+
+    assert metrics["actor/rollout_train_kl"] == pytest.approx((2 * 0.1 + 3 * 0.4) / 5)
 
 
 def _prefix_async_uneven_replay(rank, rendezvous):
