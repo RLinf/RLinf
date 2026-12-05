@@ -116,7 +116,7 @@ FSDP 与 Megatron 多 Agent worker 会把同一套 batch 字段与配置传入�
    * - 参数
      - 内容
    * - ``extra_fields``
-     - 来自 ``DynamicRolloutResult.extra_fields_train`` 的每轮训练元数据字典，键名已去掉 ``extra:`` 前缀。
+     - 来自 ``DynamicRolloutResult.extra_fields_train`` 的每轮训练元数据字典，保留原键名。
    * - ``prompt_lengths``
      - 每轮 prompt token 长度的一维张量，用于恢复单条轨迹内各轮的时间顺序。
    * - ``is_end``
@@ -126,7 +126,7 @@ FSDP 与 Megatron 多 Agent worker 会把同一套 batch 字段与配置传入�
    * - ``algorithm_cfg``
      - 完整的 ``algorithm`` 配置字典，便于读取自定义 YAML 超参数。
 
-下面示例将每轮奖励与来自 ``DynamicRolloutResult.extra_fields_train["step_signal"]`` 的步级信号组合计算优势：
+下面示例将每轮 Reward 与 ``DynamicRolloutResult.extra_fields_train["step_signal"]`` 中的步级信号结合，计算 Advantage：
 
 .. code-block:: python
 

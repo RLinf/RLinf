@@ -116,7 +116,7 @@ Both FSDP and Megatron multi-agent workers pass the same batch and config fields
    * - Argument
      - Contents
    * - ``extra_fields``
-     - Dictionary of per-turn training metadata from ``DynamicRolloutResult.extra_fields_train`` with the ``extra:`` prefix stripped.
+     - Dictionary of per-turn training metadata populated from ``DynamicRolloutResult.extra_fields_train`` under the same keys.
    * - ``prompt_lengths``
      - 1D tensor of prompt token counts per turn, used to order turns within a trajectory.
    * - ``is_end``
