@@ -790,11 +790,6 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 )
 
         optim_cfg = cfg.get("optim", None) or {}
-        if optim_cfg.get("use_fp32_master_params", False):
-            validate_fp32_master_adamw_config(
-                strategy=cfg.fsdp_config.strategy,
-                sharding_strategy=cfg.fsdp_config.sharding_strategy,
-            )
         if optim_cfg.get("streamed_adamw", False):
             if optim_cfg.get("use_fp32_master_params", False):
                 raise ValueError(
@@ -814,6 +809,11 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                     "optim.streamed_adamw_chunk_bytes must be positive, "
                     f"got {chunk_bytes}."
                 )
+        if optim_cfg.get("use_fp32_master_params", False):
+            validate_fp32_master_adamw_config(
+                strategy=cfg.fsdp_config.strategy,
+                sharding_strategy=cfg.fsdp_config.sharding_strategy,
+            )
 
     return cfg
 

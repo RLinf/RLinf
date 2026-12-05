@@ -2872,6 +2872,11 @@ def test_fsdp_streamed_adamw_rejects_conflicting_configs():
                 "fsdp_config": {
                     "strategy": "fsdp2",
                     "sharding_strategy": "full_shard",
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    },
                     "amp_autocast": {"enabled": False, "precision": "bf16"},
                     "grad_scaler": {"enabled": grad_scaler_enabled},
                 },
