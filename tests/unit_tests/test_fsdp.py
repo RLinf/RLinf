@@ -2173,25 +2173,23 @@ def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     assert int(tokens) == 16
 
 
-def test_fsdp_rollout_train_kl_covers_every_micro_batch(tmp_path, monkeypatch):
+def _kl_micro_batch(mask, gap):
+    rollout = torch.full((1, 3), -1.0)
+    return {
+        "input_ids": torch.ones(1, 5, dtype=torch.long),
+        "response_mask": torch.tensor([[True, True] + mask]),
+        "rollout_logprobs": rollout,
+        "recomputed_logprobs": rollout + gap,
+    }
+
+
+def _kl_training_step(micro_batches, rendezvous, rank, world_size):
     import inspect
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
-    def micro_batch(mask, gap):
-        rollout = torch.full((1, 3), -1.0)
-        return {
-            "input_ids": torch.ones(1, 5, dtype=torch.long),
-            "response_mask": torch.tensor([[True, True] + mask]),
-            "rollout_logprobs": rollout,
-            "recomputed_logprobs": rollout + gap,
-        }
-
-    micro_batches = [
-        micro_batch([True, True, False], 0.1),
-        micro_batch([True, True, True], 0.4),
-    ]
     actor = object.__new__(FSDPActor)
     actor.micro_batch_size = 1
     actor.response_len = 3
@@ -2209,18 +2207,46 @@ def test_fsdp_rollout_train_kl_covers_every_micro_batch(tmp_path, monkeypatch):
     }
     actor.optimizer_step = lambda: (0.0, [1e-5])
 
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
     dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=15),
     )
     try:
-        metrics = inspect.unwrap(FSDPActor.training_step)(
-            actor, {"input_ids": torch.ones(2, 5, dtype=torch.long)}
-        )
+        with patch.object(Worker, "torch_platform", torch.cpu):
+            return inspect.unwrap(FSDPActor.training_step)(
+                actor,
+                {"input_ids": torch.ones(len(micro_batches), 5, dtype=torch.long)},
+            )
     finally:
         dist.destroy_process_group()
 
+
+def test_fsdp_rollout_train_kl_covers_every_micro_batch(tmp_path):
+    micro_batches = [
+        _kl_micro_batch([True, True, False], 0.1),
+        _kl_micro_batch([True, True, True], 0.4),
+    ]
+    metrics = _kl_training_step(micro_batches, tmp_path / "init", 0, 1)
+
     assert metrics["actor/rollout_train_kl"] == pytest.approx((2 * 0.1 + 3 * 0.4) / 5)
+
+
+def _kl_two_rank_worker(rank, rendezvous):
+    # Rank 0 has 2 tokens at gap 0.1 and rank 1 has 3 at gap 0.4: the token-weighted
+    # mean is 0.28, while averaging the two rank means would give 0.25.
+    mask, gap = ([True, True, False], 0.1) if rank == 0 else ([True, True, True], 0.4)
+    metrics = _kl_training_step([_kl_micro_batch(mask, gap)], rendezvous, rank, 2)
+
+    assert metrics["actor/rollout_train_kl"] == pytest.approx((2 * 0.1 + 3 * 0.4) / 5)
+
+
+def test_fsdp_rollout_train_kl_weights_tokens_across_ranks(tmp_path):
+    torch.multiprocessing.spawn(
+        _kl_two_rank_worker, args=(str(tmp_path / "kl-ranks"),), nprocs=2, join=True
+    )
 
 
 def _prefix_async_uneven_replay(rank, rendezvous):
@@ -2323,16 +2349,14 @@ def _make_ema_model_manager(
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
+        None
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None
-    strategy.get_model_state_dict.side_effect = (
-        lambda m, cpu_offload, full_state_dict: {
-            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
-        }
-    )
+    strategy.get_model_state_dict.side_effect = lambda m, cpu_offload, full_state_dict: {
+        k: v.detach().cpu().clone() for k, v in m.state_dict().items()
+    }
     strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
 
     def _fake_save_checkpoint(
