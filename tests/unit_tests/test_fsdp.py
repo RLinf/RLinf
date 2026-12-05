@@ -3646,3 +3646,50 @@ def test_qwen3_8_4node_sft_config_composes_cleanly():
     assert cfg.actor.optim.total_training_steps is None
     assert cfg.actor.fsdp_config.activation_cpu_offload is False
     assert cfg.actor.fsdp_config.strategy == "fsdp2"
+
+
+def test_ma_fsdp_actor_owns_and_reuses_activation_offload_pool(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.workers.actor import ma_fsdp_actor_worker
+
+    created_pools = []
+    seen_kwargs = []
+
+    class _FakePool:
+        def __init__(self, max_pool_bytes=None):
+            self.max_pool_bytes = max_pool_bytes
+            created_pools.append(self)
+
+    def _fake_offload_ctx(**kwargs):
+        seen_kwargs.append(kwargs)
+        return nullcontext()
+
+    monkeypatch.setattr(ma_fsdp_actor_worker, "PinnedActivationPool", _FakePool)
+    monkeypatch.setattr(
+        ma_fsdp_actor_worker, "activation_cpu_offload_context", _fake_offload_ctx
+    )
+
+    actor = ma_fsdp_actor_worker.MAFSDPActor.__new__(ma_fsdp_actor_worker.MAFSDPActor)
+    actor._activation_cpu_offload = True
+    actor._activation_cpu_offload_pin_memory = True
+    actor._activation_cpu_offload_gpu_limit_bytes = 0
+    actor._activation_cpu_offload_pinned_pool_bytes = 4 * (1024**3)
+    actor._activation_offload_pool = None
+
+    with actor._activation_offload_context():
+        pass
+    with actor._activation_offload_context():
+        pass
+
+    assert len(created_pools) == 1
+    assert created_pools[0].max_pool_bytes == 4 * (1024**3)
+    assert seen_kwargs[0]["pinned_pool"] is created_pools[0]
+    assert seen_kwargs[1]["pinned_pool"] is created_pools[0]
+    assert seen_kwargs[0]["enabled"] is True
+
+    with torch.no_grad():
+        with actor._activation_offload_context():
+            pass
+    assert seen_kwargs[2]["enabled"] is False
+    assert seen_kwargs[2]["pinned_pool"] is None

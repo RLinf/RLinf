@@ -40,6 +40,7 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 from rlinf.hybrid_engines.fsdp.utils import (
+    PinnedActivationPool,
     activation_cpu_offload_context,
     pack_fsdp_input,
     unpack_fsdp_logprobs,
@@ -142,17 +143,27 @@ class MAFSDPActor(FSDPActor):
             if pinned_pool_gb is not None
             else None
         )
+        self._activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor pulls balanced dynamic groups per step, not streaming micro-batches."""
         return False
 
     def _activation_offload_context(self):
+        enabled = self._activation_cpu_offload and torch.is_grad_enabled()
+        pinned_pool = None
+        if enabled and self._activation_cpu_offload_pin_memory:
+            if self._activation_offload_pool is None:
+                self._activation_offload_pool = PinnedActivationPool(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+            pinned_pool = self._activation_offload_pool
         return activation_cpu_offload_context(
-            enabled=self._activation_cpu_offload and torch.is_grad_enabled(),
+            enabled=enabled,
             pin_memory=self._activation_cpu_offload_pin_memory,
             gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
             pinned_pool_max_bytes=self._activation_cpu_offload_pinned_pool_bytes,
+            pinned_pool=pinned_pool,
         )
 
     def _processor_or_load(self) -> Any:
