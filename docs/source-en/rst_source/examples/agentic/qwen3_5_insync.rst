@@ -120,4 +120,30 @@ Visualization and Results
 
 Watch training progress with ``tensorboard --logdir ./logs --port 6006``; see :doc:`Training metrics </rst_source/reference/metrics>` for metric definitions.
 
-From the SFT checkpoint, 10 steps of 8 prompts × 8 samples on 4 GPUs raised the mean reward from 0.45 to 0.74; in 54 of the 80 groups, the 8 samples did not all receive the same reward.
+From the SFT checkpoint, 10 steps of 8 prompts × 8 samples on 4 GPUs ran end to end. In 54 of the 80 groups, the 8 samples did not all receive the same reward. Each step draws new states, so the step mean reward follows the batch's difficulty:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Step
+     - 0
+     - 1
+     - 2
+     - 3
+     - 4
+     - 5
+     - 6
+     - 7
+     - 8
+     - 9
+   * - Mean reward
+     - 0.45
+     - 0.31
+     - −0.08
+     - −0.13
+     - −0.14
+     - 0.36
+     - 0.13
+     - 0.54
+     - 0.63
+     - 0.74
