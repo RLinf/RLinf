@@ -1,5 +1,5 @@
 SO-101 Setup, SFT, and HG-DAgger
-=========================================
+================================
 
 .. figure:: https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/SO101_Follower.webp
    :align: center
@@ -20,7 +20,7 @@ Collect demonstrations and evaluate on the Linux machine connected to the arm. T
    .. grid-item-card:: Robot
       :text-align: center
 
-      SO-101 follower · gripper · optional leader
+      SO-101 follower · gripper · leader
 
    .. grid-item-card:: Sensors & Teleop
       :text-align: center
@@ -35,7 +35,7 @@ Collect demonstrations and evaluate on the Linux machine connected to the arm. T
    .. grid-item-card:: Hardware
       :text-align: center
 
-      Linux robot node · GPU training node for online HG-DAgger
+      Linux GPU robot node · second GPU training node for online HG-DAgger
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -51,9 +51,9 @@ Observation and Action
    * - Action
      - Canonical 6-D target (five absolute joint angles in radians plus gripper opening ``0=closed, 1=open``), padded to 32-D for ``pi05_so101_joint``.
    * - Reward
-     - Operator-labeled via keyboard during collection and evaluation (``a`` start/discard, ``b`` segment/failure, ``c`` success).
+     - Operator-labeled via keyboard during collection, evaluation, and HG-DAgger (``a`` start/discard, ``b`` segment/failure, ``c`` success, ``Space`` leader takeover in HG-DAgger).
    * - Prompt
-     - ``task_description`` in the collection and evaluation YAML configs (must match SFT).
+     - ``task_description`` in the collection, evaluation, and HG-DAgger YAML configs (must match SFT).
 
 Hardware and Safety
 -------------------
@@ -66,10 +66,12 @@ Hardware and Safety
      - Requirement
    * - Follower
      - SO-101 arm with gripper, servo controller, and kit power supply.
-   * - Leader (optional)
-     - SO-101 leader arm on a second USB serial port for teleoperation and data collection.
+   * - Leader
+     - SO-101 leader arm on a second USB serial port; required for teleoperation, demonstration collection, and online HG-DAgger.
    * - Controller machine
-     - Linux computer with USB connection(s) to the Feetech servo controller(s) and camera; GPU for OpenPI SFT and evaluation.
+     - Linux computer with USB connection(s) to the Feetech servo controller(s) and camera; requires a GPU for OpenPI SFT, evaluation, and HG-DAgger inference.
+   * - Training node (HG-DAgger)
+     - Second GPU Linux node on the same Ray cluster to train the actor during online HG-DAgger.
 
 For an unassembled arm, follow the `LeRobot SO-101 guide <https://huggingface.co/docs/lerobot/so101>`__ and assign motor IDs individually before completing the daisy chain.
 
@@ -250,13 +252,7 @@ Setup and Run
          * - ``cluster.node_groups``
            - In the ``so101`` group, fill in the follower's ``serial_port`` and ``calibration_id``, the camera's ``camera_serials``, and a readable ``RLINF_KEYBOARD_DEVICE``. Set ``RLINF_COMM_NET_DEVICES`` in each group to its node's interface.
 
-      If the camera loses frames, ``env.train.override_cfg.camera_reopen_attempts``
-      sets the read and reopen budget per step. Exhausting the budget fails that step.
-
-      Before starting Ray, export ``RLINF_NODE_RANK`` and ``RLINF_COMM_NET_DEVICES`` on
-      each node so Ray inherits the local settings. Set ``GLOO_SOCKET_IFNAME`` and
-      ``NCCL_SOCKET_IFNAME`` if your cluster requires them. Follow
-      :doc:`Multi-Node Setup </rst_source/guides/multi_node>` to start the cluster.
+      Follow :doc:`/rst_source/guides/realworld_robot` to connect rank 0 (head) and rank 1 (robot) to the same Ray cluster.
 
       From the repository root on rank 0, launch training:
 
@@ -276,7 +272,7 @@ Setup and Run
 
       * ``a`` starts a policy rollout. During a rollout, it discards the episode.
       * ``Space`` transfers control to the leader. Press it again to return control to the policy.
-      * ``c`` marks the episode successful. The archive ends at the last action before this key's safety hold.
+      * ``c`` marks the episode successful and holds the follower's pose to end the episode safely. The archive ends at the last action before this safety hold.
 
       The environment checks for takeover before each action. With
       ``env.train.smooth_intervene: true``, continued manual control skips policy
@@ -286,71 +282,54 @@ Setup and Run
 
       **3. Inspect the data and training**
 
-      The intervention flag records who drove each frame. Its use depends on the dataset:
+      The actor receives completed episodes at the end of each rollout round (1,000 steps) and saves a checkpoint every 200 updates (set ``runner.save_interval: -1`` to disable automatic checkpoints while keeping archives). Monitor metrics in TensorBoard as shown in Results and Troubleshooting below, and compare task success by evaluating the starting and updated checkpoints without takeovers on the same task and placements.
 
-      .. list-table::
-         :header-rows: 1
-         :widths: 25 75
+      .. dropdown:: Intervention flags, archive knobs, and frame stats
 
-         * - Data
-           - What it contains
-         * - Online archive
-           - Each successful episode contains the actions actually executed. Leader-driven frames have ``intervene_flag=True``. Policy actions and handback holds have a false flag.
-         * - Online training windows
-           - With ``only_save_expert: true``, every non-padded step in a sampled window must have a true flag.
-         * - Mixed offline SFT data
-           - Original leader demonstrations also have true flags. To combine them with corrections for offline SFT, select the correction segments before merging, or keep a separate source label to distinguish demonstrations from takeovers later.
+         The intervention flag records who drove each frame:
 
-      By default ``algorithm.dagger.online_lerobot.data_path`` points to
-      ``${runner.logger.log_path}/online_lerobot``. A new directory starts with no
-      online samples. Reusing a directory restores valid shards. An incomplete or
-      incompatible shard stops startup.
+         .. list-table::
+            :header-rows: 1
+            :widths: 25 75
 
-      The actor receives completed episodes at the end of each rollout round
-      (1,000 environment steps, or 50 chunks of 20). The template's ``min_frames: 1``
-      lets you verify the first update with one eligible window. For training, raise
-      the threshold to collect more corrections before updates start.
+            * - Data
+              - What it contains
+            * - Online archive
+              - Each successful episode contains the executed actions. Leader-driven frames have ``intervene_flag=True``; policy actions and handback holds have ``intervene_flag=False``.
+            * - Online training windows
+              - With ``only_save_expert: true``, every non-padded step in a sampled window must have ``intervene_flag=True``.
+            * - Mixed offline SFT data
+              - Original leader demonstrations also have ``intervene_flag=True``. To combine them with corrections for offline SFT, select correction segments before merging or keep a separate source label.
 
-      After an archive is written, open a shell in its root (the run's
-      ``online_lerobot`` directory by default). The same command works from a merged
-      dataset root. It reports total frames and teleoperated frames, including their
-      share of the dataset:
+         Key archive and recovery knobs:
 
-      .. code-block:: bash
+         * ``algorithm.dagger.online_lerobot.data_path`` defaults to ``${runner.logger.log_path}/online_lerobot``. A new directory starts empty; reusing one restores valid shards and stops startup on incomplete or incompatible shards.
+         * ``algorithm.dagger.online_lerobot.min_frames`` defaults to ``1`` so you can verify the first update with one eligible window; raise it to collect more corrections before updates start.
+         * ``env.train.override_cfg.camera_reopen_attempts`` sets the per-step camera read and reopen budget before a step fails.
 
-         python - <<'PY'
-         from pathlib import Path
-         import numpy as np
-         import pyarrow.parquet as pq
+         From an archive root (``online_lerobot`` by default) or a merged dataset root, print total frames, teleoperated frames, and their share:
 
-         files = sorted(Path.cwd().glob("**/data/**/*.parquet"))
-         if not files:
-             raise SystemExit(f"No archived frame files in {Path.cwd()}")
-         flags = pq.read_table(files, columns=["intervene_flag"]).column(0)
-         human = np.asarray(flags.to_pylist(), dtype=bool).reshape(-1)
-         print(f"frames={human.size} teleoperated={human.sum()} share={human.mean():.1%}")
-         PY
+         .. code-block:: bash
 
-      From the repository root on the head node, monitor training with TensorBoard:
+            python - <<'PY'
+            from pathlib import Path
+            import numpy as np
+            import pyarrow.parquet as pq
 
-      .. code-block:: bash
-
-         tensorboard --logdir logs
-
-      Compare ``train/lerobot_dataset/physical_frames`` (all received frames) with
-      ``train/lerobot_dataset/logical_samples`` (eligible window starts).
-      ``train/dagger/actor_loss`` measures loss on sampled corrections. Use the run's
-      ``worker_logs`` directory to check accepted and filtered episodes and pending frames.
-
-      The template saves a checkpoint every 200 updates. Set ``runner.save_interval: -1``
-      to disable automatic checkpoints and keep archiving episodes. To measure task
-      success, evaluate the starting and updated checkpoints without takeovers on the same
-      task and starting placements.
+            files = sorted(Path.cwd().glob("**/data/**/*.parquet"))
+            if not files:
+                raise SystemExit(f"No archived frame files in {Path.cwd()}")
+            flags = pq.read_table(files, columns=["intervene_flag"]).column(0)
+            human = np.asarray(flags.to_pylist(), dtype=bool).reshape(-1)
+            print(f"frames={human.size} teleoperated={human.sum()} share={human.mean():.1%}")
+            PY
 
 Results and Troubleshooting
 ---------------------------
 
-Monitor SFT loss on the host with ``tensorboard --logdir ./logs --port 6006`` and confirm ``norm_stats.json`` contains 32-D ``state`` and ``actions`` arrays before launching SFT or evaluation; see :doc:`Training metrics <../../reference/metrics>` for metric names.
+Monitor SFT and online HG-DAgger training on the head node with ``tensorboard --logdir ./logs --port 6006``, and confirm ``norm_stats.json`` contains 32-D ``state`` and ``actions`` arrays before launching SFT or evaluation; see :doc:`Training metrics <../../reference/metrics>` for metric names.
+
+For online HG-DAgger, compare ``train/lerobot_dataset/physical_frames`` (all received frames) with ``train/lerobot_dataset/logical_samples`` (eligible window starts), watch ``train/dagger/actor_loss``, and check the run's ``worker_logs`` directory for accepted or filtered episodes and pending frames.
 
 .. list-table::
    :header-rows: 1

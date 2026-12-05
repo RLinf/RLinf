@@ -944,12 +944,19 @@ def test_legacy_dataset_keeps_task_in_frame():
 
 def test_writer_propagates_dataset_finalize_failure():
     class Dataset:
+        episode_buffer = {"frame": [1]}
+        hf_dataset = object()
+
         def finalize(self):
             raise OSError("cannot flush metadata")
 
-    writer = _make_writer(Dataset())
+    dataset = Dataset()
+    writer = _make_writer(dataset)
     with pytest.raises(OSError, match="cannot flush metadata"):
         writer.finalize()
+    assert writer.dataset is None
+    assert dataset.episode_buffer is None
+    assert dataset.hf_dataset is None
 
 
 def test_current_dataset_gets_task_as_argument():
@@ -3619,6 +3626,13 @@ def test_lerobot_archive_error_stops_training(tmp_path):
     assert actor._pending_archive_episodes == [episode]
     assert actor._lerobot_io_stats()["recv/last_episode_age_s"] >= 0
     assert actor._lerobot_io_stats()["archive/errors"] == 1
+    actor.enable_online_lerobot = True
+    actor.is_weight_offloaded = False
+    actor.is_optimizer_offloaded = False
+    checkpoint_calls = []
+    actor._strategy = SimpleNamespace(
+        save_checkpoint=lambda **kwargs: checkpoint_calls.append(kwargs)
+    )
     torch.distributed.init_process_group(
         "gloo", init_method=(tmp_path / "group").as_uri(), world_size=1, rank=0
     )
@@ -3626,8 +3640,60 @@ def test_lerobot_archive_error_stops_training(tmp_path):
         with pytest.raises(RuntimeError, match="archive or resume failed") as err:
             actor._skip_lerobot_training()
         assert err.value.__cause__ is caught.value
+        with pytest.raises(RuntimeError, match="archive or resume failed") as ckpt_err:
+            actor.save_checkpoint(str(tmp_path / "ckpt"), step=1)
+        assert ckpt_err.value.__cause__ is caught.value
+        assert not checkpoint_calls
     finally:
         torch.distributed.destroy_process_group()
+
+
+def test_lerobot_save_checkpoint_syncs_archive_errors_across_ranks(monkeypatch):
+    """A rank-asymmetric archive failure aborts save_checkpoint on every rank."""
+    import threading
+
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+
+    def make_actor(archive_error=None):
+        actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+        actor.enable_online_lerobot = True
+        actor.is_weight_offloaded = False
+        actor.is_optimizer_offloaded = False
+        actor.device = "cpu"
+        actor._accelerator_type = None
+        actor._timer_metrics = {}
+        actor._lerobot_archive_error = archive_error
+        actor._lerobot_resume_error = None
+        actor._pending_archive_path = None
+        actor._pending_archive_episodes = []
+        actor._pending_archive_lock = threading.RLock()
+        actor._strategy = SimpleNamespace(
+            save_checkpoint=lambda **kwargs: checkpoint_calls.append(kwargs)
+        )
+        return actor
+
+    seen_values = []
+    checkpoint_calls = []
+
+    def fake_all_reduce(tensor, op=None):
+        seen_values.append(tensor.item())
+        tensor.fill_(-1)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    local_exc = OSError("disk full")
+    failing_rank = make_actor(archive_error=local_exc)
+    with pytest.raises(RuntimeError, match="archive or resume failed") as fail_err:
+        failing_rank.save_checkpoint("/tmp/ckpt", step=1)
+    assert fail_err.value.__cause__ is local_exc
+
+    healthy_rank = make_actor(archive_error=None)
+    with pytest.raises(RuntimeError, match="archive or resume failed") as peer_err:
+        healthy_rank.save_checkpoint("/tmp/ckpt", step=1)
+    assert peer_err.value.__cause__ is None
+
+    assert seen_values == [-1, 1]
+    assert not checkpoint_calls
 
 
 def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):

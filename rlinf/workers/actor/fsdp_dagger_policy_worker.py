@@ -642,20 +642,23 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             "archive/errors": int(self._lerobot_archive_error is not None),
         }
 
-    def _skip_lerobot_training(self) -> bool:
+    def _sync_lerobot_status(self, local_ready: int = 1) -> int:
         local_error = self._lerobot_archive_error or self._lerobot_resume_error
-        local_ready = int(self.dataset.is_ready() and self._lerobot_loader is not None)
-        # All ranks must leave the readiness collective together on a disk failure.
-        ready = torch.tensor(
+        # All ranks must leave the collective together on a disk or resume failure.
+        status = torch.tensor(
             [-1 if local_error else local_ready], device=self.device, dtype=torch.int32
         )
-        torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN)
-        result = ready.item()
+        torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MIN)
+        result = status.item()
         if result < 0:
             raise RuntimeError(
                 "LeRobot archive or resume failed on an actor rank. See the actor log."
             ) from local_error
-        if result == 1:
+        return result
+
+    def _skip_lerobot_training(self) -> bool:
+        local_ready = int(self.dataset.is_ready() and self._lerobot_loader is not None)
+        if self._sync_lerobot_status(local_ready) == 1:
             return False
         self.log_on_first_rank(
             f"LeRobot dataset not ready (len={len(self.dataset)}, {self._lerobot_io_stats()}), skipping training"
@@ -717,7 +720,13 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self.is_optimizer_offloaded = False
 
         if self.enable_online_lerobot:
-            self._archive_pending_lerobot_episodes()
+            try:
+                self._archive_pending_lerobot_episodes()
+            except Exception as exc:
+                # Defer raising until all ranks synchronize before FSDP checkpointing.
+                if self._lerobot_archive_error is None:
+                    self._lerobot_archive_error = exc
+            self._sync_lerobot_status()
 
         self._strategy.save_checkpoint(
             model=self.model,

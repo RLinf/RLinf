@@ -457,8 +457,14 @@ class RealWorldEnv(gym.Env):
             raw_chunk_truncations, dim=1
         )  # [num_envs, chunk_steps]
 
-        past_terminations = raw_chunk_terminations.any(dim=1)
-        past_truncations = raw_chunk_truncations.any(dim=1)
+        raw_dones = torch.logical_or(raw_chunk_terminations, raw_chunk_truncations)
+        valid_action_mask = (raw_dones.long().cumsum(dim=1) - raw_dones.long()) == 0
+        past_terminations = torch.logical_and(
+            raw_chunk_terminations, valid_action_mask
+        ).any(dim=1)
+        past_truncations = torch.logical_and(
+            raw_chunk_truncations, valid_action_mask
+        ).any(dim=1)
         past_dones = torch.logical_or(past_terminations, past_truncations)
 
         infos_last = infos_list[-1] if infos_list else {}
@@ -483,10 +489,7 @@ class RealWorldEnv(gym.Env):
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), terminal_obs, terminal_info
             )
-            raw_dones = raw_chunk_terminations | raw_chunk_truncations
-            infos_list[-1]["valid_action_mask"] = (
-                raw_dones.long().cumsum(dim=1) - raw_dones.long()
-            ) == 0
+            infos_list[-1]["valid_action_mask"] = valid_action_mask
 
         if self.auto_reset or self.ignore_terminations:
             chunk_terminations = torch.zeros_like(raw_chunk_terminations)

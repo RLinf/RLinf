@@ -1,18 +1,18 @@
 SO-101 配置、SFT 与 HG-DAgger
-==================================
+==============================
 
 .. figure:: https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/SO101_Follower.webp
    :align: center
    :width: 70%
 
-   SO-101 follower 及其夹爪。图片来源：Hugging Face LeRobot。
+   SO-101 从臂及其夹爪。图片来源：Hugging Face LeRobot。
 
-标定 SO-101，用 leader 采集示范并训练 OpenPI。评测 checkpoint 后，可以用在线 HG-DAgger 接管机械臂、纠正 policy。
+标定 SO-101，用主臂采集示教数据并训练 OpenPI。评测 checkpoint 后，可以用在线 HG-DAgger 接管机械臂、纠正 policy。
 
 概览
 ----
 
-示范采集和本地评测都在连接机械臂的 Linux 主机上运行。在线 HG-DAgger 使用另一台 GPU 主机训练，机械臂主机负责推理。
+示教数据采集和本地评测都在连接机械臂的 Linux 主机上运行。在线 HG-DAgger 另需一台 GPU 主机运行 actor 训练，机械臂主机负责推理。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -20,7 +20,7 @@ SO-101 配置、SFT 与 HG-DAgger
    .. grid-item-card:: 机器人
       :text-align: center
 
-      SO-101 从臂 · 夹爪 · 可选主臂
+      SO-101 从臂 · 夹爪 · 主臂
 
    .. grid-item-card:: 传感器与遥操作
       :text-align: center
@@ -30,12 +30,12 @@ SO-101 配置、SFT 与 HG-DAgger
    .. grid-item-card:: 工作流
       :text-align: center
 
-      标定 · 采集示范 · OpenPI SFT · 本地评测 · HG-DAgger
+      标定 · 采集示教数据 · OpenPI SFT · 本地评测 · HG-DAgger
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      Linux 机械臂主机 · 在线训练用 GPU 主机
+      带 GPU 的 Linux 机械臂主机 · 在线 HG-DAgger 另需一台 GPU 训练主机
 
 观测与动作
 ~~~~~~~~~~
@@ -51,9 +51,9 @@ SO-101 配置、SFT 与 HG-DAgger
    * - 动作
      - 标准 6 维目标（5 个弧度制绝对关节角与夹爪开度 ``0=闭合，1=张开``），在 ``pi05_so101_joint`` 中填充至 32 维。
    * - 奖励
-     - 采集与评测均由操作者通过键盘标注（``a`` 开始/放弃，``b`` 切换分段/失败，``c`` 保存成功）。
+     - 数据采集、评测与 HG-DAgger 均由操作者通过键盘标注（``a`` 开始/放弃，``b`` 切换分段/失败，``c`` 保存成功，HG-DAgger 中按 ``Space`` 由主臂接管）。
    * - 指令
-     - 采集与评测 YAML 中的 ``task_description``\ （须与 SFT 一致）。
+     - 数据采集、评测与 HG-DAgger YAML 中的 ``task_description``\ （须与 SFT 一致）。
 
 硬件与安全准备
 --------------
@@ -64,12 +64,14 @@ SO-101 配置、SFT 与 HG-DAgger
 
    * - 组件
      - 要求
-   * - Follower（从臂）
-     - SO-101 机械臂、夹爪、舵机控制板与套件指定电源。
-   * - Leader（主臂，可选）
-     - 接在独立 USB 串口的 SO-101 主臂，用于遥操作与示教采集。
+   * - 从臂
+     - SO-101 从臂、夹爪、舵机控制板与套件指定电源。
+   * - 主臂
+     - 接在独立 USB 串口的 SO-101 主臂，遥操作、示教数据采集与在线 HG-DAgger 均需配备。
    * - 控制主机
-     - 通过 USB 连接 Feetech 舵机控制板与相机的 Linux 主机；运行 OpenPI SFT 与评测需配备 GPU。
+     - 通过 USB 连接 Feetech 舵机控制板与相机的 Linux 主机；运行 OpenPI SFT、评测及 HG-DAgger 推理需配备 GPU。
+   * - 训练主机（HG-DAgger）
+     - 在线 HG-DAgger 时接入同一 Ray 集群的第二台 GPU Linux 主机，用于运行 actor 训练。
 
 未组装的机械臂请先按 `LeRobot SO-101 指南 <https://huggingface.co/docs/lerobot/so101>`__ 完成装配，并在串联接线前逐个配置新电机 ID。
 
@@ -220,13 +222,13 @@ SO-101 配置、SFT 与 HG-DAgger
 
    .. tab-item:: 4. 在线 HG-DAgger
 
-      从 SO-101 的 SFT checkpoint 启动 policy，在机器人执行任务时用 leader 示范需要纠正的动作。actor 同时用纠正片段训练动作专家，视觉语言主干保持冻结。Franka 的配置见 :doc:`hg-dagger`。
+      从 SO-101 的 SFT checkpoint 启动 policy，在机器人执行任务时用主臂接管并纠正动作。actor 同时用纠正片段训练动作专家，视觉语言主干保持冻结。Franka 的配置见 :doc:`hg-dagger`。
 
       **1. 准备两台主机**
 
-      模板需要两台配有 GPU 的主机。rank 0 负责训练，rank 1 负责 policy 推理，并连接已标定的 leader 和 follower、相机及键盘。两台主机安装同一版本的 RLinf 和 embodied 环境，并在启动 Ray 前激活环境。
+      模板需要两台配有 GPU 的主机。rank 0 负责训练，rank 1 负责 policy 推理，并连接已标定的主臂、从臂、相机及键盘。两台主机安装同一版本的 RLinf 和 embodied 环境，并在启动 Ray 前激活环境。
 
-      将 ``examples/embodiment/config/realworld_so101_hg_dagger_openpi.yaml`` 复制到同一目录，命名为 ``so101_site.yaml``\ ，按实际设备修改配置：
+      将 ``examples/embodiment/config/realworld_so101_hg_dagger_openpi.yaml`` 复制到同一目录，命名为 ``so101_site.yaml``，按实际设备修改配置：
 
       .. list-table::
          :header-rows: 1
@@ -239,13 +241,11 @@ SO-101 配置、SFT 与 HG-DAgger
          * - ``env.train.override_cfg``
            - 在 ``task_description`` 中填写 SFT 使用的任务指令。核对复位关节角 ``reset_joint_qpos``\ （弧度）和夹爪开度 ``reset_gripper_position``\ （0 至 1）。默认五个关节均回到零位，夹爪保持当前开度。
          * - ``env.train.teleop``
-           - 在 ``so101_leader`` 下填写 leader 的串口 ``port`` 和标定 ID ``calibration_id``\ 。
+           - 在 ``so101_leader`` 下填写主臂的串口 ``port`` 和标定 ID ``calibration_id``。
          * - ``cluster.node_groups``
-           - 在 ``so101`` 组填写 follower 的 ``serial_port`` 和 ``calibration_id``\ 、相机的 ``camera_serials`` 以及运行账号有权读取的键盘设备 ``RLINF_KEYBOARD_DEVICE``\ 。各组的 ``RLINF_COMM_NET_DEVICES`` 均填写所在主机的网卡。
+           - 在 ``so101`` 组填写从臂的 ``serial_port`` 和 ``calibration_id``、相机的 ``camera_serials`` 以及运行账号有权读取的键盘设备 ``RLINF_KEYBOARD_DEVICE``。各组的 ``RLINF_COMM_NET_DEVICES`` 均填写所在主机的网卡。
 
-      如果相机丢帧，\ ``env.train.override_cfg.camera_reopen_attempts`` 决定每一步最多尝试读取和重新打开相机多少次。次数用尽后，该步报错。
-
-      启动 Ray 前，在两台主机上分别导出 ``RLINF_NODE_RANK`` 和 ``RLINF_COMM_NET_DEVICES``\ ，让 Ray 继承本机设置。集群需要显式指定通信接口时，再设置 ``GLOO_SOCKET_IFNAME`` 和 ``NCCL_SOCKET_IFNAME``\ 。按 :doc:`多机配置 </rst_source/guides/multi_node>` 启动集群。
+      按 :doc:`/rst_source/guides/realworld_robot` 将 rank 0（head 节点）与 rank 1（机械臂主机）接入同一 Ray 集群。
 
       在 rank 0 的仓库根目录启动训练：
 
@@ -253,72 +253,70 @@ SO-101 配置、SFT 与 HG-DAgger
 
          bash examples/embodiment/run_realworld_async.sh so101_site
 
-      **2. 用 leader 接管**
+      **2. 用主臂接管**
 
       .. warning::
 
-         复位时两臂都会移动。按空格接管时，电机会带动 leader 对齐 follower。请先清空两臂的运动路径，等对齐和倒计时结束后再握住 leader。
+         复位时两臂都会移动。按空格接管时，电机会带动主臂对齐从臂。请先清空两臂的运动路径，等对齐和倒计时结束后再握住主臂。
 
       每次复位后，等到 HG-DAgger 就绪提示再操作键盘：
 
       * 按 ``a`` 让 policy 开始执行任务。执行中再次按下会放弃当前 episode。
-      * 按 ``Space`` 用 leader 接管，再按一次将控制权交回 policy。
-      * 按 ``c`` 将 episode 标记为成功。归档截至按键前的最后一个动作，随后 follower 保持姿态以安全结束 episode。
+      * 按 ``Space`` 用主臂接管，再按一次将控制权交回 policy。
+      * 按 ``c`` 将 episode 标记为成功，从臂保持当前姿态以安全结束 episode。归档截至按键前的最后一个动作。
 
-      环境在每一步动作前检查接管请求。启用 ``env.train.smooth_intervene: true`` 后，持续接管期间会跳过动作块之间的 policy 推理。在动作块中途交还控制权，follower 会保持当前姿态直到该块结束。如果在块边界、开始推理前检测到交还请求，下一块直接使用 policy 的新预测。
+      环境在每一步动作前检查接管请求。启用 ``env.train.smooth_intervene: true`` 后，持续接管期间会跳过动作块之间的 policy 推理。在动作块中途交还控制权，从臂会保持当前姿态直到该块结束。如果在块边界、开始推理前检测到交还请求，下一块直接使用 policy 的新预测。
 
       **3. 检查数据与训练进度**
 
-      接管标记逐帧记录谁在控制机械臂。归档、在线采样和离线训练对这个标记的用法各不相同。
+      每轮采集结束（1,000 步）后，actor 收到该轮完成的 episode，模板每更新 200 次保存一次 checkpoint（设置 ``runner.save_interval: -1`` 可关闭自动存盘并继续归档）。训练指标见下方“结果与常见问题”；要比较任务成功率，请在相同任务和起始摆放条件下分别评测训练前后的 checkpoint，全程由 policy 自主执行。
 
-      .. list-table::
-         :header-rows: 1
-         :widths: 25 75
+      .. dropdown:: 接管标记、归档设置与帧统计
 
-         * - 数据
-           - 内容与标记含义
-         * - 在线归档
-           - 保存完整成功 episode 以及各步实际执行的动作。leader 控制的帧标为 ``intervene_flag=True``\ ，policy 动作和交还后保持姿态的帧标为假。
-         * - 在线训练窗口
-           - 启用 ``only_save_expert: true`` 后，采样窗口内的每个非填充步都必须标为真。
-         * - 混合后的离线 SFT 数据
-           - 原始 leader 示范的帧也标为真。要合并示范和纠正数据做离线 SFT，可以先从归档中选出纠正片段，或另存数据来源，以便合并后仍能区分原始示范和在线接管。
+         接管标记逐帧记录谁在控制机械臂：
 
-      ``algorithm.dagger.online_lerobot.data_path`` 默认指向 ``${runner.logger.log_path}/online_lerobot``\ 。新目录启动时没有在线样本。复用已有归档时会恢复有效分片，遇到不完整或不兼容的分片则停止启动。
+         .. list-table::
+            :header-rows: 1
+            :widths: 25 75
 
-      每轮采集结束后，actor 才能收到该轮完成的 episode。模板每轮 1,000 步，每块 20 步，共 50 块。\ ``min_frames: 1`` 便于用一个合格窗口调通首次更新。正式训练可提高门槛，先积累更多纠正片段再开始更新。
+            * - 数据
+              - 内容与标记含义
+            * - 在线归档
+              - 保存完整成功 episode 以及各步实际执行的动作。主臂控制的帧标为 ``intervene_flag=True``，policy 动作和交还后保持姿态的帧标为 ``intervene_flag=False``。
+            * - 在线训练窗口
+              - 启用 ``only_save_expert: true`` 后，采样窗口内的每个非填充步都必须为 ``intervene_flag=True``。
+            * - 混合后的离线 SFT 数据
+              - 原始主臂示教数据的帧同样为 ``intervene_flag=True``。要合并示教数据与纠正数据做离线 SFT，可以先从归档中选出纠正片段，或另存数据来源以区分原始示教数据与在线接管。
 
-      归档写入后，进入归档根目录（默认为运行目录下的 ``online_lerobot``\ ），用以下命令统计总帧数、人工操作帧数及占比。在合并后的数据集根目录也可运行同一命令。
+         常用归档与容错配置项：
 
-      .. code-block:: bash
+         * ``algorithm.dagger.online_lerobot.data_path`` 默认指向 ``${runner.logger.log_path}/online_lerobot``。新目录启动时没有在线样本；复用已有归档会恢复有效分片，遇到不完整或不兼容的分片则停止启动。
+         * ``algorithm.dagger.online_lerobot.min_frames`` 默认为 ``1``，便于用一个合格窗口验证首次更新；正式训练可提高门槛，先积累更多纠正片段再开始更新。
+         * ``env.train.override_cfg.camera_reopen_attempts`` 决定相机丢帧时每一步最多尝试读取和重新打开多少次，次数用尽后该步报错。
 
-         python - <<'PY'
-         from pathlib import Path
-         import numpy as np
-         import pyarrow.parquet as pq
+         归档写入后，进入归档根目录（默认为运行目录下的 ``online_lerobot``）或合并后的数据集根目录，统计总帧数、人工操作帧数及占比：
 
-         files = sorted(Path.cwd().glob("**/data/**/*.parquet"))
-         if not files:
-             raise SystemExit(f"No archived frame files in {Path.cwd()}")
-         flags = pq.read_table(files, columns=["intervene_flag"]).column(0)
-         human = np.asarray(flags.to_pylist(), dtype=bool).reshape(-1)
-         print(f"frames={human.size} teleoperated={human.sum()} share={human.mean():.1%}")
-         PY
+         .. code-block:: bash
 
-      在 rank 0 的仓库根目录启动 TensorBoard：
+            python - <<'PY'
+            from pathlib import Path
+            import numpy as np
+            import pyarrow.parquet as pq
 
-      .. code-block:: bash
-
-         tensorboard --logdir logs
-
-      用 ``train/lerobot_dataset/physical_frames`` 查看收到的总帧数，用 ``train/lerobot_dataset/logical_samples`` 查看可采样的窗口起点数。\ ``train/dagger/actor_loss`` 是纠正样本上的训练损失。运行目录下的 ``worker_logs`` 记录采集器接收或过滤的 episode 和仍在等待的帧数。
-
-      模板每更新 200 次保存一次 checkpoint。设置 ``runner.save_interval: -1`` 可关闭自动存盘，继续归档 episode。要比较任务成功率，请在相同任务和起始摆放条件下分别评测训练前后的 checkpoint，全程由 policy 自主执行。
+            files = sorted(Path.cwd().glob("**/data/**/*.parquet"))
+            if not files:
+                raise SystemExit(f"No archived frame files in {Path.cwd()}")
+            flags = pq.read_table(files, columns=["intervene_flag"]).column(0)
+            human = np.asarray(flags.to_pylist(), dtype=bool).reshape(-1)
+            print(f"frames={human.size} teleoperated={human.sum()} share={human.mean():.1%}")
+            PY
 
 结果与常见问题
 --------------
 
-在主机上运行 ``tensorboard --logdir ./logs --port 6006`` 观察 SFT 损失，并在训练或评测前确认 ``norm_stats.json`` 包含 32 维 ``state`` 与 ``actions`` 条目，指标说明见 :doc:`训练指标 <../../reference/metrics>`。
+在 head 节点运行 ``tensorboard --logdir ./logs --port 6006`` 观察 SFT 与在线 HG-DAgger 训练，并在启动 SFT 或评测前确认 ``norm_stats.json`` 包含 32 维 ``state`` 与 ``actions`` 条目，指标说明见 :doc:`训练指标 <../../reference/metrics>`。
+
+在线 HG-DAgger 重点对比 ``train/lerobot_dataset/physical_frames``\ （收到的总帧数）与 ``train/lerobot_dataset/logical_samples``\ （可采样的窗口起点数），关注 ``train/dagger/actor_loss``，并在运行目录的 ``worker_logs`` 中查看已接收或被过滤的 episode 以及待写入帧数。
 
 .. list-table::
    :header-rows: 1

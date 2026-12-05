@@ -3,7 +3,6 @@ defaults:
   - env/so101_reach@env.train
   - env/so101_reach@env.eval
   - model/so101_pi05@actor.model
-  - model/so101_pi05@rollout.model
   - hybrid_engines/fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
   - override hydra/job_logging: stdout
@@ -117,6 +116,8 @@ env:
       step_frequency: 15.0
       camera_reopen_attempts: 3
       reset_on_init: false
+      reset_joint_qpos: [0.0, 0.0, 0.0, 0.0, 0.0]
+      reset_gripper_position: null
       reset_duration: 3.0
       reset_joint_speed: 1.3089969390
       success_hold_steps: 1
@@ -136,6 +137,8 @@ env:
       task_description: ${env.train.override_cfg.task_description}
       step_frequency: 15.0
       reset_on_init: false
+      reset_joint_qpos: ${env.train.override_cfg.reset_joint_qpos}
+      reset_gripper_position: ${env.train.override_cfg.reset_gripper_position}
       reset_duration: 3.0
       reset_joint_speed: 1.3089969390
       success_hold_steps: 1
@@ -144,7 +147,7 @@ env:
 
 rollout:
   group_name: RolloutGroup
-  backend: huggingface
+  rollout_backend: huggingface
   recompute_logprobs: false
   enable_offload: false
   pipeline_stage_num: 1

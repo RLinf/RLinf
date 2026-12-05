@@ -1969,6 +1969,50 @@ def test_realworld_chunk_retains_the_actual_terminal_step():
     assert [frame["state"].item() for frame in episode] == [-1.0, 0.0]
 
 
+@pytest.mark.parametrize(
+    ("step1_term", "step1_trunc", "step2_term", "step2_trunc"),
+    [
+        (False, True, True, False),
+        (True, False, False, True),
+    ],
+)
+def test_realworld_chunk_masks_post_terminal_done_flags(
+    step1_term, step1_trunc, step2_term, step2_trunc
+):
+    """Steps after the first done slot cannot alter chunk termination or truncation."""
+    from rlinf.envs.real.env import RealWorldEnv
+
+    env = object.__new__(RealWorldEnv)
+    env.num_envs = 1
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.use_fixed_reset_state_ids = False
+    env._notify_action_chunk_begin = lambda: None
+    step_dones = [
+        (False, False),
+        (step1_term, step1_trunc),
+        (step2_term, step2_trunc),
+        (False, False),
+    ]
+    results = iter(
+        (
+            {"states": torch.tensor([[float(i)]])},
+            torch.tensor([0.0]),
+            torch.tensor([term]),
+            torch.tensor([trunc]),
+            {},
+        )
+        for i, (term, trunc) in enumerate(step_dones)
+    )
+    env.step = lambda *args, **kwargs: next(results)
+    env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
+
+    _, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
+    assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+    assert term.tolist() == [[False, False, False, step1_term]]
+    assert trunc.tolist() == [[False, False, False, step1_trunc]]
+
+
 def test_so101_hg_dagger_switches_control_at_next_action_step(monkeypatch):
     """Apply leader handovers before the next environment step."""
     from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
