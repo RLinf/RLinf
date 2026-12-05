@@ -19,12 +19,14 @@ import copy
 import importlib.util
 import inspect
 import json
+import os
 import pickle
 import random
 import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -3202,9 +3204,12 @@ def test_replay_collector_skips_start_preview_and_aborted_transitions(
     collector.action_dim = 14
     collector.total_cnt = 0
     collector.manual_episode_control_only = True
+    collector._stop_requested = threading.Event()
+    collector._run_future = None
+    collector._resources_closed = False
     logs = []
     collector.log_info = logs.append
-    collector.run()
+    asyncio.run(collector.run())
     assert env.index == 10
     assert collector.total_cnt == 2
     assert len(saved) == 1
@@ -3249,9 +3254,12 @@ def test_lerobot_only_collector_does_not_build_replay_trajectories(monkeypatch):
     collector.action_dim = 14
     collector.total_cnt = 0
     collector.manual_episode_control_only = True
+    collector._stop_requested = threading.Event()
+    collector._run_future = None
+    collector._resources_closed = False
     logs = []
     collector.log_info = logs.append
-    collector.run()
+    asyncio.run(collector.run())
     assert collector.total_cnt == 1
     assert all("Replay buffer saved" not in message for message in logs)
 
@@ -4100,6 +4108,8 @@ def test_env_evaluate_uses_async_channel_receive():
     env.eval_batch_size = 1
     env.eval_enable_offload = False
     env.enable_prefix = False
+    env.should_stop = False
+    env.model_cfg = SimpleNamespace(num_action_chunks=1)
     env.eval_assignment = EnvAssignment(
         name=None,
         cfg=OmegaConf.create({"auto_reset": True}),
@@ -4124,7 +4134,7 @@ def test_env_evaluate_uses_async_channel_receive():
     )
     env.finish_rollout = Mock()
 
-    metrics = env.evaluate(Mock(), Mock())
+    metrics = asyncio.run(env.evaluate(Mock(), Mock()))
 
     assert env.recv_from.call_args.kwargs["async_op"] is True
     recv_work.wait.assert_called_once_with()
@@ -4402,6 +4412,7 @@ def test_rollout_runs_one_forward_pass_per_observation_format():
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.train_layout = EnvLayout(OmegaConf.create({}), 3, "env.train")
+    rollout.env_decoupled_mode = False
     rollout.collect_transitions = False
     rollout.enable_prefix = False
     rollout.expert_model = None
@@ -4435,6 +4446,97 @@ def test_rollout_runs_one_forward_pass_per_observation_format():
     assert sorted(batch_sizes) == [2, 4]
     actions = rollout._send_actions.call_args.args[1]
     assert actions.squeeze(-1).tolist() == [2.0, 3.0, 3.0, 2.0, 2.0, 2.0]
+
+
+def test_rollout_sends_different_action_widths_separately():
+    rollout = object.__new__(MultiStepRolloutWorker)
+    rollout.prefix_runtime = None
+    rollout.rlt_feature_model = None
+    rollout.train_layout = EnvLayout(OmegaConf.create({}), 2, "env.train")
+    rollout.env_decoupled_mode = False
+    rollout.collect_transitions = False
+    rollout.enable_prefix = False
+    rollout.enable_rlt = False
+    rollout.expert_model = None
+    rollout.enable_dagger = False
+    rollout._send_actions = Mock()
+    rollout._publish_env_parts = Mock()
+    rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
+
+    def predict(obs, **kwargs):
+        del kwargs
+        states = obs["states"]
+        return torch.zeros(states.shape[0], states.shape[-1]), {}
+
+    rollout.predict = Mock(side_effect=predict)
+    requests = [
+        PolicyInput(
+            obs={"states": torch.zeros(1, width)},
+            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
+            env_parts=[None],
+            request_sizes=[1],
+        )
+        for rank, width in [(0, 7), (1, 14)]
+    ]
+
+    rollout._serve_policy_inputs(
+        requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
+    )
+
+    sent = [call.args[1].shape[-1] for call in rollout._send_actions.call_args_list]
+    peers = [call.kwargs["peer_ranks"] for call in rollout._send_actions.call_args_list]
+    assert sent == [7, 14]
+    assert peers == [[0], [1]]
+
+
+def test_rollout_passes_env_name_for_model_envs_and_isolates_passes():
+    rollout = object.__new__(MultiStepRolloutWorker)
+    rollout.prefix_runtime = None
+    rollout.rlt_feature_model = None
+    rollout.train_layout = EnvLayout(
+        OmegaConf.create(
+            {
+                "envs": {
+                    "libero": {"env_type": "libero", "total_num_envs": 1},
+                    "robolab": {"env_type": "robolab", "total_num_envs": 1},
+                }
+            }
+        ),
+        2,
+        "env.train",
+    )
+    rollout._model_env_names = frozenset({"libero", "robolab"})
+    rollout.env_decoupled_mode = False
+    rollout.collect_transitions = False
+    rollout.enable_prefix = False
+    rollout.enable_rlt = False
+    rollout.expert_model = None
+    rollout.enable_dagger = False
+    rollout._send_actions = Mock()
+    rollout._publish_env_parts = Mock()
+    rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
+    calls = []
+    rollout.predict = _record_predictions(calls)
+    # Identical obs shapes across both envs must still run separate passes
+    # because each env has its own model.envs entry.
+    requests = [
+        PolicyInput(
+            obs={"states": torch.full((1, 8), float(rank))},
+            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
+            env_parts=[None],
+            request_sizes=[1],
+        )
+        for rank in (0, 1)
+    ]
+
+    rollout._serve_policy_inputs(
+        requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
+    )
+
+    assert calls == [
+        (1, {"env_name": "libero"}),
+        (1, {"env_name": "robolab"}),
+    ]
 
 
 def _policy_field_layout(path: str) -> EnvLayout:
@@ -4473,6 +4575,7 @@ def test_rollout_keeps_envs_with_different_policy_fields_in_separate_forward_pas
     rollout.rlt_feature_model = None
     rollout.enable_rlt = False
     rollout.train_layout = _policy_field_layout("env.train")
+    rollout.env_decoupled_mode = False
     rollout.collect_transitions = False
     rollout.enable_prefix = False
     rollout.expert_model = None
@@ -4614,6 +4717,207 @@ def test_decoupled_eval_runs_one_forward_pass_per_env_policy_fields():
     # Actions go back in shard order, matching the recorded routes.
     assert sent["data"].squeeze(-1).tolist() == [1.0, 0.0, 0.0]
     assert sent["split_sizes"] == [1, 2]
+
+
+def test_decoupled_rollout_and_eval_bucket_different_action_widths():
+    rollout = _eval_rollout(decoupled=True)
+    rollout.train_layout = rollout.eval_layout
+    rollout.model_cfg = SimpleNamespace(model_type="openpi")
+    rollout._model_env_names = {"libero", "maniskill"}
+    rollout.expert_model = None
+    rollout.enable_dagger = False
+    rollout.collect_transitions = False
+    rollout.batch_bootstrap_inference = False
+    rollout.value_only_bootstrap = False
+    rollout._publish_env_parts = Mock()
+    rollout._build_policy_output = lambda actions, result: PolicyOutput(
+        forward_inputs={"action": actions}
+    )
+
+    def predict(obs, **kwargs):
+        batch = obs["states"].shape[0]
+        width = 7 if kwargs["policy_kwargs"].get("env_name") == "libero" else 14
+        return torch.full((batch, 2, width), float(width)), {}
+
+    rollout.predict = predict
+    sent_calls: list[tuple[list[str], tuple[int, ...], list[int]]] = []
+
+    def record_send(**kwargs):
+        tag = kwargs["tag"]
+        sent_calls.append(
+            (
+                list(rollout.batch_router[tag]),
+                tuple(kwargs["data"].shape),
+                list(kwargs["split_sizes"]),
+            )
+        )
+        rollout.batch_router[tag] = []
+
+    rollout.send_to_recorded_batch_routes = Mock(side_effect=record_send)
+
+    # Decoupled training step (_serve_policy_inputs with peer_ranks=None)
+    rollout.batch_router = {
+        "policy": ["0_0_train_policy", "1_0_train_policy"],
+        "rollout_results": ["1_0_eval_rollout_results", "0_0_eval_rollout_results"],
+    }
+    requests = [
+        PolicyInput(
+            obs={"states": torch.zeros(2, 2)},
+            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 2)],
+            request_sizes=[2],
+        )
+        for rank in (0, 1)
+    ]
+    rollout._serve_policy_inputs(
+        requests, Mock(), Mock(), stage_id=0, split_sizes=[2, 2], peer_ranks=None
+    )
+    assert rollout.batch_router["policy"] == []
+    assert sent_calls == [
+        (["0_0_train_policy"], (2, 2, 7), [2]),
+        (["1_0_train_policy"], (2, 2, 14), [2]),
+    ]
+
+    # Decoupled evaluation with different action widths
+    sent_calls.clear()
+    shards = [
+        {"obs": {"states": torch.zeros(1, 2)}},
+        {"obs": {"states": torch.zeros(2, 2)}},
+    ]
+    rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
+        side_effect=[(shards, [1, 2]), _StopServing()]
+    )
+    with pytest.raises(_StopServing):
+        asyncio.run(_unwrapped_evaluate()(rollout, Mock(), Mock()))
+
+    assert rollout.batch_router["rollout_results"] == []
+    assert sent_calls == [
+        (["1_0_eval_rollout_results"], (1, 2, 14), [1]),
+        (["0_0_eval_rollout_results"], (2, 2, 7), [2]),
+    ]
+
+
+def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    def _run(
+        model_type: str,
+        info_payload: dict,
+        prev_logprobs: torch.Tensor,
+        *,
+        enable_online_lerobot: bool = False,
+        env_name: str | None = None,
+        model_action_dim: int = 7,
+        model_envs: dict | None = None,
+    ):
+        worker = object.__new__(EnvWorker)
+        worker.train_assignment = SimpleNamespace(
+            name=env_name,
+            cfg=OmegaConf.create(
+                {
+                    "env_type": "libero",
+                    "auto_reset": False,
+                    "ignore_terminations": False,
+                }
+            ),
+        )
+        model_cfg = {
+            "model_type": model_type,
+            "num_action_chunks": 4,
+            "action_dim": model_action_dim,
+        }
+        if model_envs is not None:
+            model_cfg["envs"] = model_envs
+        worker.model_cfg = OmegaConf.create(model_cfg)
+        worker.enable_online_lerobot = enable_online_lerobot
+        worker.use_external_reward_model = False
+        worker.env_list = [
+            SimpleNamespace(
+                chunk_step=lambda actions: (
+                    [{"states": torch.zeros(2, 8)}],
+                    torch.zeros(2, 4),
+                    torch.zeros(2, 4, dtype=torch.bool),
+                    torch.zeros(2, 4, dtype=torch.bool),
+                    [dict(info_payload)],
+                )
+            )
+        ]
+        interact = EnvWorker.env_interact_step
+        while hasattr(interact, "__wrapped__"):
+            interact = interact.__wrapped__
+        env_output, _, payload = interact(worker, torch.zeros(2, 4, 7), stage_id=0)
+        step = TrajectoryStep.from_parts(
+            PolicyPart(
+                sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)],
+                obs={},
+                output=PolicyOutput(
+                    prev_logprobs=prev_logprobs.clone(),
+                    forward_inputs={"action": torch.zeros(2, 28)},
+                ),
+            ),
+            EnvPart(
+                sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)],
+                transition=env_output.transition,
+            ),
+            rewards=torch.zeros(2, 4),
+            collect_prev_infos=True,
+            collect_transitions=False,
+            enable_prefix=False,
+            include_final_value=False,
+        )
+        return env_output, payload, step
+
+    mask = torch.tensor(
+        [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
+    )
+    # 1. valid_action_mask never promotes into executed_mask, so 2D logprobs do not crash
+    # and online LeRobot still receives valid_action_mask in chunk_step_payload.
+    out_oft, payload_oft, step_oft = _run(
+        "openvla_oft",
+        {"valid_action_mask": mask},
+        torch.full((2, 28), -1.0),
+        enable_online_lerobot=True,
+    )
+    assert out_oft.transition.executed_mask is None
+    assert torch.equal(payload_oft["valid_action_mask"], mask)
+    assert step_oft.prev_logprobs.sum().item() == -56.0
+
+    # 2. valid_action_mask also leaves 3D logprobs untouched.
+    out_3d, _, step_3d = _run(
+        "gr00t", {"valid_action_mask": mask}, torch.full((2, 4, 7), -1.0)
+    )
+    assert out_3d.transition.executed_mask is None
+    assert step_3d.prev_logprobs[0].sum().item() == -28.0
+
+    # 3. Explicit executed_mask (e.g., SimpleEnv + Psi0) still passes through unchanged.
+    out_psi0, _, step_psi0 = _run(
+        "psi0", {"executed_mask": mask}, torch.full((2, 4, 7), -1.0)
+    )
+    assert torch.equal(out_psi0.transition.executed_mask, mask)
+    assert step_psi0.prev_logprobs[0].sum().item() == -14.0
+    assert step_psi0.prev_logprobs[1].sum().item() == -28.0
+
+    # 4. Heterogeneous model.envs.<name>.action_dim overrides the shared model action_dim.
+    het_worker = object.__new__(EnvWorker)
+    het_worker.model_cfg = OmegaConf.create(
+        {
+            "model_type": "openpi",
+            "action_dim": 14,
+            "envs": {"libero": {"action_dim": 7}, "robodojo": {"action_dim": 14}},
+        }
+    )
+    assert het_worker._env_action_dim("libero") == 7
+    assert het_worker._env_action_dim("robodojo") == 14
+    assert het_worker._env_action_dim("other") == 14
+    assert het_worker._env_action_dim(None) == 14
+    out_het, _, _ = _run(
+        "openpi",
+        {"valid_action_mask": mask},
+        torch.full((2, 4, 7), -1.0),
+        env_name="libero",
+        model_action_dim=14,
+        model_envs={"libero": {"action_dim": 7}},
+    )
+    assert out_het.transition.executed_mask is None
 
 
 def test_eval_receives_envs_with_different_policy_fields_separately():
@@ -7029,6 +7333,21 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
         == 96
     )
 
+    # Cross-family overrides (e.g. shared pi0.5 network on a pi0 upstream
+    # TrainConfig, or vice versa) must still apply the target max_token_len.
+    pi0_libero_model = _FakeModelCfg(pi05=False, max_token_len=48)
+    cross_to_pi05 = apply_openpi_model_overrides(
+        pi0_libero_model, {"pi05": True, "max_token_len": 200}
+    )
+    assert cross_to_pi05.pi05 is True
+    assert cross_to_pi05.max_token_len == 200
+    pi05_robolab_model = _FakeModelCfg(pi05=True, max_token_len=200)
+    cross_to_pi0 = apply_openpi_model_overrides(
+        pi05_robolab_model, {"pi05": False, "max_token_len": 48}
+    )
+    assert cross_to_pi0.pi05 is False
+    assert cross_to_pi0.max_token_len == 48
+
     # 3. build_openpi_transforms (used by eval/RL/DAgger) forwards overrides to data.create.
     seen_models = []
 
@@ -7071,3 +7390,352 @@ def test_openpi_model_overrides_shared_between_sft_and_eval(monkeypatch):
     assert len(seen_models) == 1
     assert seen_models[0].discrete_state_input is False
     assert seen_models[0].max_token_len == 128
+
+
+@pytest.mark.parametrize("phase", ["first_reset", "step", "next_reset"])
+def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, phase):
+    DataCollector = _load_real_data_collector(monkeypatch).DataCollector
+
+    async def run():
+        collector = object.__new__(DataCollector)
+        collector._stop_requested = threading.Event()
+        collector._resources_closed = False
+        collector._run_future = None
+        collector._preexisting_success = collector.total_cnt = 0
+        collector.num_data_episodes = 2
+        collector.action_dim = 1
+        collector._target_step_period = 60
+        collector.manual_episode_control_only = False
+        collector.log_info = Mock()
+        collector.cfg = OmegaConf.create(
+            {
+                "runner": {
+                    "record_task_description": False,
+                    "logger": {"log_path": "."},
+                },
+                "env": {"eval": {"max_episode_steps": 10}},
+            }
+        )
+        ready = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+        obs = {"states": torch.zeros(1, 2)}
+
+        def wait_for_stop():
+            loop.call_soon_threadsafe(ready.set)
+            assert release.wait(3), "collector stop did not interrupt Pico wait"
+
+        def reset(**kwargs):
+            if phase == "first_reset" or (phase == "next_reset" and kwargs):
+                wait_for_stop()
+                raise KeyboardInterrupt()
+            return obs, {}
+
+        def step(action):
+            if phase == "step":
+                wait_for_stop()
+            done = torch.tensor([phase == "next_reset"])
+            return obs, done.float(), done, torch.tensor([False]), {}
+
+        collector.replay_buffer = Mock()
+        collector.env = SimpleNamespace(
+            reset=reset,
+            step=step,
+            supports_cooperative_stop=True,
+            request_stop=Mock(side_effect=release.set),
+            close=Mock(),
+        )
+        task = asyncio.create_task(collector.run())
+        await asyncio.wait_for(ready.wait(), 3)
+        await asyncio.wait_for(collector.stop(), 2)
+        await task
+        await collector.stop()
+
+        assert collector.replay_buffer.add_trajectories.call_count == int(
+            phase == "next_reset"
+        )
+        collector.env.request_stop.assert_called_once_with()
+        collector.env.close.assert_called_once_with()
+        collector.replay_buffer.close.assert_called_once_with()
+
+    asyncio.run(run())
+
+
+def test_collect_launcher_skips_cooperative_stop_for_blocking_envs(monkeypatch):
+    module = _load_real_data_collector(monkeypatch)
+    stop_called = False
+
+    def stop():
+        nonlocal stop_called
+        stop_called = True
+        return SimpleNamespace(wait=lambda: None)
+
+    def run():
+        def wait():
+            raise KeyboardInterrupt()
+
+        return SimpleNamespace(wait=wait)
+
+    collector = SimpleNamespace(
+        supports_cooperative_stop=lambda: SimpleNamespace(wait=lambda: [False]),
+        run=run,
+        stop=stop,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        module._run_collection(lambda: collector)
+
+    assert not stop_called
+
+
+def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("openpi")
+    pytest.importorskip("lerobot")
+    import sentencepiece
+    from openpi.shared import download, normalize
+
+    try:
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    except ModuleNotFoundError:
+        from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
+
+    from rlinf.data.datasets.openpi import build_openpi_sft_dataloader
+    from rlinf.data.storage.lerobot.compat import add_frame_to_dataset
+
+    # Replace only the remote tokenizer asset with a real, small SentencePiece model.
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("pick up the cube\nmove the arm\nplace the cube\n")
+    sentencepiece.SentencePieceTrainer.train(
+        input=str(corpus),
+        model_prefix=str(tmp_path / "tokenizer"),
+        vocab_size=24,
+        hard_vocab_limit=False,
+    )
+    original_download = download.maybe_download
+
+    def local_tokenizer(url, **kwargs):
+        if str(url).endswith("tokenizer.model"):
+            return tmp_path / "tokenizer.model"
+        return original_download(url, **kwargs)
+
+    monkeypatch.setattr(download, "maybe_download", local_tokenizer)
+
+    root = tmp_path / "dataset"
+    features = {
+        key: {
+            "dtype": "image",
+            "shape": (3, 16, 16),
+            "names": ["channels", "height", "width"],
+        }
+        for key in ["image", "extra_view_image-0", "extra_view_image-1"]
+    }
+    features.update(
+        {
+            key: {"dtype": "float32", "shape": (20,), "names": None}
+            for key in ["state", "actions"]
+        }
+    )
+    writer = LeRobotDataset.create(
+        repo_id="test/arx5", root=root, fps=20, features=features, use_videos=False
+    )
+    state = np.zeros(20, dtype=np.float32)
+    state[[5, 9, 14, 18]] = 1.0
+    actions = np.zeros(20, dtype=np.float32)
+    actions[[3, 7, 13, 17]] = 1.0
+    for _ in range(4):
+        frame = {
+            key: np.zeros((16, 16, 3), dtype=np.uint8)
+            for key in ["image", "extra_view_image-0", "extra_view_image-1"]
+        }
+        add_frame_to_dataset(
+            writer,
+            {
+                **frame,
+                "state": state.copy(),
+                "actions": actions.copy(),
+                "task": "pick up the cube",
+            },
+        )
+    writer.save_episode()
+    norm_dir = tmp_path / "stats"
+    normalize.save(
+        norm_dir,
+        {
+            key: normalize.NormStats(
+                mean=np.zeros(20),
+                std=np.ones(20),
+                q01=np.full(20, -2.0),
+                q99=np.full(20, 2.0),
+            )
+            for key in ["state", "actions"]
+        },
+    )
+    cfg = OmegaConf.create(
+        {
+            "data": {"num_workers": 0},
+            "actor": {
+                "seed": 0,
+                "micro_batch_size": 2,
+                "eval_batch_size": 1,
+                "model": {
+                    "model_path": str(tmp_path / "model"),
+                    "num_action_chunks": 20,
+                    "openpi": {
+                        "config_name": "pi05_dualarx5_tcp_rot6d",
+                        "model_action_dim": 32,
+                        "max_token_len": 200,
+                    },
+                    "openpi_data": {
+                        "norm_stats_path": str(norm_dir / "norm_stats.json")
+                    },
+                },
+            },
+        }
+    )
+    loader, config = build_openpi_sft_dataloader(
+        cfg, world_size=1, rank=0, data_paths=str(root)
+    )
+    observation, action_batch = next(iter(loader))
+    assert config.action_sequence_keys == ("actions",)
+    assert action_batch.shape == (2, 20, 32)
+    assert observation.state.shape == (2, 32)
+    assert observation.tokenized_prompt.shape == (2, 200)
+    assert all(image.shape == (2, 3, 224, 224) for image in observation.images.values())
+    assert torch.isfinite(action_batch).all()
+
+
+@pytest.mark.placement
+def test_collect_launcher_sigint(tmp_path):
+    import signal
+
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        textwrap.dedent(
+            """\
+            import os
+            import threading
+            import time
+            from pathlib import Path
+            from types import SimpleNamespace
+
+            def simulated_driver():
+                import ray
+
+                import rlinf.envs.real as real
+                from rlinf.scheduler.worker.worker_group import WorkerGroupFuncResult
+
+                real.RealWorldEnv = object
+                from examples.embodiment.collect_real_data import DataCollector, _run_collection
+
+                markers = Path(os.environ["RLINF_LOG_DIR"])
+
+                @ray.remote
+                class SimulatedCollector:
+                    def __init__(self):
+                        self.collector = object.__new__(DataCollector)
+                        c = self.collector
+                        c._run_future = None
+                        c._resources_closed = False
+                        c._stop_requested = threading.Event()
+                        c.log_info = print
+                        release = threading.Event()
+
+                        def wait_for_b():
+                            (markers / "waiting").touch()
+                            if not release.wait(60):
+                                raise RuntimeError("stop RPC never arrived")
+                            raise KeyboardInterrupt
+
+                        c._run_collection = wait_for_b
+                        c.env = SimpleNamespace(
+                            supports_cooperative_stop=True,
+                            request_stop=release.set,
+                            close=lambda: (markers / "parked").touch(),
+                        )
+                        c.replay_buffer = SimpleNamespace(
+                            close=lambda: (markers / "flushed").touch()
+                        )
+
+                    def supports_cooperative_stop(self):
+                        return self.collector.supports_cooperative_stop()
+
+                    async def run(self):
+                        return await self.collector.run()
+
+                    async def stop(self):
+                        return await self.collector.stop()
+
+                # Use a private Ray instance. Never submit work to an existing robot cluster.
+                import tempfile
+
+                with tempfile.TemporaryDirectory(prefix="ray-sigint-") as ray_dir:
+                    ray.init(
+                        address="local",
+                        num_cpus=1,
+                        num_gpus=0,
+                        include_dashboard=False,
+                        _temp_dir=ray_dir,
+                    )
+                    try:
+                        actor = SimulatedCollector.remote()
+
+                        def handle(method):
+                            return WorkerGroupFuncResult(
+                                None, [method.remote()], "collection", "test"
+                            )
+
+                        _run_collection(
+                            lambda: SimpleNamespace(
+                                supports_cooperative_stop=lambda: handle(
+                                    actor.supports_cooperative_stop
+                                ),
+                                run=lambda: handle(actor.run),
+                                stop=lambda: handle(actor.stop),
+                            )
+                        )
+                        assert (markers / "parked").exists() and (markers / "flushed").exists()
+                        print("parking acknowledged before driver exit", flush=True)
+                    finally:
+                        ray.shutdown()
+
+            simulated_driver()
+            """
+        )
+    )
+    root = Path(__file__).resolve().parents[2]
+    # Only substitute the driver's hardware setup; keep the real shell pipeline.
+    shim = tmp_path / "python"
+    shim.write_text('#!/bin/sh\nexec "$TEST_PYTHON" "$TEST_DRIVER"\n')
+    shim.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "TEST_PYTHON": sys.executable,
+        "TEST_DRIVER": str(driver),
+        "RLINF_LOG_DIR": str(tmp_path),
+        "RAY_ADDRESS": "local",
+    }
+    proc = subprocess.Popen(
+        ["bash", "examples/embodiment/collect_data.sh"],
+        cwd=root,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 90
+        while not (tmp_path / "waiting").exists():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        assert os.getpgid(proc.pid) == proc.pid
+        os.killpg(proc.pid, signal.SIGINT)
+        assert proc.wait(timeout=30) == 0
+        assert (
+            "parking acknowledged before driver exit"
+            in (tmp_path / "run_embodiment.log").read_text()
+        )
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)

@@ -39,6 +39,7 @@ from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
     apply_importance_sampling_correction,
     compute_entropy_loss,
+    safe_normalize,
 )
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.runners.reasoning_runner import ReasoningRunner
@@ -2958,3 +2959,18 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+
+def test_safe_normalize_handles_single_valid_element():
+    single_mask = torch.tensor([True, False, False])
+    single_values = torch.tensor([5.0, 1.0, 2.0])
+    normalized = safe_normalize(single_values, single_mask)
+    assert torch.isfinite(normalized).all()
+    assert normalized[0].item() == pytest.approx(0.0)
+
+    multi_mask = torch.tensor([True, True, False])
+    multi_values = torch.tensor([2.0, 4.0, 99.0])
+    normalized_multi = safe_normalize(multi_values, multi_mask)
+    expected_std = multi_values[multi_mask].std()
+    expected = (multi_values - 3.0) / (expected_std + 1e-5)
+    torch.testing.assert_close(normalized_multi, expected)
