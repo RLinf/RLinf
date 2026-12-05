@@ -1347,11 +1347,16 @@ class MegatronWorker(MegatronModelManager, Worker):
         with self.worker_timer():
             if batch["rewards"].numel() == 0:
                 batch["advantages"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
                 batch["returns"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
+                return batch
             prev_values = batch["values"].cuda() if "values" in batch else None
             # Prefer recomputed_logprobs, fallback to rollout_logprobs
             logprob = batch.get("recomputed_logprobs")

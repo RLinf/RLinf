@@ -65,32 +65,44 @@ class EmbodiedEvalRunner:
         # Channel direction convention (names follow the receiver, not the sender):
         #   rollout_channel: env -> rollout  (env sends obs/RTC requests, rollout receives)
         #   env_channel:     rollout -> env  (rollout sends actions/RTC responses, env receives)
-        env_handle: Handle = self.env.evaluate(
-            input_channel=self.env_channel,
-            rollout_channel=self.rollout_channel,
-        )
-        rollout_handle: Handle = self.rollout.evaluate(
-            input_channel=self.rollout_channel,
-            output_channel=self.env_channel,
-        )
-
-        rollout_checked = False
-        while not env_handle.done():
-            if not rollout_checked and rollout_handle.done():
-                rollout_handle.wait()
-                rollout_checked = True
-            time.sleep(0.05)
-        env_results = env_handle.wait()
         env_decoupled_mode = self.cfg.runner.get("enable_decoupled_mode", False)
-        if not env_decoupled_mode:
-            rollout_results = rollout_handle.wait()
-            rollout_metrics_list = [
-                results for results in rollout_results if results is not None
-            ]
-            rollout_metrics = compute_evaluate_metrics(rollout_metrics_list)
-            rollout_metrics.pop("num_trajectories", None)
-        else:
-            rollout_metrics = {}
+        if env_decoupled_mode:
+            # The rollout-side decoupled loop is unbounded, so run it as a
+            # worker-owned service and stop it before returning.
+            self.rollout.ensure_evaluate_service(
+                input_channel=self.rollout_channel,
+                output_channel=self.env_channel,
+            ).wait()
+        try:
+            env_handle: Handle = self.env.evaluate(
+                input_channel=self.env_channel,
+                rollout_channel=self.rollout_channel,
+            )
+            if not env_decoupled_mode:
+                rollout_handle: Handle = self.rollout.evaluate(
+                    input_channel=self.rollout_channel,
+                    output_channel=self.env_channel,
+                )
+
+                rollout_checked = False
+                while not env_handle.done():
+                    if not rollout_checked and rollout_handle.done():
+                        rollout_handle.wait()
+                        rollout_checked = True
+                    time.sleep(0.05)
+            env_results = env_handle.wait()
+            if not env_decoupled_mode:
+                rollout_results = rollout_handle.wait()
+                rollout_metrics_list = [
+                    results for results in rollout_results if results is not None
+                ]
+                rollout_metrics = compute_evaluate_metrics(rollout_metrics_list)
+                rollout_metrics.pop("num_trajectories", None)
+            else:
+                rollout_metrics = {}
+        finally:
+            if env_decoupled_mode:
+                self.rollout.stop_evaluate_service().wait()
 
         finalized = self.env.execute_on(0).finalize_eval_results(env_results).wait()[0]
         if finalized is not None:
