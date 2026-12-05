@@ -31,6 +31,8 @@ from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
 
 class FSDPInference(FSDPActor):
+    _actor_sync_initialized: bool = False
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -49,6 +51,7 @@ class FSDPInference(FSDPActor):
         self._actor_world_size = self._component_placement.get_world_size("actor")
         # here key is actor ranks, value is dict of param name to (actor_shard_offset,inference_shard_offset,needed_size)
         self._actor_dst_map: dict[int, dict[str, tuple[int, int, int]]] = {}
+        self._actor_sync_initialized = False
 
     def init_worker(self) -> None:
         """
@@ -86,7 +89,7 @@ class FSDPInference(FSDPActor):
             cur_state_dict(dict[str, torch.Tensor|DTensor|ShardedTensor]): The current rank's state_dict to be updated.
         """
 
-        if not self._actor_dst_map:
+        if not self._actor_dst_map and not self._actor_sync_initialized:
             self._strategy.setup_inference_sync_actor_ranks(self)
 
         needed_actor_ranks = list(self._actor_dst_map.keys())
@@ -108,22 +111,15 @@ class FSDPInference(FSDPActor):
             inference_flat = inference_local.view(-1)
 
             for actor_rank, src_dict in zip(needed_actor_ranks, received_state_dicts):
-                # ranks is setup in setup_inference_sync_actor_ranks, so
-                # every src_dict should contain k, or need to check implementation.
+                actor_param_map = self._actor_dst_map[actor_rank]
+                if k not in actor_param_map:
+                    continue
                 assert k in src_dict, (
-                    f"Key {k} not found in received state dict from actors."
+                    f"Expected key {k!r} in received state dict from actor rank "
+                    f"{actor_rank}, got keys {sorted(src_dict.keys())}."
                 )
                 actor_flat = src_dict[k].view(-1)
-
-                assert actor_rank in self._actor_dst_map, (
-                    f"Actor rank {actor_rank} not found in actor_dst_map."
-                )
-                assert k in self._actor_dst_map[actor_rank], (
-                    f"Key {k} not found in actor_dst_map for actor rank {actor_rank}."
-                )
-                actor_shard_off, inference_shard_off, need_size = self._actor_dst_map[
-                    actor_rank
-                ][k]
+                actor_shard_off, inference_shard_off, need_size = actor_param_map[k]
                 inference_flat[
                     inference_shard_off : inference_shard_off + need_size
                 ].copy_(

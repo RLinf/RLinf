@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
@@ -27,6 +28,7 @@ from torch.distributed.checkpoint.state_dict import (
     set_model_state_dict,
 )
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor.placement_types import Replicate, Shard
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
@@ -423,6 +425,91 @@ class FSDPStrategyBase(ABC):
         self, model: Union[FSDP, FSDPModule], is_last_micro_batch: bool
     ) -> ContextManager: ...
 
+    @staticmethod
+    def _build_sync_local_meta(
+        state_dict: dict[str, torch.Tensor],
+        rank: int,
+        is_sender: bool,
+    ) -> dict[str, tuple[int, int]]:
+        """Compute local flat ``(global_offset, size)`` ranges for weight sync.
+
+        Replicated tensors are advertised only on rank 0 of their replication
+        group so each inference rank receives them once.
+        """
+        local_meta: dict[str, tuple[int, int]] = {}
+        for name, param in state_dict.items():
+            if isinstance(param, DTensor):
+                mesh = param.device_mesh
+                coords = mesh.get_coordinate()
+                if coords is None:
+                    continue
+
+                shard_dim_info: Optional[tuple[int, Shard]] = None
+                is_duplicate_replica = False
+                for mesh_dim, placement in enumerate(param.placements):
+                    if isinstance(placement, Replicate):
+                        if is_sender and coords[mesh_dim] != 0:
+                            is_duplicate_replica = True
+                    elif type(placement) is Shard:
+                        if mesh.size(mesh_dim) > 1:
+                            if shard_dim_info is not None:
+                                raise NotImplementedError(
+                                    f"Multi-dimensional DTensor sharding is not supported "
+                                    f"for actor-to-inference sync: parameter {name!r} has "
+                                    f"placements {param.placements} on mesh shape {mesh.shape}."
+                                )
+                            shard_dim_info = (mesh_dim, placement)
+                    else:
+                        raise NotImplementedError(
+                            f"Unsupported DTensor placement {placement!r} for parameter "
+                            f"{name!r}; expected Shard or Replicate."
+                        )
+
+                if is_duplicate_replica:
+                    continue
+
+                if shard_dim_info is None:
+                    global_start = 0
+                    size = param.numel()
+                else:
+                    mesh_dim, placement = shard_dim_info
+                    dim = (
+                        placement.dim
+                        if placement.dim >= 0
+                        else param.ndim + placement.dim
+                    )
+                    if not (0 <= dim < param.ndim):
+                        raise ValueError(
+                            f"Expected shard dim in [0, {param.ndim}) for parameter "
+                            f"{name!r} with shape {tuple(param.shape)}, got {placement.dim}."
+                        )
+                    if math.prod(param.shape[:dim]) > 1:
+                        raise NotImplementedError(
+                            f"Non-contiguous flat shard layout is not supported for "
+                            f"parameter {name!r} with shape {tuple(param.shape)} and "
+                            f"placement {placement!r}; expected leading dimensions "
+                            f"before dim {dim} to have product 1."
+                        )
+                    local_dim_size, dim_offset = placement._local_shard_size_and_offset(
+                        param.shape[dim],
+                        mesh.size(mesh_dim),
+                        coords[mesh_dim],
+                    )
+                    stride = math.prod(param.shape[dim + 1 :])
+                    global_start = dim_offset * stride
+                    size = local_dim_size * stride
+
+                if size > 0:
+                    local_meta[name] = (global_start, size)
+            elif torch.is_tensor(param):
+                if is_sender and rank != 0:
+                    continue
+                size = param.numel()
+                if size > 0:
+                    local_meta[name] = (0, size)
+
+        return local_meta
+
     def setup_inference_sync_actor_ranks(self, inference: "FSDPInference") -> None:
         """
         See `setup_actor_sync_inference_ranks` for details. It will send the sharding metadata
@@ -432,29 +519,14 @@ class FSDPStrategyBase(ABC):
         Args:
             - inference (FSDPInference): The FSDP inference worker.
         """
-        # param name -> (global_start, needed_size)
-        local_meta: list[str, tuple[int, int]] = {}
         inference_model_state_dict = inference.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        inference_world_size = inference._world_size
-        inference_rank = inference._rank
-        for name, param in inference_model_state_dict.items():
-            if isinstance(param, DTensor):
-                full_tensor_size = param.numel()
-
-                shard_size = (
-                    full_tensor_size + inference_world_size - 1
-                ) // inference_world_size
-                global_start = inference_rank * shard_size
-                # last rank may have smaller shard
-                global_end = min(global_start + shard_size, full_tensor_size)
-                needed_size = global_end - global_start
-                if needed_size > 0:
-                    local_meta[name] = (global_start, needed_size)
-            elif torch.is_tensor(param):
-                full_tensor_size = param.numel()
-                local_meta[name] = (0, full_tensor_size)
+        local_meta = self._build_sync_local_meta(
+            inference_model_state_dict,
+            rank=inference._rank,
+            is_sender=False,
+        )
 
         actor_group = inference._actor_group_name
         for actor_rank in range(inference._actor_world_size):
@@ -470,9 +542,11 @@ class FSDPStrategyBase(ABC):
         ]
         results = [job.wait() for job in jobs]
 
+        inference._actor_dst_map = {}
         for actor_rank, resp in enumerate(results):
             if resp:
                 inference._actor_dst_map[actor_rank] = resp
+        inference._actor_sync_initialized = True
 
     def setup_actor_sync_inference_ranks(self, actor: "FSDPActor") -> None:
         """
@@ -497,28 +571,16 @@ class FSDPStrategyBase(ABC):
 
         inference_requests: list[dict] = [job.wait() for job in jobs]
 
-        actor_world_size = actor._world_size
-        actor_rank = actor._rank
-
-        local_meta = {}
         actor_model_state_dict = actor.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        for name, param in actor_model_state_dict.items():
-            if isinstance(param, DTensor):
-                full_tensor_size = param.numel()
-                shard_size = (
-                    full_tensor_size + actor_world_size - 1
-                ) // actor_world_size
-                global_start = actor_rank * shard_size
-                global_end = min(global_start + shard_size, full_tensor_size)
-                size = global_end - global_start
-                if size > 0:
-                    local_meta[name] = (global_start, size)
-            elif torch.is_tensor(param):
-                full_tensor_size = param.numel()
-                local_meta[name] = (0, full_tensor_size)
+        local_meta = self._build_sync_local_meta(
+            actor_model_state_dict,
+            rank=actor._rank,
+            is_sender=True,
+        )
 
+        actor._inference_dst_map = {}
         for inference_rank, inference_param_metadata in enumerate(inference_requests):
             resp = {}
             has_intersection = False
@@ -548,6 +610,7 @@ class FSDPStrategyBase(ABC):
                 dst_group_name=inference_group,
                 object=resp,
             )
+        actor._inference_sync_initialized = True
         actor.logger.info(
             f"Actor rank {actor._rank} will send params to inference ranks: {actor._inference_dst_map.keys()}"
         )
