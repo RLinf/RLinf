@@ -17,7 +17,7 @@ Choose a Track
      - Algorithm / Mode
      - Recipes
    * - :doc:`Reasoning <math_reasoning/index>`
-     - Moonlight-16B, Qwen2.5, Qwen3-VL (Megatron / FSDP + SGLang / vLLM)
+     - Moonlight-16B, Qwen2.5, Qwen3-VL, Qwen3.5 (Megatron / FSDP + SGLang / vLLM)
      - GRPO, PPO (text & visual reasoning)
      - :doc:`Moonlight-16B <math_reasoning/moonlight>`, :doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`, :doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`, :doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`, :doc:`Qwen3.5 InSync <qwen3_5_insync>`
    * - :doc:`Agentic RL <agents/index>`

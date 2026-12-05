@@ -36,7 +36,9 @@ class InsyncReward:
         self.timeout = float(config.get("timeout", 1800))
 
     def _score(self, state_idx: int, response: str) -> float:
-        # Same policy as InSync's verl reward: back off on pool errors, then score 0.
+        # 0 is a legitimate reward (failed task, no violations), so an unscored
+        # sample must fail the step rather than enter the group advantage as 0.
+        last_error = None
         for attempt in range(self.retries):
             if attempt:
                 time.sleep(min(60, 10 * attempt))
@@ -46,11 +48,16 @@ class InsyncReward:
                     json={"state_idx": state_idx, "response": response},
                     timeout=self.timeout,
                 ).json()
-            except Exception:
+            except (requests.RequestException, ValueError) as e:
+                last_error = e
                 continue
             if "error" not in out:
                 return float(out["reward"])
-        return 0.0
+            last_error = out["error"]
+        raise RuntimeError(
+            f"InSync pool {self.pool_url} did not score state {state_idx} "
+            f"after {self.retries} attempts: {last_error}"
+        )
 
     def get_reward(
         self, completions: list[str], answers: list, **kwargs

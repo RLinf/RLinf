@@ -63,14 +63,29 @@ def pool():
     server.shutdown()
 
 
+def _reward(url, monkeypatch):
+    monkeypatch.setattr(insync_reward.time, "sleep", lambda s: None)
+    return insync_reward.InsyncReward(OmegaConf.create({"pool_url": url, "retries": 3}))
+
+
 def test_insync_reward_scores_through_pool(pool, monkeypatch):
     url, calls = pool
-    monkeypatch.setattr(insync_reward.time, "sleep", lambda s: None)
-    reward = insync_reward.InsyncReward(
-        OmegaConf.create({"pool_url": url, "retries": 3})
-    )
+    reward = _reward(url, monkeypatch)
 
-    scores = reward.get_reward(["plan a", "plan b", "plan c"], [0, "1", 2])
+    scores = reward.get_reward(["plan a", "plan b"], [0, "1"])
 
-    assert scores == [1.0, -0.5, 0.0]
-    assert calls == {0: 1, 1: 2, 2: 3}
+    assert scores == [1.0, -0.5]
+    assert calls == {0: 1, 1: 2}
+
+
+def test_insync_reward_raises_when_unscored(pool, monkeypatch):
+    url, calls = pool
+    reward = _reward(url, monkeypatch)
+
+    with pytest.raises(RuntimeError, match="worker crashed"):
+        reward.get_reward(["plan c"], [2])
+    assert calls == {2: 3}
+
+    dead = _reward("http://127.0.0.1:1", monkeypatch)
+    with pytest.raises(RuntimeError, match="did not score state 0"):
+        dead.get_reward(["plan a"], [0])

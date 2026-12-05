@@ -34,7 +34,7 @@
       :link: ../qwen3_5_insync
       :link-type: doc
 
-      EB-ALFRED 规划器的单回合 GRPO 训练，奖励来自 InSync 环境池与 world-state verifier。
+      EB-ALFRED 规划器的单轮 GRPO 训练，奖励来自 InSync 环境池与 world-state verifier。
 
 .. toctree::
    :hidden:

@@ -195,7 +195,7 @@ actor:
     adam_beta2: 0.98
     adam_eps: 1.0e-8
     min_lr: 0
-    weight_decay: 0.01
+    weight_decay: 0.01 # InSync's RL stage (embodiedbench/scripts/train_rl.sh)
     use_distributed_optimizer: True
     overlap_grad_reduce: False
     overlap_param_gather: False
