@@ -2157,7 +2157,7 @@ def test_multi_turn_fsdp_receive_and_advantages_use_shared_rows(
 @pytest.mark.parametrize("dense", [False, True])
 def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-    from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl
+    from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl_sums
 
     batch = _multi_turn_batch()
     batch["rollout_logprobs"] = [
@@ -2168,8 +2168,85 @@ def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     ]
     if dense:
         batch = DynamicRolloutResult.materialize_actor_batch(batch, 32, 0)
-    gap = compute_rollout_train_kl(batch, batch["response_mask"])
-    torch.testing.assert_close(gap, torch.tensor((2 * 0.2 + 5 * 0.3 + 9 * 0.4) / 16))
+    gap_sum, tokens = compute_rollout_train_kl_sums(batch, batch["response_mask"])
+    torch.testing.assert_close(gap_sum, torch.tensor(2 * 0.2 + 5 * 0.3 + 9 * 0.4))
+    assert int(tokens) == 16
+
+
+def _kl_micro_batch(mask, gap):
+    rollout = torch.full((1, 3), -1.0)
+    return {
+        "input_ids": torch.ones(1, 5, dtype=torch.long),
+        "response_mask": torch.tensor([[True, True] + mask]),
+        "rollout_logprobs": rollout,
+        "recomputed_logprobs": rollout + gap,
+    }
+
+
+def _kl_training_step(micro_batches, rendezvous, rank, world_size):
+    import inspect
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    actor = object.__new__(FSDPActor)
+    actor.micro_batch_size = 1
+    actor.response_len = 3
+    actor.enable_dynamic_batch_size = False
+    actor.max_tokens_per_mbs = None
+    actor.lr_sched_sync_with_optim = False
+    actor.optimizer = SimpleNamespace(zero_grad=lambda: None)
+    actor._split_to_micro_batch = lambda *args, **kwargs: (
+        iter(micro_batches),
+        len(micro_batches),
+        None,
+    )
+    actor.forward_backward_batch = lambda idx, m_batch, cnt: {
+        "actor/final_loss": torch.tensor(0.0)
+    }
+    actor.optimizer_step = lambda: (0.0, [1e-5])
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        with patch.object(Worker, "torch_platform", torch.cpu):
+            return inspect.unwrap(FSDPActor.training_step)(
+                actor,
+                {"input_ids": torch.ones(len(micro_batches), 5, dtype=torch.long)},
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp_rollout_train_kl_covers_every_micro_batch(tmp_path):
+    micro_batches = [
+        _kl_micro_batch([True, True, False], 0.1),
+        _kl_micro_batch([True, True, True], 0.4),
+    ]
+    metrics = _kl_training_step(micro_batches, tmp_path / "init", 0, 1)
+
+    assert metrics["actor/rollout_train_kl"] == pytest.approx((2 * 0.1 + 3 * 0.4) / 5)
+
+
+def _kl_two_rank_worker(rank, rendezvous):
+    # Rank 0 has 2 tokens at gap 0.1 and rank 1 has 3 at gap 0.4: the token-weighted
+    # mean is 0.28, while averaging the two rank means would give 0.25.
+    mask, gap = ([True, True, False], 0.1) if rank == 0 else ([True, True, True], 0.4)
+    metrics = _kl_training_step([_kl_micro_batch(mask, gap)], rendezvous, rank, 2)
+
+    assert metrics["actor/rollout_train_kl"] == pytest.approx((2 * 0.1 + 3 * 0.4) / 5)
+
+
+def test_fsdp_rollout_train_kl_weights_tokens_across_ranks(tmp_path):
+    torch.multiprocessing.spawn(
+        _kl_two_rank_worker, args=(str(tmp_path / "kl-ranks"),), nprocs=2, join=True
+    )
 
 
 def _prefix_async_uneven_replay(rank, rendezvous):
@@ -2272,8 +2349,8 @@ def _make_ema_model_manager(
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
+        None
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None
