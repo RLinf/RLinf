@@ -456,6 +456,42 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
+   - **Align rollout and actor FSDP mixed precision**: Enable ``rollout.match_actor_precision: true`` when the actor trains OpenPI with FP32 master weights under ``hybrid_engines/openpi_fsdp``. Before weight sync, rollout applies each actor FSDP1 wrapper's parameter, buffer, and input dtypes to the unsharded Hugging Face model. Disable AMP and root input/output casts, keep rollout and actor storage precision identical, and set ``weight_syncer.bucket.bucket_dtype`` to ``null`` or ``fp32`` for bucket weight sync.
+
+     The snippet below is a partial overlay for an OpenPI RL config. Add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` to the defaults list after ``base/embodied_rl`` (or replace ``hybrid_engines/fsdp@actor.fsdp_config``), before ``_self_``:
+
+     .. code-block:: yaml
+
+        defaults:
+          # Place after base/embodied_rl (or replace hybrid_engines/fsdp@actor.fsdp_config)
+          # and before _self_.
+          - hybrid_engines/openpi_fsdp@actor.fsdp_config
+          - _self_
+
+        rollout:
+          match_actor_precision: true
+          model:
+            precision: fp32
+
+        actor:
+          model:
+            precision: fp32
+            openpi:
+              embed_dtype: bf16
+          fsdp_config:
+            use_orig_params: true
+            mixed_precision:
+              param_dtype: bf16
+              reduce_dtype: fp32
+              buffer_dtype: fp32
+            wrappers:
+              state_projection:        # π₀ only; remove together with mixed_precision_rules.state_projection for π₀.₅
+                module_names: [state_proj]
+              value_head:              # PPO only; remove together with mixed_precision_rules.value_head when add_value_head is false
+                module_names: [value_head]
+            mixed_precision_rules:
+              state_projection: fp32   # Remove together with wrappers.state_projection for π₀.₅
+              value_head: fp32         # Remove together with wrappers.value_head when add_value_head is false
 
    **Minimum test case and OOM tuning**
 

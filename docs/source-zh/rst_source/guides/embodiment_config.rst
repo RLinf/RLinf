@@ -258,6 +258,8 @@ rollout
      - rollout 使用的模型检查点路径（可与 Actor 相同）。
    * - ``rollout.model.precision``
      - rollout 的推理精度。
+   * - ``rollout.match_actor_precision``
+     - 权重下发前，将 OpenPI actor 在 ``actor.fsdp_config`` 下的 FSDP1 混合精度配置应用到未分片的 Hugging Face rollout 模型（默认 ``false``）。开启前需关闭 AMP 与根模块输入输出类型转换，并保持 rollout 与 actor 模型精度一致；使用 bucket 权重同步时，将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``。OpenPI FSDP1 示例见 :doc:`../examples/embodied/pi0`。
 
 actor
 ---------------
