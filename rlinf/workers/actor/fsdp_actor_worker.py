@@ -110,6 +110,8 @@ class FSDPActor(FSDPModelManager, Worker):
     policy updates, and syncs updated weights to rollout workers.
     """
 
+    _inference_sync_initialized: bool = False
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -164,6 +166,7 @@ class FSDPActor(FSDPModelManager, Worker):
             self._inference_group_name = None
             self._inference_world_size = 0
             self._inference_dst_map = None
+        self._inference_sync_initialized = False
         self.loss_agg_func = get_loss_agg_func(cfg.algorithm.loss_agg_func)
         self.enable_offload = not self.is_disaggregated and cfg.actor.get(
             "enable_offload", False
@@ -242,7 +245,7 @@ class FSDPActor(FSDPModelManager, Worker):
         The model state_dict is the reference of actor's model
         parameters(by setting cpu_offload=False).
         """
-        if not self._inference_dst_map:
+        if not self._inference_dst_map and not self._inference_sync_initialized:
             self._strategy.setup_actor_sync_inference_ranks(self)
 
         if self.enable_offload and not self.is_optimizer_offloaded:
@@ -257,6 +260,7 @@ class FSDPActor(FSDPModelManager, Worker):
         # NOTE: we have already know which inference rank needs which params
         # by calling _strategy.setup_actor_sync_inference_ranks() to do handshake
         # with each inference rank. just send them accordingly.
+        send_handles = []
         for rank, needed_params in self._inference_dst_map.items():
             sended_params = {}
             for name in needed_params:
@@ -267,12 +271,16 @@ class FSDPActor(FSDPModelManager, Worker):
                         if isinstance(inference_state_dict[name], DTensor)
                         else inference_state_dict[name]
                     )
-            self.send(
+            send_handle = self.send(
                 object=sended_params,
                 dst_group_name=self._inference_group_name,
                 dst_rank=rank,
                 async_op=True,
             )
+            send_handles.append(send_handle)
+
+        for send_handle in send_handles:
+            send_handle.wait()
 
         if self.enable_offload and not self.is_weight_offloaded:
             self.offload_param_and_grad()

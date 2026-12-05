@@ -2722,3 +2722,481 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+def test_fsdp_sync_model_to_inference_waits_for_async_sends_before_offload(
+    single_rank_env,
+):
+    """Async weight sends must finish before offloading actor parameters."""
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    dist.init_process_group("gloo", rank=0, world_size=1)
+    events: list[str] = []
+    param_tensor = torch.arange(8, dtype=torch.float32)
+
+    class _RecordingSendHandle:
+        def __init__(self, dst_rank: int, payload: dict[str, torch.Tensor]):
+            self._dst_rank = dst_rank
+            self._payload = payload
+            self.waited = False
+
+        def wait(self):
+            assert not actor.is_weight_offloaded, (
+                "Actor weights were offloaded before async send completed."
+            )
+            assert torch.equal(
+                self._payload["weight"], torch.arange(8, dtype=torch.float32)
+            )
+            self.waited = True
+            events.append(f"wait:{self._dst_rank}")
+
+    handles: list[_RecordingSendHandle] = []
+    actor = object.__new__(FSDPActor)
+    actor._inference_dst_map = {0: ["weight"], 1: ["weight"]}
+    actor._inference_group_name = "inference"
+    actor.enable_offload = True
+    actor.is_optimizer_offloaded = True
+    actor.is_weight_offloaded = False
+    actor.device = torch.device("cpu")
+    actor.get_model_state_dict = lambda cpu_offload, full_state_dict: {
+        "weight": param_tensor
+    }
+
+    def _fake_send(object, dst_group_name, dst_rank, async_op=False):
+        assert dst_group_name == "inference"
+        assert async_op is True
+        events.append(f"send:{dst_rank}")
+        handle = _RecordingSendHandle(dst_rank, object)
+        handles.append(handle)
+        return handle
+
+    def _fake_offload():
+        events.append("offload")
+        actor.is_weight_offloaded = True
+        param_tensor.zero_()
+
+    actor.send = _fake_send
+    actor.offload_param_and_grad = _fake_offload
+
+    actor.sync_model_to_inference()
+
+    assert len(handles) == 2
+    assert all(handle.waited for handle in handles)
+    assert events == ["send:0", "send:1", "wait:0", "wait:1", "offload"]
+
+
+def _make_actor_inference_sync_state(
+    rank: int,
+    world_size: int,
+    no_shard: bool,
+    step: int,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Build deterministic DTensor and plain-tensor state dicts for sync tests."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import Replicate, distribute_tensor
+
+    ref = {
+        "uneven.weight": (
+            torch.arange(20, dtype=torch.float32).view(5, 4) + 100.0 * step
+        ),
+        "uneven.bias": torch.arange(5, dtype=torch.float32) + 10.0 * step,
+        "tiny.weight": (torch.arange(8, dtype=torch.float32).view(2, 4) + 50.0 * step),
+        "replicated_dt": (
+            torch.arange(6, dtype=torch.float32).view(2, 3) + 25.0 * step
+        ),
+        "plain_buf": torch.arange(4, dtype=torch.float32) + 5.0 * step,
+    }
+
+    class _SyncModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.uneven = nn.Linear(4, 5, bias=True)
+            self.tiny = nn.Linear(4, 2, bias=False)
+            with torch.no_grad():
+                self.uneven.weight.copy_(ref["uneven.weight"])
+                self.uneven.bias.copy_(ref["uneven.bias"])
+                self.tiny.weight.copy_(ref["tiny.weight"])
+
+    if no_shard:
+        mesh = init_device_mesh(
+            "cpu", mesh_shape=(world_size, 1), mesh_dim_names=("ddp", "fsdp")
+        )
+        rep_mesh = init_device_mesh(
+            "cpu", mesh_shape=(world_size,), mesh_dim_names=("dp",)
+        )
+    else:
+        mesh = init_device_mesh(
+            "cpu", mesh_shape=(world_size,), mesh_dim_names=("fsdp",)
+        )
+        rep_mesh = mesh
+
+    model = _SyncModel()
+    fully_shard(model.uneven, mesh=mesh)
+    fully_shard(model.tiny, mesh=mesh)
+    fully_shard(model, mesh=mesh)
+
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+    )
+
+    state_dict = get_model_state_dict(
+        model=model,
+        options=StateDictOptions(cpu_offload=False, full_state_dict=False),
+    )
+    state_dict["replicated_dt"] = distribute_tensor(
+        ref["replicated_dt"].clone(), rep_mesh, [Replicate()]
+    )
+    state_dict["plain_buf"] = ref["plain_buf"].clone()
+    return state_dict, ref
+
+
+class _QueueWork:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def wait(self):
+        return self._fn()
+
+
+def _fsdp_sync_actor_proc(
+    rank: int,
+    actor_world_size: int,
+    inf_world_size: int,
+    no_shard: bool,
+    rendezvous: str,
+    inf_to_actor_queues,
+    actor_to_inf_queues,
+    send_log_queue,
+):
+    import pickle
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=actor_world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        strategy = FSDP2Strategy(
+            cfg=OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}}),
+            world_size=actor_world_size,
+        )
+        actor = object.__new__(FSDPActor)
+        actor._rank = rank
+        actor._world_size = actor_world_size
+        actor._strategy = strategy
+        actor._inference_group_name = "inference"
+        actor._inference_world_size = inf_world_size
+        actor._inference_dst_map = {}
+        actor.enable_offload = False
+        actor.is_optimizer_offloaded = True
+        actor.is_weight_offloaded = False
+        actor.device = torch.device("cpu")
+
+        current_state: dict[str, torch.Tensor] = {}
+        actor.get_model_state_dict = lambda cpu_offload, full_state_dict: current_state
+
+        def _send(object, dst_group_name, dst_rank, async_op=False):
+            assert dst_group_name == "inference"
+            payload = pickle.dumps(object)
+            actor_to_inf_queues[(rank, dst_rank)].put(payload)
+            if async_op:
+                return _QueueWork(lambda: None)
+            return None
+
+        def _recv(src_rank, src_group_name, async_op=False):
+            assert src_group_name == "inference"
+
+            def _get():
+                return pickle.loads(
+                    inf_to_actor_queues[(src_rank, rank)].get(timeout=30)
+                )
+
+            if async_op:
+                return _QueueWork(_get)
+            return _get()
+
+        actor.send = _send
+        actor.recv = _recv
+
+        for step in (1, 2):
+            state_dict, _ = _make_actor_inference_sync_state(
+                rank, actor_world_size, no_shard, step
+            )
+            current_state = state_dict
+            actor.sync_model_to_inference()
+            if step == 1:
+                send_log_queue.put((rank, dict(actor._inference_dst_map or {})))
+    finally:
+        dist.destroy_process_group()
+
+
+def _fsdp_sync_inference_proc(
+    rank: int,
+    actor_world_size: int,
+    inf_world_size: int,
+    no_shard: bool,
+    rendezvous: str,
+    inf_to_actor_queues,
+    actor_to_inf_queues,
+):
+    import pickle
+
+    from torch.distributed.tensor import DTensor
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.workers.inference.fsdp_inference_worker import FSDPInference
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=inf_world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        strategy = FSDP2Strategy(
+            cfg=OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}}),
+            world_size=inf_world_size,
+        )
+        inference = object.__new__(FSDPInference)
+        inference._rank = rank
+        inference._world_size = inf_world_size
+        inference._strategy = strategy
+        inference._actor_group_name = "actor"
+        inference._actor_world_size = actor_world_size
+        inference._actor_dst_map = {}
+        inference.torch_platform = torch.cpu
+
+        current_state: dict[str, torch.Tensor] = {}
+        inference.get_model_state_dict = (
+            lambda cpu_offload, full_state_dict: current_state
+        )
+
+        def _send(dst_rank, dst_group_name, object, async_op=False):
+            assert dst_group_name == "actor"
+            payload = pickle.dumps(object)
+
+            def _put():
+                inf_to_actor_queues[(rank, dst_rank)].put(payload)
+
+            if async_op:
+                return _QueueWork(_put)
+            _put()
+            return None
+
+        def _recv(src_rank, src_group_name, async_op=False):
+            assert src_group_name == "actor"
+
+            def _get():
+                return pickle.loads(
+                    actor_to_inf_queues[(src_rank, rank)].get(timeout=30)
+                )
+
+            if async_op:
+                return _QueueWork(_get)
+            return _get()
+
+        inference.send = _send
+        inference.recv = _recv
+
+        for step in (1, 2):
+            state_dict, expected_ref = _make_actor_inference_sync_state(
+                rank, inf_world_size, no_shard, step=0
+            )
+            _, expected_step_ref = _make_actor_inference_sync_state(
+                rank, inf_world_size, no_shard, step=step
+            )
+            del expected_ref
+            with torch.no_grad():
+                for tensor in state_dict.values():
+                    local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+                    local.fill_(float("nan"))
+            current_state = state_dict
+
+            inference.load_from_actors_by_intersection(current_state)
+
+            for key, expected in expected_step_ref.items():
+                actual_tensor = current_state[key]
+                full_actual = (
+                    actual_tensor.full_tensor()
+                    if isinstance(actual_tensor, DTensor)
+                    else actual_tensor
+                )
+                assert torch.equal(full_actual, expected), (
+                    f"Step {step} mismatch on inference rank {rank} for {key!r}: "
+                    f"expected {expected}, got {full_actual}"
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("actor_world_size", "inf_world_size", "actor_no_shard", "inf_no_shard"),
+    [
+        (3, 2, False, False),
+        (2, 3, False, False),
+        (2, 2, True, False),
+    ],
+)
+def test_fsdp_actor_to_inference_sync_end_to_end_across_world_sizes(
+    tmp_path,
+    actor_world_size: int,
+    inf_world_size: int,
+    actor_no_shard: bool,
+    inf_no_shard: bool,
+):
+    """Actor-to-inference sync preserves uneven Shard(0), empty shards, Replicate, and plain tensors."""
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    inf_to_actor = {
+        (ir, ar): ctx.Queue()
+        for ir in range(inf_world_size)
+        for ar in range(actor_world_size)
+    }
+    actor_to_inf = {
+        (ar, ir): ctx.Queue()
+        for ar in range(actor_world_size)
+        for ir in range(inf_world_size)
+    }
+    send_log = ctx.Queue()
+
+    actor_init = str(tmp_path / f"actor_{actor_world_size}_{inf_world_size}")
+    inf_init = str(tmp_path / f"inf_{actor_world_size}_{inf_world_size}")
+
+    procs = [
+        ctx.Process(
+            target=_fsdp_sync_actor_proc,
+            args=(
+                ar,
+                actor_world_size,
+                inf_world_size,
+                actor_no_shard,
+                actor_init,
+                inf_to_actor,
+                actor_to_inf,
+                send_log,
+            ),
+        )
+        for ar in range(actor_world_size)
+    ] + [
+        ctx.Process(
+            target=_fsdp_sync_inference_proc,
+            args=(
+                ir,
+                actor_world_size,
+                inf_world_size,
+                inf_no_shard,
+                inf_init,
+                inf_to_actor,
+                actor_to_inf,
+            ),
+        )
+        for ir in range(inf_world_size)
+    ]
+
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=60)
+
+    alive = [proc for proc in procs if proc.is_alive()]
+    for proc in alive:
+        proc.terminate()
+    assert not alive, "Timed out waiting for actor-to-inference sync workers."
+    exitcodes = [proc.exitcode for proc in procs]
+    assert all(code == 0 for code in exitcodes), f"Worker failed: {exitcodes}"
+
+    actor_dst_maps = {}
+    for _ in range(actor_world_size):
+        ar, dst_map = send_log.get(timeout=5)
+        actor_dst_maps[ar] = dst_map
+
+    # Replicated and plain tensors must be sent only by actor rank 0.
+    for ar in range(1, actor_world_size):
+        sent_keys = {k for keys in actor_dst_maps[ar].values() for k in keys}
+        assert "replicated_dt" not in sent_keys
+        assert "plain_buf" not in sent_keys
+        if actor_no_shard:
+            assert actor_dst_maps[ar] == {}
+
+
+def _unsupported_placement_worker(
+    rank: int, world_size: int, rendezvous: str, case: str
+):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Partial, Shard, distribute_tensor
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        strategy = FSDP2Strategy(
+            cfg=OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}}),
+            world_size=world_size,
+        )
+        if case == "strided_shard_dim1":
+            mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("fsdp",))
+            tensor = distribute_tensor(torch.arange(12.0).view(2, 6), mesh, [Shard(1)])
+            state = {"w": tensor}
+        elif case == "partial":
+            mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("fsdp",))
+            tensor = DTensor.from_local(torch.zeros(4), mesh, [Partial()])
+            state = {"w": tensor}
+        elif case == "multi_dim_shard":
+            mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "tp"))
+            tensor = distribute_tensor(
+                torch.arange(16.0).view(4, 4), mesh, [Shard(0), Shard(1)]
+            )
+            state = {"w": tensor}
+        else:
+            raise AssertionError(f"Unknown case {case}")
+
+        class _StubInference:
+            _rank = rank
+            _world_size = world_size
+            _actor_group_name = "actor"
+            _actor_world_size = 0
+            _actor_dst_map = {}
+
+            @staticmethod
+            def get_model_state_dict(cpu_offload, full_state_dict):
+                return state
+
+        with pytest.raises(NotImplementedError):
+            strategy.setup_inference_sync_actor_ranks(_StubInference())
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("case", "world_size"),
+    [
+        ("strided_shard_dim1", 2),
+        ("partial", 2),
+        ("multi_dim_shard", 4),
+    ],
+)
+def test_fsdp_sync_rejects_unsupported_dtensor_placements(
+    tmp_path, case: str, world_size: int
+):
+    """Non-contiguous, Partial, and multi-dim DTensor sharding fail loudly."""
+    torch.multiprocessing.spawn(
+        _unsupported_placement_worker,
+        args=(world_size, str(tmp_path / f"init_{case}"), case),
+        nprocs=world_size,
+        join=True,
+    )
