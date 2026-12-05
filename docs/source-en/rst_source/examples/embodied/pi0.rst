@@ -457,6 +457,40 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
 
+   **Optional FP32 Master Parameters**
+
+   With ``actor.model.precision: null``, OpenPI keeps some parameters in BF16.
+   At small learning rates, an AdamW update can round back to the same BF16 value.
+   To accumulate these updates in FP32 while keeping the model's forward dtype,
+   enable FP32 master parameters in your experiment YAML:
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          precision: null
+          is_lora: False
+        optim:
+          use_fp32_master_params: True
+        fsdp_config:
+          strategy: fsdp
+          sharding_strategy: no_shard
+          use_orig_params: True
+
+   This option supports full fine-tuning and LoRA with FSDP1 ``no_shard``.
+   It preserves the model's existing frozen parameters, including the VLM when
+   ``openpi.train_expert_only: True``. The default remains native AdamW; leave this option disabled to retain its
+   existing precision and memory behavior.
+   FP32 master parameters and optimizer moments use more memory; the optimizer
+   stores eight extra bytes per trainable BF16 parameter compared with BF16 AdamW.
+
+   Resume with the same optimizer setting and a training checkpoint containing
+   optimizer state. Model weights alone cannot restore accumulated FP32 updates.
+   To switch from native AdamW, load model weights and start a new optimizer;
+   its BF16 optimizer checkpoint has no FP32 master parameters to restore.
+   Because this option changes the effective updates, check learning rate and
+   noise settings for your task before reusing a training recipe.
+
    **Minimum test case and OOM tuning**
 
    ``libero_spatial_ppo_openpi_quickstart.yaml`` reduces ``env.train.rollout_epoch`` (8 → 2), ``env.train.total_num_envs`` (64 → 32), ``actor.micro_batch_size`` (128 → 64), ``actor.global_batch_size`` (2048 → 256), and ``actor.optim.lr`` (5e-6 → 1e-6), and enables offload on actor and rollout. On 4 H100 GPUs it matches the standard config at the same wall-clock time:
