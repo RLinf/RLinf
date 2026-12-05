@@ -2312,6 +2312,109 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     )
 
 
+def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.scheduler import Worker
+    from rlinf.utils.distributed import compute_rollout_metrics
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=45),
+    )
+    Worker.torch_platform = torch.cpu
+    Worker.torch_device_type = "cpu"
+    try:
+        max_prompt_len = 4
+        training_seq_len = 8
+        response_len = training_seq_len - max_prompt_len
+        empty_result = RolloutResult(
+            num_sequence=2,
+            group_size=2,
+            prompt_lengths=[],
+            prompt_ids=[],
+            response_lengths=[],
+            response_ids=[],
+            is_end=[],
+            rewards=torch.zeros(0, dtype=torch.float32),
+            advantages=torch.zeros(0, dtype=torch.float32),
+            values=torch.zeros(0, dtype=torch.float32),
+        )
+        empty_batch = RolloutResult.merge_batches(
+            [
+                empty_result.to_actor_batch(max_prompt_len, training_seq_len, 0),
+                empty_result.to_actor_batch(max_prompt_len, training_seq_len, 0),
+            ]
+        )
+        assert empty_batch["response_mask"].shape == (0, training_seq_len)
+        assert empty_batch["advantages"].shape == (0, response_len)
+        assert empty_batch["values"].shape == (0, response_len)
+
+        if rank == empty_rank:
+            batch = empty_batch
+        else:
+            non_empty = RolloutResult(
+                num_sequence=2,
+                group_size=2,
+                prompt_lengths=[2, 3],
+                prompt_ids=[[1, 2], [1, 2, 3]],
+                response_lengths=[2, 3],
+                response_ids=[[4, 5], [4, 5, 6]],
+                is_end=[True, False],
+                rewards=torch.tensor([1.0, 3.0]),
+                advantages=torch.tensor(
+                    [[1.0, 3.0, 0.0, 0.0], [-1.0, 2.0, 5.0, 0.0]],
+                    dtype=torch.float32,
+                ),
+                values=torch.tensor(
+                    [[0.5, 1.5, 0.0, 0.0], [2.5, 3.5, 4.5, 0.0]],
+                    dtype=torch.float32,
+                ),
+            )
+            batch = non_empty.to_actor_batch(max_prompt_len, training_seq_len, 0)
+
+        metrics, prompts, responses = compute_rollout_metrics(
+            batch, max_prompt_len, response_len, dist.group.WORLD
+        )
+        assert metrics["total_num_sequence"] == 2
+        assert metrics["reward_scores"] == pytest.approx(2.0)
+        assert metrics["advantages_mean"] == pytest.approx(2.0)
+        assert metrics["advantages_min"] == pytest.approx(-1.0)
+        assert metrics["advantages_max"] == pytest.approx(5.0)
+        assert metrics["values_mean"] == pytest.approx(2.5)
+        assert metrics["values_min"] == pytest.approx(0.5)
+        assert metrics["values_max"] == pytest.approx(4.5)
+        assert prompts.tolist() == [2, 3]
+        assert responses.tolist() == [2, 3]
+
+        all_empty_metrics, all_empty_prompts, all_empty_responses = (
+            compute_rollout_metrics(
+                empty_batch, max_prompt_len, response_len, dist.group.WORLD
+            )
+        )
+        assert all_empty_metrics["total_num_sequence"] == 0
+        assert all_empty_metrics["advantages_mean"] == 0.0
+        assert all_empty_metrics["advantages_min"] == 0.0
+        assert all_empty_metrics["advantages_max"] == 0.0
+        assert all_empty_metrics["values_mean"] == 0.0
+        assert all_empty_prompts.numel() == 0
+        assert all_empty_responses.numel() == 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("empty_rank", [0, 1])
+def test_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
+    mp.spawn(
+        _empty_static_rollout_metrics_process,
+        args=(empty_rank, str(tmp_path / "empty-static-metrics")),
+        nprocs=2,
+        join=True,
+    )
+
+
 class TestMegatronModelConfig:
     @pytest.fixture(autouse=True)
     def model_config_dependencies(self):
