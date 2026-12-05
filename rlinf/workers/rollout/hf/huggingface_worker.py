@@ -219,7 +219,12 @@ class MultiStepRolloutWorker(Worker):
                 self.model_cfg, self.cfg.rollout.model
             )
 
-        self.hf_model: BasePolicy = get_model(rollout_model_config)
+        checkpoint_path = self.cfg.runner.get("ckpt_path")
+        self.hf_model: BasePolicy = (
+            get_model(rollout_model_config, checkpoint_path=checkpoint_path)
+            if checkpoint_path
+            else get_model(rollout_model_config)
+        )
         if self.value_only_bootstrap and getattr(
             type(self.hf_model), "predict_value_batch", None
         ) in (None, BasePolicy.predict_value_batch):
@@ -227,10 +232,6 @@ class MultiStepRolloutWorker(Worker):
                 "rollout.value_only_bootstrap=True requires a policy implementing "
                 f"predict_value_batch, got {type(self.hf_model).__name__}."
             )
-
-        if self.cfg.runner.get("ckpt_path", None):
-            model_dict = torch.load(self.cfg.runner.ckpt_path)
-            self.hf_model.load_state_dict(model_dict)
 
         self.prefix_runtime = PrefixRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"
@@ -623,6 +624,7 @@ class MultiStepRolloutWorker(Worker):
         model_type = SupportedModel(self.model_cfg.model_type)
         if model_type in [
             SupportedModel.OPENPI,
+            SupportedModel.COSMOS3,
             SupportedModel.PI0_FAST,
             SupportedModel.EVO1,
             SupportedModel.MLP_POLICY,

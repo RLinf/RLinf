@@ -16,6 +16,7 @@ import copy
 import os
 from typing import Callable, Optional
 
+import torch
 from omegaconf import DictConfig, open_dict
 
 from rlinf.config import (
@@ -549,7 +550,8 @@ def merge_lora(model, path: str, scale: float):
     return merged
 
 
-def get_model(cfg: DictConfig):
+def get_model(cfg: DictConfig, *, checkpoint_path: str | None = None):
+    """Build the configured policy and optionally load its initial weights."""
     model_type = str(cfg.model_type)
     model_builder = _MODEL_REGISTRY.get(model_type)
     if model_builder is None:
@@ -578,6 +580,23 @@ def get_model(cfg: DictConfig):
         model = merge_lora(
             model, resolve_model_path(adapter.path), adapter.get("scale", 1.0)
         )
+
+    is_wam_ppo = (
+        model_type == SupportedModel.COSMOS3.value
+        and model_cfg.get("cosmos3", {}).get("task") == "rl"
+    )
+    if model_cfg.is_lora and model_cfg.get("lora_target_scope") == "cosmos3_moe_gen":
+        if not is_wam_ppo:
+            raise ValueError("cosmos3_moe_gen LoRA requires a Cosmos3 RL policy")
+        if model_cfg.get("lora_path"):
+            raise ValueError(
+                "For cosmos3_moe_gen use runner.ckpt_path with SFT or full PPO weights; "
+                "adapter-only lora_path is unsupported"
+            )
+        from rlinf.models.embodiment.cosmos3.tasks.rl import prepare_moe_gen_lora
+
+        prepare_moe_gen_lora(model, model_cfg.lora_rank, checkpoint_path)
+        return model
 
     if model_cfg.is_lora:
         from peft import (
@@ -639,6 +658,13 @@ def get_model(cfg: DictConfig):
             for param in model.value_head.parameters():
                 param.requires_grad = True
 
+    if checkpoint_path:
+        if is_wam_ppo:
+            from rlinf.models.embodiment.cosmos3.tasks.rl import load_ppo_checkpoint
+
+            load_ppo_checkpoint(model, checkpoint_path)
+        else:
+            model.load_state_dict(torch.load(checkpoint_path))
     return model
 
 
