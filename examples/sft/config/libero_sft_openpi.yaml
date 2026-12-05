@@ -47,6 +47,7 @@ actor:
     openpi:
       embed_dtype: bf16
       task: sft
+      embed_dtype: bf16
       config_name: "pi0_libero"
       detach_critic_input: True
 
