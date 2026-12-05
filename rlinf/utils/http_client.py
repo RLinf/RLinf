@@ -124,11 +124,24 @@ class InferenceHTTPClient:
         connect_timeout: float = 10.0,
         max_connections: int = 1024 * 16,
         keepalive_timeout: Optional[float] = None,
+        headers: Optional[Mapping[str, str]] = None,
     ):
+        """Create a client for one server base URL.
+
+        Args:
+            base_url: Server base URL, e.g. ``http://host:30000``.
+            connect_timeout: Seconds allowed for the TCP connect phase.
+            max_connections: Ceiling on concurrent async connections.
+            keepalive_timeout: Idle keep-alive timeout in seconds for pooled
+                connections; ``None`` keeps the aiohttp default.
+            headers: Extra headers sent with every request, such as
+                ``Authorization``.
+        """
         self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
         self.max_connections = max_connections
         self.keepalive_timeout = keepalive_timeout
+        self.headers = dict(headers or {})
         self._session: Optional[aiohttp.ClientSession] = None
 
     # ------------------------------------------------------------------
@@ -162,6 +175,7 @@ class InferenceHTTPClient:
         try:
             r = requests.get(
                 f"{self.base_url}/health",
+                headers=self.headers,
                 timeout=5,
                 proxies=_NO_PROXIES,
             )
@@ -262,7 +276,9 @@ class InferenceHTTPClient:
             if self.keepalive_timeout is not None:
                 connector_kwargs["keepalive_timeout"] = self.keepalive_timeout
             connector = aiohttp.TCPConnector(**connector_kwargs)
-            self._session = aiohttp.ClientSession(connector=connector)
+            self._session = aiohttp.ClientSession(
+                connector=connector, headers=self.headers
+            )
         return self._session
 
     async def aclose(self) -> None:
@@ -328,13 +344,14 @@ class InferenceHTTPClient:
             ct = "application/msgpack"
             request_kwargs = {
                 "data": pack_msgpack(self._to_msgpackable(body)),
-                "headers": {"Content-Type": ct, "Accept": ct},
+                "headers": {**self.headers, "Content-Type": ct, "Accept": ct},
                 "timeout": timeout_s,
             }
         else:
             # (connect, read) tuple: bound the TCP connect phase only.
             request_kwargs = {
                 "json": body,
+                "headers": self.headers,
                 "timeout": (self.connect_timeout, timeout_s),
             }
 
