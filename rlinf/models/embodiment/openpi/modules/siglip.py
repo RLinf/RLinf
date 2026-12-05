@@ -19,7 +19,7 @@ Implements the So400m/14 ViT variant with pool_type="none" used by Pi0.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 
 import torch
@@ -28,6 +28,10 @@ import torch.nn.functional as F
 
 from .short_memory import factorized_space_time_attention, fixed_relative_time_encoding
 from .utils import _str_to_dtype
+
+PatchEmbedding = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor
+]
 
 
 def posemb_sincos_2d(
@@ -50,9 +54,17 @@ def posemb_sincos_2d(
 class Float32Conv2d(nn.Conv2d):
     """Run patch embedding in FP32 through the module's forward boundary."""
 
+    def __init__(self, *args, patch_embedding: PatchEmbedding | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.patch_embedding = patch_embedding
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        image = x.float()
+        weight = self.weight.float()
         bias = None if self.bias is None else self.bias.float()
-        return self._conv_forward(x.float(), self.weight.float(), bias)
+        if self.patch_embedding is not None:
+            return self.patch_embedding(image, weight, bias)
+        return self._conv_forward(image, weight, bias)
 
 
 class MlpBlock(nn.Module):
@@ -93,13 +105,15 @@ class Encoder1DBlock(nn.Module):
         mlp_dim: int | None = None,
         dropout: float = 0.0,
         pytorch_numerics: bool = False,
+        mha_fastpath: bool = True,
     ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        # Sequence-first MHA bypasses PyTorch's inference-only fast path.
         self.attn = nn.MultiheadAttention(
-            dim, num_heads, dropout=dropout, batch_first=True
+            dim, num_heads, dropout=dropout, batch_first=mha_fastpath
         )
         self.mlp = MlpBlock(dim, mlp_dim, dropout)
         self.dropout1 = nn.Dropout(dropout)
@@ -146,7 +160,12 @@ class Encoder1DBlock(nn.Module):
             )
             y = self.attn.out_proj(y)
         else:
-            y, _ = self.attn(y, y, y, need_weights=False)
+            if not self.attn.batch_first:
+                y = y.transpose(0, 1)
+                y, _ = self.attn(y, y, y, need_weights=False)
+                y = y.transpose(0, 1)
+            else:
+                y, _ = self.attn(y, y, y, need_weights=False)
         y = self.dropout1(y)
         x = x + y
 
@@ -171,6 +190,7 @@ class Encoder(nn.Module):
         use_gradient_checkpointing: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
+        mha_fastpath: bool = True,
     ):
         super().__init__()
         self.temporal_layers = tuple(temporal_layers)
@@ -197,6 +217,7 @@ class Encoder(nn.Module):
                     mlp_dim,
                     dropout,
                     pytorch_numerics=pytorch_numerics,
+                    mha_fastpath=mha_fastpath,
                 )
                 for _ in range(depth)
             ]
@@ -256,6 +277,8 @@ class SigLIPViT(nn.Module):
         pytorch_numerics: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
+        patch_embedding: PatchEmbedding | None = None,
+        mha_fastpath: bool = True,
     ):
         super().__init__()
 
@@ -278,6 +301,7 @@ class SigLIPViT(nn.Module):
             stride=self.patch_size,
             padding=0,
             bias=True,
+            patch_embedding=patch_embedding,
         )
 
         # Positional embedding — stored as learnable parameter (matching JAX)
@@ -297,6 +321,7 @@ class SigLIPViT(nn.Module):
             use_gradient_checkpointing=use_gradient_checkpointing,
             temporal_layers=temporal_layers,
             drop_history_layer=drop_history_layer,
+            mha_fastpath=mha_fastpath,
         )
 
         # Output head: projects width -> num_classes (used when num_classes matches PaliGemma width)

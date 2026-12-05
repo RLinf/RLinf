@@ -1245,10 +1245,17 @@ def test_siglip_current_only_matches_single_frame(
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_siglip_attention_preserves_outputs_and_gradients():
+@pytest.mark.parametrize("mha_fastpath", [True, False])
+def test_siglip_attention_preserves_outputs_and_gradients(mha_fastpath):
     torch.manual_seed(0)
-    block = Encoder1DBlock(dim=32, num_heads=2).double().train()
-    reference = copy.deepcopy(block)
+    block = (
+        Encoder1DBlock(dim=32, num_heads=2, mha_fastpath=mha_fastpath).double().train()
+    )
+    torch.nn.init.normal_(block.attn.in_proj_bias)
+    torch.nn.init.normal_(block.attn.out_proj.bias)
+    reference = Encoder1DBlock(dim=32, num_heads=2).double().train()
+    reference.load_state_dict(block.state_dict())
+    assert block.attn.batch_first is mha_fastpath
 
     def request_weights(module, args, kwargs):
         return args, {**kwargs, "need_weights": True}
@@ -1264,6 +1271,11 @@ def test_siglip_attention_preserves_outputs_and_gradients():
     actual = block(inputs)
     expected = reference(reference_inputs)
     assert returned_weights == [None]
+    if not mha_fastpath:
+        with torch.no_grad():
+            inference = block.eval()(inputs.detach())
+        torch.testing.assert_close(actual.detach(), inference, rtol=0, atol=0)
+        block.train()
     torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
     actual.square().sum().backward()
     expected.square().sum().backward()
@@ -1276,6 +1288,244 @@ def test_siglip_attention_preserves_outputs_and_gradients():
         torch.testing.assert_close(
             parameter.grad, reference_parameter.grad, rtol=1e-10, atol=1e-10
         )
+
+
+def test_siglip_mha_fastpath_bypass(monkeypatch):
+    torch.manual_seed(0)
+    fast_block = Encoder1DBlock(dim=32, num_heads=2, mha_fastpath=True)
+    torch.nn.init.normal_(fast_block.attn.in_proj_bias)
+    torch.nn.init.normal_(fast_block.attn.out_proj.bias)
+    aligned_block = Encoder1DBlock(dim=32, num_heads=2, mha_fastpath=False)
+    aligned_block.load_state_dict(fast_block.state_dict())
+
+    native_mha = torch._native_multi_head_attention
+    fastpath_calls = []
+
+    def spy_native_mha(*args, **kwargs):
+        fastpath_calls.append(len(args))
+        return native_mha(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_native_multi_head_attention", spy_native_mha)
+
+    inputs_3d = torch.randn(2, 5, 32)
+    inputs_4d = torch.randn(2, 3, 5, 32)
+
+    fast_block.train()
+    train_out_3d = fast_block(inputs_3d).detach()
+    train_out_4d = fast_block(inputs_4d).detach()
+    assert fastpath_calls == []
+
+    fast_block.eval()
+    aligned_block.eval()
+    with torch.no_grad():
+        fast_block(inputs_3d)
+        assert len(fastpath_calls) == 1
+
+        fastpath_calls.clear()
+        eval_out_3d = aligned_block(inputs_3d)
+        eval_out_4d = aligned_block(inputs_4d)
+        assert fastpath_calls == []
+
+    torch.testing.assert_close(eval_out_3d, train_out_3d, rtol=0, atol=0)
+    torch.testing.assert_close(eval_out_4d, train_out_4d, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(),
+    reason="Requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("bias", [True, False])
+def test_batch_invariant_linear(dtype, bias):
+    pytest.importorskip("triton")
+    from rlinf.models.ops.batch_invariant.linear import TritonLinear
+
+    linear = TritonLinear(67, 37, bias=bias, device="cuda", dtype=dtype)
+    if not bias:
+        assert linear.bias is None
+    reference = torch.nn.Linear(67, 37, bias=bias, device="cuda", dtype=dtype)
+    reference.load_state_dict(linear.state_dict())
+    samples = torch.randn(3, 5, 67, device="cuda", dtype=dtype, requires_grad=True)
+    # Take the same sample from a different tile and row offset in a larger batch.
+    neighbors = torch.randn(7, 5, 67, device="cuda", dtype=dtype)
+    larger = torch.cat((neighbors, samples.detach(), neighbors))
+
+    actual = linear(samples)
+    torch.testing.assert_close(actual.detach(), linear(larger)[7:10], rtol=0, atol=0)
+    ref_samples = samples.detach().clone().requires_grad_()
+    expected = reference(ref_samples)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.randn_like(actual)
+    actual.backward(grad)
+    expected.backward(grad)
+    torch.testing.assert_close(samples.grad, ref_samples.grad)
+    torch.testing.assert_close(linear.weight.grad, reference.weight.grad)
+    if bias:
+        torch.testing.assert_close(linear.bias.grad, reference.bias.grad)
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(),
+    reason="Requires NVIDIA CUDA",
+)
+def test_batch_invariant_patch_embedding():
+    pytest.importorskip("triton")
+    from rlinf.models.ops.batch_invariant.patch_embedding import triton_patch_embedding
+
+    image = torch.randn(2, 3, 14, 21, device="cuda", requires_grad=True)
+    weight = torch.randn(32, 3, 7, 7, device="cuda", requires_grad=True)
+    bias = torch.randn(32, device="cuda", requires_grad=True)
+
+    actual = triton_patch_embedding(image, weight, bias)
+    expected = torch.nn.functional.conv2d(image, weight, bias, stride=7)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=5e-5)
+    larger = torch.cat((image.detach().repeat(3, 1, 1, 1), image))
+    torch.testing.assert_close(
+        actual.detach(),
+        triton_patch_embedding(larger, weight, bias)[-2:],
+        rtol=0,
+        atol=0,
+    )
+    grad = torch.randn_like(actual)
+    args = (image, weight, bias)
+    for actual_grad, expected_grad in zip(
+        torch.autograd.grad(actual, args, grad),
+        torch.autograd.grad(expected, args, grad),
+    ):
+        torch.testing.assert_close(actual_grad, expected_grad, atol=2e-5, rtol=5e-5)
+
+
+@pytest.mark.parametrize("invalid_value", ["true", 1, None])
+def test_openpi_rejects_non_bool_batch_invariant_ops(invalid_value):
+    from rlinf.models.embodiment.openpi import get_model
+
+    cfg = OmegaConf.create({"openpi": {"batch_invariant_ops": invalid_value}})
+    with pytest.raises(ValueError, match="openpi.batch_invariant_ops"):
+        get_model(cfg)
+
+
+@pytest.mark.parametrize("invalid_value", ["false", 0, None])
+def test_openpi_rejects_non_bool_mha_fastpath(invalid_value):
+    from rlinf.models.embodiment.openpi import get_model
+
+    cfg = OmegaConf.create({"openpi": {"mha_fastpath": invalid_value}})
+    with pytest.raises(ValueError, match="openpi.mha_fastpath"):
+        get_model(cfg)
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    ["libero_spatial_ppo_openpi", "libero_spatial_ppo_openpi_pi05"],
+)
+def test_openpi_hydra_batch_invariant_ops_override(config_name):
+    from hydra import compose, initialize_config_dir
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        default_cfg = compose(config_name=config_name)
+        override_cfg = compose(
+            config_name=config_name,
+            overrides=["actor.model.openpi.batch_invariant_ops=true"],
+        )
+
+    assert default_cfg.actor.model.openpi.batch_invariant_ops is False
+    assert override_cfg.actor.model.openpi.batch_invariant_ops is True
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    ["libero_spatial_ppo_openpi", "libero_spatial_ppo_openpi_pi05"],
+)
+def test_openpi_hydra_mha_fastpath_override(config_name):
+    from hydra import compose, initialize_config_dir
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        default_cfg = compose(config_name=config_name)
+        override_cfg = compose(
+            config_name=config_name,
+            overrides=["actor.model.openpi.mha_fastpath=false"],
+        )
+
+    assert default_cfg.actor.model.openpi.mha_fastpath is True
+    assert override_cfg.actor.model.openpi.mha_fastpath is False
+
+    OmegaConf.set_struct(default_cfg, True)
+    merged = OmegaConf.merge(
+        default_cfg.actor.model, OmegaConf.create({"openpi": {"mha_fastpath": False}})
+    )
+    assert merged.openpi.mha_fastpath is False
+
+
+@pytest.mark.parametrize("pi05", [False, True])
+def test_openpi_mha_fastpath_wiring_and_state_dict(pi05):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    fast = Pi0(
+        Pi0Config(
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            pi05=pi05,
+            mha_fastpath=True,
+        )
+    )
+    aligned = Pi0(
+        Pi0Config(
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            pi05=pi05,
+            mha_fastpath=False,
+        )
+    )
+
+    assert list(aligned.state_dict().keys()) == list(fast.state_dict().keys())
+    assert [t.shape for t in aligned.state_dict().values()] == [
+        t.shape for t in fast.state_dict().values()
+    ]
+    assert all(layer.attn.batch_first is True for layer in fast.img.encoder.layers)
+    assert all(layer.attn.batch_first is False for layer in aligned.img.encoder.layers)
+
+
+@pytest.mark.parametrize("pi05", [False, True])
+def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.ops.batch_invariant.linear import TritonLinear
+    from rlinf.models.ops.batch_invariant.patch_embedding import triton_patch_embedding
+
+    baseline = Pi0(
+        Pi0Config(
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            pi05=pi05,
+            batch_invariant_ops=False,
+        )
+    )
+    invariant = Pi0(
+        Pi0Config(
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            pi05=pi05,
+            batch_invariant_ops=True,
+        )
+    )
+
+    assert list(invariant.state_dict().keys()) == list(baseline.state_dict().keys())
+    assert invariant.img.stem.patch_embedding is triton_patch_embedding
+    assert baseline.img.stem.patch_embedding is None
+    assert type(invariant.action_out_proj) is TritonLinear
+    if not pi05:
+        assert type(invariant.action_time_mlp_in) is TritonLinear
+    for layer in invariant.llm.layers:
+        for proj in (
+            layer.attn.q_proj,
+            layer.attn.k_proj,
+            layer.attn.v_proj,
+            layer.attn.o_proj,
+        ):
+            assert type(proj[0]) is torch.nn.Linear
+            assert type(proj[1]) is TritonLinear
 
 
 def _reference_space_time_attention(attention, tokens, frame_mask):
