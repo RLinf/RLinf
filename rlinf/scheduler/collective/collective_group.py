@@ -139,7 +139,8 @@ class CollectiveWorkQueue:
         self._stream_ctx = nullcontext()
         self._worker = Worker.current_worker
         self._work_queue: Queue[AsyncFuncWork] = Queue()
-        self._work_done = True
+        self._idle_event = threading.Event()
+        self._idle_event.set()
         self._type = comm_type
         self._logger = logger
         self._lock = threading.Lock()
@@ -147,34 +148,36 @@ class CollectiveWorkQueue:
         self._thread.start()
 
     @property
-    def done(self):
-        """Check if the work queue is done."""
-        return self._work_done
+    def done(self) -> bool:
+        """Check if the work queue is idle."""
+        return self._idle_event.is_set()
+
+    def wait_until_idle(self) -> None:
+        """Block until all currently enqueued work items have finished."""
+        self._idle_event.wait()
 
     def enqueue(
         self,
         work: AsyncFuncWork,
         comm_id: int,
         event: Optional[torch.Event] = None,
-    ):
+    ) -> None:
         """Enqueue a work to the queue."""
         with self._lock:
-            self._work_done = False
+            self._idle_event.clear()
             self._work_queue.put((work, comm_id, event))
 
     def _run_queue(self):
         while True:
-            self._lock.acquire()
-            lock_has_released = False
-            try:
-                work, comm_id, event = self._work_queue.get(block=False)
-            except Empty:
-                self._work_done = True
-                lock_has_released = True
-                self._lock.release()  # The blocking get should not hold the lock
+            with self._lock:
+                try:
+                    work, comm_id, event = self._work_queue.get(block=False)
+                    empty = False
+                except Empty:
+                    self._idle_event.set()
+                    empty = True
+            if empty:
                 work, comm_id, event = self._work_queue.get()
-            if not lock_has_released:
-                self._lock.release()
 
             # Create CUDA stream if CUDA is initialized and not created yet
             if (
@@ -423,8 +426,7 @@ class CollectiveGroup:
             work_queue.enqueue(send_work, send_comm_id, send_event)
             return send_work
         else:
-            while not work_queue.done:
-                continue
+            work_queue.wait_until_idle()
             send_work(None)
             self._logger.debug(f"Sync send ID {send_comm_id} done")
             return send_work.wait()
@@ -556,8 +558,7 @@ class CollectiveGroup:
             work_queue.enqueue(recv_work, recv_comm_id, recv_event)
             return recv_work
         else:
-            while not work_queue.done:
-                continue
+            work_queue.wait_until_idle()
             recv_work(None)
             self._logger.debug(f"Sync recv ID {recv_comm_id} done")
             return recv_work.wait()
@@ -645,8 +646,7 @@ class CollectiveGroup:
             work_queue.enqueue(send_work, send_comm_id, send_event)
             return send_work
         else:
-            while not work_queue.done:
-                continue
+            work_queue.wait_until_idle()
             send_work(None)
             self._logger.debug(f"Sync send_tensor ID {send_comm_id} done")
             return send_work.wait()
@@ -723,8 +723,7 @@ class CollectiveGroup:
             work_queue.enqueue(recv_work, recv_comm_id, recv_event)
             return recv_work
         else:
-            while not work_queue.done:
-                continue
+            work_queue.wait_until_idle()
             recv_work(None)
             self._logger.debug(f"Sync recv_tensor ID {recv_comm_id} done")
             return recv_work.wait()
@@ -776,8 +775,7 @@ class CollectiveGroup:
             work_queue.enqueue(broadcast_work, broadcast_comm_id, broadcast_event)
             return broadcast_work
         else:
-            while not work_queue.done:
-                continue
+            work_queue.wait_until_idle()
             broadcast_work(None)
             self._logger.debug(f"Sync broadcast ID {broadcast_comm_id} done")
             return broadcast_work.wait()
