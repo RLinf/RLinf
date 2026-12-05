@@ -6,6 +6,12 @@ Pick a benchmark below for its end-to-end installation, checkpoint download, lau
 .. grid:: 1 2 2 2
    :gutter: 2
 
+   .. grid-item-card:: ALOHA (gym-aloha)
+      :link: aloha
+      :link-type: doc
+
+      Transfer Cube and Insertion bimanual sim tasks evaluated with LeRobot ACT.
+
    .. grid-item-card:: BEHAVIOR-1K
       :link: behavior
       :link-type: doc
@@ -88,6 +94,7 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
    :hidden:
    :maxdepth: 2
 
+   ALOHA <aloha>
    BEHAVIOR-1K <behavior>
    LIBERO <libero>
    ManiSkill OOD <maniskill_ood>

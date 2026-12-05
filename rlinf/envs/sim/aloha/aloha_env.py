@@ -64,6 +64,11 @@ class AlohaEnv(gym.Env):
         self.worker_info = worker_info
         self.seed = cfg.seed + seed_offset
         self.group_size = cfg.group_size
+        if self.group_size <= 0 or num_envs % self.group_size != 0:
+            raise ValueError(
+                f"num_envs ({num_envs}) must be a positive multiple of "
+                f"group_size ({self.group_size})."
+            )
         self.num_group = num_envs // self.group_size
         self.ignore_terminations = cfg.ignore_terminations
         self.auto_reset = cfg.auto_reset
@@ -125,28 +130,39 @@ class AlohaEnv(gym.Env):
 
     def update_reset_state_ids(self):
         self.reset_state_ids = self._sample_group_seeds(np.arange(self.num_envs))
-        # group -> (seed, members that already started an episode with it)
-        self._group_seeds = {
-            i // self.group_size: (int(self.reset_state_ids[i]), set())
-            for i in range(0, self.num_envs, self.group_size)
-        }
+        # Per-env next episode index and per-group episode -> seed table. Each
+        # seed is retained until every member of its group has consumed it, so
+        # a fast env auto-resetting ahead of peers never overwrites their seed.
+        self._env_episode_idx = np.zeros(self.num_envs, dtype=np.int64)
+        self._group_episode_seeds: list[dict[int, int]] = [
+            {0: int(self.reset_state_ids[group * self.group_size])}
+            for group in range(self.num_group)
+        ]
 
     def _next_group_seeds(self, env_idx: np.ndarray) -> np.ndarray:
         """Seeds for resetting ``env_idx`` mid-rollout.
 
-        The first member of a group to reset draws a new seed; the others reuse
-        it when they reset, even on later steps, so a group keeps sharing its
-        start state.
+        Each env advances its own episode index within its group. The first
+        member to reach an episode index draws a new seed; the other members
+        receive that same seed when they reach the same episode index, even
+        after faster peers have started later episodes.
         """
         seeds = []
-        for i in env_idx:
-            group = int(i) // self.group_size
-            seed, used = self._group_seeds[group]
-            if int(i) in used:
-                seed, used = int(self._sample_seeds(1)[0]), set()
-            used.add(int(i))
-            self._group_seeds[group] = (seed, used)
-            seeds.append(seed)
+        for idx in env_idx:
+            env_i = int(idx)
+            group = env_i // self.group_size
+            episode = int(self._env_episode_idx[env_i])
+            group_seeds = self._group_episode_seeds[group]
+            if episode not in group_seeds:
+                group_seeds[episode] = int(self._sample_seeds(1)[0])
+            seeds.append(group_seeds[episode])
+            self._env_episode_idx[env_i] = episode + 1
+            group_start = group * self.group_size
+            min_episode = int(
+                self._env_episode_idx[group_start : group_start + self.group_size].min()
+            )
+            for old_episode in [ep for ep in group_seeds if ep < min_episode]:
+                del group_seeds[old_episode]
         return np.array(seeds)
 
     def _wrap_obs(self):

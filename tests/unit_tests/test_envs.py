@@ -1327,3 +1327,252 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+def _build_fake_aloha_env(monkeypatch, *, num_envs: int, **cfg_overrides):
+    """Instantiate AlohaEnv with a lightweight fake vector env (no MuJoCo)."""
+    import importlib
+    import importlib.util
+    import sys
+    from types import ModuleType
+
+    import gymnasium
+
+    if "gym_aloha" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "gym_aloha", ModuleType("gym_aloha"))
+    if "gym" not in sys.modules and importlib.util.find_spec("gym") is None:
+        monkeypatch.setitem(sys.modules, "gym", gymnasium)
+
+    aloha_module = importlib.import_module("rlinf.envs.sim.aloha.aloha_env")
+
+    class _FakeAlohaVectorEnv:
+        def __init__(self, env_fns):
+            self.n = len(env_fns)
+            self.reset_history: list[list[int]] = [[] for _ in range(self.n)]
+            self.next_rewards = np.zeros(self.n, dtype=np.float64)
+
+        def _obs(self, env_id: int) -> dict:
+            return {
+                "pixels": {"top": np.zeros((4, 4, 3), dtype=np.uint8)},
+                "agent_pos": np.full(14, float(env_id), dtype=np.float32),
+            }
+
+        def reset(self, id=None, seed=None):
+            ids = list(range(self.n)) if id is None else list(id)
+            for env_id in ids:
+                self.reset_history[env_id].append(int(seed))
+            return [self._obs(env_id) for env_id in ids], {}
+
+        def step(self, actions):
+            rewards = self.next_rewards.copy()
+            self.next_rewards[:] = 0.0
+            obs = [self._obs(env_id) for env_id in range(self.n)]
+            dones = np.zeros(self.n, dtype=bool)
+            infos = [{} for _ in range(self.n)]
+            return obs, rewards, dones, dones, infos
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(aloha_module, "SubprocVectorEnv", _FakeAlohaVectorEnv)
+
+    cfg = OmegaConf.create(
+        {
+            "task_name": "AlohaTransferCube-v0",
+            "task_description": "transfer cube",
+            "seed": cfg_overrides.pop("seed", 1000),
+            "group_size": cfg_overrides.pop("group_size", 1),
+            "ignore_terminations": cfg_overrides.pop("ignore_terminations", False),
+            "auto_reset": cfg_overrides.pop("auto_reset", True),
+            "use_fixed_reset_state_ids": cfg_overrides.pop(
+                "use_fixed_reset_state_ids", False
+            ),
+            "use_ordered_reset_state_ids": cfg_overrides.pop(
+                "use_ordered_reset_state_ids", False
+            ),
+            "use_rel_reward": cfg_overrides.pop("use_rel_reward", False),
+            "reward_type": cfg_overrides.pop("reward_type", "success"),
+            "reward_coef": cfg_overrides.pop("reward_coef", 1.0),
+            "is_eval": cfg_overrides.pop("is_eval", True),
+            "max_episode_steps": cfg_overrides.pop("max_episode_steps", 300),
+            "init_params": {},
+        }
+    )
+    seed_offset = cfg_overrides.pop("seed_offset", 0)
+    total_num_processes = cfg_overrides.pop("total_num_processes", 1)
+    assert not cfg_overrides
+    return aloha_module.AlohaEnv(
+        cfg=cfg,
+        num_envs=num_envs,
+        seed_offset=seed_offset,
+        total_num_processes=total_num_processes,
+        worker_info=None,
+    )
+
+
+@pytest.mark.parametrize("is_eval", [True, False])
+def test_aloha_group_seeds_survive_fast_member_early_auto_resets(monkeypatch, is_eval):
+    """A fast group member auto-resetting ahead of a peer must not overwrite its seed."""
+    env = _build_fake_aloha_env(
+        monkeypatch,
+        num_envs=4,
+        group_size=2,
+        is_eval=is_eval,
+        seed=1000,
+        auto_reset=True,
+        ignore_terminations=False,
+        use_fixed_reset_state_ids=False,
+    )
+    actions = np.zeros((4, 14), dtype=np.float32)
+
+    env.reset()
+    assert env.env.reset_history[0] == env.env.reset_history[1]
+    assert env.env.reset_history[2] == env.env.reset_history[3]
+
+    # Env 0 finishes two episodes before its group peer env 1 finishes episode 0.
+    env.env.next_rewards[0] = 4.0
+    env.step(actions)
+    env.env.next_rewards[0] = 4.0
+    env.step(actions)
+    assert len(env.env.reset_history[0]) == 3
+    assert len(env.env.reset_history[1]) == 1
+
+    # Env 1 now finishes two episodes and must consume the exact same seeds.
+    env.env.next_rewards[1] = 4.0
+    env.step(actions)
+    env.env.next_rewards[1] = 4.0
+    env.step(actions)
+
+    assert env.env.reset_history[0] == env.env.reset_history[1]
+    assert len(set(env.env.reset_history[0])) == 3
+    if is_eval:
+        assert env.env.reset_history[0] == [1000, 1002, 1003]
+        assert env.env.reset_history[2] == [1001]
+        assert env.env.reset_history[3] == [1001]
+    # Once all members have consumed episodes 0..2, no old seeds remain retained.
+    assert env._group_episode_seeds[0] == {}
+
+
+def test_aloha_eval_processes_receive_disjoint_ordered_seeds(monkeypatch):
+    env0 = _build_fake_aloha_env(
+        monkeypatch,
+        num_envs=2,
+        group_size=1,
+        is_eval=True,
+        seed=1000,
+        seed_offset=0,
+        total_num_processes=2,
+    )
+    env1 = _build_fake_aloha_env(
+        monkeypatch,
+        num_envs=2,
+        group_size=1,
+        is_eval=True,
+        seed=1000,
+        seed_offset=1,
+        total_num_processes=2,
+    )
+
+    env0.reset()
+    env0.reset()
+    env1.reset()
+    env1.reset()
+
+    assert env0.env.reset_history == [[1000, 1004], [1002, 1006]]
+    assert env1.env.reset_history == [[1001, 1005], [1003, 1007]]
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "aloha_transfer_cube_lerobot_act_eval",
+        "aloha_insertion_lerobot_act_eval",
+    ],
+)
+@pytest.mark.parametrize("num_accelerators", [1, 8])
+def test_aloha_eval_configs_validate_on_1_and_8_gpu_hosts(
+    monkeypatch, config_name, num_accelerators
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+    from rlinf.utils.placement import HybridComponentPlacement
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(root))
+
+    fake_cluster = SimpleNamespace(
+        num_accelerators=num_accelerators,
+        num_nodes=1,
+        get_node_group=lambda _name=None: SimpleNamespace(
+            label="node",
+            hardware_resource_count=num_accelerators,
+            hardware_ranks=list(range(num_accelerators)),
+            node_ranks=[0],
+            hardware_type="GPU",
+        ),
+    )
+    monkeypatch.setattr(config_module, "Cluster", lambda: fake_cluster)
+
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/aloha"), version_base=None
+    ):
+        cfg = compose(config_name=config_name)
+
+    assert cfg.rollout.rollout_backend == "huggingface"
+    assert dict(cfg.cluster.component_placement) == {"env,rollout": 0}
+    placement = HybridComponentPlacement(cfg, fake_cluster)
+    assert placement.get_world_size("env") == 1
+    assert placement.get_world_size("rollout") == 1
+    validate_embodied_cfg(cfg)
+
+
+def test_lerobot_act_policy_eval_only_and_chunk_slicing():
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.lerobot_act.lerobot_act_policy import LeRobotACTPolicy
+
+    class _FakeACT(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(
+                image_features={"observation.images.top": object()},
+                chunk_size=10,
+                temporal_ensemble_coeff=None,
+                action_feature=SimpleNamespace(shape=(14,)),
+            )
+            self.last_batch = None
+
+        def normalize_inputs(self, batch):
+            self.last_batch = batch
+            return dict(batch)
+
+        def model(self, batch):
+            bsz = batch["observation.state"].shape[0]
+            return (torch.arange(bsz * 10 * 14, dtype=torch.float32).view(bsz, 10, 14),)
+
+        def unnormalize_outputs(self, outputs):
+            return outputs
+
+    policy = LeRobotACTPolicy(_FakeACT(), num_action_chunks=4)
+    obs = {
+        "main_images": torch.full((2, 8, 10, 3), 255, dtype=torch.uint8),
+        "states": torch.ones(2, 14, dtype=torch.float32),
+    }
+    with pytest.raises(NotImplementedError, match="eval"):
+        policy.predict_action_batch(obs, mode="train")
+
+    actions, result = policy.predict_action_batch(obs, mode="eval")
+    assert actions.shape == (2, 4, 14)
+    assert result["prev_logprobs"].shape == (2, 4)
+    assert result["prev_values"].shape == (2, 1)
+    assert policy.act_policy.last_batch["observation.images.top"].shape == (2, 3, 8, 10)
+    assert torch.allclose(
+        policy.act_policy.last_batch["observation.images.top"],
+        torch.ones(2, 3, 8, 10),
+    )

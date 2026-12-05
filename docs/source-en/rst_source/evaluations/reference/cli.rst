@@ -55,6 +55,9 @@ Supported Benchmark Prefixes
    * - Config prefix
      - Inferred benchmark
      - Notes
+   * - ``aloha_*`` / ``aloha-*``
+     - ``aloha``
+     - ALOHA (``gym-aloha``)
    * - ``behavior_*`` / ``behavior-*``
      - ``behavior``
      - BEHAVIOR-1K
@@ -136,6 +139,7 @@ If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``run_eval.sh`` fal
 
 Full launch examples per benchmark:
 
+- :doc:`../guides/aloha`
 - :doc:`../guides/behavior`
 - :doc:`../guides/libero`
 - :doc:`../guides/maniskill_ood`

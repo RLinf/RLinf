@@ -55,6 +55,9 @@ Hydra 参数覆盖
    * - 配置前缀
      - 推断出的 benchmark
      - 说明
+   * - ``aloha_*`` / ``aloha-*``
+     - ``aloha``
+     - ALOHA（``gym-aloha``）
    * - ``behavior_*`` / ``behavior-*``
      - ``behavior``
      - BEHAVIOR-1K
@@ -136,6 +139,7 @@ Benchmark 环境变量
 
 各 benchmark 的完整启动示例见对应指南：
 
+- :doc:`../guides/aloha`
 - :doc:`../guides/behavior`
 - :doc:`../guides/libero`
 - :doc:`../guides/maniskill_ood`

@@ -46,6 +46,9 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
    * - π₀-FAST (LeRobot)
      - ``pi0_fast``
      - ``libero_10_pi0_fast_eval``
+   * - ACT (LeRobot)
+     - ``lerobot_act``
+     - ``aloha_transfer_cube_lerobot_act_eval``, ``aloha_insertion_lerobot_act_eval``
 
 Rollout Backends
 ----------------
