@@ -41,6 +41,7 @@ from rlinf.hybrid_engines.fsdp import (
 )
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.optim import (
+    build_adam,
     build_adamw,
     validate_adam_mixed_precision,
 )
@@ -310,6 +311,10 @@ class FSDPModelManager:
             self._logger.info(
                 f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}"
             )
+            if self._cfg.model.get("is_lora", False) and hasattr(
+                module, "enable_input_require_grads"
+            ):
+                module.enable_input_require_grads()
             if use_reentrant:
                 # use_reentrant=True is the default for HuggingFace models.
                 # We pass no arguments to stay compatible with openpi's
@@ -568,6 +573,24 @@ class FSDPModelManager:
             last_epoch=last_epoch,
         )
 
+    def _can_use_fused_adam(self, params: list[torch.Tensor]) -> bool:
+        """Return whether native fused CUDA Adam/AdamW is safe for ``params``."""
+        if not params:
+            return False
+        if self._cfg.fsdp_config.get("grad_scaler", {}).get("enabled", False):
+            return False
+        if self._cfg.fsdp_config.get("cpu_offload", False):
+            return False
+        has_dtensor = any(isinstance(param, DTensor) for param in params)
+        if has_dtensor and not all(isinstance(param, DTensor) for param in params):
+            return False
+        return (
+            Worker.torch_device_type == "cuda"
+            and Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+            and all(param.is_cuda for param in params)
+        )
+
     def build_optimizer(
         self,
         model: Union[nn.Module, FSDPModule, FSDP],
@@ -654,16 +677,9 @@ class FSDPModelManager:
             model, use_fp32_master_params=use_fp32_master_params
         )
 
-        # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
-        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
         all_params = [p for group in param_groups for p in group["params"]]
-        use_fused_adamw = (
-            not use_fp32_master_params
-            and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
-            == "no_shard"
-            and Worker.torch_device_type == "cuda"
-            and Worker.torch_platform.is_available()
-            and not any(p.dim() == 0 for p in all_params)
+        use_fused_adamw = not use_fp32_master_params and self._can_use_fused_adam(
+            all_params
         )
         optimizer = build_adamw(
             param_groups,
@@ -679,9 +695,8 @@ class FSDPModelManager:
         warmup_optimizer_state(optimizer)
         return optimizer
 
-    @staticmethod
     def _build_single_optimizer(
-        params: list[torch.nn.Parameter], config: DictConfig
+        self, params: list[torch.nn.Parameter], config: DictConfig
     ) -> torch.optim.Optimizer:
         if config.get("optimizer", "adam") == "muon":
             return torch.optim.Muon(
@@ -692,26 +707,34 @@ class FSDPModelManager:
                 nesterov=config.get("nesterov", True),
                 adjust_lr_fn=config.get("adjust_lr_fn", None),
             )
+        param_groups = [
+            {
+                "params": params,
+                "lr": config.lr,
+                "betas": (
+                    config.get("adam_beta1", 0.9),
+                    config.get("adam_beta2", 0.999),
+                ),
+                "eps": config.get("adam_eps", 1e-8),
+            },
+        ]
         fused = config.get("fused", None)
-        if fused is True and not (
-            Worker.torch_device_type == "cuda" and Worker.torch_platform.is_available()
+        capturable = bool(config.get("capturable", False))
+        if fused is None:
+            fused = self._can_use_fused_adam(params)
+        elif fused is True and not (
+            Worker.torch_device_type == "cuda"
+            and Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
         ):
             fused = None
-        return torch.optim.Adam(
-            [
-                {
-                    "params": params,
-                    "lr": config.lr,
-                    "betas": (
-                        config.get("adam_beta1", 0.9),
-                        config.get("adam_beta2", 0.999),
-                    ),
-                    "eps": config.get("adam_eps", 1e-8),
-                },
-            ],
-            fused=fused,
-            capturable=bool(config.get("capturable", False)),
-        )
+        if capturable:
+            return torch.optim.Adam(
+                param_groups,
+                fused=fused,
+                capturable=True,
+            )
+        return build_adam(param_groups, fused=bool(fused))
 
     def build_optimizers(
         self,
@@ -724,9 +747,9 @@ class FSDPModelManager:
 
         A config with ``optimizer: muon`` builds ``torch.optim.Muon`` for its
         parameters, which must all be matrices; any other config builds Adam.
-        An Adam config may set ``fused`` on CUDA devices; ``capturable: True``
-        keeps Adam's step count on the device, so a CUDA graph can record the
-        step.
+        An Adam config may set ``fused`` on CUDA devices (defaulting to fused
+        when safe on CUDA); ``capturable: True`` keeps Adam's step count on the
+        device, so a CUDA graph can record the step.
         """
         validate_adam_mixed_precision(model, optimizer_name="Adam")
 

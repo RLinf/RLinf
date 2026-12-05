@@ -33,7 +33,6 @@ from rlinf.models.embodiment.base_policy import BasePolicy
 from rlinf.models.embodiment.modules.dexbotic_image_utils import (
     maybe_preprocess_dexbotic_images_on_device,
 )
-from rlinf.scheduler import Worker
 from rlinf.utils.logging import get_logger
 
 
@@ -369,8 +368,6 @@ class DexboticDM0ForRLActionPrediction(BasePolicy, DM0ForCausalLM):
             prefix_attn_mask_2d,
             position_embeddings,
         )
-        if Worker.torch_platform is not None:
-            Worker.torch_platform.empty_cache()
         return prefix_padding_mask, prefix_attn_mask, past_key_values
 
     def get_suffix_out(

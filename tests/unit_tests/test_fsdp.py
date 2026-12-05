@@ -1759,6 +1759,683 @@ def test_art_metrics_weight_active_samples_across_microbatches(
         dist.destroy_process_group()
 
 
+class _ToyDecoderLayer(nn.Module):
+    def __init__(self, adapter_dtype: torch.dtype = torch.bfloat16):
+        super().__init__()
+        self.adapter_dtype = adapter_dtype
+        self.base_proj = nn.Linear(8, 8, bias=False).to(torch.bfloat16)
+        self.base_proj.weight.requires_grad_(False)
+        self.lora_a = nn.Linear(8, 2, bias=False).to(adapter_dtype)
+        self.lora_b = nn.Linear(2, 8, bias=False).to(adapter_dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        lora_out = self.lora_b(self.lora_a(x.to(self.adapter_dtype)))
+        return self.base_proj(x) + lora_out.to(x.dtype)
+
+
+class _ToyVisionBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(8, 8, bias=False).to(torch.bfloat16)
+        self.proj.weight.requires_grad_(False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x)
+
+
+class _ToyVLAModel(nn.Module):
+    def __init__(self, adapter_dtype: torch.dtype = torch.bfloat16):
+        super().__init__()
+        self.language_model = nn.Module()
+        self.language_model._no_split_modules = ("_ToyDecoderLayer",)
+        self.language_model.layers = nn.ModuleList(
+            [_ToyDecoderLayer(adapter_dtype) for _ in range(2)]
+        )
+        self.visual = nn.Module()
+        self.visual._no_split_modules = ("_ToyVisionBlock",)
+        self.visual.blocks = nn.ModuleList([_ToyVisionBlock()])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.visual.blocks[0](x)
+        for layer in self.language_model.layers:
+            x = layer(x)
+        return x
+
+
+class _ToyPeftWrapper(nn.Module):
+    def __init__(self, base: nn.Module):
+        super().__init__()
+        self.base_model = base
+
+    def get_base_model(self) -> nn.Module:
+        return self.base_model
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base_model(x)
+
+
+class _FrozenBackboneModel(nn.Module):
+    _no_split_modules = ("_ToyVisionBlock",)
+
+    def __init__(self):
+        super().__init__()
+        self.frozen = _ToyVisionBlock()
+        self.head = nn.Linear(8, 8, bias=False).to(torch.bfloat16)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.frozen(x))
+
+
+@pytest.mark.parametrize(
+    ("model_cfg", "fsdp_overrides", "expected_orig_params"),
+    [
+        ({"model_type": "qwen2.5", "is_lora": True}, {}, False),
+        ({"model_type": "openvla", "is_lora": True}, {}, False),
+        ({"model_type": "openvla", "is_lora": True}, {"use_orig_params": True}, True),
+        ({"model_type": "pi0_fast", "is_lora": False}, {}, False),
+        ({"model_type": "pi0_fast", "is_lora": False}, {"use_orig_params": True}, True),
+        ({"model_type": "qwen2.5", "is_lora": False}, {}, False),
+    ],
+)
+def test_validate_fsdp_cfg_keeps_use_orig_params_opt_in_for_lora_and_pi0_fast(
+    model_cfg, fsdp_overrides, expected_orig_params
+):
+    validated = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": model_cfg,
+                "fsdp_config": {"mixed_precision": {}, **fsdp_overrides},
+            }
+        )
+    )
+    assert validated.fsdp_config.use_orig_params is expected_orig_params
+    assert validated.fsdp_config.limit_all_gathers is True
+    assert validated.fsdp_config.forward_prefetch is False
+    assert validated.fsdp_config.backward_prefetch is None
+
+
+def test_lora_wrap_policy_unwraps_peft_base_and_wraps_coarse_layers(single_rank_env):
+    from rlinf.hybrid_engines.fsdp import FSDP
+    from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
+
+    mesh = create_device_mesh(1)
+    device = torch.device("cpu")
+
+    for use_orig_params in (False, True):
+        uniform_peft = _ToyPeftWrapper(_ToyVLAModel(adapter_dtype=torch.bfloat16))
+        policy = get_fsdp_wrap_policy(
+            module=uniform_peft,
+            config=OmegaConf.create({"use_orig_params": use_orig_params}),
+            is_lora=True,
+            model_type="qwen2.5",
+        )
+        assert policy is not None
+        wrapped = FSDP(
+            uniform_peft,
+            auto_wrap_policy=policy,
+            device_id=device,
+            device_mesh=mesh,
+            use_orig_params=use_orig_params,
+        )
+        layer0 = wrapped.base_model.language_model.layers[0]
+        vis0 = wrapped.base_model.visual.blocks[0]
+        assert isinstance(layer0, FSDP)
+        assert isinstance(vis0, FSDP)
+        assert isinstance(layer0.lora_a, FSDP)
+        assert not isinstance(layer0.base_proj, FSDP)
+        assert not layer0._handle.flat_param.requires_grad
+
+        out = wrapped(torch.randn(2, 8, dtype=torch.bfloat16))
+        out.float().sum().backward()
+        assert layer0.lora_a._handle.flat_param.grad is not None
+        assert layer0._handle.flat_param.grad is None
+        assert vis0._handle.flat_param.grad is None
+
+    mixed_peft = _ToyPeftWrapper(_ToyVLAModel(adapter_dtype=torch.float32))
+    mixed_policy = get_fsdp_wrap_policy(
+        module=mixed_peft,
+        config=OmegaConf.create({"use_orig_params": True}),
+        is_lora=True,
+        model_type="qwen2.5",
+    )
+    assert mixed_policy is not None
+    wrapped_mixed = FSDP(
+        mixed_peft,
+        auto_wrap_policy=mixed_policy,
+        device_id=device,
+        device_mesh=mesh,
+        use_orig_params=True,
+    )
+    mixed_layer0 = wrapped_mixed.base_model.language_model.layers[0]
+    mixed_vis0 = wrapped_mixed.base_model.visual.blocks[0]
+    assert isinstance(mixed_layer0, FSDP)
+    assert isinstance(mixed_vis0, FSDP)
+    assert isinstance(mixed_layer0.lora_a, FSDP)
+    assert not isinstance(mixed_layer0.base_proj, FSDP)
+    wrapped_mixed(torch.randn(2, 8, dtype=torch.bfloat16)).float().sum().backward()
+    assert mixed_layer0.lora_a.weight.grad is not None
+    assert mixed_layer0._handle.flat_param.grad is None
+    assert mixed_vis0._handle.flat_param.grad is None
+
+    class _ToyRoleLoraModel(_ToyDecoderLayer):
+        def __init__(self):
+            super().__init__(adapter_dtype=torch.bfloat16)
+            self.extra = nn.Linear(8, 8, bias=False).to(torch.bfloat16)
+            self.extra.weight.requires_grad_(False)
+            self.extra._fsdp_wrap_role = "independent_component"
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return super().forward(self.extra(x))
+
+    role_model = _ToyRoleLoraModel()
+    role_policy = get_fsdp_wrap_policy(
+        module=role_model,
+        config=OmegaConf.create({"use_orig_params": True}),
+        is_lora=True,
+    )
+    assert role_policy is not None
+    wrapped_role = FSDP(
+        role_model,
+        auto_wrap_policy=role_policy,
+        device_id=device,
+        device_mesh=mesh,
+        use_orig_params=True,
+    )
+    assert isinstance(wrapped_role.extra, FSDP)
+    assert isinstance(wrapped_role.lora_a, FSDP)
+    assert not isinstance(wrapped_role.base_proj, FSDP)
+    wrapped_role(torch.randn(2, 8, dtype=torch.bfloat16)).float().sum().backward()
+    assert wrapped_role.lora_a.weight.grad is not None
+    assert wrapped_role.extra._handle.flat_param.grad is None
+    assert wrapped_role._handle.flat_param.grad is None
+
+
+def test_pi0_fast_wrap_policy_groups_uniform_dtype_blocks_and_preserves_tied_weights(
+    single_rank_env,
+):
+    from rlinf.hybrid_engines.fsdp import FSDP
+    from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
+
+    class _MixedPi0Fast(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(16, 8).to(torch.bfloat16)
+            self.lm_head = nn.Linear(8, 16, bias=False).to(torch.bfloat16)
+            self.lm_head.weight = self.embed.weight
+            self.projector = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).float()
+            self.layers = nn.ModuleList([_ToyVisionBlock(), _ToyVisionBlock()])
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            x = self.embed(ids)
+            for layer in self.layers:
+                x = layer(x)
+            x = self.projector(x.float()).to(torch.bfloat16)
+            return self.lm_head(x)
+
+    mesh = create_device_mesh(1)
+    model = _MixedPi0Fast()
+    policy = get_fsdp_wrap_policy(
+        module=model,
+        config=OmegaConf.create({"use_orig_params": True}),
+        is_lora=False,
+        model_type="pi0_fast",
+    )
+    assert policy is not None
+    wrapped = FSDP(
+        model,
+        auto_wrap_policy=policy,
+        device_id=torch.device("cpu"),
+        device_mesh=mesh,
+        use_orig_params=True,
+    )
+    assert isinstance(wrapped.projector, FSDP)
+    assert not any(isinstance(child, FSDP) for child in wrapped.projector.module)
+    assert not isinstance(wrapped.layers, FSDP)
+    assert isinstance(wrapped.layers[0], FSDP)
+    assert isinstance(wrapped.layers[1], FSDP)
+    assert not isinstance(wrapped.embed, FSDP)
+    assert not isinstance(wrapped.lm_head, FSDP)
+    assert wrapped.embed.weight is wrapped.lm_head.weight
+
+    out = wrapped(torch.tensor([[1, 2, 3]], dtype=torch.long))
+    assert out.shape == (1, 3, 16)
+    out.float().sum().backward()
+    assert wrapped.embed.weight.grad is not None
+    assert all(p.grad is not None for p in wrapped.projector.parameters())
+    assert all(p.grad is None for p in wrapped.layers[0].parameters())
+
+
+def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
+    single_rank_env, monkeypatch
+):
+    from rlinf.hybrid_engines.fsdp import FSDP
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    mesh = create_device_mesh(1)
+    dp_group = mesh["fsdp"].get_group()
+
+    no_shard_actor = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "is_lora": False},
+                "fsdp_config": {
+                    "sharding_strategy": "no_shard",
+                    "use_orig_params": True,
+                    "mixed_precision": {"param_dtype": "bf16"},
+                },
+            }
+        )
+    )
+    wrapped_no_shard = FSDPStrategy(no_shard_actor, 1, dp_group=dp_group).wrap_model(
+        _FrozenBackboneModel(), mesh
+    )
+    assert isinstance(wrapped_no_shard, FSDP)
+    assert not isinstance(wrapped_no_shard.frozen, FSDP)
+    assert wrapped_no_shard._handle.flat_param.numel() == 64
+    wrapped_no_shard(torch.randn(2, 8, dtype=torch.bfloat16)).float().sum().backward()
+    assert wrapped_no_shard.head.weight.grad is not None
+    assert wrapped_no_shard.frozen.proj.weight.grad is None
+
+    # Frozen fp32 weights under bf16 mixed precision cannot be ignored; keep
+    # child wrappers so frozen and trainable weights do not share a root unit.
+    wrapped_fp32 = FSDPStrategy(no_shard_actor, 1, dp_group=dp_group).wrap_model(
+        _FrozenBackboneModel().to(torch.float32), mesh
+    )
+    assert isinstance(wrapped_fp32.frozen, FSDP)
+    assert wrapped_fp32.frozen._handle.flat_param.numel() == 64
+    assert not wrapped_fp32.frozen._handle.flat_param.requires_grad
+    wrapped_fp32(torch.randn(2, 8, dtype=torch.float32)).float().sum().backward()
+    assert wrapped_fp32.head.weight.grad is not None
+    assert wrapped_fp32.frozen._handle.flat_param.grad is None
+
+    full_shard_actor = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "is_lora": False},
+                "fsdp_config": {
+                    "sharding_strategy": "full_shard",
+                    "use_orig_params": True,
+                    "mixed_precision": {"param_dtype": "bf16"},
+                },
+            }
+        )
+    )
+    wrapped_full = FSDPStrategy(full_shard_actor, 1, dp_group=dp_group).wrap_model(
+        _FrozenBackboneModel(), mesh
+    )
+    assert isinstance(wrapped_full.frozen, FSDP)
+    assert wrapped_full.frozen._handle.flat_param.numel() == 64
+    wrapped_full(torch.randn(2, 8, dtype=torch.bfloat16)).float().sum().backward()
+    assert wrapped_full.head.weight.grad is not None
+    assert wrapped_full.frozen._handle.flat_param.grad is None
+
+
+def test_no_shard_keeps_child_wrappers_when_use_orig_params_is_false(
+    single_rank_env, monkeypatch
+):
+    from rlinf.hybrid_engines.fsdp import FSDP
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.models.embodiment.modules.value_head import ValueHead
+
+    class _ActorCriticModel(nn.Module):
+        def __init__(self, freeze_backbone: bool = False):
+            super().__init__()
+            self.backbone = nn.Linear(8, 8, bias=False)
+            if freeze_backbone:
+                self.backbone.weight.requires_grad_(False)
+            self.value_head = ValueHead(8, hidden_sizes=(8,), activation="relu")
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.value_head(self.backbone(x))
+
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    mesh = create_device_mesh(1)
+    dp_group = mesh["fsdp"].get_group()
+
+    no_shard_flat_actor = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "mlp_policy", "is_lora": False},
+                "fsdp_config": {
+                    "sharding_strategy": "no_shard",
+                    "use_orig_params": False,
+                    "mixed_precision": {"param_dtype": "fp32"},
+                },
+            }
+        )
+    )
+    wrapped_trainable = FSDPStrategy(
+        no_shard_flat_actor, 1, dp_group=dp_group
+    ).wrap_model(_ActorCriticModel(freeze_backbone=False), mesh)
+    assert isinstance(wrapped_trainable.value_head, FSDP)
+    assert not isinstance(wrapped_trainable.backbone, FSDP)
+    assert wrapped_trainable._handle.flat_param.numel() == 64
+    assert wrapped_trainable.value_head._handle.flat_param.numel() == 80
+    wrapped_trainable(torch.randn(2, 8)).sum().backward()
+    assert wrapped_trainable._handle.flat_param.grad is not None
+    assert wrapped_trainable.value_head._handle.flat_param.grad is not None
+
+    wrapped_frozen = FSDPStrategy(no_shard_flat_actor, 1, dp_group=dp_group).wrap_model(
+        _ActorCriticModel(freeze_backbone=True), mesh
+    )
+    assert isinstance(wrapped_frozen.value_head, FSDP)
+    assert wrapped_frozen._handle is None
+    wrapped_frozen(torch.randn(2, 8)).sum().backward()
+    assert wrapped_frozen.value_head._handle.flat_param.grad is not None
+    assert wrapped_frozen.backbone.weight.grad is None
+
+
+def _no_shard_multirank_worker(
+    rank: int, rendezvous: str, use_meta_on_nonzero_rank: bool
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.hybrid_engines.fsdp import FSDP
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("fsdp",))
+        dp_group = mesh["fsdp"].get_group()
+        actor_cfg = validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "is_lora": False},
+                    "fsdp_config": {
+                        "sharding_strategy": "no_shard",
+                        "use_orig_params": True,
+                        "mixed_precision": {"param_dtype": "fp32"},
+                    },
+                }
+            )
+        )
+        platform_stub = SimpleNamespace(
+            is_available=lambda: False,
+            current_device=lambda: torch.device("cpu"),
+            empty_cache=lambda: None,
+        )
+        with (
+            patch.dict(os.environ, {"LOCAL_RANK": str(rank)}),
+            patch.object(Worker, "torch_platform", platform_stub),
+            patch.object(Worker, "torch_device_type", "cpu"),
+        ):
+            strategy = FSDPStrategy(actor_cfg, world_size=2, dp_group=dp_group)
+            if use_meta_on_nonzero_rank and rank != 0:
+                with torch.device("meta"):
+                    model = _FrozenBackboneModel().to(torch.float32)
+            else:
+                model = _FrozenBackboneModel().to(torch.float32)
+                with torch.no_grad():
+                    model.frozen.proj.weight.fill_(2.0 if rank == 0 else -3.0)
+                    model.head.weight.fill_(1.0 if rank == 0 else -1.0)
+
+            wrapped = strategy.wrap_model(model, mesh)
+            if use_meta_on_nonzero_rank:
+                assert isinstance(wrapped.frozen, FSDP)
+            else:
+                assert not isinstance(wrapped.frozen, FSDP)
+                assert wrapped._handle.flat_param.numel() == 64
+
+            torch.testing.assert_close(
+                wrapped.frozen.proj.weight.detach(),
+                torch.full((8, 8), 2.0),
+            )
+            wrapped(torch.ones(2, 8)).sum().backward()
+            assert wrapped.head.weight.grad is not None
+            if use_meta_on_nonzero_rank:
+                assert wrapped.frozen._handle.flat_param.grad is None
+            else:
+                assert wrapped.frozen.proj.weight.grad is None
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("use_meta_on_nonzero_rank", [False, True])
+def test_no_shard_broadcasts_ignored_states_and_handles_meta_init_across_ranks(
+    tmp_path, use_meta_on_nonzero_rank
+):
+    torch.multiprocessing.spawn(
+        _no_shard_multirank_worker,
+        args=(
+            str(tmp_path / f"no-shard-{use_meta_on_nonzero_rank}"),
+            use_meta_on_nonzero_rank,
+        ),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_apply_fsdp2_to_model_unwraps_peft_base_modules(single_rank_env):
+    mesh = create_device_mesh(1)
+
+    wrapped_vla = apply_fsdp2_to_model(
+        _ToyPeftWrapper(_ToyVLAModel()),
+        {},
+        mesh,
+        MixedPrecisionPolicy(),
+        OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+    assert isinstance(wrapped_vla, FSDPModule)
+    assert isinstance(wrapped_vla.base_model.visual.blocks[0], FSDPModule)
+    assert all(
+        isinstance(layer, FSDPModule)
+        for layer in wrapped_vla.base_model.language_model.layers
+    )
+    wrapped_vla(torch.randn(2, 8, dtype=torch.bfloat16)).float().sum().backward()
+    assert (
+        wrapped_vla.base_model.language_model.layers[0].lora_a.weight.grad is not None
+    )
+    assert wrapped_vla.base_model.language_model.layers[0].base_proj.weight.grad is None
+
+    wrapped_std = apply_fsdp2_to_model(
+        _ToyPeftWrapper(_Policy()),
+        {},
+        mesh,
+        MixedPrecisionPolicy(),
+        OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+    assert isinstance(wrapped_std, FSDPModule)
+    assert isinstance(wrapped_std.base_model.block, FSDPModule)
+    wrapped_std(torch.randn(2, 3)).sum().backward()
+    assert wrapped_std.base_model.block.head.table.weight.grad is not None
+
+
+def test_can_use_fused_adam_checks_config_device_and_dtensor_uniformity(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch.distributed.tensor import DTensor
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _CudaPlainTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls):
+            return torch.Tensor._make_wrapper_subclass(cls, (2, 2))
+
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    class _CudaDTensor(DTensor):
+        @staticmethod
+        def __new__(cls):
+            return torch.Tensor._make_wrapper_subclass(cls, (2, 2))
+
+        def __init__(self):
+            pass
+
+        def __repr__(self) -> str:
+            return "_CudaDTensor()"
+
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _make_manager(**fsdp_overrides) -> FSDPModelManager:
+        manager = object.__new__(FSDPModelManager)
+        manager._cfg = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "grad_scaler": {"enabled": False},
+                    "cpu_offload": False,
+                    **fsdp_overrides,
+                }
+            }
+        )
+        return manager
+
+    cuda_plain = _CudaPlainTensor()
+    cuda_dtensor = _CudaDTensor()
+    cpu_plain = torch.ones(2, 2)
+    assert not isinstance(cuda_plain, DTensor)
+    assert isinstance(cuda_dtensor, DTensor)
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: True),
+        raising=False,
+    )
+
+    manager = _make_manager()
+    assert manager._can_use_fused_adam([]) is False
+    assert manager._can_use_fused_adam([cuda_plain]) is True
+    assert manager._can_use_fused_adam([cuda_dtensor]) is True
+    assert manager._can_use_fused_adam([cuda_dtensor, cuda_plain]) is False
+    assert manager._can_use_fused_adam([cpu_plain]) is False
+    assert (
+        _make_manager(grad_scaler={"enabled": True})._can_use_fused_adam([cuda_plain])
+        is False
+    )
+    assert _make_manager(cpu_offload=True)._can_use_fused_adam([cuda_plain]) is False
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu", raising=False)
+    assert manager._can_use_fused_adam([cuda_plain]) is False
+
+
+@pytest.mark.parametrize("is_lora", [True, False])
+def test_setup_model_and_optimizer_enables_input_require_grads_for_lora_checkpointing(
+    single_rank_env, monkeypatch, is_lora
+):
+    import torch.utils.checkpoint
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+
+    class _ToyCheckpointedLoraModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(16, 8)
+            self.embed.weight.requires_grad_(False)
+            self.lora = nn.Linear(8, 8, bias=False)
+            self.input_require_grads_enabled = False
+            self.gc_enabled = False
+
+        def enable_input_require_grads(self) -> None:
+            self.input_require_grads_enabled = True
+            self.embed.register_forward_hook(
+                lambda _mod, _inp, output: output.requires_grad_(True)
+            )
+
+        def gradient_checkpointing_enable(
+            self, gradient_checkpointing_kwargs=None
+        ) -> None:
+            self.gc_enabled = True
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            hidden = self.embed(ids)
+            if self.gc_enabled:
+                return torch.utils.checkpoint.checkpoint(
+                    self.lora, hidden, use_reentrant=True
+                )
+            return self.lora(hidden)
+
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    mesh = create_device_mesh(1)
+    dp_group = mesh["fsdp"].get_group()
+    cfg = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "is_lora": is_lora},
+                "optim": {"lr": 1e-3, "adam_beta1": 0.9, "adam_beta2": 0.95},
+                "fsdp_config": {
+                    "strategy": "fsdp",
+                    "sharding_strategy": "no_shard",
+                    "use_orig_params": True,
+                    "gradient_checkpointing": True,
+                    "mixed_precision": {},
+                },
+            }
+        )
+    )
+    model = _ToyCheckpointedLoraModel()
+    manager = object.__new__(FSDPModelManager)
+    manager._cfg = cfg
+    manager._logger = logging.getLogger(__name__)
+    manager._device_mesh = mesh
+    manager._dp_group = dp_group
+    manager._strategy = FSDPStrategy(cfg, world_size=1, dp_group=dp_group)
+    manager.critic_warmup_steps = 0
+    manager.store_requires_grad_param_name = []
+    manager.model_provider_func = lambda: model
+
+    manager.setup_model_and_optimizer()
+
+    assert model.gc_enabled is True
+    assert model.input_require_grads_enabled is is_lora
+    out = manager.model(torch.tensor([[1, 2, 3]], dtype=torch.long))
+    assert out.requires_grad is is_lora
+    if is_lora:
+        out.sum().backward()
+        assert manager.model.lora.weight.grad is not None
+        assert manager.model.lora.weight.grad.abs().sum() > 0
+
+
+def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.optim import build_adam, build_adamw
+
+    weight = nn.Parameter(torch.ones(4))
+    adam = build_adam([{"params": [weight], "lr": 0.1}], fused=False)
+    assert isinstance(adam, torch.optim.Adam)
+    weight.grad = torch.ones_like(weight)
+    adam.step()
+    assert torch.all(weight < 1.0)
+
+    orig_adam = torch.optim.Adam
+    orig_adamw = torch.optim.AdamW
+    for attr in ("Adam", "AdamW"):
+        orig_cls = getattr(torch.optim, attr)
+
+        def _reject_fused(*args, _orig=orig_cls, **kwargs):
+            if kwargs.get("fused"):
+                raise RuntimeError("fused not supported")
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(torch.optim, attr, _reject_fused)
+
+    adam_fallback = build_adam([nn.Parameter(torch.ones(4))], fused=True)
+    adamw_fallback = build_adamw(
+        [nn.Parameter(torch.ones(4))], eps=1e-8, weight_decay=0.01, fused=True
+    )
+    assert isinstance(adam_fallback, orig_adam)
+    assert isinstance(adamw_fallback, orig_adamw)
+    assert not adam_fallback.defaults.get("fused", False)
+    assert not adamw_fallback.defaults.get("fused", False)
+
+
 class _CausalLanguageModel(nn.Module):
     """Small causal model with sequence boundaries supplied by position IDs."""
 
