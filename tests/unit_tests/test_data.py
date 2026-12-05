@@ -3541,6 +3541,113 @@ def test_async_runner_reuses_decoupled_evaluation_service_across_validations():
     runner.rollout.evaluate.assert_not_called()
 
 
+def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get():
+    route_key = ("eval_route",)
+    plan = SimpleNamespace(entries=[SimpleNamespace(key=route_key)])
+
+    class _PendingChannel:
+        def __init__(self):
+            self.futures = []
+
+        def get(self, *, key, async_op=True):
+            del key, async_op
+            future = asyncio.get_running_loop().create_future()
+            self.futures.append(future)
+            return _HangingGet(future)
+
+    async def run():
+        worker = object.__new__(MultiStepRolloutWorker)
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker._world_size = 2
+        worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
+        worker._manager_proxy = None
+        worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
+        worker.env_decoupled_mode = True
+        worker.enable_offload = True
+        worker.prefix_runtime = None
+        worker.eval_batch_size = 8
+        worker.rollout_queue_size = 1
+        worker.batch_router = {"rollout_results": []}
+        worker.reload_model = Mock()
+        worker.offload_model = Mock()
+        channel = _PendingChannel()
+
+        await worker.ensure_evaluate_service(channel, Mock())
+        eval_task = worker._evaluate_task
+        assert eval_task is not None and not eval_task.done()
+        await asyncio.sleep(0)
+        inflight_task = worker.decoupled_inflight_get_tasks[route_key]
+        assert not inflight_task.done()
+
+        await worker.stop_evaluate_service()
+        await asyncio.sleep(0)
+
+        assert worker._evaluate_task is None
+        assert eval_task.cancelled()
+        assert inflight_task.cancelled()
+        assert worker.decoupled_inflight_get_tasks == {}
+        worker.reload_model.assert_called_once()
+        worker.offload_model.assert_called_once()
+
+        # Stopping a second time is idempotent.
+        await worker.stop_evaluate_service()
+
+    with (
+        patch("rlinf.scheduler.decoupled_build_recv_plan", return_value=plan),
+        patch("rlinf.scheduler.get_group_world_size", return_value=4),
+    ):
+        asyncio.run(run())
+
+
+def test_embodied_eval_runner_stops_decoupled_evaluation_service():
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+
+    def _make_runner(env_error: Exception | None = None):
+        runner = object.__new__(EmbodiedEvalRunner)
+        runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
+        runner.env_channel = Mock()
+        runner.rollout_channel = Mock()
+        runner.logger = Mock()
+        runner.rollout = Mock()
+        runner.rollout.ensure_evaluate_service.return_value = Mock(
+            wait=Mock(return_value=None)
+        )
+        runner.rollout.stop_evaluate_service.return_value = Mock(
+            wait=Mock(return_value=None)
+        )
+        runner.env = Mock()
+        runner.env.evaluate.return_value = Mock(
+            wait=Mock(side_effect=env_error)
+            if env_error is not None
+            else Mock(return_value=[{}])
+        )
+        runner.env.execute_on.return_value.finalize_eval_results.return_value = Mock(
+            wait=Mock(return_value=[None])
+        )
+        return runner
+
+    runner = _make_runner()
+    with patch(
+        "rlinf.runners.embodied_eval_runner.compute_evaluate_metrics",
+        return_value={"success_once": 1.0},
+    ):
+        metrics = runner.evaluate()
+
+    assert metrics == {"success_once": 1.0}
+    runner.rollout.ensure_evaluate_service.assert_called_once_with(
+        input_channel=runner.rollout_channel,
+        output_channel=runner.env_channel,
+    )
+    runner.rollout.evaluate.assert_not_called()
+    runner.rollout.stop_evaluate_service.assert_called_once_with()
+
+    failing_runner = _make_runner(env_error=RuntimeError("env failed"))
+    with pytest.raises(RuntimeError, match="env failed"):
+        failing_runner.evaluate()
+    failing_runner.rollout.stop_evaluate_service.assert_called_once_with()
+
+
 def test_decoupled_rollout_workers_split_any_step_among_themselves():
     # 8 env workers with 50 chunk steps each feed 3 rollout workers.
     shares = [
