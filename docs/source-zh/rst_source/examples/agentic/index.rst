@@ -17,9 +17,9 @@ Agent 与 LLM
      - 算法 / 模式
      - 包含示例
    * - :doc:`推理训练 <math_reasoning/index>`
-     - Moonlight-16B、Qwen2.5、Qwen3-VL（Megatron / FSDP + SGLang / vLLM）
+     - Moonlight-16B、Qwen2.5、Qwen3-VL、Qwen3.5（Megatron / FSDP + SGLang / vLLM）
      - GRPO、PPO（文本与视觉推理）
-     - :doc:`Moonlight-16B <math_reasoning/moonlight>`、:doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`、:doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`、:doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
+     - :doc:`Moonlight-16B <math_reasoning/moonlight>`、:doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`、:doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`、:doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`、:doc:`Qwen3.5 InSync <qwen3_5_insync>`
    * - :doc:`Agent 训练 <agents/index>`
      - Agent Lightning、GLM-4.7-Flash、Qwen2.5、Qwen3-4B
      - 多轮工具调用、MARL、在线 RL
@@ -58,6 +58,12 @@ Agent 与 LLM
       :link-type: doc
 
       基于 FSDP 与 SGLang 的视觉语言模型 GRPO 训练，面向 Geo3K 几何推理任务。
+
+   .. grid-item-card:: Qwen3.5 具身规划器（InSync）
+      :link: qwen3_5_insync
+      :link-type: doc
+
+      EB-ALFRED 规划器的单轮 GRPO 训练，奖励来自 InSync 环境池与 world-state verifier。
 
 Agent 训练
 ----------
