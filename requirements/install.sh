@@ -3865,28 +3865,10 @@ install_liberoplus_env() {
 }
 
 install_behavior_env() {
-    local behavior_dir="${BEHAVIOR_PATH:-$VENV_DIR/BEHAVIOR-1K}"
-    local behavior_source="https://github.com/Forging-ahead/BEHAVIOR-1K.git@5acd19864a3ec51b9ed1dade6d0b1a04b9d63c24"
-    local behavior_repo="${GITHUB_PREFIX}${behavior_source%@*}"
-    local behavior_ref="${behavior_source##*@}"
+    local behavior_dir
+    behavior_dir=$(clone_or_reuse_repo BEHAVIOR_PATH "$VENV_DIR/BEHAVIOR-1K" \
+        "${GITHUB_PREFIX}https://github.com/RLinf/BEHAVIOR-1K.git" -b RLinf/v3.9 --depth 1)
 
-    # Pin the venv checkout and finish new or interrupted BEHAVIOR_PATH clones.
-    if [[ ! -L "$behavior_dir" && ( -z "${BEHAVIOR_PATH:-}" || ! -f "$behavior_dir/setup.sh" ) ]]; then
-        behavior_dir=$(clone_or_reuse_repo BEHAVIOR_PATH "$VENV_DIR/BEHAVIOR-1K" \
-            "$behavior_repo" --depth 1 --filter=blob:none --no-checkout)
-        if [[ ! -e "$behavior_dir/.git" || ( -n "${BEHAVIOR_PATH:-}" &&
-            "$(git -C "$behavior_dir" config remote.origin.url)" != "$behavior_repo" ) ]]; then
-            echo "Expected a BEHAVIOR checkout at $behavior_dir." >&2
-            return 1
-        fi
-        if [[ "$(git -C "$behavior_dir" rev-parse HEAD)" != "$behavior_ref" ]]; then
-            git -C "$behavior_dir" fetch --depth 1 "$behavior_repo" "$behavior_ref"
-        fi
-        git -C "$behavior_dir" checkout --detach "$behavior_ref"
-    elif [[ -z "${BEHAVIOR_PATH:-}" && "$(git -C "$behavior_dir" rev-parse HEAD)" != "$behavior_ref" ]]; then
-        echo "Shared checkout $behavior_dir does not point to BEHAVIOR commit $behavior_ref. Set BEHAVIOR_PATH to the desired checkout." >&2
-        return 1
-    fi
     local cuda_tag="$REQUESTED_TORCH_BACKEND" cuda_limit cuda_version
     if [[ "$cuda_tag" == auto ]]; then
         cuda_limit=$(detect_nvidia_driver_max_cuda) || cuda_limit=$(python -c 'import torch; print((torch.version.cuda or "12.8").replace(".", ""))')
