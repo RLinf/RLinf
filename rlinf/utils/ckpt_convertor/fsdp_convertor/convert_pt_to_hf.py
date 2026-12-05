@@ -358,9 +358,11 @@ def _load_model_for_conversion(model_cfg: DictConfig):
     hf_config = AutoConfig.from_pretrained(
         model_cfg.model_path, trust_remote_code=trust_remote_code
     )
-    if (
-        AutoVLMModel is not None
-        and type(hf_config) in AutoVLMModel._model_mapping.keys()
+    auto_map = getattr(hf_config, "auto_map", None) or {}
+    if AutoVLMModel is not None and (
+        type(hf_config) in AutoVLMModel._model_mapping.keys()
+        or "AutoModelForImageTextToText" in auto_map
+        or "AutoModelForVision2Seq" in auto_map
     ):
         auto_model_cls = AutoVLMModel
     else:

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import os
 import re
 from io import BytesIO
@@ -253,10 +254,16 @@ def _apply_turn_supervision_mask(
     )
 
 
+_IMAGE_BEARING_ROLES = ("user", "tool")
+
+
 def _messages_need_top_level_images(raw_msgs: list[dict[str, Any]]) -> bool:
-    """Return True if any message relies on the top-level ``images`` queue."""
+    """Return True if any image-bearing message relies on the top-level ``images`` queue."""
     has_inline_image = False
     for msg in raw_msgs:
+        role = str(msg.get("role", "")).lower()
+        if role not in _IMAGE_BEARING_ROLES:
+            continue
         content = msg.get("content")
         if isinstance(content, str) and "<image>" in content:
             return True
@@ -271,6 +278,117 @@ def _messages_need_top_level_images(raw_msgs: list[dict[str, Any]]) -> bool:
                     if item.get("image", item.get("image_url")) is None:
                         return True
     return not has_inline_image
+
+
+def _to_block_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert plain-string message contents to block lists for ``ProcessorMixin``."""
+    converted: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            new_msg = dict(msg)
+            new_msg["content"] = [{"type": "text", "text": content}]
+            converted.append(new_msg)
+        else:
+            converted.append(msg)
+    return converted
+
+
+def _format_assistant_message(
+    content: Any,
+    reasoning: Optional[Any],
+    *,
+    supports_reasoning_field: bool,
+) -> dict[str, Any]:
+    """Normalize an assistant turn according to template ``reasoning_content`` support."""
+    norm_msg: dict[str, Any] = {"role": "assistant"}
+    if supports_reasoning_field:
+        if isinstance(content, str):
+            if reasoning is None:
+                content, extracted = _extract_thinking_from_text(content)
+                if extracted is not None:
+                    reasoning = extracted
+            norm_msg["content"] = content
+        elif isinstance(content, (list, tuple, np.ndarray)):
+            norm_msg["content"] = list(content)
+        else:
+            norm_msg["content"] = str(content)
+        if reasoning is not None:
+            norm_msg["reasoning_content"] = str(reasoning)
+        return norm_msg
+
+    # Template does not render ``reasoning_content``: keep <think> inline in content.
+    if isinstance(content, str):
+        if reasoning is not None and str(reasoning).strip():
+            think_prefix = f"<think>\n{reasoning}\n</think>"
+            norm_msg["content"] = (
+                f"{think_prefix}\n{content}" if content else think_prefix
+            )
+        else:
+            norm_msg["content"] = content
+    elif isinstance(content, (list, tuple, np.ndarray)):
+        items = list(content)
+        if reasoning is not None and str(reasoning).strip():
+            items = [
+                {"type": "text", "text": f"<think>\n{reasoning}\n</think>\n"}
+            ] + items
+        norm_msg["content"] = items
+    else:
+        text = str(content)
+        if reasoning is not None and str(reasoning).strip():
+            think_prefix = f"<think>\n{reasoning}\n</think>"
+            text = f"{think_prefix}\n{text}" if text else think_prefix
+        norm_msg["content"] = text
+    return norm_msg
+
+
+def _align_pre_expansion_mask(
+    raw_ids: list[int],
+    raw_mask: list[bool],
+    full_ids: list[int],
+    pad_token_ids: set[int],
+) -> Optional[torch.Tensor]:
+    """Map a pre-expansion boolean mask onto post-expansion ``full_ids``.
+
+    VLM processors expand each image/video placeholder token in ``raw_ids``
+    into one or more identical placeholder tokens in ``full_ids``. Walking both
+    sequences in lockstep preserves exact per-turn alignment without relying on
+    pre-expansion character offsets.
+    """
+    if len(raw_ids) != len(raw_mask):
+        return None
+    if raw_ids == full_ids:
+        return torch.tensor(raw_mask, dtype=torch.bool)
+    n_raw = len(raw_ids)
+    n_full = len(full_ids)
+    if n_full < n_raw:
+        return None
+    aligned = [False] * n_full
+    i = 0
+    j = 0
+    while i < n_raw and j < n_full:
+        tok = raw_ids[i]
+        if full_ids[j] != tok:
+            return None
+        if tok in pad_token_ids:
+            r_end = i + 1
+            while r_end < n_raw and raw_ids[r_end] == tok:
+                r_end += 1
+            f_end = j + 1
+            while f_end < n_full and full_ids[f_end] == tok:
+                f_end += 1
+            if (f_end - j) < (r_end - i):
+                return None
+            # Vision placeholder tokens are never supervised assistant tokens.
+            i = r_end
+            j = f_end
+        else:
+            aligned[j] = bool(raw_mask[i])
+            i += 1
+            j += 1
+    if i != n_raw or j != n_full:
+        return None
+    return torch.tensor(aligned, dtype=torch.bool)
 
 
 def _supports_kwarg(fn: Any, kwarg: str) -> bool:
@@ -306,9 +424,43 @@ class MultimodalSFTDataset(VLMBaseDataset):
             self.max_seq_length = int(self.max_seq_length)
         self.eval_mode = str(config.actor.get("eval_mode", "generate")).lower()
         self.trust_remote_code = bool(config.actor.model.get("trust_remote_code", True))
+        self._record_dirs: list[Optional[str]] = []
         super().__init__(data_paths, config, tokenizer, eval_dataset)
         if self.max_seq_length is None:
             self.max_seq_length = self.max_prompt_length
+
+    def _eager_load_all(self) -> None:
+        merged: list[dict[str, Any]] = []
+        record_dirs: list[Optional[str]] = []
+        for path in self.data_paths:
+            fmt = os.path.splitext(path)[1].lower()
+            rec_dir = os.path.dirname(path) if path else None
+            loaded: list[dict[str, Any]] = []
+            if fmt == ".jsonl":
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = [json.loads(line) for line in f if line.strip()]
+            elif fmt == ".json":
+                with open(path, "r", encoding="utf-8") as f:
+                    content = json.load(f)
+                    loaded = content if isinstance(content, list) else [content]
+            elif fmt == ".parquet":
+                try:
+                    import pandas as pd
+
+                    loaded = pd.read_parquet(path).to_dict(orient="records")
+                except Exception as e:
+                    raise RuntimeError(
+                        f"Failed to load parquet eagerly: {path}: {e}"
+                    ) from e
+            else:
+                logger.warning(
+                    "Unsupported format %s for path %s, skipping.", fmt, path
+                )
+            merged.extend(loaded)
+            record_dirs.extend([rec_dir] * len(loaded))
+        self._records = merged
+        self._record_dirs = record_dirs
+        self._indices = [("", "eager", i) for i in range(len(self._records))]
 
     def __getitem__(self, idx: int) -> SftDatasetItem:
         record_dir: Optional[str] = None
@@ -318,7 +470,9 @@ class MultimodalSFTDataset(VLMBaseDataset):
             raw = self._load_single_lazy(path, fmt, key)
         else:
             raw = self._records[idx]
-            if len(self.data_paths) == 1:
+            if idx < len(self._record_dirs):
+                record_dir = self._record_dirs[idx]
+            elif len(self.data_paths) == 1:
                 record_dir = os.path.dirname(self.data_paths[0])
         return self._process_raw_record(raw, idx, record_dir=record_dir)
 
@@ -337,6 +491,41 @@ class MultimodalSFTDataset(VLMBaseDataset):
         if self.reasoning_effort is not None:
             kwargs["reasoning_effort"] = str(self.reasoning_effort)
         return kwargs
+
+    def _template_supports_reasoning_content(self) -> bool:
+        processor = self._get_processor()
+        template = getattr(processor, "chat_template", None)
+        if not template:
+            tokenizer = getattr(processor, "tokenizer", None)
+            template = getattr(tokenizer, "chat_template", None)
+        if not template:
+            template = getattr(self.tokenizer, "chat_template", None)
+        return isinstance(template, str) and "reasoning_content" in template
+
+    def _vision_pad_token_ids(self) -> set[int]:
+        processor = self._get_processor()
+        tokenizer = getattr(processor, "tokenizer", None) or self.tokenizer
+        pad_ids: set[int] = set()
+        for attr in ("image_token_id", "video_token_id"):
+            val = getattr(processor, attr, None)
+            if isinstance(val, int) and val >= 0:
+                pad_ids.add(val)
+        token_strs: list[str] = ["<|image_pad|>", "<|video_pad|>"]
+        for attr in ("image_token", "video_token"):
+            val = getattr(processor, attr, None)
+            if isinstance(val, str) and val and val not in token_strs:
+                token_strs.append(val)
+        convert_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+        if callable(convert_fn):
+            unk_id = getattr(tokenizer, "unk_token_id", None)
+            for tok in token_strs:
+                try:
+                    tid = convert_fn(tok)
+                except Exception:
+                    continue
+                if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                    pad_ids.add(tid)
+        return pad_ids
 
     def _collect_top_level_images(
         self, raw: dict[str, Any], record_dir: Optional[str]
@@ -358,7 +547,11 @@ class MultimodalSFTDataset(VLMBaseDataset):
         ]
 
     def _normalize_messages(
-        self, raw: dict[str, Any], record_dir: Optional[str]
+        self,
+        raw: dict[str, Any],
+        record_dir: Optional[str],
+        *,
+        supports_reasoning_field: bool = True,
     ) -> tuple[list[dict[str, Any]], list[Image.Image]]:
         """Normalize any supported record schema into HF ``messages`` + PIL images."""
         ordered_images: list[Image.Image] = []
@@ -376,20 +569,23 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 else []
             )
             has_inline_placeholder = any(
-                (
-                    isinstance(m.get("content"), str)
-                    and "<image>" in m.get("content", "")
-                )
-                or (
-                    isinstance(m.get("content"), (list, tuple, np.ndarray))
-                    and any(
-                        isinstance(item, dict)
-                        and (
-                            item.get("type") == "image"
-                            or "image" in item
-                            or "image_url" in item
+                str(m.get("role", "")).lower() in _IMAGE_BEARING_ROLES
+                and (
+                    (
+                        isinstance(m.get("content"), str)
+                        and "<image>" in m.get("content", "")
+                    )
+                    or (
+                        isinstance(m.get("content"), (list, tuple, np.ndarray))
+                        and any(
+                            isinstance(item, dict)
+                            and (
+                                item.get("type") == "image"
+                                or "image" in item
+                                or "image_url" in item
+                            )
+                            for item in m.get("content", [])
                         )
-                        for item in m.get("content", [])
                     )
                 )
                 for m in raw_msgs
@@ -401,22 +597,20 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 norm_msg: dict[str, Any] = {"role": role}
                 if role == "assistant":
                     reasoning = msg.get(self.reasoning_key)
-                    if isinstance(content, str):
-                        if reasoning is None:
-                            content, extracted = _extract_thinking_from_text(content)
-                            if extracted is not None:
-                                reasoning = extracted
-                        norm_msg["content"] = content
-                    elif isinstance(content, (list, tuple, np.ndarray)):
-                        norm_msg["content"] = list(content)
-                    else:
-                        norm_msg["content"] = str(content)
-                    if reasoning is not None:
-                        norm_msg["reasoning_content"] = str(reasoning)
-                    messages.append(norm_msg)
+                    messages.append(
+                        _format_assistant_message(
+                            content,
+                            reasoning,
+                            supports_reasoning_field=supports_reasoning_field,
+                        )
+                    )
                     continue
 
                 if isinstance(content, str):
+                    if role not in _IMAGE_BEARING_ROLES:
+                        norm_msg["content"] = content
+                        messages.append(norm_msg)
+                        continue
                     prepend = (
                         role == "user"
                         and not first_user_seen
@@ -435,10 +629,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                             ordered_images.append(item["image"])
                     norm_msg["content"] = (
                         items
-                        if (
-                            role == "user"
-                            and any(it.get("type") == "image" for it in items)
-                        )
+                        if any(it.get("type") == "image" for it in items)
                         else content
                     )
                     messages.append(norm_msg)
@@ -447,10 +638,14 @@ class MultimodalSFTDataset(VLMBaseDataset):
                         first_user_seen = True
                     items = []
                     for item in content:
-                        if isinstance(item, dict) and (
-                            item.get("type") == "image"
-                            or "image" in item
-                            or "image_url" in item
+                        if (
+                            role in _IMAGE_BEARING_ROLES
+                            and isinstance(item, dict)
+                            and (
+                                item.get("type") == "image"
+                                or "image" in item
+                                or "image_url" in item
+                            )
                         ):
                             raw_img = item.get("image", item.get("image_url"))
                             if raw_img is None:
@@ -483,7 +678,12 @@ class MultimodalSFTDataset(VLMBaseDataset):
             if isinstance(convs, np.ndarray):
                 convs = convs.tolist()
             has_placeholder = any(
-                "<image>" in str(turn.get("value", turn.get("content", "")))
+                _SHAREGPT_ROLE_MAP.get(
+                    str(turn.get("from", turn.get("role", ""))).lower(),
+                    str(turn.get("from", turn.get("role", ""))).lower(),
+                )
+                in _IMAGE_BEARING_ROLES
+                and "<image>" in str(turn.get("value", turn.get("content", "")))
                 for turn in convs
             )
             first_user_seen = False
@@ -493,19 +693,22 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 text = str(turn.get("value", turn.get("content", "")))
                 if role == "assistant":
                     reasoning = turn.get(self.reasoning_key)
-                    if reasoning is None:
-                        text, reasoning = _extract_thinking_from_text(text)
-                    msg_dict: dict[str, Any] = {"role": "assistant", "content": text}
-                    if reasoning is not None:
-                        msg_dict["reasoning_content"] = str(reasoning)
-                    messages.append(msg_dict)
-                elif role == "user":
+                    messages.append(
+                        _format_assistant_message(
+                            text,
+                            reasoning,
+                            supports_reasoning_field=supports_reasoning_field,
+                        )
+                    )
+                elif role in _IMAGE_BEARING_ROLES:
                     prepend = (
-                        not first_user_seen
+                        role == "user"
+                        and not first_user_seen
                         and not has_placeholder
                         and bool(image_queue)
                     )
-                    first_user_seen = True
+                    if role == "user":
+                        first_user_seen = True
                     items = _split_text_with_image_placeholders(
                         text,
                         image_queue,
@@ -516,7 +719,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                             ordered_images.append(item["image"])
                     messages.append(
                         {
-                            "role": "user",
+                            "role": role,
                             "content": items
                             if any(it.get("type") == "image" for it in items)
                             else text,
@@ -572,8 +775,6 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 response_text = str(response)
 
             reasoning = raw.get(self.reasoning_key)
-            if reasoning is None:
-                response_text, reasoning = _extract_thinking_from_text(response_text)
 
             items = _split_text_with_image_placeholders(
                 prompt_text,
@@ -591,13 +792,13 @@ class MultimodalSFTDataset(VLMBaseDataset):
                     else prompt_text,
                 }
             )
-            assistant_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": response_text,
-            }
-            if reasoning is not None:
-                assistant_msg["reasoning_content"] = str(reasoning)
-            messages.append(assistant_msg)
+            messages.append(
+                _format_assistant_message(
+                    response_text,
+                    reasoning,
+                    supports_reasoning_field=supports_reasoning_field,
+                )
+            )
 
         if self.system_prompt and (not messages or messages[0].get("role") != "system"):
             messages.insert(0, {"role": "system", "content": self.system_prompt})
@@ -615,9 +816,12 @@ class MultimodalSFTDataset(VLMBaseDataset):
         processor = self._get_processor()
         template_kwargs = self._chat_template_kwargs()
         apply_fn = processor.apply_chat_template
+        block_messages = _to_block_messages(messages)
 
         # Fast path: transformers >= 5 processor.apply_chat_template handles
-        # images + chat template (+ assistant_masks) in a single consistent call.
+        # images + chat template in a single consistent call. Plain-string
+        # contents are normalized to text blocks because ProcessorMixin scans
+        # content_block["type"].
         if _supports_kwarg(apply_fn, "return_dict"):
             call_kwargs: dict[str, Any] = {
                 "tokenize": True,
@@ -626,19 +830,21 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 "return_tensors": "pt",
                 **template_kwargs,
             }
-            if return_assistant_mask and _supports_kwarg(
-                apply_fn, "return_assistant_tokens_mask"
+            if (
+                return_assistant_mask
+                and not images
+                and _supports_kwarg(apply_fn, "return_assistant_tokens_mask")
             ):
                 call_kwargs["return_assistant_tokens_mask"] = True
             try:
-                out = apply_fn(messages, **call_kwargs)
+                out = apply_fn(block_messages, **call_kwargs)
                 if isinstance(out, dict) or hasattr(out, "keys"):
                     return dict(out)
             except (TypeError, ValueError, KeyError) as exc:
                 logger.debug("Falling back to two-step processor encoding: %s", exc)
 
         rendered = apply_fn(
-            messages,
+            block_messages,
             tokenize=False,
             add_generation_prompt=add_generation_prompt,
             **template_kwargs,
@@ -652,32 +858,194 @@ class MultimodalSFTDataset(VLMBaseDataset):
             proc_kwargs["images"] = images
         return dict(processor(**proc_kwargs))
 
+    def _compute_tokenizer_aligned_label_mask(
+        self,
+        messages: list[dict[str, Any]],
+        input_ids: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """Compute exact multi-turn post-expansion label mask via text-only alignment.
+
+        ``ProcessorMixin.apply_chat_template(..., return_assistant_tokens_mask=True)``
+        in ``transformers`` applies pre-expansion character indices to post-expansion
+        offsets after ``<|image_pad|>`` expansion, misaligning masks when images are
+        present. Running the chat template through the underlying tokenizer keeps
+        every image as a single placeholder token (exact pre-expansion mask), which
+        is then mapped onto post-expansion ``input_ids`` in lockstep.
+        """
+        processor = self._get_processor()
+        tokenizer = getattr(processor, "tokenizer", None)
+        if tokenizer is None or not callable(
+            getattr(tokenizer, "apply_chat_template", None)
+        ):
+            return None
+
+        block_messages = _to_block_messages(messages)
+        template_kwargs = self._chat_template_kwargs()
+        proc_template = getattr(processor, "chat_template", None)
+        if isinstance(proc_template, str) and proc_template:
+            template_kwargs["chat_template"] = proc_template
+
+        tok_apply = tokenizer.apply_chat_template
+        raw_ids: Optional[list[int]] = None
+        raw_asst: Optional[list[bool]] = None
+
+        if _supports_kwarg(tok_apply, "return_dict"):
+            call_kwargs: dict[str, Any] = {
+                "tokenize": True,
+                "add_generation_prompt": False,
+                "return_dict": True,
+                **template_kwargs,
+            }
+            if _supports_kwarg(tok_apply, "return_assistant_tokens_mask"):
+                call_kwargs["return_assistant_tokens_mask"] = True
+            try:
+                tok_out = tok_apply(block_messages, **call_kwargs)
+                if isinstance(tok_out, dict) or hasattr(tok_out, "keys"):
+                    ids_val = tok_out.get("input_ids")
+                    if ids_val is not None:
+                        raw_ids = [
+                            int(x)
+                            for x in torch.as_tensor(ids_val).reshape(-1).tolist()
+                        ]
+                    mask_val = tok_out.get("assistant_masks")
+                    if mask_val is not None:
+                        cand = [
+                            bool(x)
+                            for x in torch.as_tensor(mask_val).reshape(-1).tolist()
+                        ]
+                        if (
+                            raw_ids is not None
+                            and len(cand) == len(raw_ids)
+                            and any(cand)
+                        ):
+                            raw_asst = cand
+            except (TypeError, ValueError, KeyError):
+                raw_ids = None
+                raw_asst = None
+
+        if raw_ids is None:
+            try:
+                ids_val = tok_apply(
+                    block_messages,
+                    tokenize=True,
+                    add_generation_prompt=False,
+                    **template_kwargs,
+                )
+                raw_ids = [
+                    int(x) for x in torch.as_tensor(ids_val).reshape(-1).tolist()
+                ]
+            except (TypeError, ValueError, KeyError):
+                return None
+
+        if raw_asst is None:
+            asst_indices = [
+                i
+                for i, msg in enumerate(block_messages)
+                if msg.get("role") == "assistant"
+            ]
+            if not asst_indices:
+                return torch.ones_like(input_ids, dtype=torch.bool)
+            raw_asst = [False] * len(raw_ids)
+            for idx in asst_indices:
+                try:
+                    pre_val = tok_apply(
+                        block_messages[:idx],
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        **template_kwargs,
+                    )
+                    post_val = tok_apply(
+                        block_messages[: idx + 1],
+                        tokenize=True,
+                        add_generation_prompt=False,
+                        **template_kwargs,
+                    )
+                except (TypeError, ValueError, KeyError):
+                    return None
+                pre_ids = [
+                    int(x) for x in torch.as_tensor(pre_val).reshape(-1).tolist()
+                ]
+                post_ids = [
+                    int(x) for x in torch.as_tensor(post_val).reshape(-1).tolist()
+                ]
+                if (
+                    len(post_ids) > len(pre_ids)
+                    and raw_ids[: len(pre_ids)] == pre_ids
+                    and raw_ids[: len(post_ids)] == post_ids
+                ):
+                    for pos in range(len(pre_ids), len(post_ids)):
+                        raw_asst[pos] = True
+            if not any(raw_asst):
+                return None
+
+        aligned_asst = _align_pre_expansion_mask(
+            raw_ids,
+            raw_asst,
+            [int(x) for x in input_ids.tolist()],
+            self._vision_pad_token_ids(),
+        )
+        if aligned_asst is None or not bool(aligned_asst.any()):
+            return None
+        return ~aligned_asst
+
     def _compute_fallback_label_mask(
         self,
         messages: list[dict[str, Any]],
         images: list[Image.Image],
         input_ids: torch.Tensor,
     ) -> torch.Tensor:
-        """Mask everything before the final assistant turn when template lacks generation tags."""
-        last_assistant_idx = None
-        for i in range(len(messages) - 1, -1, -1):
-            if messages[i].get("role") == "assistant":
-                last_assistant_idx = i
-                break
-        if last_assistant_idx is None:
+        """Compute multi-turn assistant label mask from prefix encodings."""
+        asst_indices = [
+            i for i, msg in enumerate(messages) if msg.get("role") == "assistant"
+        ]
+        if not asst_indices:
             return torch.ones_like(input_ids, dtype=torch.bool)
 
+        def _collect_prefix_images(prefix: list[dict[str, Any]]) -> list[Image.Image]:
+            imgs: list[Image.Image] = []
+            for msg in prefix:
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "image":
+                            imgs.append(item["image"])
+            return imgs
+
+        full_ids = input_ids.tolist()
+        label_mask = torch.ones(input_ids.numel(), dtype=torch.bool)
+        for idx in asst_indices:
+            pre_msgs = messages[:idx]
+            post_msgs = messages[: idx + 1]
+            pre_out = self._encode_messages_single_pass(
+                pre_msgs,
+                _collect_prefix_images(pre_msgs),
+                add_generation_prompt=True,
+                return_assistant_mask=False,
+            )
+            post_out = self._encode_messages_single_pass(
+                post_msgs,
+                _collect_prefix_images(post_msgs),
+                add_generation_prompt=False,
+                return_assistant_mask=False,
+            )
+            pre_ids = pre_out["input_ids"].reshape(-1).tolist()
+            post_ids = post_out["input_ids"].reshape(-1).tolist()
+            if (
+                len(post_ids) > len(pre_ids)
+                and full_ids[: len(pre_ids)] == pre_ids
+                and full_ids[: len(post_ids)] == post_ids
+            ):
+                label_mask[len(pre_ids) : len(post_ids)] = False
+
+        if bool((~label_mask).any()):
+            return label_mask
+
+        # Final fallback: supervise everything after the prefix before the last assistant turn.
+        last_assistant_idx = asst_indices[-1]
         prefix_messages = messages[:last_assistant_idx]
-        prefix_images: list[Image.Image] = []
-        for msg in prefix_messages:
-            content = msg.get("content")
-            if isinstance(content, list):
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "image":
-                        prefix_images.append(item["image"])
         prefix_out = self._encode_messages_single_pass(
             prefix_messages,
-            prefix_images,
+            _collect_prefix_images(prefix_messages),
             add_generation_prompt=True,
             return_assistant_mask=False,
         )
@@ -712,6 +1080,18 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 )
                 return input_ids, attention_mask, label_mask, multi_modal_inputs
             multi_modal_inputs["mm_token_type_ids"] = flat_mm[: self.max_seq_length]
+        elif (
+            multi_modal_inputs.get("pixel_values") is not None
+            or multi_modal_inputs.get("pixel_values_videos") is not None
+        ):
+            logger.warning(
+                "Sample length %d exceeds max_seq_length %d with visual inputs "
+                "present but no mm_token_type_ids; skipping truncation to "
+                "preserve vision token alignment.",
+                int(input_ids.numel()),
+                self.max_seq_length,
+            )
+            return input_ids, attention_mask, label_mask, multi_modal_inputs
 
         return (
             input_ids[: self.max_seq_length],
@@ -727,7 +1107,11 @@ class MultimodalSFTDataset(VLMBaseDataset):
         *,
         record_dir: Optional[str] = None,
     ) -> SftDatasetItem:
-        messages, images = self._normalize_messages(raw, record_dir=record_dir)
+        messages, images = self._normalize_messages(
+            raw,
+            record_dir=record_dir,
+            supports_reasoning_field=self._template_supports_reasoning_content(),
+        )
 
         last_assistant_idx = None
         for i in range(len(messages) - 1, -1, -1):
@@ -790,25 +1174,25 @@ class MultimodalSFTDataset(VLMBaseDataset):
         attention_mask = encoded.pop("attention_mask").reshape(-1).to(dtype=torch.long)
         assistant_masks = encoded.pop("assistant_masks", None)
 
-        if assistant_masks is not None:
-            asst_tensor = (
-                (
-                    assistant_masks
-                    if isinstance(assistant_masks, torch.Tensor)
-                    else torch.as_tensor(assistant_masks)
+        label_mask = self._compute_tokenizer_aligned_label_mask(messages, input_ids)
+        if label_mask is None:
+            if assistant_masks is not None and not images:
+                asst_tensor = (
+                    (
+                        assistant_masks
+                        if isinstance(assistant_masks, torch.Tensor)
+                        else torch.as_tensor(assistant_masks)
+                    )
+                    .reshape(-1)
+                    .to(dtype=torch.bool)
                 )
-                .reshape(-1)
-                .to(dtype=torch.bool)
-            )
-            if asst_tensor.numel() == input_ids.numel() and bool(asst_tensor.any()):
-                # label_mask=True means masked out (-100); False means supervised.
-                label_mask = ~asst_tensor
-            else:
+                if asst_tensor.numel() == input_ids.numel() and bool(asst_tensor.any()):
+                    # label_mask=True means masked out (-100); False means supervised.
+                    label_mask = ~asst_tensor
+            if label_mask is None:
                 label_mask = self._compute_fallback_label_mask(
                     messages, images, input_ids
                 )
-        else:
-            label_mask = self._compute_fallback_label_mask(messages, images, input_ids)
 
         turn_mask = _extract_turn_supervision_mask(raw)
         if turn_mask is not None:

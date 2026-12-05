@@ -128,6 +128,7 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
         self.apply_chat_template = config.data.apply_chat_template
         self.enable_thinking = config.data.get("enable_thinking", None)
         self.reasoning_effort = config.data.get("reasoning_effort", None)
+        self.eval_mode = str(config.actor.get("eval_mode", "generate")).lower()
         self.trust_remote_code = bool(config.actor.model.get("trust_remote_code", True))
 
     def _process_raw_record(self, raw: dict[str, Any], idx: int) -> DatasetItem:
@@ -309,13 +310,14 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
             without_assistant_prompt, images_inputs, add_generation_prompt=True
         )
 
-        if self.eval_dataset:
-            # for eval dataset, we need to use the label prompt inputs
+        use_prompt_only = self.eval_dataset and self.eval_mode == "generate"
+        if use_prompt_only:
+            # for generate eval mode, feed only the prompt without the assistant answer
             input_ids = label_prompt_inputs.pop("input_ids")
             attention_mask = label_prompt_inputs.pop("attention_mask")
             label_mask = attention_mask
         else:
-            # for train dataset, we need to use the prompt prompt inputs
+            # for train or loss-eval mode, keep the full prompt + answer with prompt masked
             input_ids = prompt_inputs.pop("input_ids")
             attention_mask = prompt_inputs.pop("attention_mask")
             label_mask = label_prompt_inputs.pop("attention_mask")
@@ -328,7 +330,7 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
             input_ids = torch.tensor(input_ids, dtype=torch.long)
 
         multi_modal_inputs = {}
-        if self.eval_dataset:
+        if use_prompt_only:
             for k, v in label_prompt_inputs.items():
                 multi_modal_inputs[k] = v
         else:

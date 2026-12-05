@@ -15,6 +15,7 @@
 import json
 import logging
 import os
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -22,24 +23,21 @@ from omegaconf import DictConfig
 
 from rlinf.config import SupportedModel
 from rlinf.hybrid_engines.fsdp.fp32_head import Fp32HeadLogProbs
-from rlinf.hybrid_engines.fsdp.utils import (
-    activation_cpu_offload_context,
-    generate_with_kv_cache,
-)
+from rlinf.hybrid_engines.fsdp.utils import generate_with_kv_cache
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 from rlinf.workers.sft.utils import vlm_extract_answer, vlm_normalize_text
 
-_VLM_SFT_SUPPORTED_MODELS = (
-    SupportedModel.QWEN2_5_VL_SFT,
-    SupportedModel.QWEN3_VL_SFT,
-    SupportedModel.QWEN3_VL_MOE_SFT,
-    SupportedModel.QWEN3_5_SFT,
-    SupportedModel.QWEN3_8,
-)
-
 
 class FSDPVlmSftWorker(FSDPSftWorker):
+    SUPPORTED_MODELS = (
+        SupportedModel.QWEN2_5_VL_SFT,
+        SupportedModel.QWEN3_VL_SFT,
+        SupportedModel.QWEN3_VL_MOE_SFT,
+        SupportedModel.QWEN3_5_SFT,
+        SupportedModel.QWEN3_8,
+    )
+
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         model_type = SupportedModel(self.cfg.actor.model.model_type)
@@ -49,6 +47,11 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         )
         self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_qwen3_8))
         self._eval_mode = str(self.cfg.actor.get("eval_mode", "generate")).lower()
+        if self._eval_mode not in ("loss", "generate"):
+            raise ValueError(
+                f"Unsupported actor.eval_mode={self._eval_mode!r}; "
+                "expected 'loss' or 'generate'."
+            )
         self._eval_max_new_tokens = int(self.cfg.actor.get("eval_max_new_tokens", 128))
 
         fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
@@ -68,13 +71,33 @@ class FSDPVlmSftWorker(FSDPSftWorker):
             if pinned_pool_gb is not None
             else None
         )
+        self._activation_offload_pool: Any = None
 
     def _activation_offload_context(self):
-        return activation_cpu_offload_context(
-            enabled=self._activation_cpu_offload and torch.is_grad_enabled(),
+        if not (self._activation_cpu_offload and torch.is_grad_enabled()):
+            return nullcontext()
+        from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+
+        offload_ctx = getattr(fsdp_utils, "activation_cpu_offload_context", None)
+        if offload_ctx is None:
+            raise RuntimeError(
+                "actor.fsdp_config.activation_cpu_offload=True requires "
+                "rlinf.hybrid_engines.fsdp.utils.activation_cpu_offload_context."
+            )
+        pinned_pool = getattr(self, "_activation_offload_pool", None)
+        if self._activation_cpu_offload_pin_memory and pinned_pool is None:
+            pool_cls = getattr(fsdp_utils, "PinnedActivationPool", None)
+            if pool_cls is not None:
+                pinned_pool = pool_cls(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+                self._activation_offload_pool = pinned_pool
+        return offload_ctx(
+            enabled=True,
             pin_memory=self._activation_cpu_offload_pin_memory,
             gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
             pinned_pool_max_bytes=self._activation_cpu_offload_pinned_pool_bytes,
+            pinned_pool=pinned_pool,
         )
 
     def _prepare_multi_modal_inputs(
@@ -154,7 +177,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         return tokenizer
 
     def build_dataloader(self, data_paths: list[str], eval_dataset: bool = False):
-        if SupportedModel(self.cfg.actor.model.model_type) in _VLM_SFT_SUPPORTED_MODELS:
+        if SupportedModel(self.cfg.actor.model.model_type) in self.SUPPORTED_MODELS:
             from torch.utils.data import DataLoader, DistributedSampler
 
             from rlinf.data.datasets.vlm import collate_fn, create_vlm_datasets
@@ -318,7 +341,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         def _chunked_ce_hook(_module, _args, _output):
             hidden = captured_hidden.pop()
             if not bool(valid.any()):
-                return hidden.sum() * 0.0
+                return hidden.sum() * 0.0 + lm_head.weight.sum() * 0.0
             shift_hidden = hidden[:, :-1, :]
             lm_weight = lm_head.weight
             selected_hidden = shift_hidden[valid].to(dtype=lm_weight.dtype)
