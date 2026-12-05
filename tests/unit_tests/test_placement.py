@@ -31,6 +31,7 @@ from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
 from rlinf.utils.placement import (
     HybridComponentPlacement,
     ModelParallelComponentPlacement,
+    MultiAgentModelParallelComponentPlacement,
     PlacementMode,
 )
 
@@ -816,6 +817,39 @@ class TestModelParallelComponentPlacement:
         cluster = create_fake_cluster(num_nodes=5, accelerators_per_node=2)
         with pytest.raises(AssertionError, match="Auto scheduler does not support"):
             ModelParallelComponentPlacement(config, cluster)
+
+    def test_multi_agent_resource_coverage_uses_cluster_accelerators(self, caplog):
+        import logging
+
+        config = DictConfig(
+            {
+                "cluster": {
+                    "num_nodes": 2,
+                    "component_placement": {
+                        "actor,rollout,reward": "0-7",
+                    },
+                },
+                "actor": {
+                    "model": {
+                        "tensor_model_parallel_size": 4,
+                        "context_parallel_size": 1,
+                        "pipeline_model_parallel_size": 1,
+                    }
+                },
+                "rollout": {
+                    "tensor_parallel_size": 2,
+                    "pipeline_parallel_size": 1,
+                },
+            }
+        )
+        cluster = create_fake_cluster(num_nodes=2, accelerators_per_node=4)
+        with caplog.at_level(logging.WARNING):
+            placement = MultiAgentModelParallelComponentPlacement(config, cluster)
+
+        assert placement.actor_world_size == 8
+        assert not any(
+            "does not cover all GPUs" in record.message for record in caplog.records
+        )
 
 
 class TestDisaggregatedMultiAgentPlacement:

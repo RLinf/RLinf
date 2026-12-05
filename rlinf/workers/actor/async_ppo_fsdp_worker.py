@@ -439,7 +439,9 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
 
                     loss, metrics_data = policy_loss(**loss_kwargs)
 
-                    entropy_loss = torch.tensor(0.0, device=torch.cuda.current_device())
+                    entropy_loss = torch.tensor(
+                        0.0, device=self.torch_platform.current_device()
+                    )
                     if (
                         self.cfg.algorithm.entropy_bonus > 0
                         and not loss_kwargs["critic_warmup"]
@@ -463,7 +465,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                     metrics_data["actor/total_loss"] = float(loss.detach().item())
                     append_to_dict(metrics, metrics_data)
 
-                torch.cuda.empty_cache()
+                self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
                 extra_metrics = {

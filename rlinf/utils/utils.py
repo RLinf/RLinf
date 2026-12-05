@@ -189,9 +189,9 @@ def seed_everything(seed: int) -> int:
     np.random.seed(numpy_seed)
     torch.manual_seed(normalized_seed)
 
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(normalized_seed)
-        torch.cuda.manual_seed_all(normalized_seed)
+    if Worker.torch_platform is not None and Worker.torch_platform.is_available():
+        Worker.torch_platform.manual_seed(normalized_seed)
+        Worker.torch_platform.manual_seed_all(normalized_seed)
 
     return normalized_seed
 

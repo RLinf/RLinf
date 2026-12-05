@@ -2312,6 +2312,148 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     )
 
 
+def _rollout_metrics_values_subgroup_process(rank, init_file):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.distributed import (
+        compute_rollout_metrics as compute_dist_rollout_metrics,
+    )
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=3,
+        timeout=timedelta(seconds=45),
+    )
+    Worker.torch_platform = torch.cpu
+    try:
+        dp_group = dist.new_group([0, 1])
+        if rank in (0, 1):
+            if rank == 0:
+                batch = {
+                    "advantages": torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+                    "values": torch.tensor([[10.0, 999.0, 999.0, 999.0]]),
+                    "response_mask": torch.tensor([[True, False, False, False]]),
+                    "prompt_lengths": torch.tensor([2], dtype=torch.int32),
+                    "response_lengths": torch.tensor([1], dtype=torch.int32),
+                    "rewards": torch.tensor([1.0]),
+                    "is_end": torch.tensor([True], dtype=torch.bool),
+                }
+            else:
+                batch = {
+                    "advantages": torch.tensor([[5.0, 5.0, 5.0, 0.0]]),
+                    "values": torch.tensor([[2.0, 2.0, 2.0, -999.0]]),
+                    "response_mask": torch.tensor([[True, True, True, False]]),
+                    "prompt_lengths": torch.tensor([2], dtype=torch.int32),
+                    "response_lengths": torch.tensor([3], dtype=torch.int32),
+                    "rewards": torch.tensor([3.0]),
+                    "is_end": torch.tensor([True], dtype=torch.bool),
+                }
+            metrics, _, _ = compute_dist_rollout_metrics(
+                batch, 4, 4, data_parallel_group=dp_group
+            )
+            assert metrics["values_mean"] == pytest.approx(4.0)
+            assert metrics["values_min"] == pytest.approx(2.0)
+            assert metrics["values_max"] == pytest.approx(10.0)
+            assert metrics["advantages_mean"] == pytest.approx(4.0)
+            assert metrics["advantages_min"] == pytest.approx(1.0)
+            assert metrics["advantages_max"] == pytest.approx(5.0)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_rollout_metrics_reduces_values_weighted_in_dp_subgroup(tmp_path):
+    mp.spawn(
+        _rollout_metrics_values_subgroup_process,
+        args=(str(tmp_path / "values-subgroup"),),
+        nprocs=3,
+        join=True,
+    )
+
+
+def _rollout_metrics_empty_values_process(rank, empty_rank, init_file):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.distributed import (
+        compute_rollout_metrics as compute_dist_rollout_metrics,
+    )
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=45),
+    )
+    Worker.torch_platform = torch.cpu
+    try:
+        empty = rank == empty_rank
+        batch = {
+            "advantages": torch.tensor([[0.0, 0.0, 0.0, 0.0]])
+            if empty
+            else torch.tensor([[1.0, 3.0, 50.0, -50.0]]),
+            "values": torch.tensor([[0.0, 0.0, 0.0, 0.0]])
+            if empty
+            else torch.tensor([[2.0, 6.0, 100.0, -100.0]]),
+            "response_mask": torch.tensor([[False, False, False, False]])
+            if empty
+            else torch.tensor([[True, True, False, False]]),
+            "prompt_lengths": torch.tensor([2], dtype=torch.int32),
+            "response_lengths": torch.tensor([0 if empty else 2], dtype=torch.int32),
+            "rewards": torch.tensor([0.0 if empty else 2.0]),
+            "is_end": torch.tensor([True], dtype=torch.bool),
+        }
+        metrics, _, _ = compute_dist_rollout_metrics(
+            batch, 4, 4, data_parallel_group=dist.group.WORLD
+        )
+        assert metrics["values_mean"] == pytest.approx(4.0)
+        assert metrics["values_min"] == pytest.approx(2.0)
+        assert metrics["values_max"] == pytest.approx(6.0)
+        assert metrics["advantages_mean"] == pytest.approx(2.0)
+        assert metrics["advantages_min"] == pytest.approx(1.0)
+        assert metrics["advantages_max"] == pytest.approx(3.0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("empty_rank", [0, 1])
+def test_rollout_metrics_allows_empty_values_rank(tmp_path, empty_rank):
+    mp.spawn(
+        _rollout_metrics_empty_values_process,
+        args=(empty_rank, str(tmp_path / "values-empty")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_seed_everything_dispatches_to_worker_torch_platform(monkeypatch):
+    import random
+
+    import numpy as np
+
+    from rlinf.scheduler import Worker
+    from rlinf.utils.utils import seed_everything
+
+    calls: list[tuple[str, int]] = []
+    fake_platform = SimpleNamespace(
+        is_available=lambda: True,
+        manual_seed=lambda s: calls.append(("manual_seed", s)),
+        manual_seed_all=lambda s: calls.append(("manual_seed_all", s)),
+    )
+    monkeypatch.setattr(Worker, "torch_platform", fake_platform)
+
+    assert seed_everything(42) == 42
+    assert calls == [("manual_seed", 42), ("manual_seed_all", 42)]
+
+    # CPU-only workers have torch_platform=None and still seed CPU RNGs cleanly.
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    assert seed_everything(42) == 42
+    draw_a = (random.random(), float(np.random.rand()), float(torch.rand(1).item()))
+    assert seed_everything(42) == 42
+    draw_b = (random.random(), float(np.random.rand()), float(torch.rand(1).item()))
+    assert draw_a == draw_b
+
+
 class TestMegatronModelConfig:
     @pytest.fixture(autouse=True)
     def model_config_dependencies(self):
