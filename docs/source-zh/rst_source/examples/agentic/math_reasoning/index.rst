@@ -30,6 +30,12 @@
 
       基于 FSDP 与 SGLang 的多模态视觉语言模型 GRPO 训练，面向 Geo3K 几何推理任务。
 
+   .. grid-item-card:: Qwen3.5 具身规划器（InSync）
+      :link: ../qwen3_5_insync
+      :link-type: doc
+
+      EB-ALFRED 规划器的单回合 GRPO 训练，奖励来自 InSync 环境池与 world-state verifier。
+
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -38,3 +44,4 @@
    Qwen2.5 数学推理（GRPO） <reasoning>
    Qwen2.5 数学推理（PPO） <reasoning_ppo>
    Qwen3-VL 视觉推理（Geo3K） <../qwen3_vl_geo3k>
+   Qwen3.5 具身规划器（InSync） <../qwen3_5_insync>
