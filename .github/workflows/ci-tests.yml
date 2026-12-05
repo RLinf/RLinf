@@ -214,6 +214,9 @@ jobs:
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/prefix_features.py'
+              # fastwam compile-VAE unit tests import the policy and worker.
+              - 'rlinf/models/embodiment/fastwam/fastwam_policy.py'
+              - 'rlinf/workers/sft/fsdp_sft_worker.py'
               - 'toolkits/rlt/**'
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
