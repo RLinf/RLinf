@@ -51,6 +51,7 @@ from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.manager.coll_manager import CollectiveManager
+from rlinf.scheduler.manager.lock_manager import DeviceLockManager, WorkerDeviceLock
 from rlinf.scheduler.manager.manager import Manager
 
 MAX_NON_NV_ACCELERATORS = 2
@@ -554,6 +555,86 @@ def test_cluster_launch_collects_real_worker_logs(tmp_path: Path):
         if worker_group is not None:
             worker_group._close()
         _reset_cluster_singleton()
+
+
+class TestDeviceLockManager:
+    """Device locks driven on one event loop, without a Ray cluster."""
+
+    @staticmethod
+    def _make_manager(num_devices: int) -> DeviceLockManager:
+        manager = object.__new__(DeviceLockManager)
+        manager._device_locks = [WorkerDeviceLock() for _ in range(num_devices)]
+        return manager
+
+    @staticmethod
+    async def _spin(steps: int = 10):
+        for _ in range(steps):
+            await asyncio.sleep(0)
+
+    def test_nested_acquire_keeps_ownership_until_outer_release(self):
+        async def main():
+            actor, rollout = WorkerAddress("actor", 0), WorkerAddress("rollout", 0)
+            lock = WorkerDeviceLock()
+            await lock.acquire(actor)
+            await lock.acquire(actor)
+            await lock.release(actor)
+            assert lock.locked()
+
+            peer = asyncio.create_task(lock.acquire(rollout))
+            await self._spin()
+            assert not peer.done()
+
+            await lock.release(actor)
+            await asyncio.wait_for(peer, timeout=2)
+            await lock.release(rollout)
+            assert not lock.locked()
+
+        asyncio.run(main())
+
+    def test_cancelled_acquire_devices_releases_acquired_devices(self):
+        async def main():
+            requester, peer = WorkerAddress("actor", 0), WorkerAddress("rollout", 0)
+            manager = self._make_manager(2)
+            await manager._device_locks[1].acquire(peer)
+
+            request = asyncio.create_task(manager.acquire_devices(requester, [0, 1]))
+            await self._spin()
+            assert manager._device_locks[0].locked()
+            assert not request.done()
+
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            assert not manager._device_locks[0].locked()
+
+            await manager._device_locks[1].release(peer)
+            await asyncio.wait_for(
+                manager.acquire_devices(requester, [0, 1]), timeout=2
+            )
+            assert all(lock.locked() for lock in manager._device_locks)
+            await manager.release_devices(requester, [0, 1])
+            assert not any(lock.locked() for lock in manager._device_locks)
+
+        asyncio.run(main())
+
+    def test_acquire_devices_waits_without_holding_later_devices(self):
+        async def main():
+            requester, peer = WorkerAddress("actor", 0), WorkerAddress("rollout", 0)
+            manager = self._make_manager(2)
+            await manager._device_locks[0].acquire(peer)
+
+            request = asyncio.create_task(manager.acquire_devices(requester, [1, 0]))
+            await self._spin()
+            # Holding device 1 here would let a request for [0, 1] deadlock with it.
+            assert not manager._device_locks[1].locked()
+
+            await manager._device_locks[0].release(peer)
+            await asyncio.wait_for(request, timeout=2)
+            assert all(lock.locked() for lock in manager._device_locks)
+            await manager.release_devices(requester, [1, 0])
+            assert not any(lock.locked() for lock in manager._device_locks)
+
+        asyncio.run(main())
 
 
 class FakeProxy:

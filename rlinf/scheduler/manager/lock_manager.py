@@ -23,12 +23,17 @@ from .worker_manager import WorkerAddress
 
 
 class WorkerDeviceLock(asyncio.Lock):
-    """Represents an asyncio lock associated with a worker address."""
+    """Represents an asyncio lock associated with a worker address.
+
+    The owning worker may acquire the lock again; it keeps ownership until it
+    has released the lock as many times as it acquired it.
+    """
 
     def __init__(self):
         """Initialize the lock."""
         super().__init__()
         self._worker_address = None
+        self._depth = 0
 
     async def acquire(self, worker_address: WorkerAddress):
         """Acquire the lock for the specified worker address.
@@ -37,12 +42,14 @@ class WorkerDeviceLock(asyncio.Lock):
             worker_address (WorkerAddress): The worker address to lock.
         """
         if self._worker_address == worker_address:
+            self._depth += 1
             return True
         if not self._locked and (
             self._waiters is None or all(w.cancelled() for w in self._waiters)
         ):
             self._locked = True
             self._worker_address = worker_address
+            self._depth = 1
             return True
 
         if self._waiters is None:
@@ -65,6 +72,7 @@ class WorkerDeviceLock(asyncio.Lock):
             f"Lock is already acquired by another worker {self._worker_address.get_name()}."
         )
         self._worker_address = worker_address
+        self._depth = 1
         return True
 
     async def release(self, worker_address: WorkerAddress):
@@ -77,12 +85,13 @@ class WorkerDeviceLock(asyncio.Lock):
             raise RuntimeError(
                 f"The lock is owned by worker {self._worker_address.get_name()}, but {worker_address.get_name()} is trying to release it."
             )
-        if self._locked:
+        if not self._locked:
+            raise RuntimeError("Lock is not acquired.")
+        self._depth -= 1
+        if self._depth == 0:
             self._locked = False
             self._worker_address = None
             self._wake_up_first()
-        else:
-            raise RuntimeError("Lock is not acquired.")
 
 
 class DeviceLockManager(Manager):
@@ -105,16 +114,23 @@ class DeviceLockManager(Manager):
     ):
         """Lock the specified accelerator device IDs.
 
+        Devices are locked one at a time in ascending ID order, so requests for
+        overlapping devices cannot deadlock. If the request fails or is
+        cancelled, the devices it already locked are released.
+
         Args:
             worker_address (WorkerAddress): The address of the worker requesting the lock.
             accel_ids (List[int]): The list of accelerator IDs to lock.
         """
-        await asyncio.gather(
-            *(
-                self._device_locks[accel_id].acquire(worker_address)
-                for accel_id in accel_ids
-            )
-        )
+        acquired_ids = []
+        try:
+            for accel_id in sorted(accel_ids):
+                await self._device_locks[accel_id].acquire(worker_address)
+                acquired_ids.append(accel_id)
+        except BaseException:
+            for accel_id in reversed(acquired_ids):
+                await self._device_locks[accel_id].release(worker_address)
+            raise
 
     async def release_devices(
         self, worker_address: WorkerAddress, accel_ids: list[int]
