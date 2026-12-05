@@ -294,7 +294,7 @@ When authoring or customizing an OpenPI SFT YAML (especially for high-precision 
           ema_decay: 0.999
         fsdp_config:
           strategy: "fsdp"
-          sharding_strategy: "full_shard"      # or no_shard / shard_grad_op
+          sharding_strategy: "full_shard"      # or no_shard / shard_grad_op / hybrid_shard
           use_orig_params: true
           gradient_checkpointing: true
           gradient_checkpointing_use_reentrant: false
@@ -302,6 +302,35 @@ When authoring or customizing an OpenPI SFT YAML (especially for high-precision 
             param_dtype: bf16
             reduce_dtype: fp32
             buffer_dtype: fp32
+
+.. _openpi-hybrid-sharding:
+
+.. dropdown:: Hybrid sharding across nodes
+
+   To shard training state within each node and replicate it across nodes, select
+   ``hybrid_shard``. Set ``hybrid_shard_size`` to the number of actor ranks in each
+   sharding group. The group size must be an integer of at least two and divide
+   the total number of actor ranks.
+   For two nodes with four actor ranks each, keep the recipe's mixed-precision
+   settings and override:
+
+   .. code-block:: yaml
+
+      actor:
+        fsdp_config:
+          strategy: fsdp
+          sharding_strategy: hybrid_shard
+          hybrid_shard_size: 4
+          use_orig_params: true
+
+   This creates two replicas, each sharded over four consecutive actor ranks.
+   The same configuration applies to OpenPI RL and DAgger actor training.
+
+   .. warning::
+
+      Place each consecutive group of ``hybrid_shard_size`` actor ranks on one node
+      to keep parameter all-gathers and reduce-scatters within that node. Size the
+      group from the actor placement, which may use only part of a node's GPUs.
 
 Visualization and Results
 -------------------------

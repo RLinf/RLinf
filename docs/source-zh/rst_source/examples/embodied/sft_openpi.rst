@@ -294,7 +294,7 @@ JAX 对齐与收敛关键配置
           ema_decay: 0.999
         fsdp_config:
           strategy: "fsdp"
-          sharding_strategy: "full_shard"      # 或 no_shard / shard_grad_op
+          sharding_strategy: "full_shard"      # 或 no_shard / shard_grad_op / hybrid_shard
           use_orig_params: true
           gradient_checkpointing: true
           gradient_checkpointing_use_reentrant: false
@@ -302,6 +302,27 @@ JAX 对齐与收敛关键配置
             param_dtype: bf16
             reduce_dtype: fp32
             buffer_dtype: fp32
+
+.. _openpi-hybrid-sharding:
+
+.. dropdown:: 跨节点混合分片
+
+   选择 ``hybrid_shard`` 后，训练状态在节点内分片、在节点间复制。用 ``hybrid_shard_size`` 指定每个分片组的 actor rank 数（至少为 2，且须整除 actor rank 总数）。以下配置适用于 2 个节点、每节点 4 个 actor rank 的情况，保留配置原有的混合精度设置，并覆盖以下字段：
+
+   .. code-block:: yaml
+
+      actor:
+        fsdp_config:
+          strategy: fsdp
+          sharding_strategy: hybrid_shard
+          hybrid_shard_size: 4
+          use_orig_params: true
+
+   这组配置会创建 2 个副本，每个副本分片到连续的 4 个 actor rank 上。OpenPI 的 RL 和 DAgger actor 训练也适用这套配置。
+
+   .. warning::
+
+      将每组连续的 ``hybrid_shard_size`` 个 actor rank 放在同一节点，才能让参数的 all-gather 和 reduce-scatter 通信都限制在节点内。按 actor 的实际 placement 设置组大小；actor 可能只占用节点上的部分 GPU。
 
 可视化与结果
 ------------

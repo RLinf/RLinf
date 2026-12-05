@@ -455,7 +455,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    **LoRA and FSDP sharding**
 
    - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
-   - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
+   - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, ``full_shard``, and ``hybrid_shard``.
+   - For single-node sharding, set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` while keeping the recipe's mixed-precision settings. For multi-node hybrid sharding, see :ref:`Hybrid sharding across nodes <openpi-hybrid-sharding>`.
 
    **Minimum test case and OOM tuning**
 
