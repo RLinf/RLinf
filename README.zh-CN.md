@@ -62,7 +62,8 @@ bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
 <details>
 <summary><b>更多更新</b></summary>
 
-- [2026/12] 🔥 RLinf 支持双臂 ARX X5 真机全流程：用 Pico 遥操作采集数据，基于 20 维双臂 TCP rotation-6D 动作对 OpenPI π₀.₅ 做监督微调，并可在单工作站或两节点 Ray 集群上用 Pico 打分评估。文档：[ARX X5](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/arx5.html)。
+- [2026/12] 🔥 RLinf 支持双臂 ARX X5 的监督微调与真机评估：基于 20 维双臂 TCP rotation-6D 动作（action horizon 20）训练 OpenPI π₀.₅，并可用 Pico 打分评估，支持单工作站或两节点 Ray 集群。文档：[ARX X5](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/arx5.html)。
+- [2026/11] 🔥 RLinf 支持双臂 ARX X5 搭配 Pico 遥操作的数据采集。文档：[ARX X5](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/arx5.html)。
 - [2026/11] 🔥 RLinf 为异步 agentic RL 提供 session server：轨迹留在 rollout 节点上，不再集中到 node 0；请求经 SGLang router 路由；agent 可以直接使用 OpenAI chat completions 接口。文档：[Session Server](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/session_server.html)。
 - [2026/11] 🔥 RLinf 支持异步 agentic RL：rollout 持续生成，actor 同时用更早权重版本的数据训练，staleness 有上限。在 Search-R1（GLM-4.7-Flash）上，每步耗时从 278.6 s 降到 139.0 s，reward 与同步训练相当。文档：[异步 agentic RL](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/async_agentic.html)、[Search-R1 异步训练](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/searchr1/async.html)。
 - [2026/11] 🔥 RLinf 支持 DiffusionART，使用 OCR 奖励微调 SD3 图像生成模型和 Wan2.2 视频生成模型，达到同一奖励阈值所需时间比 NFT 减少约 30%、轨迹数减少约三分之一。文档：[DiffusionART](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_art.html)。
