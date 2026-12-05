@@ -31,7 +31,11 @@ import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs import SupportedEnvType
 from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
 from rlinf.scheduler.cluster import Cluster
-from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
+from rlinf.utils.fsdp_config import (
+    build_global_fsdp2_mixed_precision,
+    build_mixed_precision,
+    validate_fsdp_wrapper_config,
+)
 from rlinf.utils.placement import (
     HybridComponentPlacement,
     ModelParallelComponentPlacement,
@@ -654,11 +658,21 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         param_dtype = config.mixed_precision.param_dtype
         reduce_dtype = config.mixed_precision.reduce_dtype
         buffer_dtype = config.mixed_precision.buffer_dtype
+        output_dtype = config.mixed_precision.get("output_dtype", None)
+        is_fsdp2 = str(config.get("strategy", "fsdp")).strip().lower() == "fsdp2"
 
-        all_none = param_dtype is None and reduce_dtype is None and buffer_dtype is None
+        all_none = (
+            param_dtype is None
+            and reduce_dtype is None
+            and (is_fsdp2 or buffer_dtype is None)
+            and (not is_fsdp2 or output_dtype is None)
+        )
 
         all_fp32 = (
-            param_dtype == "fp32" and reduce_dtype == "fp32" and buffer_dtype == "fp32"
+            param_dtype == "fp32"
+            and reduce_dtype == "fp32"
+            and (is_fsdp2 or buffer_dtype == "fp32")
+            and (not is_fsdp2 or output_dtype in (None, "fp32"))
         )
 
         use_fsdp_mixed_precision = not (all_none or all_fp32)
@@ -774,6 +788,12 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         mixed_precision_config.buffer_dtype = mixed_precision_config.get(
             "buffer_dtype", None
         )
+        if not cfg.fsdp_config.get("disable", False):
+            strategy = str(cfg.fsdp_config.strategy).strip().lower()
+            if strategy == "fsdp2":
+                build_global_fsdp2_mixed_precision(mixed_precision_config)
+            elif strategy == "fsdp":
+                build_mixed_precision(mixed_precision_config)
         cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 

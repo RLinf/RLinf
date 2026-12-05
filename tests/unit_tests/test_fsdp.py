@@ -35,16 +35,20 @@ from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from rlinf.config import validate_fsdp_cfg
 from rlinf.hybrid_engines.fsdp.compat import apply_buffer_dtype_compatibility
 from rlinf.hybrid_engines.fsdp.mixed_precision import (
+    build_fsdp2_mixed_precision,
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
+    plan_fsdp2,
 )
 from rlinf.hybrid_engines.fsdp.utils import (
-    apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
     create_device_mesh,
+    get_grad_norm,
+    shard_fsdp2,
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster
+from rlinf.utils.fsdp_config import build_global_fsdp2_mixed_precision
 
 # The timeout a bare init_process_group() installs is backend-specific -- 30
 # minutes for NCCL and Gloo, 3636 seconds for HCCL on Ascend -- so no test here
@@ -331,7 +335,7 @@ class _Policy(torch.nn.Module):
 
 
 def _shard(policy: torch.nn.Module) -> torch.nn.Module:
-    return apply_fsdp2_to_model(
+    return shard_fsdp2(
         policy,
         {},
         create_device_mesh(1),
@@ -492,7 +496,7 @@ def test_no_rules_preserves_original_policy():
             {"mixed_precision_rules": {"sensitive": "typo"}},
             "unknown policy",
         ),
-        ({"strategy": "fsdp2"}, "FSDP1"),
+        ({"strategy": "fsdp2"}, "strategy='fsdp'"),
         ({"disable": True}, "disable=true"),
         ({"amp_autocast": {"enabled": True}}, "amp_autocast"),
     ],
@@ -544,10 +548,829 @@ def test_unknown_runtime_options_are_rejected():
         build_mixed_precision(OmegaConf.create({"output_dtype": "fp32"}))
 
 
-def test_yaml_validation_rejects_fsdp2_overrides():
-    cfg = config(strategy="fsdp2", mixed_precision={})
-    with pytest.raises(ValueError, match="FSDP1"):
-        validate_fsdp_cfg(OmegaConf.create({"fsdp_config": cfg}))
+def _fsdp2_wrapper_config(
+    selector: str = "module_names", targets: list[str] | None = None, **extra
+):
+    data = {
+        "strategy": "fsdp2",
+        "mixed_precision": {"param_dtype": "bf16", "reduce_dtype": "fp32"},
+        "wrappers": {"sensitive": {selector: targets or ["1"]}},
+        "mixed_precision_policies": {
+            "fp32": {
+                "param_dtype": "fp32",
+                "reduce_dtype": "fp32",
+                "output_dtype": "fp32",
+                "cast_forward_inputs": True,
+            }
+        },
+        "mixed_precision_rules": {"sensitive": "fp32"},
+    }
+    data.update(extra)
+    return OmegaConf.create(data)
+
+
+def test_build_fsdp2_mixed_precision_and_global_policy():
+    mp = build_fsdp2_mixed_precision(
+        OmegaConf.create(
+            {
+                "param_dtype": "bf16",
+                "reduce_dtype": "fp32",
+                "output_dtype": "fp32",
+            }
+        )
+    )
+    assert mp.param_dtype == torch.bfloat16
+    assert mp.reduce_dtype == torch.float32
+    assert mp.output_dtype == torch.float32
+    assert mp.cast_forward_inputs is True
+
+    default_mp = build_fsdp2_mixed_precision(OmegaConf.create({"param_dtype": None}))
+    assert default_mp.param_dtype is None
+    assert default_mp.output_dtype is None
+    assert default_mp.cast_forward_inputs is True
+
+    for invalid in (
+        {"buffer_dtype": "fp32"},
+        {"cast_root_forward_inputs": False},
+        {"keep_low_precision_grads": True},
+    ):
+        with pytest.raises(ValueError, match="Unsupported"):
+            build_fsdp2_mixed_precision(OmegaConf.create(invalid))
+
+    with pytest.raises(ValueError, match="boolean"):
+        build_fsdp2_mixed_precision(OmegaConf.create({"cast_forward_inputs": "yes"}))
+
+    # Global FSDP2 policy tolerates shared template buffer_dtype while rejecting unknown keys.
+    global_mp = build_global_fsdp2_mixed_precision(
+        OmegaConf.create(
+            {
+                "param_dtype": "bf16",
+                "reduce_dtype": "fp32",
+                "buffer_dtype": "fp32",
+                "output_dtype": "fp32",
+                "cast_forward_inputs": False,
+            }
+        )
+    )
+    assert global_mp == MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        output_dtype=torch.float32,
+        cast_forward_inputs=False,
+    )
+    with pytest.raises(ValueError, match="Unsupported"):
+        build_global_fsdp2_mixed_precision(
+            OmegaConf.create({"param_dtype": "bf16", "unknown_option": True})
+        )
+
+
+def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
+    cfg = _fsdp2_wrapper_config()
+    validated = validate_fsdp_cfg(OmegaConf.create({"fsdp_config": cfg}))
+    assert validated.fsdp_config.strategy == "fsdp2"
+
+    # FSDP1-only fields must be rejected in FSDP2 named policies.
+    for invalid_field in (
+        {"buffer_dtype": "fp32"},
+        {"cast_root_forward_inputs": False},
+        {"keep_low_precision_grads": True},
+    ):
+        bad_cfg = _fsdp2_wrapper_config(
+            mixed_precision_policies={
+                "fp32": {
+                    "param_dtype": "fp32",
+                    "reduce_dtype": "fp32",
+                    **invalid_field,
+                }
+            }
+        )
+        with pytest.raises(ValueError, match="Unsupported"):
+            validate_fsdp_cfg(OmegaConf.create({"fsdp_config": bad_cfg}))
+
+    # Missing required FSDP2 dtype fields or unsupported strategy must be rejected.
+    missing_reduce = _fsdp2_wrapper_config(
+        mixed_precision_policies={"fp32": {"param_dtype": "fp32"}}
+    )
+    with pytest.raises(ValueError, match="missing dtype"):
+        validate_fsdp_cfg(OmegaConf.create({"fsdp_config": missing_reduce}))
+
+    bad_strategy = _fsdp2_wrapper_config(strategy="megatron")
+    with pytest.raises(ValueError, match="strategy"):
+        validate_fsdp_cfg(OmegaConf.create({"fsdp_config": bad_strategy}))
+
+    # Global output_dtype conflicts with amp_autocast, while FSDP2 all-FP32
+    # without buffer_dtype is allowed alongside amp_autocast.
+    amp_conflict = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                    "output_dtype": "bf16",
+                },
+                "amp_autocast": {"enabled": True, "precision": "bf16"},
+            }
+        }
+    )
+    with pytest.raises(AssertionError, match="amp_autocast"):
+        validate_fsdp_cfg(amp_conflict)
+
+    amp_fp32_ok = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "mixed_precision": {
+                    "param_dtype": "fp32",
+                    "reduce_dtype": "fp32",
+                },
+                "amp_autocast": {"enabled": True, "precision": "bf16"},
+            }
+        }
+    )
+    assert validate_fsdp_cfg(amp_fp32_ok).fsdp_config.amp_autocast.enabled is True
+
+    # Global mixed_precision options are validated per strategy at the config boundary.
+    with pytest.raises(ValueError, match="Unsupported"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp",
+                        "mixed_precision": {"output_dtype": "fp32"},
+                    }
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="Unsupported"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp2",
+                        "mixed_precision": {"cast_root_forward_inputs": False},
+                    }
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="bad_dtype"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp2",
+                        "mixed_precision": {"output_dtype": "bad_dtype"},
+                    }
+                }
+            )
+        )
+    # Invalid global mixed_precision options fail with schema ValueError even when
+    # amp_autocast is enabled, and FSDP1 ignores output_dtype when disable=True.
+    with pytest.raises(ValueError, match="Unsupported"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp",
+                        "mixed_precision": {"output_dtype": "fp32"},
+                        "amp_autocast": {"enabled": True, "precision": "bf16"},
+                    }
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="bad_dtype"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "strategy": "fsdp2",
+                        "mixed_precision": {"output_dtype": "bad_dtype"},
+                        "amp_autocast": {"enabled": True, "precision": "bf16"},
+                    }
+                }
+            )
+        )
+    # Disabled FSDP configs bypass global mixed_precision policy construction.
+    for disabled_cfg in (
+        {
+            "strategy": "fsdp",
+            "disable": True,
+            "mixed_precision": {"output_dtype": "fp32"},
+            "amp_autocast": {"enabled": True, "precision": "bf16"},
+        },
+        {
+            "strategy": "fsdp2",
+            "disable": True,
+            "mixed_precision": {
+                "cast_root_forward_inputs": False,
+                "output_dtype": "bad_dtype",
+            },
+        },
+    ):
+        assert (
+            validate_fsdp_cfg(
+                OmegaConf.create({"fsdp_config": disabled_cfg})
+            ).fsdp_config.disable
+            is True
+        )
+
+
+@pytest.mark.parametrize(
+    ("selector", "targets"),
+    [
+        ("module_names", ["1"]),
+        ("module_names", ["*"]),
+        ("module_classes", ["Linear"]),
+        ("module_classes", ["torch.nn.modules.linear.Linear"]),
+        ("wrap_names", ["sensitive"]),
+    ],
+)
+def test_plan_fsdp2_selectors_and_plain_model_without_no_split_modules(
+    selector, targets
+):
+    model = nn.Sequential(nn.ReLU(), nn.Linear(2, 2))
+    model[1]._fsdp_wrap_name = "sensitive"
+    # Plain model without _no_split_modules should succeed when wrappers are defined.
+    plan = plan_fsdp2(model, _fsdp2_wrapper_config(selector, targets))
+    unit_map = dict(plan.units)
+    assert model[1] in unit_map
+    assert unit_map[model[1]].param_dtype == torch.float32
+    assert unit_map[model[1]].output_dtype == torch.float32
+    assert plan.root_mp_policy.param_dtype == torch.bfloat16
+    assert model not in unit_map
+
+
+def test_plan_fsdp2_wrap_modes_order_and_edge_cases():
+    class Leaf(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    class Group(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = Leaf()
+            self.second = Leaf()
+
+        def forward(self, x):
+            return self.second(self.first(x))
+
+    class Model(nn.Module):
+        _no_split_modules = ["Leaf", "Model"]
+
+        def __init__(self):
+            super().__init__()
+            self.ind = Group()
+            self.sub = Group()
+            self.comb = Group()
+            self.unbound = Leaf()
+
+        def forward(self, x):
+            return self.unbound(self.comb(self.sub(self.ind(x))))
+
+    model = Model()
+    cfg = _fsdp2_wrapper_config(
+        wrappers={
+            "ind": {"module_names": ["ind"], "wrap_mode": "individual"},
+            "sub": {"module_names": ["sub"], "wrap_mode": "subtree"},
+            "comb": {
+                "module_names": ["comb.first", "comb.second"],
+                "wrap_mode": "combined",
+            },
+            "unbound": {"module_names": ["unbound"]},
+        },
+        mixed_precision_rules={"ind": "fp32", "sub": "fp32", "comb": "fp32"},
+    )
+    plan = plan_fsdp2(model, cfg)
+    modules = [m for m, _ in plan.units]
+    unit_map = dict(plan.units)
+
+    # Root self-match ("Model" in _no_split_modules) must be skipped.
+    assert model not in unit_map
+    # individual retains automatic inner Leaf wrappers and orders children before parent.
+    assert model.ind in unit_map
+    assert model.ind.first in unit_map and model.ind.second in unit_map
+    assert modules.index(model.ind.first) < modules.index(model.ind)
+    assert unit_map[model.ind].param_dtype == torch.float32
+    assert unit_map[model.ind.first] == plan.root_mp_policy
+    # subtree and combined suppress inner Leaf wrappers.
+    assert model.sub in unit_map
+    assert model.sub.first not in unit_map and model.sub.second not in unit_map
+    assert model.comb in unit_map
+    assert model.comb.first not in unit_map and model.comb.second not in unit_map
+    # Unbound wrapper inherits global root policy.
+    assert unit_map[model.unbound] == plan.root_mp_policy
+
+    # language_model._no_split_modules must not be mutated in place in FSDP1 or FSDP2,
+    # and None language_model._no_split_modules with visual._no_split_modules works cleanly.
+    from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
+
+    class VLM(nn.Module):
+        def __init__(self, lm_no_split):
+            super().__init__()
+            self.language_model = Leaf()
+            self.language_model._no_split_modules = lm_no_split
+            self.visual = Leaf()
+            self.visual._no_split_modules = ["Leaf"]
+
+        def forward(self, x):
+            return self.visual(self.language_model(x))
+
+    vlm = VLM(["Linear"])
+    plan_fsdp2(vlm, {"strategy": "fsdp2"})
+    assert vlm.language_model._no_split_modules == ["Linear"]
+    assert (
+        get_fsdp_wrap_policy(vlm, {"strategy": "fsdp"}, model_type="qwen2.5")
+        is not None
+    )
+    assert vlm.language_model._no_split_modules == ["Linear"]
+
+    vlm_none_lm = VLM(None)
+    assert len(plan_fsdp2(vlm_none_lm, {"strategy": "fsdp2"}).units) == 2
+    assert (
+        get_fsdp_wrap_policy(vlm_none_lm, {"strategy": "fsdp"}, model_type="qwen2.5")
+        is not None
+    )
+
+    # Cross-strategy mismatches fail cleanly.
+    with pytest.raises(ValueError, match="strategy='fsdp2'"):
+        plan_fsdp2(model, config(strategy="fsdp"))
+
+
+def test_plan_fsdp2_validation_errors(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import mixed_precision as mp_module
+
+    # Tied parameter crossing explicit wrapper boundary is rejected.
+    tied = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+    tied[1].weight = tied[0].weight
+    with pytest.raises(ValueError, match="Shared parameter"):
+        plan_fsdp2(tied, _fsdp2_wrapper_config())
+
+    # Overlap with ignored_module_classes (direct match or descendant of an ignored
+    # composite tower) is rejected on PyTorch >= 2.7 and ignored on < 2.7.
+    class Ignored(nn.Linear):
+        pass
+
+    class IgnoredTower(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(2, 2)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    class ModelWithTower(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tower = IgnoredTower()
+            self.head = nn.Linear(2, 2)
+
+        def forward(self, x):
+            return self.head(self.tower(x))
+
+    model_with_ignored = nn.Sequential(nn.Linear(2, 2), Ignored(2, 2))
+    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: True)
+    with pytest.raises(ValueError, match="ignored_module_classes"):
+        plan_fsdp2(
+            model_with_ignored,
+            _fsdp2_wrapper_config(ignored_module_classes=["Ignored"]),
+        )
+    with pytest.raises(ValueError, match="ignored_module_classes"):
+        plan_fsdp2(
+            ModelWithTower(),
+            _fsdp2_wrapper_config(
+                targets=["tower.proj"], ignored_module_classes=["IgnoredTower"]
+            ),
+        )
+    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: False)
+    plan_legacy_ignored = plan_fsdp2(
+        model_with_ignored,
+        _fsdp2_wrapper_config(ignored_module_classes=["Ignored"]),
+    )
+    assert plan_legacy_ignored.has_ignored_module_classes is True
+    assert plan_legacy_ignored.ignored_params == frozenset()
+
+    # Mixed requires_grad with uniform original dtype is allowed natively in FSDP2.
+    mixed_grad = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+    mixed_grad[0].weight.requires_grad_(False)
+    mixed_grad_cfg = _fsdp2_wrapper_config(
+        use_orig_params=False,
+        wrappers={"all": {"module_names": ["0", "1"], "wrap_mode": "individual"}},
+        mixed_precision_rules={"all": "fp32"},
+    )
+    assert len(plan_fsdp2(mixed_grad, mixed_grad_cfg).units) == 2
+
+    # Mixed original parameter dtypes: frozen bf16 + trainable fp32 rejected on <2.8,
+    # allowed on >=2.8; trainable bf16 + trainable fp32 rejected on both.
+    class MixedDtypeGroup(nn.Module):
+        def __init__(self, freeze_bf16: bool):
+            super().__init__()
+            self.a = nn.Linear(2, 2).to(torch.bfloat16)
+            self.b = nn.Linear(2, 2).to(torch.float32)
+            if freeze_bf16:
+                for p in self.a.parameters():
+                    p.requires_grad_(False)
+
+        def forward(self, x):
+            return self.b(self.a(x.to(torch.bfloat16)).float())
+
+    class WrapperRoot(nn.Module):
+        def __init__(self, freeze_bf16: bool):
+            super().__init__()
+            self.group = MixedDtypeGroup(freeze_bf16)
+
+        def forward(self, x):
+            return self.group(x)
+
+    sub_cfg = _fsdp2_wrapper_config(
+        wrappers={"grp": {"module_names": ["group"], "wrap_mode": "subtree"}},
+        mixed_precision_rules={"grp": "fp32"},
+    )
+    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: False)
+    with pytest.raises(ValueError, match="uniform original parameter dtype"):
+        plan_fsdp2(WrapperRoot(freeze_bf16=True), sub_cfg)
+
+    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: True)
+    assert len(plan_fsdp2(WrapperRoot(freeze_bf16=True), sub_cfg).units) == 1
+    with pytest.raises(ValueError, match="uniform original parameter dtype"):
+        plan_fsdp2(WrapperRoot(freeze_bf16=False), sub_cfg)
+
+    # All-frozen mixed-dtype units (both explicit wrapper and root owning a frozen
+    # mixed-dtype encoder while an explicit wrapper targets a trainable head) are
+    # allowed on PyTorch >= 2.8 and rejected on < 2.8.
+    class FrozenEncoderWithHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.enc_bf16 = nn.Linear(2, 2).to(torch.bfloat16)
+            self.enc_fp32 = nn.Linear(2, 2).to(torch.float32)
+            for p in (*self.enc_bf16.parameters(), *self.enc_fp32.parameters()):
+                p.requires_grad_(False)
+            self.head = nn.Linear(2, 2).to(torch.float32)
+
+        def forward(self, x):
+            return self.head(self.enc_fp32(self.enc_bf16(x.to(torch.bfloat16)).float()))
+
+    all_frozen_group = WrapperRoot(freeze_bf16=True)
+    for p in all_frozen_group.group.parameters():
+        p.requires_grad_(False)
+    head_cfg = _fsdp2_wrapper_config(
+        wrappers={"head": {"module_names": ["head"], "wrap_mode": "individual"}},
+        mixed_precision_rules={"head": "fp32"},
+    )
+
+    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: False)
+    with pytest.raises(ValueError, match="uniform original parameter dtype"):
+        plan_fsdp2(all_frozen_group, sub_cfg)
+    with pytest.raises(ValueError, match="uniform original parameter dtype"):
+        plan_fsdp2(FrozenEncoderWithHead(), head_cfg)
+
+    monkeypatch.setattr(mp_module, "_fsdp2_allows_mixed_frozen_dtype", lambda: True)
+    assert len(plan_fsdp2(all_frozen_group, sub_cfg).units) == 1
+    assert len(plan_fsdp2(FrozenEncoderWithHead(), head_cfg).units) == 1
+
+
+def test_fsdp2_strategy_wrap_model_forwards_output_dtype_and_wrappers(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.strategy import fsdp2 as fsdp2_strategy_module
+
+    captured = {}
+
+    def fake_shard_fsdp2(**kwargs):
+        captured.update(kwargs)
+        return kwargs["module"]
+
+    monkeypatch.setattr(fsdp2_strategy_module, "shard_fsdp2", fake_shard_fsdp2)
+
+    cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "cpu_offload": False,
+                "offload_pin_memory": False,
+                "reshard_after_forward": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                    "output_dtype": "fp32",
+                    "cast_forward_inputs": False,
+                },
+                "wrappers": {"head": {"module_names": ["1"]}},
+                "mixed_precision_policies": {
+                    "fp32": {"param_dtype": "fp32", "reduce_dtype": "fp32"}
+                },
+                "mixed_precision_rules": {"head": "fp32"},
+            }
+        }
+    )
+    strategy = fsdp2_strategy_module.FSDP2Strategy(cfg, world_size=1, dp_group=None)
+    model = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+    strategy.wrap_model(model, device_mesh=None)
+    assert captured["mp_policy"] == MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        output_dtype=torch.float32,
+        cast_forward_inputs=False,
+    )
+    assert captured["config"] is cfg.fsdp_config
+
+
+def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
+    import warnings
+
+    from rlinf.hybrid_engines.fsdp import mixed_precision as mp_module
+    from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+
+    class InnerBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(2, 2)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    class IgnoredTower(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = InnerBlock()
+
+        def forward(self, x):
+            return self.block(x)
+
+    class OuterContainer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tower = IgnoredTower()
+            self.proj = nn.Linear(2, 2)
+
+        def forward(self, x):
+            return self.proj(self.tower(x))
+
+    class RootModel(nn.Module):
+        _no_split_modules = ["InnerBlock"]
+
+        def __init__(self):
+            super().__init__()
+            self.outer = OuterContainer()
+            self.head = InnerBlock()
+
+        def forward(self, x):
+            return self.head(self.outer(x))
+
+    calls = []
+
+    def fake_fully_shard(mod, **kwargs):
+        calls.append((mod, kwargs))
+        return mod
+
+    monkeypatch.setattr(fsdp_utils, "fully_shard", fake_fully_shard)
+
+    # PyTorch >= 2.7: skip ignored tower subtrees and pass ignored_params to both
+    # enclosing parent units and root.
+    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: True)
+    monkeypatch.setattr(fsdp_utils, "_fsdp2_supports_ignored_params", lambda: True)
+    model = RootModel()
+    cfg = _fsdp2_wrapper_config(
+        wrappers={"outer": {"module_names": ["outer"], "wrap_mode": "individual"}},
+        mixed_precision_rules={"outer": "fp32"},
+        ignored_module_classes=["IgnoredTower"],
+    )
+    shard_fsdp2(
+        model,
+        cfg,
+        device_mesh=None,
+        mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+        offload_policy=OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+    called_by_mod = dict(calls)
+    expected_ignored = set(model.outer.tower.parameters())
+    assert model.outer.tower not in called_by_mod
+    assert model.outer.tower.block not in called_by_mod
+    assert called_by_mod[model.outer]["ignored_params"] == expected_ignored
+    assert "ignored_params" not in called_by_mod[model.head]
+    assert called_by_mod[model]["ignored_params"] == expected_ignored
+
+    # PyTorch < 2.7: warn only when ignored_module_classes is non-empty, skip class
+    # resolution (so absent optional class names do not fail), and never pass
+    # ignored_params to fully_shard.
+    calls.clear()
+    monkeypatch.setattr(mp_module, "_fsdp2_supports_ignored_params", lambda: False)
+    monkeypatch.setattr(fsdp_utils, "_fsdp2_supports_ignored_params", lambda: False)
+    with pytest.warns(UserWarning, match="ignored_module_classes"):
+        shard_fsdp2(
+            RootModel(),
+            {"strategy": "fsdp2", "ignored_module_classes": ["OptionalTower"]},
+            device_mesh=None,
+            mp_policy=MixedPrecisionPolicy(),
+            offload_policy=OffloadPolicy(),
+            reshard_after_forward=True,
+        )
+    assert all("ignored_params" not in kwargs for _, kwargs in calls)
+
+    calls.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        shard_fsdp2(
+            RootModel(),
+            {"strategy": "fsdp2", "ignored_module_classes": None},
+            device_mesh=None,
+            mp_policy=MixedPrecisionPolicy(),
+            offload_policy=OffloadPolicy(),
+            reshard_after_forward=True,
+        )
+    assert not any("ignored_module_classes" in str(w.message) for w in caught)
+
+
+def test_actual_fsdp2_per_wrapper_mixed_precision_train_step(
+    single_rank_env, monkeypatch
+):
+    """Exercise native FSDP2 per-wrapper forward, backward, grad clip, step, and state dict."""
+    from packaging.version import Version
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+    )
+
+    use_cuda = torch.cuda.is_available()
+    if not use_cuda and Version(torch.__version__.split("+", 1)[0]) < Version("2.8.0"):
+        pytest.skip("Real FSDP2 forward on CPU device mesh requires PyTorch >= 2.8")
+
+    if use_cuda:
+        torch.cuda.set_device(0)
+        monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
+        device = torch.device("cuda", 0)
+    else:
+        device = torch.device("cpu")
+
+    class ProbeLinear(nn.Linear):
+        def __init__(self):
+            super().__init__(4, 4)
+            self.seen = None
+
+        def forward(self, x):
+            self.seen = (x.dtype, self.weight.dtype)
+            return super().forward(x.to(self.weight.dtype))
+
+    class NestedBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.outer = ProbeLinear()
+            self.inner = ProbeLinear()
+
+        def forward(self, x):
+            return self.inner(self.outer(x))
+
+    class GroupBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = ProbeLinear()
+            self.second = ProbeLinear()
+
+        def forward(self, x):
+            return self.second(self.first(x))
+
+    class ParameterlessCast(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.seen_input = None
+
+        def forward(self, x):
+            self.seen_input = x.dtype
+            return x
+
+    class Model(nn.Module):
+        _no_split_modules = ["ProbeLinear"]
+
+        def __init__(self):
+            super().__init__()
+            self.nested = NestedBlock()
+            self.sub = GroupBlock()
+            self.comb = GroupBlock()
+            self.keep_in = ProbeLinear()
+            self.cast_only = ParameterlessCast()
+
+        def forward(self, x):
+            x = self.nested(x)
+            x = self.sub(x)
+            x = self.comb(x)
+            x = self.keep_in(x)
+            return self.cast_only(x)
+
+    torch.manual_seed(0)
+    model = Model().to(device)
+    before = {k: v.detach().clone() for k, v in model.named_parameters()}
+    cfg = OmegaConf.create(
+        {
+            "strategy": "fsdp2",
+            "mixed_precision": {
+                "param_dtype": "bf16",
+                "reduce_dtype": "fp32",
+                "cast_forward_inputs": True,
+            },
+            "wrappers": {
+                "nested_outer": {"module_names": ["nested"], "wrap_mode": "individual"},
+                "nested_inner": {
+                    "module_names": ["nested.inner"],
+                    "wrap_mode": "individual",
+                },
+                "sub_fp32": {"module_names": ["sub"], "wrap_mode": "subtree"},
+                "comb_fp32": {
+                    "module_names": ["comb.first", "comb.second"],
+                    "wrap_mode": "combined",
+                },
+                "keep_in": {"module_names": ["keep_in"]},
+                "cast_only": {"module_names": ["cast_only"]},
+            },
+            "mixed_precision_policies": {
+                "bf16": {"param_dtype": "bf16", "reduce_dtype": "fp32"},
+                "fp32_out": {
+                    "param_dtype": "fp32",
+                    "reduce_dtype": "fp32",
+                    "output_dtype": "fp32",
+                    "cast_forward_inputs": True,
+                },
+                "fp32_to_bf16": {
+                    "param_dtype": "fp32",
+                    "reduce_dtype": "fp32",
+                    "output_dtype": "bf16",
+                    "cast_forward_inputs": True,
+                },
+                "fp32_no_cast": {
+                    "param_dtype": "fp32",
+                    "reduce_dtype": "fp32",
+                    "output_dtype": "bf16",
+                    "cast_forward_inputs": False,
+                },
+                "bf16_to_fp32": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "output_dtype": "fp32",
+                    "cast_forward_inputs": True,
+                },
+            },
+            "mixed_precision_rules": {
+                "nested_outer": "bf16",
+                "nested_inner": "fp32_out",
+                "sub_fp32": "fp32_out",
+                "comb_fp32": "fp32_to_bf16",
+                "keep_in": "fp32_no_cast",
+                "cast_only": "bf16_to_fp32",
+            },
+        }
+    )
+
+    mesh = create_device_mesh(1)
+    mp_policy = build_global_fsdp2_mixed_precision(cfg.mixed_precision)
+    sharded = shard_fsdp2(
+        model,
+        cfg,
+        mesh,
+        mp_policy,
+        OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+
+    assert isinstance(sharded.nested, FSDPModule)
+    assert isinstance(sharded.nested.inner, FSDPModule)
+    assert isinstance(sharded.sub, FSDPModule)
+    assert not isinstance(sharded.sub.first, FSDPModule)
+    assert isinstance(sharded.comb, FSDPModule)
+    assert not isinstance(sharded.comb.first, FSDPModule)
+    assert isinstance(sharded.cast_only, FSDPModule)
+
+    optimizer = torch.optim.AdamW(sharded.parameters(), lr=1e-2)
+    x = torch.randn(3, 4, device=device, dtype=torch.float32)
+    out = sharded(x)
+
+    # nested.outer runs in bf16; nested.inner runs in fp32 with fp32 output.
+    assert sharded.nested.outer.seen == (torch.bfloat16, torch.bfloat16)
+    assert sharded.nested.inner.seen == (torch.float32, torch.float32)
+    # subtree and combined units run entirely in fp32 (comb casts its output to bf16).
+    assert sharded.sub.first.seen == (torch.float32, torch.float32)
+    assert sharded.sub.second.seen == (torch.float32, torch.float32)
+    assert sharded.comb.first.seen == (torch.float32, torch.float32)
+    assert sharded.comb.second.seen == (torch.float32, torch.float32)
+    # cast_forward_inputs=False preserves incoming bf16 input even though weights are fp32.
+    assert sharded.keep_in.seen == (torch.bfloat16, torch.float32)
+    # Parameterless wrapper still runs pre/post forward casts (bf16 input -> fp32 output).
+    assert sharded.cast_only.seen_input == torch.bfloat16
+    assert out.dtype == torch.float32
+
+    out.square().mean().backward()
+    grad_norm = get_grad_norm(sharded.parameters(), dp_group=mesh["fsdp"].get_group())
+    assert grad_norm > 0
+    clip_grad_by_total_norm_(
+        sharded.parameters(), max_grad_norm=1.0, total_norm=grad_norm
+    )
+    optimizer.step()
+
+    state = get_model_state_dict(
+        sharded, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
+    )
+    assert any(not torch.equal(state[k], before[k].cpu()) for k in before)
 
 
 @pytest.mark.parametrize(
@@ -1203,7 +2026,7 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
     torch.manual_seed(0)
     policy = _MixedPolicy()
     before = policy.block.head.weight.detach().clone()
-    policy = apply_fsdp2_to_model(
+    policy = shard_fsdp2(
         policy,
         {},
         create_device_mesh(1),
@@ -2388,7 +3211,7 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
         torch.manual_seed(0)
         base = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 4))
         base._no_split_modules = ["Linear"]
-        model = apply_fsdp2_to_model(
+        model = shard_fsdp2(
             base,
             {},
             init_device_mesh("cpu", (world_size,)),

@@ -1222,7 +1222,7 @@ def _small_actor(cfg, mesh, motion):
     """The SuperMimic actor of ``cfg`` on one rank, without Ray, over a replay
     of four envs that follow ``motion``'s two clips."""
     from rlinf.hybrid_engines.fsdp import MixedPrecisionPolicy, OffloadPolicy
-    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
+    from rlinf.hybrid_engines.fsdp.utils import shard_fsdp2
     from rlinf.models.embodiment.supermimic.supermimic_policy import (
         SuperMimicPolicy,
     )
@@ -1252,7 +1252,7 @@ def _small_actor(cfg, mesh, motion):
         cast_forward_inputs=mp_cfg.get("cast_forward_inputs", True),
     )
     actor._strategy = SimpleNamespace(
-        wrap_model=lambda model, device_mesh: apply_fsdp2_to_model(
+        wrap_model=lambda model, device_mesh: shard_fsdp2(
             model,
             cfg.actor.fsdp_config,
             device_mesh,
