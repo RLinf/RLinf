@@ -217,6 +217,10 @@ jobs:
               - 'toolkits/rlt/**'
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
+              # The cudnn-benchmark unit tests import the SFT worker and
+              # read the shipped fastwam model config.
+              - 'rlinf/workers/sft/fsdp_sft_worker.py'
+              - 'examples/sft/config/model/fastwam.yaml'
               # Unit tests import env modules directly (robot task envs, the
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
