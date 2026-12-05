@@ -28,6 +28,8 @@ import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -495,6 +497,112 @@ def test_auto_save_checkpoint_resaves_restored_window(tmp_path):
         shutil.rmtree(first_checkpoint, ignore_errors=True)
         shutil.rmtree(resumed_source, ignore_errors=True)
         shutil.rmtree(second_checkpoint, ignore_errors=True)
+
+
+def test_auto_save_sample_waits_for_pending_write(tmp_path):
+    """Sampling an uncached auto-save trajectory waits until its disk write finishes."""
+    source = tmp_path / "buffer"
+    buffer = TrajectoryReplayBuffer(
+        auto_save=True,
+        auto_save_path=str(source),
+        enable_cache=False,
+    )
+    writer_started = threading.Event()
+    release_writer = threading.Event()
+    real_save = buffer._save_trajectory
+
+    def paused_save(*args, **kwargs):
+        writer_started.set()
+        assert release_writer.wait(10), "Timed out waiting to release writer"
+        return real_save(*args, **kwargs)
+
+    buffer._save_trajectory = paused_save
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        try:
+            buffer.add_trajectories([_scalar_trajectory(10.0)])
+            assert writer_started.wait(5), "Background writer did not start"
+
+            pending_sample = reader.submit(buffer.sample, 1)
+            with pytest.raises(FutureTimeoutError):
+                pending_sample.result(timeout=0.2)
+
+            release_writer.set()
+            batch = pending_sample.result(timeout=5)
+            assert batch["rewards"].flatten().tolist() == [10.0]
+            assert 0 not in buffer._auto_save_futures
+        finally:
+            release_writer.set()
+            buffer.close()
+            shutil.rmtree(source, ignore_errors=True)
+
+
+def test_auto_save_sample_waits_for_evicted_cached_trajectory(tmp_path):
+    """Sampling a trajectory evicted from FIFO cache waits for its pending disk write."""
+    source = tmp_path / "buffer"
+    buffer = TrajectoryReplayBuffer(
+        seed=0,
+        auto_save=True,
+        auto_save_path=str(source),
+        enable_cache=True,
+        cache_size=1,
+        sample_window_size=2,
+    )
+    writer_started = threading.Event()
+    release_writer = threading.Event()
+    real_save = buffer._save_trajectory
+
+    def paused_save(trajectory, trajectory_id, model_weights_id, save_dir=None):
+        if trajectory_id == 0:
+            writer_started.set()
+            assert release_writer.wait(10), "Timed out waiting to release writer"
+        return real_save(trajectory, trajectory_id, model_weights_id, save_dir=save_dir)
+
+    buffer._save_trajectory = paused_save
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        try:
+            buffer.add_trajectories([_scalar_trajectory(10.0)])
+            assert writer_started.wait(5), "Background writer did not start"
+            # Evict trajectory 0 from the 1-slot cache while its write is still paused.
+            buffer.add_trajectories([_scalar_trajectory(20.0)])
+
+            pending_sample = reader.submit(buffer.sample, 16, exact=True)
+            with pytest.raises(FutureTimeoutError):
+                pending_sample.result(timeout=0.2)
+
+            release_writer.set()
+            rewards = set(
+                pending_sample.result(timeout=5)["rewards"].flatten().tolist()
+            )
+            assert rewards == {10.0, 20.0}
+        finally:
+            release_writer.set()
+            buffer.close()
+            shutil.rmtree(source, ignore_errors=True)
+
+
+def test_auto_save_sample_propagates_write_error(tmp_path):
+    """A failed background save surfaces its original error on disk load."""
+    source = tmp_path / "buffer"
+    buffer = TrajectoryReplayBuffer(
+        auto_save=True,
+        auto_save_path=str(source),
+        enable_cache=False,
+    )
+
+    def failing_save(*args, **kwargs):
+        raise OSError("disk full")
+
+    buffer._save_trajectory = failing_save
+    try:
+        buffer.add_trajectories([_scalar_trajectory(10.0)])
+        with pytest.raises(OSError, match="disk full"):
+            buffer.sample(1)
+        # The failed future stays recorded so repeated loads keep reporting the write error.
+        with pytest.raises(OSError, match="disk full"):
+            buffer.sample(1)
+    finally:
+        buffer.close()
+        shutil.rmtree(source, ignore_errors=True)
 
 
 class TestD4RLDataset:
