@@ -20,6 +20,8 @@ import torch
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.optim import Optimizer
 
+from rlinf.scheduler import Worker
+
 
 class FP32MasterAdamW(Optimizer):
     """AdamW with FP32 state and master weights for low-precision parameters.
@@ -220,21 +222,546 @@ def validate_adam_mixed_precision(
         )
 
 
+class StreamedAdamW(torch.optim.AdamW):
+    """Host-resident FP32 AdamW streamed through GPU staging slots in fixed chunks.
+
+    Optimizer moments—and FP32 master copies for low-precision parameters—stay
+    in pinned host memory and are pipelined across H2D / compute / D2H streams
+    in ``CHUNK_BYTES`` chunks so large updates run in FP32 without spiking GPU
+    memory or hitting BF16/FP32 dtype mismatches in ``_multi_tensor_adam``.
+    Subclassing ``torch.optim.AdamW`` keeps ``optimizer.step()``,
+    ``load_state_dict()``, and ``LRScheduler`` tracking self-contained and
+    thread-safe.
+    """
+
+    CHUNK_BYTES = 2 << 30
+    SLOTS = 3
+    _HOST_FP32_STATE_KEYS = ("exp_avg", "exp_avg_sq", "fp32_master_param")
+
+    def __init__(
+        self,
+        params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 1e-2,
+        amsgrad: bool = False,
+        *,
+        foreach: bool | None = None,
+        maximize: bool = False,
+        capturable: bool = False,
+        differentiable: bool = False,
+        fused: bool | None = None,
+        chunk_bytes: int | None = None,
+    ) -> None:
+        if chunk_bytes is not None:
+            if int(chunk_bytes) <= 0:
+                raise ValueError(
+                    f"StreamedAdamW chunk_bytes must be positive, got {chunk_bytes}."
+                )
+            self.CHUNK_BYTES = int(chunk_bytes)
+        if amsgrad:
+            raise ValueError("StreamedAdamW does not support amsgrad=True.")
+        if fused or foreach is False:
+            raise ValueError(
+                "StreamedAdamW requires multi-tensor AdamW (fused=False, foreach!=False)."
+            )
+        self._accel_available = self._has_accelerator()
+        self.h2d = Worker.torch_platform.Stream() if self._accel_available else None
+        self.d2h = Worker.torch_platform.Stream() if self._accel_available else None
+        super().__init__(
+            params,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            amsgrad=False,
+            foreach=foreach,
+            maximize=maximize,
+            capturable=capturable,
+            differentiable=differentiable,
+            fused=False,
+        )
+        for group in self.param_groups:
+            self._validate_group(group)
+            for p in group["params"]:
+                if p.requires_grad and p not in self.state:
+                    self._init_param_state(p)
+
+    @staticmethod
+    def _has_accelerator() -> bool:
+        return Worker.torch_platform is not None and bool(
+            Worker.torch_platform.is_available()
+        )
+
+    @staticmethod
+    def _validate_group(group: dict[str, Any]) -> None:
+        if group.get("amsgrad", False):
+            raise ValueError("StreamedAdamW does not support amsgrad=True.")
+        if group.get("fused") or group.get("foreach") is False:
+            raise ValueError(
+                "StreamedAdamW requires multi-tensor AdamW (fused=False, foreach!=False)."
+            )
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        self._validate_group(param_group)
+        super().add_param_group(param_group)
+        for p in self.param_groups[-1]["params"]:
+            if p.requires_grad and p not in self.state:
+                self._init_param_state(p)
+
+    def _init_param_state(self, param: torch.Tensor) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "step": torch.tensor(0.0, dtype=torch.float32),
+            "exp_avg": self.zeros(param),
+            "exp_avg_sq": self.zeros(param),
+        }
+        if self.local(param).dtype != torch.float32:
+            state["fp32_master_param"] = self.master_copy(param)
+        self.state[param] = state
+        return state
+
+    @staticmethod
+    def _coerce_step(value: Any) -> torch.Tensor:
+        if isinstance(value, torch.Tensor):
+            return value.detach().to(device="cpu", dtype=torch.float32).clone()
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return torch.tensor(float(value), dtype=torch.float32)
+        return torch.tensor(0.0, dtype=torch.float32)
+
+    def _ensure_param_host_state(self, param: torch.Tensor) -> None:
+        state = self.state.get(param)
+        if not state:
+            self._init_param_state(param)
+            return
+        step = state.get("step")
+        if (
+            not isinstance(step, torch.Tensor)
+            or step.device.type != "cpu"
+            or step.dtype != torch.float32
+        ):
+            state["step"] = self._coerce_step(step)
+        for key in ("exp_avg", "exp_avg_sq"):
+            tensor = state.get(key)
+            if isinstance(tensor, torch.Tensor):
+                local = self.local(tensor)
+                if local.device.type != "cpu" or local.dtype != torch.float32:
+                    state[key] = self._to_host_fp32(tensor, param)
+            else:
+                state[key] = self.zeros(param)
+        if self.local(param).dtype != torch.float32:
+            master = state.get("fp32_master_param")
+            if isinstance(master, torch.Tensor):
+                local_master = self.local(master)
+                if (
+                    local_master.device.type != "cpu"
+                    or local_master.dtype != torch.float32
+                ):
+                    state["fp32_master_param"] = self._to_host_fp32(master, param)
+            else:
+                state["fp32_master_param"] = self.master_copy(param)
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Load optimizer state while keeping moment/master tensors in CPU FP32."""
+        saved_groups = state_dict["param_groups"]
+        if len(saved_groups) != len(self.param_groups) or any(
+            len(saved_group["params"]) != len(current_group["params"])
+            for saved_group, current_group in zip(
+                saved_groups, self.param_groups, strict=False
+            )
+        ):
+            raise ValueError(
+                "Cannot load StreamedAdamW state with a different parameter topology."
+            )
+
+        saved_to_current = {
+            param_id: param
+            for saved_group, current_group in zip(
+                saved_groups, self.param_groups, strict=True
+            )
+            for param_id, param in zip(
+                saved_group["params"], current_group["params"], strict=True
+            )
+        }
+        host_fp32_state: dict[torch.Tensor, dict[str, torch.Tensor]] = {}
+        state_without_host = {}
+        for param_id, saved_state in state_dict["state"].items():
+            stripped_state = dict(saved_state)
+            param = saved_to_current.get(param_id)
+            if param is not None:
+                extracted: dict[str, torch.Tensor] = {}
+                if "step" in stripped_state:
+                    extracted["step"] = self._coerce_step(stripped_state.pop("step"))
+                for key in self._HOST_FP32_STATE_KEYS:
+                    value = stripped_state.pop(key, None)
+                    if isinstance(value, torch.Tensor):
+                        extracted[key] = self._to_host_fp32(value, param, clone=True)
+                if extracted:
+                    host_fp32_state[param] = extracted
+            state_without_host[param_id] = stripped_state
+
+        state_for_super = dict(state_dict)
+        state_for_super["state"] = state_without_host
+        super().load_state_dict(state_for_super)
+        for param, saved_state in host_fp32_state.items():
+            self.state[param].update(saved_state)
+        self.restore_host_state()
+
+    def is_ready(self) -> bool:
+        """Whether every active parameter's optimizer state resides on CPU."""
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                state = self.state.get(p)
+                if not state or "step" not in state:
+                    return False
+                if (
+                    self.local(state["exp_avg"]).device.type != "cpu"
+                    or self.local(state["exp_avg_sq"]).device.type != "cpu"
+                    or not isinstance(state["step"], torch.Tensor)
+                    or state["step"].device.type != "cpu"
+                ):
+                    return False
+                master = state.get("fp32_master_param")
+                if master is not None and self.local(master).device.type != "cpu":
+                    return False
+        return True
+
+    def restore_host_state(self) -> None:
+        """Ensure every active parameter's optimizer state resides on CPU in FP32."""
+        for group in self.param_groups:
+            for p in group["params"]:
+                if not p.requires_grad and p not in self.state:
+                    continue
+                state = self.state.get(p)
+                if not state:
+                    self._init_param_state(p)
+                    continue
+                state["step"] = self._coerce_step(state.get("step"))
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if key in state and isinstance(state[key], torch.Tensor):
+                        state[key] = self._to_host_fp32(state[key], p)
+                    else:
+                        state[key] = self.zeros(p)
+                if self.local(p).dtype != torch.float32:
+                    master = state.get("fp32_master_param")
+                    if isinstance(master, torch.Tensor):
+                        state["fp32_master_param"] = self._to_host_fp32(master, p)
+                    else:
+                        state["fp32_master_param"] = self.master_copy(p)
+
+    @classmethod
+    def _to_host_fp32(
+        cls, value: torch.Tensor, param: torch.Tensor, *, clone: bool = False
+    ) -> torch.Tensor:
+        from torch.distributed.tensor import DTensor
+
+        local = cls.local(value).detach()
+        need_pin = cls._has_accelerator()
+        if local.device.type != "cpu" or local.dtype != torch.float32:
+            local = local.to(device="cpu", dtype=torch.float32)
+            if need_pin and not local.is_pinned():
+                local = local.pin_memory()
+        elif need_pin and not local.is_pinned():
+            # pin_memory() already allocates a fresh pinned host buffer, avoiding
+            # a redundant intermediate unpinned clone on large 27B checkpoints.
+            local = local.pin_memory()
+        elif clone:
+            if need_pin and local.is_pinned():
+                pinned = torch.empty(local.shape, dtype=torch.float32, pin_memory=True)
+                pinned.copy_(local)
+                local = pinned
+            else:
+                local = local.clone()
+        if isinstance(value, DTensor):
+            return DTensor(local, value._spec, requires_grad=False)
+        if isinstance(param, DTensor):
+            return DTensor(local, param._spec, requires_grad=False)
+        return local
+
+    @torch.no_grad()
+    def step(
+        self, closure: Callable[[], torch.Tensor] | None = None
+    ) -> torch.Tensor | None:
+        from torch.optim.adam import _multi_tensor_adam
+
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            self._validate_group(group)
+            params = [p for p in group["params"] if p.grad is not None]
+            if not params:
+                continue
+            for p in params:
+                self._ensure_param_host_state(p)
+            if (
+                not self._accel_available
+                or Worker.torch_device_type is None
+                or self.local(params[0]).device.type != Worker.torch_device_type
+            ):
+                self._step_cpu_fallback(group, params)
+                continue
+            self._step_accel_group(group, params, _multi_tensor_adam)
+
+        return loss
+
+    def _step_cpu_fallback(
+        self, group: dict[str, Any], params: list[torch.Tensor]
+    ) -> None:
+        from torch.optim.adam import _multi_tensor_adam
+
+        beta1, beta2 = group["betas"]
+        update_params: list[torch.Tensor] = []
+        grads: list[torch.Tensor] = []
+        masters: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for p in params:
+            local_p = self.local(p)
+            local_g = self.local(p.grad)
+            state = self.state[p]
+            master = state.get("fp32_master_param")
+            if master is not None:
+                local_master = self.local(master)
+                update_params.append(local_master)
+                masters.append((local_p, local_master))
+            else:
+                update_params.append(local_p)
+            grads.append(
+                local_g
+                if local_g.dtype == torch.float32
+                else local_g.detach().to(dtype=torch.float32)
+            )
+        _multi_tensor_adam(
+            update_params,
+            grads,
+            [self.local(self.state[p]["exp_avg"]) for p in params],
+            [self.local(self.state[p]["exp_avg_sq"]) for p in params],
+            [],
+            [self.state[p]["step"] for p in params],
+            None,
+            None,
+            amsgrad=False,
+            has_complex=False,
+            beta1=beta1,
+            beta2=beta2,
+            lr=group["lr"],
+            weight_decay=group["weight_decay"],
+            eps=group["eps"],
+            maximize=group.get("maximize", False),
+            capturable=False,
+            differentiable=False,
+            decoupled_weight_decay=True,
+        )
+        for local_p, local_master in masters:
+            local_p.copy_(local_master)
+
+    def _step_accel_group(
+        self,
+        group: dict[str, Any],
+        params: list[torch.Tensor],
+        multi_tensor_adam: Callable,
+    ) -> None:
+        platform = Worker.torch_platform
+        device = self.local(params[0]).device
+        chunks = self.chunks(params)
+        offsets = [self.offsets(chunk) for chunk in chunks]
+        compute = platform.current_stream(device)
+        capacity = max((total for _, total in offsets), default=0)
+        buffers = [
+            torch.empty(capacity, device=device, dtype=torch.float32)
+            for _ in range(min(self.SLOTS, len(chunks)))
+        ]
+        freed: list[Any] = [None] * len(buffers)
+        self.h2d.wait_stream(compute)
+
+        def load(i: int):
+            slot = i % len(buffers)
+            with platform.stream(self.h2d):
+                if freed[slot] is not None:
+                    self.h2d.wait_event(freed[slot])
+                staged = []
+                for p, (offset, n, has_master) in zip(
+                    chunks[i], offsets[i][0], strict=True
+                ):
+                    state = self.state[p]
+                    exp_avg = self.local(state["exp_avg"])
+                    exp_avg_sq = self.local(state["exp_avg_sq"])
+                    m = buffers[slot][offset : offset + n].view_as(exp_avg)
+                    v = buffers[slot][offset + n : offset + 2 * n].view_as(exp_avg_sq)
+                    m.copy_(exp_avg, non_blocking=True)
+                    v.copy_(exp_avg_sq, non_blocking=True)
+                    master = None
+                    if has_master:
+                        fp32_master = self.local(state["fp32_master_param"])
+                        master = buffers[slot][offset + 2 * n : offset + 3 * n].view_as(
+                            fp32_master
+                        )
+                        master.copy_(fp32_master, non_blocking=True)
+                    staged.append((m, v, master))
+                loaded = platform.Event()
+                loaded.record(self.h2d)
+            return staged, loaded
+
+        beta1, beta2 = group["betas"]
+        pending = [load(i) for i in range(len(buffers) - 1)]
+        for i, chunk in enumerate(chunks):
+            if i + len(buffers) - 1 < len(chunks):
+                pending.append(load(i + len(buffers) - 1))
+            staged, loaded = pending.pop(0)
+            compute.wait_event(loaded)
+            update_params = [
+                master if master is not None else self.local(p)
+                for p, (_, _, master) in zip(chunk, staged, strict=True)
+            ]
+            grads = [
+                self.local(p.grad)
+                if self.local(p.grad).dtype == torch.float32
+                else self.local(p.grad).to(dtype=torch.float32)
+                for p in chunk
+            ]
+            multi_tensor_adam(
+                update_params,
+                grads,
+                [m for m, _, _ in staged],
+                [v for _, v, _ in staged],
+                [],
+                [self.state[p]["step"] for p in chunk],
+                None,
+                None,
+                amsgrad=False,
+                has_complex=False,
+                beta1=beta1,
+                beta2=beta2,
+                lr=group["lr"],
+                weight_decay=group["weight_decay"],
+                eps=group["eps"],
+                maximize=group.get("maximize", False),
+                capturable=False,
+                differentiable=False,
+                decoupled_weight_decay=True,
+            )
+            for p, (_, _, master) in zip(chunk, staged, strict=True):
+                if master is not None:
+                    self.local(p).copy_(master)
+            updated = platform.Event()
+            updated.record(compute)
+            with platform.stream(self.d2h):
+                self.d2h.wait_event(updated)
+                for p, (m, v, master) in zip(chunk, staged, strict=True):
+                    state = self.state[p]
+                    self.local(state["exp_avg"]).copy_(m, non_blocking=True)
+                    self.local(state["exp_avg_sq"]).copy_(v, non_blocking=True)
+                    if master is not None:
+                        self.local(state["fp32_master_param"]).copy_(
+                            master, non_blocking=True
+                        )
+                written = platform.Event()
+                written.record(self.d2h)
+            freed[i % len(buffers)] = written
+
+        compute.wait_stream(self.d2h)
+        self.d2h.synchronize()
+
+    def chunks(self, params: list[torch.Tensor]) -> list[list[torch.Tensor]]:
+        chunks: list[list[torch.Tensor]] = []
+        current: list[torch.Tensor] = []
+        size = 0
+        for p in params:
+            state = self.state[p]
+            tensors_count = 3 if "fp32_master_param" in state else 2
+            param_bytes = tensors_count * self.local(state["exp_avg"]).numel() * 4
+            if current and size + param_bytes > self.CHUNK_BYTES:
+                chunks.append(current)
+                current, size = [], 0
+            current.append(p)
+            size += param_bytes
+            if size >= self.CHUNK_BYTES:
+                chunks.append(current)
+                current, size = [], 0
+        if current:
+            chunks.append(current)
+        return chunks
+
+    def offsets(
+        self, chunk: list[torch.Tensor]
+    ) -> tuple[list[tuple[int, int, bool]], int]:
+        offsets: list[tuple[int, int, bool]] = []
+        total = 0
+        for p in chunk:
+            state = self.state[p]
+            n = self.local(state["exp_avg"]).numel()
+            has_master = "fp32_master_param" in state
+            offsets.append((total, n, has_master))
+            total += (3 if has_master else 2) * n
+        return offsets, total
+
+    @classmethod
+    def zeros(cls, param: torch.Tensor) -> torch.Tensor:
+        from torch.distributed.tensor import DTensor
+
+        local = cls.local(param)
+        pin = cls._has_accelerator()
+        zeros = torch.zeros(local.shape, dtype=torch.float32, pin_memory=pin)
+        return (
+            DTensor(zeros, param._spec, requires_grad=False)
+            if isinstance(param, DTensor)
+            else zeros
+        )
+
+    @classmethod
+    def master_copy(cls, param: torch.Tensor) -> torch.Tensor:
+        from torch.distributed.tensor import DTensor
+
+        local = cls.local(param)
+        master = local.detach().to(device="cpu", dtype=torch.float32).clone()
+        if cls._has_accelerator():
+            master = master.pin_memory()
+        return (
+            DTensor(master, param._spec, requires_grad=False)
+            if isinstance(param, DTensor)
+            else master
+        )
+
+    @staticmethod
+    def local(tensor: torch.Tensor) -> torch.Tensor:
+        from torch.distributed.tensor import DTensor
+
+        return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
 def build_adamw(
     params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
     *,
     eps: float,
     weight_decay: float,
     use_fp32_master_params: bool = False,
+    streamed_adamw: bool = False,
+    streamed_adamw_chunk_bytes: int | None = None,
     fused: bool = False,
 ) -> Optimizer:
     """Build the configured AdamW implementation.
 
-    ``fused`` is ignored for ``FP32MasterAdamW``. Native AdamW first tries
-    ``fused=`` and falls back if the build or parameter set does not support it.
+    ``fused`` is ignored for ``FP32MasterAdamW`` and ``StreamedAdamW``. Native
+    AdamW first tries ``fused=`` and falls back if the build or parameter set
+    does not support it.
     """
+    if use_fp32_master_params and streamed_adamw:
+        raise ValueError(
+            "use_fp32_master_params=True cannot be combined with streamed_adamw=True."
+        )
     if use_fp32_master_params:
         return FP32MasterAdamW(params, eps=eps, weight_decay=weight_decay)
+    if streamed_adamw:
+        return StreamedAdamW(
+            params,
+            eps=eps,
+            weight_decay=weight_decay,
+            fused=False,
+            chunk_bytes=streamed_adamw_chunk_bytes,
+        )
 
     try:
         return torch.optim.AdamW(
