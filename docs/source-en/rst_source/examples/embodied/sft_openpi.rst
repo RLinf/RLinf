@@ -149,6 +149,22 @@ Reference SFT configs under ``examples/sft/config/``:
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi
 
+      To use PyTorch's efficient SDPA kernel for Gemma attention on NVIDIA GPUs,
+      append these overrides to the LIBERO launch command above:
+
+      .. code-block:: bash
+
+         actor.performance.sdpa.mode=enabled 'actor.performance.sdpa.kernels=[efficient]'
+
+      With the default ``auto`` settings, Gemma uses einsum on CUDA. Use
+      ``mode=enabled`` with ``kernels=auto`` to let PyTorch choose the backend.
+      Explicit SDPA requires ``actor.model.openpi.pytorch_numerics=false``.
+
+      On eight Pro6000 GPUs with a global batch of 128, efficient SDPA improved
+      π₀.₅ throughput by 12–13% with ``no_shard``. With ``full_shard``, the
+      first training step had a loss of 0.040215 with einsum and 0.040200 with
+      efficient SDPA. The corresponding gradient norms were 0.36011 and 0.35123.
+
    .. tab-item:: BEHAVIOR-1K (π₀.₅)
       :sync: behavior
 

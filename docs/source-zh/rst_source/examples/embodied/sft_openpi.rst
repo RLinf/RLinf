@@ -149,6 +149,16 @@ OpenPI 监督微调
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi
 
+      在 NVIDIA GPU 上训练 LIBERO 时，可在上面的启动命令末尾加上以下参数，让 Gemma 使用 PyTorch 的 efficient SDPA 内核：
+
+      .. code-block:: bash
+
+         actor.performance.sdpa.mode=enabled 'actor.performance.sdpa.kernels=[efficient]'
+
+      两项默认均为 ``auto``\ ，Gemma 在 CUDA 上使用 einsum。要让 PyTorch 自动选择 SDPA 后端，可设置 ``mode=enabled`` 并保留 ``kernels=auto``\ 。显式启用 SDPA 要求 ``actor.model.openpi.pytorch_numerics=false``\ 。
+
+      在 8 卡 Pro6000、全局 batch 128 的 π₀.₅ 测试中，``no_shard`` 下使用 efficient SDPA 后吞吐提高了 12%–13%。在 ``full_shard`` 下，einsum 和 efficient SDPA 的首步训练 loss 分别为 0.040215 和 0.040200，对应的梯度范数分别为 0.36011 和 0.35123。
+
    .. tab-item:: BEHAVIOR-1K (π₀.₅)
       :sync: behavior
 

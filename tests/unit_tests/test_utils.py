@@ -56,6 +56,102 @@ from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
+@pytest.mark.parametrize("accelerator", ["NO_ACCEL", "NV_GPU", "NPU"])
+def test_openpi_sft_performance_platform_default(monkeypatch, accelerator):
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        sdpa_attention_enabled,
+        sdpa_attention_scope,
+    )
+    from rlinf.models.embodiment.openpi.sft_performance import OpenPISftSdpa
+    from rlinf.scheduler import AcceleratorType, Worker
+
+    platform = AcceleratorType[accelerator]
+    monkeypatch.setattr(Worker, "accelerator_type", platform)
+    default = platform == AcceleratorType.NPU
+    policy = OpenPISftSdpa(None, accelerator=platform, pytorch_numerics=False)
+    with sdpa_attention_scope(not default):
+        for _ in range(2):
+            with policy.activate():
+                assert sdpa_attention_enabled() is default
+            assert sdpa_attention_enabled() is not default
+
+
+def test_openpi_sft_performance_cuda_allowlist_and_restore():
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        sdpa_attention_enabled,
+        sdpa_attention_scope,
+    )
+    from rlinf.models.embodiment.openpi.sft_performance import OpenPISftSdpa
+    from rlinf.scheduler import AcceleratorType
+
+    def allowed():
+        cuda = torch.backends.cuda
+        return (
+            cuda.flash_sdp_enabled(),
+            cuda.mem_efficient_sdp_enabled(),
+            cuda.math_sdp_enabled(),
+            cuda.cudnn_sdp_enabled(),
+        )
+
+    policy = OpenPISftSdpa(
+        OmegaConf.create({"mode": "enabled", "kernels": ["efficient"]}),
+        accelerator=AcceleratorType.NV_GPU,
+        pytorch_numerics=False,
+    )
+    logs = []
+    original = allowed()
+    with sdpa_attention_scope(False):
+        with (
+            pytest.raises(RuntimeError, match="step interrupted"),
+            policy.activate(logs.append),
+        ):
+            assert sdpa_attention_enabled()
+            assert allowed() == (False, True, False, False)
+            raise RuntimeError("step interrupted")
+        assert not sdpa_attention_enabled()
+        assert allowed() == original
+    assert "'gemma_attention': 'sdpa'" in logs[0]
+    assert "actual_sdpa_kernel=unconfirmed" in logs[0]
+
+
+@pytest.mark.parametrize(
+    "settings, numerics, accelerator, message",
+    [
+        ({"mode": "enabled"}, True, "NV_GPU", "pytorch_numerics"),
+        (
+            {"mode": "disabled", "kernels": ["math"]},
+            False,
+            "NV_GPU",
+            "requires sdpa.mode=enabled",
+        ),
+        (
+            {"mode": "enabled", "kernels": ["unknown"]},
+            False,
+            "NV_GPU",
+            "nonempty allowlist",
+        ),
+        (
+            {"mode": "enabled", "kernels": ["efficient"]},
+            False,
+            "NPU",
+            "requires NVIDIA CUDA",
+        ),
+    ],
+)
+def test_openpi_sft_performance_rejects_incompatible_config(
+    settings, numerics, accelerator, message
+):
+    from rlinf.models.embodiment.openpi.sft_performance import OpenPISftSdpa
+    from rlinf.scheduler import AcceleratorType
+
+    with pytest.raises(ValueError, match=message):
+        OpenPISftSdpa(
+            OmegaConf.create(settings),
+            accelerator=AcceleratorType[accelerator],
+            pytorch_numerics=numerics,
+        )
+
+
 @pytest.mark.parametrize("left_pad", [False, True])
 @pytest.mark.parametrize(
     "dtype", [torch.bool, torch.int64, torch.float32, torch.float64]
