@@ -2354,9 +2354,11 @@ def _make_ema_model_manager(
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None
-    strategy.get_model_state_dict.side_effect = lambda m, cpu_offload, full_state_dict: {
-        k: v.detach().cpu().clone() for k, v in m.state_dict().items()
-    }
+    strategy.get_model_state_dict.side_effect = (
+        lambda m, cpu_offload, full_state_dict: {
+            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
+        }
+    )
     strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
 
     def _fake_save_checkpoint(
