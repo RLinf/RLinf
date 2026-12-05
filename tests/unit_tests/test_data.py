@@ -6759,6 +6759,369 @@ def test_dynamic_advantage_contract_with_critic(critic, adv_type):
     assert validate_searchr1_cfg(cfg) is cfg
 
 
+def test_custom_dynamic_advantage_spec_dispatch_and_validation():
+    from rlinf.algorithms.registry import (
+        ADV_REGISTRY,
+        AdvantageSpec,
+        calculate_adv_and_returns,
+        get_advantage_spec,
+        register_advantage,
+    )
+    from rlinf.algorithms.utils import (
+        build_dynamic_advantage_kwargs,
+        extract_extra_fields,
+    )
+    from rlinf.config import adv_requires_group_baseline, validate_searchr1_cfg
+
+    captured = {}
+
+    @register_advantage(
+        "test_custom_dynamic_adv",
+        dynamic=True,
+        requires_group_baseline=True,
+    )
+    def _custom_dynamic_adv(
+        rewards,
+        loss_mask,
+        extra_fields,
+        prompt_lengths,
+        is_end,
+        gamma,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["extra_fields"] = extra_fields
+        captured["prompt_lengths"] = prompt_lengths
+        captured["is_end"] = is_end
+        captured["gamma"] = gamma
+        captured["step_weight"] = algorithm_cfg["step_advantage_w"]
+        weight = algorithm_cfg["step_advantage_w"]
+        anchor = extra_fields["anchor_state_id"].to(rewards.dtype)
+        return [
+            mask.to(rewards.dtype) * (r + weight * a)
+            for mask, r, a in zip(loss_mask, rewards, anchor)
+        ], None
+
+    try:
+        spec = get_advantage_spec("test_custom_dynamic_adv")
+        assert spec.dynamic is True
+        assert spec.requires_critic is False
+        assert spec.requires_group_baseline is True
+        assert adv_requires_group_baseline("test_custom_dynamic_adv") is True
+
+        cfg = OmegaConf.create(
+            {
+                "agentloop": {"is_dynamic_rollout_batch": True},
+                "critic": {"use_critic_model": False},
+                "algorithm": {
+                    "adv_type": "test_custom_dynamic_adv",
+                    "group_size": 2,
+                    "gamma": 0.95,
+                    "step_advantage_w": 0.5,
+                },
+            }
+        )
+        assert validate_searchr1_cfg(cfg) is cfg
+
+        cfg.critic.use_critic_model = True
+        with pytest.raises(ValueError, match="use_critic_model=True"):
+            validate_searchr1_cfg(cfg)
+
+        batch = {
+            "response_mask": [
+                torch.tensor([False, True, True]),
+                torch.tensor([False, False, True]),
+            ],
+            "rewards": torch.tensor([1.0, 2.0]),
+            "idx_to_traj": [0, 1],
+            "prompt_lengths": torch.tensor([1, 2], dtype=torch.int32),
+            "is_end": torch.tensor([False, True]),
+            "extra:anchor_state_id": torch.tensor([10, 20], dtype=torch.int64),
+            "extra:rewards": torch.tensor([99.0, 99.0]),
+        }
+        kwargs = build_dynamic_advantage_kwargs(
+            batch, cfg.algorithm, task_type="reasoning"
+        )
+        advantages, returns = calculate_adv_and_returns(**kwargs)
+        assert returns is None
+        assert set(captured["extra_fields"].keys()) == {"anchor_state_id", "rewards"}
+        torch.testing.assert_close(
+            captured["extra_fields"]["anchor_state_id"],
+            torch.tensor([10, 20], dtype=torch.int64),
+        )
+        torch.testing.assert_close(
+            captured["prompt_lengths"], torch.tensor([1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(captured["is_end"], torch.tensor([False, True]))
+        assert captured["gamma"] == 0.95
+        assert captured["step_weight"] == 0.5
+        torch.testing.assert_close(advantages[0], torch.tensor([0.0, 6.0, 6.0]))
+        torch.testing.assert_close(advantages[1], torch.tensor([0.0, 0.0, 12.0]))
+
+        with pytest.raises(TypeError, match="expects TokenRows"):
+            calculate_adv_and_returns(
+                task_type="reasoning",
+                adv_type="test_custom_dynamic_adv",
+                rewards=torch.tensor([1.0, 2.0]),
+                loss_mask=torch.ones(2, 3, dtype=torch.bool),
+                group_size=2,
+            )
+        with pytest.raises(TypeError, match="expects a dense tensor"):
+            calculate_adv_and_returns(
+                task_type="reasoning",
+                adv_type="grpo",
+                rewards=torch.tensor([1.0, 2.0]),
+                loss_mask=[torch.ones(3, dtype=torch.bool)],
+                group_size=2,
+            )
+
+        extra_rows = extract_extra_fields(
+            {"extra:token_weights": [torch.tensor([1.0, 2.0]), torch.tensor([3.0])]},
+            device=torch.device("cpu"),
+        )
+        assert [len(row) for row in extra_rows["token_weights"]] == [2, 1]
+
+        def _plain_adv(rewards, loss_mask, **kwargs):
+            return rewards, None
+
+        ADV_REGISTRY["test_direct_adv_mutation"] = _plain_adv
+        try:
+            assert get_advantage_spec("test_direct_adv_mutation") == AdvantageSpec(
+                fn=_plain_adv
+            )
+        finally:
+            ADV_REGISTRY.pop("test_direct_adv_mutation", None)
+    finally:
+        ADV_REGISTRY.pop("test_custom_dynamic_adv", None)
+
+
+def test_validate_searchr1_cfg_loads_out_of_tree_dynamic_advantage(
+    tmp_path, monkeypatch
+):
+    from rlinf.algorithms.registry import ADV_REGISTRY
+    from rlinf.config import adv_requires_group_baseline, validate_searchr1_cfg
+
+    module_name = "test_ext_dynamic_adv_mod"
+    (tmp_path / f"{module_name}.py").write_text(
+        textwrap.dedent(
+            """
+            from rlinf.algorithms.registry import register_advantage
+
+
+            def register():
+                @register_advantage(
+                    "ext_gigpo_like",
+                    dynamic=True,
+                    requires_group_baseline=True,
+                )
+                def _ext_adv(rewards, loss_mask, **kwargs):
+                    return [
+                        mask.to(rewards.dtype) * reward
+                        for mask, reward in zip(loss_mask, rewards)
+                    ], None
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("RLINF_EXT_MODULE", module_name)
+    try:
+        cfg = OmegaConf.create(
+            {
+                "agentloop": {"is_dynamic_rollout_batch": True},
+                "critic": {"use_critic_model": False},
+                "algorithm": {"adv_type": "ext_gigpo_like"},
+            }
+        )
+        assert validate_searchr1_cfg(cfg) is cfg
+        assert adv_requires_group_baseline("ext_gigpo_like") is True
+    finally:
+        ADV_REGISTRY.pop("ext_gigpo_like", None)
+        sys.modules.pop(module_name, None)
+
+
+def test_validate_searchr1_ppo_accepts_custom_critic_dynamic_advantage(monkeypatch):
+    from types import SimpleNamespace
+
+    import rlinf.config as cfg_mod
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+
+    @register_advantage(
+        "test_custom_critic_dynamic",
+        dynamic=True,
+        requires_critic=True,
+    )
+    def _custom_critic_adv(rewards, values, loss_mask, **kwargs):
+        return values, values
+
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        cfg_mod,
+        "ModelParallelComponentPlacement",
+        lambda *_args: SimpleNamespace(
+            is_collocated=True,
+            get_hardware_ranks=lambda _role: [0],
+        ),
+    )
+
+    def _make_cfg(adv_type: str, kl_beta: float = 0.0):
+        return OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "synchronous": True},
+                "reward": {"reward_type": "searchr1"},
+                "agentloop": {
+                    "is_dynamic_rollout_batch": True,
+                    "agentic_tokenizer": "default",
+                },
+                "actor": {
+                    "training_backend": "megatron",
+                    "model": {
+                        "tensor_model_parallel_size": 1,
+                        "pipeline_model_parallel_size": 1,
+                        "context_parallel_size": 1,
+                    },
+                },
+                "critic": {
+                    "use_critic_model": True,
+                    "training_backend": "megatron",
+                    "model": {
+                        "tensor_model_parallel_size": 1,
+                        "pipeline_model_parallel_size": 1,
+                        "context_parallel_size": 1,
+                    },
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "return_logprobs": True,
+                    "sglang": {"tool_call_parser": None},
+                },
+                "algorithm": {
+                    "adv_type": adv_type,
+                    "recompute_logprobs": False,
+                    "kl_beta": kl_beta,
+                    "reinpp_kl_beta": 0.0,
+                    "group_size": 1,
+                    "loss_agg_func": "token-mean",
+                    "use_valid_token_scale": True,
+                    "loss_scales": [],
+                },
+                "data": {},
+            }
+        )
+
+    try:
+        cfg_custom = _make_cfg("test_custom_critic_dynamic")
+        assert cfg_mod.validate_searchr1_cfg(cfg_custom) is cfg_custom
+
+        cfg_upper = _make_cfg("GAE_DYNAMIC")
+        assert cfg_mod.validate_searchr1_cfg(cfg_upper) is cfg_upper
+
+        with pytest.raises(ValueError, match="zero KL"):
+            cfg_mod.validate_searchr1_cfg(
+                _make_cfg("test_custom_critic_dynamic", kl_beta=0.1)
+            )
+    finally:
+        ADV_REGISTRY.pop("test_custom_critic_dynamic", None)
+
+
+def test_custom_single_turn_reasoning_advantage_and_struct_cfg_validation(monkeypatch):
+    from types import SimpleNamespace
+
+    import rlinf.config as cfg_mod
+    from rlinf.algorithms.registry import (
+        ADV_REGISTRY,
+        calculate_adv_and_returns,
+        register_advantage,
+    )
+
+    captured = {}
+
+    @register_advantage("test_custom_rloo_like", requires_group_baseline=True)
+    def _custom_rloo(
+        rewards: torch.Tensor,
+        loss_mask: torch.Tensor,
+        group_size: int,
+        algorithm_cfg: dict,
+        **kwargs,
+    ):
+        captured["rewards_shape"] = tuple(rewards.shape)
+        captured["mask_shape"] = tuple(loss_mask.shape)
+        captured["rloo_scale"] = algorithm_cfg["rloo_scale"]
+        grouped = rewards.reshape(-1, group_size)
+        baseline = (grouped.sum(dim=-1, keepdim=True) - grouped) / (group_size - 1)
+        scores = ((grouped - baseline) * algorithm_cfg["rloo_scale"]).reshape(-1)
+        advantages = scores.unsqueeze(0).expand_as(loss_mask) * loss_mask.to(
+            rewards.dtype
+        )
+        return advantages, None
+
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cfg_mod,
+        "HybridComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
+    monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
+    monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
+
+    def _make_reasoning_cfg(group_size: int):
+        return OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "reasoning",
+                    "seq_length": 64,
+                    "logger": {"log_path": "/tmp/rlinf-test", "experiment_name": "exp"},
+                },
+                "cluster": {"num_nodes": 1, "component_placement": {}},
+                "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+                "rollout": {"return_logprobs": True},
+                "actor": {"training_backend": "fsdp"},
+                "algorithm": {
+                    "adv_type": "test_custom_rloo_like",
+                    "group_size": group_size,
+                    "recompute_logprobs": False,
+                    "rloo_scale": 2.0,
+                },
+            }
+        )
+
+    try:
+        validated = cfg_mod.validate_cfg(_make_reasoning_cfg(group_size=2))
+        assert OmegaConf.is_struct(validated)
+        assert validated.algorithm.rloo_scale == 2.0
+
+        with pytest.raises(AssertionError, match="group_size > 1"):
+            cfg_mod.validate_cfg(_make_reasoning_cfg(group_size=1))
+
+        rewards = torch.tensor([1.0, 3.0, 2.0, 6.0])
+        loss_mask = torch.tensor(
+            [
+                [True, True, False],
+                [True, False, False],
+                [True, True, True],
+                [False, True, True],
+            ]
+        )
+        advantages, returns = calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="test_custom_rloo_like",
+            rewards=rewards,
+            loss_mask=loss_mask,
+            group_size=2,
+            algorithm_cfg=validated.algorithm,
+        )
+        assert returns is None
+        assert captured["rewards_shape"] == (4,)
+        assert captured["mask_shape"] == (3, 4)
+        assert captured["rloo_scale"] == 2.0
+        expected_scores = torch.tensor([-4.0, 4.0, -8.0, 8.0])
+        torch.testing.assert_close(
+            advantages, expected_scores[:, None] * loss_mask.float()
+        )
+    finally:
+        ADV_REGISTRY.pop("test_custom_rloo_like", None)
+
+
 def test_dynamic_ppo_targets_survive_group_roundtrip():
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 

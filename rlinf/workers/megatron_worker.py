@@ -1391,6 +1391,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                     # Normalization of advantages is done in run_training,
                     # so we set this argument to False here
                     normalize_advantages=False,
+                    algorithm_cfg=self.cfg.algorithm,
                 )
                 batch["advantages"] = advantages
                 if returns is not None:

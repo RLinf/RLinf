@@ -412,6 +412,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "loss_mask": batch.get("loss_mask", None),
                 "loss_mask_sum": batch.get("loss_mask_sum", None),
                 "advantage_mode": algorithm_cfg.get("advantage_mode", None),
+                "algorithm_cfg": algorithm_cfg,
             }
             if normalize_jointly:
                 kwargs["normalize_advantages"] = False

@@ -29,7 +29,7 @@ from rlinf.algorithms.registry import (
     get_loss_scales,
     policy_loss,
 )
-from rlinf.algorithms.utils import kl_penalty
+from rlinf.algorithms.utils import build_dynamic_advantage_kwargs, kl_penalty
 from rlinf.data.schema.actor_batch import (
     DynamicActorBatch,
 )
@@ -588,30 +588,16 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             return batch
         with self.worker_timer():
             if batch.get("advantages") is None:
-                device = self.torch_platform.current_device()
-                logprobs = batch.get("recomputed_logprobs")
-                if logprobs is None:
-                    logprobs = batch["rollout_logprobs"]
-                reference = batch.get("ref_logprobs")
                 advantages, _ = calculate_adv_and_returns(
-                    task_type=self.cfg.runner.task_type,
-                    adv_type=self.cfg.algorithm.adv_type,
-                    advantage_mode=self.cfg.algorithm.advantage_mode,
-                    rewards=batch["rewards"].to(device),
-                    loss_mask=[row.to(device) for row in batch["response_mask"]],
-                    num_sequence=len(batch["input_ids"]),
-                    sequence_length=self.cfg.actor.model.encoder_seq_length,
-                    group_size=self.cfg.algorithm.group_size,
-                    idx_to_traj=batch["idx_to_traj"],
-                    kl_beta=self.cfg.algorithm.get("reinpp_kl_beta", 0.0),
-                    kl_penalty_type=self.kl_penalty_type,
-                    logprob=[row.to(device) for row in logprobs],
-                    ref_logprob=[row.to(device) for row in reference]
-                    if reference is not None
-                    else None,
-                    use_reinpp_baseline=self.cfg.algorithm.get(
-                        "use_reinpp_baseline", False
-                    ),
+                    **build_dynamic_advantage_kwargs(
+                        batch,
+                        self.cfg.algorithm,
+                        task_type=self.cfg.runner.task_type,
+                        device=self.torch_platform.current_device(),
+                        kl_beta=self.cfg.algorithm.get("reinpp_kl_beta", 0.0),
+                        kl_penalty_type=self.kl_penalty_type,
+                        sequence_length=self.cfg.actor.model.encoder_seq_length,
+                    )
                 )
                 batch["advantages"] = [row.cpu() for row in advantages]
         return batch
