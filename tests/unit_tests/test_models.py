@@ -4655,487 +4655,6 @@ def _make_rlinf_checkpoint(tmp_path: Path, extra: dict | None = None) -> Path:
     return step_dir
 
 
-_ROBOTWIN_RECIPES = sorted(
-    path.stem
-    for path in (Path(__file__).resolve().parents[2] / "evaluations/robotwin").glob(
-        "robotwin_*_openwam_eval.yaml"
-    )
-)
-
-
-@pytest.mark.parametrize("name", _ROBOTWIN_RECIPES)
-def test_openwam_robotwin_eval_recipes_validate(openwam_eval_recipe, name):
-    """Every generated RoboTwin recipe switches the env to EEF control."""
-    from rlinf.config import validate_cfg
-    from toolkits.openwam.gen_robotwin_eval_recipes import STEP_LIMITS, rounded_steps
-
-    task = name[len("robotwin_") : -len("_openwam_eval")]
-    assert task in STEP_LIMITS
-    cfg = openwam_eval_recipe(name, subdir="robotwin")
-    cfg.runner.task_type = "embodied_eval"
-    cfg = validate_cfg(cfg)
-    env = cfg.env.eval
-    assert env.env_type == "robotwin"
-    assert env.task_config.task_name == task
-    assert env.openwam_action_representation == "absolute_eef20"
-    assert env.use_fixed_reset_state_ids is False
-    # OpenWAM's RoboTwin protocol evaluates on unseen instructions.
-    assert env.instruction_type == "unseen"
-    assert env.task_config.data_type.endpose is True
-    assert env.task_config.camera.collect_wrist_camera is True
-    assert list(env.task_config.embodiment) == ["aloha-agilex"]
-    assert env.center_crop is False
-    steps = rounded_steps(STEP_LIMITS[task])
-    assert env.max_episode_steps == env.task_config.step_lim == steps
-    assert steps % cfg.rollout.model.num_action_chunks == 0
-    assert cfg.rollout.model.action_dim == 20
-    assert cfg.rollout.model.openwam.inference_horizon is None
-
-
-def test_openwam_robotwin_recipe_generator_covers_all_tasks(
-    openwam_eval_recipe, tmp_path
-):
-    """The committed recipes match the generator, which renders all supported tasks."""
-    from rlinf.config import validate_cfg
-    from toolkits.openwam.gen_robotwin_eval_recipes import (
-        COMMITTED_TASKS,
-        STEP_LIMITS,
-        UNSUPPORTED_TASKS,
-        render_recipes,
-        rounded_steps,
-    )
-
-    repo = Path(__file__).resolve().parents[2]
-    assert len(STEP_LIMITS) == 50
-    assert {f"robotwin_{t}_openwam_eval" for t in COMMITTED_TASKS} == set(
-        _ROBOTWIN_RECIPES
-    )
-    committed = render_recipes(repo, COMMITTED_TASKS)
-    stale = [
-        str(path.relative_to(repo))
-        for path, text in committed.items()
-        if path.read_text() != text
-    ]
-    assert not stale, (
-        f"regenerate with toolkits/openwam/gen_robotwin_eval_recipes.py: {stale}"
-    )
-    assert rounded_steps(400) == 416 and rounded_steps(512) == 512
-    with pytest.raises(ValueError, match="Unknown RoboTwin tasks"):
-        render_recipes(repo, ["not_a_task"])
-    # The RoboTwin guides list these tasks as not supported by RLinf.
-    assert set(UNSUPPORTED_TASKS) <= set(STEP_LIMITS)
-    with pytest.raises(ValueError, match="does not support"):
-        render_recipes(repo, ["place_fan"])
-
-    # Every generated recipe composes and validates, not just the committed ones.
-    supported = sorted(set(STEP_LIMITS) - set(UNSUPPORTED_TASKS))
-    assert len(supported) == 46
-    rendered = render_recipes(repo)
-    assert len(rendered) == 1 + len(supported)
-    out_dir = tmp_path / "robotwin"
-    out_dir.mkdir()
-    for path, text in rendered.items():
-        if path.parent.name == "robotwin":
-            (out_dir / path.name).write_text(text)
-    for task in supported:
-        cfg = openwam_eval_recipe(f"robotwin_{task}_openwam_eval", subdir=str(out_dir))
-        cfg.runner.task_type = "embodied_eval"
-        cfg = validate_cfg(cfg)
-        assert cfg.env.eval.task_config.task_name == task
-        assert cfg.env.eval.max_episode_steps == rounded_steps(STEP_LIMITS[task])
-        assert cfg.env.eval.use_fixed_reset_state_ids is False
-
-
-def test_openwam_eef20_to_robotwin_ee16_layout():
-    from rlinf.envs.action_utils import _openwam_eef20_to_robotwin_ee16
-    from rlinf.utils.rot6d import quat_xyzw_to_rot6d
-
-    left_q = np.array([0.0, 0.0, np.sin(0.3), np.cos(0.3)], dtype=np.float32)
-    right_q = np.array([np.sin(0.2), 0.0, 0.0, np.cos(0.2)], dtype=np.float32)
-    action = np.concatenate(
-        [
-            [0.1, 0.2, 0.3],
-            quat_xyzw_to_rot6d(left_q),
-            [0.9],
-            [-0.1, -0.2, -0.3],
-            quat_xyzw_to_rot6d(right_q),
-            [0.1],
-        ]
-    ).astype(np.float32)
-    chunk = np.stack([action, action])[None]  # [1 env, 2 steps, 20]
-
-    ee = _openwam_eef20_to_robotwin_ee16(chunk)
-    assert ee.shape == (1, 2, 16)
-    step = ee[0, 0]
-    np.testing.assert_allclose(step[0:3], [0.1, 0.2, 0.3], atol=1e-6)
-    np.testing.assert_allclose(step[8:11], [-0.1, -0.2, -0.3], atol=1e-6)
-    assert step[7] == pytest.approx(0.9) and step[15] == pytest.approx(0.1)
-    for got, want in ((step[3:7], left_q), (step[11:15], right_q)):
-        sign = np.sign(np.dot(got, want)) or 1.0
-        np.testing.assert_allclose(sign * got, want, atol=1e-5)
-
-    with pytest.raises(ValueError, match="20-D EEF actions"):
-        _openwam_eef20_to_robotwin_ee16(np.zeros((1, 2, 14)))
-    bad = chunk.copy()
-    bad[0, 0, 0] = np.nan
-    with pytest.raises(ValueError, match="non-finite"):
-        _openwam_eef20_to_robotwin_ee16(bad)
-
-
-def test_prepare_actions_robotwin_requires_openwam_representation():
-    from rlinf.envs.action_utils import prepare_actions
-
-    joint = np.zeros((1, 3, 14), dtype=np.float32)
-    # Joint-space policies pass through untouched, with or without the flag.
-    out = prepare_actions(joint, "robotwin", "openpi", 3, 14, env_cfg={})
-    assert out is joint
-
-    eef = np.zeros((1, 3, 20), dtype=np.float32)
-    eef[..., 3] = eef[..., 7] = eef[..., 13] = eef[..., 17] = 1.0  # identity rot6d
-    with pytest.raises(ValueError, match="openwam_action_representation"):
-        prepare_actions(eef, "robotwin", "openwam", 32, 20, env_cfg={})
-    out = prepare_actions(
-        eef,
-        "robotwin",
-        "openwam",
-        32,
-        20,
-        env_cfg={"openwam_action_representation": "absolute_eef20"},
-    )
-    assert out.shape == (1, 3, 16)
-    np.testing.assert_allclose(out[0, 0, 3:7], [0.0, 0.0, 0.0, 1.0], atol=1e-6)
-
-
-def test_robotwin_env_eef_proprio_and_action_type_binding():
-    from rlinf.envs.sim.robotwin.robotwin_env import (
-        bind_robotwin_action_type,
-        execute_robotwin_ee_chunk,
-        robotwin_task_eef20_proprio,
-    )
-
-    class _Robot:
-        def get_left_gripper_val(self):
-            return 0.25
-
-        def get_right_gripper_val(self):
-            return np.array([0.75])
-
-        def left_plan_path(self, target_pose):
-            return {"status": "Success"}
-
-        def right_plan_path(self, target_pose):
-            return {"status": "Success"}
-
-    class _Task:
-        def __init__(self, succeed_at=None, step_lim=8):
-            self.robot = _Robot()
-            self.calls = []
-            self.take_action_cnt = 0
-            self.step_lim = step_lim
-            self.eval_success = False
-            self._succeed_at = succeed_at
-
-        def get_arm_pose(self, arm):
-            pose = [0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0]
-            return pose if arm == "left" else [-p for p in pose[:3]] + pose[3:]
-
-        def gen_sparse_reward_data(self, chunk_actions, action_type="qpos"):
-            self.calls.append(("chunk", chunk_actions.shape, action_type))
-            return None
-
-        def take_action(self, action, action_type="qpos"):
-            self.calls.append(("step", tuple(action.shape), action_type))
-            self.take_action_cnt += 1
-            if (
-                self._succeed_at is not None
-                and self.take_action_cnt >= self._succeed_at
-            ):
-                self.eval_success = True
-
-    task = _Task()
-    proprio = robotwin_task_eef20_proprio(task)
-    assert proprio.shape == (20,) and proprio.dtype == np.float32
-    np.testing.assert_allclose(proprio[0:3], [0.1, 0.2, 0.3])
-    np.testing.assert_allclose(proprio[3:9], [1, 0, 0, 0, 1, 0])  # identity rot6d
-    assert proprio[9] == pytest.approx(0.25) and proprio[19] == pytest.approx(0.75)
-    np.testing.assert_allclose(proprio[10:13], [-0.1, -0.2, -0.3])
-
-    venv = SimpleNamespace(
-        envs=[SimpleNamespace(task=task), SimpleNamespace(task=_Task())]
-    )
-    assert bind_robotwin_action_type(venv, "ee") == 2
-    assert bind_robotwin_action_type(venv, "ee") == 0  # idempotent
-    # VectorEnv.step calls gen_sparse_reward_data(chunk): the ee binding replays
-    # the chunk through take_action(..., action_type="ee") one target at a time.
-    reward, term, trunc, infos = venv.envs[0].task.gen_sparse_reward_data(
-        np.zeros((4, 16))
-    )
-    assert task.calls == [("step", (16,), "ee")] * 4
-    assert (reward.item(), term.item(), trunc.item(), infos["success"]) == (
-        0,
-        0,
-        0,
-        False,
-    )
-    # Reaching step_lim truncates; further chunks are not executed.
-    reward, term, trunc, infos = task.gen_sparse_reward_data(np.zeros((6, 16)))
-    assert task.take_action_cnt == 8 and trunc.item() == 1 and term.item() == 0
-    assert len(task.calls) == 8
-    assert task.gen_sparse_reward_data(np.zeros((2, 16)))[2].item() == 1
-    assert len(task.calls) == 8
-    # Success mid-chunk stops the chunk and pays the sparse reward.
-    winner = _Task(succeed_at=3, step_lim=100)
-    reward, term, trunc, infos = execute_robotwin_ee_chunk(winner, np.zeros((10, 16)))
-    assert winner.take_action_cnt == 3
-    assert (reward.item(), term.item(), trunc.item(), infos["success"]) == (
-        1,
-        1,
-        0,
-        True,
-    )
-    with pytest.raises(ValueError, match="16-D actions"):
-        execute_robotwin_ee_chunk(_Task(), np.zeros((2, 14)))
-    # Switching back restores the original joint-space entry point.
-    assert bind_robotwin_action_type(venv, "qpos") == 2
-    venv.envs[0].task.gen_sparse_reward_data(np.zeros((4, 14)))
-    assert task.calls[-1] == ("chunk", (4, 14), "qpos")
-    with pytest.raises(ValueError, match="Unsupported RoboTwin action_type"):
-        bind_robotwin_action_type(venv, "eef")
-
-
-def test_robotwin_ee_chunk_treats_planner_errors_as_failed_plans():
-    """An mplib timing error takes RoboTwin's failed-plan branch; others surface."""
-    from rlinf.envs.sim.robotwin.robotwin_env import execute_robotwin_ee_chunk
-
-    class _Robot:
-        def __init__(self):
-            self.left_calls = 0
-
-        def left_plan_path(self, target_pose):
-            self.left_calls += 1
-            if self.left_calls == 1:
-                raise RuntimeError("Fail to parameterize path")
-            return {"status": "Success"}
-
-        def right_plan_path(self, target_pose):
-            return {"status": "Success"}
-
-    class _Task:
-        # Like take_action(action_type="ee"): count the step, then plan each arm.
-        def __init__(self):
-            self.robot = _Robot()
-            self.take_action_cnt = 0
-            self.step_lim = 100
-            self.eval_success = False
-            self.statuses = []
-
-        def take_action(self, action, action_type="qpos"):
-            self.take_action_cnt += 1
-            left = self.robot.left_plan_path(action[:7])
-            right = self.robot.right_plan_path(action[8:15])
-            self.statuses.append((left["status"], right["status"]))
-
-    task = _Task()
-    _, _, _, infos = execute_robotwin_ee_chunk(task, np.zeros((3, 16)))
-    assert task.statuses == [("Fail", "Success")] + [("Success", "Success")] * 2
-    assert task.take_action_cnt == 3 and infos["success"] is False
-    # A reset after close_env brings a new robot, which is guarded as well.
-    task.robot, task.statuses = _Robot(), []
-    execute_robotwin_ee_chunk(task, np.zeros((1, 16)))
-    assert task.statuses == [("Fail", "Success")]
-
-    class _BrokenTask(_Task):
-        def take_action(self, action, action_type="qpos"):
-            raise AttributeError("'open_laptop' object has no attribute 'arm_tag'")
-
-    with pytest.raises(AttributeError, match="arm_tag"):
-        execute_robotwin_ee_chunk(_BrokenTask(), np.zeros((1, 16)))
-
-
-@pytest.mark.parametrize("representation", [None, "absolute_eef20"])
-@pytest.mark.parametrize("skip_renders", [None, True, False])
-def test_robotwin_chunk_observations_preserve_controller(
-    monkeypatch, representation, skip_renders
-):
-    """Joint collection keeps per-step images; OpenWAM keeps EE chunk execution."""
-    from rlinf.envs.sim.robotwin.robotwin_env import RoboTwinEnv
-
-    class Task:
-        def __init__(self):
-            self.take_action_cnt = 0
-            self.step_lim = 10
-            self.eval_success = False
-            self.robot = SimpleNamespace(
-                get_left_gripper_val=lambda: 0.25,
-                get_right_gripper_val=lambda: 0.75,
-                left_plan_path=lambda target_pose: {"status": "Success"},
-                right_plan_path=lambda target_pose: {"status": "Success"},
-            )
-
-        def get_arm_pose(self, arm):
-            return [self.take_action_cnt, 0, 0, 0, 0, 0, 1]
-
-        def take_action(self, action, action_type):
-            assert action_type == "ee" and action.shape == (16,)
-            self.take_action_cnt += 1
-
-        def gen_sparse_reward_data(self, actions):
-            assert actions.shape[-1] == 14
-            self.take_action_cnt += len(actions)
-            return np.zeros(1), np.zeros(1), np.zeros(1), {"success": False}
-
-    class Camera:
-        def __init__(self, **kwargs):
-            pass
-
-        def load_camera(self, scene):
-            pass
-
-    class VectorEnv:
-        def __init__(self, **kwargs):
-            self.envs = [SimpleNamespace(task=Task())]
-
-        def observation(self, step):
-            return {
-                "full_image": np.full((2, 2, 3), step, dtype=np.uint8),
-                "state": np.full(14, step, dtype=np.float32),
-                "instruction": "move the object",
-            }
-
-        def step(self, actions):
-            task = self.envs[0].task
-            reward, term, trunc, info = task.gen_sparse_reward_data(actions[0])
-            return (
-                [self.observation(task.take_action_cnt)],
-                [reward],
-                [term],
-                [trunc],
-                [info],
-            )
-
-        def step_with_full_obs(self, actions):
-            # The SDK's collect_obs path accepts joint targets only.
-            assert actions.shape[-1] == 14
-            obs = [[self.observation(i + 1)] for i in range(actions.shape[1])]
-            return (
-                obs,
-                [np.zeros(1)],
-                [np.zeros(1)],
-                [np.zeros(1)],
-                [{"success": False, "executed_action_count": 2}],
-            )
-
-    for name in (
-        "envs",
-        "envs.camera",
-        "robotwin",
-        "robotwin.envs",
-        "robotwin.envs.vector_env",
-    ):
-        monkeypatch.setitem(sys.modules, name, ModuleType(name))
-    sys.modules["envs.camera"].Camera = Camera
-    sys.modules["robotwin.envs.vector_env"].VectorEnv = VectorEnv
-    monkeypatch.setenv("ASSETS_PATH", "")
-    repo = Path(__file__).resolve().parents[2]
-    cfg = OmegaConf.load(
-        repo / "examples/embodiment/config/env/robotwin_openwam_aloha.yaml"
-    )
-    cfg.video_cfg = {}
-    cfg.openwam_action_representation = representation
-    if skip_renders is not None:
-        cfg.skip_intermediate_renders = skip_renders
-    env = RoboTwinEnv(cfg, 1, 0, 1, None)
-    action_dim = 16 if representation else 14
-    obs, rewards, terminated, truncated, infos = env.chunk_step(
-        np.zeros((1, 3, action_dim), dtype=np.float32)
-    )
-
-    full_obs = representation is None and skip_renders is False
-    assert len(obs) == len(infos) == (3 if full_obs else 1)
-    assert [int(o["main_images"][0, 0, 0, 0]) for o in obs] == (
-        [1, 2, 3] if full_obs else [3]
-    )
-    assert rewards.shape == terminated.shape == truncated.shape == (1, 3)
-    assert not terminated.any() and not truncated.any()
-    if representation:
-        assert obs[-1]["native_proprio"].shape == (1, 20)
-        assert obs[-1]["native_proprio"][0, 0] == 3
-    else:
-        assert "native_proprio" not in obs[-1]
-    if full_obs:
-        assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False]]
-
-
-def test_env_output_keeps_native_proprio():
-    """EnvOutput's observation schema carries the checkpoint-native proprio."""
-    from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
-
-    obs = {
-        "main_images": torch.zeros(2, 4, 4, 3, dtype=torch.uint8),
-        "wrist_images": None,
-        "states": torch.zeros(2, 14),
-        "native_proprio": torch.arange(40, dtype=torch.float32).view(2, 20),
-        "task_descriptions": ["a", "b"],
-    }
-    transition = EnvTransition(dones=torch.zeros(2, 1, dtype=torch.bool))
-    packed = EnvOutput(obs=obs, transition=transition).to_dict()
-    assert torch.equal(packed["obs"]["native_proprio"], obs["native_proprio"])
-    assert packed["obs"]["extra_view_images"] is None
-    without = EnvOutput(
-        obs={k: v for k, v in obs.items() if k != "native_proprio"},
-        transition=transition,
-    ).to_dict()
-    assert without["obs"]["native_proprio"] is None
-
-
-def test_step_robotwin_venv_uses_caller_timeout():
-    import time
-    from concurrent.futures import ThreadPoolExecutor
-
-    from rlinf.envs.sim.robotwin.robotwin_env import step_robotwin_venv
-
-    class _Sub:
-        def __init__(self, delay, fail=False):
-            self.delay, self.fail = delay, fail
-
-        def step(self, action):
-            time.sleep(self.delay)
-            if self.fail:
-                raise ValueError("boom")
-            return {
-                "obs": {"a": float(action[0])},
-                "reward": 0.0,
-                "terminated": 0,
-                "truncated": 0,
-                "info": {},
-            }
-
-    def transform(results):
-        return tuple(
-            [r[k] for r in results]
-            for k in ("obs", "reward", "terminated", "truncated", "info")
-        )
-
-    venv = SimpleNamespace(
-        envs=[_Sub(0.2), _Sub(0.0)],
-        env_thread_pool=ThreadPoolExecutor(2),
-        transform=transform,
-    )
-    obs, *_ = step_robotwin_venv(venv, np.array([[1.0], [2.0]]), timeout_s=None)
-    assert [o["a"] for o in obs] == [1.0, 2.0]
-    with pytest.raises(RuntimeError, match="SubEnv 0 step error: TimeoutError"):
-        step_robotwin_venv(venv, np.array([[1.0], [2.0]]), timeout_s=0.01)
-    venv.envs[1] = _Sub(0.0, fail=True)
-    with pytest.raises(RuntimeError, match="SubEnv 1 step error: ValueError: boom"):
-        step_robotwin_venv(venv, np.array([[1.0], [2.0]]), timeout_s=5)
-    # Without the thread-pool attributes the call defers to venv.step.
-    plain = SimpleNamespace(step=lambda actions: ("stepped", actions.shape))
-    assert step_robotwin_venv(plain, np.zeros((2, 16)), timeout_s=None) == (
-        "stepped",
-        (2, 16),
-    )
-
-
 def test_openwam_prompt_template_follows_dataset_type():
     from rlinf.models.embodiment.openwam.processing import (
         ROBOTWIN_PROMPT_PREFIX,
@@ -5203,7 +4722,6 @@ def test_openwam_sft_recipe_builds_on_cpu_and_rejects_rl(monkeypatch):
         cfg = hydra.compose(config_name="libero_sft_openwam")
     assert cfg.actor.model.load_to_device is False
     assert cfg.cluster.component_placement.actor == "0-7"
-    assert cfg.runner.strict_resume is True
     assert cfg.actor.global_batch_size == 8
     assert cfg.actor.fsdp_config.gradient_checkpointing is True
     # fp32 master weights: bf16 ones round away nearly every update at lr=1e-6.
@@ -5508,6 +5026,70 @@ def test_openwam_export_links_assets_and_infers_step(tmp_path):
     assert written.name == "checkpoint_step_3.safetensors"
 
 
+@pytest.mark.parametrize("bad_rotation", [[0, 0, 0, 0, 0, 0], [1, 0, 0, 2, 0, 0]])
+def test_openwam_libero_degenerate_rotation_keeps_orientation(bad_rotation):
+    actions = np.zeros((1, 2, 10), dtype=np.float32)
+    actions[..., :3] = [0.1, -0.2, 0.3]
+    actions[..., 9] = 0.75
+    actions[0, 0, 3:9] = [1, 0, 0, 0, 1, 0]
+    actions[0, 1, 3:9] = bad_rotation
+    result = prepare_actions(actions, "libero", "openwam", 2, 10)
+    expected = np.broadcast_to([0.1, -0.2, 0.3, 0, 0, 0, -0.75], (1, 2, 7))
+    np.testing.assert_allclose(result, expected, atol=1e-6)
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        [
+            "rollout.model.num_action_chunks=0",
+            "rollout.model.openwam.inference_horizon=0",
+        ],
+        [
+            "rollout.model.num_action_chunks=0",
+            "rollout.model.num_frames=1",
+            "rollout.model.openwam.inference_horizon=null",
+        ],
+        [
+            "rollout.model.num_action_chunks=-1",
+            "rollout.model.openwam.inference_horizon=-1",
+        ],
+    ],
+)
+def test_openwam_eval_rejects_nonpositive_chunks(openwam_eval_recipe, overrides):
+    from rlinf.config import validate_openwam_eval_cfg
+
+    cfg = openwam_eval_recipe("libero_spatial_openwam_eval", overrides)
+    with pytest.raises(ValueError, match="positive"):
+        validate_openwam_eval_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_field,bad_value,message",
+    [
+        (
+            "max_steps_per_rollout_epoch",
+            605,
+            "env.eval.envs.second.max_steps_per_rollout_epoch",
+        ),
+        ("env_type", "robotwin", "env.eval.envs.second.env_type"),
+    ],
+)
+def test_openwam_eval_validates_each_environment(
+    openwam_eval_recipe, bad_field, bad_value, message
+):
+    from rlinf.config import validate_openwam_eval_cfg
+
+    cfg = openwam_eval_recipe("libero_spatial_openwam_eval")
+    env_cfg = OmegaConf.to_container(cfg.env.eval, resolve=True)
+    cfg.env.eval = {"envs": {"first": env_cfg, "second": env_cfg}}
+    validate_openwam_eval_cfg(cfg)
+    cfg.env.eval.envs.second[bad_field] = bad_value
+    with pytest.raises(ValueError, match=message):
+        validate_openwam_eval_cfg(cfg)
+
+
 def test_openwam_eval_validation_rejects_inconsistent_recipes(openwam_eval_recipe):
     """Chunking, step budget and action bridge are checked before the model loads."""
     from rlinf.config import validate_cfg
@@ -5527,21 +5109,6 @@ def test_openwam_eval_validation_rejects_inconsistent_recipes(openwam_eval_recip
         )
     with pytest.raises(ValueError, match="multiple of"):
         validate("env.eval.max_steps_per_rollout_epoch=605")
-
-
-@pytest.mark.parametrize("representation", [None, "joint", "native_delta_eef10"])
-def test_openwam_robotwin_eval_rejects_invalid_action_representation(
-    openwam_eval_recipe, representation
-):
-    from rlinf.config import validate_cfg
-
-    cfg = openwam_eval_recipe("robotwin_click_bell_openwam_eval", subdir="robotwin")
-    if representation is None:
-        del cfg.env.eval.openwam_action_representation
-    else:
-        cfg.env.eval.openwam_action_representation = representation
-    with pytest.raises(ValueError, match="openwam_action_representation"):
-        validate_cfg(cfg)
 
 
 @pytest.mark.parametrize(

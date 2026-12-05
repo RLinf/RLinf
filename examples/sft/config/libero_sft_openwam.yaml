@@ -30,8 +30,6 @@ runner:
   save_interval: 1000
   log_interval: 10
   resume_dir: null
-  # OpenWAM checkpoints must include data.pt and rng.pt for exact resume.
-  strict_resume: true
 
 data:
   # https://huggingface.co/datasets/OpenWAM/LIBERO
@@ -46,6 +44,9 @@ actor:
   # samples, accumulated across actor ranks.
   global_batch_size: 8
   seed: 42
+
+  model:
+    runtime_dtype: ${oc.select:actor.fsdp_config.mixed_precision.param_dtype,null}
 
   optim:
     lr: 1.0e-6

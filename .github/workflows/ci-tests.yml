@@ -255,6 +255,7 @@ jobs:
               # The OpenWAM adapter, SFT worker and toolkits have unit tests.
               - 'rlinf/models/embodiment/openwam/**'
               - 'rlinf/workers/sft/**'
+              - 'examples/sft/train_vla_sft.py'
               - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'

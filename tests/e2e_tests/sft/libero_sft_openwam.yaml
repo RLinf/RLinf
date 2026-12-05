@@ -45,6 +45,7 @@ actor:
   seed: 42
 
   model:
+    runtime_dtype: ${oc.select:actor.fsdp_config.mixed_precision.param_dtype,null}
     model_path: /workspace/dataset/OpenWAM/OpenWAM-Alpha-Sim-LIBERO
     # bf16 master weights keep the two-rank smoke within memory; the
     # libero_sft_openwam recipe trains with fp32 master weights.

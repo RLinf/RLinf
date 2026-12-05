@@ -3570,7 +3570,7 @@ install_openwam_model() {
     install_common_embodied_deps
 
     case "$ENV_NAME" in
-        maniskill_libero|libero|robotwin)
+        maniskill_libero|libero)
             install_${ENV_NAME}_env
             ;;
         "")

@@ -217,8 +217,6 @@ SUPPORTED_TASK_TYPE = [
 ]
 SUPPORTED_TRAINING_BACKENDS = ["megatron", "fsdp"]
 
-OPENWAM_ROBOTWIN_ACTION_REPRESENTATIONS = ("absolute_eef20",)
-
 __all__ = ["build_config"]
 
 
@@ -1305,14 +1303,7 @@ def validate_weight_sync_overlap_cfg(cfg):
 
 
 def validate_openwam_eval_cfg(cfg: DictConfig) -> None:
-    """Reject OpenWAM eval recipes whose chunking or action bridge is inconsistent.
-
-    The policy returns one chunk of ``rollout.model.openwam.inference_horizon``
-    actions (``num_frames - 1`` when the horizon is null) and the environment
-    executes the whole chunk, so ``rollout.model.num_action_chunks`` must equal
-    that length and the episode budget must be a multiple of it. The RoboTwin
-    action bridge also requires ``env.eval.openwam_action_representation``.
-    """
+    """Validate chunk lengths and every LIBERO evaluation configuration."""
     model_cfg = cfg.rollout.model
     horizon = OmegaConf.select(model_cfg, "openwam.inference_horizon", default=None)
     chunk = (
@@ -1321,6 +1312,11 @@ def validate_openwam_eval_cfg(cfg: DictConfig) -> None:
         else int(OmegaConf.select(model_cfg, "num_frames", default=49)) - 1
     )
     num_action_chunks = int(model_cfg.num_action_chunks)
+    if chunk <= 0 or num_action_chunks <= 0:
+        raise ValueError(
+            "OpenWAM requires a positive generated chunk length and "
+            f"num_action_chunks; got chunk={chunk}, num_action_chunks={num_action_chunks}."
+        )
     if num_action_chunks != chunk:
         raise ValueError(
             "OpenWAM executes one generated chunk per step: set "
@@ -1328,23 +1324,18 @@ def validate_openwam_eval_cfg(cfg: DictConfig) -> None:
             "rollout.model.openwam.inference_horizon (or num_frames - 1 when the "
             f"horizon is null); got num_action_chunks={num_action_chunks}."
         )
-    env_cfg = cfg.env.eval
-    max_steps = OmegaConf.select(env_cfg, "max_steps_per_rollout_epoch", default=None)
-    if max_steps is not None and int(max_steps) % num_action_chunks != 0:
-        raise ValueError(
-            "env.eval.max_steps_per_rollout_epoch must be a multiple of "
-            f"rollout.model.num_action_chunks ({num_action_chunks}); got {max_steps}. "
-            "The env worker would otherwise drop the remainder silently."
-        )
-    env_type = str(OmegaConf.select(env_cfg, "env_type", default=""))
-    if env_type == "robotwin":
-        representation = OmegaConf.select(
-            env_cfg, "openwam_action_representation", default=None
-        )
-        if representation not in OPENWAM_ROBOTWIN_ACTION_REPRESENTATIONS:
+    for path, env_cfg in EnvLayout.env_cfgs(
+        cfg.env.get("eval", None), "env.eval"
+    ).items():
+        if env_cfg.env_type != "libero":
             raise ValueError(
-                "OpenWAM on robotwin requires env.eval.openwam_action_representation "
-                f"to be one of {OPENWAM_ROBOTWIN_ACTION_REPRESENTATIONS}; got {representation!r}."
+                f"OpenWAM evaluation supports LIBERO; got {path}.env_type={env_cfg.env_type!r}."
+            )
+        max_steps = env_cfg.get("max_steps_per_rollout_epoch", None)
+        if max_steps is not None and int(max_steps) % num_action_chunks != 0:
+            raise ValueError(
+                f"{path}.max_steps_per_rollout_epoch must be a multiple of "
+                f"rollout.model.num_action_chunks ({num_action_chunks}); got {max_steps}."
             )
 
 

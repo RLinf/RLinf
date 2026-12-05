@@ -1231,15 +1231,34 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
 # --- OpenWAM SFT worker ----------------------------------------------------
 
 
-def test_openwam_sft_eval_reports_mean_native_loss(monkeypatch):
-    """Validation averages OpenWAM's SFT losses; other models keep raising."""
-    pytest.importorskip("torchdata")
+@pytest.mark.parametrize("world_size", [1, 3])
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_openwam_sft_eval_preserves_rng_and_reports_steps(
+    monkeypatch, world_size, fail_forward
+):
+    """Validation preserves the next training draws, including on a failed forward."""
     import contextlib
+    import random
 
-    from rlinf.workers.sft import fsdp_vla_sft_worker as worker_module
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    import numpy as np
 
-    class _Model(torch.nn.Module):
+    from rlinf.data.datasets.openwam.dataloader import ValidationSample
+    from rlinf.utils.utils import get_rng_state, set_rng_state
+    from rlinf.workers.sft.fsdp_openwam_sft_worker import FSDPOpenWAMSftWorker
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: "cpu", is_available=lambda: False),
+    )
+    # Simulate identical rank contributions at the collective boundary.
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda tensor, **kwargs: tensor.mul_(world_size),
+    )
+
+    class Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.calls = 0
@@ -1247,208 +1266,129 @@ def test_openwam_sft_eval_reports_mean_native_loss(monkeypatch):
         def forward(self, forward_type, data):
             assert forward_type == ForwardType.SFT
             self.calls += 1
-            value = float(sum(sample["v"] for sample in data))
-            return {
-                "loss": torch.tensor(value),
-                "loss_video": torch.tensor(value / 2),
-                "loss_action": torch.tensor([1.0, 2.0]),  # non-scalar: dropped
+            torch.rand(3)
+            np.random.rand(3)
+            random.random()
+            if fail_forward:
+                raise RuntimeError("validation forward failed")
+            loss = torch.tensor(float(data[0]["v"]))
+            return {"loss": loss, "loss_video": loss / 2, "loss_action": torch.ones(2)}
+
+    worker = object.__new__(FSDPOpenWAMSftWorker)
+    worker.cfg = OmegaConf.create({"actor": {"eval_max_batches": 2}})
+    worker.eval_data_loader = [
+        [ValidationSample({"v": 1.0}), ValidationSample({"v": 99.0}, is_padding=True)],
+        [ValidationSample({"v": 3.0})],
+        [ValidationSample({"v": 5.0})],
+    ]
+    worker.model = Model()
+    worker.amp_context = contextlib.nullcontext()
+    worker._world_size = world_size
+    worker._timer_metrics = {}
+    state = get_rng_state()
+    expected = (torch.rand(3), np.random.rand(3), random.random())
+    set_rng_state(state)
+    try:
+        if fail_forward:
+            with pytest.raises(RuntimeError, match="validation forward failed"):
+                worker.run_eval()
+        else:
+            assert worker.run_eval() == {
+                "loss": 2.0,
+                "loss_video": 1.0,
+                "loss_action": 0.0,
+                "num_batches": 2.0,
             }
-
-    stub = SimpleNamespace(
-        cfg=OmegaConf.create(
-            {"actor": {"model": {"model_type": "openwam"}, "eval_max_batches": 2}}
-        ),
-        eval_data_loader=[[{"v": 1.0}], [{"v": 3.0}], [{"v": 5.0}]],
-        model=_Model(),
-        amp_context=contextlib.nullcontext(),
-        worker_timer=contextlib.nullcontext,
-    )
-    stub._is_openwam = lambda: FSDPVlaSftWorker._is_openwam(stub)
-    stub.get_eval_model_output = lambda batch: FSDPVlaSftWorker.get_eval_model_output(
-        stub, batch
-    )
-    monkeypatch.setattr(
-        worker_module, "all_reduce_dict", lambda metrics, op=None: metrics
-    )
-
-    metrics = FSDPVlaSftWorker.run_eval(stub)
-    assert metrics == {
-        "loss": 2.0,
-        "loss_action": 0.0,
-        "loss_video": 1.0,
-        "num_batches": 2.0,
-    }
-    assert stub.model.calls == 2 and stub.model.training
-
-    stub.cfg.actor.model.model_type = "openpi"
-    with pytest.raises(NotImplementedError, match="eval is not supported"):
-        FSDPVlaSftWorker.get_eval_model_output(stub, [{"v": 1.0}])
+            assert worker.model.calls == 3
+        assert worker.model.training
+        assert torch.equal(torch.rand(3), expected[0])
+        np.testing.assert_array_equal(np.random.rand(3), expected[1])
+        assert random.random() == expected[2]
+    finally:
+        set_rng_state(state)
 
 
-def test_openwam_sft_eval_forwards_padding_but_excludes_it_from_metrics(monkeypatch):
-    """Padded validation samples keep FSDP calls aligned without biasing loss."""
-    pytest.importorskip("torchdata")
-    import contextlib
-
-    from rlinf.data.datasets.openwam.dataloader import ValidationSample
-    from rlinf.workers.sft import fsdp_vla_sft_worker as worker_module
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
-
-    class _Model(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.calls = 0
-
-        def forward(self, forward_type, data):
-            self.calls += 1
-            return {"loss": torch.tensor(float(data[0]["v"]))}
-
-    stub = SimpleNamespace(
-        cfg=OmegaConf.create(
-            {"actor": {"model": {"model_type": "openwam"}, "eval_max_batches": 1}}
-        ),
-        eval_data_loader=[
-            [
-                ValidationSample({"v": 2.0}),
-                ValidationSample({"v": 99.0}, is_padding=True),
-            ]
-        ],
-        model=_Model(),
-        amp_context=contextlib.nullcontext(),
-        worker_timer=contextlib.nullcontext,
-    )
-    stub._is_openwam = lambda: FSDPVlaSftWorker._is_openwam(stub)
-    stub.get_eval_model_output = lambda batch: FSDPVlaSftWorker.get_eval_model_output(
-        stub, batch
-    )
-    monkeypatch.setattr(
-        worker_module, "all_reduce_dict", lambda metrics, op=None: metrics
-    )
-
-    metrics = FSDPVlaSftWorker.run_eval(stub)
-
-    assert metrics["loss"] == 2.0
-    assert metrics["num_batches"] == 1.0
-    assert stub.model.calls == 2
-
-
-def test_openwam_sft_load_checkpoint_restores_or_tolerates_missing_data_state(
-    tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize("openwam", [False, True])
+def test_vla_sft_resume_requires_data_and_openwam_requires_rng(
+    tmp_path, monkeypatch, openwam
 ):
-    """Resume restores the loader and epoch; old checkpoints without data.pt warn."""
-    pytest.importorskip("torchdata")
+    """Shared VLA workers fail on missing data; OpenWAM also requires RNG state."""
     from rlinf.data.datasets.openwam.dataloader import build_openwam_sft_dataloader
-    from rlinf.workers.sft import fsdp_vla_sft_worker as worker_module
+    from rlinf.utils.utils import get_rng_state
+    from rlinf.workers.sft.fsdp_openwam_sft_worker import FSDPOpenWAMSftWorker
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
 
-    monkeypatch.setattr(
-        worker_module.FSDPSftWorker, "load_checkpoint", lambda self, path: None
-    )
     monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
     cfg, _ = openwam_fake_dataset_cfg(tmp_path, monkeypatch, {"/a": 10})
+    worker_cls = FSDPOpenWAMSftWorker if openwam else FSDPVlaSftWorker
+    worker = object.__new__(worker_cls)
+    worker.data_loader, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/a")
+    worker._rank, worker._world_size, worker._data_epoch = 0, 1, 0
+    ckpt = tmp_path / "actor"
+    ckpt.mkdir()
+    with pytest.raises(FileNotFoundError, match="data.pt"):
+        worker._load_data_checkpoint(str(ckpt))
 
-    def indices(batch):
-        return [sample["index"] for sample in batch]
-
-    # Reference run: two batches into epoch 1, then checkpoint the loader.
     source, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/a")
     source.sampler.set_epoch(1)
     iterator = iter(source)
-    consumed = [indices(next(iterator)) for _ in range(2)]
-    source_state = source.state_dict()  # position after two batches
-    source_state["_rlinf_data_epoch"] = 1
-    remaining = [indices(batch) for batch in iterator]
-    ckpt = tmp_path / "global_step_2" / "actor"
-    ckpt.mkdir(parents=True)
-
-    def make_stub():
-        # super().load_checkpoint needs a real instance; skip the heavy __init__.
-        loader, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/a")
-        stub = object.__new__(FSDPVlaSftWorker)
-        stub.data_loader = loader
-        stub.data_iter = iter(loader)
-        stub._rank, stub._world_size, stub._data_epoch = 0, 1, 0
-        # Worker.log_warning writes to the worker's logger.
-        stub._logger, stub._stacklevel = logging.getLogger(__name__), 1
-        return stub
-
-    # The state was captured after two batches; the resumed worker gets the rest.
-    torch.save([source_state], ckpt / "data.pt")
-    stub = make_stub()
-    FSDPVlaSftWorker.load_checkpoint(stub, str(ckpt))
-    assert stub._data_epoch == 1
-    assert [indices(batch) for batch in stub.data_iter] == remaining
-    assert len(consumed) + len(remaining) == 5
-
-    # An older checkpoint without data.pt is still usable, with a warning.
-    old = tmp_path / "global_step_1" / "actor"
-    old.mkdir(parents=True)
-    stub = make_stub()
-    with caplog.at_level("WARNING"):
-        FSDPVlaSftWorker.load_checkpoint(stub, str(old))
-    assert "has no data.pt" in caplog.text
-    assert stub._data_epoch == 0
-    assert len([indices(batch) for batch in stub.data_iter]) == 5
-
-    # OpenWAM's checked-in recipe opts into strict resume so a silent data
-    # restart cannot be mistaken for an exact continuation.
-    strict_stub = make_stub()
-    strict_stub.cfg = OmegaConf.create({"runner": {"strict_resume": True}})
-    with pytest.raises(FileNotFoundError, match="has no data.pt"):
-        FSDPVlaSftWorker.load_checkpoint(strict_stub, str(old))
-
-    strict_data_stub = make_stub()
-    strict_data_stub.cfg = OmegaConf.create({"runner": {"strict_resume": True}})
-    with pytest.raises(FileNotFoundError, match="has no rng.pt"):
-        FSDPVlaSftWorker.load_checkpoint(strict_data_stub, str(ckpt))
+    next(iterator)
+    next(iterator)
+    data_state = source.state_dict()
+    data_state["_rlinf_data_epoch"] = 1
+    remaining = [sample["index"] for batch in iterator for sample in batch]
+    torch.save([data_state], ckpt / "data.pt")
+    if openwam:
+        with pytest.raises(FileNotFoundError, match="rng.pt"):
+            worker._load_data_checkpoint(str(ckpt))
+        torch.save([get_rng_state()], ckpt / "rng.pt")
+    worker._load_data_checkpoint(str(ckpt))
+    assert worker._data_epoch == 1
+    assert [
+        sample["index"] for batch in worker.data_iter for sample in batch
+    ] == remaining
 
 
-def test_openwam_sft_model_provider_uses_the_model_registry(monkeypatch):
-    """The SFT worker builds OpenWAM through ``rlinf.models.get_model``'s contract."""
+@pytest.mark.parametrize("param_dtype", ["bf16", None])
+def test_openwam_sft_model_provider_preserves_config_references(
+    monkeypatch, param_dtype
+):
+    """The standard model provider keeps root references and accepts null mixed precision."""
+    from pathlib import Path
+
+    import hydra
+
     import rlinf.models as models
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.workers.sft.fsdp_openwam_sft_worker import FSDPOpenWAMSftWorker
 
-    built = []
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    cfg.actor.model.model_path = "${runner.logger.log_path}/model"
+    if param_dtype is None:
+        cfg.actor.fsdp_config.mixed_precision = None
+    else:
+        cfg.actor.fsdp_config.mixed_precision.param_dtype = param_dtype
 
-    def fake_builder(cfg, torch_dtype):
-        built.append((cfg, torch_dtype))
+    def build_model(model_cfg, torch_dtype):
+        assert model_cfg.model_path == cfg.runner.logger.log_path + "/model"
+        assert model_cfg.runtime_dtype == param_dtype
+        assert torch_dtype == torch.float32
         return torch.nn.Linear(1, 1)
 
-    monkeypatch.setitem(models._MODEL_REGISTRY, "openwam", fake_builder)
-    stub = object.__new__(FSDPVlaSftWorker)
-    stub.cfg = OmegaConf.create(
-        {
-            "actor": {
-                "model": {
-                    "model_type": "openwam",
-                    "model_path": "/ckpt",
-                    "precision": "fp32",
-                    "is_lora": False,
-                    "load_to_device": False,
-                },
-                "fsdp_config": {"mixed_precision": {"param_dtype": "bf16"}},
-            }
-        }
-    )
-    model = FSDPVlaSftWorker.model_provider_func(stub)
-    assert isinstance(model, torch.nn.Linear)
-    ((cfg, torch_dtype),) = built
-    # fp32 master weights; FSDP's compute dtype reaches OpenWAM as runtime_dtype.
-    assert torch_dtype == torch.float32
-    assert cfg.runtime_dtype == "bf16"
-    assert cfg.model_path == "/ckpt"
+    monkeypatch.setitem(models._MODEL_REGISTRY, "openwam", build_model)
+    worker = object.__new__(FSDPOpenWAMSftWorker)
+    worker.cfg = cfg
+    assert isinstance(worker.model_provider_func(), torch.nn.Linear)
 
 
 def test_openwam_sft_resume_forwards_the_epoch_to_the_dataset(tmp_path, monkeypatch):
     """A resumed epoch-aware dataset reshuffles for the restored epoch, not epoch 0."""
     pytest.importorskip("torchdata")
     from rlinf.data.datasets.openwam.dataloader import build_openwam_sft_dataloader
-    from rlinf.workers.sft import fsdp_vla_sft_worker as worker_module
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.utils.utils import get_rng_state
+    from rlinf.workers.sft.fsdp_openwam_sft_worker import FSDPOpenWAMSftWorker
 
-    monkeypatch.setattr(
-        worker_module.FSDPSftWorker, "load_checkpoint", lambda self, path: None
-    )
     monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
     cfg, _, built = openwam_fake_mixture_cfg(tmp_path, monkeypatch)
     source, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/root")
@@ -1460,13 +1400,14 @@ def test_openwam_sft_resume_forwards_the_epoch_to_the_dataset(tmp_path, monkeypa
     state = source.state_dict()
     state["_rlinf_data_epoch"] = 2
     torch.save([state], ckpt / "data.pt")
+    torch.save([get_rng_state()], ckpt / "rng.pt")
 
     loader, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/root")
-    stub = object.__new__(FSDPVlaSftWorker)
+    stub = object.__new__(FSDPOpenWAMSftWorker)
     stub.data_loader = loader
     stub.data_iter = iter(loader)
     stub._rank, stub._world_size, stub._data_epoch = 0, 1, 0
-    FSDPVlaSftWorker.load_checkpoint(stub, str(ckpt))
+    stub._load_data_checkpoint(str(ckpt))
     assert stub._data_epoch == 2
     assert built[-1].epochs[-1] == 2
     assert len(list(stub.data_iter)) == 2
@@ -1480,12 +1421,9 @@ def test_openwam_sft_resume_hands_the_epoch_to_loader_workers(tmp_path, monkeypa
     """Workers forked on resume read the restored epoch's mixture index map."""
     pytest.importorskip("torchdata")
     from rlinf.data.datasets.openwam.dataloader import build_openwam_sft_dataloader
-    from rlinf.workers.sft import fsdp_vla_sft_worker as worker_module
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.utils.utils import get_rng_state
+    from rlinf.workers.sft.fsdp_openwam_sft_worker import FSDPOpenWAMSftWorker
 
-    monkeypatch.setattr(
-        worker_module.FSDPSftWorker, "load_checkpoint", lambda self, path: None
-    )
     monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
     cfg, _, _ = openwam_fake_mixture_cfg(tmp_path, monkeypatch)
     cfg.data.num_workers = 2
@@ -1505,14 +1443,15 @@ def test_openwam_sft_resume_hands_the_epoch_to_loader_workers(tmp_path, monkeypa
     state = source.state_dict()
     state["_rlinf_data_epoch"] = 2
     torch.save([state], ckpt / "data.pt")
+    torch.save([get_rng_state()], ckpt / "rng.pt")
     del iterator
 
     loader, _ = build_openwam_sft_dataloader(cfg, 1, 0, "/root")
-    stub = object.__new__(FSDPVlaSftWorker)
+    stub = object.__new__(FSDPOpenWAMSftWorker)
     stub.data_loader = loader
     stub.data_iter = None
     stub._rank, stub._world_size, stub._data_epoch = 0, 1, 0
-    FSDPVlaSftWorker.load_checkpoint(stub, str(ckpt))
+    stub._load_data_checkpoint(str(ckpt))
     remaining = [sample for batch in stub.data_iter for sample in batch]
     assert len(remaining) == 4
     assert {sample["epoch"] for sample in remaining} == {2}
@@ -2565,8 +2504,8 @@ def _make_ema_model_manager(
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
+        None
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None

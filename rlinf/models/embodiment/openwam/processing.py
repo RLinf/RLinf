@@ -193,17 +193,7 @@ def _resize_for_slot(image: Image.Image, size: tuple[int, int]) -> Image.Image:
 
 
 def _observation_proprio(env_obs: dict[str, Any], index: int) -> np.ndarray | None:
-    """Use explicit native physical units, or convert LIBERO's achieved pose."""
-    value = _batch_value(env_obs, ("native_proprio",), index, None)
-    if value is not None:
-        if isinstance(value, torch.Tensor):
-            value = value.detach().cpu().numpy()
-        value = np.asarray(value, dtype=np.float32)
-        if value.ndim != 1 or not np.isfinite(value).all():
-            raise ValueError(
-                "native_proprio must be a finite vector in checkpoint physical units"
-            )
-        return value
+    """Convert LIBERO's achieved pose to OpenWAM physical units."""
     return _libero_state_to_eef10(
         _batch_value(env_obs, ("states", "state", "proprio"), index, None)
     )
