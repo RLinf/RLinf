@@ -323,7 +323,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         bash requirements/install.sh --platform amd embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       使用 ROCm 10.0 时，和上文的 LIBERO 安装一样设置 ``PYTORCH_ROCM_ARCH``\ ：
 
