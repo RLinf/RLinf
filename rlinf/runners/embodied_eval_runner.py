@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import signal
 import time
 import typing
 
@@ -73,6 +74,12 @@ class EmbodiedEvalRunner:
             output_channel=self.env_channel,
         )
 
+        rollout_checked = False
+        while not env_handle.done():
+            if not rollout_checked and rollout_handle.done():
+                rollout_handle.wait()
+                rollout_checked = True
+            time.sleep(0.05)
         env_results = env_handle.wait()
         env_decoupled_mode = self.cfg.runner.get("enable_decoupled_mode", False)
         if not env_decoupled_mode:
@@ -100,16 +107,29 @@ class EmbodiedEvalRunner:
 
     def run(self):
         start_time = time.time()
-        eval_metrics = self.evaluate()
-        eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
-        self.logger.info(eval_metrics)
-        self.metric_logger.log(step=0, data=eval_metrics)
-        print_metrics_table(
-            step=0,
-            total_steps=1,
-            start_time=start_time,
-            metrics=eval_metrics,
-            log_path=self.metric_logger.log_path,
-        )
-
-        self.metric_logger.finish()
+        cooperative = all(self.env.supports_cooperative_stop().wait())
+        try:
+            eval_metrics = self.evaluate()
+            eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
+            self.logger.info(eval_metrics)
+            self.metric_logger.log(step=0, data=eval_metrics)
+            print_metrics_table(
+                step=0,
+                total_steps=1,
+                start_time=start_time,
+                metrics=eval_metrics,
+                log_path=self.metric_logger.log_path,
+            )
+        except KeyboardInterrupt:
+            if not cooperative:
+                raise
+        finally:
+            try:
+                if cooperative:
+                    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+                    try:
+                        self.env.close_eval_envs().wait()
+                    finally:
+                        signal.signal(signal.SIGINT, previous)
+            finally:
+                self.metric_logger.finish()
