@@ -43,8 +43,12 @@ class EmbodiedEvalRunner:
         self.env = env
 
         # Data channels
-        self.env_channel = Channel.create("Env")
-        self.rollout_channel = Channel.create("Rollout")
+        self.env_channel = Channel.create(
+            "Env", producers=[self.rollout], consumers=[self.env]
+        )
+        self.rollout_channel = Channel.create(
+            "Rollout", producers=[self.env], consumers=[self.rollout]
+        )
 
         # this timer checks if we should stop training
         self.run_timer = run_timer

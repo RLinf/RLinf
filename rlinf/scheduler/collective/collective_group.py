@@ -2312,6 +2312,7 @@ class CollectiveGroup:
         async_op: bool = False,
         piggyback_payload: Optional[Any] = None,
         work: Optional[AsyncFuncWork] = None,
+        coalesce_cpu: bool = False,
     ) -> Optional[AsyncWork]:
         """Send a list of tensors to the specified destination address in the collective group.
 
@@ -2323,6 +2324,7 @@ class CollectiveGroup:
             piggyback_payload (Optional[Any]): The payload to piggyback on the send operation.
             work (Optional[AsyncFuncWork]): If provided, payload-transfer time is
                 attributed to this work via :meth:`_track_payload_time`.
+            coalesce_cpu (bool): Send CPU payloads in one byte buffer.
 
         Returns:
             Optional[AsyncWork]: If async_op is True, returns an AsyncWork object for the asynchronous operation. If async_op is False, returns None.
@@ -2345,6 +2347,9 @@ class CollectiveGroup:
             "pb": piggyback_payload,
             "cpu_tensor_mask": cpu_tensor_mask,
         }
+        coalesce_cpu = coalesce_cpu and len(cpu_tensors) > 1
+        if coalesce_cpu:
+            metadata["coalesced_cpu"] = True
         if tensor_data.compression is not None:
             metadata["compression"] = tensor_data.compression
         self._logger.debug(
@@ -2370,7 +2375,24 @@ class CollectiveGroup:
         )
 
         with self._track_payload_time(work=work):
-            for tensor in cpu_tensors:
+            cpu_payloads = (
+                [
+                    torch.cat(
+                        [
+                            # Singleton dimensions may have any stride in a contiguous tensor.
+                            tensor.resolve_conj()
+                            .resolve_neg()
+                            .unsqueeze(-1)
+                            .view(torch.uint8)
+                            .flatten()
+                            for tensor in cpu_tensors
+                        ]
+                    )
+                ]
+                if coalesce_cpu
+                else cpu_tensors
+            )
+            for tensor in cpu_payloads:
                 last_work = self._send(
                     tensor,
                     device=CollectiveGroup.CPU,
@@ -2490,36 +2512,72 @@ class CollectiveGroup:
             else:
                 accel_entries.append((idx, tensor, shape_dtype))
 
+        wire_sizes = []
+        for tensor, compressed_size in zip(cpu_tensors, compressed_numel):
+            if compressed_size is not None and (
+                type(compressed_size) is not int
+                or not 0 < compressed_size < tensor.nbytes
+            ):
+                raise ValueError("Invalid compressed tensor size in metadata.")
+            wire_sizes.append(
+                tensor.nbytes if compressed_size is None else compressed_size
+            )
+
         with self._track_payload_time(work=work):
-            for tensor, wire_numel in zip(cpu_tensors, compressed_numel):
-                if wire_numel is None:
-                    self._recv(tensor, CollectiveGroup.CPU, comm_id)
-                    continue
-
-                tensor_bytes = tensor.numel() * tensor.element_size()
-                if type(wire_numel) is not int or not 0 < wire_numel < tensor_bytes:
-                    raise ValueError("Invalid compressed tensor size in metadata.")
-
-                buffer = self._worker._tensor_buffer_pool.try_acquire(wire_numel)
-                wire_tensor = (
-                    buffer.tensor[:wire_numel]
-                    if buffer is not None
-                    else torch.empty(wire_numel, dtype=torch.uint8, device="cpu")
-                )
-                decompressor = None
-                try:
-                    self._recv(wire_tensor, CollectiveGroup.CPU, comm_id)
-                    decompressor = codec_provider.acquire_decompressor()
-                    decompressor.decompress_into(
-                        wire_tensor,
-                        wire_numel,
-                        tensor,
+            packet_buffer = None
+            try:
+                packed_views = None
+                if metadata.get("coalesced_cpu", False):
+                    total_bytes = sum(wire_sizes)
+                    packet_buffer = self._worker._tensor_buffer_pool.try_acquire(
+                        total_bytes
                     )
-                finally:
-                    if decompressor is not None:
-                        codec_provider.release(decompressor)
-                    if buffer is not None:
-                        buffer.release()
+                    packet = (
+                        packet_buffer.tensor[:total_bytes]
+                        if packet_buffer is not None
+                        else torch.empty(total_bytes, dtype=torch.uint8, device="cpu")
+                    )
+                    self._recv(packet, CollectiveGroup.CPU, comm_id)
+                    packed_views = packet.split(wire_sizes)
+
+                for index, (tensor, wire_numel) in enumerate(
+                    zip(cpu_tensors, compressed_numel)
+                ):
+                    wire_tensor = (
+                        packed_views[index] if packed_views is not None else None
+                    )
+                    if wire_numel is None:
+                        if wire_tensor is None:
+                            self._recv(tensor, CollectiveGroup.CPU, comm_id)
+                        else:
+                            tensor.reshape(-1).view(torch.uint8).copy_(wire_tensor)
+                        continue
+
+                    buffer = None
+                    decompressor = None
+                    try:
+                        if wire_tensor is None:
+                            buffer = self._worker._tensor_buffer_pool.try_acquire(
+                                wire_numel
+                            )
+                            wire_tensor = (
+                                buffer.tensor[:wire_numel]
+                                if buffer is not None
+                                else torch.empty(
+                                    wire_numel, dtype=torch.uint8, device="cpu"
+                                )
+                            )
+                            self._recv(wire_tensor, CollectiveGroup.CPU, comm_id)
+                        decompressor = codec_provider.acquire_decompressor()
+                        decompressor.decompress_into(wire_tensor, wire_numel, tensor)
+                    finally:
+                        if decompressor is not None:
+                            codec_provider.release(decompressor)
+                        if buffer is not None:
+                            buffer.release()
+            finally:
+                if packet_buffer is not None:
+                    packet_buffer.release()
             if has_accel_tensor:
                 check_cuda_device_result = self._check_same_device_with_peer()
                 if check_cuda_device_result == 0:
@@ -2663,13 +2721,15 @@ class CollectiveGroup:
         assert tensor_data.skeleton is not None
         flat_tensors = tensor_data.tensors_list
 
-        # Send tensors independently from the lightweight nested skeleton.
+        # Nested episodes contain many small CPU leaves; one payload avoids
+        # paying a collective round trip for every low-level step and field.
         self._send_tensor_list(
             flat_tensors,
             comm_id,
             tensor_data=tensor_data,
             async_op=async_op,
             work=work,
+            coalesce_cpu=True,
         )
         return self._send_object(
             tensor_data.skeleton,
