@@ -1,7 +1,7 @@
 SuperMimic 评测
 ===============
 
-使用 ``evaluations/run_eval.sh`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。
+使用 ``evaluations/run_eval.sh`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。实验性 BONES-SEED 也走动作跟踪命令，覆盖项写在那一节里。
 
 相关文档：:doc:`SuperMimic 训练示例 <../../examples/embodied/supermimic>` · :doc:`G1 动作跟踪环境 <../../examples/embodied/g1_mimic>` · :doc:`动作数据准备 <../../examples/embodied/supermimic_motion>`。
 
@@ -59,6 +59,28 @@ SuperMimic 评测
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
       * **自定义或超过 40 条片段：** 设置 ``env.eval.num_clips=null``，同时保证 ``env.eval.total_num_envs * env.eval.rollout_epoch`` 不少于片段总数；如果有片段超过 ``13656`` 个控制步（50 Hz 下 273.12 秒），需同步调大 ``env.eval.max_steps_per_rollout_epoch``。
+
+      实验性 BONES-SEED 评测已经打好的打包目录。``CHECKPOINT`` 填写 80,000 次更新的 ``full_weights.pt`` 完整路径。``MAX_STEPS`` 从 ``motion_ends.npy`` 计算，是最长片段的控制步数（帧数减 1）。16,384 个环境、9 轮盖住过滤后留下的 135,798 条：
+
+      .. code-block:: bash
+
+         source .venv-supermimic/bin/activate
+         export MUJOCO_GL=disabled
+         export SUPERMIMIC_MOTION_PATH=./data/bones_g1_packed
+         export CHECKPOINT=""
+         export MAX_STEPS=$(python -c 'import os, numpy as np; ends = np.load(os.path.join(os.environ["SUPERMIMIC_MOTION_PATH"], "motion_ends.npy")); lengths = np.diff(ends, prepend=0); print(max(int(lengths.max()) - 1, 1))')
+         export TOTAL_NUM_ENVS="env.eval.total_num_envs=16384" ROLLOUT_EPOCH="env.eval.rollout_epoch=9"
+
+         bash evaluations/run_eval.sh supermimic_lafan1_eval \
+             runner.ckpt_path="$CHECKPOINT" \
+             env.eval.motion_format=bones_seed env.eval.num_clips=null \
+             "$TOTAL_NUM_ENVS" "$ROLLOUT_EPOCH" \
+             env.eval.max_steps_per_rollout_epoch="$MAX_STEPS" \
+             '~cluster.component_placement' \
+             '+cluster.component_placement={env:0-3,rollout:0-3}'
+
+      结果默认写到日志目录下的 ``eval_results``。
+
       * **切换 GPU：** 用 ``cluster.component_placement`` 指定卡号，例如 ``'~cluster.component_placement' '+cluster.component_placement={env:1,rollout:1}'``。
 
    .. tab-item:: 站立推力恢复
