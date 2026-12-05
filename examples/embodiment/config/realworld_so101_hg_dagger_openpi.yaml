@@ -3,7 +3,7 @@ defaults:
   - env/so101_reach@env.train
   - env/so101_reach@env.eval
   - model/so101_pi05@actor.model
-  - hybrid_engines/fsdp@actor.fsdp_config
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
   - override hydra/job_logging: stdout
   - _self_
