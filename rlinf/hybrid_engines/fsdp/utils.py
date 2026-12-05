@@ -1583,10 +1583,11 @@ def generate(
     return generated_ids
 
 
-_PINNED_SLAB_ALIGNMENT = 256
-_DEFAULT_PINNED_POOL_CAP_BYTES = 128 * (1024**3)
-_DEFAULT_PINNED_SLAB_MAX_BYTES = 2 * (1024**3)
-_DEFAULT_PINNED_SLAB_MIN_BYTES = 64 * (1024**2)
+def _has_accelerator() -> bool:
+    """Whether an accelerator platform is attached and available."""
+    return Worker.torch_platform is not None and bool(
+        Worker.torch_platform.is_available()
+    )
 
 
 def _detect_host_ram_bytes() -> Optional[int]:
@@ -1610,38 +1611,6 @@ def _detect_host_ram_bytes() -> Optional[int]:
     return None
 
 
-def _default_pinned_pool_max_bytes() -> int:
-    """Compute a safe per-process pinned pool cap from host RAM and local ranks."""
-    total_ram = _detect_host_ram_bytes()
-    if total_ram is None or total_ram <= 0:
-        return 16 * (1024**3)
-    local_world_size = 1
-    env_local = os.environ.get("LOCAL_WORLD_SIZE")
-    if env_local and env_local.isdigit() and int(env_local) > 0:
-        local_world_size = int(env_local)
-    per_rank_share = int((total_ram * 0.35) // local_world_size)
-    # Keep at least 256 MiB when host has enough RAM, never exceeding 128 GiB/rank.
-    return max(
-        min(per_rank_share, _DEFAULT_PINNED_POOL_CAP_BYTES),
-        min(total_ram // 4, 256 * (1024**2)),
-    )
-
-
-def _default_pinned_slab_bytes(max_pool_bytes: int) -> int:
-    """Choose a fixed slab size that packs variable-length layers cleanly."""
-    if max_pool_bytes <= 0:
-        return 0
-    if max_pool_bytes <= _DEFAULT_PINNED_SLAB_MIN_BYTES:
-        return max_pool_bytes & ~(_PINNED_SLAB_ALIGNMENT - 1)
-    target = min(
-        _DEFAULT_PINNED_SLAB_MAX_BYTES,
-        max(_DEFAULT_PINNED_SLAB_MIN_BYTES, max_pool_bytes // 16),
-    )
-    # Round down to 64 MiB multiple so max_pool_bytes divides cleanly into slabs.
-    slab = (target // _DEFAULT_PINNED_SLAB_MIN_BYTES) * _DEFAULT_PINNED_SLAB_MIN_BYTES
-    return min(slab, max_pool_bytes)
-
-
 class _PinnedSlab:
     """One fixed-size pinned CPU byte slab sub-allocated via bump pointer."""
 
@@ -1650,8 +1619,8 @@ class _PinnedSlab:
         "capacity",
         "offset",
         "active_leases",
-        "ready_event",
-        "needs_sync",
+        "stream_read_events",
+        "pending_events",
     )
 
     def __init__(self, storage: torch.Tensor):
@@ -1659,30 +1628,35 @@ class _PinnedSlab:
         self.capacity = int(storage.numel())
         self.offset = 0
         self.active_leases = 0
-        self.ready_event: Optional[Any] = None
-        self.needs_sync = False
+        self.stream_read_events: dict[Any, Any] = {}
+        self.pending_events: list[Any] = []
 
     def mark_device_read(self, device: torch.device) -> None:
         if device.type == "cpu":
             return
-        if not Worker.torch_platform.is_available():
+        if not _has_accelerator():
             return
-        if self.ready_event is None:
-            self.ready_event = Worker.torch_platform.Event()
-        self.ready_event.record(Worker.torch_platform.current_stream(device))
-        self.needs_sync = True
+        stream = Worker.torch_platform.current_stream(device)
+        event = self.stream_read_events.get(stream)
+        if event is None:
+            event = Worker.torch_platform.Event()
+            self.stream_read_events[stream] = event
+        event.record(stream)
 
     def mark_event(self, event: Optional[Any]) -> None:
-        if event is None or self.needs_sync:
+        if event is None:
             return
-        self.ready_event = event
-        self.needs_sync = True
+        self.pending_events.append(event)
 
     def wait_ready(self) -> None:
-        if self.needs_sync:
-            if self.ready_event is not None:
-                self.ready_event.synchronize()
-            self.needs_sync = False
+        if self.stream_read_events:
+            for event in self.stream_read_events.values():
+                event.synchronize()
+            self.stream_read_events.clear()
+        if self.pending_events:
+            for event in self.pending_events:
+                event.synchronize()
+            self.pending_events.clear()
 
 
 class _PinnedActivationHandle:
@@ -1700,14 +1674,14 @@ class _PinnedActivationHandle:
 
     def __init__(
         self,
-        pool: "_PinnedActivationPool",
+        pool: "PinnedActivationPool",
         slab: _PinnedSlab,
         cpu_view: torch.Tensor,
         device: torch.device,
         pack_stream: Optional[Any] = None,
         pack_event: Optional[Any] = None,
     ):
-        self._pool: Optional[_PinnedActivationPool] = pool
+        self._pool: Optional[PinnedActivationPool] = pool
         self._slab: Optional[_PinnedSlab] = slab
         self.cpu_view: Optional[torch.Tensor] = cpu_view
         self.device = device
@@ -1720,7 +1694,7 @@ class _PinnedActivationHandle:
         if (
             self._pack_event is not None
             and self.device.type != "cpu"
-            and Worker.torch_platform.is_available()
+            and _has_accelerator()
         ):
             cur_stream = Worker.torch_platform.current_stream(self.device)
             if cur_stream != self._pack_stream:
@@ -1741,12 +1715,12 @@ class _PinnedActivationHandle:
         self.cpu_view = None
         self._pack_stream = None
         self._pack_event = None
-        if slab is not None and pack_event is not None:
+        if pool is not None and slab is not None:
             # Guard slab reuse if the autograd graph is freed without unpack()
             # while the async D2H copy from _pack() is still in flight.
+            pool.release_slab_lease(slab, event=pack_event)
+        elif slab is not None and pack_event is not None:
             slab.mark_event(pack_event)
-        if pool is not None and slab is not None:
-            pool.release_slab_lease(slab)
 
     def __del__(self) -> None:
         try:
@@ -1755,7 +1729,7 @@ class _PinnedActivationHandle:
             pass
 
 
-class _PinnedActivationPool:
+class PinnedActivationPool:
     """Bounded reusable pinned-memory slab pool for activation CPU offloading.
 
     PyTorch's built-in ``CachingHostAllocator`` caches pinned blocks by size and
@@ -1766,23 +1740,77 @@ class _PinnedActivationPool:
     and recycles each slab once all autograd handles referencing it are freed.
     Requests that exceed ``slab_bytes`` or ``max_pool_bytes`` return ``None`` so
     callers fall back transparently to pageable CPU memory.
+
+    Long-lived training workers should own a persistent ``PinnedActivationPool``
+    instance and pass it to :func:`activation_cpu_offload_context` so slabs are
+    reused across micro-batches and freed when the worker is torn down.
     """
+
+    SLAB_ALIGNMENT = 256
+    DEFAULT_POOL_CAP_BYTES = 128 * (1024**3)
+    DEFAULT_SLAB_MAX_BYTES = 2 * (1024**3)
+    DEFAULT_SLAB_MIN_BYTES = 64 * (1024**2)
+
+    @classmethod
+    def default_pool_max_bytes(cls) -> int:
+        """Compute a safe per-process pinned pool cap from host RAM and local ranks."""
+        total_ram = _detect_host_ram_bytes()
+        if total_ram is None or total_ram <= 0:
+            return 16 * (1024**3)
+        local_world_size = 1
+        env_local = os.environ.get("NODE_LOCAL_WORLD_SIZE") or os.environ.get(
+            "LOCAL_WORLD_SIZE"
+        )
+        if env_local and env_local.isdigit() and int(env_local) > 0:
+            local_world_size = int(env_local)
+        per_rank_share = int((total_ram * 0.35) // local_world_size)
+        # Keep at least 256 MiB when host has enough RAM, never exceeding 128 GiB/rank.
+        return max(
+            min(per_rank_share, cls.DEFAULT_POOL_CAP_BYTES),
+            min(total_ram // 4, 256 * (1024**2)),
+        )
+
+    @classmethod
+    def default_slab_bytes(cls, max_pool_bytes: int) -> int:
+        """Choose a fixed slab size that packs variable-length layers cleanly."""
+        if max_pool_bytes <= 0:
+            return 0
+        if max_pool_bytes <= cls.DEFAULT_SLAB_MIN_BYTES:
+            return max_pool_bytes & ~(cls.SLAB_ALIGNMENT - 1)
+        target = min(
+            cls.DEFAULT_SLAB_MAX_BYTES,
+            max(cls.DEFAULT_SLAB_MIN_BYTES, max_pool_bytes // 16),
+        )
+        # Round down to 64 MiB multiple so max_pool_bytes divides cleanly into slabs.
+        slab = (target // cls.DEFAULT_SLAB_MIN_BYTES) * cls.DEFAULT_SLAB_MIN_BYTES
+        return min(slab, max_pool_bytes)
+
+    @classmethod
+    def resolve_slab_bytes(
+        cls, max_pool_bytes: int, slab_bytes: Optional[int] = None
+    ) -> int:
+        """Align and clamp ``slab_bytes`` consistently with pool allocation."""
+        resolved_max = max(int(max_pool_bytes), 0)
+        if slab_bytes is None:
+            return cls.default_slab_bytes(resolved_max)
+        resolved_slab = max(int(slab_bytes), 0) & ~(cls.SLAB_ALIGNMENT - 1)
+        if resolved_max > 0:
+            resolved_slab = min(resolved_slab, resolved_max)
+        return resolved_slab
 
     def __init__(
         self,
-        max_pool_bytes: int,
+        max_pool_bytes: Optional[int] = None,
         slab_bytes: Optional[int] = None,
         *,
         slab_allocator: Optional[Callable[[int], torch.Tensor]] = None,
     ):
-        self.max_pool_bytes = max(int(max_pool_bytes), 0)
-        if slab_bytes is None:
-            resolved_slab = _default_pinned_slab_bytes(self.max_pool_bytes)
-        else:
-            resolved_slab = max(int(slab_bytes), 0) & ~(_PINNED_SLAB_ALIGNMENT - 1)
-            if self.max_pool_bytes > 0:
-                resolved_slab = min(resolved_slab, self.max_pool_bytes)
-        self.slab_bytes = resolved_slab
+        self.max_pool_bytes = (
+            self.default_pool_max_bytes()
+            if max_pool_bytes is None
+            else max(int(max_pool_bytes), 0)
+        )
+        self.slab_bytes = self.resolve_slab_bytes(self.max_pool_bytes, slab_bytes)
         self._slab_allocator = slab_allocator or self._default_slab_allocator
         self._lock = threading.Lock()
         self._free_slabs: deque[_PinnedSlab] = deque()
@@ -1821,7 +1849,7 @@ class _PinnedActivationPool:
     ) -> Optional[tuple[_PinnedSlab, torch.Tensor]]:
         numel = math.prod(shape)
         nbytes = int(numel) * int(torch.empty((), dtype=dtype).element_size())
-        aligned = (nbytes + _PINNED_SLAB_ALIGNMENT - 1) & ~(_PINNED_SLAB_ALIGNMENT - 1)
+        aligned = (nbytes + self.SLAB_ALIGNMENT - 1) & ~(self.SLAB_ALIGNMENT - 1)
         if (
             nbytes <= 0
             or self.slab_bytes <= 0
@@ -1871,8 +1899,12 @@ class _PinnedActivationPool:
         cpu_view = slab.storage[start : start + nbytes].view(dtype).view(shape)
         return slab, cpu_view
 
-    def release_slab_lease(self, slab: _PinnedSlab) -> None:
+    def release_slab_lease(
+        self, slab: _PinnedSlab, *, event: Optional[Any] = None
+    ) -> None:
         with self._lock:
+            if event is not None:
+                slab.mark_event(event)
             slab.active_leases -= 1
             if slab.active_leases == 0:
                 slab.offset = 0
@@ -1880,53 +1912,17 @@ class _PinnedActivationPool:
                     self._free_slabs.append(slab)
 
     def clear(self) -> None:
-        """Drop all cached free slabs (primarily for tests)."""
+        """Synchronize and drop all currently idle slabs."""
         with self._lock:
+            dropped = len(self._free_slabs)
+            for slab in self._free_slabs:
+                slab.wait_ready()
             self._free_slabs.clear()
             if self._current_slab is not None and self._current_slab.active_leases == 0:
+                self._current_slab.wait_ready()
                 self._current_slab = None
-            self._allocated_slabs = 1 if self._current_slab is not None else 0
-
-
-_PINNED_POOL_LOCK = threading.Lock()
-_GLOBAL_PINNED_ACTIVATION_POOL: Optional[_PinnedActivationPool] = None
-
-
-def get_pinned_activation_pool(
-    max_pool_bytes: Optional[int] = None,
-    slab_bytes: Optional[int] = None,
-) -> _PinnedActivationPool:
-    """Return the process-wide reusable pinned activation pool."""
-    global _GLOBAL_PINNED_ACTIVATION_POOL
-    resolved_max = (
-        _default_pinned_pool_max_bytes()
-        if max_pool_bytes is None
-        else max(int(max_pool_bytes), 0)
-    )
-    with _PINNED_POOL_LOCK:
-        pool = _GLOBAL_PINNED_ACTIVATION_POOL
-        if pool is None or (
-            pool.allocated_slabs == 0
-            and (
-                pool.max_pool_bytes != resolved_max
-                or (slab_bytes is not None and pool.slab_bytes != int(slab_bytes))
-            )
-        ):
-            pool = _PinnedActivationPool(
-                max_pool_bytes=resolved_max,
-                slab_bytes=slab_bytes,
-            )
-            _GLOBAL_PINNED_ACTIVATION_POOL = pool
-        return pool
-
-
-def clear_pinned_activation_pool() -> None:
-    """Reset the global pinned activation pool (primarily for unit tests)."""
-    global _GLOBAL_PINNED_ACTIVATION_POOL
-    with _PINNED_POOL_LOCK:
-        if _GLOBAL_PINNED_ACTIVATION_POOL is not None:
-            _GLOBAL_PINNED_ACTIVATION_POOL.clear()
-        _GLOBAL_PINNED_ACTIVATION_POOL = None
+                dropped += 1
+            self._allocated_slabs = max(self._allocated_slabs - dropped, 0)
 
 
 def activation_cpu_offload_context(
@@ -1937,17 +1933,24 @@ def activation_cpu_offload_context(
     gpu_memory_threshold_bytes: int = 0,
     pinned_pool_max_bytes: Optional[int] = None,
     pinned_slab_bytes: Optional[int] = None,
-    pinned_pool: Optional[_PinnedActivationPool] = None,
+    pinned_pool: Optional[PinnedActivationPool] = None,
 ) -> ContextManager:
     """Offload large autograd saved activations to host memory during forward.
 
-    Parameters, DTensors, CPU tensors, and tensors smaller than ``min_bytes``
-    stay on device. When ``gpu_memory_threshold_bytes > 0``, activations remain
-    on the accelerator until current device allocation exceeds the threshold,
+    Parameters, DTensors, parameter views (such as ``nn.Linear`` ``weight.t()``),
+    non-accelerator tensors, and tensors smaller than ``min_bytes`` stay on
+    device. Under FSDP/FSDP2, wrapping gradient-checkpointed blocks is
+    recommended so unsharded parameter tensors outside checkpoints are not
+    offloaded.
+
+    When ``gpu_memory_threshold_bytes > 0``, activations remain on the
+    accelerator until current device allocation exceeds the threshold,
     splitting long-context checkpointed layers across GPU VRAM and host RAM.
-    When ``pin_memory=True``, host buffers are sub-allocated from a bounded,
-    reusable pinned slab pool to deliver full PCIe DMA bandwidth without
-    unbounded host RSS growth across variable-length micro-batches.
+
+    When ``pin_memory=True``, host buffers are sub-allocated from a bounded
+    :class:`PinnedActivationPool`. Long-lived training loops should pass a
+    caller-owned persistent ``pinned_pool`` instance for cross-step slab reuse;
+    when ``pinned_pool`` is ``None``, a context-scoped pool is created.
     """
     if not enabled:
         return nullcontext()
@@ -1956,7 +1959,7 @@ def activation_cpu_offload_context(
         pinned_pool
         if pinned_pool is not None
         else (
-            get_pinned_activation_pool(
+            PinnedActivationPool(
                 max_pool_bytes=pinned_pool_max_bytes,
                 slab_bytes=pinned_slab_bytes,
             )
@@ -1968,7 +1971,10 @@ def activation_cpu_offload_context(
     def _pack(tensor: torch.Tensor):
         if (
             isinstance(tensor, (torch.nn.Parameter, DTensor))
-            or tensor.device.type == "cpu"
+            or isinstance(tensor._base, (torch.nn.Parameter, DTensor))
+            or Worker.torch_platform is None
+            or Worker.torch_device_type is None
+            or tensor.device.type != Worker.torch_device_type
             or tensor.numel() * tensor.element_size() < min_bytes
         ):
             return False, tensor
@@ -1984,14 +1990,20 @@ def activation_cpu_offload_context(
                 slab, cpu_view = allocated
                 pack_stream = None
                 pack_event = None
-                if tensor.device.type != "cpu" and Worker.torch_platform.is_available():
-                    pack_stream = Worker.torch_platform.current_stream(tensor.device)
-                    tensor.record_stream(pack_stream)
-                    cpu_view.copy_(tensor, non_blocking=True)
-                    pack_event = Worker.torch_platform.Event()
-                    pack_event.record(pack_stream)
-                else:
-                    cpu_view.copy_(tensor, non_blocking=False)
+                try:
+                    if _has_accelerator():
+                        pack_stream = Worker.torch_platform.current_stream(
+                            tensor.device
+                        )
+                        tensor.record_stream(pack_stream)
+                        cpu_view.copy_(tensor, non_blocking=True)
+                        pack_event = Worker.torch_platform.Event()
+                        pack_event.record(pack_stream)
+                    else:
+                        cpu_view.copy_(tensor, non_blocking=False)
+                except BaseException:
+                    pool.release_slab_lease(slab, event=pack_event)
+                    raise
                 return True, _PinnedActivationHandle(
                     pool=pool,
                     slab=slab,
