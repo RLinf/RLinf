@@ -210,7 +210,7 @@ class VLLMWorker(Worker):
 
     async def generate(
         self,
-        input_ids: Union[list[list[int]], list[int]],
+        input_ids: Optional[Union[list[list[int]], list[int]]],
         sampling_params: SamplingParams,
         prompt_texts: Optional[Union[list[str], str]] = None,
         image_data: Optional[
@@ -265,7 +265,12 @@ class VLLMWorker(Worker):
             else:
                 return [image_data]
 
-        input_ids = check_input_ids()
+        if input_ids is None:
+            assert prompt_texts is not None, (
+                "input_ids and prompt_texts cannot both be None."
+            )
+        else:
+            input_ids = check_input_ids()
         prompt_texts = check_prompt_text()
         image_list = check_image_data()
         processed_images: Optional[list[list[Image.Image]]] = None
@@ -289,6 +294,9 @@ class VLLMWorker(Worker):
                 else:
                     inputs.append(TextPrompt(prompt=prompt_text))
         else:
+            assert input_ids is not None, (
+                "input_ids should be provided when prompt_texts is None."
+            )
             for i, input_id in enumerate(input_ids):
                 if processed_images is not None:
                     images = processed_images[i]
@@ -445,7 +453,6 @@ class VLLMWorker(Worker):
                 if len(generated_ids) >= self._sampling_params.max_tokens:
                     result = seq_group_info.results[idx]
                     result.outputs[0].finish_reason = "length"
-                    seq_group_info.idx_aborted.remove(idx)
                     seq_group_info.idx_completed.add(idx)
                     continue
                 seq_idx_list.append(idx)
