@@ -105,7 +105,7 @@
      - ✓
      - ✓
      - ✓
-     - —
+     - HG-DAgger
      - :doc:`SO-101 指南 <embodied/so101>`
    * - XSquare Turtle2
      - ✓
@@ -226,4 +226,4 @@
       :link: embodied/so101
       :link-type: doc
 
-      配置并标定 SO-101，采集 leader 示教数据，完成 OpenPI SFT 与本地评估。
+      标定 SO-101，采集示范，运行 OpenPI SFT 和本地评测，并用 leader 接管运行在线 HG-DAgger。

@@ -15,6 +15,7 @@
 import asyncio
 import os
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -57,11 +58,13 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         self._next_lerobot_archive_id = 0
         self._pending_archive_path: str | None = None
         self._pending_archive_episodes: list[list[dict]] = []
-        self._pending_archive_lock = threading.Lock()
+        self._pending_archive_lock = threading.RLock()
         self._lerobot_loader_lock = threading.Lock()
         self._lerobot_resume_done = True
         self._lerobot_resume_thread: threading.Thread | None = None
         self._lerobot_resume_error: Exception | None = None
+        self._lerobot_archive_error: Exception | None = None
+        self._last_lerobot_episode_time: float | None = None
 
     def _online_lerobot_cfg(self) -> DictConfig:
         return OmegaConf.select(
@@ -105,6 +108,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             return []
 
         valid_shards = []
+        invalid_shards = []
         for child in rank_dir.iterdir():
             if not child.is_dir() or not child.name.startswith("id_"):
                 continue
@@ -114,7 +118,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 continue
             shard_info = self.dataset.archived_shard_info(child)
             if shard_info is None:
-                self.log_info(f"Skipping invalid LeRobot resume shard: {child}")
+                invalid_shards.append(child)
                 continue
             valid_shards.append(
                 {
@@ -123,6 +127,13 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     "num_episodes": int(shard_info["num_episodes"]),
                     "num_frames": int(shard_info["num_frames"]),
                 }
+            )
+
+        if invalid_shards:
+            raise ValueError(
+                "Found invalid LeRobot archive shard(s) under "
+                f"{rank_dir}: {invalid_shards[0]}. Remove incomplete shards or "
+                "use a new data_path before starting online DAgger."
             )
 
         if not valid_shards:
@@ -295,7 +306,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 recv_list.append(trajectory)
             return self.recv_buffer_rollout_trajectories(recv_list)
         else:
-            return self.recv_lerobot_rollout_trajectories(input_channel)
+            await self.recv_lerobot_rollout_trajectories(input_channel)
 
     def recv_buffer_rollout_trajectories(self, recv_list: list[Trajectory]) -> None:
         intervene_traj_list = []
@@ -308,12 +319,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self.replay_buffer.add_trajectories(intervene_traj_list)
 
     def _recv_lerobot_episodes_from_channel(self, input_channel: Channel) -> bool:
-        """Receive up to one actor-side split from the shared Actor channel.
-
-        Each rank pulls at most ``split_num`` messages per call so multi-actor
-        recv stays balanced like the buffer trajectory path. ``get_nowait`` is
-        used because a rank with nothing completed contributes an empty shard.
-        """
+        """Poll for available shards in the asynchronous runner's receive thread."""
         split_num = self._rollout_geometry.shards_per_actor()
         received_any = False
         for _ in range(split_num):
@@ -327,15 +333,12 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     self._append_lerobot_episode(ep_frames)
         return received_any
 
-    def recv_lerobot_rollout_trajectories(self, input_channel: Channel) -> None:
-        """Receive episodes from EnvWorker and append them to the memory dataset.
-
-        The trajectory collector sends one episode shard per expected Actor
-        receive each interact round. A shard may be empty when no episode
-        completes; if the dataset is still below ``min_frames``, training is
-        skipped later.
-        """
-        self._recv_lerobot_episodes_from_channel(input_channel)
+    async def recv_lerobot_rollout_trajectories(self, input_channel: Channel) -> None:
+        """Wait for this actor's shards for the round, including empty shards."""
+        for _ in range(self._rollout_geometry.shards_per_actor()):
+            episodes = await input_channel.get(async_op=True).async_wait()
+            for ep_frames in episodes:
+                self._append_lerobot_episode(ep_frames)
         if self.dataset.is_ready():
             self._ensure_lerobot_loader()
 
@@ -380,33 +383,49 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """
         if not ep_frames:
             return
+        self._last_lerobot_episode_time = time.monotonic()
         with self._pending_archive_lock:
+            if self._lerobot_archive_error is not None:
+                raise RuntimeError(
+                    "Previous LeRobot archive write failed"
+                ) from self._lerobot_archive_error
             archive_path = self._current_archive_path()
-        self.dataset.append_episode_to_memory(archive_path, ep_frames)
-        should_archive = False
-        with self._pending_archive_lock:
+            self.dataset.append_episode_to_memory(archive_path, ep_frames)
             self._pending_archive_episodes.append(ep_frames)
             self._next_lerobot_archive_id += 1
             finalize_interval = OmegaConf.select(
                 self.cfg, "algorithm.dagger.online_lerobot.finalize_interval", default=8
             )
-            if finalize_interval > 0 and len(self._pending_archive_episodes) >= int(
-                finalize_interval
-            ):
-                should_archive = True
-        if should_archive:
-            self._archive_pending_lerobot_episodes()
+            if 0 < finalize_interval <= len(self._pending_archive_episodes):
+                self._archive_pending_lerobot_episodes()
 
     @Worker.timer("archive_lerobot_episodes")
     def _archive_pending_lerobot_episodes(self) -> None:
+        # Checkpoint flushes and the async receive thread share this buffer.
         with self._pending_archive_lock:
+            if self._lerobot_archive_error is not None:
+                raise RuntimeError(
+                    "Previous LeRobot archive write failed"
+                ) from self._lerobot_archive_error
             if not self._pending_archive_episodes or self._pending_archive_path is None:
                 return
-            archive_path = self._pending_archive_path
-            pending_episodes = self._pending_archive_episodes
+            try:
+                self._write_lerobot_archive(
+                    self._pending_archive_path, self._pending_archive_episodes
+                )
+            except Exception as exc:
+                self._lerobot_archive_error = exc
+                self._logger.exception(
+                    "Online LeRobot archive failed for %s (archive/errors=1)",
+                    self._pending_archive_path,
+                )
+                raise
             self._pending_archive_path = None
-            self._pending_archive_episodes = []
+            self._pending_archive_episodes.clear()
 
+    def _write_lerobot_archive(
+        self, archive_path: str, pending_episodes: list[list[dict]]
+    ) -> None:
         from rlinf.data.storage.lerobot import LeRobotDatasetWriter
 
         writer = LeRobotDatasetWriter()
@@ -418,7 +437,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         writer.create(
             repo_id=archive_path,
             robot_type=OmegaConf.select(
-                self.cfg, "algorithm.dagger.online_lerobot.robot_type", default="panda"
+                self.cfg,
+                "algorithm.dagger.online_lerobot.robot_type",
+                default="panda",
             ),
             fps=int(
                 OmegaConf.select(
@@ -591,6 +612,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     ),
                 }
             )
+            lerobot_dataset_stats.update(self._lerobot_io_stats())
             append_to_dict(metrics, lerobot_dataset_stats)
 
         mean_metric_dict = {}
@@ -610,20 +632,36 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
 
         return all_reduce_dict(mean_metric_dict, op=torch.distributed.ReduceOp.AVG)
 
-    def _lerobot_all_ranks_ready(self) -> bool:
-        """Return True only when every actor rank can train from LeRobot data."""
-        local_ready = int(self.dataset.is_ready() and self._lerobot_loader is not None)
-        ready_tensor = torch.tensor(
-            [local_ready], device=self.device, dtype=torch.int32
+    def _lerobot_io_stats(self) -> dict[str, float | int]:
+        """Return elapsed seconds since a received episode, or -1 before the first."""
+        last = self._last_lerobot_episode_time
+        return {
+            "recv/last_episode_age_s": time.monotonic() - last
+            if last is not None
+            else -1,
+            "archive/errors": int(self._lerobot_archive_error is not None),
+        }
+
+    def _sync_lerobot_status(self, local_ready: int = 1) -> int:
+        local_error = self._lerobot_archive_error or self._lerobot_resume_error
+        # All ranks must leave the collective together on a disk or resume failure.
+        status = torch.tensor(
+            [-1 if local_error else local_ready], device=self.device, dtype=torch.int32
         )
-        torch.distributed.all_reduce(ready_tensor, op=torch.distributed.ReduceOp.MIN)
-        return ready_tensor.item() == 1
+        torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MIN)
+        result = status.item()
+        if result < 0:
+            raise RuntimeError(
+                "LeRobot archive or resume failed on an actor rank. See the actor log."
+            ) from local_error
+        return result
 
     def _skip_lerobot_training(self) -> bool:
-        if self._lerobot_all_ranks_ready():
+        local_ready = int(self.dataset.is_ready() and self._lerobot_loader is not None)
+        if self._sync_lerobot_status(local_ready) == 1:
             return False
         self.log_on_first_rank(
-            f"LeRobot dataset not ready (len={len(self.dataset)}), skipping training"
+            f"LeRobot dataset not ready (len={len(self.dataset)}, {self._lerobot_io_stats()}), skipping training"
         )
         return True
 
@@ -682,7 +720,13 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self.is_optimizer_offloaded = False
 
         if self.enable_online_lerobot:
-            self._archive_pending_lerobot_episodes()
+            try:
+                self._archive_pending_lerobot_episodes()
+            except Exception as exc:
+                # Defer raising until all ranks synchronize before FSDP checkpointing.
+                if self._lerobot_archive_error is None:
+                    self._lerobot_archive_error = exc
+            self._sync_lerobot_status()
 
         self._strategy.save_checkpoint(
             model=self.model,

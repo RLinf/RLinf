@@ -115,6 +115,7 @@ class SO101Leader(TeleopDevice):
         self._manual_release_reference: np.ndarray | None = None
         self._last_valid_observation: Observation | None = None
         self._last_action_grip: float | None = None
+        self._dagger_control_mode: str | None = None
 
     @classmethod
     def from_config(
@@ -151,6 +152,43 @@ class SO101Leader(TeleopDevice):
 
     # Hardware.
 
+    @staticmethod
+    def _cleanup_failed_connection(device: Any) -> None:
+        """Close a partially connected leader without another torque write."""
+        try:
+            device.disconnect()
+        except Exception:  # noqa: BLE001 - preserve the connection failure
+            pass
+
+        bus = getattr(device, "bus", None)
+        if not (
+            getattr(device, "is_connected", False)
+            or getattr(bus, "is_connected", False)
+        ):
+            return
+
+        try:
+            # A failed handshake can leave one motor absent.  The normal
+            # disconnect first disables torque on every motor, so close the
+            # serial handle directly once that cleanup has failed.
+            bus.disconnect(disable_torque=False)
+        except Exception:  # noqa: BLE001 - try the SDK's final close hook
+            pass
+
+        if not (
+            getattr(device, "is_connected", False)
+            or getattr(bus, "is_connected", False)
+        ):
+            return
+
+        try:
+            port_handler = getattr(bus, "port_handler", None)
+            close_port = getattr(port_handler, "closePort", None)
+            if callable(close_port):
+                close_port()
+        except Exception:  # noqa: BLE001 - original error is primary
+            pass
+
     def _open(self) -> Any:
         """Open the leader's servo bus and return lerobot's handle for it.
 
@@ -181,8 +219,11 @@ class SO101Leader(TeleopDevice):
                 try:
                     leader.connect(calibrate=False)
                     break
-                except ConnectionError:
-                    if attempt == self.SERIAL_CONNECT_RETRIES:
+                except (ConnectionError, RuntimeError) as exc:
+                    if (
+                        not self._is_retryable_bus_error(exc)
+                        or attempt == self.SERIAL_CONNECT_RETRIES
+                    ):
                         raise
                     self._logger.warning(
                         "SO-101 leader connection did not receive a status packet; "
@@ -190,10 +231,7 @@ class SO101Leader(TeleopDevice):
                         attempt + 1,
                         self.SERIAL_CONNECT_RETRIES,
                     )
-                    try:
-                        leader.disconnect()
-                    except Exception:  # noqa: BLE001 - retry the original connection
-                        pass
+                    self._cleanup_failed_connection(leader)
                     time.sleep(self.SERIAL_RETRY_DELAY_S)
             if not leader.is_calibrated:
                 if not self._calibrate:
@@ -213,10 +251,7 @@ class SO101Leader(TeleopDevice):
             return leader
         finally:
             if not accepted:
-                try:
-                    leader.disconnect()
-                except Exception:  # noqa: BLE001 - preserve startup failure
-                    pass
+                self._cleanup_failed_connection(leader)
 
     def _release(self, device: Any) -> None:
         """lerobot spells this ``disconnect``, which the base does not try."""
@@ -325,6 +360,28 @@ class SO101Leader(TeleopDevice):
             self._manual_release_reference = None
             self._last_action_grip = None
 
+    def align_to_follower(self, context: Mapping[str, Any]) -> None:
+        """Align the leader to the follower before manual DAgger control."""
+        self._manual_release_pending = False
+        self._manual_release_reference = None
+        self._last_action_grip = None
+        self._move_to(
+            np.asarray(context["joint_positions"], dtype=float).reshape(-1),
+            np.asarray(context["gripper_open"], dtype=float).reshape(-1),
+            float(context["reset_duration"]),
+            max_joint_speed=float(context["reset_joint_speed"]),
+        )
+        self._reset_prepared = True
+
+    def set_dagger_control_mode(self, mode: str) -> None:
+        """Set explicit policy or manual ownership for HG-DAgger."""
+        if mode not in {"policy", "manual"}:
+            raise ValueError(f"Unsupported SO-101 DAgger control mode {mode!r}")
+        self._dagger_control_mode = mode
+        self._manual_release_pending = False
+        self._manual_release_reference = None
+        self._last_action_grip = None
+
     def hold_for_reset(self, context: Mapping[str, Any]) -> None:
         """Hold the current leader pose before the robot is reset or parked."""
         del context
@@ -415,6 +472,24 @@ class SO101Leader(TeleopDevice):
                     self._set_torque(False)
                 raise
 
+    @staticmethod
+    def _is_retryable_bus_error(exc: Exception) -> bool:
+        """Retry missing responses, but propagate motor faults and model mismatches."""
+        if isinstance(exc, ConnectionError):
+            return True
+        message = str(exc)
+        return (
+            "Missing motor IDs:" in message
+            and "Motors with incorrect model numbers:" not in message
+        ) or any(
+            marker in message
+            for marker in (
+                "[TxRxResult] Failed get status packet from device!",
+                "[TxRxResult] There is no status packet!",
+                "[TxRxResult] Incorrect status packet!",
+            )
+        )
+
     def _set_torque(self, enabled: bool) -> None:
         """Set leader torque with a short retry for transient bus timeouts."""
         operation = (
@@ -428,8 +503,11 @@ class SO101Leader(TeleopDevice):
                 operation()
                 self._torque_enabled = enabled
                 return
-            except ConnectionError:
-                if attempt == self.TORQUE_WRITE_RETRIES:
+            except (ConnectionError, RuntimeError) as exc:
+                if (
+                    not self._is_retryable_bus_error(exc)
+                    or attempt == self.TORQUE_WRITE_RETRIES
+                ):
                     raise
                 self._logger.warning(
                     "SO-101 leader torque %s did not receive a status packet; "
@@ -453,6 +531,12 @@ class SO101Leader(TeleopDevice):
         target = np.asarray(reading["joint_position"], dtype=float)
         current = np.asarray(context["joint_positions"])[0]
         grip = np.asarray(reading["grip"], dtype=float).reshape(1)
+        if self._dagger_control_mode == "policy":
+            return TeleopAction(parts={}, driving=False)
+        if self._dagger_control_mode == "manual":
+            return TeleopAction(
+                parts={"arm": target, "end_effector": grip}, driving=True
+            )
         if self._manual_release_pending:
             self._manual_release_pending = False
             self._manual_release_reference = np.concatenate((target, grip))

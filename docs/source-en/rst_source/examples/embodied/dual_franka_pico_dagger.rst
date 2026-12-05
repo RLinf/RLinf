@@ -365,7 +365,7 @@ Setup and Run
       * - ``online_lerobot.enabled: True``
         - Streams filtered episodes directly to the actor's rolling LeRobot dataset under ``${runner.logger.log_path}/online_lerobot/rank_0/id_<N>/``.
       * - ``smooth_intervene: True``
-        - Eliminates action-chunk boundary stalls during intervention by skipping policy inference whenever the last frame of a chunk is intervened. Requires all ``env.train.teleop`` entries to be ``pico`` and one environment per pipeline stage.
+        - Eliminates action-chunk boundary stalls during intervention by skipping policy inference whenever the last frame of a chunk is intervened. For this dual-arm setup, configure a PICO controller for each arm and use one environment per pipeline stage.
       * - ``only_success: True``
         - Discards failed rollouts.
       * - ``only_save_expert: True``

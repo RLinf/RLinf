@@ -365,7 +365,7 @@
       * - ``online_lerobot.enabled: True``
         - 将过滤后的回合直接送入 actor 滚动 LeRobot 数据集，归档于 ``${runner.logger.log_path}/online_lerobot/rank_0/id_<N>/``。
       * - ``smooth_intervene: True``
-        - 消除接管期间 action chunk 边界停顿：若 chunk 末帧仍由人工接管，跳过下一次推理并继续输出兼容动作。要求 ``env.train.teleop`` 全部为 ``pico`` 且每个 pipeline stage 仅运行一个环境。
+        - 消除接管期间 action chunk 边界停顿：若 chunk 末帧仍由人工接管，跳过下一次推理并继续输出兼容动作。双臂配置为每条臂指定一个 PICO 控制器，每个 pipeline stage 运行一个环境。
       * - ``only_success: True``
         - 丢弃失败回合。
       * - ``only_save_expert: True``

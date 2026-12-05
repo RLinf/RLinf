@@ -1,5 +1,5 @@
-SO-101 Setup & SFT
-==================
+SO-101 Setup, SFT, and HG-DAgger
+================================
 
 .. figure:: https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/SO101_Follower.webp
    :align: center
@@ -7,12 +7,12 @@ SO-101 Setup & SFT
 
    SO-101 follower with its gripper. Image: Hugging Face LeRobot.
 
-Set up an SO-101 follower arm on Linux and run the complete workflow from calibration and hardware checks through leader teleoperation, LeRobot demonstration collection, OpenPI SFT, and local fixed-checkpoint evaluation.
+Calibrate the SO-101, train OpenPI from leader demonstrations, evaluate a checkpoint, and collect corrections with online HG-DAgger.
 
 Overview
 --------
 
-Every stage runs on the Linux machine wired to the arm and shares the ``SO101ReachEnv-v1`` joint-space representation across collection, SFT, and local evaluation.
+Collect demonstrations and evaluate on the Linux machine connected to the arm. The online HG-DAgger template uses a second GPU node for training and keeps inference on the robot node.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -20,7 +20,7 @@ Every stage runs on the Linux machine wired to the arm and shares the ``SO101Rea
    .. grid-item-card:: Robot
       :text-align: center
 
-      SO-101 follower · gripper · optional leader
+      SO-101 follower · gripper · leader
 
    .. grid-item-card:: Sensors & Teleop
       :text-align: center
@@ -30,12 +30,12 @@ Every stage runs on the Linux machine wired to the arm and shares the ``SO101Rea
    .. grid-item-card:: Workflow
       :text-align: center
 
-      Calibrate · Teleop & collect · OpenPI SFT · Eval
+      Calibrate · Collect · OpenPI SFT · Evaluate · HG-DAgger
 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      Linux PC · USB Feetech servos · GPU for SFT
+      Linux GPU robot node · second GPU training node for online HG-DAgger
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -51,9 +51,9 @@ Observation and Action
    * - Action
      - Canonical 6-D target (five absolute joint angles in radians plus gripper opening ``0=closed, 1=open``), padded to 32-D for ``pi05_so101_joint``.
    * - Reward
-     - Operator-labeled via keyboard during collection and evaluation (``a`` start/discard, ``b`` segment/failure, ``c`` success).
+     - Operator-labeled via keyboard during collection, evaluation, and HG-DAgger (``a`` start/discard, ``b`` segment/failure, ``c`` success, ``Space`` leader takeover in HG-DAgger).
    * - Prompt
-     - ``task_description`` in the collection and evaluation YAML configs (must match SFT).
+     - ``task_description`` in the collection, evaluation, and HG-DAgger YAML configs (must match SFT).
 
 Hardware and Safety
 -------------------
@@ -66,10 +66,12 @@ Hardware and Safety
      - Requirement
    * - Follower
      - SO-101 arm with gripper, servo controller, and kit power supply.
-   * - Leader (optional)
-     - SO-101 leader arm on a second USB serial port for teleoperation and data collection.
+   * - Leader
+     - SO-101 leader arm on a second USB serial port; required for teleoperation, demonstration collection, and online HG-DAgger.
    * - Controller machine
-     - Linux computer with USB connection(s) to the Feetech servo controller(s) and camera; GPU for OpenPI SFT and evaluation.
+     - Linux computer with USB connection(s) to the Feetech servo controller(s) and camera; requires a GPU for OpenPI SFT, evaluation, and HG-DAgger inference.
+   * - Training node (HG-DAgger)
+     - Second GPU Linux node on the same Ray cluster to train the actor during online HG-DAgger.
 
 For an unassembled arm, follow the `LeRobot SO-101 guide <https://huggingface.co/docs/lerobot/so101>`__ and assign motor IDs individually before completing the daisy chain.
 
@@ -218,10 +220,116 @@ Setup and Run
 
       Press ``a`` to start an evaluation episode, ``c`` to record success, or ``b`` to record failure.
 
+   .. tab-item:: 4. Online HG-DAgger
+
+      Start with the SO-101 SFT checkpoint. During a policy rollout, take over with
+      the leader to demonstrate a correction. As you collect episodes, the actor
+      uses the corrections to update the action expert and keeps the vision-language
+      backbone frozen. For the Franka setup, see :doc:`hg-dagger`.
+
+      **1. Prepare the two nodes**
+
+      The template needs two GPU nodes. Rank 0 trains the actor. Rank 1 runs policy
+      inference and connects to the calibrated follower, leader, camera, and
+      keyboard. Install the same RLinf revision and embodied environment on both
+      nodes and activate the environment before starting Ray.
+
+      Copy ``examples/embodiment/config/realworld_so101_hg_dagger_openpi.yaml`` to
+      ``so101_site.yaml`` in the same directory. Set the following for your deployment:
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 30 70
+
+         * - YAML section
+           - Site settings
+         * - ``actor.model``
+           - Set ``model_path`` and ``openpi_data.norm_stats_path`` to the SFT checkpoint and its statistics. Both nodes must be able to read these paths.
+         * - ``env.train.override_cfg``
+           - Use the SFT instruction for ``task_description``. Check ``reset_joint_qpos`` (radians) and ``reset_gripper_position`` (0 to 1). By default all five joints return to zero and the gripper keeps its opening.
+         * - ``env.train.teleop``
+           - Under ``so101_leader``, enter the leader's ``port`` and ``calibration_id``.
+         * - ``cluster.node_groups``
+           - In the ``so101`` group, fill in the follower's ``serial_port`` and ``calibration_id``, the camera's ``camera_serials``, and a readable ``RLINF_KEYBOARD_DEVICE``. Set ``RLINF_COMM_NET_DEVICES`` in each group to its node's interface.
+
+      Follow :doc:`/rst_source/guides/realworld_robot` to connect rank 0 (head) and rank 1 (robot) to the same Ray cluster.
+
+      From the repository root on rank 0, launch training:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_realworld_async.sh so101_site
+
+      **2. Take over during a rollout**
+
+      .. warning::
+
+         Both arms move during reset. Pressing Space powers the leader's motors
+         to move it into the follower's pose. Clear both motion paths and keep your hands off the
+         leader until alignment and the manual-control countdown finish.
+
+      Wait for the HG-DAgger ready message after each reset, then use these keys:
+
+      * ``a`` starts a policy rollout. During a rollout, it discards the episode.
+      * ``Space`` transfers control to the leader. Press it again to return control to the policy.
+      * ``c`` marks the episode successful and holds the follower's pose to end the episode safely. The archive ends at the last action before this safety hold.
+
+      The environment checks for takeover before each action. With
+      ``env.train.smooth_intervene: true``, continued manual control skips policy
+      inference between action chunks. If you hand back mid-chunk, the follower holds
+      its pose for the remaining steps. When handback is detected at the boundary
+      before inference, the next chunk uses a fresh policy prediction.
+
+      **3. Inspect the data and training**
+
+      The actor receives completed episodes at the end of each rollout round (1,000 steps) and saves a checkpoint every 200 updates (set ``runner.save_interval: -1`` to disable automatic checkpoints while keeping archives). Monitor metrics in TensorBoard as shown in Results and Troubleshooting below, and compare task success by evaluating the starting and updated checkpoints without takeovers on the same task and placements.
+
+      .. dropdown:: Intervention flags, archive knobs, and frame stats
+
+         The intervention flag records who drove each frame:
+
+         .. list-table::
+            :header-rows: 1
+            :widths: 25 75
+
+            * - Data
+              - What it contains
+            * - Online archive
+              - Each successful episode contains the executed actions. Leader-driven frames have ``intervene_flag=True``; policy actions and handback holds have ``intervene_flag=False``.
+            * - Online training windows
+              - With ``only_save_expert: true``, every non-padded step in a sampled window must have ``intervene_flag=True``.
+            * - Mixed offline SFT data
+              - Original leader demonstrations also have ``intervene_flag=True``. To combine them with corrections for offline SFT, select correction segments before merging or keep a separate source label.
+
+         Key archive and recovery knobs:
+
+         * ``algorithm.dagger.online_lerobot.data_path`` defaults to ``${runner.logger.log_path}/online_lerobot``. A new directory starts empty; reusing one restores valid shards and stops startup on incomplete or incompatible shards.
+         * ``algorithm.dagger.online_lerobot.min_frames`` defaults to ``1`` so you can verify the first update with one eligible window; raise it to collect more corrections before updates start.
+         * ``env.train.override_cfg.camera_reopen_attempts`` sets the per-step camera read and reopen budget before a step fails.
+
+         From an archive root (``online_lerobot`` by default) or a merged dataset root, print total frames, teleoperated frames, and their share:
+
+         .. code-block:: bash
+
+            python - <<'PY'
+            from pathlib import Path
+            import numpy as np
+            import pyarrow.parquet as pq
+
+            files = sorted(Path.cwd().glob("**/data/**/*.parquet"))
+            if not files:
+                raise SystemExit(f"No archived frame files in {Path.cwd()}")
+            flags = pq.read_table(files, columns=["intervene_flag"]).column(0)
+            human = np.asarray(flags.to_pylist(), dtype=bool).reshape(-1)
+            print(f"frames={human.size} teleoperated={human.sum()} share={human.mean():.1%}")
+            PY
+
 Results and Troubleshooting
 ---------------------------
 
-Monitor SFT loss on the host with ``tensorboard --logdir ./logs --port 6006`` and confirm ``norm_stats.json`` contains 32-D ``state`` and ``actions`` arrays before launching SFT or evaluation; see :doc:`Training metrics <../../reference/metrics>` for metric names.
+Monitor SFT and online HG-DAgger training on the head node with ``tensorboard --logdir ./logs --port 6006``, and confirm ``norm_stats.json`` contains 32-D ``state`` and ``actions`` arrays before launching SFT or evaluation; see :doc:`Training metrics <../../reference/metrics>` for metric names.
+
+For online HG-DAgger, compare ``train/lerobot_dataset/physical_frames`` (all received frames) with ``train/lerobot_dataset/logical_samples`` (eligible window starts), watch ``train/dagger/actor_loss``, and check the run's ``worker_logs`` directory for accepted or filtered episodes and pending frames.
 
 .. list-table::
    :header-rows: 1
