@@ -3441,7 +3441,7 @@ EOF
 
 install_fastwam_deps() {
     local fastwam_path
-    local fastwam_ref="${FASTWAM_GIT_REF:-45d8e1458921d83f8ad6cf9ce993d371208dabd0}"
+    local fastwam_ref="${FASTWAM_GIT_REF:-e8d8c3a5d579f3aa1e7588aad2505c5d012f205e}"
     local use_external_fastwam=0
     if [ -n "${FASTWAM_PATH:-}" ]; then
         use_external_fastwam=1
