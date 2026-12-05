@@ -62,6 +62,10 @@ def main():
         if not todo:
             break
 
+    if not paths:
+        raise SystemExit(
+            f"no frame rendered by {args.pool_url}; {args.out} left unchanged"
+        )
     rows = []
     for i in sorted(paths):
         st = states[i]
