@@ -6,6 +6,12 @@
 .. grid:: 1 2 2 2
    :gutter: 2
 
+   .. grid-item-card:: ALOHA（gym-aloha）
+      :link: aloha
+      :link-type: doc
+
+      使用 LeRobot ACT 评测 Transfer Cube 与 Insertion 双臂仿真任务。
+
    .. grid-item-card:: BEHAVIOR-1K
       :link: behavior
       :link-type: doc
@@ -88,6 +94,7 @@ SGLang 服务评测
    :hidden:
    :maxdepth: 2
 
+   ALOHA <aloha>
    BEHAVIOR-1K <behavior>
    LIBERO <libero>
    ManiSkill OOD <maniskill_ood>

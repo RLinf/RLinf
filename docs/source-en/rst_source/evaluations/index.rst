@@ -88,6 +88,10 @@ The matrix below covers benchmarks with ready-to-run configs under ``evaluations
      - LAFAN1 reference motion; GenCoord and MaxCoord; standing push recovery
      - ``supermimic/supermimic_lafan1_eval.yaml``, ``supermimic/supermimic_push_recovery.yaml``
      - :doc:`SuperMimic <../examples/embodied/supermimic>`
+   * - :doc:`ALOHA <guides/aloha>`
+     - ``AlohaTransferCube-v0``, ``AlohaInsertion-v0`` (``gym-aloha``)
+     - ``aloha/aloha_transfer_cube_lerobot_act_eval.yaml``, ``aloha/aloha_insertion_lerobot_act_eval.yaml``
+     - Eval only (LeRobot ACT)
    * - :doc:`RealWorld <guides/realworld>`
      - ``realworld_franka_sft_env``, ``realworld_bin_relocation``, Dual Franka
      - ``realworld/realworld_pnp_eval.yaml``, ``realworld/realworld_eval.yaml``, ``realworld/realworld_pnp_eval_dreamzero.yaml``
@@ -143,6 +147,8 @@ The evaluation runner coordinates env workers and rollout workers over channels 
         - Main embodied evaluation program.
       * - ``evaluations/run_eval.sh``
         - Unified launcher with benchmark inference, log setup, and simulator env setup.
+      * - ``evaluations/aloha/``
+        - ALOHA (``gym-aloha``) bimanual manipulation evaluation configs for LeRobot ACT.
       * - ``evaluations/behavior/``
         - BEHAVIOR-1K household evaluation configs.
       * - ``evaluations/geniesim/``
