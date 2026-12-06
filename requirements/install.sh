@@ -852,15 +852,24 @@ configure_amd() {
 # runs inside a ROCm Megatron image (e.g. rocm/primus) and reuses its torch and
 # TE the way the vendor platforms reuse theirs.
 configure_amd_agentic() {
+    # Metadata only: importing transformer_engine before torch aborts on ROCm.
     if ! python - <<'EOF' 2>/dev/null
 import importlib.metadata as metadata
 import sys
 
-names = {(d.metadata["Name"] or "").lower().replace("_", "-") for d in metadata.distributions()}
-sys.exit(0 if any(n.startswith("transformer-engine") for n in names) else 1)
+versions = {(d.metadata["Name"] or "").lower().replace("_", "-"): d.version for d in metadata.distributions()}
+rocm_torch = "+rocm" in versions.get("torch", "")
+rocm_te_torch = "transformer-engine-rocm-torch" in versions
+sys.exit(0 if rocm_torch and rocm_te_torch else 1)
 EOF
     then
-        echo "[install.sh] agentic on AMD reuses the Transformer Engine of a ROCm Megatron image such as rocm/primus; $(command -v python) has none." >&2
+        echo "[install.sh] agentic on AMD reuses the ROCm torch and Transformer Engine (transformer_engine_rocm_torch) of a ROCm Megatron image such as rocm/primus; $(command -v python) lacks them." >&2
+        exit 1
+    fi
+    local image_python_mm
+    image_python_mm=$(python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
+    if [ "$USER_SET_PYTHON" -eq 1 ] && [[ "$PYTHON_VERSION" != "$image_python_mm" && "$PYTHON_VERSION" != "$image_python_mm".* ]]; then
+        echo "[install.sh] amd: --python ${PYTHON_VERSION} does not match the image's Python ${image_python_mm}, whose torch and Transformer Engine the venv reuses." >&2
         exit 1
     fi
     configure_vendor_torch_platform "amd" "run inside a ROCm Megatron image such as rocm/primus."
@@ -877,7 +886,9 @@ EOF
         rocm rocm-sdk-core rocm-sdk-libraries rocm-bootstrap
         transformer_engine transformer_engine_rocm_torch transformer_engine_rocm7
     )
-    PLATFORM_IMAGE_SITE=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+    # Where torch itself lives: run from an activated RLinf venv, purelib is
+    # that venv, which only links the image.
+    PLATFORM_IMAGE_SITE=$(python -c "import importlib.util, os; print(os.path.dirname(importlib.util.find_spec('torch').submodule_search_locations[0]))")
     PLATFORM_VENV_HOOK=link_image_site_packages
     PLATFORM_AGENTIC_FROM_IMAGE=1
 }
@@ -1312,6 +1323,8 @@ install_nvidia_extras() {
 }
 
 install_amd_extras() {
+    # The image's Triton stack is reused as is.
+    [ "$PLATFORM_AGENTIC_FROM_IMAGE" -eq 1 ] && return 0
     # Some downstream packages (vllm and friends) import `triton` directly even
     # when running on ROCm. pytorch-triton-rocm provides the ROCm runtime but
     # is not importable as `triton`, so install the `triton` shim package at
@@ -4984,8 +4997,10 @@ install_agentic() {
         echo "[install.sh] ${engine} ${engine_ver} runs on torch 2.11: using TE 2.17, mcore 0.18, megatron-bridge."
     fi
 
-    local engine_req
-    engine_req=$(agentic_requirements_file "$engine" "$engine_ver")
+    local engine_req=""
+    if [ "$PLATFORM_AGENTIC_FROM_IMAGE" -ne 1 ]; then
+        engine_req=$(agentic_requirements_file "$engine" "$engine_ver")
+    fi
 
     uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
     if [ "$PLATFORM_AGENTIC_FROM_IMAGE" -eq 1 ]; then
