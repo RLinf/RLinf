@@ -2534,6 +2534,58 @@ def test_dreamzero_npu_patches_leave_torch_alone_off_npu(
     assert "torch_npu.contrib.transfer_to_npu" not in sys.modules
 
 
+@pytest.fixture
+def dreamzero_dit_compile(monkeypatch) -> ModuleType:
+    """DreamZero's DiT block compilation, loaded without the groot package."""
+    name = "rlinf.models.embodiment.dreamzero.dit_compile"
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf/models/embodiment/dreamzero/dit_compile.py"
+    )
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_dreamzero_dit_block_compile_keeps_state_dict_keys(dreamzero_dit_compile):
+    blocks = torch.nn.ModuleList(torch.nn.Linear(4, 4) for _ in range(2))
+    keys = list(blocks.state_dict())
+
+    dreamzero_dit_compile.compile_dit_blocks(blocks)
+
+    # A checkpoint saved from compiled blocks loads into uncompiled ones.
+    assert list(blocks.state_dict()) == keys
+    torch.nn.ModuleList(torch.nn.Linear(4, 4) for _ in range(2)).load_state_dict(
+        blocks.state_dict()
+    )
+
+
+@pytest.mark.parametrize(
+    ("shared_memory", "user_value", "expected"),
+    [
+        (101376, None, False),  # sm_120
+        (166912, None, True),  # A800 (sm_80)
+        (232448, None, True),  # H100 (sm_90)
+        (101376, "1", True),
+    ],
+)
+def test_dreamzero_dit_block_compile_mix_order_reduction(
+    dreamzero_dit_compile, monkeypatch, shared_memory, user_value, expected
+):
+    from torch._inductor import config as inductor_config
+
+    if user_value is None:
+        monkeypatch.delenv("TORCHINDUCTOR_MIX_ORDER_REDUCTION", raising=False)
+    else:
+        monkeypatch.setenv("TORCHINDUCTOR_MIX_ORDER_REDUCTION", user_value)
+
+    with inductor_config.patch({"triton.mix_order_reduction": True}):
+        dreamzero_dit_compile.configure_inductor_for_dit_blocks(shared_memory)
+        assert inductor_config.triton.mix_order_reduction is expected
+
+
 def _history_cfg():
     return OmegaConf.create(
         {
