@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -31,6 +31,9 @@ from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
+if TYPE_CHECKING:
+    from rlinf.data.schema.embodied_types import Trajectory
+
 
 @dataclasses.dataclass(frozen=True)
 class Pi0DSRLConfig:
@@ -40,6 +43,8 @@ class Pi0DSRLConfig:
     image_latent_dim: int = 64
     state_latent_dim: int = 64
     hidden_dims: tuple[int, ...] = (128, 128, 128)
+    architecture: str = "compact"
+    color_jitter: bool = True
 
 
 class Pi0DSRL(EnvIO, Pi0):
@@ -66,6 +71,44 @@ class Pi0DSRL(EnvIO, Pi0):
         )
         cfg = dsrl_cfg or Pi0DSRLConfig()
         self.dsrl_cfg = cfg
+        if cfg.architecture not in ("compact", "reference"):
+            raise ValueError(
+                f"Expected DSRL architecture compact or reference; got {cfg.architecture!r}"
+            )
+        if cfg.architecture == "reference":
+            from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+                DSRLReferenceGaussianPolicy,
+                DSRLReferenceImageEncoder,
+                DSRLReferenceQEnsemble,
+            )
+
+            self.actor_image_encoder = DSRLReferenceImageEncoder(cfg.image_latent_dim)
+            self.critic_image_encoder = DSRLReferenceImageEncoder(cfg.image_latent_dim)
+            self.actor_state_encoder = torch.nn.Identity()
+            self.critic_state_encoder = torch.nn.Identity()
+            self.dsrl_action_noise_net = DSRLReferenceGaussianPolicy(
+                cfg.image_latent_dim + cfg.state_dim,
+                cfg.action_noise_dim,
+                cfg.hidden_dims,
+                self.action_horizon,
+            )
+            self.q_head = DSRLReferenceQEnsemble(
+                cfg.state_dim,
+                cfg.image_latent_dim,
+                cfg.action_noise_dim,
+                cfg.hidden_dims,
+                cfg.num_q_heads,
+            )
+            for module in (
+                self.actor_image_encoder,
+                self.critic_image_encoder,
+                self.dsrl_action_noise_net,
+                self.q_head,
+            ):
+                module.float()
+            self.register_buffer("dsrl_updates", torch.zeros((), dtype=torch.long))
+            self._mark_fsdp_wrap_names()
+            return
         dsrl_dtype = torch.bfloat16
         input_dim = cfg.state_latent_dim + cfg.image_latent_dim
         self.dsrl_action_noise_net = GaussianPolicy(
@@ -101,18 +144,29 @@ class Pi0DSRL(EnvIO, Pi0):
     @property
     def _no_split_modules(self) -> list[str] | None:
         names = super()._no_split_modules or []
-        return list(names) + [
-            "GaussianPolicy",
-            "CompactMultiQHead",
-            "LightweightImageEncoder64",
-            "CompactStateEncoder",
-        ]
+        if self.dsrl_cfg.architecture == "reference":
+            dsrl_names = [
+                "DSRLReferenceGaussianPolicy",
+                "DSRLReferenceImageEncoder",
+                "DSRLReferenceQEnsemble",
+            ]
+        else:
+            dsrl_names = [
+                "GaussianPolicy",
+                "CompactMultiQHead",
+                "LightweightImageEncoder64",
+                "CompactStateEncoder",
+            ]
+        return list(names) + dsrl_names
 
     def _normalize_dsrl_obs(self, obs: dict[str, Any]) -> dict[str, Any]:
         if "images" in obs:
             return obs
         if "main_images" in obs:
-            return {"images": [obs["main_images"]], "states": obs["states"]}
+            normalized = {"images": [obs["main_images"]], "states": obs["states"]}
+            if self.dsrl_cfg.architecture == "reference" and "dsrl_pixels" in obs:
+                normalized["dsrl_pixels"] = obs["dsrl_pixels"]
+            return normalized
         raise ValueError(
             f"Invalid DSRL obs format: {obs.keys()}. Expected 'images' or 'main_images'."
         )
@@ -139,6 +193,9 @@ class Pi0DSRL(EnvIO, Pi0):
 
     def _actor_features(self, obs: dict[str, Any], train: bool = False):
         obs = self._normalize_dsrl_obs(obs)
+        if self.dsrl_cfg.architecture == "reference":
+            pixels, states = self._reference_inputs(obs)
+            return torch.cat([self.actor_image_encoder(pixels), states], dim=-1)
         images = self._preprocess_dsrl_images(obs["images"], train=train)
         states = self._preprocess_states(obs["states"])
         device = next(self.actor_image_encoder.parameters()).device
@@ -147,6 +204,142 @@ class Pi0DSRL(EnvIO, Pi0):
         image_features = self.actor_image_encoder(images)
         state_features = self.actor_state_encoder(states)
         return torch.cat([state_features, image_features], dim=-1)
+
+    def prepare_sac_trajectories(
+        self, trajectories: list[Trajectory]
+    ) -> list[Trajectory]:
+        """Prepare episode queries for noise-space replay.
+
+        Args:
+            trajectories: Collected rollouts with latent actions in forward_inputs.
+
+        Returns:
+            Reference episodes through the first done query, inclusive, with
+            repeated noise actions and resized pixels. Compact returns the input.
+        """
+        if self.dsrl_cfg.architecture != "reference":
+            return trajectories
+        from rlinf.models.embodiment.openpi.tasks.dsrl_reference import prepare_pixels
+
+        result = []
+        for trajectory in trajectories:
+            for single in trajectory.split(trajectory.rewards.shape[1]):
+                length = single.rewards.shape[0]
+                for name in ("dones", "terminations", "truncations"):
+                    value = getattr(single, name)
+                    if value is None:
+                        raise ValueError(f"Expected a DSRL {name} tensor; got None")
+                    if value.shape[0] == length + 1:
+                        value = value[1:]
+                    if value.shape[0] != length:
+                        raise ValueError(
+                            f"Expected {name} time length {length} or {length + 1}; "
+                            f"got shape {tuple(value.shape)}"
+                        )
+                    setattr(single, name, value)
+                done = (single.terminations | single.truncations).flatten(1).any(-1)
+                indices = done.nonzero()
+                keep = int(indices[0, 0]) + 1 if len(indices) else length
+                for name in single.__dataclass_fields__:
+                    value = getattr(single, name)
+                    if isinstance(value, torch.Tensor):
+                        setattr(single, name, value[:keep].contiguous())
+                    elif isinstance(value, dict):
+                        setattr(
+                            single,
+                            name,
+                            {k: v[:keep].contiguous() for k, v in value.items()},
+                        )
+                noise = single.forward_inputs.get("action")
+                if noise is None or noise.ndim != 4 or noise.shape[-1] != 32:
+                    raise ValueError(
+                        "Expected DSRL latent noise shaped [T,B,H,32]; "
+                        f"got {None if noise is None else tuple(noise.shape)}"
+                    )
+                if not torch.equal(noise, noise[:, :, :1].expand_as(noise)):
+                    raise ValueError(
+                        "Expected identical 32D noise across the horizon; "
+                        f"got unequal slices in shape {tuple(noise.shape)}"
+                    )
+                single.actions = noise[:, :, :1].contiguous()
+                single.forward_inputs = {}
+                for name in ("curr_obs", "next_obs"):
+                    obs = getattr(single, name)
+                    pixels = prepare_pixels(obs["main_images"].flatten(0, 1))
+                    setattr(
+                        single,
+                        name,
+                        {
+                            "main_images": pixels.permute(0, 2, 3, 1)
+                            .unsqueeze(1)
+                            .contiguous(),
+                            "states": obs["states"],
+                        },
+                    )
+                result.append(single)
+        return result
+
+    def prepare_sac_batch(self, batch: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Augment each reference observation once for all SAC forward passes.
+
+        Args:
+            batch: Device-resident replay microbatch, modified in place.
+
+        Returns:
+            The batch and whether model augmentation replaces generic DRQ.
+            Reference consumes RNG for current pixels before next pixels;
+            compact returns the unchanged batch and False.
+        """
+        if self.dsrl_cfg.architecture != "reference":
+            return batch, False
+        from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+            augment_pixels,
+            prepare_pixels,
+        )
+
+        for key in ("curr_obs", "next_obs"):
+            obs = dict(batch[key])
+            images = obs["images"] if "images" in obs else obs["main_images"]
+            obs["dsrl_pixels"] = augment_pixels(
+                prepare_pixels(images), color_jitter=self.dsrl_cfg.color_jitter
+            )
+            batch[key] = obs
+        return batch, True
+
+    def select_sac_target_parameter(self, name: str) -> bool | None:
+        """Select the reference critic for direct target EMA.
+
+        Args:
+            name: Parameter name from the wrapped online model.
+
+        Returns:
+            True for reference critic parameters, False for other reference
+            parameters, or None to retain compact target-update rules.
+        """
+        if self.dsrl_cfg.architecture != "reference":
+            return None
+        return any(part in name for part in ("critic_image_encoder", "q_head"))
+
+    def after_sac_actor_update(self) -> None:
+        """Advance the persistent reference counter after the actor/alpha phase."""
+        if self.dsrl_cfg.architecture == "reference":
+            self.dsrl_updates.add_(1)
+
+    def _reference_inputs(
+        self, obs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from rlinf.models.embodiment.openpi.tasks.dsrl_reference import prepare_pixels
+
+        pixels = obs.get("dsrl_pixels")
+        if pixels is None:
+            pixels = prepare_pixels(obs["images"])
+        device = next(self.actor_image_encoder.parameters()).device
+        states = (
+            obs["states"]
+            .reshape(pixels.shape[0], -1)
+            .to(device=device, dtype=torch.float32)
+        )
+        return pixels.to(device), states
 
     @torch.no_grad()
     def predict_action_batch(
@@ -157,9 +350,19 @@ class Pi0DSRL(EnvIO, Pi0):
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         del kwargs
         dsrl_obs = {"images": [env_obs["main_images"]], "states": env_obs["states"]}
-        noise_actions, noise_logprob, _ = self.sac_forward(
-            obs=dsrl_obs, train=False, mode=mode
-        )
+        if self.dsrl_cfg.architecture == "reference" and self.dsrl_updates.item() == 0:
+            # Before the first optimizer update, collect with the frozen policy's
+            # standard Gaussian prior, repeated across the entire horizon.
+            state = env_obs["states"]
+            noise_actions = torch.randn(
+                state.shape[0], 1, self.dsrl_cfg.action_noise_dim, device=self.device
+            )
+            noise_actions = noise_actions.expand(-1, self.action_horizon, -1)
+            noise_logprob = torch.zeros(state.shape[0], device=self.device)
+        else:
+            noise_actions, noise_logprob, _ = self.sac_forward(
+                obs=dsrl_obs, train=False, mode=mode
+            )
         observation = self.env_obs_to_observation(env_obs)
         noise = noise_actions.to(dtype=torch.float32)
         if noise.shape[-1] != self.action_dim:
@@ -190,14 +393,23 @@ class Pi0DSRL(EnvIO, Pi0):
         if obs is None:
             obs = data.get("obs", data) if data is not None else kwargs.get("obs", {})
         features = self._actor_features(obs, train=train)
-        deterministic = kwargs.get("mode", "train") == "eval"
+        deterministic = (
+            self.dsrl_cfg.architecture != "reference"
+            and kwargs.get("mode", "train") == "eval"
+        )
         action_noise, logprobs = self.dsrl_action_noise_net.sample(
             features, deterministic=deterministic
         )
         dist_params = None
         if return_dist_params:
-            dist = self.dsrl_action_noise_net.forward(features)
-            dist_params = (dist.mean, dist.stddev)
+            if self.dsrl_cfg.architecture == "reference":
+                mean, log_std = self.dsrl_action_noise_net.distribution_parameters(
+                    features
+                )
+                dist_params = (mean, log_std.exp())
+            else:
+                dist = self.dsrl_action_noise_net.forward(features)
+                dist_params = (dist.mean, dist.stddev)
         return action_noise, logprobs, dist_params
 
     def sac_q_forward(
@@ -214,6 +426,15 @@ class Pi0DSRL(EnvIO, Pi0):
         if actions is None:
             actions = kwargs.get("actions")
         obs = self._normalize_dsrl_obs(obs)
+        if self.dsrl_cfg.architecture == "reference":
+            pixels, states = self._reference_inputs(obs)
+            features = self.critic_image_encoder(pixels)
+            if detach_encoder:
+                features = features.detach()
+            actions = actions[:, 0] if actions.ndim == 3 else actions
+            return self.q_head(
+                states, features, actions.to(device=states.device, dtype=torch.float32)
+            )
         images = self._preprocess_dsrl_images(obs["images"], train=train)
         states = self._preprocess_states(obs["states"])
         device = next(self.critic_image_encoder.parameters()).device

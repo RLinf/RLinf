@@ -16,7 +16,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rlinf.data.schema.embodied_types import Trajectory
 
 
 class ForwardType(Enum):
@@ -51,6 +54,10 @@ class BasePolicy(ABC):
         - refl_forward
         - sac_forward
         - sac_q_forward
+        - prepare_sac_trajectories
+        - prepare_sac_batch
+        - select_sac_target_parameter
+        - after_sac_actor_update
         - crossq_forward
         - crossq_q_forward
         - iql_forward
@@ -104,6 +111,55 @@ class BasePolicy(ABC):
 
     def sac_q_forward(self, **kwargs):
         raise NotImplementedError
+
+    def prepare_sac_trajectories(
+        self, trajectories: list[Trajectory]
+    ) -> list[Trajectory]:
+        """Prepare collected trajectories before replay insertion.
+
+        The model may be offloaded; overrides operate on input data without
+        accessing model tensors or running a forward pass.
+
+        Args:
+            trajectories: Rollouts received by the synchronous SAC worker.
+
+        Returns:
+            Trajectories to insert into replay; unchanged by default.
+        """
+        return trajectories
+
+    def prepare_sac_batch(self, batch: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Prepare one device-resident microbatch before all SAC forward passes.
+
+        Args:
+            batch: Replay microbatch. Overrides may modify it in place without
+                accessing model parameters or running a forward pass.
+
+        Returns:
+            The prepared batch and whether model augmentation replaces generic
+            DRQ. The default returns the input and False without consuming RNG.
+        """
+        return batch, False
+
+    def select_sac_target_parameter(self, name: str) -> bool | None:
+        """Select a wrapped parameter for a model-specific target update.
+
+        Args:
+            name: Parameter name from the wrapped online model.
+
+        Returns:
+            True for direct EMA, False to skip, or None to use the worker's
+            existing target-update rules. The default is None.
+        """
+        return None
+
+    def after_sac_actor_update(self) -> None:
+        """Update model bookkeeping after a completed SAC actor/alpha phase.
+
+        Called once per rank when the actor is updated. Overrides may update
+        persistent counters, but must not run forwards or modify parameters.
+        The default leaves model state unchanged.
+        """
 
     def crossq_forward(self, **kwargs):
         raise NotImplementedError

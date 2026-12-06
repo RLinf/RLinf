@@ -271,6 +271,12 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 OmegaConf.select(model_cfg, "dsrl_state_latent_dim", default=64)
             ),
             hidden_dims=tuple(int(x) for x in hidden),
+            architecture=str(
+                OmegaConf.select(model_cfg, "dsrl_architecture", default="compact")
+            ),
+            color_jitter=bool(
+                OmegaConf.select(model_cfg, "dsrl_color_jitter", default=True)
+            ),
         )
         model = Pi0DSRL(
             pi0_config,

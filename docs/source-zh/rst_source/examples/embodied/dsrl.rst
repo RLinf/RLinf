@@ -7,7 +7,7 @@ DSRL
 
    DSRL 在噪声空间中操控冻结的扩散策略。
 
-使用 **DSRL（Diffusion Steering via Reinforcement Learning）** 对预训练的 **Pi0 扩散策略** 做强化学习微调。DSRL 在潜在噪声空间中训练轻量 SAC 智能体来引导冻结的 Pi0 策略，仅需约 500K 可训练参数。
+使用 **DSRL（Diffusion Steering via Reinforcement Learning）** 对预训练的 **Pi0 扩散策略** 做强化学习微调。DSRL 在潜在噪声空间中训练轻量 SAC 智能体来引导冻结的 Pi0 策略，紧凑版本约需 500K 可训练参数。
 
 相关论文： `Steering Your Diffusion Policy with Latent Space Reinforcement Learning <https://arxiv.org/abs/2506.15799>`_ （CoRL 2025, Wagenmaker et al.）
 
@@ -130,6 +130,36 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
          bash examples/embodiment/run_embodiment.sh libero_spatial_dsrl_openpi
 
+   .. tab-item:: OpenPI π₀.₅（参考实现）
+
+      这个可选的 PyTorch 版本在单张 A800 上使用 8 个环境训练 Spatial Task0。网络来自罗熙在 RLinf-Striding 中的实现，对齐 jaxrl2 参考实现，可训练参数约 256 万。
+
+      安装步骤见 :doc:`pi0`。准备使用状态 Token 训练的兼容 π₀.₅ SFT600 权重及配套归一化统计，在配置文件 ``examples/embodiment/config/libero_spatial_dsrl_reference_openpi_pi05.yaml`` 中填写以下路径：
+
+      .. code-block:: yaml
+
+         actor:
+           model:
+             model_path: /path/to/compatible-sft600-model
+             openpi_data:
+               norm_stats_path: /path/to/compatible-sft600-model/norm_stats.json
+
+      配好模型路径后，使用标准入口启动：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_spatial_dsrl_reference_openpi_pi05
+
+      .. dropdown:: 训练设置
+
+         此配置预测并执行 10 步动作，使用 4 步 Euler 去噪。actor、critic、target critic 和可学习温度采用 FP32；冻结的 decoder 沿用 OpenPI 的选择性混合精度。训练轮换初态。
+
+         全局累计有效模型查询（query）超过 500 次后，每轮每新增一次 query，执行 5 次 SAC 更新。每个环境仅统计到该轮首个回合结束为止的 query。rollout 收到首次更新后的 actor 前，使用标准高斯先验探索。
+
+      .. warning::
+
+         Replay 使用异步落盘。启动前请确认 `PR #1976 <https://github.com/RLinf/RLinf/pull/1976>`_ 的状态：未缓存样本可能在写入完成前就被读取。
+
 .. dropdown:: 进阶配置（可选）
 
    ``libero_spatial_dsrl_openpi.yaml`` 中主要的默认 DSRL、SAC 与环境超参数如下：
@@ -172,6 +202,8 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
 可视化与结果
 ----------------------------------------
+
+π₀.₅ 的 Spatial Task0 参考实验在单张 A800 上完成了 174,730 次 SAC 更新。记录的原生评估使用随机采样动作，在 8 个固定初态上全部成功。这些结果来自当时的实验代码；本次整合仅做过 CPU 检查，GPU 复现和完整的 150 回合评估仍待验证。
 
 运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``env/success_once`` 曲线，通过 ``env.eval.video_cfg.save_video=True`` 开启评测视频录制，完整指标和日志后端配置见 :doc:`训练指标 <../../reference/metrics>`。
 

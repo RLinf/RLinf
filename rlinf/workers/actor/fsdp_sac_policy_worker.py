@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import inspect
 import os
 from typing import Optional
 
@@ -66,12 +67,57 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         self.alpha_optimizer = None
         self.update_step = 0
         self.enable_drq = bool(getattr(self.cfg.actor, "enable_drq", False))
+        self.reference_dsrl = (
+            _openpi_is_dsrl(cfg)
+            and cfg.actor.model.openpi.get("dsrl_architecture", "compact")
+            == "reference"
+        )
+        self._pending_dsrl_queries = 0
+        if self.reference_dsrl and len(self._rollout_geometry.layout.specs) != 1:
+            raise ValueError(
+                "Reference DSRL requires one environment configuration; "
+                f"got {len(self._rollout_geometry.layout.specs)}"
+            )
+        if self.reference_dsrl and inspect.iscoroutinefunction(
+            inspect.unwrap(type(self).run_training)
+        ):
+            raise ValueError(
+                "Reference DSRL requires a synchronous run_training method; "
+                f"got asynchronous {type(self).__name__}.run_training"
+            )
+        if self.reference_dsrl:
+            fsdp_cfg = cfg.actor.fsdp_config
+            if (
+                fsdp_cfg.strategy != "fsdp"
+                or fsdp_cfg.sharding_strategy != "no_shard"
+                or fsdp_cfg.use_orig_params is not True
+            ):
+                raise ValueError(
+                    "Reference DSRL requires strategy='fsdp', "
+                    "sharding_strategy='no_shard', use_orig_params=True; "
+                    f"got strategy={fsdp_cfg.strategy!r}, "
+                    f"sharding_strategy={fsdp_cfg.sharding_strategy!r}, "
+                    f"use_orig_params={fsdp_cfg.use_orig_params!r}"
+                )
+            if cfg.env.train.auto_reset or cfg.env.train.rollout_epoch != 1:
+                raise ValueError(
+                    "Reference DSRL requires auto_reset=False and rollout_epoch=1; "
+                    f"got {cfg.env.train.auto_reset=} and {cfg.env.train.rollout_epoch=}"
+                )
+            if (
+                cfg.algorithm.critic_actor_ratio != 1
+                or cfg.algorithm.target_update_freq != 1
+            ):
+                raise ValueError(
+                    "Reference DSRL requires critic_actor_ratio=1 and target_update_freq=1; "
+                    f"got {cfg.algorithm.critic_actor_ratio=} and {cfg.algorithm.target_update_freq=}"
+                )
 
     def init_worker(self):
         self.setup_model_and_optimizer(initialize_target=True)
         self.setup_sac_components()
         self.soft_update_target_model(tau=1.0)
-        if self.use_dsrl:
+        if self.use_dsrl and not self.reference_dsrl:
             self._init_target_shadow()
         if self.cfg.actor.get("enable_offload", False):
             self.offload_param_and_grad()
@@ -117,6 +163,8 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             self.target_model_initialized = True
 
         self.use_dsrl = _openpi_is_dsrl(self.cfg)
+        if self.reference_dsrl:
+            self.torch_dtype = torch.float32
         use_dsrl = self.use_dsrl
         if use_dsrl:
             # DSRL: separate actor/critic encoders into different optimizer groups
@@ -292,7 +340,15 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                     self.model.named_parameters(),
                     self.target_model.named_parameters(),
                 ):
-                    assert name1 == name2
+                    assert name1 == name2, (
+                        f"Expected matching online/target parameter names; "
+                        f"got {name1!r} and {name2!r}"
+                    )
+                    selected = self.model.select_sac_target_parameter(name1)
+                    if selected is not None:
+                        if selected:
+                            target_param.mul_(1 - tau).add_(online_param, alpha=tau)
+                        continue
                     if "q_head" not in name1:
                         if self.target_update_type == "all":
                             target_param.data.mul_(1.0 - tau)
@@ -339,7 +395,13 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             trajectory: Trajectory = await input_channel.get(async_op=True).async_wait()
             recv_list.append(trajectory)
 
+        recv_list = self.model.prepare_sac_trajectories(recv_list)
+        previous_samples = self.replay_buffer.total_samples
         self.replay_buffer.add_trajectories(recv_list)
+        if self.reference_dsrl:
+            self._pending_dsrl_queries += (
+                self.replay_buffer.total_samples - previous_samples
+            )
 
         if self.demo_buffer is not None:
             intervene_traj_list = []
@@ -371,6 +433,10 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         if isinstance(discount, torch.Tensor):
             discount = discount.to(self.torch_dtype)
         terminations = batch["terminations"].to(self.torch_dtype)
+        if self.reference_dsrl:
+            from rlinf.models.embodiment.openpi.tasks.dsrl_reference import query_reward
+
+            rewards_for_bootstrap = query_reward(terminations)
 
         curr_obs = batch["curr_obs"]
         next_obs = batch["next_obs"]
@@ -587,7 +653,8 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         # move train_micro_batch_list to device and apply DRQ for critic/actor/alpha passes
         for i, batch in enumerate(train_micro_batch_list):
             batch = put_tensor_device(batch, device=self.device)
-            if self.enable_drq:
+            batch, augmentation_handled = self.model.prepare_sac_batch(batch)
+            if not augmentation_handled and self.enable_drq:
                 drq.apply_drq(batch["curr_obs"], pad=4)
                 drq.apply_drq(batch["next_obs"], pad=4)
             train_micro_batch_list[i] = batch
@@ -610,6 +677,8 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
 
         self.qf_optimizer.step()
         self.qf_lr_scheduler.step()
+        if self.reference_dsrl:
+            self.soft_update_target_model()
 
         metrics_data = {
             "sac/critic_loss": np.mean(gbs_critic_loss),
@@ -648,12 +717,22 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             if self.alpha_optimizer is not None:
                 self.alpha_optimizer.zero_grad()
                 gbs_alpha_loss = []
-                for batch in train_micro_batch_list:
-                    alpha_loss = self.forward_alpha(batch) / self.gradient_accumulation
-                    alpha_loss.backward()
-                    gbs_alpha_loss.append(
-                        alpha_loss.item() * self.gradient_accumulation
+                if self.reference_dsrl:
+                    # Use the pre-update Actor sample's entropy, as in jaxrl2.
+                    alpha_loss = self.entropy_temp.compute_alpha() * (
+                        float(np.mean(gbs_entropy)) - self.target_entropy
                     )
+                    alpha_loss.backward()
+                    gbs_alpha_loss.append(alpha_loss.item())
+                else:
+                    for batch in train_micro_batch_list:
+                        alpha_loss = (
+                            self.forward_alpha(batch) / self.gradient_accumulation
+                        )
+                        alpha_loss.backward()
+                        gbs_alpha_loss.append(
+                            alpha_loss.item() * self.gradient_accumulation
+                        )
                 torch.distributed.all_reduce(
                     self.entropy_temp.base_alpha.grad, op=torch.distributed.ReduceOp.AVG
                 )
@@ -685,8 +764,9 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
                     **all_actor_metrics,
                 }
             )
+            self.model.after_sac_actor_update()
         # Soft update target network
-        if self.target_model_initialized and update_targets:
+        if not self.reference_dsrl and self.target_model_initialized and update_targets:
             self.soft_update_target_model()
 
         return metrics_data
@@ -742,6 +822,44 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         )
         return mean_metric_dict
 
+    def _reference_dsrl_training_plan(self) -> tuple[int, bool]:
+        """Agree on replay gates and global UTD before any rank enters backward.
+
+        Replay is sharded by actor rank. A successful episode may contribute
+        fewer queries than a timeout, so local counts cannot control collective
+        execution. One update consumes the configured global batch across ranks;
+        UTD therefore multiplies the SUM of newly collected queries.
+        """
+        min_size = self.cfg.algorithm.replay_buffer.get("min_buffer_size", 100)
+        actor_min_size = max(min_size, self.cfg.algorithm.get("train_actor_steps", 0))
+        counts = torch.tensor(
+            [
+                self.replay_buffer.total_samples,
+                self._pending_dsrl_queries,
+                int(
+                    self.replay_buffer.total_samples > 0
+                    and self.replay_buffer.is_ready(min_size)
+                ),
+                int(self.replay_buffer.is_ready(actor_min_size)),
+            ],
+            device=self.device,
+            dtype=torch.int64,
+        )
+        torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.SUM)
+        total_samples, new_samples, ready_ranks, actor_ready_ranks = counts.tolist()
+        if total_samples <= self.cfg.algorithm.get("dsrl_warmup_transitions", 500):
+            # Preserve the reference: warmup-only rounds do not accrue updates.
+            self._pending_dsrl_queries = 0
+            return 0, False
+        if ready_ranks != self._world_size:
+            # Keep pending queries until every replay shard can supply a batch.
+            return 0, False
+        self._pending_dsrl_queries = 0
+        return (
+            new_samples * self.cfg.algorithm.get("dsrl_utd", 20),
+            actor_ready_ranks == self._world_size,
+        )
+
     @Worker.timer("run_training")
     def run_training(self):
         """SAC training using replay buffer"""
@@ -749,18 +867,24 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             self.load_param_and_grad(self.device)
             self.load_optimizer(self.device)
 
-        # Check if replay buffer has enough samples
-        min_buffer_size = self.cfg.algorithm.replay_buffer.get("min_buffer_size", 100)
-        if not self.replay_buffer.is_ready(min_buffer_size):
-            self.log_on_first_rank(
-                f"Replay buffer size {len(self.replay_buffer)} < {min_buffer_size}, skipping training"
+        if self.reference_dsrl:
+            update_epoch, train_actor = self._reference_dsrl_training_plan()
+            if update_epoch == 0:
+                return {}
+        else:
+            min_buffer_size = self.cfg.algorithm.replay_buffer.get(
+                "min_buffer_size", 100
             )
-            return {}
-
-        # Delay actor training until buffer has enough samples
-        train_actor_steps = self.cfg.algorithm.get("train_actor_steps", 0)
-        train_actor_steps = max(min_buffer_size, train_actor_steps)
-        train_actor = self.replay_buffer.is_ready(train_actor_steps)
+            if not self.replay_buffer.is_ready(min_buffer_size):
+                self.log_on_first_rank(
+                    f"Replay buffer size {len(self.replay_buffer)} < {min_buffer_size}, skipping training"
+                )
+                return {}
+            train_actor_steps = max(
+                min_buffer_size, self.cfg.algorithm.get("train_actor_steps", 0)
+            )
+            train_actor = self.replay_buffer.is_ready(train_actor_steps)
+            update_epoch = self.cfg.algorithm.get("update_epoch", 1)
 
         assert (
             self.cfg.actor.global_batch_size
@@ -776,7 +900,6 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         self.model.train()
         metrics = {}
 
-        update_epoch = self.cfg.algorithm.get("update_epoch", 1)
         for _ in range(update_epoch):
             metrics_data = self.update_one_epoch(train_actor=train_actor)
             append_to_dict(metrics, metrics_data)
