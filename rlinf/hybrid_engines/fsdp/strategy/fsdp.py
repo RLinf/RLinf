@@ -150,6 +150,49 @@ class FSDPStrategy(FSDPStrategyBase):
             )
         )
 
+    @staticmethod
+    def _has_accelerator() -> bool:
+        return (
+            Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+            and Worker.torch_device_type not in (None, "cpu")
+        )
+
+    @torch.no_grad()
+    def _sync_cpu_module_states(
+        self,
+        model: nn.Module,
+        ignored_states: list[nn.Parameter] | None,
+    ) -> None:
+        """Materialize meta modules and broadcast non-ignored CPU states across ranks."""
+        if not (
+            torch.distributed.is_initialized()
+            and self.world_size > 1
+            and self._dp_group is not None
+        ):
+            return
+        for submodule in model.modules():
+            has_meta_param = any(
+                param.is_meta for param in submodule.parameters(recurse=False)
+            )
+            has_meta_buffer = any(
+                buf.is_meta for buf in submodule.buffers(recurse=False)
+            )
+            if has_meta_param or has_meta_buffer:
+                submodule.to_empty(device=torch.device("cpu"), recurse=False)
+        src_rank = torch.distributed.get_global_rank(self._dp_group, 0)
+        ignored_set = set(ignored_states or ())
+        for param in model.parameters():
+            if param not in ignored_set:
+                torch.distributed.broadcast(
+                    param.data, src=src_rank, group=self._dp_group
+                )
+        for buf in model.buffers():
+            if buf not in ignored_set:
+                torch.distributed.broadcast(
+                    buf.data, src=src_rank, group=self._dp_group
+                )
+
     def _prepare_no_shard_states(
         self,
         model: nn.Module,
@@ -158,11 +201,7 @@ class FSDPStrategy(FSDPStrategyBase):
     ) -> tuple[list[nn.Parameter] | None, bool]:
         """Exclude frozen parameters and check whether a single root NO_SHARD unit is valid."""
         all_params = list(model.parameters())
-        has_accelerator = (
-            Worker.torch_platform is not None
-            and Worker.torch_platform.is_available()
-            and Worker.torch_device_type not in (None, "cpu")
-        )
+        has_accelerator = self._has_accelerator()
         target_device = (
             torch.device(f"{Worker.torch_device_type}:{local_rank}")
             if has_accelerator
@@ -298,15 +337,11 @@ class FSDPStrategy(FSDPStrategyBase):
         )
 
         cpu_offload = CPUOffload(offload_params=self.cfg.fsdp_config.cpu_offload)
-        device_id = (
-            local_rank
-            if (
-                Worker.torch_platform is not None
-                and Worker.torch_platform.is_available()
-                and Worker.torch_device_type not in (None, "cpu")
-            )
-            else torch.device("cpu")
-        )
+        has_accelerator = self._has_accelerator()
+        device_id = local_rank if has_accelerator else torch.device("cpu")
+        if not has_accelerator:
+            # PyTorch FSDP rejects sync_module_states=True for CPU modules.
+            self._sync_cpu_module_states(model, ignored_states)
 
         fsdp_model = FSDP(
             module=model,
@@ -315,7 +350,7 @@ class FSDPStrategy(FSDPStrategyBase):
             device_id=device_id,
             sharding_strategy=sharding_strategy,
             mixed_precision=mixed_precision,
-            sync_module_states=True,
+            sync_module_states=has_accelerator,
             device_mesh=device_mesh,
             forward_prefetch=self.cfg.fsdp_config.forward_prefetch,
             backward_prefetch=backward_prefetch,

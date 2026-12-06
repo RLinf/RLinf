@@ -589,6 +589,7 @@ def apply_fsdp2_to_model(
     """
     if config is None:
         config = {}
+    base_module = _unwrap_peft_model(module)
     wrap_policy_config = config.get("wrap_policy", {}) or {}
     use_custom_wrap_policy = any(
         key in wrap_policy_config
@@ -608,7 +609,6 @@ def apply_fsdp2_to_model(
             wrap_policy_config.get("no_split_names")
         )
     else:
-        base_module = _unwrap_peft_model(module)
         if hasattr(base_module, "language_model"):
             lang_no_split = getattr(
                 base_module.language_model, "_no_split_modules", None
@@ -643,12 +643,15 @@ def apply_fsdp2_to_model(
         _resolve_module_classes_to_wrap(module, module_classes_to_wrap)
     )
     no_split_name_set = set(no_split_names or [])
-    tie_word_embeddings = getattr(
-        getattr(module, "config", None), "tie_word_embeddings", False
+    tie_word_embeddings = bool(
+        getattr(getattr(base_module, "config", None), "tie_word_embeddings", False)
+        or getattr(getattr(module, "config", None), "tie_word_embeddings", False)
     )
     # Models that read embedding weights directly opt out of per-embedding units.
-    wrap_embeddings = not tie_word_embeddings and getattr(
-        module, "_fsdp_wrap_embeddings", True
+    wrap_embeddings = (
+        not tie_word_embeddings
+        and getattr(base_module, "_fsdp_wrap_embeddings", True)
+        and getattr(module, "_fsdp_wrap_embeddings", True)
     )
 
     modules_to_shard = []

@@ -96,6 +96,15 @@ def single_rank_env(monkeypatch):
             dist.destroy_process_group()
 
 
+@pytest.fixture
+def single_rank_cpu_mesh(single_rank_env):
+    """Build a single-rank CPU DeviceMesh backed by Gloo on both CPU and GPU hosts."""
+    from torch.distributed.device_mesh import init_device_mesh
+
+    dist.init_process_group("gloo")
+    return init_device_mesh("cpu", mesh_shape=(1,), mesh_dim_names=("fsdp",))
+
+
 def group_timeout(group: dist.ProcessGroup) -> timedelta:
     """Read the watchdog timeout a process group was created with.
 
@@ -1795,11 +1804,13 @@ def test_validate_fsdp_cfg_keeps_use_orig_params_opt_in_for_lora_and_pi0_fast(
     assert validated.fsdp_config.backward_prefetch is None
 
 
-def test_lora_wrap_policy_unwraps_peft_base_and_wraps_coarse_layers(single_rank_env):
+def test_lora_wrap_policy_unwraps_peft_base_and_wraps_coarse_layers(
+    single_rank_cpu_mesh,
+):
     from rlinf.hybrid_engines.fsdp import FSDP
     from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 
-    mesh = create_device_mesh(1)
+    mesh = single_rank_cpu_mesh
     device = torch.device("cpu")
 
     for use_orig_params in (False, True):
@@ -1892,7 +1903,7 @@ def test_lora_wrap_policy_unwraps_peft_base_and_wraps_coarse_layers(single_rank_
 
 
 def test_pi0_fast_wrap_policy_groups_uniform_dtype_blocks_and_preserves_tied_weights(
-    single_rank_env,
+    single_rank_cpu_mesh,
 ):
     from rlinf.hybrid_engines.fsdp import FSDP
     from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
@@ -1913,7 +1924,7 @@ def test_pi0_fast_wrap_policy_groups_uniform_dtype_blocks_and_preserves_tied_wei
             x = self.projector(x.float()).to(torch.bfloat16)
             return self.lm_head(x)
 
-    mesh = create_device_mesh(1)
+    mesh = single_rank_cpu_mesh
     model = _MixedPi0Fast()
     policy = get_fsdp_wrap_policy(
         module=model,
@@ -1947,13 +1958,13 @@ def test_pi0_fast_wrap_policy_groups_uniform_dtype_blocks_and_preserves_tied_wei
 
 
 def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
-    single_rank_env, monkeypatch
+    single_rank_cpu_mesh, monkeypatch
 ):
     from rlinf.hybrid_engines.fsdp import FSDP
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
 
     monkeypatch.setattr(Worker, "torch_platform", None)
-    mesh = create_device_mesh(1)
+    mesh = single_rank_cpu_mesh
     dp_group = mesh["fsdp"].get_group()
 
     no_shard_actor = validate_fsdp_cfg(
@@ -2013,7 +2024,7 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
 
 
 def test_no_shard_keeps_child_wrappers_when_use_orig_params_is_false(
-    single_rank_env, monkeypatch
+    single_rank_cpu_mesh, monkeypatch
 ):
     from rlinf.hybrid_engines.fsdp import FSDP
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
@@ -2031,7 +2042,7 @@ def test_no_shard_keeps_child_wrappers_when_use_orig_params_is_false(
             return self.value_head(self.backbone(x))
 
     monkeypatch.setattr(Worker, "torch_platform", None)
-    mesh = create_device_mesh(1)
+    mesh = single_rank_cpu_mesh
     dp_group = mesh["fsdp"].get_group()
 
     no_shard_flat_actor = validate_fsdp_cfg(
@@ -2156,8 +2167,8 @@ def test_no_shard_broadcasts_ignored_states_and_handles_meta_init_across_ranks(
     )
 
 
-def test_apply_fsdp2_to_model_unwraps_peft_base_modules(single_rank_env):
-    mesh = create_device_mesh(1)
+def test_apply_fsdp2_to_model_unwraps_peft_base_modules(single_rank_cpu_mesh):
+    mesh = single_rank_cpu_mesh
 
     wrapped_vla = apply_fsdp2_to_model(
         _ToyPeftWrapper(_ToyVLAModel()),
@@ -2179,8 +2190,10 @@ def test_apply_fsdp2_to_model_unwraps_peft_base_modules(single_rank_env):
     )
     assert wrapped_vla.base_model.language_model.layers[0].base_proj.weight.grad is None
 
+    base_policy = _Policy()
+    base_policy._fsdp_wrap_embeddings = False
     wrapped_std = apply_fsdp2_to_model(
-        _ToyPeftWrapper(_Policy()),
+        _ToyPeftWrapper(base_policy),
         {},
         mesh,
         MixedPrecisionPolicy(),
@@ -2189,6 +2202,7 @@ def test_apply_fsdp2_to_model_unwraps_peft_base_modules(single_rank_env):
     )
     assert isinstance(wrapped_std, FSDPModule)
     assert isinstance(wrapped_std.base_model.block, FSDPModule)
+    assert not isinstance(wrapped_std.base_model.block.head.table, FSDPModule)
     wrapped_std(torch.randn(2, 3)).sum().backward()
     assert wrapped_std.base_model.block.head.table.weight.grad is not None
 
@@ -2205,6 +2219,10 @@ def test_can_use_fused_adam_checks_config_device_and_dtensor_uniformity(monkeypa
         def __new__(cls):
             return torch.Tensor._make_wrapper_subclass(cls, (2, 2))
 
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            raise NotImplementedError
+
         @property
         def is_cuda(self) -> bool:
             return True
@@ -2216,6 +2234,10 @@ def test_can_use_fused_adam_checks_config_device_and_dtensor_uniformity(monkeypa
 
         def __init__(self):
             pass
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            raise NotImplementedError
 
         def __repr__(self) -> str:
             return "_CudaDTensor()"
@@ -2269,7 +2291,7 @@ def test_can_use_fused_adam_checks_config_device_and_dtensor_uniformity(monkeypa
 
 @pytest.mark.parametrize("is_lora", [True, False])
 def test_setup_model_and_optimizer_enables_input_require_grads_for_lora_checkpointing(
-    single_rank_env, monkeypatch, is_lora
+    single_rank_cpu_mesh, monkeypatch, is_lora
 ):
     import torch.utils.checkpoint
 
@@ -2305,7 +2327,7 @@ def test_setup_model_and_optimizer_enables_input_require_grads_for_lora_checkpoi
             return self.lora(hidden)
 
     monkeypatch.setattr(Worker, "torch_platform", None)
-    mesh = create_device_mesh(1)
+    mesh = single_rank_cpu_mesh
     dp_group = mesh["fsdp"].get_group()
     cfg = validate_fsdp_cfg(
         OmegaConf.create(
