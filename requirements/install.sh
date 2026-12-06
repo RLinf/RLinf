@@ -113,8 +113,6 @@ PLATFORM_COMMON_REQ_EXCLUDE_RE=""
 # Default torch-backend per platform; user can override by exporting
 # UV_TORCH_BACKEND before invoking this script.
 DEFAULT_BACKEND_NVIDIA="auto"
-# Preserve an explicit backend when the simulator pins a different Torch version.
-REQUESTED_TORCH_BACKEND="${UV_TORCH_BACKEND:-auto}"
 # AMD composes UV_TORCH_BACKEND=rocm<version>; --rocm picks the version. When
 # unset, configure_amd detects the system's ROCm version and auto-picks the
 # minimum torch version on https://download.pytorch.org/whl/torch/ that has a
@@ -704,7 +702,7 @@ configure_nvidia() {
     _rest=${_torch_ver#*.}
     _tmin=${_rest%%.*}
     if [ -n "$_torch_ver" ] && [[ "$_tmaj" =~ ^[0-9]+$ ]] && [[ "$_tmin" =~ ^[0-9]+$ ]] \
-        && { [ "$_tmaj" -gt 2 ] || { [ "$_tmaj" -eq 2 ] && [ "$_tmin" -ge 11 ]; }; }; then
+        && { [ "$_tmaj" -gt 2 ] || { [ "$_tmaj" -eq 2 ] && [ "$_tmin" -ge 11 ]; } || [[ "$ENV_NAME" == behavior && "$_torch_ver" == 2.7.0 ]]; }; then
         local _cpu_only=0
         # An explicit UV_TORCH_BACKEND=cuXXX wins over driver detection, for
         # hosts with CUDA forward-compatibility libraries installed.
@@ -734,6 +732,10 @@ configure_nvidia() {
             if [ "$_tag_rc" -eq 2 ]; then
                 exit 1
             fi
+        fi
+        if [[ "$ENV_NAME" == behavior && "$_torch_ver" == 2.7.0 && "$UV_TORCH_BACKEND" != auto && "$UV_TORCH_BACKEND" != "$_cuda_tag" ]]; then
+            echo "BEHAVIOR cannot use the requested Torch build: $UV_TORCH_BACKEND." >&2
+            return 1
         fi
         if [ "$_cpu_only" -eq 1 ]; then
             PLATFORM_TORCH_STR=""
@@ -3630,6 +3632,8 @@ install_franka_ros_realworld_env() {
 install_env_only() {
     if [ "$ENV_NAME" = "d4rl" ] || [ "$ENV_NAME" = "simple" ]; then
         PYTHON_VERSION="3.10"
+    elif [ "$ENV_NAME" = "behavior" ]; then
+        PYTHON_VERSION="3.11.14"
     elif [ "$ENV_NAME" = "arx5" ] && [ "$USER_SET_PYTHON" -eq 0 ]; then
         # The distributed ARX5 SDK contains CPython 3.12 extensions.
         PYTHON_VERSION="3.12"
@@ -3715,7 +3719,7 @@ install_env_only() {
             install_common_embodied_deps
             install_robodojo_env
             ;;
-        libero|maniskill_libero)
+        behavior|libero|maniskill_libero)
             install_common_embodied_deps
             install_${ENV_NAME}_env
             ;;
@@ -3999,33 +4003,16 @@ install_liberoplus_env() {
 }
 
 install_behavior_env() {
-    local behavior_dir
+    local behavior_dir cuda_version
     behavior_dir=$(clone_or_reuse_repo BEHAVIOR_PATH "$VENV_DIR/BEHAVIOR-1K" \
         "${GITHUB_PREFIX}https://github.com/RLinf/BEHAVIOR-1K.git" -b RLinf/v3.9 --depth 1)
+    cuda_version=$(python -c 'import torch; print(torch.version.cuda or "")')
 
-    local cuda_tag="$REQUESTED_TORCH_BACKEND" cuda_limit cuda_version
-    if [[ "$cuda_tag" == auto ]]; then
-        cuda_limit=$(detect_nvidia_driver_max_cuda) || cuda_limit=$(python -c 'import torch; print((torch.version.cuda or "12.8").replace(".", ""))')
-        cuda_tag=$(detect_nvidia_torch_cuda_tag 2.7.0 https://download.pytorch.org/whl "$cuda_limit") || {
-            echo "Could not resolve a BEHAVIOR Torch 2.7.0 CUDA wheel for this host." >&2
-            return 1
-        }
-    fi
-    case "$cuda_tag" in
-        cu118) cuda_version=11.8 ;;
-        cu126) cuda_version=12.6 ;;
-        cu128) cuda_version=12.8 ;;
-        *) echo "BEHAVIOR requires a Torch 2.7.0 CUDA build (cu118, cu126 or cu128); got $cuda_tag." >&2; return 1 ;;
-    esac
-    export UV_TORCH_BACKEND="$cuda_tag"
     pushd "$behavior_dir" >/dev/null
-    # The SDK accepts matching public versions even when their CUDA builds differ.
-    python -m pip install --index-url "https://download.pytorch.org/whl/$cuda_tag" \
-        "torch==2.7.0+$cuda_tag" "torchvision==0.22.0+$cuda_tag" "torchaudio==2.7.0+$cuda_tag"
-    ./setup.sh --cuda-version "$cuda_version" --omnigibson --bddl --joylo --confirm-no-conda --accept-nvidia-eula
-    # OmniGibson imports warp at startup and pins it in its primitives extra.
-    # Install it alongside the evaluation utilities used by RLinf.
-    uv pip install "warp-lang==1.12.0" "dm_tree>=0.1.9" "hydra-core>=1.3.2" "msgpack>=1.1.0" "gspread>=6.2.1" "open3d>=0.19.0" av "numpy<2"
+    ./setup.sh --cuda-version "$cuda_version" --omnigibson --bddl --joylo \
+        --confirm-no-conda --accept-nvidia-eula
+    uv pip install "warp-lang==1.12.0" "dm_tree>=0.1.9" "hydra-core>=1.3.2" \
+        "msgpack>=1.1.0" "gspread>=6.2.1" "open3d>=0.19.0" av "numpy<2"
     popd >/dev/null
     uv pip uninstall flash-attn || true
     uv pip install ml_dtypes==0.5.3 "huggingface-hub>=0.34.4,<1"
