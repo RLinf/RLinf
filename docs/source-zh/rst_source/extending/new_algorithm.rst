@@ -1,7 +1,7 @@
 新增算法
 ========
 
-无需修改 RLinf 的 runner 或 worker，即可注册自定义 Advantage 函数、Policy Loss 函数或 Loss 聚合函数。注册完成后，可在配置中用 ``algorithm.adv_type`` 选用 Advantage、用 ``algorithm.loss_type`` 选用 Policy Loss；LLM 与 agent 配置还可用 ``algorithm.loss_agg_func`` 选用自定义聚合函数。
+无需修改 RLinf 的 runner 或 worker，即可注册自定义 Advantage 函数、Policy Loss 函数或 Loss 聚合函数。注册完成后，可在配置中用 ``algorithm.adv_type`` 选用 Advantage、用 ``algorithm.loss_type`` 选用 Policy Loss；LLM 与 agent 配置还可用 ``algorithm.loss_agg_func`` 选用聚合函数。
 
 扩展点速览
 ----------
@@ -222,7 +222,7 @@ FSDP 与 Megatron 多 Agent worker 会把同一套 batch 字段与配置传入�
 序列级 Loss
 ~~~~~~~~~~~
 
-LLM 与 agent actor 会向 ``policy_loss()`` 传入稠密的 ``[batch, seq_len]`` 张量。可直接调用 ``sequence_masked_sum`` 和 ``sequence_masked_mean`` 沿 token 维安全归约，即使 mask 外含非有限值或整行无有效 token，前向与反向梯度均保持安全：
+LLM 与 agent actor 会向 ``policy_loss()`` 传入稠密的 ``[batch, seq_len]`` 张量。可直接调用 ``sequence_masked_sum`` 和 ``sequence_masked_mean`` 沿 token 维归约，即使 mask 外含非有限值或整行无有效 token，前向结果与反向梯度均保持安全：
 
 .. code-block:: python
 
@@ -345,7 +345,7 @@ LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-m
          bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
-         # 推理 / LLM 任务（基础 YAML 中未声明的可选键需加 + 前缀）
+         # 推理 / LLM 任务（基础 YAML 中未声明的配置项需加 + 前缀）
          bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
            algorithm.loss_type=gspo_example \
            algorithm.loss_agg_func=seq-mean-token-sum-norm \
@@ -370,7 +370,7 @@ LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-m
          bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp \
            algorithm.adv_type=centered_reward algorithm.loss_type=clipped_pg
 
-         # 推理 / LLM 任务（基础 YAML 中未声明的可选键需加 + 前缀）
+         # 推理 / LLM 任务（基础 YAML 中未声明的配置项需加 + 前缀）
          bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-fsdp \
            algorithm.loss_type=gspo_example \
            algorithm.loss_agg_func=seq-mean-token-sum-norm \
