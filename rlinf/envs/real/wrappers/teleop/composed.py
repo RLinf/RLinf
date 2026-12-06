@@ -155,10 +155,15 @@ class ComposedTeleop(TeleopDevice):
         apply_when_inactive = False
         if not driving:
             idle = set(self.group.idle_parts)
-            parts = {name: value for name, value in parts.items() if name in idle}
-            apply_when_inactive = bool(parts)
-            if not parts:
+            idle_parts = {name: value for name, value in parts.items() if name in idle}
+            if idle_parts:
+                parts = idle_parts
+                apply_when_inactive = True
+            elif self.timeout <= 0.0:
                 return TeleopSample(action=None, active=False, info=info)
+            # When a positive hold window is configured (e.g. SpaceMouse), keep
+            # the quiet teleop action (zero twist + synced gripper) so
+            # TeleopIntervention can hold control smoothly across brief pauses.
         if self.streamer is not None and self.streamer.streaming:
             # Record parts delivered outside env.step for dataset consumers.
             info = {**info, "streamed_parts": list(self.streamer.DELIVERS)}

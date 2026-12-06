@@ -147,7 +147,11 @@ class RLTPolicyRuntime:
     ) -> dict[str, Any]:
         plan.metrics["prefix/critic_updates_run"] = float(critic_updates_run)
         plan.metrics["prefix/actor_updates_run"] = float(actor_updates_run)
-        self.update_schedule.finish_updates(critic_updates_run)
+        self.update_schedule.finish_updates(
+            critic_updates_run,
+            update_step=self.update_step,
+            replay_size=int(plan.metrics.get("prefix/global_min_replay_size", 0)),
+        )
         plan.metrics["prefix/pending_update_budget"] = float(
             self.update_schedule.pending_update_budget
         )

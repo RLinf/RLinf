@@ -45,7 +45,8 @@ class KeyboardRLTPolicySwitchWrapper(KeyboardSession):
                     event = "enter_actor"
                     self._rlt_switch_flags = True
                     self.log(
-                        "Pedal 'b' pressed; switching RLT rollout to Stage2 actor."
+                        "Pedal 'b' pressed; entered RLT critical phase "
+                        "(recording active; Stage2 takes over once warmup completes)."
                     )
                 else:
                     event = "actor_already_active"
@@ -92,7 +93,8 @@ class KeyboardRLTPolicySwitchRewardWrapper(KeyboardRLTPolicySwitchWrapper):
                     event = "enter_actor"
                     self._rlt_switch_flags = True
                     self.log(
-                        "Pedal 'b' pressed; switching RLT rollout to Stage2 actor."
+                        "Pedal 'b' pressed; entered RLT critical phase "
+                        "(recording active; Stage2 takes over once warmup completes)."
                     )
                 else:
                     event = "actor_already_active"

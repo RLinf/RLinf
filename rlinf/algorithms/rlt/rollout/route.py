@@ -22,6 +22,9 @@ from rlinf.algorithms.rlt.data.transition import (
     use_per_step_transition_replay,
 )
 from rlinf.algorithms.rlt.rollout.expert import predict_expert_actions
+from rlinf.utils.logging import get_logger
+
+logger = get_logger()
 
 
 @dataclass(kw_only=True)
@@ -130,6 +133,7 @@ class UnifiedRLTRoute(RLTRoute):
         self.warmup_updates = warmup_updates
         self.default_critical_phase = bool(default_critical_phase)
         self.record_only_critical_phase = bool(record_only_critical_phase)
+        self._logged_online_ready = False
 
     def _ready_for_online(self, version: int) -> bool:
         return not self.use_schedule or int(version) >= self.warmup_updates
@@ -155,6 +159,14 @@ class UnifiedRLTRoute(RLTRoute):
         result = ctx.result
         batch_size, chunk_len, action_dim = actions.shape
         ready_for_online = self._ready_for_online(ctx.version)
+        if self.use_schedule and ready_for_online and not self._logged_online_ready:
+            self._logged_online_ready = True
+            logger.info(
+                "[RLT Rollout] Stage 2 actor weights synced (version=%d >= %d): "
+                "pressing 'b' now routes control to Stage 2 AC-MLP!",
+                int(ctx.version),
+                self.warmup_updates,
+            )
 
         default_switch = self.default_critical_phase or ctx.default_actor_switch
         critical_phase = _last_info_bool(

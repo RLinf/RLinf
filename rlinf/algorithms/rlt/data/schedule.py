@@ -18,6 +18,9 @@ from typing import Any
 import torch
 
 from rlinf.utils.distributed import all_reduce_dict
+from rlinf.utils.logging import get_logger
+
+logger = get_logger()
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,15 @@ class RLTUpdateSchedule:
         self._warmup_ready_total_transitions: int | None = None
         self._warmup_ready_total_episodes: int | None = None
         self.pending_update_budget = 0
+        self._last_logged_warmup_replay = -1
+        self._logged_buffer_ready = False
+        self._logged_warmup_complete = False
+
+    @staticmethod
+    def _is_rank0() -> bool:
+        return (
+            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        )
 
     def rollout_version(self, *, model_version: int, update_step: int) -> int:
         """Return the version used to gate online actor rollout."""
@@ -147,6 +159,44 @@ class RLTUpdateSchedule:
                 skip_reason = 2
         self.pending_update_budget = int(pending_updates)
 
+        if self._is_rank0():
+            cur_replay = int(counters["min_replay_size"])
+            if not buffer_ready:
+                if cur_replay > self._last_logged_warmup_replay:
+                    self._last_logged_warmup_replay = cur_replay
+                    logger.info(
+                        "[RLT Warmup] replay=%d/%d (need %d more) | updates=%d/%d | Rollout=Stage1",
+                        cur_replay,
+                        min_buffer_size,
+                        max(min_buffer_size - cur_replay, 0),
+                        int(update_step),
+                        warmup_required_updates,
+                    )
+            else:
+                if not self._logged_buffer_ready:
+                    self._logged_buffer_ready = True
+                    logger.info(
+                        "[RLT Warmup] Buffer ready (%d/%d)! Starting %d warmup updates...",
+                        cur_replay,
+                        min_buffer_size,
+                        warmup_required_updates,
+                    )
+                if update_step < warmup_required_updates and updates_to_run > 0:
+                    logger.info(
+                        "[RLT Warmup] updates=%d/%d (+%d) | replay=%d | Rollout=Stage1",
+                        int(update_step),
+                        warmup_required_updates,
+                        updates_to_run,
+                        cur_replay,
+                    )
+                elif update_step >= warmup_required_updates and updates_to_run > 0:
+                    logger.info(
+                        "[RLT Online] replay=%d | updates=%d (+%d) | Rollout=Stage2 (active on 'b')",
+                        cur_replay,
+                        int(update_step),
+                        updates_to_run,
+                    )
+
         metrics = {
             "prefix/update_step": float(update_step),
             "prefix/ready_for_online": float(update_step >= warmup_required_updates),
@@ -175,7 +225,13 @@ class RLTUpdateSchedule:
         metrics.update(replay_metrics or {})
         return RLTUpdatePlan(updates=updates_to_run, metrics=metrics)
 
-    def finish_updates(self, updates_run: int) -> None:
+    def finish_updates(
+        self,
+        updates_run: int,
+        *,
+        update_step: int | None = None,
+        replay_size: int | None = None,
+    ) -> None:
         """Consume update budget and reset per-train ingestion counters."""
         self.pending_update_budget = max(
             self.pending_update_budget - int(updates_run),
@@ -183,6 +239,18 @@ class RLTUpdateSchedule:
         )
         self.transitions_since_train = 0
         self.episodes_since_train = 0
+        if update_step is not None and not self._logged_warmup_complete:
+            warmup_required = int(
+                self.schedule_cfg.get("warmup_post_collect_updates", 0)
+            )
+            if int(update_step) >= warmup_required and self._is_rank0():
+                self._logged_warmup_complete = True
+                logger.info(
+                    "[RLT] ========== WARMUP COMPLETE (updates=%d/%d, replay=%s) -> Stage 2 AC-MLP ONLINE! ==========",
+                    int(update_step),
+                    warmup_required,
+                    "?" if replay_size is None else int(replay_size),
+                )
 
     def _global_counters(
         self,

@@ -136,7 +136,6 @@ class TeleopIntervention(gym.Wrapper):
         if sample.action is None:
             applied, overridden = action, False
         elif sample.active:
-            self._last_active = time.monotonic()
             applied, overridden = sample.action, True
         elif self.intervening:
             # Retain operator control for the configured hold window.
@@ -148,6 +147,11 @@ class TeleopIntervention(gym.Wrapper):
             applied, overridden = action, False
 
         obs, reward, terminated, truncated, info = self.env.step(applied)
+
+        if sample.action is not None and sample.active:
+            # Start the hold window after env.step so blocking hardware calls
+            # (e.g. a 0.6s gripper close) do not expire the timeout immediately.
+            self._last_active = time.monotonic()
 
         if overridden:
             info["intervene_action"] = applied

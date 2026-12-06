@@ -112,8 +112,10 @@ class SpaceMouse(TeleopDevice):
             self._grip = jittered_grip(is_open=False)
         elif self.right:
             self._grip = jittered_grip(is_open=True)
+        elif "gripper_open" in context:
+            self._grip = jittered_grip(is_open=bool(context["gripper_open"]))
         elif self._grip is None:
-            self._grip = jittered_grip(is_open=bool(context.get("gripper_open", True)))
+            self._grip = jittered_grip(is_open=True)
         parts["end_effector"] = self._grip.copy()
 
         moved = float(np.linalg.norm(reading["twist"])) > self.MOVEMENT_EPSILON
