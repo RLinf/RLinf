@@ -14,7 +14,7 @@
 
 import os
 import warnings
-from typing import ContextManager, Union
+from typing import ContextManager, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -39,6 +39,7 @@ from rlinf.hybrid_engines.fsdp import (
     FSDP,
     FSDPModule,
 )
+from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.optim import (
     build_adam,
     build_adamw,
@@ -137,6 +138,7 @@ class FSDPModelManager:
         self.bucket_capacity = cfg.get("sync_bucket_capacity", 128 * 1024 * 1024)
 
         self.param_names_need_sync: list[str] = None
+        self.ema: Optional[FSDPEMA] = None
 
     def _create_amp_context(self) -> ContextManager:
         """
@@ -329,9 +331,12 @@ class FSDPModelManager:
         # persist buffers' names are also recorded, which will be used for weight syncing.
         self.param_names_need_sync = collect_param_names_need_sync(module)
 
-        # build model, optimizer, lr_scheduler, grad_scaler
+        # build model, ema, optimizer, lr_scheduler, grad_scaler
         self.model = self._strategy.wrap_model(
             model=module, device_mesh=self._device_mesh
+        )
+        self.ema = FSDPEMA.from_config(
+            self.model, self._cfg.get("optim"), logger=self._logger
         )
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
@@ -402,6 +407,8 @@ class FSDPModelManager:
         self._strategy.load_checkpoint(
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
+        if self.ema is not None:
+            self.ema.load_checkpoint(self.model, load_path)
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         """
@@ -419,20 +426,29 @@ class FSDPModelManager:
         if restore_optimizer_offload:
             self.load_optimizer(self.device)
 
-        self._strategy.save_checkpoint(
-            self.model,
-            self.optimizer,
-            self.lr_scheduler,
-            save_path,
-            save_full_model_weights=self._cfg.fsdp_config.get(
+        try:
+            save_full_model_weights = self._cfg.fsdp_config.get(
                 "save_full_model_weights", True
-            ),
-        )
-
-        if restore_weight_offload:
-            self.offload_param_and_grad()
-        if restore_optimizer_offload:
-            self.offload_optimizer()
+            )
+            self._strategy.save_checkpoint(
+                self.model,
+                self.optimizer,
+                self.lr_scheduler,
+                save_path,
+                save_full_model_weights=save_full_model_weights,
+            )
+            if self.ema is not None:
+                self.ema.save_checkpoint(
+                    self.model,
+                    self._strategy,
+                    save_path,
+                    save_full_model_weights=save_full_model_weights,
+                )
+        finally:
+            if restore_weight_offload:
+                self.offload_param_and_grad()
+            if restore_optimizer_offload:
+                self.offload_optimizer()
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """
@@ -442,6 +458,8 @@ class FSDPModelManager:
             offload_grad: whether to offload gradients.
         """
         self._strategy.offload_param_and_grad(self.model, offload_grad)
+        if self.ema is not None:
+            self.ema.offload()
         self.is_weight_offloaded = True
 
     def load_param_and_grad(self, device_id: int, load_grad: bool = False) -> None:
@@ -453,6 +471,8 @@ class FSDPModelManager:
             load_grad: whether to load gradients.
         """
         self._strategy.onload_param_and_grad(self.model, device_id, load_grad)
+        if self.ema is not None:
+            self.ema.onload(self.model)
         self.is_weight_offloaded = False
 
     def offload_optimizer(self) -> None:
@@ -491,6 +511,8 @@ class FSDPModelManager:
             )
         else:
             self.grad_scaler.step(optimizer=self.optimizer)
+            if self.ema is not None:
+                self.ema.update(self.model)
 
         self.grad_scaler.update()
 
@@ -525,7 +547,14 @@ class FSDPModelManager:
         """
         total_steps = optim_config.get("total_training_steps", 0)
         num_warmup_steps = int(optim_config.get("lr_warmup_steps", -1))
-        lr_scheduler = optim_config.get("lr_scheduler", "constant")
+        lr_scheduler = optim_config.get("lr_scheduler", None)
+        if lr_scheduler is None:
+            if optim_config.get("warmup_style", None) is not None:
+                self._logger.warning(
+                    "[FSDP] `actor.optim.warmup_style` is ignored; set "
+                    "`actor.optim.lr_scheduler` explicitly. Keeping default 'constant'."
+                )
+            lr_scheduler = "constant"
         num_cycles = optim_config.get("num_cycles", 0.5)
         min_lr = optim_config.get("min_lr", 0.0)
         min_lr_rate = optim_config.get("min_lr_rate", None)
