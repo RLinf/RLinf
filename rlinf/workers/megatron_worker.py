@@ -60,10 +60,10 @@ from rlinf.utils.data_iter_utils import (
 from rlinf.utils.distributed import (
     RolloutDataBalance,
     all_reduce_int,
-    balance_rollout_groups,
     broadcast_tensor_within_pp,
     compute_rollout_metrics,
     masked_normalization,
+    receive_balanced_groups,
 )
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
@@ -149,7 +149,7 @@ class MegatronWorker(MegatronModelManager, Worker):
         self.offload_grad = self.role_cfg.offload_grad
 
         self.ref_policy_state_dict = None
-        self.is_pipeline = placement.is_pipeline
+        self.is_pipeline = self._use_streaming_pipeline(placement)
         self.placement_mode = placement._placement_mode
         self.rollout_sync_mode = placement._rollout_sync_mode
         self.enable_dp_load_balance = self.role_cfg.get("enable_dp_load_balance", False)
@@ -187,6 +187,12 @@ class MegatronWorker(MegatronModelManager, Worker):
             self.init_profiler()
 
         self._init_auto_scheduler(role)
+
+    def _use_streaming_pipeline(
+        self, placement: ModelParallelComponentPlacement
+    ) -> bool:
+        """Whether this worker streams rollout chunks through the base pipeline path."""
+        return placement.is_pipeline
 
     def _init_auto_scheduler(self, role: str):
         self.use_auto_scheduler = self.placement_mode == PlacementMode.AUTO
@@ -1334,11 +1340,16 @@ class MegatronWorker(MegatronModelManager, Worker):
         with self.worker_timer():
             if batch["rewards"].numel() == 0:
                 batch["advantages"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
                 batch["returns"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
+                return batch
             prev_values = batch["values"].cuda() if "values" in batch else None
             # Prefer recomputed_logprobs, fallback to rollout_logprobs
             logprob = batch.get("recomputed_logprobs")
@@ -1373,6 +1384,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                     # Normalization of advantages is done in run_training,
                     # so we set this argument to False here
                     normalize_advantages=False,
+                    algorithm_cfg=self.cfg.algorithm,
                 )
                 batch["advantages"] = advantages
                 if returns is not None:
@@ -1450,17 +1462,23 @@ class DynamicMegatronBatchMixin:
         )
         results = None
         if channel.is_local or self.is_data_io_rank:
-            results = [self._receive_rollout_result(channel) for _ in range(count)]
-            if not channel.is_local:
-                for result in results:
-                    result.extra_fields_train["source_dp"] = [
-                        parallel_state.get_data_parallel_rank()
-                    ] * result.num_sequence
-            if not channel.is_local and self.enable_dp_load_balance:
-                with self.worker_timer("ragged_dp_balance"):
-                    results = balance_rollout_groups(
-                        results, parallel_state.get_data_parallel_group()
-                    )
+            results = receive_balanced_groups(
+                lambda: self._receive_rollout_result(channel),
+                count,
+                is_local=channel.is_local,
+                source_rank=(
+                    None
+                    if channel.is_local
+                    else parallel_state.get_data_parallel_rank()
+                ),
+                dp_group=(
+                    None
+                    if channel.is_local
+                    else parallel_state.get_data_parallel_group()
+                ),
+                balance=self.enable_dp_load_balance,
+                timer_ctx=self.worker_timer,
+            )
         if not channel.is_local:
             with self.worker_timer("ragged_model_broadcast"):
                 results = self.broadcast(

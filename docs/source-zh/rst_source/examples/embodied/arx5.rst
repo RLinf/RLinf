@@ -1,5 +1,5 @@
-ARX X5 数据采集
-===============
+ARX X5
+======
 
 .. figure:: https://arx-global.us/assets/img/x5.webp
    :align: center
@@ -8,12 +8,12 @@ ARX X5 数据采集
 
    ARX X5 机械臂。
 
-在一台 Ubuntu 24.04 主机上用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，并合并与预览导出的 LeRobot 数据集。
+用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，合并 LeRobot 数据集后在 GPU 主机上微调 OpenPI π₀.₅，再在双臂上完成真机评估。
 
 概览
 ----
 
-本示例在单台 Ubuntu 24.04 主机上同时运行双臂 ARX X5 控制、三路 V4L2 RGB 相机与 PICO 遥操作，将成功回合直接保存为 LeRobot shard。
+本示例在 Ubuntu 24.04 控制主机上完成双臂 ARX X5 数据采集，在 GPU 主机上完成 OpenPI π₀.₅ 监督微调与真机评估（支持单工作站或双节点 Ray 集群）。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -31,12 +31,12 @@ ARX X5 数据采集
    .. grid-item-card:: 工作流
       :text-align: center
 
-      PICO 数据采集 → 合并 LeRobot → 可视化预览
+      PICO 数据采集 → OpenPI π₀.₅ SFT → 真机评估
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      1 台 Ubuntu 24.04 主机 · 2 个 CAN 适配器
+      Ubuntu 24.04 控制主机 · 2 个 CAN 适配器 · GPU 主机（SFT 与评估）
 
 观测与动作
 ~~~~~~~~~~
@@ -52,9 +52,9 @@ ARX X5 数据采集
    * - 动作
      - 20 维绝对目标，顺序为 ``[left_xyz, left_rot6d, left_gripper, right_xyz, right_rot6d, right_gripper]``。
    * - 奖励
-     - 按 PICO ``X`` 以 reward ``1`` 结束并保存回合；按 PICO ``A`` 以 reward ``0`` 结束并丢弃。
+     - 按 PICO ``X`` 以 reward ``1`` 结束回合（采集时保存，评估时记为成功）；按 PICO ``A`` 以 reward ``0`` 结束回合（采集时丢弃，评估时记为失败）。
    * - 提示词
-     - ``env.eval.override_cfg.task_description`` 写入 LeRobot 回合元数据。
+     - ``env.eval.override_cfg.task_description``\ （采集时写入 LeRobot 元数据，评估时作为策略提示词）。
 
 硬件与安全准备
 --------------
@@ -76,7 +76,7 @@ ARX X5 数据采集
 
    .. tab-item:: 1. 安装与硬件检查
 
-      **安装 RLinf 与 ARX5_beta SDK**\ ：安装 ``arx5`` 运行环境（依赖清单见 ``requirements/embodied/envs/arx5.txt``），单独克隆 `ARXroboticsX/ARX5_beta <https://github.com/ARXroboticsX/ARX5_beta>`_\ （其仓库根目录提供 ``bimanual`` 包），并在每次会话中将其加入 ``PYTHONPATH``：
+      **安装 RLinf 与 ARX5_beta SDK**\ ：安装 ``arx5`` 运行环境（依赖清单见 ``requirements/embodied/envs/arx5.txt``），单独克隆 `ARXroboticsX/ARX5_beta <https://github.com/ARXroboticsX/ARX5_beta>`_\ （其仓库根目录提供 ``bimanual`` 包），并在每次新开的终端里将其加入 ``PYTHONPATH``：
 
       .. code-block:: bash
 
@@ -103,7 +103,7 @@ ARX X5 数据采集
 
    .. tab-item:: 2. 采集与合并数据集
 
-      **设置目标回合数、频率与任务描述**\ （编辑 ``examples/embodiment/config/collect_data_dual_arx5.yaml``）：
+      **设置目标轨迹数、采集频率与任务描述**\ （编辑 ``examples/embodiment/config/collect_data_dual_arx5.yaml``）：
 
       .. code-block:: yaml
 
@@ -140,10 +140,102 @@ ARX X5 数据采集
              --output-dir "$RUN/formatted_samples" \
              --export-mp4 --mp4-fps 30
 
+   .. tab-item:: 3. 训练 OpenPI
+
+      **1. 在 GPU 主机上安装环境**
+
+      在 GPU 主机上克隆仓库并安装 ARX5 的 OpenPI 运行环境（``no_shard`` 推荐 80 GB 显存）：
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         bash requirements/install.sh embodied --env arx5 --model openpi && source .venv/bin/activate
+
+      **2. 同步合并数据集并计算归一化统计**
+
+      将控制主机上合并后的数据集复制到 GPU 主机（或让 ``ARX5_DATASET`` 指向共享存储），再使用 ``pi05_dualarx5_tcp_rot6d`` 生成 ``norm_stats.json``。将下方命令中的 SSH 用户名、主机 IP 与源路径替换为控制主机的实际信息：
+
+      .. code-block:: bash
+
+         mkdir -p ./arx5-data
+         scp -r 'user@192.168.1.20:~/RLinf/logs/arx5_run/lerobot_merged' ./arx5-data/lerobot_merged
+         export ARX5_DATASET="$(realpath ./arx5-data/lerobot_merged)"
+         python -m toolkits.lerobot.calculate_norm_stats \
+             --config-name pi05_dualarx5_tcp_rot6d \
+             --repo-id "$ARX5_DATASET"
+
+      **3. 将 π₀.₅ 基座权重转为 FP32**
+
+      下载官方 JAX ``pi05_base`` 权重，并以 ``--action-horizon 20`` 转换为 RLinf OpenPI FP32 格式（FP32 主权重对齐与 EMA 说明见 :doc:`sft_openpi`）：
+
+      .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+             --input-model ./checkpoints/jax/pi05_base \
+             --input-norm-stats "$ARX5_DATASET/norm_stats.json" \
+             --output-model ./pi05_base_openpi \
+             --output-norm-stats ./pi05_base_openpi/arx5/norm_stats.json \
+             --action-dim 32 --action-horizon 20 --max-token-len 200
+
+      **4. 启动 OpenPI SFT**
+
+      在 GPU 主机的仓库根目录启动训练（每 1,000 步保存一次 checkpoint，默认训练至 ``global_step_30000``）：
+
+      .. code-block:: bash
+
+         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_arx5_tcp_rot6d \
+             data.train_data_paths="$ARX5_DATASET" \
+             runner.logger.log_path=./logs/arx5_sft \
+             actor.model.model_path=./pi05_base_openpi \
+             actor.model.openpi_data.norm_stats_path="$ARX5_DATASET/norm_stats.json"
+
+      .. dropdown:: 可选调优（48 GB 显存 / 离散状态输入）
+
+         - **48 GB 显存：** 保持 FP32 主权重，调低 ``actor.micro_batch_size``、开启 ``gradient_checkpointing`` 或多卡启用 ``full_shard``\ （详见 :doc:`sft_openpi`）。
+         - **离散状态输入 π₀.₅：** 训练传入 ``actor.model.openpi.discrete_state_input=true``，评估传入 ``rollout.model.openpi.discrete_state_input=true``。
+
+   .. tab-item:: 4. 真机评估
+
+      更新 ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml`` 中的 CAN 接口、V4L2 相机路径，以及标签页 1 中用到的 ``camera_rotations``。启动策略前确认 PICO 追踪正常且急停开关触手可及。该配置默认 ``cluster.num_nodes: 1``，供直连双臂的单台 GPU 工作站直接运行（自动启动 Ray）。
+
+      单机评估需要同时具备标签页 3 的 ``--env arx5 --model openpi`` 环境，并将 ``ARX5_beta`` 加入 ``PYTHONPATH``。如果按标签页 1 与标签页 3 分两台主机部署，先按下方折叠栏启动双节点 Ray 集群，再执行评估命令。
+
+      将 ``ARX5_SFT_CHECKPOINT`` 指向目标 checkpoint（将 ``global_step_30000`` 替换为要评估的步数），保持 ``ARX5_NORM_STATS`` 与 ``ARX5_TASK_DESCRIPTION`` 与训练一致后启动评估：
+
+      .. code-block:: bash
+
+         export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
+         export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
+         export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
+         bash evaluations/run_eval.sh realworld_dual_arx5_openpi_pi05_eval
+
+      使用 PICO 手柄按键控制评估：按 **B** 开始回合，按 **X** 记为成功，按 **A** 记为失败。终端输出已打分回合的成功率。按 Ctrl+C 请求停止后，程序会等待双臂回位再退出。
+
+      .. dropdown:: 双节点 Ray 评估（可选）
+
+         若将 GPU 推理（rank 0）与 ARX X5 控制（rank 1）分别部署到两台主机，在评估 YAML 中将 ``cluster.num_nodes`` 改为 2，并将 ``arx5`` 节点组（``node_ranks: 1``）及硬件配置（``node_rank: 1``）改到 rank 1（详见 :doc:`../../guides/realworld_robot`）。
+
+         两台主机激活 ``.venv``，控制主机在启动 Ray 前将 ``ARX5_beta`` 目录加入 ``PYTHONPATH``，再在 GPU 主机启动评估：
+
+         .. code-block:: bash
+
+            # GPU 主机（rank 0，替换为实际 GPU 主机 IP）
+            export RLINF_NODE_RANK=0
+            ray start --head --port=6379 --node-ip-address=192.168.1.10
+
+            # 控制主机（rank 1，替换为实际 ARX5_beta 路径与主机 IP）
+            export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+            export RLINF_NODE_RANK=1
+            ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+
+         在 GPU 主机执行 ``ray status`` 确认两个节点在线（多网卡配置见 :doc:`../../guides/multi_node`）。
+
 结果与常见问题
 --------------
 
-合并后的数据集保存在 ``$RUN/lerobot_merged``，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。
+合并后的数据集保存在 ``$RUN/lerobot_merged``，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。SFT 训练可用 ``tensorboard --logdir ./logs/arx5_sft --port 6006`` 查看曲线，指标说明与独立评估选项见 :doc:`../../reference/metrics` 和 :doc:`../../evaluations/guides/realworld`。
 
 .. list-table::
    :header-rows: 1
@@ -154,17 +246,8 @@ ARX X5 数据采集
    * - OpenCV 报错 ``Could not open V4L2 camera``
      - 检查 ``ls -l /dev/video*`` 与 ``id -nG``，执行 ``sudo usermod -aG video "$USER"``，退出并重新登录后在新终端中启动，使 worker 继承 ``video`` 组权限。
    * - 报错找不到 ``bimanual`` 模块
-     - 在执行 ``collect_data.sh`` 前导出 ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
+     - 在启动采集或评估前（以及控制主机执行 ``ray start`` 前）导出 ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
    * - 录制画面倒置或侧偏
      - 在 ``collect_data_dual_arx5.yaml`` 中为对应视角设置顺时针 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）。
    * - CAN 接口打开失败或机械臂无响应
      - 重新运行 ``ARX5_beta`` 的 ``ARX_CAN_doctor``，确认 ``can1`` 与 ``can3`` 已启动且与配置中的 ``left_can_port`` / ``right_can_port`` 一致。
-
-下一步：训练 OpenPI SFT
------------------------
-
-抽查导出的 MP4 预览确认画面和轨迹正常后，可按 :doc:`sft_openpi` 中的 **自定义 LeRobot 数据集** 标签页在 ``$RUN/lerobot_merged`` 上训练 OpenPI policy：
-
-1. 按三路 RGB 视角和 20 维双臂 ``[xyz, rot6d, gripper]`` 状态与动作空间调整 ``pi0_custom``\ （或注册专用 ARX X5 dataconfig）。
-2. 使用相同的 dataconfig 名称和 ``$RUN/lerobot_merged`` 运行 ``toolkits/lerobot/calculate_norm_stats.py`` 生成 ``norm_stats.json``。
-3. 参照 :doc:`sft_openpi` 启动 ``examples/sft/run_vla_sft.sh custom_sft_openpi``，并通过命令行覆盖 ``data.train_data_paths``、``actor.model.model_path`` 与 ``actor.model.openpi_data.norm_stats_path``。

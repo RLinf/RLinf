@@ -3,7 +3,7 @@ Session Server 架构
 
 在 RLinf 中，session server 是多轮轨迹的统一数据面：它通过 HTTP（\ ``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``\ ）代理 SGLang Server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
 
-session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套 HTTP 代理与本地 Payload Channel。内置配置（\ ``session_server.enable: true``\ ）当前接入分离式异步 Runner（\ ``runner.async_mode: true``\ ）与 Megatron Actor，用于多轮文本与工具调用 Agent 训练，下文即按这一端到端流程展开；如需接入其他 Actor 后端、有状态环境或同步/自定义 Runner，请参阅 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套 HTTP 代理与本地 Payload Channel。内置配置（\ ``session_server.enable: true``\ ）当前接入分离式异步 Runner（\ ``runner.async_mode: true``\ ）与 Megatron 或 FSDP Actor，用于多轮文本与工具调用 Agent 训练，下文即按这一端到端流程展开；如需接入其他 Actor 后端、有状态环境或同步/自定义 Runner，请参阅 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
 
 端到端架构
 ----------
@@ -65,7 +65,7 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
      - 必选
      - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并为 Actor 与 Rollout 分配独立 GPU。
 
-当前内置配置默认支持 Megatron Actor 搭配多轮文本与工具调用 Agent，白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
+当前内置配置默认支持 Megatron 或 FSDP Actor 搭配多轮文本与工具调用 Agent，白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
 
 .. _session-server-custom-runner:
 

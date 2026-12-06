@@ -39,6 +39,7 @@ from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
     apply_importance_sampling_correction,
     compute_entropy_loss,
+    safe_normalize,
 )
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.runners.reasoning_runner import ReasoningRunner
@@ -1160,6 +1161,156 @@ def test_attn_implementation_passes_through_non_flash_choices(monkeypatch):
     assert resolve_attn_implementation("eager") == "eager"
 
 
+def test_msgpack_codec_roundtrips_numpy_payloads():
+    import numpy as np
+
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+    contiguous = np.arange(6, dtype=np.uint8).reshape(2, 3)
+    non_contiguous = contiguous[:, ::2]
+    payload = {
+        "codec": "ok",
+        "contiguous": contiguous,
+        "non_contiguous": non_contiguous,
+        "scalar": np.float32(1.5),
+        "zero_dim": np.array(7, dtype=np.int32),
+        "empty": np.zeros((0, 4), dtype=np.float16),
+        "nested": {"images": [np.ones((2, 2, 3), dtype=np.uint8)]},
+    }
+
+    decoded = unpack_msgpack(pack_msgpack(payload))
+
+    assert decoded["codec"] == "ok"
+    assert decoded["contiguous"].dtype == contiguous.dtype
+    assert decoded["contiguous"].flags.writeable
+    assert np.array_equal(decoded["contiguous"], contiguous)
+    assert np.array_equal(decoded["non_contiguous"], non_contiguous)
+    assert isinstance(decoded["scalar"], np.float32)
+    assert float(decoded["scalar"]) == pytest.approx(1.5)
+    assert decoded["zero_dim"].shape == ()
+    assert int(decoded["zero_dim"]) == 7
+    assert decoded["empty"].shape == (0, 4) and decoded["empty"].dtype == np.float16
+    assert np.array_equal(
+        decoded["nested"]["images"][0], payload["nested"]["images"][0]
+    )
+
+
+def test_msgpack_codec_matches_the_gateway_wire_format():
+    import msgpack
+    import numpy as np
+
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+    array = np.arange(4, dtype=np.float32)
+    raw = msgpack.unpackb(pack_msgpack({"x": array}), raw=False)
+
+    assert raw["x"][b"__ndarray__"] is True
+    assert raw["x"][b"dtype"] == array.dtype.str
+    assert tuple(raw["x"][b"shape"]) == (4,)
+    assert raw["x"][b"data"] == array.tobytes()
+
+    # The Gateway may emit string keys; both spellings must decode.
+    string_keyed = msgpack.packb(
+        {
+            "x": {
+                "__ndarray__": True,
+                "data": array.tobytes(),
+                "dtype": array.dtype.str,
+                "shape": [4],
+            }
+        },
+        use_bin_type=True,
+    )
+    assert np.array_equal(unpack_msgpack(string_keyed)["x"], array)
+
+
+def test_msgpack_codec_rejects_unsupported_dtypes():
+    import numpy as np
+
+    from rlinf.utils.msgpack_codec import pack_msgpack
+
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        pack_msgpack({"x": np.array([1 + 2j], dtype=np.complex64)})
+
+
+def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
+    import sys
+    import types
+
+    import numpy as np
+
+    from rlinf.utils import http_client as http_client_module
+    from rlinf.utils.msgpack_codec import pack_msgpack
+
+    class BlockSglang:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "sglang" or fullname.startswith("sglang."):
+                raise ImportError(f"blocked sglang import: {fullname}")
+            return None
+
+    for name in [m for m in sys.modules if m == "sglang" or m.startswith("sglang.")]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [BlockSglang(), *sys.meta_path])
+
+    captured = {}
+    response_actions = np.zeros((2, 5, 7), dtype=np.float32)
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        body = pack_msgpack({"actions": response_actions})
+        return types.SimpleNamespace(
+            ok=True,
+            status_code=200,
+            content=body,
+            headers={"content-type": "application/msgpack"},
+        )
+
+    monkeypatch.setattr(http_client_module.requests, "post", fake_post)
+    client = http_client_module.InferenceHTTPClient("http://localhost:30000")
+    request_actions = np.zeros((2, 8), dtype=np.float32)
+
+    decoded = client.post(
+        "/v1/actions/generations",
+        {"observation": {"states": request_actions}},
+        msgpack=True,
+        timeout_s=5.0,
+        max_retries=0,
+    )
+
+    assert captured["url"] == "http://localhost:30000/v1/actions/generations"
+    assert isinstance(captured["kwargs"]["data"], bytes)
+    assert captured["kwargs"]["headers"]["Content-Type"] == "application/msgpack"
+    assert captured["kwargs"]["timeout"] == 5.0
+    assert np.array_equal(decoded["actions"], response_actions)
+
+
+def test_no_proxy_env_strips_http_and_grpc_proxies_and_restores_them(monkeypatch):
+    from rlinf.utils.http_client import no_proxy_env
+
+    proxy_vars = (
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "grpc_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "GRPC_PROXY",
+    )
+    for var in proxy_vars:
+        monkeypatch.setenv(var, f"http://proxy.invalid/{var}")
+    monkeypatch.setenv("RLINF_UNRELATED_VAR", "keep")
+
+    with no_proxy_env():
+        for var in proxy_vars:
+            assert var not in os.environ
+        assert os.environ["RLINF_UNRELATED_VAR"] == "keep"
+
+    for var in proxy_vars:
+        assert os.environ[var] == f"http://proxy.invalid/{var}"
+
+
 def test_loss_weights_count_every_step_of_an_unmasked_trajectory_and_keep_filters():
     from rlinf.utils.utils import add_loss_weights
 
@@ -2081,6 +2232,81 @@ def test_critic_targets_are_fixed_real_length_rows(megatron_cpu, normalize):
         torch.testing.assert_close(batch[target], frozen[target])
 
 
+def test_megatron_actor_forwards_extra_fields_and_algorithm_cfg(megatron_cpu):
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+
+    make_worker, _ = megatron_cpu
+    worker = make_worker("actor")
+    worker.cfg.critic = {"use_critic_model": False}
+    worker.cfg.algorithm.update(
+        {
+            "adv_type": "test_megatron_custom_dynamic",
+            "group_size": 2,
+            "step_advantage_w": 0.5,
+        }
+    )
+    worker.kl_penalty_type = "low_var_kl"
+    worker._timer_metrics = {}
+
+    captured = {}
+
+    @register_advantage("test_megatron_custom_dynamic", dynamic=True)
+    def _custom_adv(
+        rewards,
+        loss_mask,
+        extra_fields,
+        prompt_lengths,
+        is_end,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["anchor_state_id"] = extra_fields["anchor_state_id"].cpu()
+        captured["prompt_lengths"] = prompt_lengths.cpu()
+        captured["is_end"] = is_end.cpu()
+        captured["step_advantage_w"] = algorithm_cfg["step_advantage_w"]
+        weight = algorithm_cfg["step_advantage_w"]
+        anchors = extra_fields["anchor_state_id"].to(rewards.dtype)
+        return [
+            mask.to(rewards.dtype) * (reward + weight * anchor)
+            for mask, reward, anchor in zip(loss_mask, rewards, anchors)
+        ], None
+
+    batch = {
+        "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([1, 2, 3, 4])],
+        "response_mask": [
+            torch.tensor([False, True, True]),
+            torch.tensor([False, False, True, True]),
+        ],
+        "rollout_logprobs": [
+            torch.tensor([0.0, -0.5, -0.5]),
+            torch.tensor([0.0, 0.0, -0.25, -0.25]),
+        ],
+        "rewards": torch.tensor([1.0, 2.0]),
+        "idx_to_traj": [0, 1],
+        "prompt_lengths": torch.tensor([1, 2], dtype=torch.int32),
+        "is_end": torch.tensor([False, True]),
+        "extra:anchor_state_id": torch.tensor([2, 6], dtype=torch.int64),
+    }
+    try:
+        batch = worker.compute_advantages_and_returns(batch)
+        torch.testing.assert_close(
+            captured["anchor_state_id"], torch.tensor([2, 6], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            captured["prompt_lengths"], torch.tensor([1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(captured["is_end"], torch.tensor([False, True]))
+        assert captured["step_advantage_w"] == 0.5
+        torch.testing.assert_close(
+            batch["advantages"][0], torch.tensor([0.0, 2.0, 2.0])
+        )
+        torch.testing.assert_close(
+            batch["advantages"][1], torch.tensor([0.0, 0.0, 5.0, 5.0])
+        )
+    finally:
+        ADV_REGISTRY.pop("test_megatron_custom_dynamic", None)
+
+
 @pytest.mark.parametrize(
     "folding_scale,with_sources",
     [
@@ -2156,6 +2382,109 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     mp.spawn(
         _empty_rollout_metrics_process,
         args=(empty_rank, str(tmp_path / "empty-metrics")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.scheduler import Worker
+    from rlinf.utils.distributed import compute_rollout_metrics
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=45),
+    )
+    Worker.torch_platform = torch.cpu
+    Worker.torch_device_type = "cpu"
+    try:
+        max_prompt_len = 4
+        training_seq_len = 8
+        response_len = training_seq_len - max_prompt_len
+        empty_result = RolloutResult(
+            num_sequence=2,
+            group_size=2,
+            prompt_lengths=[],
+            prompt_ids=[],
+            response_lengths=[],
+            response_ids=[],
+            is_end=[],
+            rewards=torch.zeros(0, dtype=torch.float32),
+            advantages=torch.zeros(0, dtype=torch.float32),
+            values=torch.zeros(0, dtype=torch.float32),
+        )
+        empty_batch = RolloutResult.merge_batches(
+            [
+                empty_result.to_actor_batch(max_prompt_len, training_seq_len, 0),
+                empty_result.to_actor_batch(max_prompt_len, training_seq_len, 0),
+            ]
+        )
+        assert empty_batch["response_mask"].shape == (0, training_seq_len)
+        assert empty_batch["advantages"].shape == (0, response_len)
+        assert empty_batch["values"].shape == (0, response_len)
+
+        if rank == empty_rank:
+            batch = empty_batch
+        else:
+            non_empty = RolloutResult(
+                num_sequence=2,
+                group_size=2,
+                prompt_lengths=[2, 3],
+                prompt_ids=[[1, 2], [1, 2, 3]],
+                response_lengths=[2, 3],
+                response_ids=[[4, 5], [4, 5, 6]],
+                is_end=[True, False],
+                rewards=torch.tensor([1.0, 3.0]),
+                advantages=torch.tensor(
+                    [[1.0, 3.0, 0.0, 0.0], [-1.0, 2.0, 5.0, 0.0]],
+                    dtype=torch.float32,
+                ),
+                values=torch.tensor(
+                    [[0.5, 1.5, 0.0, 0.0], [2.5, 3.5, 4.5, 0.0]],
+                    dtype=torch.float32,
+                ),
+            )
+            batch = non_empty.to_actor_batch(max_prompt_len, training_seq_len, 0)
+
+        metrics, prompts, responses = compute_rollout_metrics(
+            batch, max_prompt_len, response_len, dist.group.WORLD
+        )
+        assert metrics["total_num_sequence"] == 2
+        assert metrics["reward_scores"] == pytest.approx(2.0)
+        assert metrics["advantages_mean"] == pytest.approx(2.0)
+        assert metrics["advantages_min"] == pytest.approx(-1.0)
+        assert metrics["advantages_max"] == pytest.approx(5.0)
+        assert metrics["values_mean"] == pytest.approx(2.5)
+        assert metrics["values_min"] == pytest.approx(0.5)
+        assert metrics["values_max"] == pytest.approx(4.5)
+        assert prompts.tolist() == [2, 3]
+        assert responses.tolist() == [2, 3]
+
+        all_empty_metrics, all_empty_prompts, all_empty_responses = (
+            compute_rollout_metrics(
+                empty_batch, max_prompt_len, response_len, dist.group.WORLD
+            )
+        )
+        assert all_empty_metrics["total_num_sequence"] == 0
+        assert all_empty_metrics["advantages_mean"] == 0.0
+        assert all_empty_metrics["advantages_min"] == 0.0
+        assert all_empty_metrics["advantages_max"] == 0.0
+        assert all_empty_metrics["values_mean"] == 0.0
+        assert all_empty_prompts.numel() == 0
+        assert all_empty_responses.numel() == 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("empty_rank", [0, 1])
+def test_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
+    mp.spawn(
+        _empty_static_rollout_metrics_process,
+        args=(empty_rank, str(tmp_path / "empty-static-metrics")),
         nprocs=2,
         join=True,
     )
@@ -3908,3 +4237,18 @@ def test_config_importance_sampling_validation_reasoning_and_dynamic(monkeypatch
         )
         with pytest.raises(ValueError, match="Dynamic rollout batch"):
             cfg_mod.validate_searchr1_cfg(sr1_cfg)
+
+
+def test_safe_normalize_handles_single_valid_element():
+    single_mask = torch.tensor([True, False, False])
+    single_values = torch.tensor([5.0, 1.0, 2.0])
+    normalized = safe_normalize(single_values, single_mask)
+    assert torch.isfinite(normalized).all()
+    assert normalized[0].item() == pytest.approx(0.0)
+
+    multi_mask = torch.tensor([True, True, False])
+    multi_values = torch.tensor([2.0, 4.0, 99.0])
+    normalized_multi = safe_normalize(multi_values, multi_mask)
+    expected_std = multi_values[multi_mask].std()
+    expected = (multi_values - 3.0) / (expected_std + 1e-5)
+    torch.testing.assert_close(normalized_multi, expected)

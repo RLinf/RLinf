@@ -6,7 +6,13 @@ Look up the registry decorators, dispatch entrypoints, and loss helpers in ``rli
 Advantage Registry
 ------------------
 
+.. autoclass:: rlinf.algorithms.registry.AdvantageSpec
+   :members:
+   :member-order: bysource
+
 .. autofunction:: rlinf.algorithms.registry.register_advantage
+
+.. autofunction:: rlinf.algorithms.registry.get_advantage_spec
 
 .. autofunction:: rlinf.algorithms.registry.get_adv_and_returns
 

@@ -6,7 +6,13 @@ Algorithm 接口
 Advantage 注册表
 ----------------
 
+.. autoclass:: rlinf.algorithms.registry.AdvantageSpec
+   :members:
+   :member-order: bysource
+
 .. autofunction:: rlinf.algorithms.registry.register_advantage
+
+.. autofunction:: rlinf.algorithms.registry.get_advantage_spec
 
 .. autofunction:: rlinf.algorithms.registry.get_adv_and_returns
 

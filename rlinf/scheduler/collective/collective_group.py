@@ -1396,8 +1396,19 @@ class CollectiveGroup:
 
             from ..cluster import Cluster
 
+            timeout = Cluster.get_collective_timeout()
             if self._rank == 0:
-                master_port = self._worker.acquire_free_port()
+                # Bind port=0 on the TCPStore server before publishing the port
+                # so no other socket can claim it between discovery and bind.
+                store = dist.TCPStore(
+                    host_name=self._group_info.master_addr,
+                    port=0,
+                    world_size=self._group_info.world_size,
+                    is_master=True,
+                    timeout=timeout,
+                    wait_for_workers=False,
+                )
+                master_port = store.port
                 self._coll_manager.set_master_port_info(
                     self._group_info.group_name, master_port
                 )
@@ -1414,17 +1425,31 @@ class CollectiveGroup:
                         self._logger.warning(
                             f"Waiting for master port for collective group {self._group_info.group_name} to be set for {count // 1000} seconds"
                         )
+                store = dist.TCPStore(
+                    host_name=self._group_info.master_addr,
+                    port=master_port,
+                    world_size=self._group_info.world_size,
+                    is_master=False,
+                    timeout=timeout,
+                    wait_for_workers=False,
+                )
+
+            # Wait until every rank has joined the store before initializing
+            # process groups and clearing the published master port.
+            if store.add("__rlinf_init_workers__", 1) == self._group_info.world_size:
+                store.set("__rlinf_init_ready__", "1")
+            store.wait(["__rlinf_init_ready__"], timeout)
 
             self._logger.debug(
                 f"Initializing process group for collective group {self._group_info.group_name}, master address {self._group_info.master_addr}, master port {master_port}, world size {self._group_info.world_size}, rank {self._rank}"
             )
 
             self._mc_group.init(
-                init_method=f"tcp://{self._group_info.master_addr}:{master_port}",
                 world_size=self._group_info.world_size,
                 rank=self._rank,
                 group_name=self._group_info.group_name,
                 options=options,
+                store=store,
             )
 
             self._logger.debug(
