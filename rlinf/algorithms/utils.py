@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -464,7 +464,7 @@ def preprocess_loss_inputs(
             rollout_logprobs = rollout_logprobs.reshape(bsz, -1, action_dim)
         if versions is not None:
             versions = versions.reshape(bsz, -1, action_dim)
-        if kwargs.get("loss_type") == "opd":
+        if str(kwargs.get("loss_type", "")).lower() == "opd":
             assert advantages.shape == logprobs.shape, (
                 f"OPD advantages shape {advantages.shape} must match "
                 f"logprobs shape {logprobs.shape}."
@@ -539,6 +539,69 @@ def postprocess_loss_metric(metrics_data: dict) -> dict:
         elif isinstance(v, (float, int)):
             metrics_data[k] = v
     return metrics_data
+
+
+def build_policy_loss_kwargs(
+    *,
+    task_type: str,
+    algorithm_cfg: Mapping[str, Any],
+    loss_agg_func: Callable[..., torch.Tensor],
+    logprobs: torch.Tensor,
+    old_logprobs: torch.Tensor,
+    advantages: torch.Tensor,
+    loss_mask: torch.Tensor,
+    ref_logprobs: Optional[torch.Tensor] = None,
+    rollout_logprobs: Optional[torch.Tensor] = None,
+    clip_ratio_low: Optional[float] = None,
+    clip_ratio_high: Optional[float] = None,
+    clip_ratio_c: Optional[float] = None,
+    importance_sampling_fix: Optional[bool] = None,
+    importance_sampling_clip: Optional[float] = None,
+    fast_path_zero_loss_mask: bool = True,
+) -> dict[str, Any]:
+    """Build shared ``policy_loss`` kwargs for FSDP and Megatron LLM/agent actors.
+
+    Forwards ``algorithm_cfg``, optional ``ref_logprobs`` / ``rollout_logprobs``,
+    and importance-sampling settings alongside the core tensor and clipping
+    inputs so registered policy losses can read estimator-specific YAML options
+    and behavior-policy log-probabilities without subclassing the actor worker.
+    """
+    clip_ratio = algorithm_cfg.get("ratio_clip_eps", None)
+    if clip_ratio_low is None:
+        clip_ratio_low = algorithm_cfg.get("clip_ratio_low", None)
+        if clip_ratio_low is None:
+            clip_ratio_low = clip_ratio
+    if clip_ratio_high is None:
+        clip_ratio_high = algorithm_cfg.get("clip_ratio_high", None)
+        if clip_ratio_high is None:
+            clip_ratio_high = clip_ratio
+    if importance_sampling_fix is None:
+        importance_sampling_fix = bool(
+            algorithm_cfg.get("importance_sampling_fix", False)
+        )
+    if importance_sampling_clip is None:
+        importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
+
+    return {
+        "task_type": task_type,
+        "loss_type": algorithm_cfg["loss_type"],
+        "loss_agg_func": loss_agg_func,
+        "logprobs": logprobs,
+        "old_logprobs": old_logprobs,
+        "advantages": advantages,
+        "ref_logprobs": ref_logprobs,
+        "rollout_logprobs": rollout_logprobs,
+        "clip_ratio_c": clip_ratio_c,
+        "clip_ratio_low": clip_ratio_low,
+        "clip_ratio_high": clip_ratio_high,
+        "loss_mask": loss_mask,
+        "clip_log_ratio_min": algorithm_cfg.get("clip_log_ratio_min", None),
+        "clip_log_ratio_max": algorithm_cfg.get("clip_log_ratio_max", None),
+        "importance_sampling_fix": importance_sampling_fix,
+        "importance_sampling_clip": importance_sampling_clip,
+        "fast_path_zero_loss_mask": fast_path_zero_loss_mask,
+        "algorithm_cfg": algorithm_cfg,
+    }
 
 
 def expand_to_target_dim(tensor, target_shape):

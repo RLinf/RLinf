@@ -313,6 +313,8 @@ class TestLoadUserExtensions:
         worker = self._create_mock_worker()
         mock_module = types.ModuleType("mock_ext_module_idempotent")
         mock_module.register = mock.Mock()
+        reloaded_module = types.ModuleType("mock_ext_module_idempotent")
+        reloaded_module.register = mock.Mock()
         module_ref = weakref.ref(mock_module)
 
         with mock.patch.dict(
@@ -322,6 +324,9 @@ class TestLoadUserExtensions:
                 worker._load_user_extensions()
                 worker._load_user_extensions()
                 mock_module.register.assert_called_once()
+            with mock.patch("importlib.import_module", return_value=reloaded_module):
+                worker._load_user_extensions()
+                reloaded_module.register.assert_called_once()
 
         del mock_module
         gc.collect()
