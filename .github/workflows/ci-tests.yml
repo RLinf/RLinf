@@ -119,6 +119,7 @@ jobs:
               - 'examples/embodiment/config/*/**'
               # The SuperMimic CI configs build on this recipe.
               - 'examples/embodiment/config/supermimic*.yaml'
+              - 'examples/embodiment/config/libero_spatial_dsrl_reference_openpi_pi05.yaml'
               - 'examples/diffusion/**'
               - 'examples/reward/**'
               - 'tests/e2e_tests/embodied/**'
@@ -210,6 +211,8 @@ jobs:
             unit_test_filter: &unit
               - 'examples/agent/tools/search_local_server_qdrant/**'
               - *shared
+              - 'rlinf/workers/actor/fsdp_sac_policy_worker.py'
+              - 'examples/embodiment/config/libero_spatial_dsrl_reference_openpi_pi05.yaml'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'

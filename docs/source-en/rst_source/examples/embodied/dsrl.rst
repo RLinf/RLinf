@@ -8,7 +8,7 @@ DSRL
    DSRL steers a frozen diffusion policy in noise space.
 
 Train a pre-trained **Pi0 diffusion policy** with **DSRL (Diffusion Steering via Reinforcement Learning)** in RLinf.
-DSRL steers a frozen Pi0 policy by training a lightweight SAC agent in the latent noise space, achieving RL fine-tuning with minimal trainable parameters (~500K).
+DSRL steers a frozen Pi0 policy by training a lightweight SAC agent in the latent noise space, achieving RL fine-tuning with ~500K trainable parameters in the compact variant.
 
 Paper: `Steering Your Diffusion Policy with Latent Space Reinforcement Learning <https://arxiv.org/abs/2506.15799>`_ (CoRL 2025, Wagenmaker et al.)
 
@@ -131,6 +131,36 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
          bash examples/embodiment/run_embodiment.sh libero_spatial_dsrl_openpi
 
+   .. tab-item:: OpenPI π₀.₅ (Reference)
+
+      This optional PyTorch variant trains on Spatial Task0 with eight environments on one A800. It uses the networks contributed by Luoxi in RLinf-Striding, aligned with the jaxrl2 reference implementation, with about 2.56M trainable parameters.
+
+      Follow :doc:`pi0` for installation. Prepare compatible π₀.₅ SFT600 weights trained with state tokens and their matching normalization statistics. Set these two paths in ``examples/embodiment/config/libero_spatial_dsrl_reference_openpi_pi05.yaml``:
+
+      .. code-block:: yaml
+
+         actor:
+           model:
+             model_path: /path/to/compatible-sft600-model
+             openpi_data:
+               norm_stats_path: /path/to/compatible-sft600-model/norm_stats.json
+
+      Launch with the standard runner after setting the model paths:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_spatial_dsrl_reference_openpi_pi05
+
+      .. dropdown:: Training Settings
+
+         The recipe uses a 10-step action horizon and chunk, four Euler denoising steps, and FP32 actor, critic, target critic, and learned temperature. The frozen decoder keeps OpenPI's selective mixed precision. Training cycles through initial poses.
+
+         After collecting more than 500 valid queries globally, each round runs five SAC updates per newly collected query. Queries through the first episode end count toward this budget. Gaussian-prior exploration continues until the first actor update reaches rollout.
+
+      .. warning::
+
+         The replay settings use asynchronous disk saving. Check the status of `PR #1976 <https://github.com/RLinf/RLinf/pull/1976>`_ before launching: an uncached sample can be read before its pending save completes.
+
 .. dropdown:: Advanced configuration (optional)
 
    Key default DSRL, SAC, and environment hyperparameters in ``libero_spatial_dsrl_openpi.yaml``:
@@ -173,6 +203,8 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
 Visualization and Results
 -------------------------
+
+The reference π₀.₅ experiment on Spatial Task0 reached 174,730 SAC updates on one A800. Its recorded native evaluation succeeded on all eight fixed initial poses, using stochastic actions. These results come from the original experiment; this integration has only been checked on CPU. GPU reproduction and a full 150-episode evaluation remain unverified.
 
 Monitor ``env/success_once`` with ``tensorboard --logdir ./logs --port 6006``, enable rollout video recording with ``env.eval.video_cfg.save_video=True``, and see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends.
 
