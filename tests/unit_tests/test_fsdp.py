@@ -1956,6 +1956,31 @@ def test_pi0_fast_wrap_policy_groups_uniform_dtype_blocks_and_preserves_tied_wei
     assert all(p.grad is not None for p in wrapped.projector.parameters())
     assert all(p.grad is None for p in wrapped.layers[0].parameters())
 
+    mixed_grad_model = _MixedPi0Fast()
+    mixed_grad_model.projector[0].weight.requires_grad_(False)
+    mixed_grad_model.projector[0].bias.requires_grad_(False)
+    default_policy = get_fsdp_wrap_policy(
+        module=mixed_grad_model,
+        config=OmegaConf.create({"use_orig_params": False}),
+        is_lora=False,
+        model_type="pi0_fast",
+    )
+    wrapped_default = FSDP(
+        mixed_grad_model,
+        auto_wrap_policy=default_policy,
+        device_id=torch.device("cpu"),
+        device_mesh=mesh,
+        use_orig_params=False,
+    )
+    assert not isinstance(wrapped_default.projector, FSDP)
+    assert isinstance(wrapped_default.projector[0], FSDP)
+    assert isinstance(wrapped_default.projector[1], FSDP)
+    wrapped_default(
+        torch.tensor([[1, 2, 3]], dtype=torch.long)
+    ).float().sum().backward()
+    assert wrapped_default.projector[0]._handle.flat_param.grad is None
+    assert wrapped_default.projector[1]._handle.flat_param.grad is not None
+
 
 def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
     single_rank_cpu_mesh, monkeypatch
@@ -1974,7 +1999,7 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
                 "fsdp_config": {
                     "sharding_strategy": "no_shard",
                     "use_orig_params": True,
-                    "mixed_precision": {"param_dtype": "bf16"},
+                    "mixed_precision": {"param_dtype": None},
                 },
             }
         )
@@ -1989,17 +2014,47 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
     assert wrapped_no_shard.head.weight.grad is not None
     assert wrapped_no_shard.frozen.proj.weight.grad is None
 
-    # Frozen fp32 weights under bf16 mixed precision cannot be ignored; keep
-    # child wrappers so frozen and trainable weights do not share a root unit.
-    wrapped_fp32 = FSDPStrategy(no_shard_actor, 1, dp_group=dp_group).wrap_model(
-        _FrozenBackboneModel().to(torch.float32), mesh
-    )
-    assert isinstance(wrapped_fp32.frozen, FSDP)
-    assert wrapped_fp32.frozen._handle.flat_param.numel() == 64
-    assert not wrapped_fp32.frozen._handle.flat_param.requires_grad
-    wrapped_fp32(torch.randn(2, 8, dtype=torch.float32)).float().sum().backward()
-    assert wrapped_fp32.head.weight.grad is not None
-    assert wrapped_fp32.frozen._handle.flat_param.grad is None
+    # All-trainable multi-unit models (zero frozen weights) keep child wrappers.
+    all_trainable = _FrozenBackboneModel()
+    all_trainable.frozen.proj.weight.requires_grad_(True)
+    wrapped_all_trainable = FSDPStrategy(
+        no_shard_actor, 1, dp_group=dp_group
+    ).wrap_model(all_trainable, mesh)
+    assert isinstance(wrapped_all_trainable.frozen, FSDP)
+    wrapped_all_trainable(
+        torch.randn(2, 8, dtype=torch.bfloat16)
+    ).float().sum().backward()
+    assert wrapped_all_trainable.frozen.proj.weight.grad is not None
+    assert wrapped_all_trainable.head.weight.grad is not None
+
+    # Low-precision param_dtype keeps child wrappers and handles so models that
+    # cast uint8 -> fp32 inside forward() still get child cast_forward_inputs.
+    class _Uint8PreprocessModel(_FrozenBackboneModel):
+        def forward(self, raw: torch.Tensor) -> torch.Tensor:
+            fp32_features = raw.float() / 255.0
+            return self.head(self.frozen(fp32_features))
+
+    for use_orig_params in (False, True):
+        bf16_mp_actor = validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "is_lora": False},
+                    "fsdp_config": {
+                        "sharding_strategy": "no_shard",
+                        "use_orig_params": use_orig_params,
+                        "mixed_precision": {"param_dtype": "bf16"},
+                    },
+                }
+            )
+        )
+        wrapped_bf16_mp = FSDPStrategy(bf16_mp_actor, 1, dp_group=dp_group).wrap_model(
+            _Uint8PreprocessModel(), mesh
+        )
+        assert isinstance(wrapped_bf16_mp.frozen, FSDP)
+        assert wrapped_bf16_mp.frozen._handle is not None
+        raw = torch.randint(0, 255, (2, 8), dtype=torch.uint8)
+        wrapped_bf16_mp(raw).float().sum().backward()
+        assert wrapped_bf16_mp.frozen._handle.flat_param.grad is None
 
     full_shard_actor = validate_fsdp_cfg(
         OmegaConf.create(
@@ -2103,6 +2158,7 @@ def _no_shard_multirank_worker(
             OmegaConf.create(
                 {
                     "model": {"model_type": "qwen2.5", "is_lora": False},
+                    "optim": {"clip_grad": 1.0},
                     "fsdp_config": {
                         "sharding_strategy": "no_shard",
                         "use_orig_params": True,
@@ -2119,24 +2175,48 @@ def _no_shard_multirank_worker(
         with (
             patch.dict(os.environ, {"LOCAL_RANK": str(rank)}),
             patch.object(Worker, "torch_platform", platform_stub),
-            patch.object(Worker, "torch_device_type", "cpu"),
+            patch.object(Worker, "torch_device_type", None),
         ):
             strategy = FSDPStrategy(actor_cfg, world_size=2, dp_group=dp_group)
-            if use_meta_on_nonzero_rank and rank != 0:
-                with torch.device("meta"):
-                    model = _FrozenBackboneModel().to(torch.float32)
-            else:
-                model = _FrozenBackboneModel().to(torch.float32)
-                with torch.no_grad():
-                    model.frozen.proj.weight.fill_(2.0 if rank == 0 else -3.0)
-                    model.head.weight.fill_(1.0 if rank == 0 else -1.0)
+            if use_meta_on_nonzero_rank:
+
+                class _TiedModel(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.embed = nn.Embedding(8, 8)
+                        self.lm_head = nn.Linear(8, 8, bias=False)
+                        self.lm_head.weight = self.embed.weight
+
+                    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+                        return self.lm_head(self.embed(ids))
+
+                if rank != 0:
+                    with torch.device("meta"):
+                        model = _TiedModel()
+                else:
+                    model = _TiedModel()
+                    with torch.no_grad():
+                        model.embed.weight.fill_(1.5)
+                wrapped = strategy.wrap_model(model, mesh)
+                assert wrapped.embed.weight is wrapped.lm_head.weight
+                torch.testing.assert_close(
+                    wrapped.embed.weight.detach(),
+                    torch.full((8, 8), 1.5),
+                )
+                wrapped(torch.tensor([[1, 2]], dtype=torch.long)).sum().backward()
+                assert wrapped.embed.weight.grad is not None
+                grad_norm = strategy.clip_grad_norm_(wrapped)
+                assert grad_norm > 0.0
+                return
+
+            model = _FrozenBackboneModel().to(torch.float32)
+            with torch.no_grad():
+                model.frozen.proj.weight.fill_(2.0 if rank == 0 else -3.0)
+                model.head.weight.fill_(1.0 if rank == 0 else -1.0)
 
             wrapped = strategy.wrap_model(model, mesh)
-            if use_meta_on_nonzero_rank:
-                assert isinstance(wrapped.frozen, FSDP)
-            else:
-                assert not isinstance(wrapped.frozen, FSDP)
-                assert wrapped._handle.flat_param.numel() == 64
+            assert not isinstance(wrapped.frozen, FSDP)
+            assert wrapped._handle.flat_param.numel() == 64
 
             torch.testing.assert_close(
                 wrapped.frozen.proj.weight.detach(),
@@ -2144,10 +2224,7 @@ def _no_shard_multirank_worker(
             )
             wrapped(torch.ones(2, 8)).sum().backward()
             assert wrapped.head.weight.grad is not None
-            if use_meta_on_nonzero_rank:
-                assert wrapped.frozen._handle.flat_param.grad is None
-            else:
-                assert wrapped.frozen.proj.weight.grad is None
+            assert wrapped.frozen.proj.weight.grad is None
     finally:
         dist.destroy_process_group()
 
@@ -2216,8 +2293,8 @@ def test_can_use_fused_adam_checks_config_device_and_dtensor_uniformity(monkeypa
 
     class _CudaPlainTensor(torch.Tensor):
         @staticmethod
-        def __new__(cls):
-            return torch.Tensor._make_wrapper_subclass(cls, (2, 2))
+        def __new__(cls, dtype: torch.dtype = torch.float32):
+            return torch.Tensor._make_wrapper_subclass(cls, (2, 2), dtype=dtype)
 
         @classmethod
         def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
@@ -2260,6 +2337,7 @@ def test_can_use_fused_adam_checks_config_device_and_dtensor_uniformity(monkeypa
         return manager
 
     cuda_plain = _CudaPlainTensor()
+    cuda_int = _CudaPlainTensor(dtype=torch.int64)
     cuda_dtensor = _CudaDTensor()
     cpu_plain = torch.ones(2, 2)
     assert not isinstance(cuda_plain, DTensor)
@@ -2276,6 +2354,7 @@ def test_can_use_fused_adam_checks_config_device_and_dtensor_uniformity(monkeypa
     manager = _make_manager()
     assert manager._can_use_fused_adam([]) is False
     assert manager._can_use_fused_adam([cuda_plain]) is True
+    assert manager._can_use_fused_adam([cuda_int]) is False
     assert manager._can_use_fused_adam([cuda_dtensor]) is True
     assert manager._can_use_fused_adam([cuda_dtensor, cuda_plain]) is False
     assert manager._can_use_fused_adam([cpu_plain]) is False
@@ -2389,14 +2468,44 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
 
         monkeypatch.setattr(torch.optim, attr, _reject_fused)
 
-    adam_fallback = build_adam([nn.Parameter(torch.ones(4))], fused=True)
+    adam_fallback = build_adam(
+        [nn.Parameter(torch.ones(4))], fused=True, capturable=True
+    )
     adamw_fallback = build_adamw(
         [nn.Parameter(torch.ones(4))], eps=1e-8, weight_decay=0.01, fused=True
     )
     assert isinstance(adam_fallback, orig_adam)
     assert isinstance(adamw_fallback, orig_adamw)
     assert not adam_fallback.defaults.get("fused", False)
+    assert adam_fallback.defaults.get("capturable", False) is True
     assert not adamw_fallback.defaults.get("fused", False)
+
+    import rlinf.hybrid_engines.fsdp.fsdp_model_manager as manager_mod
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    monkeypatch.setattr(torch.optim, "AdamW", orig_adamw)
+    monkeypatch.setattr(
+        manager_mod,
+        "warmup_optimizer_state",
+        lambda opt: (_ for _ in ()).throw(RuntimeError("step kernel unsupported"))
+        if opt.defaults.get("fused", False)
+        else None,
+    )
+    manager = object.__new__(FSDPModelManager)
+    manager._cfg = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "is_lora": False},
+                "optim": {"lr": 1e-3, "adam_beta1": 0.9, "adam_beta2": 0.95},
+                "fsdp_config": {"sharding_strategy": "no_shard", "mixed_precision": {}},
+            }
+        )
+    )
+    manager._logger = logging.getLogger(__name__)
+    manager.store_requires_grad_param_name = []
+    monkeypatch.setattr(manager, "_can_use_fused_adam", lambda params: True)
+    built = manager.build_optimizer(nn.Linear(4, 4))
+    assert not built.defaults.get("fused", False)
 
 
 class _CausalLanguageModel(nn.Module):

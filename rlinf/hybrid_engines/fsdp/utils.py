@@ -225,12 +225,9 @@ def _unwrap_peft_model(module: torch.nn.Module) -> torch.nn.Module:
     """Return the underlying model when ``module`` is wrapped by ``PeftModel``."""
     get_base_model = getattr(module, "get_base_model", None)
     if callable(get_base_model):
-        try:
-            base = get_base_model()
-            if isinstance(base, torch.nn.Module):
-                return base
-        except Exception:
-            pass
+        base = get_base_model()
+        if isinstance(base, torch.nn.Module):
+            return base
     return module
 
 
@@ -259,6 +256,8 @@ def _module_has_single_floating_dtype(module: torch.nn.Module) -> bool:
 
 def _collect_pi0_fast_wrap_modules(
     root_module: torch.nn.Module,
+    *,
+    require_uniform_requires_grad: bool = False,
 ) -> set[torch.nn.Module]:
     """Collect the coarsest non-root executable modules with one floating dtype."""
     shared_params = _collect_shared_params(root_module)
@@ -273,19 +272,25 @@ def _collect_pi0_fast_wrap_modules(
                 visit(child)
             return
 
+        params = list(module.parameters())
         has_shared = bool(shared_params) and any(
-            param in shared_params for param in module.parameters()
+            param in shared_params for param in params
         )
         has_layer_list = any(
             isinstance(sub, torch.nn.ModuleList)
             for sub in module.modules()
             if sub is not module
         )
+        uniform_grad = (
+            not require_uniform_requires_grad
+            or len({param.requires_grad for param in params}) <= 1
+        )
         if (
             not is_root
             and not has_shared
             and not has_layer_list
             and _module_has_single_floating_dtype(module)
+            and uniform_grad
         ):
             wrap_modules.add(module)
             return
@@ -391,7 +396,12 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         policies.append(
             functools.partial(
                 _pi0_fast_dtype_auto_wrap_policy,
-                wrap_modules=_collect_pi0_fast_wrap_modules(module),
+                wrap_modules=_collect_pi0_fast_wrap_modules(
+                    module,
+                    require_uniform_requires_grad=not config.get(
+                        "use_orig_params", False
+                    ),
+                ),
             )
         )
 

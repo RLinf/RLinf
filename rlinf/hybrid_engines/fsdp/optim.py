@@ -237,9 +237,12 @@ def build_adam(
     params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
     *,
     fused: bool = False,
+    capturable: bool = False,
 ) -> Optimizer:
     """Build native Adam, falling back if ``fused`` is unsupported."""
-    return _build_torch_optimizer(torch.optim.Adam, params, fused=fused)
+    return _build_torch_optimizer(
+        torch.optim.Adam, params, fused=fused, capturable=capturable
+    )
 
 
 def build_adamw(

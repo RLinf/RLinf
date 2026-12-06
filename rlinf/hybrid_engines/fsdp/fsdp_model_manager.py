@@ -559,7 +559,7 @@ class FSDPModelManager:
             Worker.torch_device_type == "cuda"
             and Worker.torch_platform is not None
             and Worker.torch_platform.is_available()
-            and all(param.is_cuda for param in params)
+            and all(param.is_cuda and param.is_floating_point() for param in params)
         )
 
     def build_optimizer(
@@ -663,7 +663,19 @@ class FSDPModelManager:
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict
         # in save/load_checkpoint calls
-        warmup_optimizer_state(optimizer)
+        try:
+            warmup_optimizer_state(optimizer)
+        except (RuntimeError, TypeError):
+            if not use_fused_adamw:
+                raise
+            optimizer = build_adamw(
+                param_groups,
+                eps=adam_eps,
+                weight_decay=weight_decay,
+                use_fp32_master_params=use_fp32_master_params,
+                fused=False,
+            )
+            warmup_optimizer_state(optimizer)
         return optimizer
 
     def _build_single_optimizer(
@@ -699,13 +711,7 @@ class FSDPModelManager:
             and Worker.torch_platform.is_available()
         ):
             fused = None
-        if capturable:
-            return torch.optim.Adam(
-                param_groups,
-                fused=fused,
-                capturable=True,
-            )
-        return build_adam(param_groups, fused=bool(fused))
+        return build_adam(param_groups, fused=bool(fused), capturable=capturable)
 
     def build_optimizers(
         self,

@@ -1914,15 +1914,6 @@ def validate_embodied_cfg(cfg):
             "algorithm.adv_type only supports 'gae' now"
             "when runner.use_training_pipeline is True."
         )
-        rollout_epoch = cfg.env.train.get("rollout_epoch", 1)
-        pipeline_stage_num = cfg.rollout.get("pipeline_stage_num", 1)
-        if rollout_epoch < 2 or pipeline_stage_num < 2:
-            logging.warning(
-                f"runner.use_training_pipeline=True with env.train.rollout_epoch={rollout_epoch!r} "
-                f"and rollout.pipeline_stage_num={pipeline_stage_num!r} cannot overlap "
-                "multi-stage rollout with actor updates and may increase step latency; "
-                "set both >= 2 for pipelined training."
-            )
 
     # NOTE: Currently we only support actor_critic as PPO algorithm loss, and only support value_head as critic model.
     # This will be updated in the future to support more algorithms and critic models.
@@ -2214,6 +2205,16 @@ def validate_embodied_cfg(cfg):
             stage_num=stage_num,
             actor_world_size=component_placement.get_world_size("actor"),
         )
+        if cfg.runner.get("use_training_pipeline", False):
+            rollout_epoch = cfg.env.train.get("rollout_epoch") or 1
+            pipeline_stage_num = cfg.rollout.get("pipeline_stage_num") or 1
+            if rollout_epoch < 2 or pipeline_stage_num < 2:
+                logging.warning(
+                    f"runner.use_training_pipeline=True with env.train.rollout_epoch={rollout_epoch!r} "
+                    f"and rollout.pipeline_stage_num={pipeline_stage_num!r} cannot overlap "
+                    "multi-stage rollout with actor updates and may increase step latency; "
+                    "set both >= 2 for pipelined training."
+                )
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)
         assert weight_sync_interval > 0, "weight_sync_interval must be greater than 0"

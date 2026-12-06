@@ -164,34 +164,31 @@ class FSDPStrategy(FSDPStrategyBase):
         model: nn.Module,
         ignored_states: list[nn.Parameter] | None,
     ) -> None:
-        """Materialize meta modules and broadcast non-ignored CPU states across ranks."""
-        if not (
-            torch.distributed.is_initialized()
-            and self.world_size > 1
-            and self._dp_group is not None
-        ):
-            return
+        """Materialize meta tensors and broadcast non-ignored CPU states across ranks."""
+        memo: dict[torch.Tensor, torch.Tensor] = {}
         for submodule in model.modules():
-            has_meta_param = any(
-                param.is_meta for param in submodule.parameters(recurse=False)
-            )
-            has_meta_buffer = any(
-                buf.is_meta for buf in submodule.buffers(recurse=False)
-            )
-            if has_meta_param or has_meta_buffer:
-                submodule.to_empty(device=torch.device("cpu"), recurse=False)
-        src_rank = torch.distributed.get_global_rank(self._dp_group, 0)
+            for name, param in list(submodule._parameters.items()):
+                if param is not None and param.is_meta:
+                    if param not in memo:
+                        memo[param] = nn.Parameter(
+                            torch.empty_like(param, device="cpu"),
+                            requires_grad=param.requires_grad,
+                        )
+                    submodule._parameters[name] = memo[param]
+            for name, buf in list(submodule._buffers.items()):
+                if buf is not None and buf.is_meta:
+                    if buf not in memo:
+                        memo[buf] = torch.empty_like(buf, device="cpu")
+                    submodule._buffers[name] = memo[buf]
+        if not (torch.distributed.is_initialized() and self.world_size > 1):
+            return
         ignored_set = set(ignored_states or ())
         for param in model.parameters():
             if param not in ignored_set:
-                torch.distributed.broadcast(
-                    param.data, src=src_rank, group=self._dp_group
-                )
+                torch.distributed.broadcast(param.data, src=0)
         for buf in model.buffers():
             if buf not in ignored_set:
-                torch.distributed.broadcast(
-                    buf.data, src=src_rank, group=self._dp_group
-                )
+                torch.distributed.broadcast(buf.data, src=0)
 
     def _prepare_no_shard_states(
         self,
@@ -200,6 +197,11 @@ class FSDPStrategy(FSDPStrategyBase):
         local_rank: int,
     ) -> tuple[list[nn.Parameter] | None, bool]:
         """Exclude frozen parameters and check whether a single root NO_SHARD unit is valid."""
+        # Low-precision param_dtype relies on child FSDP handles to cast fp32
+        # submodule inputs at wrapper boundaries.
+        if mixed_precision.param_dtype not in (None, torch.float32):
+            return None, False
+
         all_params = list(model.parameters())
         has_accelerator = self._has_accelerator()
         target_device = (
@@ -257,22 +259,20 @@ class FSDPStrategy(FSDPStrategyBase):
                         )
 
         managed_params = [param for param in all_params if param not in ignored_set]
-        floating_dtypes = {
-            param.dtype for param in managed_params if param.is_floating_point()
-        }
+        param_dtypes = {param.dtype for param in managed_params}
         grad_flags = {param.requires_grad for param in managed_params}
         ignored_module_classes = tuple(mixed_precision._module_classes_to_ignore)
         has_ignored_modules = bool(ignored_module_classes) and any(
             isinstance(module, ignored_module_classes) for module in model.modules()
         )
-        # Single-root wrapping requires use_orig_params=True (for name-based
-        # optimizer partitioning) and uniform requires_grad on managed params
-        # so unexcluded frozen weights do not share a FlatParameter with
-        # trainable weights.
+        # Single-root wrapping requires excluded frozen weights, use_orig_params=True
+        # (for name-based optimizer partitioning), and uniform dtype/requires_grad on
+        # remaining managed parameters.
         can_use_single_root = (
-            bool(managed_params)
+            bool(ignored_states)
+            and bool(managed_params)
             and bool(self.cfg.fsdp_config.use_orig_params)
-            and len(floating_dtypes) <= 1
+            and len(param_dtypes) <= 1
             and len(grad_flags) <= 1
             and not has_ignored_modules
         )
@@ -527,7 +527,11 @@ class FSDPStrategy(FSDPStrategyBase):
         Returns:
             - float: The total norm of the gradients before clipping.
         """
-        device = torch.device(f"{Worker.torch_device_type}:{os.environ['LOCAL_RANK']}")
+        device = (
+            torch.device(f"{Worker.torch_device_type}:{os.environ['LOCAL_RANK']}")
+            if self._has_accelerator()
+            else torch.device("cpu")
+        )
         max_norm = float(self.cfg.optim.clip_grad)
         norm_type = float(norm_type)
         debug_nan_checks = self.cfg.get("debug_nan_checks", False)
