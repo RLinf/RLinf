@@ -89,7 +89,31 @@
 .. include:: _setup_common.rst
    :end-before: 然后，使用下列两种方式之一
 
-**选项 1：Docker 镜像** — 用于 BEHAVIOR-1K v3.9.4 分支的 RLinf Docker 镜像待发布。
+**选项 1：Docker 镜像** — BEHAVIOR-1K v3.9.4 的 RLinf Docker 镜像待发布。现在安装 v3.9.4，请使用下方的选项 2。
+
+使用旧版 BEHAVIOR 环境时，请按模型选择镜像。每个镜像只包含对应模型的虚拟环境。切换模型时，请启动对应的容器。
+
+.. code-block:: bash
+
+   # OpenVLA-OFT 模型：
+   docker run -it --rm --gpus all \
+      --shm-size 20g \
+      --network host \
+      --name rlinf \
+      -v .:/workspace/RLinf \
+      rlinf/rlinf:agentic-rlinf0.4-behavior
+      # 国内镜像：infinigence-ai-registry.cn-beijing.cr.aliyuncs.com/rlinf/rlinf:agentic-rlinf0.4-behavior
+
+   # OpenPI 模型（独立镜像）：
+   docker run -it --rm --gpus all \
+      --shm-size 20g \
+      --network host \
+      --name rlinf \
+      -v .:/workspace/RLinf \
+      rlinf/rlinf:agentic-rlinf0.4-behavior-openpi
+      # 国内镜像：infinigence-ai-registry.cn-beijing.cr.aliyuncs.com/rlinf/rlinf:agentic-rlinf0.4-behavior-openpi
+
+   # 两个镜像都会默认激活各自对应的虚拟环境。
 
 **选项 2：自定义环境** — 安装 ``--env behavior`` 依赖组合：
 
@@ -118,6 +142,7 @@
 
 .. code-block:: bash
 
+   # 三个压缩包的下载量合计约 32 GB，请另留解压空间。
    mkdir -p "$OMNIGIBSON_DATA_PATH"
    python -c "from omnigibson.utils.asset_utils import download_omnigibson_robot_assets; download_omnigibson_robot_assets()"
    python -c "from omnigibson.utils.asset_utils import download_behavior_1k_assets; download_behavior_1k_assets()"
@@ -196,7 +221,7 @@ RLinf 于 2025 年发布了以下检查点。下载对应模型族的检查点�
    :class: note
 
    - BEHAVIOR 吞吐调优 → 先增加 env GPU 数量，再调 ``env.num_env_subprocess`` 和 ``env.train.total_num_envs``。
-   - 按 GPU 显存和所选场景的占用调节 subprocess 数量。
+   - BEHAVIOR v3.7.2 的单个仿真进程可能占用约 10 GiB 显存。使用 v3.9.4 时，先用一个进程测出目标场景的峰值显存，再决定并行启动几个进程。
    - 缓存任务实例 → 使用官方 2026 实例，选择方法见 :doc:`BEHAVIOR-1K 评测指南 <../../evaluations/guides/behavior>`。
    - 组件放置和吞吐调优 → :doc:`组件放置 <../../concepts/placement>` 与 :doc:`执行模式 <../../concepts/execution_modes>`
    - 指标定义和日志后端 → :doc:`训练指标 <../../reference/metrics>`

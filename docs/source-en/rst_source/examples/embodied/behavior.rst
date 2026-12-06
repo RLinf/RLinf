@@ -91,7 +91,31 @@ Installation
 .. include:: _setup_common.rst
    :end-before: Then set up the dependencies
 
-**Option 1: Docker image** — The RLinf Docker image for the BEHAVIOR-1K v3.9.4 fork is pending release.
+**Option 1: Docker image** — The RLinf Docker image for BEHAVIOR-1K v3.9.4 is pending release. To install v3.9.4 now, use Option 2 below.
+
+For the previous BEHAVIOR environment, choose the image that matches your model. Each image contains only its model's virtual environment. To switch models, start the corresponding container.
+
+.. code-block:: bash
+
+   # OpenVLA-OFT model:
+   docker run -it --rm --gpus all \
+      --shm-size 20g \
+      --network host \
+      --name rlinf \
+      -v .:/workspace/RLinf \
+      rlinf/rlinf:agentic-rlinf0.4-behavior
+      # Mainland China mirror: infinigence-ai-registry.cn-beijing.cr.aliyuncs.com/rlinf/rlinf:agentic-rlinf0.4-behavior
+
+   # OpenPI model (separate image):
+   docker run -it --rm --gpus all \
+      --shm-size 20g \
+      --network host \
+      --name rlinf \
+      -v .:/workspace/RLinf \
+      rlinf/rlinf:agentic-rlinf0.4-behavior-openpi
+      # Mainland China mirror: infinigence-ai-registry.cn-beijing.cr.aliyuncs.com/rlinf/rlinf:agentic-rlinf0.4-behavior-openpi
+
+   # In either image the matching virtual environment is already activated by default.
 
 **Option 2: Custom environment** — install bundle ``--env behavior``:
 
@@ -121,6 +145,7 @@ Run these commands in the active RLinf environment to download any missing asset
 
 .. code-block:: bash
 
+   # The three archives total about 32 GB. Allow additional disk space for extraction.
    mkdir -p "$OMNIGIBSON_DATA_PATH"
    python -c "from omnigibson.utils.asset_utils import download_omnigibson_robot_assets; download_omnigibson_robot_assets()"
    python -c "from omnigibson.utils.asset_utils import download_behavior_1k_assets; download_behavior_1k_assets()"
@@ -200,7 +225,7 @@ Launch a config with ``run_embodiment.sh``:
    :class: note
 
    - BEHAVIOR throughput → increase env GPU count first, then tune ``env.num_env_subprocess`` and ``env.train.total_num_envs``.
-   - Tune subprocess count for your GPU memory and scene size.
+   - With BEHAVIOR v3.7.2, a simulator process could use roughly 10 GiB of GPU memory. For v3.9.4, measure peak GPU memory with one process in your target scene before increasing the subprocess count.
    - Cached task instances → use the official 2026 instances as described in the :doc:`BEHAVIOR-1K evaluation guide <../../evaluations/guides/behavior>`.
    - Placement and throughput → :doc:`Placement <../../concepts/placement>` and :doc:`Execution modes <../../concepts/execution_modes>`
    - Metric definitions and logging backends → :doc:`Training metrics <../../reference/metrics>`
