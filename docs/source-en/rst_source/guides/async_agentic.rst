@@ -1,12 +1,12 @@
-Asynchronous Agentic RL
-=======================
+Async Agentic RL
+================
 
 This page shows how to turn on asynchronous agentic RL in RLinf and which
 settings you may need to change, then explains what happens underneath: how
 rollout and training overlap, what the two admission limits control, and how
 stale the training data gets. If you want a complete runnable configuration,
-start from :doc:`Asynchronous Search-R1 Training
-</rst_source/examples/agentic/searchr1/async>`; come back here when a default
+start from :doc:`Search-R1 (Async Training)
+</rst_source/examples/agentic/searchr1/index>`; come back here when a default
 needs changing and you want to know which one and why.
 
 Turning It On
@@ -76,8 +76,7 @@ about each.
 Why It Helps
 ------------
 
-To see what the limits are for, start with what asynchrony changes. In a
-synchronous agent run, the two expensive sides of the loop take turns being
+In a synchronous agent run, the two expensive sides of the loop take turns being
 idle. While the actor trains on a batch of trajectories, the rollout engines
 have nothing to generate. When the actor is done, the engines fill up again,
 and the actor then waits for the slowest trajectory of the batch before it can
@@ -100,8 +99,7 @@ waiting for the other.
 How It Fits Together
 --------------------
 
-Four components take part, and it helps to name them before following the data
-between them:
+Four components take part:
 
 - the **rollout worker**, which runs the SGLang server backend and holds the
   generation engines;
@@ -113,9 +111,8 @@ between them:
 - the **actor**, which trains and then syncs its new weights back to the
   rollout engines.
 
-A prompt's path through them is short. The buffer worker reads it from the
-dataloader, and when the admission limits allow, issues it to the agent loop
-through the ``dataloader_channel``. The agent loop runs the group's
+The buffer worker reads a prompt from the dataloader, and when the admission
+limits allow, issues it to the agent loop through the ``dataloader_channel``. The agent loop runs the group's
 trajectories against the rollout engines and returns the finished group
 through the ``agent_output_channel``. The buffer worker holds finished groups
 in its buffer and, at every step, hands the oldest ``rollout_batch_size`` of
@@ -127,6 +124,12 @@ trains. Because it counts both the groups in flight and the groups in its
 buffer, it bounds how much data piles up between the two sides. And because it
 hands off the oldest groups first, the data the actor sees ages at a rate the
 limits determine.
+
+.. note::
+
+   With the :doc:`session server <session_server>`, the buffer worker
+   receives only each group's metadata. The trajectories stay on the rollout
+   nodes. The limits and staleness rules below apply unchanged.
 
 The Two Limits
 --------------
@@ -153,8 +156,8 @@ and age the data. On the GLM reference run, raising ``max_inflight_groups``
 from 77 to 160 moved the running requests per DP rank from about 75 to 128
 (with another 33–78 queued), left the throughput unchanged, and raised the
 mean staleness from about 1.3 to about 2.0: the GPUs were already busy at 75
-requests. The plots are on the :doc:`Search-R1 async page
-</rst_source/examples/agentic/searchr1/async>` under "Tuning the Limits".
+requests. The plots are on the :doc:`Search-R1 page
+</rst_source/examples/agentic/searchr1/index>` under Async Training.
 
 The Buffer Limit: Data Age
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -186,7 +189,6 @@ of 2.09.
 Which Limit Is Binding
 ~~~~~~~~~~~~~~~~~~~~~~
 
-You rarely need to work out the bottleneck by hand.
 ``rollout/buffer/admission_wait_inflight_limit`` and
 ``rollout/buffer/admission_wait_buffer_full`` report the fraction of each step
 during which admission was blocked by each limit. A high
@@ -257,9 +259,8 @@ rollout, giving the rollout more capacity or generating with a smaller model.
 Limitations
 -----------
 
-Asynchronous agentic RL runs only on the combination it was built for: a
-Megatron actor, the multi-turn agent loop, the SGLang server backend, and a
-disaggregated placement of actor and rollout. There is no off-policy
+Asynchronous agentic RL requires a Megatron or FSDP actor, the multi-turn
+agent loop, the SGLang server backend, and a disaggregated placement of
+actor and rollout. There is no off-policy
 correction: the rollout logprob is used directly as the PPO old logprob, so
-the staleness bounds described above are what keeps the training data close to
-the current policy.
+the staleness bounds above keep the training data close to the current policy.

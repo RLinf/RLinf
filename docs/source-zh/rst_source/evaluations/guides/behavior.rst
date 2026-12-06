@@ -12,6 +12,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 的大规模家居场景仿真基
 
 .. code-block:: bash
 
+   # 国内用户可加 --use-mirror 使用镜像源。
    bash requirements/install.sh embodied --model openpi --env behavior
    source .venv/bin/activate
 

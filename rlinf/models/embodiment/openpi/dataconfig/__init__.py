@@ -34,8 +34,11 @@ from rlinf.models.embodiment.openpi.dataconfig.behavior_dataconfig import (
 from rlinf.models.embodiment.openpi.dataconfig.calvin_dataconfig import (
     LeRobotCalvinDataConfig,
 )
-from rlinf.models.embodiment.openpi.dataconfig.dual_franka_tcp_rot6d_dataconfig import (
-    DualFrankaTcpRot6dDataConfig,
+from rlinf.models.embodiment.openpi.dataconfig.dexjoco_dataconfig import (
+    LeRobotDexJoCoDataConfig,
+)
+from rlinf.models.embodiment.openpi.dataconfig.dual_arm_tcp_rot6d_dataconfig import (
+    DualArmTcpRot6dDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.franka_co_training_dataconfig import (
     LeRobotFrankaEEDataConfig,
@@ -603,10 +606,26 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(
             pi05=True, action_horizon=20, discrete_state_input=False
         ),
-        data=DualFrankaTcpRot6dDataConfig(
+        data=DualArmTcpRot6dDataConfig(
             repo_id="",
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_base/assets"),
+            extra_delta_transform=True,
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
+    TrainConfig(
+        name="pi05_dualarx5_tcp_rot6d",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=20, discrete_state_input=False
+        ),
+        data=DualArmTcpRot6dDataConfig(
+            repo_id="",
+            base_config=DataConfig(prompt_from_task=False),
+            assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_base/assets"),
+            prompt_key="task",
+            main_image_key="base_0_rgb",
+            pad_in_input=False,
             extra_delta_transform=True,
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
@@ -664,6 +683,21 @@ _CONFIGS = [
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
     ),
+    TrainConfig(
+        name="pi05_dexjoco",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            max_token_len=250,
+            discrete_state_input=True,
+        ),
+        data=LeRobotDexJoCoDataConfig(
+            repo_id="dexjoco",
+            base_config=DataConfig(prompt_from_task=False),
+            assets=AssetsConfig(asset_id="dexjoco"),
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
 ]
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
@@ -673,6 +707,9 @@ _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 def _override_with_model_path(config: TrainConfig, model_path: str) -> TrainConfig:
     """Return a copy of the config with assets/weight paths set from model_path."""
+    from rlinf.models import resolve_model_path
+
+    model_path = resolve_model_path(model_path)
     data_config = config.data
     if (
         dataclasses.is_dataclass(data_config)

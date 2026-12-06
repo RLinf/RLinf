@@ -12,6 +12,7 @@ Environment Setup
 
 .. code-block:: bash
 
+   # Add --use-mirror to use the mainland China mirrors.
    bash requirements/install.sh embodied --model openpi --env behavior
    source .venv/bin/activate
 
