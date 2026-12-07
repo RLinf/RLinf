@@ -1,0 +1,87 @@
+# Single-node 8x NVIDIA H200 (141 GiB) smoke config for PEAR Stage 3 on RoboDojo.
+#
+# Layout (1 node, 8x H200):
+#   - actor (FSDP2 + StreamedAdamW + pinned offload, Qwen3.8-27B): GPUs 0-1
+#   - rollout (2 x SGLang TP2 replicas, 4K-8K context): GPUs 2-5
+#   - robodojo sim (8 x Cohort-8 = 64 envs, 4 cohorts/GPU + CUDA MPS): GPUs 6-7
+#
+# For 32x H200 (4 nodes), scale actor to 0-7, rollout to 8-23 (8 x TP2),
+# and dedicated RoboDojo sim cohorts across 24-31 (32 x Cohort-8 = 256 envs).
+
+defaults:
+  - pear_stage3_libero_robodojo
+  - _self_
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-1
+    rollout: 2-5
+    reward: 2-5
+
+runner:
+  experiment_name: "pear_stage3_robodojo_8h200_smoke"
+  logger:
+    experiment_name: "pear_stage3_robodojo_8h200_smoke"
+  max_steps: 5
+  seq_length: 8192
+
+data:
+  task_suite_name: "put_bottles_into_dustbin"
+  seeds_path: null
+  num_layouts_per_task: 50
+  rollout_batch_size: 4
+
+algorithm:
+  group_size: 8
+
+rollout_buffer:
+  max_inflight_groups: 6
+  max_buffered_groups: 16
+
+session_server:
+  num_servers: 2
+  payload_shards: 2
+
+tools:
+  embodied_env:
+    max_concurrent_envs: 64
+    robodojo:
+      tasks: ["put_bottles_into_dustbin"]
+      gpu_ids: [6, 7]
+      cohorts_per_gpu: 4
+      cohort_size: 8
+      # Defaults to ROBODOJO_ASSETS_ROOT env var and the active Python interpreter when null.
+      assets_path: null
+      python_interpreter_path: null
+      use_mps: true
+      png_compress_level: 1
+      eager_reset: true
+      task_config:
+        env_cfg_type: "arx_x5"
+        headless: true
+        random: true
+        use_fabric: true
+        slim_physx: true
+        use_batched_ik: true
+        max_episode_steps: 400
+
+rollout:
+  tensor_parallel_size: 2
+  gpu_memory_utilization: 0.78
+  max_running_requests: 64
+  cuda_graph_max_bs: 64
+  sglang:
+    max_mamba_cache_size: 256
+    use_torch_compile: False
+    torch_compile_max_bs: 64
+
+actor:
+  optim:
+    streamed_adamw: True
+    streamed_adamw_chunk_bytes: 536870912
+  fsdp_config:
+    activation_cpu_offload: True
+    activation_cpu_offload_pin_memory: True
+    activation_cpu_offload_gpu_limit_gb: 0.0
+    activation_cpu_offload_pinned_pool_gb: 64.0

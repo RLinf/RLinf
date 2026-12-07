@@ -105,6 +105,59 @@ def build_libero_task_specs(
     return specs
 
 
+def build_robodojo_task_specs(
+    task_suite_name: str,
+    *,
+    seeds_path: Optional[str] = None,
+    num_layouts_per_task: int = 50,
+    specific_reset_id: Optional[int] = None,
+    embodiment: str = "robodojo",
+) -> list[dict[str, Any]]:
+    """Enumerate ``(task_name, layout_id, reset_state_id)`` specs for RoboDojo."""
+    task_names = [t.strip() for t in str(task_suite_name).split(",") if t.strip()]
+    if not task_names:
+        raise ValueError(
+            f"RoboDojo task_suite_name must list at least one task, got {task_suite_name!r}"
+        )
+    seed_map: dict[str, list[int]] = {}
+    if seeds_path is not None:
+        with open(seeds_path) as stream:
+            loaded = json.load(stream)
+        for name, entry in loaded.items():
+            if isinstance(entry, dict) and entry.get("success_seeds"):
+                seed_map[name] = [int(s) for s in entry["success_seeds"]]
+            elif isinstance(entry, list):
+                seed_map[name] = [int(s) for s in entry]
+
+    specs: list[dict[str, Any]] = []
+    global_reset_id = 0
+    for task_idx, task_name in enumerate(task_names):
+        layouts = seed_map.get(task_name) or list(range(int(num_layouts_per_task)))
+        for trial_id, layout_id in enumerate(layouts):
+            reset_state_id = global_reset_id
+            global_reset_id += 1
+            if specific_reset_id is not None and reset_state_id != int(
+                specific_reset_id
+            ):
+                continue
+            specs.append(
+                {
+                    "embodiment": embodiment,
+                    "task_name": task_name,
+                    "task_id": task_idx,
+                    "trial_id": trial_id,
+                    "layout_id": int(layout_id),
+                    "reset_state_id": reset_state_id,
+                }
+            )
+    if not specs:
+        raise ValueError(
+            f"EmbodiedTaskDataset matched 0 RoboDojo episodes for "
+            f"task_suite_name={task_suite_name!r}, specific_reset_id={specific_reset_id!r}"
+        )
+    return specs
+
+
 class EmbodiedTaskDataset(Dataset):
     """PyTorch Dataset of embodied episode specifications for RolloutBuffer.
 
@@ -121,6 +174,8 @@ class EmbodiedTaskDataset(Dataset):
         embodiment: str = "libero",
         task_id_filter: Optional[list[int]] = None,
         specific_reset_id: Optional[int] = None,
+        seeds_path: Optional[str] = None,
+        num_layouts_per_task: int = 50,
         specs: Optional[list[dict[str, Any]]] = None,
         min_size: int = 1,
     ) -> None:
@@ -128,6 +183,14 @@ class EmbodiedTaskDataset(Dataset):
             if not specs:
                 raise ValueError("specs must be non-empty when provided explicitly")
             base_specs = [dict(spec) for spec in specs]
+        elif str(embodiment).lower() == "robodojo":
+            base_specs = build_robodojo_task_specs(
+                task_suite_name,
+                seeds_path=seeds_path,
+                num_layouts_per_task=num_layouts_per_task,
+                specific_reset_id=specific_reset_id,
+                embodiment=embodiment,
+            )
         else:
             base_specs = build_libero_task_specs(
                 task_suite_name,

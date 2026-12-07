@@ -722,3 +722,384 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
 
     with pytest.raises(AssertionError, match=r"env.train.envs.maniskill needs"):
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
+
+
+def test_robodojo_group_cohort_pool_barrier_early_exit_and_retry():
+    import asyncio
+
+    import numpy as np
+
+    from rlinf.agents.embodied.robodojo_cohort_pool import RoboDojoGroupCohortPool
+
+    zero_action = {
+        "left_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "right_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "left_gripper": {"width": 0.0},
+        "right_gripper": {"width": 0.0},
+    }
+    img = np.zeros((4, 4, 3), dtype=np.uint8)
+    created = []
+
+    class FakeCohortActor:
+        def __init__(self, idx, num_envs):
+            self.idx = idx
+            self.num_envs = num_envs
+            self.fail_next_reset = idx == 0
+            self.reset_calls = []
+            self.step_calls = []
+            self.closed = False
+
+        def reset_macro(self, seeds):
+            self.reset_calls.append(list(seeds))
+            if self.fail_next_reset:
+                self.fail_next_reset = False
+                raise RuntimeError("UnStableError: cohort drifted")
+            return [
+                {
+                    "state": zero_action,
+                    "images": [img, img, img],
+                    "instruction": f"put bottles (seed {seeds[i]})",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                    "timing": {"reset_s": 0.1, "render_s": 0.02},
+                }
+                for i in range(self.num_envs)
+            ]
+
+        def step_macro(self, actions):
+            self.step_calls.append([a is not None for a in actions])
+            return [
+                {
+                    "state": zero_action,
+                    "images": None
+                    if (i == 0 or actions[i] is None)
+                    else [img, img, img],
+                    "instruction": "put bottles",
+                    "done": i == 0 or actions[i] is None,
+                    "reward": 1.0 if i == 0 and actions[i] is not None else 0.0,
+                    "success": i == 0 and actions[i] is not None,
+                    "outcome": "done"
+                    if i == 0
+                    else ("skipped" if actions[i] is None else "reached"),
+                    "native_steps": 0 if actions[i] is None else 5,
+                    "timing": {
+                        "ik_s": 0.01,
+                        "physx_s": 0.05,
+                        "state_s": 0.005,
+                        "render_s": 0.02,
+                        "control_steps": 5,
+                    },
+                }
+                for i in range(self.num_envs)
+            ]
+
+        def close(self, clear_cache=False):
+            del clear_cache
+            self.closed = True
+
+    def factory(task_name, gpu_id, cohort_size, cfg):
+        del task_name, gpu_id, cfg
+        actor = FakeCohortActor(len(created), cohort_size)
+        created.append(actor)
+        return actor
+
+    async def _run():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["put_bottles_into_dustbin"],
+            gpu_ids=[0],
+            cohorts_per_gpu=2,
+            cohort_size=4,
+            actor_factory=factory,
+        )
+        await pool.start()
+        assert len(created) == 2
+
+        async def _run_group(group_id: int, early_exit_slot: int | None):
+            async def _traj(slot: int):
+                sid = f"g{group_id}_s{slot}"
+                spec = {
+                    "embodiment": "robodojo",
+                    "task_name": "put_bottles_into_dustbin",
+                    "group_id": group_id,
+                    "group_size": 4,
+                    "layout_id": group_id * 10 + slot,
+                }
+                init_obs = await pool.open_session(sid, spec)
+                assert len(init_obs["image_data"]) == 3
+                try:
+                    if early_exit_slot == slot:
+                        # Simulates InvalidAction / token budget exit before execute().
+                        await asyncio.sleep(0.01)
+                        return "early_exit"
+                    res = await pool.step_session(sid, zero_action)
+                    return res["outcome"]
+                finally:
+                    await pool.close_session(sid)
+
+            return await asyncio.gather(*(_traj(s) for s in range(4)))
+
+        # Run Group 0 (with unstable retry + slot 2 early exit) and Group 1 concurrently.
+        g0, g1 = await asyncio.gather(
+            _run_group(0, early_exit_slot=2), _run_group(1, None)
+        )
+        assert g0 == ["done", "reached", "early_exit", "reached"]
+        assert g1 == ["done", "reached", "reached", "reached"]
+
+        # Pool released both cohorts; Group 2 reuses a cohort immediately.
+        g2 = await _run_group(2, None)
+        assert g2 == ["done", "reached", "reached", "reached"]
+
+        stats = pool.get_stats()
+        assert stats["completed_groups"] == 3
+        assert stats["completed_steps"] == 3
+        assert stats["unstable_retries"] == 1
+        # Group 0's step ran with slot 2 masked as None (zero deadlock).
+        assert any(
+            call == [True, True, False, True]
+            for call in created[0].step_calls + created[1].step_calls
+        )
+
+        pool.stop()
+        assert all(a.closed for a in created)
+
+    asyncio.run(_run())
+
+
+def test_robodojo_embodied_dataset_prompt_and_tool_worker_contract():
+    import asyncio
+
+    import numpy as np
+
+    from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+    from rlinf.agents.embodied.protocol import ROBODOJO_SCHEMA, system_prompt
+    from rlinf.agents.embodied.robodojo_cohort_pool import RoboDojoGroupCohortPool
+    from rlinf.agents.embodied.task_dataset import EmbodiedTaskDataset
+    from rlinf.agents.tool_call.schema import ToolChannelRequest
+
+    ds = EmbodiedTaskDataset(
+        task_suite_name="put_bottles_into_dustbin,organize_table",
+        embodiment="robodojo",
+        num_layouts_per_task=3,
+    )
+    assert len(ds) == 6
+    assert ds[0].meta["task_name"] == "put_bottles_into_dustbin"
+    assert ds[3].meta["task_name"] == "organize_table"
+    assert ds[3].meta["layout_id"] == 0
+
+    prompt = system_prompt("put bottles into dustbin", ROBODOJO_SCHEMA)
+    assert "roll -1.57, pitch 0, yaw 1.57" in prompt
+    assert "+x points forward" in prompt
+
+    zero_action = {
+        "left_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "right_arm": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "left_gripper": {"width": 0.0},
+        "right_gripper": {"width": 0.0},
+    }
+    img = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    class TinyActor:
+        def reset_macro(self, seeds):
+            return [
+                {
+                    "state": zero_action,
+                    "images": [img, img, img],
+                    "instruction": "put bottles",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                }
+                for _ in seeds
+            ]
+
+        def step_macro(self, actions):
+            return [
+                {
+                    "state": zero_action,
+                    "images": None,
+                    "instruction": "put bottles",
+                    "done": True,
+                    "reward": 1.0,
+                    "success": True,
+                    "outcome": "done",
+                    "native_steps": 3,
+                }
+                for _ in actions
+            ]
+
+        def close(self, clear_cache=False):
+            del clear_cache
+
+    async def _run():
+        cfg = OmegaConf.create(
+            {
+                "algorithm": {"group_size": 2},
+                "data": {"task_suite_name": "put_bottles_into_dustbin"},
+                "tools": {"embodied_env": {"max_concurrent_envs": 4}},
+            }
+        )
+        worker = EmbodiedEnvToolWorker.__new__(EmbodiedEnvToolWorker)
+        worker.cfg = cfg
+        worker._backend_factory = None
+        worker._robodojo_cfg = None
+        worker._robodojo_pool = RoboDojoGroupCohortPool(
+            tasks=["put_bottles_into_dustbin"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            actor_factory=lambda *args: TinyActor(),
+        )
+        await worker._robodojo_pool.start()
+        worker._robodojo_pool_lock = asyncio.Lock()
+        worker._robodojo_sessions = set()
+        worker._sessions = {}
+        worker._semaphore = asyncio.Semaphore(4)
+        worker._worker_route_key = "worker-0"
+
+        async def _drive(slot: int):
+            sid = f"s_{slot}"
+            r0 = await worker.handle_request(
+                ToolChannelRequest(
+                    session_id=sid,
+                    request_type="session_start",
+                    tool_args={
+                        "embodiment": "robodojo",
+                        "task_name": "put_bottles_into_dustbin",
+                        "group_id": 7,
+                        "group_size": 2,
+                        "layout_id": slot,
+                    },
+                )
+            )
+            assert r0.success and r0.result["worker_route_key"] == "worker-0"
+            r1 = await worker.handle_request(
+                ToolChannelRequest(
+                    session_id=sid,
+                    request_type="execute",
+                    tool_name="embodied_env",
+                    tool_args={"action": zero_action},
+                )
+            )
+            assert (
+                r1.success and r1.result["done"] is True and r1.result["reward"] == 1.0
+            )
+            r2 = await worker.handle_request(
+                ToolChannelRequest(session_id=sid, request_type="session_end")
+            )
+            assert r2.success
+
+        await asyncio.gather(_drive(0), _drive(1))
+        assert worker._robodojo_pool.get_stats()["completed_groups"] == 1
+        worker._robodojo_pool.stop()
+
+        # Verify eager_reset is disabled for deterministic layouts and active for random=True.
+        det_pool = RoboDojoGroupCohortPool(
+            tasks=["put_bottles_into_dustbin"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            task_config={"random": False},
+            eager_reset=True,
+            actor_factory=lambda *args: TinyActor(),
+        )
+        assert det_pool.eager_reset is False
+
+        rand_pool = RoboDojoGroupCohortPool(
+            tasks=["put_bottles_into_dustbin"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            task_config={"random": True},
+            eager_reset=True,
+            actor_factory=lambda *args: TinyActor(),
+        )
+        assert rand_pool.eager_reset is True
+        await rand_pool.start()
+        for gid in (10, 11):
+
+            async def _one(slot: int, group_id: int = gid):
+                sid = f"er_g{group_id}_s{slot}"
+                obs = await rand_pool.open_session(
+                    sid,
+                    {
+                        "task_name": "put_bottles_into_dustbin",
+                        "group_id": group_id,
+                        "group_size": 2,
+                        "layout_id": slot,
+                    },
+                )
+                assert obs["image_data"] is not None
+                await rand_pool.close_session(sid)
+
+            await asyncio.gather(_one(0), _one(1))
+            if rand_pool._bg_reset_tasks:
+                await asyncio.gather(*list(rand_pool._bg_reset_tasks))
+        er_stats = rand_pool.get_stats()
+        assert er_stats["completed_groups"] == 2
+        assert er_stats["eager_reset_hits"] == 1
+        rand_pool.stop()
+
+        # Verify sub-cohort sharding: group_size=4 on cohort_size=2 splits into 2 cohorts.
+        shard_pool = RoboDojoGroupCohortPool(
+            tasks=["put_bottles_into_dustbin"],
+            gpu_ids=[0],
+            cohorts_per_gpu=2,
+            cohort_size=2,
+            actor_factory=lambda *args: TinyActor(),
+        )
+        await shard_pool.start()
+
+        async def _sharded(slot: int):
+            sid = f"shard_g99_s{slot}"
+            await shard_pool.open_session(
+                sid,
+                {
+                    "task_name": "put_bottles_into_dustbin",
+                    "group_id": 99,
+                    "group_size": 4,
+                    "layout_id": slot,
+                },
+            )
+            await shard_pool.step_session(sid, zero_action)
+            await shard_pool.close_session(sid)
+
+        await asyncio.gather(*(_sharded(i) for i in range(4)))
+        sh_stats = shard_pool.get_stats()
+        assert sh_stats["completed_groups"] == 2
+        assert sh_stats["completed_steps"] == 2
+        shard_pool.stop()
+
+    asyncio.run(_run())

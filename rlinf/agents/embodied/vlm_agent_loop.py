@@ -104,6 +104,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         self._tokens_per_image_estimate = int(
             agentloop_cfg.get("tokens_per_image_estimate", 256)
         )
+        self._group_size = int(cfg.algorithm.get("group_size", 1))
         self._processor: Any = None
 
     def _processor_or_load(self) -> Any:
@@ -207,8 +208,13 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         reward = 0.0
 
         try:
+            start_spec = {
+                **spec,
+                "group_id": int(binding.group_id),
+                "group_size": self._group_size,
+            }
             start_resp = await self._call_env_tool(
-                env_session_id, "session_start", spec
+                env_session_id, "session_start", start_spec
             )
             if not start_resp.success:
                 raise GroupDiscarded(f"env_session_start_failed: {start_resp.result}")

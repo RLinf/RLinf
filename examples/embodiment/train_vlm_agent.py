@@ -136,6 +136,8 @@ def main(cfg) -> None:
         embodiment=str(cfg.rollout.model.get("embodiment", "libero")),
         task_id_filter=cfg.data.get("task_id_filter", None),
         specific_reset_id=cfg.data.get("specific_reset_id", None),
+        seeds_path=cfg.data.get("seeds_path", None),
+        num_layouts_per_task=int(cfg.data.get("num_layouts_per_task", 50)),
         min_size=min_dataset_size,
     )
 

@@ -107,9 +107,11 @@ LIBERO_ENVIRONMENT = """- agentview: a fixed camera; the robot's base is at the 
 - the episode ends by itself as soon as the task is done: while observations keep coming, the task is not done yet.
 """
 
-ROBODOJO_ENVIRONMENT = """- head, left_wrist and right_wrist are the three cameras.
-- left_arm and right_arm are the two arms. left_gripper and right_gripper are their grippers.
-- the episode ends by itself as soon as the task is done: while observations keep coming, the task is not done yet.
+ROBODOJO_ENVIRONMENT = """- left_arm and right_arm share one frame. The origin is midway between the two arms' bases, at the height they are mounted at; +x points forward, +y to the robot's left, +z up.
+- left_arm works on the +y side, right_arm on the -y side.
+- Both grippers start pointing forward (roll -1.57, pitch 0, yaw 1.57). To grasp from above, a roll change of +1.57 points the gripper straight down; yaw 1.57 pinches along y, yaw 0 pinches along x.
+- head: fixed above the robot looking forward and down (up is +x, left is +y). left_wrist and right_wrist sit on each gripper looking along its fingers.
+- the episode ends by itself as soon as the task is done: while observations keep coming, the task is not done yet. Unless the task is to end up holding something, it is done only once both arms are back near their starting pose.
 """
 
 _SYSTEM_TEMPLATE = """You are controlling a robot. Each turn you see the robot's current state and its camera images, and you respond with the next action.
