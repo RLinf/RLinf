@@ -256,6 +256,25 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
 
     asyncio.run(_run_async_append())
 
+    # MultiModalTurnState lives in its own backend-neutral module and is re-exported.
+    import subprocess
+    import sys
+
+    from rlinf.workers.agent.multimodal_turn_state import (
+        MultiModalTurnState as StandaloneTurnState,
+    )
+
+    assert MultiModalTurnState is StandaloneTurnState
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-c",
+            "import sys, rlinf.workers.agent.multimodal_turn_state as m; "
+            "bad=[k for k in sys.modules if k=='sglang' or k.startswith(('sglang.', 'rlinf.hybrid_engines.sglang'))]; "
+            "assert not bad, bad",
+        ]
+    )
+
 
 def test_create_multimodal_turn_state_prefers_actor_precision():
     tokenizer = SimpleNamespace(

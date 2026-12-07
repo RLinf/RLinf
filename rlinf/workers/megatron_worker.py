@@ -1445,13 +1445,6 @@ class DynamicMegatronBatchMixin:
     ) -> dict:
         """Prepare ragged forward inputs for text-only or multimodal microbatches."""
         if "multi_modal_inputs" in batch:
-            from rlinf.config import rollout_aligns_multimodal_inputs
-
-            if not rollout_aligns_multimodal_inputs(self.cfg):
-                raise ValueError(
-                    f"Received multi_modal_inputs on {self.role} with "
-                    "rollout.sglang.align_multimodal_inputs disabled."
-                )
             from rlinf.hybrid_engines.megatron.multimodal_inputs import (
                 ragged_multimodal_inputs,
             )

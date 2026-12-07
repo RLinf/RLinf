@@ -1022,9 +1022,13 @@ def _training_rows_process(rank, counts, micro_batch_size, target, init_file):
                     torch.testing.assert_close(actual, expected)
             else:
                 torch.testing.assert_close(padded[key][:count], value)
-        assert padded["multi_modal_inputs"][count:] == [None] * (target - count)
+        assert padded["multi_modal_inputs"][count:] == [
+            batch["multi_modal_inputs"][0]
+        ] * (target - count)
+        for row in padded["input_ids"][count:]:
+            assert torch.equal(row, rows[0])
         for row in padded["attention_mask"][count:]:
-            assert row.tolist() == [True]
+            assert torch.equal(row, batch["attention_mask"][0])
         for key in ("response_mask", "advantages", "recomputed_logprobs"):
             assert all(not row.any() for row in padded[key][count:])
         chunks = list(get_iterator_k_split(padded, actor.num_train_steps))
@@ -3381,12 +3385,6 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
             }
         }
     )
-    with pytest.raises(ValueError, match="align_multimodal_inputs"):
-        actor.ragged_model_inputs(
-            {"multi_modal_inputs": [{"mm_token_type_ids": [0, 1]}]},
-            None,
-            [torch.zeros(2, dtype=torch.long)],
-        )
 
     groups = _parallel_groups(monkeypatch, tp=2, cp=1, rank=0)
     model = Qwen3VLModel.__new__(Qwen3VLModel)
@@ -3406,6 +3404,33 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
             }
         ],
     }
+
+    # Megatron training validates the incoming multimodal batch contract directly,
+    # independent of rollout.sglang.align_multimodal_inputs.
+    actor_inputs = actor.ragged_model_inputs(dense, model, [torch.tensor([1, 2, 2, 3])])
+    assert torch.equal(actor_inputs["input_ids"], torch.tensor([[1, 2, 2, 3]]))
+    assert actor_inputs["mm_token_type_ids"].tolist() == [[0, 1, 1, 0]]
+    assert actor_inputs["attention_mask"].tolist() == [[True, True, True, True]]
+
+    for bad_mm, match in (
+        (
+            {
+                "pixel_values": torch.ones(8, 4),
+                "image_grid_thw": torch.tensor([[1, 2, 4]]),
+            },
+            "mm_token_type_ids",
+        ),
+        (
+            {"mm_token_type_ids": torch.tensor([0, 1, 1, 0], dtype=torch.uint8)},
+            "pixel_values",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            actor.ragged_model_inputs(
+                {**dense, "multi_modal_inputs": [bad_mm]},
+                model,
+                [torch.tensor([1, 2, 2, 3])],
+            )
 
     inputs = ragged_multimodal_inputs(
         dense, model, [torch.tensor([1, 2, 2, 3])], aligned_mode=True

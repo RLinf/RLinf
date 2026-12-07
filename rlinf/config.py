@@ -3693,6 +3693,7 @@ def validate_multimodal_learner_cfg(
     if actor_hf_config is not None:
         validate_multimodal_model_arch(cfg, actor_hf_config)
 
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     load_user_extension_module()
     OmegaConf.set_struct(cfg, True)

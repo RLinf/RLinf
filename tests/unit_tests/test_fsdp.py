@@ -3944,3 +3944,98 @@ def test_fsdp_forward_batch_filters_none_and_empty_multimodal_inputs(monkeypatch
             ],
             "cpu",
         )
+
+
+def test_pad_actor_batch_rows_multimodal_preserves_vision_inputs_with_zero_loss(
+    monkeypatch,
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from rlinf.data.schema.actor_batch import pad_actor_batch_rows
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        tensor.fill_(3)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    px = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    grid = torch.tensor([[1, 2, 2]])
+    mm_batch = {
+        "input_ids": [torch.tensor([10, 11, 12, 13])],
+        "attention_mask": [torch.tensor([True, True, True, True])],
+        "position_ids": [torch.tensor([0, 1, 2, 3])],
+        "response_mask": [torch.tensor([False, False, True, True])],
+        "advantages": [torch.tensor([0.0, 0.0, 1.5, -0.5])],
+        "loss_scales": [torch.tensor([0.0, 0.0, 1.0, 1.0])],
+        "rollout_logprobs": [torch.tensor([0.0, 0.0, -0.2, -0.3])],
+        "prompt_lengths": torch.tensor([2]),
+        "response_lengths": torch.tensor([2]),
+        "idx_to_traj": [7],
+        "multi_modal_inputs": [{"pixel_values": px, "image_grid_thw": grid}],
+    }
+    padded = pad_actor_batch_rows(mm_batch, divisor=2, dp_group=None, device="cpu")
+    assert len(padded["input_ids"]) == 4
+    # Input columns untouched on caller's original batch.
+    assert len(mm_batch["input_ids"]) == 1
+    for idx in range(1, 4):
+        assert torch.equal(padded["input_ids"][idx], mm_batch["input_ids"][0])
+        assert torch.equal(padded["attention_mask"][idx], mm_batch["attention_mask"][0])
+        assert torch.equal(padded["position_ids"][idx], mm_batch["position_ids"][0])
+        assert not padded["response_mask"][idx].any()
+        assert torch.equal(padded["advantages"][idx], torch.zeros(4))
+        assert torch.equal(padded["loss_scales"][idx], torch.zeros(4))
+        assert torch.equal(padded["rollout_logprobs"][idx], torch.zeros(4))
+        assert torch.equal(padded["multi_modal_inputs"][idx]["pixel_values"], px)
+        assert torch.equal(padded["multi_modal_inputs"][idx]["image_grid_thw"], grid)
+
+    # Every microbatch (including the padding-only microbatches) passes pixel_values.
+    seen_pixel_batches = []
+
+    class CaptureModel(torch.nn.Module):
+        def forward(self, input_ids, attention_mask=None, position_ids=None, **kwargs):
+            seen_pixel_batches.append(kwargs.get("pixel_values"))
+            return SimpleNamespace(logits=torch.zeros((*input_ids.shape, 16)))
+
+    actor = MAFSDPActor.__new__(MAFSDPActor)
+    actor.enable_dynamic_batch_size = False
+    actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+    actor.tokenizer = SimpleNamespace(eos_token_id=0)
+    actor.cfg = OmegaConf.create(
+        {"algorithm": {"sampling_params": {"temperature": 1.0}}}
+    )
+    actor.model, actor.amp_context, actor.entropy_op_type = (
+        CaptureModel(),
+        nullcontext(),
+        "torch",
+    )
+    for row_idx in range(4):
+        mb = {
+            "input_ids": [padded["input_ids"][row_idx]],
+            "position_ids": [padded["position_ids"][row_idx]],
+            "multi_modal_inputs": [padded["multi_modal_inputs"][row_idx]],
+        }
+        actor.forward_batch(mb)
+    assert len(seen_pixel_batches) == 4
+    assert all(t is not None and torch.equal(t, px) for t in seen_pixel_batches)
+
+    # Text-only batches keep the compact 1-token dummy padding.
+    text_batch = {
+        "input_ids": [torch.tensor([10, 11, 12])],
+        "attention_mask": [torch.tensor([True, True, True])],
+        "response_mask": [torch.tensor([False, True, True])],
+        "idx_to_traj": [0],
+        "multi_modal_inputs": [None],
+    }
+    padded_text = pad_actor_batch_rows(
+        text_batch, divisor=2, dp_group=None, device="cpu"
+    )
+    assert len(padded_text["input_ids"]) == 4
+    assert padded_text["multi_modal_inputs"] == [None, None, None, None]
+    assert all(row.tolist() == [0] for row in padded_text["input_ids"][1:])
+    assert all(row.tolist() == [True] for row in padded_text["attention_mask"][1:])
+    assert all(row.tolist() == [False] for row in padded_text["response_mask"][1:])

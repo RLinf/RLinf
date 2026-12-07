@@ -12,18 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-CPU Qwen-VL image preprocessing and span helpers for SGLang alignment."""
+"""SGLang multimodal processor environment and span helpers for Qwen-VL alignment."""
 
-import hashlib
-import inspect
-import io
 import os
-import threading
-from collections import OrderedDict
-from collections.abc import MutableMapping, Sequence
-from typing import Any
+from collections.abc import Sequence
 
-import torch
+from rlinf.utils.multimodal import (
+    _DEFAULT_IMAGE_CACHE_MAX_ITEMS,
+    _IMAGE_CACHE_LOCK,
+    process_single_image,
+    qwen_image_processor_policy,
+)
+
+__all__ = [
+    "EXTERNAL_MM_PROCESSOR_PACKAGE",
+    "IMAGE_SPANS_PARAM",
+    "MIN_MULTIMODAL_SGLANG_VERSION",
+    "SUPPORTED_ALIGNED_QWEN_ARCHITECTURES",
+    "_DEFAULT_IMAGE_CACHE_MAX_ITEMS",
+    "_IMAGE_CACHE_LOCK",
+    "ensure_multimodal_processor_env",
+    "process_single_image",
+    "qwen_image_processor_policy",
+    "validate_image_spans",
+]
 
 IMAGE_SPANS_PARAM = "rlinf_image_spans"
 EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processors"
@@ -36,112 +48,6 @@ SUPPORTED_ALIGNED_QWEN_ARCHITECTURES = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
-_DEFAULT_IMAGE_CACHE_MAX_ITEMS = 1024
-_IMAGE_CACHE_LOCK = threading.Lock()
-
-
-def qwen_image_processor_policy(
-    image_processor: Any,
-) -> tuple[int, int, int]:
-    """Return ``(factor, min_pixels, max_pixels)`` matching SGLang ``QwenVLImageProcessor``."""
-    patch_size = int(getattr(image_processor, "patch_size", 14))
-    merge_size = int(getattr(image_processor, "merge_size", 2))
-    factor = patch_size * merge_size
-    size = getattr(image_processor, "size", None) or {}
-    min_pixels = int(
-        size["shortest_edge"]
-        if "shortest_edge" in size
-        else getattr(image_processor, "min_pixels", 56 * 56)
-    )
-    max_pixels = int(
-        size["longest_edge"]
-        if "longest_edge" in size
-        else getattr(image_processor, "max_pixels", 28 * 28 * 1280)
-    )
-    if factor <= 0 or not 0 < min_pixels <= max_pixels:
-        raise ValueError(
-            f"Invalid Qwen-VL image policy: factor={factor}, min={min_pixels}, max={max_pixels}."
-        )
-    return factor, min_pixels, max_pixels
-
-
-def process_single_image(
-    image_bytes: bytes,
-    processor: Any,
-    *,
-    dtype: torch.dtype | None = None,
-    cache: MutableMapping[
-        tuple[str, torch.dtype | None], tuple[torch.Tensor, torch.Tensor, int]
-    ]
-    | None = None,
-    cache_max_items: int = _DEFAULT_IMAGE_CACHE_MAX_ITEMS,
-) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Preprocess one raw Qwen-VL image into ``(pixel_values, image_grid_thw, num_tokens)``."""
-    use_cache = cache is not None and cache_max_items > 0
-    cache_key = (
-        (hashlib.sha256(image_bytes).hexdigest(), dtype) if use_cache else ("", None)
-    )
-    if use_cache:
-        with _IMAGE_CACHE_LOCK:
-            cached = cache.get(cache_key)
-            if cached is not None:
-                if isinstance(cache, OrderedDict):
-                    cache.move_to_end(cache_key)
-                else:
-                    cache[cache_key] = cache.pop(cache_key)
-                return cached
-
-    from PIL import Image
-
-    image_processor = getattr(processor, "image_processor", processor)
-    _factor, min_pixels, max_pixels = qwen_image_processor_policy(image_processor)
-    with Image.open(io.BytesIO(image_bytes)) as opened:
-        rgb = opened.convert("RGB")
-    try:
-        kwargs: dict[str, Any] = {
-            "images": [rgb],
-            "return_tensors": "pt",
-            "size": {"shortest_edge": min_pixels, "longest_edge": max_pixels},
-        }
-        preprocess_fn = getattr(image_processor, "preprocess", image_processor)
-        params = inspect.signature(preprocess_fn).parameters
-        if "device" in params or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-        ):
-            kwargs["device"] = "cpu"
-        features = image_processor(**kwargs)
-    finally:
-        rgb.close()
-
-    pixel_values = features["pixel_values"]
-    if not torch.is_tensor(pixel_values):
-        pixel_values = torch.as_tensor(pixel_values)
-    if dtype is not None and pixel_values.dtype != dtype:
-        pixel_values = pixel_values.to(dtype)
-    image_grid_thw = features["image_grid_thw"]
-    if not torch.is_tensor(image_grid_thw):
-        image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
-    image_grid_thw = image_grid_thw.reshape(-1, 3).to(dtype=torch.long)
-
-    merge_size = int(getattr(image_processor, "merge_size", 2))
-    num_tokens = int(image_grid_thw.prod(dim=1).sum().item()) // (merge_size**2)
-    result = (pixel_values.contiguous(), image_grid_thw.contiguous(), num_tokens)
-    if use_cache:
-        with _IMAGE_CACHE_LOCK:
-            if cache_key in cache:
-                if isinstance(cache, OrderedDict):
-                    cache.move_to_end(cache_key)
-                else:
-                    cache.pop(cache_key, None)
-                cache[cache_key] = result
-            else:
-                while len(cache) >= cache_max_items and cache:
-                    if isinstance(cache, OrderedDict):
-                        cache.popitem(last=False)
-                    else:
-                        cache.pop(next(iter(cache)), None)
-                cache[cache_key] = result
-    return result
 
 
 def ensure_multimodal_processor_env(sglang_version: object) -> None:
