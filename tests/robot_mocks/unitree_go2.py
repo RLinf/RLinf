@@ -14,6 +14,7 @@
 
 """In-memory SDK2 edge fake; no sockets, DDS participants, or robot access."""
 
+import struct
 import threading
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
@@ -36,6 +37,11 @@ def lowstate(tick: int = 1) -> SimpleNamespace:
     )
 
 
+def handset_packet(lx=0.0, ly=0.0, rx=0.0, ry=0.0, keys=0) -> bytes:
+    """Encode the SDK lowstate's 40-byte handset field."""
+    return struct.pack("<2sH5f16x", b"\x55\x51", keys, lx, rx, ry, 0.0, ly)
+
+
 class FakeGo2SDK:
     """Publish state on subscription and record every motion/stop call."""
 
@@ -53,6 +59,11 @@ class FakeGo2SDK:
         self.callback: Any = None
         self.sport_callback: Any = None
         self.publish_sport = True
+        self.wireless_callback: Any = None
+        self.wireless_input = lambda: SimpleNamespace(lx=0, ly=0, rx=0, ry=0, keys=0)
+        self.handset_state_callback: Any = None
+        self.handset_state_input = handset_packet
+        self.handset_tick = 0
 
     def publish(self) -> None:
         """Deliver one recent state through the real adapter's SDK callback."""
@@ -71,6 +82,21 @@ class FakeGo2SDK:
                     self.sport_callback(
                         SimpleNamespace(velocity=[0.0, 0.0, 0.0], yaw_speed=0.0)
                     )
+                callback = self.wireless_callback
+                if callback is not None:
+                    message = self.wireless_input()
+                    if message is not None:
+                        callback(message)
+                callback = self.handset_state_callback
+                if callback is not None:
+                    packet = self.handset_state_input()
+                    if packet is not None:
+                        self.handset_tick += 1
+                        callback(
+                            SimpleNamespace(
+                                tick=self.handset_tick, crc=42, wireless_remote=packet
+                            )
+                        )
 
         thread = threading.Thread(target=publish, daemon=True)
         thread.start()
@@ -90,6 +116,12 @@ class FakeGo2SDK:
                 fake.events.append(("subscribe", topic))
 
             def Init(self, callback: Any, queue_len: int) -> None:
+                if self.topic == "rt/wirelesscontroller":
+                    fake.wireless_callback = callback
+                    return
+                if self.topic == "rt/lf/lowstate":
+                    fake.handset_state_callback = callback
+                    return
                 if self.topic == "rt/sportmodestate":
                     fake.sport_callback = callback
                     return
@@ -98,6 +130,14 @@ class FakeGo2SDK:
                     fake.publish()
 
             def Close(self) -> None:
+                if self.topic == "rt/wirelesscontroller":
+                    fake.wireless_callback = None
+                    fake.events.append(("wireless_close",))
+                    return
+                if self.topic == "rt/lf/lowstate":
+                    fake.handset_state_callback = None
+                    fake.events.append(("handset_state_close",))
+                    return
                 if self.topic == "rt/sportmodestate":
                     fake.sport_callback = None
                     fake.events.append(("sport_close",))
@@ -162,6 +202,7 @@ class FakeGo2SDK:
             "unitree_sdk2py.idl.unitree_go.msg.dds_": {
                 "LowState_": SimpleNamespace,
                 "SportModeState_": SimpleNamespace,
+                "WirelessController_": SimpleNamespace,
             },
         }
         modules = {}

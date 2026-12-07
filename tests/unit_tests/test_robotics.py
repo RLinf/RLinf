@@ -10426,3 +10426,318 @@ def test_go2_sport_conflicts_only_include_potential_motion_commands(
     )
     monkeypatch.setattr(run.os, "getpid", lambda: 100)
     assert sorted(run.competing_processes()) == [23, 24]
+
+
+@pytest.mark.parametrize(
+    "stop_input",
+    [
+        None,
+        "button",
+        "stale",
+        "nonneutral",
+        "disconnect",
+        "lowstate_stale",
+        "lowstate_button",
+    ],
+)
+def test_go2_handset_recording(go2_sdk, monkeypatch, tmp_path, stop_input):
+    from omegaconf import OmegaConf
+    from robot_mocks.unitree_go2 import handset_packet, lowstate
+
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.wrappers import CollectEpisode
+    from rlinf.robotics import Go2Config, RobotDiscovery
+
+    path = Path(__file__).resolve().parents[2]
+    cfg = OmegaConf.load(
+        path / "examples/embodiment/config/collect_data_go2.yaml"
+    ).env.eval
+    cfg.override_cfg.max_num_steps = 5
+    cfg.override_cfg.handset_control_confirmed = True
+
+    hardware = Go2Config(node_rank=0, interface="test0", enable_motion=True)
+    info = (
+        RobotDiscovery.registry["UnitreeGo2"]
+        .discovery_cls.enumerate(0, [hardware])
+        .infos[0]
+    )
+    worker = SimpleNamespace(hardware_infos=[info], rank=0, cluster_node_rank=0)
+    stop_at_reset = None
+    moves_at_reset = 0
+
+    def joystick():
+        n_stops = go2_sdk.events.count(("stop",))
+        n_moves = sum(e[0] == "move" for e in go2_sdk.events)
+        index = (
+            0
+            if stop_at_reset is None
+            else n_stops - stop_at_reset + n_moves - moves_at_reset
+        )
+        ly = [0, 0.4, -0.6, 0, 0.4][min(index, 4)]
+        if n_moves and stop_input == "stale":
+            ly = 0.4
+        if stop_input == "nonneutral":
+            ly = 0.5
+        return SimpleNamespace(
+            lx=0,
+            ly=ly,
+            rx=0,
+            ry=0,
+            keys=int(bool(n_moves) and stop_input in ("button", "lowstate_button")),
+        )
+
+    def wireless_message():
+        reading = joystick()
+        if any(e[0] == "move" for e in go2_sdk.events) and stop_input in (
+            "stale",
+            "lowstate_button",
+        ):
+            return None
+        # This firmware does not continuously publish while the sticks are centered.
+        return reading if reading.ly or reading.keys else None
+
+    def handset_state():
+        if any(e[0] == "move" for e in go2_sdk.events):
+            if stop_input == "disconnect":
+                return bytes(40)
+            if stop_input == "lowstate_stale":
+                return None
+        return handset_packet(**vars(joystick()))
+
+    def state_echo():
+        sample = lowstate()
+        sample.imu_state.rpy[0] = sum(e[1] for e in go2_sdk.events if e[0] == "move")
+        return sample
+
+    monkeypatch.setattr("robot_mocks.unitree_go2.lowstate", state_echo)
+    go2_sdk.wireless_input = wireless_message
+    go2_sdk.handset_state_input = handset_state
+    with go2_sdk.streaming():
+        env = CollectEpisode(
+            RealWorldEnv(cfg, 1, 0, 1, worker),
+            save_dir=str(tmp_path),
+            record_executed_actions=True,
+        )
+
+        def run_episode():
+            nonlocal stop_at_reset, moves_at_reset
+            env.reset()
+            stop_at_reset = go2_sdk.events.count(("stop",))
+            moves_at_reset = sum(e[0] == "move" for e in go2_sdk.events)
+            for step in range(5):
+                _, _, terminated, truncated, _ = env.step(np.full((1, 3), 0.1))
+                assert not terminated.any()
+                assert truncated.any().item() == (step == 4)
+            stop_at_reset = None
+
+        try:
+            if stop_input:
+                expected = {
+                    "button": "button pressed",
+                    "stale": "expired",
+                    "nonneutral": "Center both",
+                    "disconnect": "disconnected",
+                    "lowstate_stale": "lowstate expired",
+                    "lowstate_button": "button pressed",
+                }
+                with pytest.raises(
+                    (ValueError, RuntimeError, TimeoutError), match=expected[stop_input]
+                ):
+                    run_episode()
+            else:
+                run_episode()
+                run_episode()
+        finally:
+            env.close()
+    assert ("stop",) in go2_sdk.events
+    assert ("wireless_close",) in go2_sdk.events
+    assert ("handset_state_close",) in go2_sdk.events
+    assert ("sport_close",) in go2_sdk.events
+    assert go2_sdk.events[-1] == ("close",)
+    files = sorted(tmp_path.rglob("*.pkl"))
+    if stop_input:
+        assert not files
+        return
+    assert len(files) == 2
+    moves = [e[1:] for e in go2_sdk.events if e[0] == "move"]
+    assert len(moves) == 6
+    for i, path in enumerate(files):
+        with path.open("rb") as stream:
+            episode = pickle.load(stream)
+        actions = np.stack(episode["actions"])
+        episode_moves = moves[3 * i : 3 * (i + 1)]
+        np.testing.assert_array_equal(
+            actions, [(0, 0, 0), *episode_moves[:2], (0, 0, 0), episode_moves[2]]
+        )
+        states = np.stack([obs["states"] for obs in episode["observations"]])
+        assert states.shape == (6, 35)
+        np.testing.assert_allclose(states[:, 0], np.float32(31.52))
+        np.testing.assert_allclose(np.diff(states[:, 32]), actions[:, 0], atol=1e-6)
+        assert episode["truncated"] == [False] * 5 + [True]
+        assert not episode["success"]
+        for info in episode["infos"][1:]:
+            np.testing.assert_array_equal(info["go2_sdk_velocity"], [0, 0, 0])
+
+
+def test_go2_handset_idle_and_resume(monkeypatch):
+    from robot_mocks.unitree_go2 import handset_packet
+
+    from rlinf.robotics.parts.teleop import go2_handset
+
+    now = 0.0
+    monkeypatch.setattr(go2_handset, "time", SimpleNamespace(monotonic=lambda: now))
+    device = go2_handset.Go2Handset()
+    crc = SimpleNamespace(Crc=lambda _: 42)
+    tick = 0
+    device.on_reset({})
+
+    def publish(ly=0.0, wireless=False):
+        nonlocal tick
+        tick += 1
+        device._on_lowstate(
+            SimpleNamespace(tick=tick, crc=42, wireless_remote=handset_packet(ly=ly)),
+            crc,
+        )
+        device._on_speed(SimpleNamespace(velocity=[0, 0, 0], yaw_speed=0))
+        if wireless:
+            device._on_sticks(SimpleNamespace(lx=0, ly=ly, rx=0, ry=0, keys=0))
+
+    def action():
+        return device.action(device.get_observation(), {}).parts["base"]
+
+    for _ in range(6):
+        now += 0.1
+        publish()
+        np.testing.assert_array_equal(action(), [0, 0, 0])
+    now += 0.1
+    publish(ly=0.5, wireless=True)
+    np.testing.assert_allclose(action(), [0.15, 0, 0])
+    for _ in range(6):
+        now += 0.1
+        publish()
+        np.testing.assert_array_equal(action(), [0, 0, 0])
+    now += 0.1
+    publish(ly=-0.5, wireless=True)
+    np.testing.assert_allclose(action(), [-0.15, 0, 0])
+    for _ in range(3):
+        now += 0.1
+        publish(ly=-0.5)
+    with pytest.raises(TimeoutError, match="handset input expired"):
+        action()
+
+
+@pytest.mark.parametrize(
+    ("axis", "component", "scale"),
+    [
+        ("ly", 0, 0.3),
+        ("lx", 1, -0.3),
+        ("rx", 2, -0.5),
+    ],
+)
+@pytest.mark.parametrize("leading_topic", ["lowstate", "wireless"])
+def test_go2_handset_waits_for_both_directions_on_reversal(
+    monkeypatch, axis, component, scale, leading_topic
+):
+    from robot_mocks.unitree_go2 import handset_packet
+
+    from rlinf.robotics.parts.teleop import go2_handset
+
+    now = 1.0
+    monkeypatch.setattr(go2_handset, "time", SimpleNamespace(monotonic=lambda: now))
+    device = go2_handset.Go2Handset()
+    device.on_reset({})
+    crc = SimpleNamespace(Crc=lambda _: 42)
+
+    def publish_low(tick, value):
+        packet = handset_packet(**{axis: value})
+        device._on_lowstate(
+            SimpleNamespace(tick=tick, crc=42, wireless_remote=packet), crc
+        )
+
+    def publish_wireless(value):
+        axes = dict.fromkeys(device.AXES, 0.0)
+        axes[axis] = value
+        device._on_sticks(SimpleNamespace(keys=0, **axes))
+
+    def action():
+        return device.action(device.get_observation(), {})
+
+    publish_low(1, 0.0)
+    device._on_speed(SimpleNamespace(velocity=[0, 0, 0], yaw_speed=0))
+    np.testing.assert_array_equal(action().parts["base"], [0, 0, 0])
+    now += 0.02
+    publish_low(2, 1.0)
+    publish_wireless(1.0)
+    assert action().parts["base"][component] == pytest.approx(scale)
+    now += 0.02
+    if leading_topic == "lowstate":
+        publish_low(3, 0.0)
+        np.testing.assert_array_equal(action().parts["base"], [0, 0, 0])
+        publish_low(4, -1.0)
+    else:
+        publish_wireless(-1.0)
+    pending = action()
+    np.testing.assert_array_equal(pending.parts["base"], [0, 0, 0])
+    assert pending.driving and pending.info["go2_handset_direction_conflict"]
+    now += 0.02
+    publish_low(5, -1.0)
+    publish_wireless(-1.0)
+    resumed = action()
+    assert resumed.parts["base"][component] == pytest.approx(-scale)
+    assert not resumed.info["go2_handset_direction_conflict"]
+
+
+def test_go2_handset_rejects_duplicate_and_corrupt_lowstate(monkeypatch):
+    from robot_mocks.unitree_go2 import handset_packet
+
+    from rlinf.robotics.parts.teleop import go2_handset
+
+    now = 0.0
+    monkeypatch.setattr(go2_handset, "time", SimpleNamespace(monotonic=lambda: now))
+    device = go2_handset.Go2Handset()
+    crc = SimpleNamespace(Crc=lambda _: 42)
+    device.on_reset({})
+    sample = SimpleNamespace(tick=1, crc=42, wireless_remote=handset_packet())
+    device._on_lowstate(sample, crc)
+    device._on_speed(SimpleNamespace(velocity=[0, 0, 0], yaw_speed=0))
+    device.get_observation()
+    for _ in range(3):
+        now += 0.1
+        device._on_lowstate(sample, crc)
+        device._on_lowstate(
+            SimpleNamespace(tick=2, crc=0, wireless_remote=handset_packet()), crc
+        )
+        device._on_speed(SimpleNamespace(velocity=[0, 0, 0], yaw_speed=0))
+    with pytest.raises(TimeoutError, match="handset lowstate expired"):
+        device.get_observation()
+
+
+@pytest.mark.parametrize(
+    ("confirmed", "enable_motion", "error"),
+    [
+        (False, True, "Confirm exclusive SDK control"),
+        (True, False, "enable_motion=true"),
+    ],
+)
+def test_go2_handset_requires_motion_opt_in(go2_sdk, confirmed, enable_motion, error):
+    import gymnasium as gym
+
+    from rlinf.robotics import Go2Config, RobotDiscovery
+
+    hardware = Go2Config(node_rank=0, interface="test0", enable_motion=enable_motion)
+    info = (
+        RobotDiscovery.registry["UnitreeGo2"]
+        .discovery_cls.enumerate(0, [hardware])
+        .infos[0]
+    )
+    with pytest.raises(ValueError, match=error):
+        env = gym.make(
+            "rlinf.envs.real.go2:Go2DriveEnv-v1",
+            override_cfg={"handset_control_confirmed": confirmed},
+            worker_info=None,
+            env_idx=0,
+            robot_info=info,
+            env_cfg={"teleop": "go2_handset"},
+        )
+        env.close()
+    assert not go2_sdk.events

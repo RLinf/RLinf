@@ -19,7 +19,9 @@ from typing import Any, Mapping
 import gymnasium as gym
 
 from rlinf.envs.real.wrappers import build_stack
+from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
 from rlinf.robotics import Go2Config, RobotInfo
+from rlinf.robotics.actions import ActionKind, ActionPart
 from rlinf.scheduler import WorkerInfo
 
 from .base import Go2Env, Go2EnvConfig
@@ -28,11 +30,18 @@ from .base import Go2Env, Go2EnvConfig
 class Go2DriveEnv(Go2Env):
     """Exercise state reception and body velocity commands without training."""
 
+    TELEOP = ("go2_handset",)
+
     @staticmethod
+    def action_parts() -> tuple[ActionPart, ...]:
+        """Describe the planar Go2 velocity action."""
+        return (ActionPart("base", 3, ActionKind.BASE_VELOCITY),)
+
+    @classmethod
     def _validate_episode_config(
-        override_cfg: Mapping[str, Any], env_cfg: Mapping[str, Any]
+        cls, override_cfg: Mapping[str, Any], env_cfg: Mapping[str, Any]
     ) -> None:
-        """Keep episode control consistent with the drive stop boundary."""
+        """Validate teleoperation and preserve the drive stop boundary."""
         mode = env_cfg.get("keyboard_reward_wrapper")
         if not override_cfg.get("is_dummy") and mode in (
             "single_stage",
@@ -51,6 +60,18 @@ class Go2DriveEnv(Go2Env):
                 f"Go2 max_episode_steps={outer} ends before the stop at "
                 f"max_num_steps={inner}. Set max_episode_steps to null or at "
                 "least max_num_steps."
+            )
+        devices = resolve_teleop_devices(
+            env_cfg, supported=cls.TELEOP, default=cls.TELEOP_DEFAULT
+        )
+        if (
+            devices
+            and not override_cfg.get("is_dummy", False)
+            and override_cfg.get("handset_control_confirmed") is not True
+        ):
+            raise ValueError(
+                "Confirm exclusive SDK control, centered sticks and an independent "
+                "stop on site before setting env.eval.override_cfg.handset_control_confirmed=true."
             )
 
     def __init__(

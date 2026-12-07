@@ -110,6 +110,26 @@ Go2 高层运动控制
 
       每次选上表中的一个方向，完成现场检查后输入 ``GO``。程序默认以 10 Hz 发送 1 秒速度指令，随后请求停止。用 ``--seconds 2`` 可延长至 2 秒，用 ``--output <path>`` 可指定新的报告文件。
 
+      .. warning::
+
+         停止请求和 SDK 低速估计均不能证明物理停稳。请直接观察机器人，运动未停止就使用遥控器。网络断开或进程故障可能导致软件无法请求停止。
+
+录制手柄示范
+------------
+
+通过状态接收检查后，使用 RLinf 的标准采集命令。请先在现场确认原厂摇杆直控已隔离，手柄仍能上报轴值，拨杆方向与预期一致，且独立停止手段有效。每轮开始前将双摇杆回中。
+
+.. code-block:: bash
+
+   bash examples/embodiment/collect_data.sh collect_data_go2 \
+     cluster.node_groups.0.hardware.configs.0.interface='<interface>' \
+     cluster.node_groups.0.hardware.configs.0.enable_motion=true \
+     env.eval.override_cfg.handset_control_confirmed=true
+
+将 ``<interface>`` 换成连接 Go2 的网卡名称。采集配置默认禁用运动，现场确认后再通过命令启用。默认以 10 Hz 录制一个 2 秒回合。在已测试的 Go2 上，摇杆回中时独立手柄话题可能停止更新。此时使用新鲜、通过 CRC 校验且数据头为 ``55 51`` 的 ``rt/lf/lowstate`` 遥控数据允许零速度动作。摇杆偏离中心时仍需新鲜的 ``rt/wirelesscontroller`` 消息。应用摇杆死区后，如果两路数据在任一运动轴上的方向不一致，RLinf 会下发零速度并记录 ``go2_handset_direction_conflict``。方向一致后才恢复非零指令。遥控数据无效、所需输入或 SDK 速度反馈过期、收到手柄按键时，采集器会结束录制并请求停止。开启运动前请确认当前固件的遥控数据行为。
+
+采集目录中的每份 pickle 包含 20 条已下发的速度指令和 21 帧观测。状态向量依次是电池电压、原始足力、角速度、关节位置、关节速度和姿态。每步的附加信息保留用于控制的摇杆轴值（回中时来自低层状态，偏离中心时来自手柄话题）、SDK 估计速度及它们的主机接收时间。完整的定长回合计入采集数量，回合本身没有任务成功标签。
+
 可视化与结果
 ------------
 

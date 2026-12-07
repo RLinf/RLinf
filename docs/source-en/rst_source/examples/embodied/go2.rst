@@ -110,6 +110,28 @@ Setup and Run
 
       Choose one of the six direction names above and enter ``GO`` after the on-site checks. The check sends the command at 10 Hz for one second, then requests a stop. Use ``--seconds 2`` for two seconds or ``--output <path>`` to choose a new report file.
 
+      .. warning::
+
+         A stop request or a low SDK velocity estimate does not establish physical rest. Observe the robot directly and use the remote if motion continues. Network loss or process failure can defeat software stop requests.
+
+Record Handset Demonstrations
+-----------------------------
+
+Use the standard collection command after checking state reception. Verify on site that the original handset still sends stick readings with native stick driving isolated. Check the stick directions and test an independent stop. Center both sticks before starting each episode.
+
+.. code-block:: bash
+
+   bash examples/embodiment/collect_data.sh collect_data_go2 \
+     cluster.node_groups.0.hardware.configs.0.interface='<interface>' \
+     cluster.node_groups.0.hardware.configs.0.enable_motion=true \
+     env.eval.override_cfg.handset_control_confirmed=true
+
+Replace ``<interface>`` with the robot network interface. The collection configuration leaves motion disabled until you opt in. The default run records one two-second episode at 10 Hz.
+
+On the tested Go2, the independent handset topic can fall silent when the sticks are centered. A fresh, checksum-verified ``rt/lf/lowstate`` remote packet with header ``55 51`` allows a zero action in this case. A deflection requires a fresh ``rt/wirelesscontroller`` sample. When the two samples disagree on a drive-axis direction after applying the dead zone, RLinf issues a zero action and records ``go2_handset_direction_conflict``. It resumes nonzero commands once the directions agree. The collector stops and closes the robot if the remote packet is invalid, the required input or SDK speed feedback expires, or it receives a handset button press. Confirm the remote packet behavior on your firmware before enabling motion.
+
+Each pickle in the run's collected data directory holds 20 executed velocity commands and 21 observations. The state vector contains battery voltage, foot force, angular velocity, joint positions, joint velocities, and orientation, in that order. Each step's info holds the selected stick axes (from lowstate at center or the handset topic during deflection) and estimated speed, with host reception times. A completed time-limited episode counts toward the collection target without a task success label.
+
 Visualization and Results
 -------------------------
 
