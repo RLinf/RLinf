@@ -3,7 +3,7 @@ Go2 Locomotion with PPO
 
 Train a 12-joint Go2 policy in Isaac Lab with RLinf PPO. Task A tracks body velocity on flat ground, B walks over rough terrain, and C climbs stairs. Each policy uses 48 proprioceptive and command values plus 187 terrain height samples.
 
-**Prerequisites:** Prepare RLinf on an NVIDIA GPU machine using the :doc:`installation guide </rst_source/start/installation>`.
+**Prerequisites:** Clone RLinf on an NVIDIA GPU machine as described in the :doc:`installation guide </rst_source/start/installation>`. Run the commands below from the repository root.
 
 Setup and Run
 -------------
@@ -66,7 +66,7 @@ From the repository root, continue training task C with RSL-RL PPO using the wei
    python -m examples.embodiment.go2_abc.train_rsl --task C --seed 0 \
      "${GO2_ABC_DATA:-data/go2_abc}/models/C/baseline.pt" logs/go2-c-rsl-s0
 
-For task A or B, change ``--task``, the baseline path, and the output directory. To use seed 2, add ``--seed 2`` and choose a fresh output directory. For a local asset mirror, add ``--asset-root "$GO2_ASSET_ROOT"``.
+For task A or B, change ``--task``, the baseline path, and the output directory. For seed 2, replace ``--seed 0`` with ``--seed 2`` and choose a fresh output directory. For a local asset mirror, add ``--asset-root "$GO2_ASSET_ROOT"``.
 
 Evaluate a Trained Policy
 -------------------------
@@ -76,7 +76,7 @@ On an NVIDIA GPU, evaluate a saved RLinf policy from the repository root. Set th
 .. code-block:: bash
 
    TASK=C
-   RUN_DIR=logs/YYYYMMDD-HHMMSS-isaaclab_go2_c_ppo  # Use the directory name from your training run.
+   RUN_DIR=logs/YYYYMMDD-HH:MM:SS-isaaclab_go2_c_ppo  # Use the directory name from your training run.
    CHECKPOINT="$RUN_DIR/${TASK}_rlinf/checkpoints/global_step_1000/actor/model_state_dict/full_weights.pt"
    python -m examples.embodiment.go2_abc.evaluate --task "$TASK" --train-seed 0 "$CHECKPOINT" "$RUN_DIR/eval"
 

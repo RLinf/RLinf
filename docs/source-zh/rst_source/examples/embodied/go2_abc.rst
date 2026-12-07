@@ -3,7 +3,7 @@
 
 用 RLinf PPO 在 Isaac Lab 中训练 Go2 的运动 policy，控制 12 个关节。任务 A 在平地跟踪机体速度指令，B 穿越崎岖地形，C 爬楼梯。每个 policy 读取 48 个本体状态和指令值，以及 187 个地形高度采样值。
 
-**前置条件：** 按 :doc:`安装说明 </rst_source/start/installation>` 在配备 NVIDIA GPU 的机器上准备 RLinf。
+**前置条件：** 在配备 NVIDIA GPU 的机器上按 :doc:`安装说明 </rst_source/start/installation>` 克隆 RLinf 仓库，从仓库根目录执行以下命令。
 
 安装与运行
 ----------
@@ -66,7 +66,7 @@
    python -m examples.embodiment.go2_abc.train_rsl --task C --seed 0 \
      "${GO2_ABC_DATA:-data/go2_abc}/models/C/baseline.pt" logs/go2-c-rsl-s0
 
-训练任务 A 或 B 时，修改 ``--task``、初始权重路径和输出目录。使用种子 2 时，加上 ``--seed 2`` 并指定新的输出目录。如果使用本地资产镜像，添加 ``--asset-root "$GO2_ASSET_ROOT"``。
+训练任务 A 或 B 时，修改 ``--task``、初始权重路径和输出目录。使用种子 2 时，将 ``--seed 0`` 换成 ``--seed 2``，并指定新的输出目录。如果使用本地资产镜像，添加 ``--asset-root "$GO2_ASSET_ROOT"``。
 
 评测策略
 ----------------
@@ -76,7 +76,7 @@
 .. code-block:: bash
 
    TASK=C
-   RUN_DIR=logs/YYYYMMDD-HHMMSS-isaaclab_go2_c_ppo  # 换成本次训练的目录名。
+   RUN_DIR=logs/YYYYMMDD-HH:MM:SS-isaaclab_go2_c_ppo  # 换成本次训练的目录名。
    CHECKPOINT="$RUN_DIR/${TASK}_rlinf/checkpoints/global_step_1000/actor/model_state_dict/full_weights.pt"
    python -m examples.embodiment.go2_abc.evaluate --task "$TASK" --train-seed 0 "$CHECKPOINT" "$RUN_DIR/eval"
 
