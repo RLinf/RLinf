@@ -148,6 +148,9 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       * - ``realworld_dual_franka_pi05_RTC.yaml``
         - Dual Franka RTC (1 workstation)
         - π₀.₅
+      * - ``realworld_dual_arx5_openpi_pi05_eval.yaml``
+        - Dual ARX X5 (1–2 nodes)
+        - π₀.₅
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM (2 nodes)
         - π₀.₅
@@ -171,7 +174,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       * - ``env.eval.teleop``
         - Set to ``none`` during evaluation; keep ``total_num_envs: 1`` on real hardware.
 
-   For custom ``FrankaEnv-v1`` data collection and SFT, see :doc:`../../examples/embodied/franka_pi0_sft_deploy`. For two-node Dual Franka fallback or data collection, see :doc:`../../examples/embodied/dual_franka` and :doc:`../../examples/embodied/dual_franka_pico_dagger`. For DreamZero dependencies and checkpoints on the GPU node, see :doc:`../../examples/embodied/sft_dreamzero`.
+   For custom ``FrankaEnv-v1`` data collection and SFT, see :doc:`../../examples/embodied/franka_pi0_sft_deploy`. For two-node Dual Franka fallback or data collection, see :doc:`../../examples/embodied/dual_franka` and :doc:`../../examples/embodied/dual_franka_pico_dagger`. For Dual ARX X5 setup, SFT, and PICO-gated evaluation, see :doc:`../../examples/embodied/arx5`. For DreamZero dependencies and checkpoints on the GPU node, see :doc:`../../examples/embodied/sft_dreamzero`.
 
 Results and Troubleshooting
 ---------------------------

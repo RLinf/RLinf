@@ -30,7 +30,9 @@ classifiers = [
 dependencies = [
     # Core System
     # These are the dependencies of the core scheduler
-    "ray[default]>=2.47.0",
+    # ray 2.61.0 dropped cp310 wheels while still declaring requires-python >=3.10.
+    "ray[default]>=2.47.0,<2.61.0; python_version < '3.11'",
+    "ray[default]>=2.47.0; python_version >= '3.11'",
     "torch>=2.5.0",
     # dev8 rejects our version_base="1.1"; prerelease bound keeps agentic's dev1 pin valid
     "hydra-core<1.4.0.dev8",

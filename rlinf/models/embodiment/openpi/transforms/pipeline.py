@@ -145,6 +145,7 @@ def build_openpi_transforms(
     *,
     runtime_model_config: Pi0Config | None = None,
     action_env_dim: int | None = None,
+    use_model_path_assets: bool = True,
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
 
@@ -161,14 +162,20 @@ def build_openpi_transforms(
     Runtime model dimensions are passed to the registered task configuration;
     camera keys are owned by the policy input transform and runtime model.
     Data-owned normalizers replace the default OpenPI normalization stage.
+
+    Set ``use_model_path_assets=False`` for extra per-env pipelines so they do
+    not inherit the shared checkpoint's norm stats.
     """
     import openpi.transforms as transforms
 
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
+    resolved_model_path = (
+        str(model_path) if use_model_path_assets and model_path else None
+    )
     train_config = get_openpi_config(
         config_name,
-        model_path=str(model_path),
+        model_path=resolved_model_path,
         data_kwargs=data_kwargs,
         runtime_model_config=runtime_model_config,
         action_env_dim=action_env_dim,

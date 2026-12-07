@@ -40,7 +40,21 @@ class Pi0RLConfig:
     chunk_critic_input: bool = False
     train_expert_only: bool = False
     is_nft: bool = False
+    rl_mode: str = "default"
     config_name: str = ""
+
+    def __post_init__(self) -> None:
+        if self.rl_mode not in {"default", "art"}:
+            raise ValueError(
+                f"openpi.rl_mode must be 'default' or 'art', got {self.rl_mode!r}"
+            )
+        if self.rl_mode == "art" and (
+            self.is_nft or self.noise_method != "flow_ode" or self.noise_level != 0
+        ):
+            raise ValueError(
+                "OpenPi ART requires is_nft=False, noise_method='flow_ode', "
+                "and noise_level=0.0"
+            )
 
     @classmethod
     def from_model_config(cls, cfg: Any) -> Pi0RLConfig:
@@ -75,6 +89,7 @@ class Pi0RLConfig:
             chunk_critic_input=bool(model_cfg.get("chunk_critic_input", False)),
             train_expert_only=bool(model_cfg.get("train_expert_only", False)),
             is_nft=bool(model_cfg.get("is_nft", False)),
+            rl_mode=str(model_cfg.get("rl_mode", "default")),
             config_name=str(model_cfg.get("config_name", "")),
         )
 

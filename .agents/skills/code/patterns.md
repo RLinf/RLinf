@@ -60,7 +60,7 @@ Expect:
 Flag:
 
 - Wrapper functions or classes that only forward one call.
-- Parallel vocabularies: two names, classes, or config keys for one concept.
+- Parallel vocabularies and unused compatibility shims: two names, classes, config keys, or re-export alias files for one internal concept whose only callers are tests or comments.
 - Dynamic machinery where a direct constructor or method works: string dispatch through `getattr`, `setattr` patching, `importlib` tricks, monkey-patches.
 - Mutable process-wide singletons or global monkey-patches on third-party classes where an instance-owned object works.
 - Reaching into private attributes (`obj._driver`, `obj._conn`) or extracting an owner's handle to bypass its interface.
@@ -105,7 +105,7 @@ Simulators, robot SDKs, and model-specific packages are imported inside the func
 - Comments are sparse and direct. They state contracts, invariants, ownership, and non-obvious reasons. They do not narrate the code, repeat the signature, hedge with defensive disclaimers, or tell the history of a fix.
 - Assertion and exception messages say what was expected and what was found.
 - New files carry `# Copyright <current year> The RLinf Authors.`; moved or renamed files keep their year, and vendored files keep their upstream header.
-- Every new function, method, field, and config key has a caller or consumer. No commented-out code, debug output, or copied legacy helpers stay behind.
+- Every added or refactored product file, class, function, method, field, compat alias, and config key has a non-test caller or consumer (unless it is a documented public API or registry entry). No commented-out code, debug output, or copied legacy helpers stay behind.
 - Machine-specific values (paths, GPU indices, hostnames, credentials), sleep-based synchronization, and monkey-patches have no place in the code; take values from config or the environment.
 - Elegant code reads as if it had always been part of the codebase: names match the neighbors, no scaffolding is left behind, and the diff to shared files is as small as the extension point allows.
 

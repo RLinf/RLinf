@@ -75,6 +75,10 @@ Reference SFT configs under ``examples/sft/config/``:
      - ``realworld_bin_relocation_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_realworld``
+   * - Real-world Dual ARX X5 π₀.₅
+     - ``realworld_sft_openpi_dual_arx5_tcp_rot6d.yaml``
+     - ``model/pi0_5``
+     - ``pi05_dualarx5_tcp_rot6d``
    * - Custom LeRobot
      - ``custom_sft_openpi.yaml``
      - ``model/pi0`` / ``pi0_5``
@@ -128,7 +132,7 @@ Reference SFT configs under ``examples/sft/config/``:
            --action-horizon 10 \
            --max-token-len 200
 
-      Match ``--action-horizon`` to your task (10 for LIBERO π₀.₅ / ManiSkill, 20 for dual-Franka, 32 for BEHAVIOR, 50 for RoboTwin / LIBERO π₀). Official OpenPI PyTorch checkpoints (``paligemma_with_expert.*`` keys) are mapped automatically on load (or pre-converted via ``--mode openpi_pytorch_to_openpi``), though converting directly from JAX to FP32 is recommended.
+      Match ``--action-horizon`` to your task (10 for LIBERO π₀.₅ / ManiSkill, 20 for dual-Franka / dual-ARX X5, 32 for BEHAVIOR, 50 for RoboTwin / LIBERO π₀). Official OpenPI PyTorch checkpoints (``paligemma_with_expert.*`` keys) are mapped automatically on load (or pre-converted via ``--mode openpi_pytorch_to_openpi``), though converting directly from JAX to FP32 is recommended.
 
       **4. Launch**
 
@@ -327,6 +331,8 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - LIBERO
       * - ``pi0_realworld``
         - Real-world Franka
+      * - ``pi05_dualarx5_tcp_rot6d``
+        - Real-world Dual ARX X5
       * - ``pi05_yam_joint``
         - Real-world Dual YAM
       * - ``pi05_so101_joint``
