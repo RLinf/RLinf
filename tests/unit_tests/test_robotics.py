@@ -10203,6 +10203,59 @@ def test_go2_close_cannot_be_followed_by_a_racing_move(go2_sdk, connect_go2):
     assert not base.is_connected
 
 
+def test_go2_step_reports_watchdog_fault_after_state_resumes(go2_sdk):
+    from rlinf.envs.real.go2 import Go2DriveEnv
+    from rlinf.robotics import Go2Config
+
+    config = Go2Config(
+        node_rank=0, interface="fake-go2", enable_motion=True, state_timeout=0.08
+    )
+    discovery = RobotDiscovery.registry["UnitreeGo2"].discovery_cls
+    info = discovery.enumerate(0, [config]).infos[0]
+    with (
+        Go2DriveEnv({"step_frequency": 3, "max_num_steps": 1}, robot_info=info) as env,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        env.reset()
+        go2_sdk.stopped.clear()
+        step = pool.submit(env.step, np.array([0.1, 0, 0]))
+        assert go2_sdk.stopped.wait(1)
+        with go2_sdk.streaming():
+            with pytest.raises(RuntimeError, match="reconnect"):
+                step.result(timeout=2)
+            with pytest.raises(RuntimeError, match="reconnect"):
+                env.reset()
+
+
+def test_go2_cooperative_stop_interrupts_an_active_step(go2_sdk, stalled_go2_move):
+    from rlinf.envs.real.go2 import Go2DriveEnv
+    from rlinf.robotics import Go2Config
+
+    config = Go2Config(
+        node_rank=0, interface="fake-go2", enable_motion=True, command_timeout=10.0
+    )
+    discovery = RobotDiscovery.registry["UnitreeGo2"].discovery_cls
+    info = discovery.enumerate(0, [config]).infos[0]
+    entered, release = stalled_go2_move
+    with Go2DriveEnv({"step_frequency": 0.2}, robot_info=info) as env:
+        env.reset()
+        with ThreadPoolExecutor(2) as pool:
+            step = pool.submit(env.step, np.array([0.1, 0, 0]))
+            try:
+                assert entered.wait(2)
+                stop = pool.submit(env.request_stop)
+            finally:
+                release.set()
+            stop.result(timeout=2)
+            with pytest.raises(KeyboardInterrupt, match="stop requested"):
+                step.result(timeout=2)
+        with pytest.raises(KeyboardInterrupt, match="stop requested"):
+            env.step(np.array([0.1, 0, 0]))
+        assert [e[0] for e in go2_sdk.events].count("move") == 1
+        assert go2_sdk.events[-1] == ("stop",)
+    assert go2_sdk.events[-1] == ("close",)
+
+
 def test_go2_sport_six_directions_and_episode_boundary(go2_sdk):
     from rlinf.envs.real.go2 import Go2DriveEnv
     from rlinf.robotics import Go2Config

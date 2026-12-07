@@ -1461,6 +1461,10 @@ def test_go2_startup_leaves_host_processes_alone(monkeypatch):
     try:
         obs, _ = env.reset()
         assert obs["states"].shape == (1, 35)
+        assert env.supports_cooperative_stop
+        env.request_stop()
+        with pytest.raises(KeyboardInterrupt, match="stop requested"):
+            env.reset()
     finally:
         env.close()
 

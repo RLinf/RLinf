@@ -74,6 +74,7 @@ class Go2Env(gym.Env):
         self._needs_reset = True
         self._closed = False
         self._lifecycle_lock = threading.Lock()
+        self._stop_requested = threading.Event()
         limit = np.asarray([0.3, 0.3, 0.5], dtype=np.float32)
         self.action_space = gym.spaces.Box(-limit, limit)
         self.observation_space = gym.spaces.Dict(
@@ -116,11 +117,21 @@ class Go2Env(gym.Env):
                     for name, shape in STATE_SHAPES.items()
                 }
             }
-        return {"state": self.robot.get_observation()["base"]}
+        state = self.robot.get_observation()["base"]
+        health = self.robot.diagnose()
+        if not health.healthy:
+            raise RuntimeError(health.error_message)
+        return {"state": state}
 
     def _stop(self) -> None:
         if self.robot is not None and self.robot.is_connected:
             self.robot.reset()
+
+    def request_stop(self) -> None:
+        """Interrupt the current control interval and stop before runner cleanup."""
+        self._stop_requested.set()
+        with self._lifecycle_lock:
+            self._stop()
 
     def reset(
         self,
@@ -132,6 +143,8 @@ class Go2Env(gym.Env):
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("Cannot reset a closed Go2 environment.")
+            if self._stop_requested.is_set():
+                raise KeyboardInterrupt("Go2 stop requested.")
             super().reset(seed=seed)
             self._needs_reset = True
             if self.robot is not None:
@@ -146,34 +159,42 @@ class Go2Env(gym.Env):
         self, action: np.ndarray
     ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         """Send one velocity action, observe state, and stop on episode expiry."""
-        try:
-            if self._closed or self._needs_reset:
-                raise RuntimeError("Reset an open Go2 environment before stepping.")
-            velocity = np.asarray(action, dtype=np.float32)
-            if not self.action_space.contains(velocity):
-                raise ValueError(
-                    "Go2 action must be finite (3,) and within its velocity space."
+        with self._lifecycle_lock:
+            try:
+                if self._closed:
+                    raise RuntimeError("Cannot step a closed Go2 environment.")
+                if self._stop_requested.is_set():
+                    raise KeyboardInterrupt("Go2 stop requested.")
+                if self._needs_reset:
+                    raise RuntimeError("Reset an open Go2 environment before stepping.")
+                velocity = np.asarray(action, dtype=np.float32)
+                if not self.action_space.contains(velocity):
+                    raise ValueError(
+                        "Go2 action must be finite (3,) and within its velocity space."
+                    )
+                started = time.monotonic()
+                if self.robot is not None:
+                    self.robot.send_action({"base": {"velocity": velocity}})
+                remaining = 1 / self.config.step_frequency - (
+                    time.monotonic() - started
                 )
-            started = time.monotonic()
-            if self.robot is not None:
-                self.robot.send_action({"base": {"velocity": velocity}})
-            time.sleep(
-                max(0, 1 / self.config.step_frequency - (time.monotonic() - started))
-            )
-            observation = self._observation()
-            self._num_steps += 1
-            truncated = self._num_steps >= self.episode_limit
-            if truncated:
+                if self._stop_requested.wait(remaining):
+                    raise KeyboardInterrupt("Go2 stop requested.")
+                truncated = self._num_steps + 1 >= self.episode_limit
+                if truncated:
+                    self._needs_reset = True
+                    self._stop()
+                observation = self._observation()
+                self._num_steps += 1
+                return observation, 0.0, False, truncated, {"requires_reset": truncated}
+            except BaseException:
                 self._needs_reset = True
                 self._stop()
-            return observation, 0.0, False, truncated, {"requires_reset": truncated}
-        except BaseException:
-            self._needs_reset = True
-            self._stop()
-            raise
+                raise
 
     def close(self) -> None:
         """Request stop and release the robot; repeated calls are safe."""
+        self._stop_requested.set()
         with self._lifecycle_lock:
             self._closed = True
             self._needs_reset = True

@@ -113,4 +113,6 @@ Setup and Run
 Visualization and Results
 -------------------------
 
-The report records interface errors and the SDK velocity estimate after the stop request. Record your observation of the motion and stop separately. Measure travel distance, turn angle, and stopping distance separately if your application requires them.
+A successful default read-only check has an empty ``errors`` list and ten steps with ``observation_valid`` set to true. A motion check also requires ``sdk_stop_estimate`` to be ``below_thresholds``. Record your observation of the motion and stop separately. Measure travel distance, turn angle, and stopping distance separately if your application requires them.
+
+If the Gym environment reports a motion fault that requires reconnection, confirm the robot has stopped, close the environment, then create a new one and call ``reset()``.
