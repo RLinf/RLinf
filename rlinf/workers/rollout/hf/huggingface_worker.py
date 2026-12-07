@@ -214,7 +214,7 @@ class MultiStepRolloutWorker(Worker):
     def init_worker(self):
         seed = self.cfg.rollout.get("seed")
         if self.enable_train and seed is not None:
-            seed_everything(seed + self._rank)
+            seed_everything(int(seed) + self._rank)
         if self.enable_prefix:
             rollout_model_config = OmegaConf.merge(
                 OmegaConf.to_container(self.model_cfg, resolve=True),

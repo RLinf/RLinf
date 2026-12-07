@@ -45,7 +45,7 @@ Setup and Run
 
       Choose ``isaaclab_go2_a_ppo`` for flat ground or ``isaaclab_go2_b_ppo`` for rough terrain. By default A and B use 2,048 environments and C uses 1,024. The runner saves actor checkpoints every 50 updates for 1,000 updates. The launch log and run directory are under ``logs/``.
 
-      The Go2 actor and critic train together from the first update and share the learning rate set by ``actor.optim.lr``. The default training seed is 0. Append ``actor.seed=2`` to the launch command to set the actor, rollout, and training environments to seed 2.
+      The Go2 actor and critic share one optimizer parameter group from the first update. Set ``actor.optim.lr`` and ``actor.optim.value_lr`` to the same learning rate and leave critic warmup disabled. The default training seed is 0. Append ``actor.seed=2`` to the launch command to set the actor, rollout, and training environments to seed 2.
 
       For a local Isaac Sim 5.1 asset mirror, launch the same configuration with Hydra. Replace the asset path with the directory on your machine.
 

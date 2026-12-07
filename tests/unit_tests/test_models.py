@@ -84,15 +84,15 @@ from rlinf.workers.rollout.phyai import phyai_rollout_worker
 from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
 
 
-@pytest.mark.parametrize("seeded", [False, True])
-def test_hf_rollout_training_seed_controls_checkpoint_sampling(tmp_path, seeded):
+@pytest.mark.parametrize("seed", [None, 0, "0"])
+def test_hf_rollout_training_seed_controls_checkpoint_sampling(tmp_path, seed):
     from rlinf.utils.utils import get_rng_state, set_rng_state
     from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
     checkpoint = tmp_path / "policy.pt"
     torch.save({"model_state_dict": Go2Policy().state_dict()}, checkpoint)
     cfg = OmegaConf.create(
-        {"actor": {"seed": 0}, "runner": {}, "rollout": {"model": {}}}
+        {"actor": {"seed": seed}, "runner": {}, "rollout": {"model": {}}}
     )
     config_dir = (
         Path(__file__).resolve().parents[2] / "examples/embodiment/config/model"
@@ -100,7 +100,7 @@ def test_hf_rollout_training_seed_controls_checkpoint_sampling(tmp_path, seeded)
     model_cfg = OmegaConf.load(config_dir / "go2_policy.yaml")
     model_cfg.load_to_device = False
     model_cfg.model_path = str(checkpoint)
-    if seeded:
+    if seed is not None:
         cfg.rollout.seed = "${actor.seed}"
     previous_rng = get_rng_state()
     try:
@@ -123,8 +123,8 @@ def test_hf_rollout_training_seed_controls_checkpoint_sampling(tmp_path, seeded)
                 {"states": torch.zeros(4, 235)}
             )
             actions.append(sampled)
-        assert torch.equal(actions[0], actions[1]) == seeded
-        assert torch.equal(actions[0], actions[2]) != seeded
+        assert torch.equal(actions[0], actions[1]) == (seed is not None)
+        assert torch.equal(actions[0], actions[2]) == (seed is None)
     finally:
         set_rng_state(previous_rng)
 

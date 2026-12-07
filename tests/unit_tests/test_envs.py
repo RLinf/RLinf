@@ -241,6 +241,51 @@ def test_go2_evaluator_pools_same_task_episodes(
     assert json.loads((output / "summary.json").read_text()) == expected
 
 
+@pytest.mark.parametrize(
+    ("direction", "landing_steps", "contacting_feet", "reason", "expected"),
+    [
+        (1, 10, 4, "timeout", True),
+        (-1, 10, 4, "timeout", False),
+        (1, 9, 4, "timeout", False),
+        (1, 10, 3, "timeout", False),
+        (1, 10, 4, "failure", False),
+    ],
+)
+def test_go2_stair_passage_requires_a_sustained_forward_landing(
+    direction, landing_steps, contacting_feet, reason, expected
+):
+    from examples.embodiment.go2_abc._passage_metrics import Obstacle, PassageTracker
+
+    stairs = Obstacle(
+        task="B2",
+        row=0,
+        col=0,
+        inner_radius=0.25,
+        outer_radius=0.7,
+        tile_radius=2.0,
+        landing_height=0.2,
+        rise=0.2,
+        stair_rises=2,
+        profile=(),
+    )
+    tracker = PassageTracker({(0, 0): stairs}, 1, step_dt=0.02)
+    root = torch.tensor([[0.0, 0.0, 0.5]])
+    feet = torch.tensor(
+        [[[0.1, 0.1, 0.2], [0.1, -0.1, 0.2], [-0.1, 0.1, 0.2], [-0.1, -0.1, 0.2]]]
+    )
+    tile = torch.tensor([0])
+    tracker.begin(root, feet, torch.zeros_like(root), tile, tile)
+    forces = torch.zeros(1, 4)
+    forces[:, :contacting_feet] = 2.0
+    for distance in [0.3, 0.6] + [0.9] * landing_steps:
+        offset = torch.tensor([[direction * distance, 0.0, 0.0]])
+        tracker.observe(root + offset, feet + offset[:, None], forces, torch.ones(1))
+    rows = tracker.finish(
+        tile, [{"termination_reason": reason, "episode_success": True}]
+    )
+    assert rows[0]["physical_obstacle_passage"] is expected
+
+
 def test_go2_evaluator_scores_executed_commands_before_resampling_and_reset(
     monkeypatch,
 ):
@@ -445,10 +490,17 @@ def test_go2_evaluator_checks_supplied_starting_weights(tmp_path, wrapped, uncha
     weights[f"{unchanged}.0.bias"].add_(1)
     torch.save(weights, checkpoint)
     export_policy(checkpoint, initial, policy)
-    exported = torch.load(policy, map_location="cpu", weights_only=True)[
-        "model_state_dict"
-    ]
-    assert all(torch.equal(value, exported[key]) for key, value in weights.items())
+    exported = torch.load(policy, map_location="cpu", weights_only=True)
+    assert exported["iter"] is None
+    assert all(
+        torch.equal(value, exported["model_state_dict"][key])
+        for key, value in weights.items()
+    )
+    native = tmp_path / "global_step_50/actor/model_state_dict/full_weights.pt"
+    native.parent.mkdir(parents=True)
+    checkpoint.rename(native)
+    export_policy(native, None, policy)
+    assert torch.load(policy, weights_only=True)["iter"] == 50
 
 
 @pytest.fixture

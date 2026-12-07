@@ -25,6 +25,8 @@ from isaaclab_tasks.manager_based.locomotion.velocity.config.go2.rough_env_cfg i
     UnitreeGo2RoughEnvCfg,
 )
 
+from .go2 import terrain_base_height_l2
+
 
 def _apply_flat_reward_fixes(cfg: UnitreeGo2RoughEnvCfg) -> None:
     """Set the stepping, posture, and torque reward weights for flat terrain."""
@@ -63,7 +65,7 @@ class Go2A2OmniWalkEnvCfg(UnitreeGo2RoughEnvCfg):
 
         # always-on height incentive
         self.rewards.base_height = RewTerm(
-            func=core_mdp.base_height_l2,
+            func=terrain_base_height_l2,
             weight=-4.0,
             params={
                 "target_height": 0.40,
@@ -116,7 +118,7 @@ def _fix_rough_reward_shaping(cfg: UnitreeGo2RoughEnvCfg) -> None:
 
     # Measure the target height relative to the terrain beneath the base.
     rw.base_height = RewTerm(
-        func=core_mdp.base_height_l2,
+        func=terrain_base_height_l2,
         weight=-10.0,
         params={
             "target_height": 0.38,
@@ -188,7 +190,7 @@ class Go2B2StairClimbEnvCfg(UnitreeGo2RoughEnvCfg):
         rw.track_ang_vel_z_exp.params["std"] = 0.5
 
         rw.base_height = RewTerm(
-            func=core_mdp.base_height_l2,
+            func=terrain_base_height_l2,
             weight=-3.5,
             params={
                 "target_height": 0.42,

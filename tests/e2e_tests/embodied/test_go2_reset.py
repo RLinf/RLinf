@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import multiprocessing
 import os
 from pathlib import Path
 
@@ -54,3 +55,40 @@ def test_go2_stairs_seeded_resets():
     assert ((0.4 <= forward) & (forward <= 0.9)).all()
     assert not torch.equal(forward[0], forward[1])
     assert not torch.equal(forward, other[:, :, 9])
+
+
+def _check_registered_height_rewards(verified):
+    from isaaclab.app import AppLauncher
+
+    app = AppLauncher(headless=True, device="cpu").app
+    try:
+        from isaaclab_tasks.utils import load_cfg_from_registry
+
+        from rlinf.envs.sim.isaaclab.tasks import go2
+
+        go2.register_go2_tasks()
+        for task_id, weight, target in (
+            (go2.FLAT, -4.0, 0.40),
+            (go2.ROUGH, -10.0, 0.38),
+            (go2.STAIRS, -3.5, 0.42),
+        ):
+            cfg = load_cfg_from_registry(task_id, "env_cfg_entry_point")
+            term = cfg.rewards.base_height
+            assert term.func is go2.terrain_base_height_l2
+            assert term.weight == weight
+            assert term.params["target_height"] == target
+            assert term.params["asset_cfg"].name == "robot"
+            assert term.params["sensor_cfg"].name == "height_scanner"
+        verified.set()
+    finally:
+        app.close()
+
+
+def test_go2_registered_height_rewards():
+    # Kit shutdown can exit its process before pytest receives an assertion.
+    ctx = multiprocessing.get_context("spawn")
+    verified = ctx.Event()
+    process = ctx.Process(target=_check_registered_height_rewards, args=(verified,))
+    process.start()
+    process.join()
+    assert process.exitcode == 0 and verified.is_set()

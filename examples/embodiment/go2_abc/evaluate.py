@@ -52,6 +52,7 @@ def export_policy(checkpoint: Path, initial: Path | None, destination: Path) -> 
     import torch
 
     from rlinf.models.embodiment.go2_policy import Go2Policy
+    from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 
     model = Go2Policy()
 
@@ -75,10 +76,18 @@ def export_policy(checkpoint: Path, initial: Path | None, destination: Path) -> 
                 if name.startswith(prefix)
             ):
                 raise ValueError(f"No update to {prefix} relative to {initial}")
+    checkpoint_dir = checkpoint.parent
+    if checkpoint.match("actor/model_state_dict/full_weights.pt"):
+        checkpoint_dir = checkpoint_dir.parent.parent
+    try:
+        iteration = parse_global_step_from_checkpoint_path(checkpoint_dir)
+    except ValueError:
+        iteration = None
+
     torch.save(
         {
             "model_state_dict": state,
-            "iter": 1000,
+            "iter": iteration,
             "optimizer_state_dict": torch.optim.Adam(model.parameters()).state_dict(),
             "infos": {
                 "inference_export_only": True,

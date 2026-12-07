@@ -45,7 +45,7 @@
 
       平地任务使用 ``isaaclab_go2_a_ppo``，越野任务使用 ``isaaclab_go2_b_ppo``。A 和 B 默认使用 2,048 个并行环境，C 使用 1,024 个。训练共更新 1,000 次，每 50 次保存一份 actor 权重。启动日志和运行目录位于 ``logs/`` 下。
 
-      Go2 的 actor 和 critic 从第一步起一起训练，共用 ``actor.optim.lr`` 设置的学习率。默认训练种子为 0，在启动命令末尾添加 ``actor.seed=2``，即可将 actor、rollout 和训练环境的种子一并设为 2。
+      Go2 的 actor 和 critic 从第一次更新起就共用一个优化器参数组。将 ``actor.optim.lr`` 和 ``actor.optim.value_lr`` 设为相同的学习率，并保持 critic 预热关闭。默认训练种子为 0，在启动命令末尾添加 ``actor.seed=2``，即可将 actor、rollout 和训练环境的种子一并设为 2。
 
       如果使用本地 Isaac Sim 5.1 资产镜像，可直接用 Hydra 启动同一份训练配置。将下面的资产目录换成本机路径。
 
