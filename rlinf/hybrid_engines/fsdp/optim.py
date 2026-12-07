@@ -220,6 +220,12 @@ def validate_adam_mixed_precision(
         )
 
 
+def _clone_optimizer_params(
+    params_list: list[torch.Tensor | dict[str, Any]],
+) -> list[torch.Tensor | dict[str, Any]]:
+    return [dict(item) if isinstance(item, dict) else item for item in params_list]
+
+
 def _build_torch_optimizer(
     optimizer_cls: type[Optimizer],
     params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
@@ -227,10 +233,13 @@ def _build_torch_optimizer(
     fused: bool = False,
     **kwargs: Any,
 ) -> Optimizer:
+    params_list = list(params)
     try:
-        return optimizer_cls(params, fused=fused, **kwargs)
+        return optimizer_cls(
+            _clone_optimizer_params(params_list), fused=fused, **kwargs
+        )
     except (RuntimeError, TypeError):
-        return optimizer_cls(params, **kwargs)
+        return optimizer_cls(_clone_optimizer_params(params_list), **kwargs)
 
 
 def build_adam(

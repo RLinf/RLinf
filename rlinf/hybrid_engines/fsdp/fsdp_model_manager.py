@@ -311,11 +311,17 @@ class FSDPModelManager:
             self._logger.info(
                 f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}"
             )
-            if self._cfg.model.get("is_lora", False) and hasattr(
-                module, "enable_input_require_grads"
-            ):
-                module.enable_input_require_grads()
             if use_reentrant:
+                if self._cfg.model.get("is_lora", False) and hasattr(
+                    module, "enable_input_require_grads"
+                ):
+                    try:
+                        module.enable_input_require_grads()
+                    except (NotImplementedError, AttributeError) as exc:
+                        self._logger.warning(
+                            f"[FSDP] Skipping enable_input_require_grads() for "
+                            f"{type(module).__name__}: {exc}"
+                        )
                 # use_reentrant=True is the default for HuggingFace models.
                 # We pass no arguments to stay compatible with openpi's
                 # PI0Pytorch.gradient_checkpointing_enable, which takes none.
@@ -681,24 +687,23 @@ class FSDPModelManager:
         use_fused_adamw = not use_fp32_master_params and self._can_use_fused_adam(
             all_params
         )
-        optimizer = build_adamw(
-            param_groups,
-            eps=adam_eps,
-            weight_decay=weight_decay,
-            use_fp32_master_params=use_fp32_master_params,
-            fused=use_fused_adamw,
-        )
-
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict
         # in save/load_checkpoint calls
         try:
+            optimizer = build_adamw(
+                [dict(group) for group in param_groups],
+                eps=adam_eps,
+                weight_decay=weight_decay,
+                use_fp32_master_params=use_fp32_master_params,
+                fused=use_fused_adamw,
+            )
             warmup_optimizer_state(optimizer)
         except (RuntimeError, TypeError):
             if not use_fused_adamw:
                 raise
             optimizer = build_adamw(
-                param_groups,
+                [dict(group) for group in param_groups],
                 eps=adam_eps,
                 weight_decay=weight_decay,
                 use_fp32_master_params=use_fp32_master_params,

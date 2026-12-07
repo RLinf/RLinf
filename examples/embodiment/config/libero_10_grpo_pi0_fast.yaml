@@ -153,9 +153,8 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
-    # Coarse dtype-uniform subtrees mix frozen and trainable parameters,
-    # and FSDP1 rejects a FlatParameter that mixes requires_grad unless
-    # use_orig_params=True.
+    # Enables single-root NO_SHARD over trainable LoRA parameters (and keeps
+    # coarse dtype-uniform subtrees when sharding is enabled).
     use_orig_params: True
     gradient_checkpointing: False
     mixed_precision:

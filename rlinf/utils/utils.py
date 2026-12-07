@@ -765,16 +765,17 @@ def warmup_optimizer_state(optimizer: Optimizer) -> None:
 
     # step to create optimizer.state entries
     # use torch.no_grad to avoid any unexpected side effects from custom optimizers
-    with torch.no_grad():
-        optimizer.step()
+    try:
+        with torch.no_grad():
+            optimizer.step()
+    finally:
+        # restore every param group's lr
+        for g, lr in zip(optimizer.param_groups, saved_lrs):
+            if lr is not None:
+                g["lr"] = lr
 
-    # restore every param group's lr
-    for g, lr in zip(optimizer.param_groups, saved_lrs):
-        if lr is not None:
-            g["lr"] = lr
-
-    for p in all_params:
-        p.grad = saved_grads[p]
+        for p in all_params:
+            p.grad = saved_grads[p]
 
     # The empty step above advances each Adam param's step counter to 1, which biases
     # the first real update through bias correction and diverges from a freshly-built

@@ -159,10 +159,26 @@ class FSDPStrategy(FSDPStrategyBase):
         )
 
     @torch.no_grad()
+    def _sync_groups(
+        self, device_mesh: DeviceMesh | None = None
+    ) -> list[torch.distributed.ProcessGroup | None]:
+        """Return the process group(s) over which module states must match."""
+        if not torch.distributed.is_initialized() or self.world_size <= 1:
+            return []
+        groups = (
+            [device_mesh.get_group(dim) for dim in range(device_mesh.ndim)]
+            if device_mesh is not None
+            else [self._dp_group]
+        )
+        return [
+            group for group in groups if torch.distributed.get_world_size(group) > 1
+        ]
+
     def _sync_cpu_module_states(
         self,
         model: nn.Module,
         ignored_states: list[nn.Parameter] | None,
+        device_mesh: DeviceMesh | None = None,
     ) -> None:
         """Materialize meta tensors and broadcast non-ignored CPU states across ranks."""
         memo: dict[torch.Tensor, torch.Tensor] = {}
@@ -180,21 +196,27 @@ class FSDPStrategy(FSDPStrategyBase):
                     if buf not in memo:
                         memo[buf] = torch.empty_like(buf, device="cpu")
                     submodule._buffers[name] = memo[buf]
-        if not (torch.distributed.is_initialized() and self.world_size > 1):
+        sync_groups = self._sync_groups(device_mesh)
+        if not sync_groups:
             return
         ignored_set = set(ignored_states or ())
-        for param in model.parameters():
-            if param not in ignored_set:
-                torch.distributed.broadcast(param.data, src=0)
-        for buf in model.buffers():
-            if buf not in ignored_set:
-                torch.distributed.broadcast(buf.data, src=0)
+        for group in sync_groups:
+            src_rank = (
+                torch.distributed.get_global_rank(group, 0) if group is not None else 0
+            )
+            for param in model.parameters():
+                if param not in ignored_set:
+                    torch.distributed.broadcast(param.data, src=src_rank, group=group)
+            for buf in model.buffers():
+                if buf not in ignored_set:
+                    torch.distributed.broadcast(buf.data, src=src_rank, group=group)
 
     def _prepare_no_shard_states(
         self,
         model: nn.Module,
         mixed_precision,
         local_rank: int,
+        device_mesh: DeviceMesh | None = None,
     ) -> tuple[list[nn.Parameter] | None, bool]:
         """Exclude frozen parameters and check whether a single root NO_SHARD unit is valid."""
         # Low-precision param_dtype relies on child FSDP handles to cast fp32
@@ -209,21 +231,21 @@ class FSDPStrategy(FSDPStrategyBase):
             if has_accelerator
             else torch.device("cpu")
         )
+        sync_groups = self._sync_groups(device_mesh)
 
         # Keep meta-device checks symmetric across ranks so non-zero ranks
         # initialized on meta tensors do not skip the broadcast below.
-        has_meta = any(param.is_meta for param in all_params)
-        if (
-            torch.distributed.is_initialized()
-            and self.world_size > 1
-            and self._dp_group is not None
-        ):
+        has_meta = any(param.is_meta for param in all_params) or any(
+            buf.is_meta for buf in model.buffers()
+        )
+        if sync_groups:
             meta_flag = torch.tensor(
                 int(has_meta), dtype=torch.int32, device=target_device
             )
-            torch.distributed.all_reduce(
-                meta_flag, op=torch.distributed.ReduceOp.MAX, group=self._dp_group
-            )
+            for group in sync_groups:
+                torch.distributed.all_reduce(
+                    meta_flag, op=torch.distributed.ReduceOp.MAX, group=group
+                )
             has_meta = bool(meta_flag.item())
         if has_meta:
             return None, False
@@ -247,15 +269,15 @@ class FSDPStrategy(FSDPStrategyBase):
                 if has_accelerator:
                     for param in ignored_states:
                         param.data = self._move_tensor(param.data, target_device)
-                if (
-                    torch.distributed.is_initialized()
-                    and self.world_size > 1
-                    and self._dp_group is not None
-                ):
-                    src_rank = torch.distributed.get_global_rank(self._dp_group, 0)
+                for group in sync_groups:
+                    src_rank = (
+                        torch.distributed.get_global_rank(group, 0)
+                        if group is not None
+                        else 0
+                    )
                     for param in ignored_states:
                         torch.distributed.broadcast(
-                            param.data, src=src_rank, group=self._dp_group
+                            param.data, src=src_rank, group=group
                         )
 
         managed_params = [param for param in all_params if param not in ignored_set]
@@ -316,7 +338,7 @@ class FSDPStrategy(FSDPStrategyBase):
             and not self._has_explicit_wrap_config(self.cfg.fsdp_config)
         ):
             ignored_states, use_single_root_no_shard = self._prepare_no_shard_states(
-                model, mixed_precision, local_rank
+                model, mixed_precision, local_rank, device_mesh
             )
 
         if use_single_root_no_shard:
@@ -341,10 +363,11 @@ class FSDPStrategy(FSDPStrategyBase):
         device_id = local_rank if has_accelerator else torch.device("cpu")
         if not has_accelerator:
             # PyTorch FSDP rejects sync_module_states=True for CPU modules.
-            self._sync_cpu_module_states(model, ignored_states)
+            self._sync_cpu_module_states(model, ignored_states, device_mesh)
 
         fsdp_model = FSDP(
             module=model,
+            process_group=self._dp_group if device_mesh is None else None,
             param_init_fn=init_fn,
             auto_wrap_policy=auto_wrap_policy,
             device_id=device_id,
