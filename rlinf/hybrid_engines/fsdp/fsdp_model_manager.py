@@ -402,8 +402,11 @@ class FSDPModelManager:
         checkpoint = Checkpoint(load_path, self._strategy.get_fsdp_version())
         progress = checkpoint.read_optimizer_progress()
         warmup = self.optimizer_warmup
+        is_rank_0 = (
+            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        )
         if progress is None:
-            if warmup.active and torch.distributed.get_rank() == 0:
+            if warmup.active and is_rank_0:
                 self._logger.warning(
                     "[FSDP] Checkpoint has no optimizer progress. Critic warmup "
                     "restarts from step 0. If the checkpoint was saved after "
@@ -411,15 +414,23 @@ class FSDPModelManager:
                     "state may be skipped. Set actor.optim.critic_warmup_steps=0 "
                     "when resuming a checkpoint known to have finished warmup."
                 )
-        elif warmup.restore(
-            self.model,
-            optimizer_steps=progress["optimizer_steps"],
-            steps=progress["critic_warmup_steps"],
-        ):
-            self.optimizer = self.build_optimizer(self.model)
-            self.lr_scheduler = self.build_lr_scheduler(
-                optimizer=self.optimizer, optim_config=self._cfg.optim
-            )
+        else:
+            if progress["critic_warmup_steps"] != warmup.steps and is_rank_0:
+                self._logger.warning(
+                    "[FSDP] Resuming checkpoint with saved critic_warmup_steps=%d "
+                    "(configured value %d ignored to match saved optimizer state).",
+                    progress["critic_warmup_steps"],
+                    warmup.steps,
+                )
+            if warmup.restore(
+                self.model,
+                optimizer_steps=progress["optimizer_steps"],
+                steps=progress["critic_warmup_steps"],
+            ):
+                self.optimizer = self.build_optimizer(self.model)
+                self.lr_scheduler = self.build_lr_scheduler(
+                    optimizer=self.optimizer, optim_config=self._cfg.optim
+                )
 
         checkpoint.load(self.model, self.optimizer, self.lr_scheduler)
         if self.ema is not None:

@@ -1275,7 +1275,7 @@ def cpu_checkpoint_manager(single_rank_env, monkeypatch):
         def model_provider_func(self):
             return _CheckpointModel()
 
-    def create():
+    def create(critic_warmup_steps: int = 2):
         manager = CheckpointManager(
             OmegaConf.create(
                 {
@@ -1286,7 +1286,7 @@ def cpu_checkpoint_manager(single_rank_env, monkeypatch):
                         "adam_beta1": 0.9,
                         "adam_beta2": 0.99,
                         "clip_grad": 1.0,
-                        "critic_warmup_steps": 2,
+                        "critic_warmup_steps": critic_warmup_steps,
                         "lr_scheduler": "torch_cosine",
                         "total_training_steps": 8,
                     },
@@ -1354,6 +1354,24 @@ def test_resume_critic_warmup(cpu_checkpoint_manager, tmp_path, saved_steps):
     _assert_checkpoint_training_state(continuous, resumed)
     _checkpoint_optimizer_step(continuous)
     _checkpoint_optimizer_step(resumed)
+    _assert_checkpoint_training_state(continuous, resumed)
+
+
+def test_resume_critic_warmup_warns_when_saved_steps_override_config(
+    cpu_checkpoint_manager, tmp_path, caplog
+):
+    continuous = cpu_checkpoint_manager(critic_warmup_steps=2)
+    resumed = cpu_checkpoint_manager(critic_warmup_steps=0)
+    checkpoint_path = str(tmp_path / "checkpoint")
+    _checkpoint_optimizer_step(continuous)
+    continuous.save_checkpoint(checkpoint_path)
+
+    with caplog.at_level(logging.WARNING):
+        resumed.load_checkpoint(checkpoint_path)
+
+    assert resumed.optimizer_warmup.steps == 2
+    assert resumed.optimizer_warmup.optimizer_steps == 1
+    assert "saved critic_warmup_steps=2 (configured value 0 ignored" in caplog.text
     _assert_checkpoint_training_state(continuous, resumed)
 
 
