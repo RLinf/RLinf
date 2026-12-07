@@ -9627,3 +9627,45 @@ def test_spacemouse_reconnect_drops_motion_and_held_button():
             reader.close()
         reader.close()
         assert all(device.closed for device in sdk.devices)
+
+
+def test_glove_link_loss_holds_the_hand_and_reconnect_rezeroes():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop import Glove
+
+    with mocked_sdks() as made:
+        sdk = made["rlinf_dexhand.glove.driver"]
+        sdk.values = np.full(6, 0.4)
+        glove = Glove(pipeline_config=_glove_pipeline_config())
+        glove.connect()
+        try:
+            first = glove.get_observation()
+            assert first["connected"] and first["generation"] == 1
+            sdk.error = TimeoutError("no frame")
+            lost = glove.get_observation()
+            assert not lost["connected"]
+            np.testing.assert_allclose(lost["angles"], 0.4)
+            sdk.error = None
+            assert glove.get_observation()["generation"] == 2
+        finally:
+            glove.disconnect()
+
+    def reading(angles, connected=True, generation=1):
+        return {
+            "angles": np.full(6, angles),
+            "connected": connected,
+            "generation": generation,
+        }
+
+    driving = {"hand_driving": True}
+    glove.on_reset({"hand_state": np.full(6, 0.2)})
+    glove.action(reading(0.5), driving)
+    np.testing.assert_allclose(glove.action(reading(0.6), driving).parts["hand"], 0.3)
+    held = glove.action(reading(0.9, connected=False), driving)
+    np.testing.assert_allclose(held.parts["hand"], 0.3)
+    # The first frame of a new generation is the new zero, not a jump.
+    rezeroed = glove.action(reading(0.1, generation=2), driving)
+    np.testing.assert_allclose(rezeroed.parts["hand"], 0.3)
+    moved = glove.action(reading(0.2, generation=2), driving)
+    np.testing.assert_allclose(moved.parts["hand"], 0.4)

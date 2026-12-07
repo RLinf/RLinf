@@ -208,6 +208,59 @@ def glove() -> dict[str, types.ModuleType]:
         validate_config(cfg)
         return cfg
 
+    class GloveExpert:
+        """Synchronous GloveExpert: each state read polls the driver once."""
+
+        def __init__(self, *, pipeline_config, frequency=60, **_kwargs):
+            cfg = (
+                pipeline_config
+                if isinstance(pipeline_config, dict)
+                else load_config(pipeline_config)
+            )
+            validate_config(cfg)
+            glove = cfg["glove"]
+            self.driver = PSIGloveDriver(
+                glove["type"],
+                glove["side"],
+                glove["port"],
+                glove.get("baudrate", 115200),
+            )
+            self.retargeter = Retargeter(cfg)
+            self.frequency = frequency
+            self.latest = None
+            self.connected = False
+            self.generation = 0
+            self.driver.start()
+
+        def _poll(self):
+            try:
+                target = self.retargeter.update(self.driver.read())
+            except (TimeoutError, OSError):
+                # Transient loss keeps the last target, as the real reader does.
+                self.connected = False
+                return
+            if not self.connected:
+                self.generation += 1
+            self.connected = True
+            self.latest = target
+
+        def get_target(self):
+            self._poll()
+            if self.latest is None:
+                raise RuntimeError("No valid glove sample")
+            return self.latest
+
+        def get_state(self):
+            self._poll()
+            return types.SimpleNamespace(
+                target=self.latest,
+                connected=self.connected,
+                generation=self.generation,
+            )
+
+        def close(self):
+            self.driver.close()
+
     driver_module.PSIGloveDriver = PSIGloveDriver
     pipeline = module(
         "rlinf_dexhand.pipeline",
@@ -216,7 +269,7 @@ def glove() -> dict[str, types.ModuleType]:
         make_retargeter=Retargeter,
     )
     package = module("rlinf_dexhand")
-    inner = module("rlinf_dexhand.glove")
+    inner = module("rlinf_dexhand.glove", GloveExpert=GloveExpert)
     package.glove = inner
     return {
         "rlinf_dexhand": package,

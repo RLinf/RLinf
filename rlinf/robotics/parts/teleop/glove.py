@@ -17,8 +17,6 @@
 from __future__ import annotations
 
 import os
-import threading
-import time
 from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
@@ -36,6 +34,7 @@ def _require_dexhand_pipeline() -> None:
     try:
         import rlinf_dexhand.glove.driver  # noqa: F401
         import rlinf_dexhand.pipeline  # noqa: F401
+        from rlinf_dexhand.glove import GloveExpert  # noqa: F401
     except ModuleNotFoundError as error:
         if not (error.name or "").startswith("rlinf_dexhand"):
             raise
@@ -56,6 +55,11 @@ class Glove(TeleopDevice):
     bounds. ``max_delta_per_step`` limits each command change. ``release_behavior``
     selects a held command or policy control. Takeover after policy control uses
     measured ``hand_state``; relative takeover starts with zero glove delta.
+
+    Acquisition runs in ``rlinf_dexhand``'s ``GloveExpert``, which keeps the
+    last valid target across dropped frames and reopens the port after a
+    serial disconnect. While the glove link is down the hand command holds,
+    and the first frame after it recovers re-zeroes the relative baseline.
     """
 
     PRODUCES = {"hand": ActionKind.HAND}
@@ -121,6 +125,7 @@ class Glove(TeleopDevice):
         self._commanded = np.zeros(6, dtype=np.float64)
         self._base = self._commanded.copy()
         self._rebaseline = False
+        self._generation: Optional[int] = None
 
     @classmethod
     def from_config(
@@ -161,11 +166,8 @@ class Glove(TeleopDevice):
         validate_config(config)
         return config
 
-    def _build_retargeter(self, config: Mapping[str, Any]) -> Any:
-        from rlinf_dexhand.pipeline import make_retargeter
-
-        retargeter = make_retargeter(config)
-        spec = retargeter.spec
+    @staticmethod
+    def _check_spec(spec: Any, config: Mapping[str, Any]) -> None:
         if (
             spec.hand_type != "ruiyanhand"
             or spec.unit != "normalized"
@@ -178,31 +180,38 @@ class Glove(TeleopDevice):
                 f"specification, got hand_type={spec.hand_type!r}, "
                 f"side={spec.side!r}, unit={spec.unit!r}, action_dim={spec.action_dim}"
             )
-        return retargeter
-
-    def _build_driver(self, config: Mapping[str, Any]) -> Any:
-        from rlinf_dexhand.glove.driver import PSIGloveDriver
-
-        glove = config["glove"]
-        return PSIGloveDriver(
-            glove["type"], glove["side"], glove["port"], glove.get("baudrate", 115200)
-        )
 
     def _open(self) -> Any:
         _require_dexhand_pipeline()
+        from rlinf_dexhand.glove import GloveExpert
+
         config = self._load_pipeline_config()
-        retargeter = self._build_retargeter(config)
-        driver = self._build_driver(config)
-        return _GloveReader(driver, retargeter, self._frequency)
+        reader = GloveExpert(pipeline_config=config, frequency=self._frequency)
+        try:
+            self._check_spec(reader.retargeter.spec, config)
+            reader.get_target()  # Wait for the first valid frame.
+        except BaseException:
+            reader.close()
+            raise
+        return reader
 
     @property
     def observation_features(self) -> Features:
-        """Return normalized retargeted finger positions."""
-        return {"angles": {"shape": (6,), "dtype": "float32"}}
+        """Return normalized retargeted finger positions and glove link health."""
+        return {
+            "angles": {"shape": (6,), "dtype": "float32"},
+            "connected": {"shape": (), "dtype": "bool"},
+            "generation": {"shape": (), "dtype": "int64"},
+        }
 
     def get_observation(self) -> Observation:
-        """Read the latest validated retargeted sample without serial I/O."""
-        return {"angles": self._device.read()}
+        """Read the latest valid target and link health without serial I/O."""
+        state = self._device.get_state()
+        return {
+            "angles": np.asarray(state.target.values, dtype=np.float32).copy(),
+            "connected": bool(state.connected),
+            "generation": int(state.generation),
+        }
 
     def on_reset(self, context: Mapping[str, Any] = MappingProxyType({})) -> None:
         """Synchronize with post-reset measured feedback when available."""
@@ -231,7 +240,13 @@ class Glove(TeleopDevice):
         """Bound hand motion and synchronize each control takeover."""
         angles = self._feedback(reading["angles"])
         active = bool(context.get("hand_driving", False))
-        if active:
+        connected = bool(reading.get("connected", True))
+        generation = reading.get("generation")
+        if not connected or generation != self._generation:
+            # A cached or post-reconnect sample is not operator motion.
+            self._baseline = None
+        self._generation = generation
+        if active and connected:
             if (
                 self._rebaseline
                 or self._baseline is None
@@ -257,77 +272,8 @@ class Glove(TeleopDevice):
                 target - self._commanded, -self._max_delta, self._max_delta
             )
             self._commanded = np.clip(self._commanded, self._lower, self._upper)
-        else:
+        elif not active:
             self._baseline = None
             if not self.APPLIES_WHILE_IDLE:
                 return TeleopAction(parts={}, driving=False)
         return TeleopAction(parts={"hand": self._commanded.copy()}, driving=active)
-
-
-class _GloveReader:
-    """Own bounded serial reads off the step thread and surface reader failures."""
-
-    def __init__(self, driver: Any, retargeter: Any, frequency: float) -> None:
-        self.driver = driver
-        self.retargeter = retargeter
-        self._period = 1 / frequency
-        self._stop = threading.Event()
-        self._ready = threading.Event()
-        self._lock = threading.Lock()
-        self._target: Optional[np.ndarray] = None
-        self._received = 0.0
-        self._error: Optional[Exception] = None
-        self._thread = threading.Thread(
-            target=self._run, daemon=True, name="glove-reader"
-        )
-        try:
-            driver.start()
-            self._thread.start()
-            if not self._ready.wait(2.0):
-                raise TimeoutError(
-                    "Glove did not provide an initial sample within two seconds"
-                )
-            self.read()
-        except BaseException:
-            self.close()
-            raise
-
-    def _run(self) -> None:
-        try:
-            while not self._stop.is_set():
-                started = time.monotonic()
-                sample = self.driver.read()
-                sample.require_valid()
-                target = self.retargeter.update(sample)
-                if target.spec != self.retargeter.spec:
-                    raise ValueError(
-                        "Retargeter changed hand specification during acquisition"
-                    )
-                values = target.spec.validate(target.values)
-                with self._lock:
-                    self._target = np.asarray(values, dtype=np.float32).copy()
-                    self._received = time.monotonic()
-                self._ready.set()
-                self._stop.wait(max(0, self._period - (time.monotonic() - started)))
-        except Exception as error:
-            with self._lock:
-                self._error = error
-            self._ready.set()
-
-    def read(self) -> np.ndarray:
-        """Return a fresh target or raise the acquisition error."""
-        with self._lock:
-            if self._error is not None:
-                raise RuntimeError(
-                    "Glove acquisition or retargeting failed"
-                ) from self._error
-            if self._target is None or time.monotonic() - self._received > 0.5:
-                raise RuntimeError("Glove target is missing or stale")
-            return self._target.copy()
-
-    def close(self) -> None:
-        """Stop the bounded reader before closing its serial handle; safe to repeat."""
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=1.0)
-        self.driver.close()
