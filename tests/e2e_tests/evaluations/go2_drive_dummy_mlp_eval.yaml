@@ -18,7 +18,7 @@ cluster:
 runner:
   task_type: embodied_eval
   logger:
-    log_path: results/go2_drive_dummy_mlp_eval
+    log_path: ../results/go2_drive_dummy_mlp_eval
     project_name: rlinf
     experiment_name: ci-test
     logger_backends: null
