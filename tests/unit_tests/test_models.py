@@ -150,6 +150,105 @@ def test_go2_worker_uses_deterministic_evaluation_unless_sampling_is_requested()
     assert not torch.equal(sampled, mean)
 
 
+@pytest.mark.parametrize("layout", ["monolithic", "split"])
+@pytest.mark.parametrize("missing_actor_weight", [False, True])
+@pytest.mark.parametrize("checkpoint_log_std", [False, True])
+def test_go2_evaluator_restores_actor_and_std(
+    tmp_path, layout, missing_actor_weight, checkpoint_log_std
+):
+    from examples.embodiment.go2_abc._evaluate_runtime import (
+        _load_runner_checkpoint_compat,
+    )
+
+    def module():
+        model = torch.nn.Module()
+        model.mlp = torch.nn.Sequential(torch.nn.Linear(3, 2))
+        return model
+
+    actor, critic = module(), module()
+    actor.distribution = torch.nn.Module()
+    target_std = "std_param" if checkpoint_log_std else "log_std_param"
+    actor.distribution.register_parameter(
+        target_std, torch.nn.Parameter(torch.zeros(2))
+    )
+
+    class SplitRunner:
+        device = "cpu"
+        alg = SimpleNamespace(actor=actor, critic=critic)
+
+        def load(self, path, map_location, strict=True):
+            state = torch.load(path, map_location=map_location, weights_only=True)
+            actor.load_state_dict(state["actor_state_dict"], strict=strict)
+            critic.load_state_dict(state["critic_state_dict"], strict=strict)
+
+    runner = SplitRunner()
+    actor_mlp = module().mlp.state_dict()
+    critic_mlp = module().mlp.state_dict()
+    if missing_actor_weight:
+        del actor_mlp["0.weight"]
+    std = torch.tensor([0.25, 0.5])
+    source_std = "log_std" if checkpoint_log_std else "std"
+    std_value = std.log() if checkpoint_log_std else std
+    if layout == "monolithic":
+        state = {
+            "model_state_dict": {
+                **{f"actor.{k}": v for k, v in actor_mlp.items()},
+                **{f"critic.{k}": v for k, v in critic_mlp.items()},
+                source_std: std_value,
+            }
+        }
+    else:
+        state = {
+            "actor_state_dict": {
+                **{f"mlp.{k}": v for k, v in actor_mlp.items()},
+                f"distribution.{source_std}_param": std_value,
+            },
+            "critic_state_dict": {f"mlp.{k}": v for k, v in critic_mlp.items()},
+        }
+    checkpoint = tmp_path / "checkpoint.pt"
+    torch.save(state, checkpoint)
+    if missing_actor_weight:
+        with pytest.raises(RuntimeError, match=r"mlp\.0\.weight"):
+            _load_runner_checkpoint_compat(runner, str(checkpoint))
+    else:
+        _load_runner_checkpoint_compat(runner, str(checkpoint))
+        torch.testing.assert_close(actor.mlp.state_dict(), actor_mlp)
+        torch.testing.assert_close(critic.mlp.state_dict(), critic_mlp)
+        torch.testing.assert_close(
+            getattr(actor.distribution, target_std),
+            std if checkpoint_log_std else std.log(),
+        )
+
+
+def test_go2_evaluator_rejects_nonfinite_episode_error(tmp_path):
+    import json
+
+    from examples.embodiment.go2_abc.evaluate import MIN_EPISODES, TASKS, read_episodes
+
+    task = TASKS["A"]
+    folder = tmp_path / task.name
+    folder.mkdir()
+    row = {
+        "task_id": task.task_id,
+        "family_id": task.family_id,
+        "episode_success": False,
+        "mean_lin_vel_error_xy": float("nan"),
+    }
+    summary = {
+        "train_task": task.name,
+        "eval_task": task.gym_id,
+        "num_episodes": MIN_EPISODES,
+        "success_rate": 0.0,
+        "mean_lin_vel_error": float("nan"),
+    }
+    (folder / "summary.json").write_text(json.dumps({task.name: summary}))
+    (folder / f"{task.name}.json").write_text(
+        json.dumps({"summary": summary, "episodes": [row] * MIN_EPISODES})
+    )
+    with pytest.raises(ValueError, match="NaN"):
+        read_episodes(tmp_path, task, task.name)
+
+
 def test_go2_checkpoint_rejects_pickled_module(tmp_path):
     checkpoint = tmp_path / "policy.pt"
     torch.save({"extra": torch.nn.Identity()}, checkpoint)

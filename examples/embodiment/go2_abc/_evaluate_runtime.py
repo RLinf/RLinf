@@ -41,6 +41,7 @@ from ._tracking_metrics import (
 from .evaluate import TASKS
 
 logger = get_logger()
+MAX_EVAL_STEPS = 50_001
 
 
 def _align_agent_cfg_to_checkpoint(agent_cfg: object, checkpoint_path: str) -> None:
@@ -113,24 +114,29 @@ def _align_agent_cfg_to_checkpoint(agent_cfg: object, checkpoint_path: str) -> N
 
 
 def _load_runner_checkpoint_compat(runner, checkpoint_path: str) -> None:
-    """Load checkpoint with compatibility fallback for std/log-std key rename."""
+    """Restore inference weights across monolithic and split RSL-RL checkpoints."""
     try:
         runner.load(checkpoint_path, map_location=runner.device)
         return
     except KeyError as exc:
-        if str(exc).strip("'\"") != "actor_state_dict":
+        if exc.args != ("actor_state_dict",):
+            raise
+    except RuntimeError as exc:
+        message = str(exc)
+        if not (
+            "distribution.std_param" in message
+            and "distribution.log_std_param" in message
+        ):
             raise
 
-        loaded = torch.load(
-            checkpoint_path, weights_only=True, map_location=runner.device
-        )
-        model_state = loaded.get("model_state_dict")
-        if model_state is None:
-            raise
-
+    loaded = torch.load(checkpoint_path, weights_only=True, map_location=runner.device)
+    if "actor_state_dict" in loaded:
+        actor_state = loaded["actor_state_dict"]
+        critic_state = loaded["critic_state_dict"]
+    else:
         actor_state = {}
         critic_state = {}
-        for key, value in model_state.items():
+        for key, value in loaded["model_state_dict"].items():
             if key == "std":
                 actor_state["distribution.std_param"] = value
             elif key == "log_std":
@@ -148,41 +154,16 @@ def _load_runner_checkpoint_compat(runner, checkpoint_path: str) -> None:
                     f"obs_normalizer.{key.removeprefix('critic_obs_normalizer.')}"
                 ] = value
 
-        missing_actor, unexpected_actor = runner.alg.actor.load_state_dict(
-            actor_state, strict=False
-        )
-        missing_critic, unexpected_critic = runner.alg.critic.load_state_dict(
-            critic_state, strict=False
-        )
-        if loaded.get("iter") is not None:
-            runner.current_learning_iteration = loaded["iter"]
-
-        logger.info(
-            "[WARN] Loaded newer monolithic ActorCritic checkpoint into local "
-            "split actor/critic RSL-RL model for inference."
-        )
-        if missing_actor or unexpected_actor or missing_critic or unexpected_critic:
-            logger.info(
-                f"[WARN] actor missing={missing_actor}, unexpected={unexpected_actor}"
-            )
-            logger.info(
-                f"[WARN] critic missing={missing_critic}, unexpected={unexpected_critic}"
-            )
-        return
-    except RuntimeError as exc:
-        message = str(exc)
-        std_schema_mismatch = (
-            "distribution.std_param" in message
-            and "distribution.log_std_param" in message
-        )
-        if not std_schema_mismatch:
-            raise
-
-        logger.info(
-            "[WARN] Checkpoint uses different distribution std schema "
-            "(std_param vs log_std_param). Retrying non-strict load for inference."
-        )
-        runner.load(checkpoint_path, strict=False, map_location=runner.device)
+    std, log_std = "distribution.std_param", "distribution.log_std_param"
+    target = runner.alg.actor.state_dict()
+    if std in actor_state and log_std not in actor_state and log_std in target:
+        actor_state[log_std] = actor_state.pop(std).log()
+    elif log_std in actor_state and std not in actor_state and std in target:
+        actor_state[std] = actor_state.pop(log_std).exp()
+    runner.alg.actor.load_state_dict(actor_state, strict=True)
+    runner.alg.critic.load_state_dict(critic_state, strict=True)
+    if loaded.get("iter") is not None:
+        runner.current_learning_iteration = loaded["iter"]
 
 
 def _summarize(episodes: list[dict]) -> dict:
@@ -205,28 +186,25 @@ def _summarize(episodes: list[dict]) -> dict:
 
 
 def _step_with_tracking_errors(wrapped, env, actions):
-    """Use the ending episode's velocity and command for autoreset rows."""
-    reset = env._reset_idx
-    terminal = None
+    """Measure post-physics velocity at reward time, before reset and command updates."""
+    compute_reward = env.reward_manager.compute
+    errors = None
 
-    def capture_then_reset(ids):
-        nonlocal terminal
-        terminal = (ids, *compute_tracking_errors(env, env_ids=ids))
-        return reset(ids)
+    def score_and_compute_reward(dt):
+        nonlocal errors
+        errors = compute_tracking_errors(env)
+        return compute_reward(dt=dt)
 
-    env._reset_idx = capture_then_reset
+    env.reward_manager.compute = score_and_compute_reward
     try:
-        obs, _, done, _ = wrapped.step(actions)
+        obs, _, _, _ = wrapped.step(actions)
     finally:
-        env._reset_idx = reset
-
-    linear, angular = compute_tracking_errors(env)
-    if terminal is not None:
-        ids, final_linear, final_angular = terminal
-        if not torch.equal(ids, done.nonzero().flatten()):
-            raise RuntimeError("Tracking capture and episode end IDs differ")
-        linear[ids], angular[ids] = final_linear, final_angular
-    return obs, linear, angular
+        env.reward_manager.compute = compute_reward
+    if errors is None:
+        raise RuntimeError(
+            "Isaac Lab step did not compute a reward for velocity tracking"
+        )
+    return obs, *errors
 
 
 def _run_eval_on_env(policy, env, task, num_episodes, device, passage):
@@ -244,7 +222,7 @@ def _run_eval_on_env(policy, env, task, num_episodes, device, passage):
     obs = wrapped.get_observations()
     episodes = []
     with torch.inference_mode():
-        for _ in range(50_001):
+        for _ in range(MAX_EVAL_STEPS):
             actions = policy(obs)
             obs, lin_err, ang_err = _step_with_tracking_errors(
                 wrapped, raw_env, actions
@@ -267,8 +245,11 @@ def _run_eval_on_env(policy, env, task, num_episodes, device, passage):
                 rows = passage.tracker.finish(done_ids, rows)
             episodes.extend(rows)
             if len(episodes) >= num_episodes:
-                break
-    return episodes
+                return episodes
+    raise RuntimeError(
+        f"Expected at least {num_episodes} completed episodes, got {len(episodes)} "
+        f"after {MAX_EVAL_STEPS} steps"
+    )
 
 
 def _evaluate(args, task, env_cfg, agent_cfg):
@@ -328,9 +309,13 @@ def _evaluate(args, task, env_cfg, agent_cfg):
     directory = Path(args.output_dir) / args.report_train_task
     directory.mkdir(parents=True, exist_ok=True)
     (directory / f"{task.name}.json").write_text(
-        json.dumps({"summary": summary, "episodes": episodes}, indent=2)
+        json.dumps(
+            {"summary": summary, "episodes": episodes}, indent=2, allow_nan=False
+        )
     )
-    (directory / "summary.json").write_text(json.dumps({task.name: summary}, indent=2))
+    (directory / "summary.json").write_text(
+        json.dumps({task.name: summary}, indent=2, allow_nan=False)
+    )
 
 
 def main() -> None:

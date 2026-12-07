@@ -241,7 +241,9 @@ def test_go2_evaluator_pools_same_task_episodes(
     assert json.loads((output / "summary.json").read_text()) == expected
 
 
-def test_go2_evaluator_tracks_velocity_before_autoreset(monkeypatch):
+def test_go2_evaluator_scores_executed_commands_before_resampling_and_reset(
+    monkeypatch,
+):
     import sys
     from types import SimpleNamespace
 
@@ -249,11 +251,17 @@ def test_go2_evaluator_tracks_velocity_before_autoreset(monkeypatch):
     from examples.embodiment.go2_abc.evaluate import TASKS
 
     command = torch.zeros(3, 3)
+    command[2] = torch.tensor([0.5, 0.0, -0.4])
     linear = torch.zeros_like(command)
     angular = torch.zeros_like(command)
     terminated = torch.zeros(3, dtype=torch.bool)
     timeout = torch.zeros_like(terminated)
     reset_batches = []
+    reward = torch.tensor([4.0, 5.0, 6.0])
+
+    def compute_reward(dt):
+        assert dt == 0.02
+        return reward
 
     def reset(ids):
         reset_batches.append(ids.tolist())
@@ -267,6 +275,7 @@ def test_go2_evaluator_tracks_velocity_before_autoreset(monkeypatch):
             )
         },
         command_manager=SimpleNamespace(get_command=lambda name: command),
+        reward_manager=SimpleNamespace(compute=compute_reward),
         termination_manager=SimpleNamespace(terminated=terminated, time_outs=timeout),
         num_envs=3,
         step_dt=0.02,
@@ -288,15 +297,17 @@ def test_go2_evaluator_tracks_velocity_before_autoreset(monkeypatch):
                 # Row 0 times out on target; row 1 falls; row 2 keeps moving.
                 timeout[0] = terminated[1] = True
                 linear[1, 0], angular[1, 2] = 0.75, 0.25
-                linear[2, 0] = 0.5
+                linear[2, 0], angular[2, 2] = 0.5, -0.4
             elif self.steps == 3:
                 timeout[:] = True
+                linear[2, 0], angular[2, 2] = -0.5, 0.4
+            assert raw.reward_manager.compute(dt=raw.step_dt) is reward
             done = terminated | timeout
             if done.any():
                 raw._reset_idx(done.nonzero().flatten())
             # Isaac Lab updates commands after reset, including for live rows.
             if self.steps == 1:
-                command[2, 0] = 0.5
+                command[2, 0], command[2, 2] = -0.5, 0.4
             return self.get_observations(), None, done.long(), {}
 
     monkeypatch.setitem(
@@ -306,15 +317,31 @@ def test_go2_evaluator_tracks_velocity_before_autoreset(monkeypatch):
         lambda obs: obs, SimpleNamespace(unwrapped=raw), TASKS["A"], 5, "cpu", None
     )
     assert reset_batches == [[0, 1], [0, 1, 2]]
-    assert [row["episode_success"] for row in rows] == [True, False, False, False, True]
+    assert [row["episode_success"] for row in rows] == [
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert rows[-1]["success_step_ratio"] == pytest.approx(2 / 3)
     assert rows[1]["termination_reason"] == "failure"
     assert [row["mean_lin_vel_error_xy"] for row in rows] == pytest.approx(
-        [0, 0.75, 3 * 2**0.5, 3 * 2**0.5, 0]
+        [0, 0.75, 3 * 2**0.5, 3 * 2**0.5, 1 / 3]
     )
     assert [row["mean_ang_vel_error_z"] for row in rows] == pytest.approx(
-        [0, 0.25, 3, 3, 0]
+        [0, 0.25, 3, 3, 0.8 / 3]
     )
     assert raw._reset_idx is reset
+    assert raw.reward_manager.compute is compute_reward
+
+    monkeypatch.setattr(
+        "examples.embodiment.go2_abc._evaluate_runtime.MAX_EVAL_STEPS", 1
+    )
+    with pytest.raises(RuntimeError, match="at least 5 completed episodes, got 2"):
+        _run_eval_on_env(
+            lambda obs: obs, SimpleNamespace(unwrapped=raw), TASKS["A"], 5, "cpu", None
+        )
 
 
 def test_go2_registers_in_tree_task_configs(monkeypatch):

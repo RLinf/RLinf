@@ -120,7 +120,13 @@ def evaluation_args(
 def read_episodes(directory: Path, task: Task, train_name: str) -> list[dict]:
     """Cross-check the task report and summary before pooling their episodes."""
     folder = directory / train_name
-    report = json.loads((folder / f"{task.name}.json").read_text())
+
+    def reject_nonfinite(value: str) -> None:
+        raise ValueError(f"Nonfinite evaluation measurement {value} in {folder}")
+
+    report = json.loads(
+        (folder / f"{task.name}.json").read_text(), parse_constant=reject_nonfinite
+    )
     rows, summary = report["episodes"], report["summary"]
     if json.loads((folder / "summary.json").read_text())[task.name] != summary:
         raise ValueError(f"Evaluation summaries disagree in {folder}")
