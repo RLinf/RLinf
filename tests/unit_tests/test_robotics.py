@@ -9863,6 +9863,24 @@ def test_go2_stop_before_next_watchdog_poll_preserves_expiry(
     assert sum(e[0] == "move" for e in go2_sdk.events) == 1
 
 
+def test_go2_state_resuming_between_watchdog_polls_preserves_active_fault(
+    go2_sdk, connect_go2
+):
+    base = connect_go2(state_timeout=0.04)
+    action = {"velocity": [0.1, 0, 0]}
+    with base._lock:  # Deliver both samples before allowing another watchdog poll.
+        time.sleep(0.06)
+        go2_sdk.publish()
+        base.send_action(action)  # The first gap was while idle.
+        time.sleep(0.06)
+        go2_sdk.publish()
+        with pytest.raises(TimeoutError, match="expired"):
+            base.send_action(action)
+    assert not base.diagnose().healthy
+    assert [e[0] for e in go2_sdk.events].count("move") == 1
+    assert go2_sdk.events[-1] == ("stop",)
+
+
 def test_go2_watchdog_stops_without_another_step_and_latches(go2_sdk, connect_go2):
     base = connect_go2(command_timeout=0.04)
     go2_sdk.stopped.clear()

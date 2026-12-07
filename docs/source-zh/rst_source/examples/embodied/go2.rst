@@ -92,7 +92,7 @@ Go2 高层运动控制
 
          python -m toolkits.realworld_check.check_go2_sport --interface <interface> --readonly
 
-      查看 ``outputs/go2_sport/`` 中的报告。确认 ``errors`` 为空且 10 条记录的 ``observation_valid`` 均为真，再进行运动检查。如需从 ``rt/lowstate`` 读取一帧通过校验的关节和 IMU 数据，在新进程中启动只读订阅程序。
+      查看 ``outputs/go2_sport/`` 中的报告。确认 ``errors`` 为空且 10 条记录的 ``observation_valid`` 均为真，再测试运动。如需从 ``rt/lowstate`` 读取一帧通过校验的关节和 IMU 数据，在新进程中启动只读订阅程序。
 
       .. code-block:: bash
 

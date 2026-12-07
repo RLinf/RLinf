@@ -106,6 +106,7 @@ class Go2Base(MobileBase):
         self._state_lock = threading.Lock()
         self._state: Observation | None = None
         self._received_at = 0.0
+        self._state_gap = False
         self._ready = threading.Event()
         self._shutdown = threading.Event()
         self._thread: threading.Thread | None = None
@@ -152,8 +153,11 @@ class Go2Base(MobileBase):
         except (AttributeError, TypeError, ValueError):
             return
         with self._state_lock:
+            now = time.monotonic()
+            if now - self._received_at > self.state_timeout:
+                self._state_gap = True
             self._state = values
-            self._received_at = time.monotonic()
+            self._received_at = now
         self._ready.set()
 
     def _open(self) -> Any:
@@ -192,7 +196,11 @@ class Go2Base(MobileBase):
         if self._deadline is None:
             return False
         with self._state_lock:
-            return now >= self._deadline or now - self._received_at > self.state_timeout
+            return (
+                self._state_gap
+                or now >= self._deadline
+                or now - self._received_at > self.state_timeout
+            )
 
     def _stop(self) -> None:
         if self._fault is None and self._motion_expired(time.monotonic()):
@@ -264,13 +272,15 @@ class Go2Base(MobileBase):
             raise RuntimeError("Connect Go2 before reading observations.")
         with self._lock:
             with self._state_lock:
-                age = time.monotonic() - self._received_at
+                expired = time.monotonic() - self._received_at > self.state_timeout or (
+                    self._deadline is not None and self._state_gap
+                )
                 reading = (
                     None
                     if self._state is None
                     else {k: v.copy() for k, v in self._state.items()}
                 )
-            if reading is None or age > self.state_timeout:
+            if reading is None or expired:
                 self._trip("Go2 state reception expired; reconnect before motion.")
                 raise TimeoutError(self._fault)
             return reading
@@ -315,6 +325,12 @@ class Go2Base(MobileBase):
                             "Go2 command expired; reconnect before motion."
                         )
                     with self._state_lock:
+                        if self._deadline is None:
+                            self._state_gap = False
+                        elif self._state_gap:
+                            raise TimeoutError(
+                                "Go2 state reception expired before dispatch."
+                            )
                         state_deadline = self._received_at + self.state_timeout
                     expires = min(
                         command_deadline, state_deadline, now + self.rpc_timeout
