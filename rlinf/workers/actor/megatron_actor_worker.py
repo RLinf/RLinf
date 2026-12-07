@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+from typing import Any
 
 import torch
 import torch.distributed
@@ -23,7 +24,10 @@ from omegaconf import DictConfig
 from torch.multiprocessing.reductions import reduce_tensor
 
 from rlinf.algorithms.registry import policy_loss
-from rlinf.algorithms.utils import apply_importance_sampling_correction, kl_penalty
+from rlinf.algorithms.utils import (
+    build_policy_loss_kwargs,
+    kl_penalty,
+)
 from rlinf.utils.distributed import (
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
@@ -141,6 +145,34 @@ class MegatronActor(MegatronWorker):
     def process_inference_output(self, rollout_result, infer_out):
         rollout_result.recomputed_logprobs = infer_out
 
+    def _apply_early_stop_imp_ratio(
+        self, loss: torch.Tensor, metrics_data: dict[str, Any]
+    ) -> torch.Tensor:
+        """Zero out the microbatch loss if the DP-averaged ratio exceeds threshold."""
+        threshold = self.cfg.algorithm.get("early_stop_imp_ratio", None)
+        if threshold is None:
+            return loss
+        ratio = metrics_data.get("actor/ratio")
+        if ratio is None:
+            raise ValueError(
+                "algorithm.early_stop_imp_ratio requires "
+                f"algorithm.loss_type={self.cfg.algorithm.loss_type!r} to "
+                "return 'actor/ratio' in metrics_data."
+            )
+        imp_ratio: torch.Tensor = ratio.detach().clone()
+        torch.distributed.all_reduce(
+            imp_ratio,
+            torch.distributed.ReduceOp.AVG,
+            group=parallel_state.get_data_parallel_group(),
+        )
+        if imp_ratio > threshold:
+            self.log_warning(
+                f"Current importance ratio {imp_ratio.item():.4f} is larger "
+                f"than early stop threshold {threshold}. Abandon this microbatch."
+            )
+            loss = loss * 0.0
+        return loss
+
     def get_forward_step_func(self):
         """Acquire the forward step function for the model."""
 
@@ -205,6 +237,10 @@ class MegatronActor(MegatronWorker):
                 mtp_loss_mask=mtp_mask,
                 temperature=self.cfg.algorithm.sampling_params.temperature,
                 padding_seqlen=padding_seqlen,
+                lm_head_chunk_size=self.lm_head_chunk_size,
+                calculate_entropy=(
+                    self.calculate_entropy if self.lm_head_chunk_size else False
+                ),
             )
 
             if not self.return_loss:
@@ -236,45 +272,36 @@ class MegatronActor(MegatronWorker):
 
                 if self.cfg.algorithm.get("importance_sampling_fix", False):
                     if (
-                        "rollout_logprobs" not in batch
-                        or "recomputed_logprobs" not in batch
+                        batch.get("rollout_logprobs") is None
+                        or batch.get("recomputed_logprobs") is None
                     ):
                         raise ValueError(
                             "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                         )
-                    advantages, _, _ = apply_importance_sampling_correction(
-                        advantages,
-                        batch["recomputed_logprobs"],
-                        batch["rollout_logprobs"],
-                        self.cfg.algorithm.importance_sampling_clip,
-                    )
 
                 mask = batch["response_mask"][:, -response_len:]
 
                 loss, metrics_data = policy_loss(
-                    task_type=self.cfg.runner.task_type,
-                    loss_type=self.cfg.algorithm.loss_type,
-                    loss_agg_func=self.loss_agg_func,
-                    logprobs=curr_logprobs,
-                    old_logprobs=old_logprobs,
-                    advantages=advantages,
-                    clip_ratio_c=self.clip_ratio_c,
-                    clip_ratio_low=self.clip_ratio_low,
-                    clip_ratio_high=self.clip_ratio_high,
-                    loss_mask=mask,
-                    clip_log_ratio_min=self.cfg.algorithm.get(
-                        "clip_log_ratio_min", None
-                    ),
-                    clip_log_ratio_max=self.cfg.algorithm.get(
-                        "clip_log_ratio_max", None
-                    ),
-                    fast_path_zero_loss_mask=True,
+                    **build_policy_loss_kwargs(
+                        task_type=self.cfg.runner.task_type,
+                        algorithm_cfg=self.cfg.algorithm,
+                        loss_agg_func=self.loss_agg_func,
+                        logprobs=curr_logprobs,
+                        old_logprobs=old_logprobs,
+                        advantages=advantages,
+                        loss_mask=mask,
+                        clip_ratio_low=self.clip_ratio_low,
+                        clip_ratio_high=self.clip_ratio_high,
+                        clip_ratio_c=self.clip_ratio_c,
+                        ref_logprobs=ref_logprobs,
+                        rollout_logprobs=batch.get("rollout_logprobs"),
+                    )
                 )
 
                 entropy_loss = torch.zeros(1, device=loss.device)
                 if self.calculate_entropy:
                     entropy = output["entropy"][:, -response_len - 1 : -1].contiguous()
-                    entropy_loss = self.loss_agg_func(entropy, mask=mask)
+                    entropy_loss = self.loss_agg_func(entropy, mask)
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
@@ -284,24 +311,7 @@ class MegatronActor(MegatronWorker):
                     kl_loss = self.loss_agg_func(kld, mask)
                     loss = loss + kl_loss * self.kl_beta
 
-                # Logging and early stopping according to KL (logp vs ref) or importance ratio (new logp vs old logp).
-                _imp: torch.Tensor = metrics_data["actor/ratio"].clone()
-                torch.distributed.all_reduce(
-                    _imp,
-                    torch.distributed.ReduceOp.AVG,
-                    group=parallel_state.get_data_parallel_group(),
-                )
-
-                # Early stopping.
-                if (
-                    self.cfg.algorithm.early_stop_imp_ratio is not None
-                    and _imp > self.cfg.algorithm.early_stop_imp_ratio
-                ):
-                    self.log_warning(
-                        f"Current importance ratio {_imp.item():.4f} is larger "
-                        f"than early stop threshold {self.cfg.algorithm.early_stop_imp_ratio}. Abandon this microbatch."
-                    )
-                    loss = loss * 0.0
+                loss = self._apply_early_stop_imp_ratio(loss, metrics_data)
 
                 if self.cfg.algorithm.use_valid_token_scale:
                     loss_scale = (

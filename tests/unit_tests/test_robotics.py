@@ -8521,7 +8521,9 @@ def test_r2_hold_stops_a_running_move_and_base_pulse_where_they_are():
                 )
             )
             mover.start()
-            time.sleep(0.4)
+            assert _wait_until(
+                lambda: np.abs(arm.get_observation()["joint_position"]).max() > 0.1
+            )
             conn.hold()
             mover.join(timeout=2.0)
 
