@@ -18,11 +18,12 @@ from megatron.training.training import unwrap_model
 from omegaconf import DictConfig
 
 from rlinf.algorithms.registry import calculate_adv_and_returns
+from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
 from rlinf.data.schema.actor_batch import DynamicActorBatch
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.hybrid_engines.megatron.utils import (
     postprocess_ragged_seqs,
-    preprocess_ragged_seqs,
+    prepare_ragged_model_inputs,
 )
 from rlinf.scheduler import Channel
 from rlinf.utils.data_iter_utils import (
@@ -49,13 +50,19 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         role: str = "critic",
     ) -> None:
         super().__init__(cfg, placement, role)
-        assert cfg.agentloop.is_dynamic_rollout_batch and not self.is_pipeline, (
-            "Multi-agent critic requires dynamic rollout batches and synchronous execution."
+        assert cfg.agentloop.is_dynamic_rollout_batch and placement.is_collocated, (
+            "Multi-agent critic requires dynamic rollout batches and collocated placement."
         )
         assert self.enable_dp_load_balance, (
             "Multi-agent critic requires enable_dp_load_balance=True."
         )
         self.pack_traj = cfg.actor.get("pack_traj", True)
+
+    def _use_streaming_pipeline(
+        self, placement: ModelParallelComponentPlacement
+    ) -> bool:
+        """MAMegatronCritic gathers the full step batch instead of streaming chunks."""
+        return False
 
     def get_forward_step_func(self):
         """Align full-sequence state values with generated action tokens."""
@@ -64,14 +71,13 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
             batch = next(dataloader_iter)
             rows = [row.to(self.torch_device_type) for row in batch["input_ids"]]
             lengths = list(map(len, rows))
-            input_ids, packed_params = preprocess_ragged_seqs(rows)
-            position_ids, _ = preprocess_ragged_seqs(
-                [torch.arange(n, device=input_ids.device) for n in lengths]
+            input_ids, attention_mask, position_ids, packed_params = (
+                prepare_ragged_model_inputs(rows, model)
             )
             output = self.custom_forward(
                 model,
                 input_ids,
-                None,
+                attention_mask,
                 position_ids,
                 sequence_parallel=self.transformer_config.sequence_parallel,
                 packed_seq_params=packed_params,
@@ -139,17 +145,12 @@ class MAMegatronCritic(DynamicMegatronBatchMixin, MegatronCritic):
         if batch.get("advantages") is not None:
             return batch
         advantages, returns = calculate_adv_and_returns(
-            task_type=self.cfg.runner.task_type,
-            adv_type=self.cfg.algorithm.adv_type,
-            rewards=batch["rewards"],
-            values=batch["values"],
-            loss_mask=batch["response_mask"],
-            idx_to_traj=batch["idx_to_traj"],
-            prompt_lengths=batch["prompt_lengths"],
-            group_size=self.cfg.algorithm.group_size,
-            gamma=self.cfg.algorithm.gamma,
-            gae_lambda=self.cfg.algorithm.gae_lambda,
-            normalize_advantages=False,
+            **build_dynamic_advantage_kwargs(
+                batch,
+                self.cfg.algorithm,
+                task_type=self.cfg.runner.task_type,
+                normalize_advantages=False,
+            )
         )
         if self.cfg.algorithm.normalize_advantages:
             stats = masked_stats(

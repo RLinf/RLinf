@@ -1397,19 +1397,21 @@ class CollectiveGroup:
 
             from ..cluster import Cluster
 
-            master_store = None
+            timeout = Cluster.get_collective_timeout()
+            use_libuv = os.environ.get("USE_LIBUV", "1") == "1"
             if self._rank == 0:
-                # Keep the listener bound while its port is published to peers.
-                master_store = dist.TCPStore(
+                # Bind port=0 on the TCPStore server before publishing the port
+                # so no other socket can claim it between discovery and bind.
+                store = dist.TCPStore(
                     host_name=self._group_info.master_addr,
                     port=0,
                     world_size=self._group_info.world_size,
                     is_master=True,
-                    timeout=Cluster.get_collective_timeout(),
+                    timeout=timeout,
                     wait_for_workers=False,
-                    use_libuv=os.environ.get("USE_LIBUV", "1") == "1",
+                    use_libuv=use_libuv,
                 )
-                master_port = master_store.port
+                master_port = store.port
                 self._coll_manager.set_master_port_info(
                     self._group_info.group_name, master_port
                 )
@@ -1426,22 +1428,32 @@ class CollectiveGroup:
                         self._logger.warning(
                             f"Waiting for master port for collective group {self._group_info.group_name} to be set for {count // 1000} seconds"
                         )
+                store = dist.TCPStore(
+                    host_name=self._group_info.master_addr,
+                    port=master_port,
+                    world_size=self._group_info.world_size,
+                    is_master=False,
+                    timeout=timeout,
+                    wait_for_workers=False,
+                    use_libuv=use_libuv,
+                )
+
+            # Wait until every rank has joined the store before initializing
+            # process groups and clearing the published master port.
+            if store.add("__rlinf_init_workers__", 1) == self._group_info.world_size:
+                store.set("__rlinf_init_ready__", "1")
+            store.wait(["__rlinf_init_ready__"], timeout)
 
             self._logger.debug(
                 f"Initializing process group for collective group {self._group_info.group_name}, master address {self._group_info.master_addr}, master port {master_port}, world size {self._group_info.world_size}, rank {self._rank}"
             )
 
             self._mc_group.init(
-                init_method=(
-                    f"tcp://{self._group_info.master_addr}:{master_port}"
-                    if master_store is None
-                    else None
-                ),
                 world_size=self._group_info.world_size,
                 rank=self._rank,
                 group_name=self._group_info.group_name,
                 options=options,
-                store=master_store,
+                store=store,
             )
 
             self._logger.debug(

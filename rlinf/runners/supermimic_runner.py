@@ -36,7 +36,7 @@ from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Tracer
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
-from rlinf.utils.runner_utils import check_progress
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 
 if TYPE_CHECKING:
     from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
@@ -241,6 +241,11 @@ class SuperMimicRunner(EmbodiedRunner):
         with open(tmp_path, "w") as file:
             json.dump(state, file, indent=2)
         os.replace(tmp_path, state_path)
+        cleanup_old_checkpoints(
+            self._checkpoint_root(),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_step},
+        )
 
     # -------------------------------------------------------------- training
 

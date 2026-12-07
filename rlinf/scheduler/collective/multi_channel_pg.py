@@ -151,22 +151,22 @@ class MultiChannelProcessGroup:
 
     def init(
         self,
-        init_method: Optional[str],
-        world_size: int,
-        rank: int,
-        group_name: str,
+        init_method: Optional[str] = None,
+        world_size: int = -1,
+        rank: int = -1,
+        group_name: str = "",
         options: Optional[CollectiveGroupOptions] = None,
         store: Optional[dist.Store] = None,
     ):
         """Initialize a MultiChannelProcessGroup. The parameters are of the same meaning as the torch.distributed.init_process_group function.
 
         Args:
-            init_method (Optional[str]): The initialization method, or None when a store is provided.
+            init_method (Optional[str]): The initialization method for the process group.
             world_size (int): The total number of processes in the group.
             rank (int): The rank of the current process in the group.
             group_name (str): The name of the group.
             options (Optional[CollectiveGroupOptions]): The options for the collective group.
-            store (Optional[dist.Store]): An existing rendezvous store. Set init_method to None when providing it.
+            store (Optional[dist.Store]): Pre-bound store to use instead of ``init_method``.
 
         """
         from ..cluster import Cluster
@@ -175,10 +175,18 @@ class MultiChannelProcessGroup:
         timeout = Cluster.get_collective_timeout()
         self._logger.debug(f"Setting timeout to {timeout} for group {group_name}")
 
-        backend = "gloo" if self._no_accel_ccl else self._accel_ccl_backend
-        base_group_name = group_name + f"{backend}_send_0"
+        base_group_name = (
+            group_name + f"{self._accel_ccl_backend}_send_0"
+            if not self._no_accel_ccl
+            else group_name + "gloo_send_0"
+        )
         if store is not None:
-            store = dist.PrefixStore(base_group_name, store)
+            store.set_timeout(timeout)
+            base_store = dist.PrefixStore(base_group_name, store)
+            base_init_method = None
+        else:
+            base_store = None
+            base_init_method = init_method
 
         if not self._no_accel_ccl:
             pg_options = AcceleratorUtil.get_accel_pg_options(self._accel_type, options)
@@ -187,10 +195,10 @@ class MultiChannelProcessGroup:
             # Create accelerator CCL groups and split GLOO groups from them
             base_group = MultiChannelProcessGroup._create_process_group(
                 backend=self._accel_ccl_backend,  # Only NCCL group supports splitting
-                init_method=init_method,
-                store=store,
+                init_method=base_init_method,
                 world_size=world_size,
                 rank=rank,
+                store=base_store,
                 group_name=base_group_name,
                 timeout=timeout,
                 pg_options=pg_options,
@@ -267,10 +275,10 @@ class MultiChannelProcessGroup:
             # GLOO does not support splitting, only reuse its store
             base_group = MultiChannelProcessGroup._create_process_group(
                 backend="gloo",
-                init_method=init_method,
-                store=store,
+                init_method=base_init_method,
                 world_size=world_size,
                 rank=rank,
+                store=base_store,
                 group_name=base_group_name,
                 timeout=timeout,
             )
