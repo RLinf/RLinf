@@ -1283,6 +1283,70 @@ def _embodied_batch(steps, trajectories, marker=0.0, done_at=None):
     }
 
 
+@pytest.mark.parametrize("reverse_shards", [False, True])
+def test_libero_goal_omni_grpo_keeps_the_mixed_reward_group(reverse_shards, tmp_path):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+    from rlinf.data.schema.embodied_types import Trajectory
+
+    cfg_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    model_arg = f'actor.model.model_path="{tmp_path.as_posix()}"'
+    dual_arg = r'cluster.component_placement={actor:"0",env\,rollout:"1"}'
+    with initialize_config_dir(config_dir=str(cfg_dir), version_base=None):
+        cfg = compose("libero_goal_grpo_openpi_pi05_vllm_omni", [model_arg])
+        dual = compose("libero_goal_grpo_openpi_pi05_vllm_omni", [model_arg, dual_arg])
+
+    norm_stats = (tmp_path / "physical-intelligence/libero/norm_stats.json").as_posix()
+    assert cfg.actor.model.openpi_data.norm_stats_path == norm_stats
+    assert cfg.rollout.model == cfg.actor.model
+    assert cfg.actor.model.openpi.action_chunk == cfg.actor.model.num_action_chunks == 5
+    assert cfg.rollout.rollout_backend == "vllm_omni"
+    assert cfg.rollout.vllm_omni.weight_transfer_backend == "ipc"
+    assert cfg.weight_syncer.type == "bucket"
+    assert cfg.cluster.component_placement == {"actor": "0-1", "env,rollout": "2"}
+    assert dual.cluster.component_placement == {"actor": "0", "env,rollout": "1"}
+    assert cfg.algorithm.recompute_logprobs and cfg.algorithm.importance_sampling_fix
+    assert cfg.algorithm.adv_type == "grpo" and cfg.algorithm.loss_type == "actor"
+    assert cfg.algorithm.group_size == cfg.env.train.group_size == 8
+    assert not cfg.actor.model.add_value_head and cfg.algorithm.filter_rewards
+
+    cfg.algorithm.group_size, cfg.env.train.total_num_envs = 2, 4
+    cfg.env.train.rollout_epoch = 1
+    actor = _embodied_actor(OmegaConf.to_container(cfg.env.train, resolve=True))
+    spec = actor._rollout_geometry.layout.specs[0]
+    actor._env_algorithm_cfgs = {spec.name: spec.algorithm_cfg(cfg.algorithm)}
+
+    mixed = Trajectory(
+        actions=torch.tensor([[10, 11], [10, 11]]).unsqueeze(-1),
+        rewards=torch.tensor([[[0.0], [1.0]], [[1.0], [0.0]]]),
+        dones=torch.tensor([[[False], [False]], [[True], [False]], [[True], [True]]]),
+    )
+    tied = Trajectory(
+        actions=torch.tensor([[20, 21], [20, 21]]).unsqueeze(-1),
+        rewards=torch.tensor([[[1.0], [1.0]], [[0.0], [0.0]]]),
+        dones=torch.tensor([[[False], [False]], [[False], [False]], [[True], [True]]]),
+    )
+    shards = [tied, mixed] if reverse_shards else [mixed, tied]
+    batch, _ = actor._process_received_rollout_batch(Trajectory.to_batch(shards), spec)
+    mask = batch["loss_mask"]
+    assert batch["actions"][mask].tolist() == [10, 11, 11]
+
+    advantages = calculate_adv_and_returns(
+        task_type=cfg.runner.task_type,
+        adv_type=cfg.algorithm.adv_type,
+        reward_type=cfg.algorithm.reward_type,
+        group_size=cfg.algorithm.group_size,
+        rewards=batch["rewards"],
+        dones=batch["dones"],
+        loss_mask=mask,
+    )["advantages"].reshape_as(mask)
+    assert advantages[mask].sign().tolist() == [-1, 1, 1]
+    assert not advantages[~mask].any()
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="masked_normalization runs on CUDA"
 )
