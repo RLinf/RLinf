@@ -8,7 +8,7 @@ hydra:
 
 runner:
   logger:
-    log_path: results
+    log_path: ../results/go2_stairs_smoke
     experiment_name: go2_stairs_smoke
   max_epochs: 1
   max_steps: 1
