@@ -106,7 +106,7 @@ Setup and Run
 
       **2. Review data offline (optional)**
 
-      Inspect the raw episode files side by side and remove mislabeled or blurry frames (pass ``--dry-run`` on headless hosts; see ``toolkits/dexhand/DATASET_TOOLS.md`` for all options and backup behavior):
+      Inspect the raw episode files side by side and discard mislabeled or blurry frames. The review window needs a desktop session; on a headless host, ``--dry-run`` only validates the files:
 
       .. code-block:: bash
 
@@ -187,6 +187,12 @@ Setup and Run
               - Filter to label 1, label 0, or all frames.
             * - ``s`` / ``q``
               - Save kept frames to ``review_<time>/`` or quit (prompts before discarding unsaved edits).
+
+         **Review output and splitting**
+
+         - Each save writes a ``review_<time>/`` folder under the output directory with the kept frames, a summary, and PNG previews. ``--replace-inputs`` overwrites the inputs instead, after backing them up.
+         - Reviewing never changes a label, and frames you skip are kept.
+         - The split keeps each episode whole, so ``--val-split`` counts episodes and both splits need both labels. ``--split-by frame`` splits frames instead, but neighboring frames then land in both splits and validation accuracy overstates generalization.
 
 Results and Troubleshooting
 ---------------------------
