@@ -29,8 +29,7 @@ runner:
 
   seq_length: 7424 # 6144 prompt (frame + planner prompt reach ~5.4k tokens) + InSync's 1280 response tokens
 
-  enable_dynamic_batch_size: True
-  max_tokens_per_mbs: 8192
+  enable_dynamic_batch_size: False # packing leaks Gated DeltaNet state across sequences (#2045)
 
   resume_dir: auto
   experiment_name: grpo-qwen3.5-4b-insync
@@ -184,7 +183,7 @@ actor:
 
     seq_length: ${runner.seq_length}
     encoder_seq_length: ${runner.seq_length}
-    variable_seq_lengths: True
+    variable_seq_lengths: False
 
   optim:
     optimizer: adam
