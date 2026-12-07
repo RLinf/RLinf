@@ -65,22 +65,49 @@ class RewardDatasetPayload:
 class RewardBinaryDataset(Dataset):
     """Dataset for binary classification reward model training.
 
-    Uses per-frame 'is_obj_placed' field from infos to determine success/fail labels.
-    This is more accurate than using episode-level labels from filenames.
+    Reads images and binary labels from a ``RewardDatasetPayload`` file. With
+    ``camera_keys``, every sample must be a uint8 ``[V, H, W, 3]`` tensor whose
+    views follow ``camera_keys``, as recorded in ``metadata["camera_keys"]``.
     """
 
     def __init__(
         self,
         data_path: str,
+        camera_keys: list[str] | None = None,
     ):
         """Initialize dataset from a preprocessed .pt file.
 
         Args:
             data_path: Path to preprocessed dataset .pt file.
+            camera_keys: Ordered view names the reward model expects, or
+                ``None`` for single-view data.
 
         Required payload schema is defined by `RewardDatasetPayload`.
+
+        Raises:
+            ValueError: If multi-view samples do not match ``camera_keys``.
         """
         payload = RewardDatasetPayload.load(data_path)
+        if camera_keys is not None:
+            camera_keys = list(camera_keys)
+            if payload.metadata.get("camera_keys") != camera_keys:
+                raise ValueError(
+                    f"{data_path} has camera_keys "
+                    f"{payload.metadata.get('camera_keys')}, but the reward model "
+                    f"expects {camera_keys}."
+                )
+            expected_shape = f"[{len(camera_keys)}, H, W, 3]"
+            for index, image in enumerate(payload.images):
+                if (
+                    image.dtype != torch.uint8
+                    or image.dim() != 4
+                    or image.shape[0] != len(camera_keys)
+                    or image.shape[-1] != 3
+                ):
+                    raise ValueError(
+                        f"{data_path} sample {index}: expected uint8 "
+                        f"{expected_shape}, got {image.dtype} {list(image.shape)}."
+                    )
         self.images = payload.images
         self.labels = payload.labels
         self.metadata = payload.metadata
@@ -92,6 +119,7 @@ class RewardBinaryDataset(Dataset):
         """Get (image, label) pair.
 
         Returns:
-            Tuple of (image tensor (C, H, W), label (0 or 1))
+            Tuple of (image tensor (C, H, W), or (V, H, W, 3) with camera_keys,
+            label (0 or 1))
         """
         return self.images[idx], torch.tensor(self.labels[idx], dtype=torch.float32)

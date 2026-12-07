@@ -21,8 +21,10 @@ import logging
 # limitations under the License.
 import os
 import pickle
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import uuid
@@ -1170,3 +1172,134 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     Patcher.clear_stub_import("flash_attn")
 
     assert sys.modules["flash_attn"] is real_flash_attn
+
+
+@pytest.mark.placement
+@pytest.mark.skipif(
+    not accelerator_is_available() or Worker.accelerator_type != AcceleratorType.NV_GPU,
+    reason="EmbodiedRewardWorker places its model on a CUDA device.",
+)
+def test_standalone_reward_worker_scores_multi_view_images(cluster: Cluster):
+    import numpy as np
+
+    from rlinf.workers.reward.reward_worker import EmbodiedRewardWorker
+
+    reward_cfg = {
+        "use_reward_model": True,
+        "model": {
+            "model_type": "resnet",
+            "precision": "fp32",
+            "pretrained": False,
+            "image_size": [3, 32, 32],
+            "camera_keys": ["wrist_1", "global"],
+        },
+    }
+    group = EmbodiedRewardWorker.launch_for_realworld(
+        reward_cfg=reward_cfg, node_rank=0, hardware_rank=0
+    )
+    try:
+        group.init_worker().wait()
+        rewards = group.compute_reward(
+            {"reward_images": np.zeros((1, 2, 32, 32, 3), dtype=np.uint8)}
+        ).wait()[0]
+    finally:
+        group._close()
+
+    assert rewards.shape == (1, 1) and rewards.device.type == "cpu"
+    assert 0.0 < rewards.item() < 1.0
+
+
+def test_embodied_reward_worker_imports_without_training_dependencies():
+    # Robot control nodes import this module to launch the reward worker.
+    code = (
+        "import sys\n"
+        "import rlinf.workers.reward.embodied_reward_worker\n"
+        "heavy = ('transformers', 'accelerate', 'peft', 'PIL',\n"
+        "         'rlinf.hybrid_engines.fsdp.fsdp_model_manager')\n"
+        "print([name for name in heavy if name in sys.modules])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def _async_sac_actor():
+    """An async SAC actor with only the state its receive/stop path reads."""
+    from rlinf.workers.actor.async_fsdp_sac_policy_worker import (
+        AsyncEmbodiedSACFSDPPolicy,
+    )
+
+    actor = object.__new__(AsyncEmbodiedSACFSDPPolicy)
+    actor._accelerator_type = AcceleratorType.NO_ACCEL
+    actor._timer_metrics = {}
+    actor._rollout_geometry = SimpleNamespace(shards_per_actor=lambda: 1)
+    return actor
+
+
+class _PendingChannel:
+    """A channel whose next trajectory never arrives."""
+
+    def __init__(self):
+        self.requested = threading.Event()
+
+    def get(self, async_op: bool = False):
+        self.requested.set()
+        if not async_op:
+            threading.Event().wait(10)  # A blocking get would wait here.
+        return SimpleNamespace(done=lambda: False)
+
+
+class _ClosableDataset:
+    def __init__(self):
+        self.close_count = 0
+
+    def close(self):
+        self.close_count += 1
+
+
+def test_async_sac_stop_ends_receive_thread_without_another_trajectory():
+    async def run():
+        actor = _async_sac_actor()
+        actor.buffer_dataset = _ClosableDataset()
+        channel = _PendingChannel()
+        await actor.recv_rollout_trajectories(channel)
+        assert await asyncio.to_thread(channel.requested.wait, 1)
+
+        await asyncio.wait_for(actor.stop(), timeout=2)
+
+        assert not actor._recv_rollout_thread.is_alive()
+        assert actor._recv_queue.empty()
+
+    asyncio.run(run())
+
+
+def test_async_sac_stop_ends_training_that_waits_for_the_replay_buffer():
+    async def run():
+        actor = _async_sac_actor()
+        actor.cfg = OmegaConf.create(
+            {"actor": {}, "algorithm": {"replay_buffer": {"min_buffer_size": 10}}}
+        )
+        waits = []
+
+        async def is_ready_async(min_buffer_size):
+            waits.append(min_buffer_size)
+            return False
+
+        actor.replay_buffer = SimpleNamespace(is_ready_async=is_ready_async)
+        actor._recv_queue = None
+        training = asyncio.create_task(actor.run_training())
+        while not waits:
+            await asyncio.sleep(0)
+
+        await actor.stop()
+
+        # Reaching barrier() or an update would fail: no process group exists.
+        assert await asyncio.wait_for(training, timeout=3) == {}
+
+    asyncio.run(run())

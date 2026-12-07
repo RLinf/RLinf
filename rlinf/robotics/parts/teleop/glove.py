@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Data glove driving a dexterous hand, relative to a resettable baseline."""
+"""Glove acquisition, retargeting, and bounded hand commands."""
 
 from __future__ import annotations
 
+import os
 from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
@@ -25,115 +26,254 @@ from ...actions import ActionKind
 from ..base import Features, Observation
 from .base import TeleopAction, TeleopDevice
 
+_DEXHAND_REQUIREMENT = "RLinf-dexterous-hands[glove]>=0.2.0"
+
+
+def _require_dexhand_pipeline() -> None:
+    """Fail clearly when ``rlinf_dexhand`` is missing or predates the pipeline."""
+    try:
+        import rlinf_dexhand.glove.driver  # noqa: F401
+        import rlinf_dexhand.pipeline  # noqa: F401
+        from rlinf_dexhand.glove import GloveExpert  # noqa: F401
+    except ModuleNotFoundError as error:
+        if not (error.name or "").startswith("rlinf_dexhand"):
+            raise
+        raise ImportError(
+            f"The glove pipeline requires {_DEXHAND_REQUIREMENT}; "
+            f'run: pip install -U "{_DEXHAND_REQUIREMENT}"'
+        ) from error
+
 
 @TeleopDevice.register("glove")
 class Glove(TeleopDevice):
-    """A data glove reporting finger angles.
+    """Retarget glove samples to normalized hand commands.
 
-    Args:
-        left_port: Serial port of the left glove.
-        right_port: Serial port of the right glove.
-        frequency: Polling rate in Hz.
-        config_file: Optional calibration file.
+    ``pipeline_config`` is a YAML path or mapping with independent ``glove``,
+    ``retargeting``, and ``hand`` sections from RLinf-dexterous-hands. The driver
+    owns acquisition; the retargeter maps samples to a validated HandSpec.
+    ``joint_lower_limits`` and ``joint_upper_limits`` are normalized per-joint
+    bounds. ``max_delta_per_step`` limits each command change. ``release_behavior``
+    selects a held command or policy control. Takeover after policy control uses
+    measured ``hand_state``; relative takeover starts with zero glove delta.
+
+    Acquisition runs in ``rlinf_dexhand``'s ``GloveExpert``, which keeps the
+    last valid target across dropped frames and reopens the port after a
+    serial disconnect. While the glove link is down the hand command holds,
+    and the first frame after it recovers re-zeroes the relative baseline.
     """
 
     PRODUCES = {"hand": ActionKind.HAND}
-
-    #: The hand keeps its pose while the operator drives the arm, so its part
-    #: still applies on a step where the glove is not the one driving.
     APPLIES_WHILE_IDLE = True
 
     def __init__(
         self,
-        left_port: Optional[str] = "/dev/ttyACM0",
-        right_port: Optional[str] = None,
-        frequency: int = 60,
-        config_file: Optional[str] = None,
+        pipeline_config: str | os.PathLike[str] | Mapping[str, Any] | None = None,
+        frequency: float = 60,
+        joint_lower_limits: Optional[list[float]] = None,
+        joint_upper_limits: Optional[list[float]] = None,
+        max_delta_per_step: float = float("inf"),
+        release_behavior: str = "hold",
+        intervention_mode: str = "relative",
     ) -> None:
-        self._left_port = left_port
-        self._right_port = right_port
+        if isinstance(frequency, bool) or not np.isfinite(frequency) or frequency <= 0:
+            raise ValueError(
+                f"Glove frequency must be positive and finite, got {frequency!r}"
+            )
+        if (
+            isinstance(max_delta_per_step, bool)
+            or np.isnan(max_delta_per_step)
+            or max_delta_per_step <= 0
+        ):
+            raise ValueError(
+                f"max_delta_per_step must be positive, got {max_delta_per_step!r}"
+            )
+        if release_behavior not in ("hold", "policy"):
+            raise ValueError(
+                f"release_behavior must be 'hold' or 'policy', got {release_behavior!r}"
+            )
+        if intervention_mode not in ("relative", "absolute"):
+            raise ValueError(
+                "intervention_mode must be 'relative' or 'absolute', "
+                f"got {intervention_mode!r}"
+            )
+        self._pipeline_config = pipeline_config
         self._frequency = frequency
-        self._config_file = config_file
+        self._lower = np.asarray(
+            joint_lower_limits if joint_lower_limits is not None else np.zeros(6),
+            dtype=float,
+        )
+        self._upper = np.asarray(
+            joint_upper_limits if joint_upper_limits is not None else np.ones(6),
+            dtype=float,
+        )
+        if (
+            self._lower.shape != (6,)
+            or self._upper.shape != (6,)
+            or not np.isfinite(self._lower).all()
+            or not np.isfinite(self._upper).all()
+            or np.any(self._lower < 0)
+            or np.any(self._upper > 1)
+            or np.any(self._lower > self._upper)
+        ):
+            raise ValueError(
+                "Joint limits must be six finite normalized bounds with lower <= upper"
+            )
+        self._max_delta = max_delta_per_step
+        self._mode = intervention_mode
+        self.APPLIES_WHILE_IDLE = release_behavior == "hold"
         self._baseline: Optional[np.ndarray] = None
         self._commanded = np.zeros(6, dtype=np.float64)
-        self._base = np.zeros(6, dtype=np.float64)
+        self._base = self._commanded.copy()
         self._rebaseline = False
+        self._generation: Optional[int] = None
 
     @classmethod
     def from_config(
         cls, cfg: Mapping[str, Any], options: Mapping[str, Any], facts: Any
     ) -> Any:
-        """Merge the shared glove config with this entry's own options."""
+        """Merge ``glove_config`` with the per-device teleop options."""
         from .group import TeleopEntry
 
-        # Per-entry options override the shared glove configuration.
-        glove_cfg = dict(cfg.get("glove_config", {}))
-        glove_cfg.update(options)
-        return TeleopEntry(
-            cls(
-                left_port=glove_cfg.get("left_port", "/dev/ttyACM0"),
-                right_port=glove_cfg.get("right_port"),
-                frequency=int(glove_cfg.get("frequency", 60)),
-                config_file=glove_cfg.get("config_file"),
-            ),
-            drives=options.get("drives"),
-        )
+        settings = dict(cfg.get("glove_config") or {})
+        settings.update(options)
+        drives = settings.pop("drives", None)
+        return TeleopEntry(cls(**settings), drives=drives)
 
-    # Hardware.
+    @staticmethod
+    def _plain_value(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {str(k): Glove._plain_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [Glove._plain_value(item) for item in value]
+        return value
+
+    def _load_pipeline_config(self) -> dict[str, Any]:
+        from rlinf_dexhand.pipeline import load_config, validate_config
+
+        if self._pipeline_config is None:
+            raise ValueError(
+                "glove_config.pipeline_config must specify glove, retargeting, and hand sections"
+            )
+        if isinstance(self._pipeline_config, (str, os.PathLike)):
+            config = load_config(os.fspath(self._pipeline_config))
+        elif isinstance(self._pipeline_config, Mapping):
+            config = self._plain_value(self._pipeline_config)
+        else:
+            raise ValueError(
+                "pipeline_config must be a YAML path or mapping, "
+                f"got {type(self._pipeline_config).__name__}"
+            )
+        validate_config(config)
+        return config
+
+    @staticmethod
+    def _check_spec(spec: Any, config: Mapping[str, Any]) -> None:
+        if (
+            spec.hand_type != "ruiyanhand"
+            or spec.unit != "normalized"
+            or spec.action_dim != 6
+            or spec.side != config["hand"]["side"]
+            or spec.hand_type != config["hand"]["type"]
+        ):
+            raise ValueError(
+                "Glove target must match the normalized six-joint Ruiyan hand "
+                f"specification, got hand_type={spec.hand_type!r}, "
+                f"side={spec.side!r}, unit={spec.unit!r}, action_dim={spec.action_dim}"
+            )
 
     def _open(self) -> Any:
+        _require_dexhand_pipeline()
         from rlinf_dexhand.glove import GloveExpert
 
-        return GloveExpert(
-            left_port=self._left_port,
-            right_port=self._right_port,
-            frequency=self._frequency,
-            config_file=self._config_file,
-        )
+        config = self._load_pipeline_config()
+        reader = GloveExpert(pipeline_config=config, frequency=self._frequency)
+        try:
+            self._check_spec(reader.retargeter.spec, config)
+            reader.get_target()  # Wait for the first valid frame.
+        except BaseException:
+            reader.close()
+            raise
+        return reader
 
     @property
     def observation_features(self) -> Features:
-        """Return one angle feature per finger joint."""
-        return {"angles": {"shape": (6,), "dtype": "float32"}}
+        """Return normalized retargeted finger positions and glove link health."""
+        return {
+            "angles": {"shape": (6,), "dtype": "float32"},
+            "connected": {"shape": (), "dtype": "bool"},
+            "generation": {"shape": (), "dtype": "int64"},
+        }
 
     def get_observation(self) -> Observation:
-        """Read the operator's finger angles."""
-        return {"angles": np.asarray(self._device.get_angles(), dtype=np.float32)}
-
-    # Driving the robot.
+        """Read the latest valid target and link health without serial I/O."""
+        state = self._device.get_state()
+        return {
+            "angles": np.asarray(state.target.values, dtype=np.float32).copy(),
+            "connected": bool(state.connected),
+            "generation": int(state.generation),
+        }
 
     def on_reset(self, context: Mapping[str, Any] = MappingProxyType({})) -> None:
-        """Initialize the held hand pose from the post-reset context."""
-        start = context.get("hand_reset_pose")
-        self._commanded = (
-            np.zeros(6, dtype=np.float64)
-            if start is None
-            else np.asarray(start, dtype=np.float64).reshape(-1).copy()
-        )
+        """Synchronize with post-reset measured feedback when available."""
+        start = context.get("hand_state")
+        if start is None:
+            start = context.get("hand_reset_pose", np.zeros(6))
+        self._commanded = self._feedback(start)
         self._base = self._commanded.copy()
         self._baseline = None
+        self._rebaseline = False
+
+    @staticmethod
+    def _feedback(value: Any) -> np.ndarray:
+        measured = np.asarray(value, dtype=np.float64)
+        if measured.shape != (6,) or not np.isfinite(measured).all():
+            raise ValueError("Expected six finite measured hand positions")
+        return measured.copy()
 
     def rebaseline(self) -> None:
-        """Re-zero the glove against the hand's current pose."""
+        """Re-zero the next glove sample against the current hand command."""
         self._rebaseline = True
 
     def action(
         self, reading: Mapping[str, Any], context: Mapping[str, Any]
     ) -> TeleopAction:
-        """Track the operator's fingers, or hold where they left them."""
-        angles = np.asarray(reading["angles"], dtype=np.float64)
-        # Hold the latest command while glove control is inactive.
-        if context.get("hand_driving", False):
-            if self._rebaseline or self._baseline is None:
-                # Rebase at the control edge to avoid a command discontinuity.
+        """Bound hand motion and synchronize each control takeover."""
+        angles = self._feedback(reading["angles"])
+        active = bool(context.get("hand_driving", False))
+        connected = bool(reading.get("connected", True))
+        generation = reading.get("generation")
+        if not connected or generation != self._generation:
+            # A cached or post-reconnect sample is not operator motion.
+            self._baseline = None
+        self._generation = generation
+        if active and connected:
+            if (
+                self._rebaseline
+                or self._baseline is None
+                or context.get("hand_rebaseline", False)
+            ):
+                if not self.APPLIES_WHILE_IDLE:
+                    if "hand_state" not in context:
+                        raise ValueError(
+                            "Policy takeover requires measured 'hand_state' in context, "
+                            f"got keys {sorted(context)}"
+                        )
+                    self._commanded = self._feedback(context["hand_state"])
                 self._baseline = angles.copy()
                 self._base = self._commanded.copy()
                 self._rebaseline = False
-            self._commanded = np.clip(self._base + (angles - self._baseline), 0.0, 1.0)
-        else:
-            self._baseline = None  # Rebase when control is next taken.
-        # The arm device's button decides who is driving, not the glove.
-        return TeleopAction(parts={"hand": self._commanded.copy()}, driving=False)
-
-
-# The vendor SDK this device speaks to.
+            target = (
+                angles
+                if self._mode == "absolute"
+                else self._base + angles - self._baseline
+            )
+            target = np.clip(target, self._lower, self._upper)
+            self._commanded += np.clip(
+                target - self._commanded, -self._max_delta, self._max_delta
+            )
+            self._commanded = np.clip(self._commanded, self._lower, self._upper)
+        elif not active:
+            self._baseline = None
+            if not self.APPLIES_WHILE_IDLE:
+                return TeleopAction(parts={}, driving=False)
+        return TeleopAction(parts={"hand": self._commanded.copy()}, driving=active)

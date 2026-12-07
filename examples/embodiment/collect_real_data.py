@@ -36,13 +36,17 @@ selects ``replay_buffer`` and ``lerobot_dataset``.
 
 import asyncio
 import os
+import select
 import signal
+import sys
+import termios
 import threading
 import time
 
 import hydra
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 from tqdm import tqdm
 
 from rlinf.data.schema.embodied_trajectory import TrajectoryAccumulator
@@ -63,6 +67,8 @@ from rlinf.utils.logging import get_logger
 class DataCollector(Worker):
     """Step a real robot and write the enabled demonstration stores."""
 
+    pause_between_episodes = False
+
     def __init__(self, cfg):
         super().__init__()
 
@@ -70,6 +76,8 @@ class DataCollector(Worker):
         self.num_data_episodes = cfg.runner.num_data_episodes
         self.total_cnt = 0
         self._stop_requested = threading.Event()
+        self._episode_resume = threading.Event()
+        self._waiting_episode = None
         self._run_future = None
         self._resources_closed = False
         self.replay_buffer = None
@@ -77,6 +85,9 @@ class DataCollector(Worker):
         override_cfg = cfg.env.eval.get("override_cfg", {})
         self.manual_episode_control_only = bool(
             override_cfg.get("manual_episode_control_only", False)
+        )
+        self.pause_between_episodes = bool(
+            cfg.runner.get("pause_between_episodes", False)
         )
         self.env = self._build_env(cfg)
         # Read from the wrapped action space so GripperCloseEnv / dual-arm all just work.
@@ -334,8 +345,30 @@ class DataCollector(Worker):
     def supports_cooperative_stop(self) -> bool:
         return bool(get_env_attr(self.env, "supports_cooperative_stop", False))
 
+    async def waiting_episode(self) -> int | None:
+        """Return the finished episode awaiting driver confirmation, if any."""
+        return self._waiting_episode
+
+    async def resume_episode(self, episode: int) -> None:
+        """Release only the episode the driver terminal was prompted for."""
+        if self._waiting_episode == episode:
+            self._episode_resume.set()
+
+    def _wait_for_next_episode(self, episode: int) -> bool:
+        """Hold before reset until the driver confirms or stop is requested."""
+        self._episode_resume.clear()
+        self._waiting_episode = episode
+        try:
+            while not self._stop_requested.is_set():
+                if self._episode_resume.wait(timeout=0.1):
+                    break
+            return not self._stop_requested.is_set()
+        finally:
+            self._waiting_episode = None
+
     async def run(self):
-        if not self.supports_cooperative_stop():
+        # A pause is released by RPC, so the actor loop must stay responsive.
+        if not self.supports_cooperative_stop() and not self.pause_between_episodes:
             try:
                 return self._run_collection()
             finally:
@@ -376,6 +409,7 @@ class DataCollector(Worker):
             desc="Collecting Data Episodes:",
         )
         replay_rollout, replay_obs = self._start_replay_rollout(obs)
+        finished_episodes = 0
 
         while (
             success_cnt < self.num_data_episodes and not self._stop_requested.is_set()
@@ -387,7 +421,9 @@ class DataCollector(Worker):
             kb_event, kb_phase, record_reset, pre_record = self._recording_signals(info)
             if kb_event:
                 self.log_info(f"[keyboard] {kb_event}")
-            if "intervene_action" in info:
+            if "executed_action" in info:
+                action = info["executed_action"]
+            elif "intervene_action" in info:
                 action = info["intervene_action"]
 
             terminated_tensor = terminated.unsqueeze(1)
@@ -410,6 +446,7 @@ class DataCollector(Worker):
             )
 
             if done:
+                finished_episodes += 1
                 save_episode, r_val, manual_done = self._should_save_episode(
                     reward, info
                 )
@@ -429,6 +466,9 @@ class DataCollector(Worker):
 
                 if self._stop_requested.is_set():
                     break
+                if self.pause_between_episodes and success_cnt < self.num_data_episodes:
+                    if not self._wait_for_next_episode(finished_episodes):
+                        break
                 reset_options = None
                 if success_cnt >= self.num_data_episodes:
                     reset_options = {"skip_wait_for_start": True}
@@ -474,46 +514,106 @@ class DataCollector(Worker):
         self.log_info("Collection shutdown complete.")
 
 
+def _inject_realworld_reward_cfg(cfg, component_placement, cluster):
+    reward_cfg = cfg.get("reward", None)
+    if not reward_cfg or not reward_cfg.get("use_reward_model", False):
+        return
+    reward_placements = component_placement.get_strategy("reward").get_placement(
+        cluster
+    )
+    reward_hardware_ranks = component_placement.get_hardware_ranks("reward")
+    override_cfg = OmegaConf.to_container(
+        cfg.env.eval.get("override_cfg", {}), resolve=True
+    )
+    override_cfg["use_reward_model"] = True
+    override_cfg["reward_worker_cfg"] = OmegaConf.to_container(reward_cfg, resolve=True)
+    override_cfg["reward_worker_hardware_rank"] = reward_hardware_ranks[0]
+    override_cfg["reward_worker_node_rank"] = reward_placements[0].cluster_node_rank
+    override_cfg["reward_worker_node_group"] = reward_placements[0].node_group_label
+    override_cfg["reward_image_key"] = cfg.env.eval.main_image_key
+    camera_keys = reward_cfg.get("model", {}).get("camera_keys", None)
+    if camera_keys:
+        override_cfg["reward_camera_keys"] = list(camera_keys)
+    cfg.env.eval.override_cfg = OmegaConf.create(override_cfg)
+
+
 @hydra.main(
     version_base="1.1", config_path="config", config_name="realworld_collect_data"
 )
 def main(cfg):
+    pause_between_episodes = bool(cfg.runner.get("pause_between_episodes", False))
+    if pause_between_episodes and not sys.stdin.isatty():
+        raise ValueError(
+            "runner.pause_between_episodes=True requires an interactive terminal "
+            "on the node that launches collection"
+        )
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ComponentPlacement(cfg, cluster)
+    _inject_realworld_reward_cfg(cfg, component_placement, cluster)
     env_placement = component_placement.get_strategy("env")
     _run_collection(
         lambda: DataCollector.create_group(cfg).launch(
             cluster, name=cfg.env.group_name, placement_strategy=env_placement
-        )
+        ),
+        pause_between_episodes=pause_between_episodes,
     )
 
 
-def _run_collection(launch):
+def _wait_for_collection(collector, handle, stop_requested: threading.Event) -> None:
+    """Confirm episode resets from the driver terminal, never a Ray worker."""
+    prompted = None
+    while not stop_requested.is_set() and not handle.done():
+        episode = collector.waiting_episode().wait()[0]
+        if episode is None:
+            time.sleep(0.1)
+            continue
+        if episode != prompted:
+            # Enter pressed during the episode must not release this pause.
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+            # stdout is piped through tee, so flush or the prompt waits in the buffer.
+            print(
+                f"Episode {episode} finished. Press Enter in this terminal to reset "
+                "and start the next episode (Ctrl+C to stop).",
+                flush=True,
+            )
+            prompted = episode
+        readable, _, _ = select.select([sys.stdin], [], [], 0.1)
+        if readable and not stop_requested.is_set():
+            if sys.stdin.readline() == "":
+                get_logger().warning("Driver terminal closed; stopping collection.")
+                stop_requested.set()
+            else:
+                collector.resume_episode(episode).wait()
+
+
+def _run_collection(launch, pause_between_episodes=False):
     collector = launch()
-    if not all(collector.supports_cooperative_stop().wait()):
+    cooperative = all(collector.supports_cooperative_stop().wait())
+    if not cooperative and not pause_between_episodes:
         collector.run().wait()
         return
 
     # Keep the Ray owner alive until the hardware worker acknowledges shutdown.
-    interrupted = False
+    stop_requested = threading.Event()
 
     def request_stop(signum, frame):
-        nonlocal interrupted
-        interrupted = True
+        stop_requested.set()
 
     previous = signal.signal(signal.SIGINT, request_stop)
     try:
         try:
-            if not interrupted:
+            if not stop_requested.is_set():
                 handle = collector.run()
-                while not interrupted and not handle.done():
+                if pause_between_episodes:
+                    _wait_for_collection(collector, handle, stop_requested)
+                while not stop_requested.is_set() and not handle.done():
                     time.sleep(0.05)
                 if handle.done():
                     handle.wait()
         finally:
             # Dispatch and wait before writing anything to a possibly closed pipe.
             collector.stop().wait()
-            if interrupted:
+            if stop_requested.is_set():
                 get_logger().info(
                     "Collection worker acknowledged shutdown after closing the "
                     "robot environment and replay buffer.",

@@ -253,6 +253,7 @@ jobs:
               - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
               # test_data.py loads this script to test reward split preprocessing.
               - 'examples/reward/preprocess_reward_dataset.py'
+              - 'toolkits/dexhand/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

@@ -5,13 +5,14 @@ defaults:
   - hybrid_engines/fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
   - override hydra/job_logging: stdout
+  - _self_
 
 hydra:
   run:
     dir: .
   output_subdir: null
   searchpath:
-    - file://${oc.env:EMBODIED_PATH}/config/
+    - file://${oc.env:EMBODIED_PATH,examples/embodiment}/config/
 
 cluster:
   num_nodes: 2
@@ -38,9 +39,11 @@ cluster:
         configs:
           - robot_ip: ROBOT_IP # Replace with your robot's IP address
             node_rank: 1
+            # Optional: set backend: franka_ros for ROS Noetic deployments (default: franky).
+            camera_serials: ["SERIAL1", "SERIAL2"] # Replace with your RealSense serial numbers
             end_effector_type: ruiyan_hand
             end_effector_config:
-              port: /dev/ttyUSB0
+              port: /path/to/hand_port # e.g. /dev/ttyUSB0
               baudrate: 460800
               motor_ids: [1, 2, 3, 4, 5, 6]
               default_velocity: 2000
@@ -86,7 +89,7 @@ algorithm:
   entropy_tuning:
     alpha_type: softplus
     initial_alpha: 0.01
-    target_entropy: -6  # -action_dim = -12 / 2 = -6
+    target_entropy: -6  # -action_dim / 2 = -12 / 2 = -6
     optim:
       lr: 3.0e-4
       lr_scheduler: torch_constant
@@ -124,11 +127,16 @@ env:
     # its state includes hand_position(6), so evaluating on a gripper would not
     # fit the model this run trains.
     override_cfg:
+      camera_names:
+        "SERIAL1": wrist_1
+        "SERIAL2": global
       target_ee_pose: TARGET_EE_POSE # Replace with your target end-effector pose
       hand_target_state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
       hand_reset_state: [0.4, 0.0, 0.0, 0.0, 0.0, 0.0]
       hand_action_scale: 1.0
       joint_reset_qpos: [0, 0, 0, -1.9, 0, 2, 0]
+      enable_pose_reward: False
+      success_hold_steps: 3
       use_dense_reward: False
       is_dummy: False
 
@@ -136,22 +144,42 @@ env:
     ignore_terminations: False
     total_num_envs: 1
     no_gripper: False
-    teleop: [spacemouse, glove]
+    teleop:
+      - spacemouse:
+          right_button_labels_only: True
+          # Optional: left_button_mode: toggle
+          # Optional: right_button_ends_episode: True
+      - glove
     glove_config:
-      left_port: "/dev/ttyACM0"
-      frequency: 30
+      # Decoupled glove + retargeting + hand pipeline (also accepts a YAML file path).
+      pipeline_config:
+        glove:
+          type: psiglove_1 # or psiglove_2
+          side: left
+          port: /path/to/glove_port # e.g. /dev/ttyACM0
+          baudrate: 115200
+        retargeting:
+          type: channel_linear
+        hand:
+          type: ruiyanhand
+          side: left
+      frequency: 60
+      release_behavior: policy
+      intervention_mode: relative
     override_cfg:
-      # Optional per-camera overrides keyed by RealSense serial number.
-      # camera_names:
-      #   "SERIAL1": global
-      #   "SERIAL2": wrist_1
+      camera_names:
+        "SERIAL1": wrist_1
+        "SERIAL2": global
+      # Optional per-camera crop regions [top, left, bottom, right] in raw coordinates:
       # camera_crop_regions:
-      #   "SERIAL1": [0.4, 0.3, 0.85, 0.7]
+      #   "SERIAL1": [0.0, 0.0, 1.0, 1.0]
       target_ee_pose: TARGET_EE_POSE # Replace with your target end-effector pose
       hand_target_state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
       hand_reset_state: [0.4, 0.0, 0.0, 0.0, 0.0, 0.0]
       hand_action_scale: 1.0
       joint_reset_qpos: [0, 0, 0, -1.9, 0, 2, 0]
+      enable_pose_reward: False
+      success_hold_steps: 3
       use_dense_reward: False
       is_dummy: False
 
@@ -209,19 +237,20 @@ actor:
 reward:
   use_reward_model: True
   group_name: "RewardGroup"
-  standalone_realworld: False
+  standalone_realworld: True
   reward_mode: "per_step"
-  reward_threshold: 0.75
+  reward_threshold: 0.9
   reward_weight: 1.0
   env_reward_weight: 0.0
   model:
-    model_path: REWARD_MODEL_PATH
+    model_path: "/path/to/reward_model_full_weights.pt"
     model_type: "resnet"
+    camera_keys: ["wrist_1", "global"]
     pretrained: False
     arch: "resnet18"
     hidden_dim: 256
-    dropout: 0
-    image_size: [3, 128, 128]
+    dropout: 0.1
+    image_size: [3, 224, 224]
     normalize: true
     precision: "fp32"
 

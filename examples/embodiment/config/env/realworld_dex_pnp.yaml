@@ -17,7 +17,12 @@ video_cfg:
   save_video: False
   info_on_video: True
   video_base_dir: ${runner.logger.log_path}/video/train
+  # Optional multi-view side-by-side recording:
+  # image_keys: ["main_images", "extra_view_images[0]"]
 
 init_params:
   id: "DexpnpEnv-v1"
   num_envs: null
+
+override_cfg:
+  step_frequency: 10.0

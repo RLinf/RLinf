@@ -12,22 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reward workers for RLinf."""
+"""Reward workers for RLinf.
 
-from rlinf.workers.reward.api_reward_worker import (
-    EmbodiedAPIRewardWorker,
-)
-from rlinf.workers.reward.reward_worker import (
-    EmbodiedRewardWorker,
-    FSDPRewardWorker,
-    RewardBinaryDataset,
-    RewardWorker,
-)
+Exports load lazily, so importing one submodule (such as the light
+``embodied_reward_worker`` on a robot control node) does not pull in the
+training-only dependencies of the others.
+"""
 
-__all__ = [
-    "RewardWorker",
-    "EmbodiedRewardWorker",
-    "EmbodiedAPIRewardWorker",
-    "FSDPRewardWorker",
-    "RewardBinaryDataset",
-]
+from importlib import import_module
+
+_EXPORTS = {
+    "RewardWorker": "rlinf.workers.reward.reward_worker",
+    "EmbodiedRewardWorker": "rlinf.workers.reward.embodied_reward_worker",
+    "EmbodiedAPIRewardWorker": "rlinf.workers.reward.api_reward_worker",
+    "FSDPRewardWorker": "rlinf.workers.reward.reward_worker",
+    "RewardBinaryDataset": "rlinf.workers.reward.reward_worker",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(module), name)

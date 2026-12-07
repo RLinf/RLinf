@@ -37,12 +37,18 @@ def spacemouse() -> types.ModuleType:
     fake = module("pyspacemouse")
     fake.twist = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     fake.buttons = (0, 0)
+    fake.connected = True
+    fake.read_error = None
 
     class Device:
         def __init__(self):
             self.closed = False
 
         def read(self):
+            if fake.read_error is not None:
+                raise fake.read_error
+            if not fake.connected:
+                raise OSError("SpaceMouse unplugged")
             if self.closed:
                 raise OSError("read from a closed SpaceMouse")
             x, y, z, roll, pitch, yaw = fake.twist
@@ -64,6 +70,8 @@ def spacemouse() -> types.ModuleType:
     fake.devices = []
 
     def _open(**_kwargs):
+        if not fake.connected:
+            raise OSError("SpaceMouse unavailable")
         device = Device()
         fake.devices.append(device)
         return device
@@ -106,25 +114,170 @@ def gello() -> dict[str, types.ModuleType]:
 
 
 def glove() -> dict[str, types.ModuleType]:
-    """Return an ``rlinf_dexhand`` glove that reports open fingers."""
+    """Return independent glove acquisition and retargeter SDK contracts."""
+    import time
+    from dataclasses import dataclass
 
-    class GloveExpert:
-        def __init__(self, *_args, **_kwargs):
-            self.angles = np.zeros(6)
+    import yaml
 
-        def get_angles(self):
-            return self.angles
+    @dataclass(frozen=True)
+    class HandSpec:
+        hand_type: str = "ruiyanhand"
+        side: str = "left"
+        joint_names: tuple = (
+            "thumb_rotation",
+            "thumb_bend",
+            "index",
+            "middle",
+            "ring",
+            "pinky",
+        )
+        unit: str = "normalized"
+        lower: tuple = (0.0,) * 6
+        upper: tuple = (1.0,) * 6
+
+        @property
+        def action_dim(self):
+            return len(self.joint_names)
+
+        def validate(self, values):
+            a = np.asarray(values, dtype=float)
+            if (
+                a.shape != (6,)
+                or not np.isfinite(a).all()
+                or np.any(a < 0)
+                or np.any(a > 1)
+            ):
+                raise ValueError("Invalid hand target")
+            return a
+
+    class GloveSample:
+        def __init__(self, values, sequence):
+            self.adc = tuple(values)
+            self.sequence = sequence
+            self.timestamp = time.time()
+
+        def require_valid(self):
+            if not np.isfinite(self.adc).all():
+                raise ValueError("Invalid glove sample")
+
+    driver_module = module("rlinf_dexhand.glove.driver")
+    driver_module.values = np.zeros(6)
+    driver_module.error = None
+    driver_module.devices = []
+
+    class PSIGloveDriver:
+        def __init__(self, glove_type, side, port, baudrate=115200):
+            self.glove_type, self.side, self.port = glove_type, side, port
+            self.closed = False
+            self.sequence = 0
+            driver_module.devices.append(self)
+
+        def start(self):
+            self.closed = False
+
+        def read(self):
+            if driver_module.error is not None:
+                raise driver_module.error
+            self.sequence += 1
+            return GloveSample(driver_module.values, self.sequence)
 
         def close(self):
-            return None
+            self.closed = True
 
-        def stop(self):
-            return None
+    class Retargeter:
+        def __init__(self, cfg):
+            self.spec = HandSpec(side=cfg["hand"]["side"])
 
-    inner = module("rlinf_dexhand.glove", GloveExpert=GloveExpert)
+        def update(self, sample):
+            return types.SimpleNamespace(
+                spec=self.spec,
+                values=sample.adc,
+                sequence=sample.sequence,
+                timestamp=sample.timestamp,
+            )
+
+    def validate_config(cfg):
+        for section in ("glove", "retargeting", "hand"):
+            if section not in cfg:
+                raise ValueError(f"Missing {section}")
+
+    def load_config(path):
+        with open(path) as stream:
+            cfg = yaml.safe_load(stream)
+        validate_config(cfg)
+        return cfg
+
+    class GloveExpert:
+        """Synchronous GloveExpert: each state read polls the driver once."""
+
+        def __init__(self, *, pipeline_config, frequency=60, **_kwargs):
+            cfg = (
+                pipeline_config
+                if isinstance(pipeline_config, dict)
+                else load_config(pipeline_config)
+            )
+            validate_config(cfg)
+            glove = cfg["glove"]
+            self.driver = PSIGloveDriver(
+                glove["type"],
+                glove["side"],
+                glove["port"],
+                glove.get("baudrate", 115200),
+            )
+            self.retargeter = Retargeter(cfg)
+            self.frequency = frequency
+            self.latest = None
+            self.connected = False
+            self.generation = 0
+            self.driver.start()
+
+        def _poll(self):
+            try:
+                target = self.retargeter.update(self.driver.read())
+            except (TimeoutError, OSError):
+                # Transient loss keeps the last target, as the real reader does.
+                self.connected = False
+                return
+            if not self.connected:
+                self.generation += 1
+            self.connected = True
+            self.latest = target
+
+        def get_target(self):
+            self._poll()
+            if self.latest is None:
+                raise RuntimeError("No valid glove sample")
+            return self.latest
+
+        def get_state(self):
+            self._poll()
+            return types.SimpleNamespace(
+                target=self.latest,
+                connected=self.connected,
+                generation=self.generation,
+            )
+
+        def close(self):
+            self.driver.close()
+
+    driver_module.PSIGloveDriver = PSIGloveDriver
+    pipeline = module(
+        "rlinf_dexhand.pipeline",
+        load_config=load_config,
+        validate_config=validate_config,
+        make_retargeter=Retargeter,
+    )
     package = module("rlinf_dexhand")
+    inner = module("rlinf_dexhand.glove", GloveExpert=GloveExpert)
     package.glove = inner
-    return {"rlinf_dexhand": package, "rlinf_dexhand.glove": inner}
+    return {
+        "rlinf_dexhand": package,
+        "rlinf_dexhand.glove": inner,
+        "rlinf_dexhand.glove.driver": driver_module,
+        "rlinf_dexhand.pipeline": pipeline,
+        "rlinf_dexhand.types": module("rlinf_dexhand.types", HandSpec=HandSpec),
+    }
 
 
 def pico_packet(

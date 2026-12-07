@@ -67,7 +67,7 @@ Add teleoperation input devices or learned reward models to any core workflow.
 
 Configure optional depth cameras, grippers, and dexterous hands on your Franka rig.
 
-.. grid:: 1 3 3 3
+.. grid:: 1 2 2 2
    :gutter: 3
 
    .. grid-item-card:: ZED & Robotiq
@@ -86,7 +86,13 @@ Configure optional depth cameras, grippers, and dexterous hands on your Franka r
       :link: franka_dexhand
       :link-type: doc
 
-      Drive a Franka with a dexterous hand end-effector.
+      Drive a Franka with a Ruiyan dexterous hand end-effector and run async RLPD.
+
+   .. grid-item-card:: Dexterous Hand Data Collection
+      :link: dexhand_collection
+      :link-type: doc
+
+      Collect multi-view reward frames, review data, train a reward model, and collect Ruiyan hand demos.
 
 .. toctree::
    :hidden:
@@ -101,3 +107,4 @@ Configure optional depth cameras, grippers, and dexterous hands on your Franka r
    ZED & Robotiq <franka_zed_robotiq>
    Orbbec Cameras <franka_orbbec>
    Dexterous Hand <franka_dexhand>
+   Dexterous Hand Data Collection <dexhand_collection>

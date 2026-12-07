@@ -1757,7 +1757,13 @@ def test_teleop_devices_are_parts_like_any_other_hardware():
     # Declaration remains hardware-free and supports offline description.
     mouse = SpaceMouse()
     assert not mouse.is_connected
-    assert sorted(mouse.observation_features) == ["buttons", "twist"]
+    assert sorted(mouse.observation_features) == [
+        "buttons",
+        "connected",
+        "generation",
+        "press_counts",
+        "twist",
+    ]
 
 
 def test_the_guide_names_every_device_that_runs_standalone():
@@ -2325,10 +2331,16 @@ def test_spacemouse_reset_resyncs_the_gripper_and_reports_its_buttons():
     assert closed.parts["end_effector"].item() < 0
     assert closed.info == {"left": True, "right": False}
     dex = SpaceMouse(dexterous_hand=True).action(
-        {"twist": np.zeros(6), "buttons": [True, False]},
+        {
+            "twist": np.zeros(6),
+            "buttons": [True, False],
+            "press_counts": [1, 0],
+            "connected": True,
+            "generation": 1,
+        },
         {"gripper_open": True},
     )
-    assert dex.info == {"left": False, "right": True}
+    assert not dex.info["left"] and dex.info["right"]
 
 
 def test_leader_arm_only_takes_control_for_motion_or_an_active_gripper():
@@ -3213,7 +3225,7 @@ def test_a_glove_rig_can_be_asked_what_to_hold():
             layout={},
         )
         entry = TeleopDevice.named("glove").from_config(
-            {"glove_config": {"left_port": "/dev/mock-glove"}}, {}, facts
+            {"glove_config": {"pipeline_config": _glove_pipeline_config()}}, {}, facts
         )
         group = TeleopGroup([entry], available={"hand": ActionKind.HAND})
         group.connect()
@@ -9402,3 +9414,258 @@ def test_lekiwi_camera_save_failure_returns_error(monkeypatch, tmp_path, capsys)
     assert result == 1
     assert "Could not save camera frame" in output.err
     assert "Saved the last frame" not in output.out
+
+
+def _glove_pipeline_config():
+    return {
+        "glove": {"type": "psiglove_2", "side": "left", "port": "/dev/mock-glove"},
+        "retargeting": {"type": "channel_linear"},
+        "hand": {"type": "ruiyanhand", "side": "left"},
+    }
+
+
+def test_ruiyan_required_feedback_and_command_pacing():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.end_effectors.hands.ruiyan import RuiyanHand
+
+    with mocked_sdks() as made:
+        sdk = made["rlinf_dexhand.ruiyan"]
+        hand = RuiyanHand(command_interval_s=0.002, require_feedback=True)
+        hand.connect()
+        try:
+            assert sdk.devices[-1].command_interval_s == 0.002
+            hand.command(np.full(6, 0.25))
+            np.testing.assert_allclose(hand.get_observation()["state"], 0.25)
+            sdk.feedback_valid = False
+            for read in (hand.get_state, hand.get_observation):
+                with pytest.raises(
+                    RuntimeError, match="stale_motor_ids=.*ages_s=.*missing_this_poll"
+                ):
+                    read()
+        finally:
+            hand.disconnect()
+        assert not sdk.devices[-1].running
+        with pytest.raises(RuntimeError, match="measured feedback"):
+            hand.connect()
+        assert not sdk.devices[-1].running
+        assert not hand.is_connected
+
+
+def test_glove_policy_takeover_uses_feedback_limits_and_rate():
+    from rlinf.robotics.parts.teleop import Glove
+
+    glove = Glove(
+        release_behavior="policy",
+        max_delta_per_step=0.05,
+        joint_lower_limits=[0.1] * 6,
+        joint_upper_limits=[0.7] * 6,
+    )
+    glove.on_reset({"hand_state": np.full(6, 0.2)})
+    context = {"hand_driving": True, "hand_state": np.full(6, 0.4)}
+    first = glove.action({"angles": np.full(6, 0.1)}, context)
+    np.testing.assert_allclose(first.parts["hand"], 0.4)
+    moved = glove.action({"angles": np.full(6, 0.9)}, context)
+    np.testing.assert_allclose(moved.parts["hand"], 0.45)
+    for _ in range(20):
+        moved = glove.action({"angles": np.full(6, 0.9)}, context)
+    np.testing.assert_allclose(moved.parts["hand"], 0.7)
+    assert glove.action({"angles": np.ones(6)}, {"hand_driving": False}).parts == {}
+    context["hand_state"] = np.full(6, 0.3)
+    np.testing.assert_allclose(
+        glove.action({"angles": np.ones(6)}, context).parts["hand"], 0.3
+    )
+
+
+def test_spacemouse_toggle_counts_taps_and_disarms_after_reset_and_reconnect():
+    from rlinf.robotics.parts.teleop import SpaceMouse
+
+    mouse = SpaceMouse(
+        dexterous_hand=True, left_button_mode="toggle", right_button_labels_only=True
+    )
+
+    def reading(left, counts, generation=1):
+        return {
+            "twist": np.zeros(6),
+            "buttons": [False, left],
+            "press_counts": [0, counts],
+            "connected": True,
+            "generation": generation,
+        }
+
+    assert not mouse.drive({}, reading(True, 1)).info["hand_intervening"]
+    assert not mouse.drive({}, reading(False, 1)).info["hand_intervening"]
+    assert mouse.drive({}, reading(False, 2)).info["hand_intervening"]
+    assert mouse.drive({}, reading(False, 4)).publishes["hand_rebaseline"]
+    assert not mouse.drive({}, reading(False, 5)).info["hand_intervening"]
+    assert mouse.drive({}, reading(False, 6)).info["hand_intervening"]
+    mouse.on_reset()
+    assert not mouse.drive({}, reading(True, 7)).info["hand_intervening"]
+    mouse.drive({}, reading(False, 7))
+    assert mouse.drive({}, reading(False, 8)).info["hand_intervening"]
+    assert not mouse.drive({}, reading(False, 8, 2)).info["hand_intervening"]
+
+
+def test_ruiyan_legacy_driver_signature_compatibility():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.end_effectors.hands.ruiyan import RuiyanHand
+
+    with mocked_sdks() as made:
+        sdk = made["rlinf_dexhand.ruiyan"]
+        created = []
+
+        class LegacyDriver:
+            def __init__(
+                self,
+                port="/dev/ttyUSB0",
+                baudrate=460800,
+                motor_ids=(1, 2, 3, 4, 5, 6),
+                default_velocity=2000,
+                default_current=800,
+                default_state=None,
+            ):
+                self.port = port
+                self.running = False
+                created.append(self)
+
+            def initialize(self):
+                self.running = True
+
+            def shutdown(self):
+                self.running = False
+
+            def get_state(self):
+                return np.zeros(6, dtype=np.float32)
+
+        sdk.RuiyanHandDriver = LegacyDriver
+
+        default_hand = RuiyanHand()
+        default_hand.connect()
+        try:
+            assert len(created) == 1 and created[0].running
+        finally:
+            default_hand.disconnect()
+        assert not created[0].running
+
+        paced_hand = RuiyanHand(command_interval_s=0.005)
+        with pytest.raises(RuntimeError, match="command_interval_s"):
+            paced_hand.connect()
+
+
+def test_glove_accepts_yaml_path_and_dictconfig_and_validates_hand_spec(tmp_path):
+    import yaml
+    from omegaconf import OmegaConf
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop import Glove
+
+    cfg_dict = _glove_pipeline_config()
+    cfg_path = tmp_path / "glove_pipeline.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg_dict))
+
+    with mocked_sdks() as made:
+        sdk = made["rlinf_dexhand.glove.driver"]
+        sdk.values = np.full(6, 0.4)
+
+        for cfg in (cfg_path, OmegaConf.create(cfg_dict)):
+            glove = Glove(pipeline_config=cfg)
+            glove.connect()
+            try:
+                np.testing.assert_allclose(glove.get_observation()["angles"], 0.4)
+            finally:
+                glove.disconnect()
+            assert sdk.devices[-1].closed
+
+        bad_cfg = {
+            **cfg_dict,
+            "hand": {"type": "other_hand", "side": "left"},
+        }
+        bad_glove = Glove(pipeline_config=bad_cfg)
+        with pytest.raises(ValueError, match="Ruiyan hand"):
+            bad_glove.connect()
+
+
+def test_spacemouse_reconnect_drops_motion_and_held_button():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop.spacemouse import SpaceMouseExpert
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 3
+        while not predicate():
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+
+    with mocked_sdks() as made:
+        sdk = made["pyspacemouse"]
+        reader = SpaceMouseExpert()
+        try:
+            wait_for(lambda: reader.get_state()["connected"])
+            sdk.buttons = [1, 0]
+            wait_for(lambda: reader.get_button_press_counts()[0] == 1)
+            # Disconnect and reconnect while right button stays physically held.
+            generation = reader.get_state()["generation"]
+            sdk.connected = False
+            wait_for(lambda: not reader.get_state()["connected"])
+            assert not np.any(reader.get_state()["twist"])
+            sdk.connected = True
+            wait_for(
+                lambda: (
+                    reader.get_state()["connected"]
+                    and reader.get_state()["generation"] > generation
+                )
+            )
+            assert reader.get_button_press_counts() == (1, 0)
+            assert not reader.get_state()["buttons"][0]
+            # Releasing re-arms; a fresh press increments the count.
+            sdk.buttons = [0, 0]
+            time.sleep(0.03)
+            sdk.buttons = [1, 0]
+            wait_for(lambda: reader.get_button_press_counts()[0] == 2)
+        finally:
+            reader.close()
+        reader.close()
+        assert all(device.closed for device in sdk.devices)
+
+
+def test_glove_link_loss_holds_the_hand_and_reconnect_rezeroes():
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop import Glove
+
+    with mocked_sdks() as made:
+        sdk = made["rlinf_dexhand.glove.driver"]
+        sdk.values = np.full(6, 0.4)
+        glove = Glove(pipeline_config=_glove_pipeline_config())
+        glove.connect()
+        try:
+            first = glove.get_observation()
+            assert first["connected"] and first["generation"] == 1
+            sdk.error = TimeoutError("no frame")
+            lost = glove.get_observation()
+            assert not lost["connected"]
+            np.testing.assert_allclose(lost["angles"], 0.4)
+            sdk.error = None
+            assert glove.get_observation()["generation"] == 2
+        finally:
+            glove.disconnect()
+
+    def reading(angles, connected=True, generation=1):
+        return {
+            "angles": np.full(6, angles),
+            "connected": connected,
+            "generation": generation,
+        }
+
+    driving = {"hand_driving": True}
+    glove.on_reset({"hand_state": np.full(6, 0.2)})
+    glove.action(reading(0.5), driving)
+    np.testing.assert_allclose(glove.action(reading(0.6), driving).parts["hand"], 0.3)
+    held = glove.action(reading(0.9, connected=False), driving)
+    np.testing.assert_allclose(held.parts["hand"], 0.3)
+    # The first frame of a new generation is the new zero, not a jump.
+    rezeroed = glove.action(reading(0.1, generation=2), driving)
+    np.testing.assert_allclose(rezeroed.parts["hand"], 0.3)
+    moved = glove.action(reading(0.2, generation=2), driving)
+    np.testing.assert_allclose(moved.parts["hand"], 0.4)

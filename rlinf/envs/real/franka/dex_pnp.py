@@ -15,6 +15,7 @@
 import copy
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 
 import numpy as np
 
@@ -24,15 +25,14 @@ from .base import FrankaEnv, FrankaEnvConfig, compliance
 @dataclass
 class DexpnpConfig(FrankaEnvConfig):
     target_ee_pose: np.ndarray = field(default_factory=lambda: np.zeros(6))
-    reward_threshold: np.ndarray = field(
-        default_factory=lambda: np.array([0.01, 0.01, 0.01, 0.2, 0.2, 0.2])
-    )
-    enable_random_reset: bool = True
-    enable_gripper_penalty: bool = False
-    step_frequency: float = 5.0
-
-    def __post_init__(self) -> None:
-        self.compliance_param = compliance(
+    reset_ee_pose: Optional[np.ndarray] = None
+    ee_pose_limit_min: Optional[np.ndarray] = None
+    ee_pose_limit_max: Optional[np.ndarray] = None
+    reset_ee_pose_offset: Optional[list[float]] = None
+    ee_pose_limit_min_offset: Optional[list[float]] = None
+    ee_pose_limit_max_offset: Optional[list[float]] = None
+    compliance_param: dict = field(
+        default_factory=lambda: compliance(
             translational_clip_neg_x=0.015,
             translational_clip_neg_y=0.015,
             translational_clip_neg_z=0.015,
@@ -40,20 +40,59 @@ class DexpnpConfig(FrankaEnvConfig):
             translational_clip_y=0.015,
             translational_clip_z=0.015,
         )
-        self.target_ee_pose = np.array(self.target_ee_pose)
-        self.reset_ee_pose = self.target_ee_pose + np.array(
-            [0.0, 0.0, 0.05, 0.0, 0.0, 0.0]
+    )
+    action_scale: np.ndarray = field(default_factory=lambda: np.array([0.03, 0.5, 1.0]))
+    reward_threshold: np.ndarray = field(
+        default_factory=lambda: np.array([0.01, 0.01, 0.01, 0.2, 0.2, 0.2])
+    )
+    enable_random_reset: bool = True
+    enable_gripper_penalty: bool = False
+    step_frequency: float = 5.0
+    skip_reset_lift: bool = False
+
+    def __post_init__(self) -> None:
+        self.target_ee_pose = np.asarray(self.target_ee_pose, dtype=np.float64)
+        self.reset_ee_pose = np.asarray(
+            self.reset_ee_pose
+            if self.reset_ee_pose is not None
+            else self.target_ee_pose
+            + np.asarray(
+                self.reset_ee_pose_offset
+                if self.reset_ee_pose_offset is not None
+                else [0.0, 0.0, 0.05, 0.0, 0.0, 0.0],
+                dtype=np.float64,
+            ),
+            dtype=np.float64,
         )
-        self.reward_threshold = np.array(self.reward_threshold)
-        self.action_scale = np.array([0.03, 0.5, 1])
-        self.ee_pose_limit_min = self.target_ee_pose - np.array(
-            [0.02, 0.02, 0.02, 0.003, 0.003, 0.003]
+        self.ee_pose_limit_min = np.asarray(
+            self.ee_pose_limit_min
+            if self.ee_pose_limit_min is not None
+            else self.target_ee_pose
+            + np.asarray(
+                self.ee_pose_limit_min_offset
+                if self.ee_pose_limit_min_offset is not None
+                else [-0.02, -0.02, -0.02, -0.003, -0.003, -0.003],
+                dtype=np.float64,
+            ),
+            dtype=np.float64,
         )
-        self.ee_pose_limit_max = self.target_ee_pose + np.array(
-            [0.02, 0.02, 0.1, 0.003, 0.003, 0.003]
+        self.ee_pose_limit_max = np.asarray(
+            self.ee_pose_limit_max
+            if self.ee_pose_limit_max is not None
+            else self.target_ee_pose
+            + np.asarray(
+                self.ee_pose_limit_max_offset
+                if self.ee_pose_limit_max_offset is not None
+                else [0.02, 0.02, 0.1, 0.003, 0.003, 0.003],
+                dtype=np.float64,
+            ),
+            dtype=np.float64,
         )
-        self.hand_target_state = np.array(self.hand_target_state)
-        self.hand_reset_state = np.array(self.hand_reset_state)
+        self.reward_threshold = np.asarray(self.reward_threshold, dtype=np.float64)
+        self.action_scale = np.asarray(self.action_scale, dtype=np.float64)
+        self.hand_target_state = np.asarray(self.hand_target_state, dtype=np.float64)
+        super().__post_init__()
+        self.hand_reset_state = np.asarray(self.hand_reset_state, dtype=np.float64)
 
 
 class DexpnpEnv(FrankaEnv):
@@ -64,7 +103,7 @@ class DexpnpEnv(FrankaEnv):
         return "pick up the toy and place it onto the plate"
 
     def go_to_rest(self, joint_reset: bool = False) -> None:
-        """Lift clear of the object before moving to the base rest pose."""
+        """Release the end-effector, optionally lift clear, and move to rest."""
         if self._is_hand:
             self._end_effector_action(self.config.hand_reset_state)
         else:
@@ -72,14 +111,15 @@ class DexpnpEnv(FrankaEnv):
         self._franka_state = self._read_robot()
         self._move_action(self._franka_state.tcp_pose)
 
-        self._franka_state = self._read_robot()
-        # Lift clear of the slot before returning to rest.
-        reset_pose = copy.deepcopy(self._franka_state.tcp_pose)
-        reset_pose[2] += 0.03
-        time.sleep(5)
-        self._interpolate_move(reset_pose, timeout=1)
-        time.sleep(2)
-        reset_pose[2] += 0.02
-        self._interpolate_move(reset_pose, timeout=1)
+        if not self.config.skip_reset_lift:
+            self._franka_state = self._read_robot()
+            # Lift clear of the slot before returning to rest.
+            reset_pose = copy.deepcopy(self._franka_state.tcp_pose)
+            reset_pose[2] += 0.03
+            time.sleep(5)
+            self._interpolate_move(reset_pose, timeout=1)
+            time.sleep(2)
+            reset_pose[2] += 0.02
+            self._interpolate_move(reset_pose, timeout=1)
 
         super().go_to_rest(joint_reset)
