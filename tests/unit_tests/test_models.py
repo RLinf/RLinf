@@ -220,7 +220,9 @@ def test_go2_evaluator_restores_actor_and_std(
         )
 
 
-def test_go2_evaluator_rejects_nonfinite_episode_error(tmp_path):
+@pytest.mark.parametrize("source", ["episodes", "summary"])
+@pytest.mark.parametrize("token", ["NaN", "1e999", "-1e999"])
+def test_go2_evaluator_rejects_nonfinite_measurements(tmp_path, source, token):
     import json
 
     from examples.embodiment.go2_abc.evaluate import MIN_EPISODES, TASKS, read_episodes
@@ -232,20 +234,30 @@ def test_go2_evaluator_rejects_nonfinite_episode_error(tmp_path):
         "task_id": task.task_id,
         "family_id": task.family_id,
         "episode_success": False,
-        "mean_lin_vel_error_xy": float("nan"),
+        "mean_lin_vel_error_xy": 0.25,
     }
     summary = {
         "train_task": task.name,
         "eval_task": task.gym_id,
         "num_episodes": MIN_EPISODES,
         "success_rate": 0.0,
-        "mean_lin_vel_error": float("nan"),
+        "mean_lin_vel_error": 0.25,
     }
-    (folder / "summary.json").write_text(json.dumps({task.name: summary}))
-    (folder / f"{task.name}.json").write_text(
-        json.dumps({"summary": summary, "episodes": [row] * MIN_EPISODES})
+    episodes = [row] * MIN_EPISODES
+    if source == "episodes":
+        episodes[0] = dict(row, mean_lin_vel_error_xy="invalid")
+    sidecar = (
+        dict(summary, mean_lin_vel_error="invalid") if source == "summary" else summary
     )
-    with pytest.raises(ValueError, match="NaN"):
+    (folder / f"{task.name}.json").write_text(
+        json.dumps({"summary": summary, "episodes": episodes}).replace(
+            '"invalid"', token
+        )
+    )
+    (folder / "summary.json").write_text(
+        json.dumps({task.name: sidecar}).replace('"invalid"', token)
+    )
+    with pytest.raises(ValueError, match=f"Nonfinite evaluation measurement {token}"):
         read_episodes(tmp_path, task, task.name)
 
 

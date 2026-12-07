@@ -121,14 +121,16 @@ def read_episodes(directory: Path, task: Task, train_name: str) -> list[dict]:
     """Cross-check the task report and summary before pooling their episodes."""
     folder = directory / train_name
 
-    def reject_nonfinite(value: str) -> None:
-        raise ValueError(f"Nonfinite evaluation measurement {value} in {folder}")
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"Nonfinite evaluation measurement {token} in {folder}")
+        return value
 
-    report = json.loads(
-        (folder / f"{task.name}.json").read_text(), parse_constant=reject_nonfinite
-    )
+    decoder = json.JSONDecoder(parse_float=finite_float, parse_constant=finite_float)
+    report = decoder.decode((folder / f"{task.name}.json").read_text())
     rows, summary = report["episodes"], report["summary"]
-    if json.loads((folder / "summary.json").read_text())[task.name] != summary:
+    if decoder.decode((folder / "summary.json").read_text())[task.name] != summary:
         raise ValueError(f"Evaluation summaries disagree in {folder}")
     if (
         not isinstance(rows, list)
