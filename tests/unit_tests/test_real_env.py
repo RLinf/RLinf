@@ -7391,3 +7391,59 @@ def test_realworld_env_manual_failure_and_executed_action_batching():
         assert infos_list[-1]["executed_action"].shape == (2, 6)
     finally:
         rw.env.close()
+
+
+class _ExecutingEnv(gym.Env):
+    """Report the applied action as executed, like FrankaEnv does."""
+
+    def __init__(self, width, pose):
+        self.action_space = gym.spaces.Box(-1.0, 1.0, (width,), np.float32)
+        self.observation_space = gym.spaces.Dict({})
+        self.pose = np.asarray(pose, dtype=np.float64)
+        self.applied = None
+
+    def step(self, action):
+        self.applied = np.asarray(action, dtype=np.float64).copy()
+        info = {"executed_action": self.applied.copy()}
+        return {"state": {"tcp_pose": self.pose}}, 0.0, False, False, info
+
+    def reset(self, **kwargs):
+        return {"state": {"tcp_pose": self.pose}}, {}
+
+
+def test_action_wrappers_report_executed_actions_in_their_own_space():
+    from rlinf.envs.real.utils.pose import construct_adjoint_matrix
+    from rlinf.envs.real.wrappers.transforms import GripperCloseEnv
+    from rlinf.envs.real.wrappers.transforms.dual_relative_frame import (
+        DualRelativeFrame,
+    )
+    from rlinf.envs.real.wrappers.transforms.relative_frame import RelativeFrame
+
+    action = np.array([0.1, -0.2, 0.3, 0.05, -0.04, 0.02], dtype=np.float32)
+
+    narrow = GripperCloseEnv(_ExecutingEnv(7, np.zeros(7)))
+    _, _, _, _, info = narrow.step(action)
+    np.testing.assert_allclose(info["executed_action"], action)
+
+    # The inner env executes in the base frame, then the pose changes, so the
+    # inverse must use the transform the action was sent with.
+    before = np.array([0.4, 0.0, 0.3, 0.0, 0.3826834, 0.0, 0.9238795])
+    after = np.array([0.5, 0.1, 0.2, 0.258819, 0.0, 0.0, 0.9659258])
+    inner = _ExecutingEnv(12, after)
+    frame = RelativeFrame(inner, include_relative_pose=False)
+    frame.adjoint_matrix = construct_adjoint_matrix(before)
+    frame.transform_observation = lambda obs: obs
+    hand = np.linspace(0.1, 0.6, 6)
+    _, _, _, _, info = frame.step(np.concatenate([action, hand]))
+    assert not np.allclose(inner.applied[:6], action)
+    np.testing.assert_allclose(info["executed_action"][:6], action, atol=1e-6)
+    np.testing.assert_allclose(info["executed_action"][6:], hand)
+
+    dual_action = np.concatenate([action, [0.0], action[::-1], [1.0]])
+    dual_inner = _ExecutingEnv(14, np.concatenate([after, after]))
+    dual = DualRelativeFrame(dual_inner, include_relative_pose=False)
+    dual.adjoint_matrices = [construct_adjoint_matrix(before)] * 2
+    dual.transform_observation = lambda obs: obs
+    _, _, _, _, info = dual.step(dual_action)
+    assert not np.allclose(dual_inner.applied, dual_action)
+    np.testing.assert_allclose(info["executed_action"], dual_action, atol=1e-6)

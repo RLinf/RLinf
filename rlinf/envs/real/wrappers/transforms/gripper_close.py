@@ -63,6 +63,8 @@ class GripperCloseEnv(gym.ActionWrapper):
     def step(self, action: np.ndarray) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         new_action = self.action(action)
         obs, rew, done, truncated, info = self.env.step(new_action)
-        if "intervene_action" in info:
-            info["intervene_action"] = info["intervene_action"][:6]
+        # Report applied actions in the wrapper's six-value action space.
+        for key in ("intervene_action", "executed_action"):
+            if key in info:
+                info[key] = np.asarray(info[key])[:6]
         return obs, rew, done, truncated, info

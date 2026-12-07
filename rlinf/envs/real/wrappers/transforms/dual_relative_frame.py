@@ -52,10 +52,10 @@ class DualRelativeFrame(gym.Wrapper):
         transformed_action = self.transform_action(action)
         obs, reward, done, truncated, info = self.env.step(transformed_action)
 
-        if "intervene_action" in info:
-            info["intervene_action"] = self.transform_action_inv(
-                info["intervene_action"]
-            )
+        # Report applied actions in the wrapper's public frame.
+        for key in ("intervene_action", "executed_action"):
+            if key in info:
+                info[key] = self.transform_action_inv(info[key])
 
         self._update_adjoint(obs["state"]["tcp_pose"])
         transformed_obs = self.transform_observation(obs)
