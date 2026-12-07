@@ -371,6 +371,9 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        from rlinf.workers.rollout.sglang_server_args import validate_sglang_config
+
+        validate_sglang_config(cfg)
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -448,9 +451,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                         "actor.model.load_mtp=True requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = cfg.sglang.get("mamba_scheduler_strategy")
-                    if mamba_strategy is None:
-                        mamba_strategy = "no_buffer"
+                    mamba_strategy = (
+                        cfg.sglang.get("mamba_scheduler_strategy")
+                        or cfg.sglang.get("mamba_radix_cache_strategy")
+                        or "no_buffer"
+                    )
                     defaults = {
                         "speculative_algorithm": "NEXTN",
                         "speculative_draft_model_path": cfg.model.model_path,
@@ -3042,6 +3047,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"({router_pool_idle}): the router's forwarding client would "
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
+        )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang_server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
         )
     if not cfg.session_server.engine_session:
         try:

@@ -14,7 +14,6 @@
 
 import asyncio
 import copy
-import dataclasses
 import sys
 import traceback
 from typing import Any, Literal, Optional
@@ -41,40 +40,17 @@ from rlinf.workers.rollout.sglang.rendezvous import (
     wait_for_instance_readiness,
     wait_for_rollout_finished,
 )
+from rlinf.workers.rollout.sglang_server_args import (
+    build_server_args,
+    get_server_args_fields,
+)
 from rlinf.workers.rollout.utils import (
     MetaInfoStatsCollector,
     RunningStatusManager,
     print_sglang_outputs,
 )
 
-
-def _server_args_fields(cls: Any) -> set[str]:
-    """Return field names defined by SGLang's ``ServerArgs`` across versions.
-
-    SGLang <=0.5.x used ``dataclasses``; SGLang 0.5.22+ uses ``msgspec.Struct``.
-    Sphinx ``autodoc_mock_imports`` replaces ``ServerArgs`` with a mock that
-    matches neither and yields an empty set.
-    """
-    if dataclasses.is_dataclass(cls):
-        return {f.name for f in dataclasses.fields(cls)}
-    struct_fields = getattr(cls, "__struct_fields__", None)
-    if struct_fields is not None:
-        return set(struct_fields)
-    return set()
-
-
-def _server_args_asdict(server_args: Any) -> dict[str, Any]:
-    """Serialize a ``ServerArgs`` instance to a plain dict across versions."""
-    if dataclasses.is_dataclass(server_args):
-        return dataclasses.asdict(server_args)
-    if hasattr(type(server_args), "__struct_fields__"):
-        import msgspec
-
-        return msgspec.structs.asdict(server_args)
-    raise TypeError(f"Unsupported ServerArgs type: {type(server_args)!r}")
-
-
-_SERVER_ARGS_FIELDS = _server_args_fields(ServerArgs)
+_SERVER_ARGS_FIELDS = get_server_args_fields(ServerArgs)
 
 
 class SGLangWorker(Worker):
@@ -218,8 +194,10 @@ class SGLangWorker(Worker):
     def _build_server_args(self) -> dict:
         """Build the shared sglang ServerArgs kwargs for the rollout backend.
 
-        Engine and Server backends consume the same product, so
-        version-compatibility branches live here only once.
+        Returns a plain dictionary so Engine and Server backends each
+        instantiate ``ServerArgs`` only once at startup, avoiding double
+        ``__post_init__`` execution and supporting both ``dataclass`` and
+        ``msgspec.Struct`` SGLang versions.
         """
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
@@ -232,16 +210,7 @@ class SGLangWorker(Worker):
                 # validate_weight_first_sync compare hf weights with megatron weights,
                 # and if resume_dir is enabled, hf weights can't equal to megatron's.
                 validate_weight_first_sync = False
-            independent_draft = (
-                self._cfg_rollout.sglang.get("speculative_algorithm") is not None
-                and not self._cfg_rollout.sync_mtp
-            )
-            # SGLang shares load_format between target and draft runners.
-            if (
-                self._cfg_rollout.validate_weight
-                or validate_weight_first_sync
-                or independent_draft
-            ):
+            if self._cfg_rollout.validate_weight or validate_weight_first_sync:
                 load_format = "auto"
         else:
             load_format = "auto"
@@ -249,60 +218,26 @@ class SGLangWorker(Worker):
         # Older sglang lacks some of these fields and rejects unknown
         # kwargs even at default values; forward only those the installed
         # ServerArgs defines.
-        version_dependent_args = {
-            "moe_dp_size": self._cfg_rollout.sglang.get("moe_dp_size", 1),
-            "moe_a2a_backend": self._cfg_rollout.sglang.get("moe_a2a_backend", None),
-            "enable_deterministic_inference": self._cfg_rollout.sglang.get(
+        sglang_cfg = self._cfg_rollout.sglang
+        version_dependent_defaults: dict[str, Any] = {
+            "moe_dp_size": sglang_cfg.get("moe_dp_size", 1),
+            "moe_a2a_backend": sglang_cfg.get("moe_a2a_backend", None),
+            "enable_deterministic_inference": sglang_cfg.get(
                 "enable_deterministic_inference", False
             ),
         }
-        for name, value in self._cfg_rollout.sglang.items():
-            if value is None:
-                continue
-            if name in (
-                "mm_enable_dp_encoder",
-                "disable_radix_cache",
-            ) or name.startswith(("speculative_", "mamba_")):
-                version_dependent_args[name] = value
-        max_mamba_cache_size = self._cfg_rollout.sglang.get(
-            "max_mamba_cache_size", None
-        )
-        if max_mamba_cache_size is not None:
-            version_dependent_args["max_mamba_cache_size"] = int(max_mamba_cache_size)
-        enable_streaming_session = bool(
-            self._cfg_rollout.sglang.get("enable_streaming_session", False)
-        )
-        if enable_streaming_session:
-            version_dependent_args["enable_streaming_session"] = True
-        cuda_graph_max_bs_value = min(
-            self._cfg_rollout.cuda_graph_max_bs,
-            self._cfg_rollout.max_running_requests,
-        )
-        if "cuda_graph_max_bs_decode" in _SERVER_ARGS_FIELDS:
-            version_dependent_args["cuda_graph_max_bs_decode"] = cuda_graph_max_bs_value
-        else:
-            version_dependent_args["cuda_graph_max_bs"] = cuda_graph_max_bs_value
-        for name in list(version_dependent_args):
-            if name in _SERVER_ARGS_FIELDS:
-                continue
-            value = version_dependent_args.pop(name)
-            if name in self._cfg_rollout.sglang:
-                self.log_warning(
-                    f"sglang ServerArgs has no field {name!r}; "
-                    f"the configured value {value!r} is ignored"
-                )
 
-        server_args = ServerArgs(
-            model_path=self._cfg_rollout.model.model_path,
-            disable_cuda_graph=not use_cudagraph,
-            tp_size=self._cfg_rollout.tensor_parallel_size,
+        base_args: dict[str, Any] = {
+            "model_path": self._cfg_rollout.model.model_path,
+            "disable_cuda_graph": not use_cudagraph,
+            "tp_size": self._cfg_rollout.tensor_parallel_size,
             # Expert parallel: pass ep_size explicitly. sglang derives
             # moe_tp = tp // ep // moe_dp itself. ep_size defaults to
             # tp when only enable_ep_moe is set, which is pure EP.
-            ep_size=self._cfg_rollout.sglang.get(
+            "ep_size": sglang_cfg.get(
                 "ep_size",
                 self._cfg_rollout.tensor_parallel_size
-                if self._cfg_rollout.sglang.get("enable_ep_moe", False)
+                if sglang_cfg.get("enable_ep_moe", False)
                 else 1,
             ),
             # DP-attention decouples attention TP from MoE TP: dp_size shards
@@ -310,44 +245,52 @@ class SGLangWorker(Worker):
             # moe_tp_size act on the experts, and moe_dense_tp_size on the
             # dense MLP layers. All fall back to sglang's own defaults, so
             # non-DPA configs are unaffected.
-            dp_size=self._cfg_rollout.sglang.get("dp_size", 1),
-            enable_dp_attention=self._cfg_rollout.sglang.get(
-                "enable_dp_attention", False
-            ),
-            enable_dp_lm_head=self._cfg_rollout.sglang.get("enable_dp_lm_head", False),
-            moe_dense_tp_size=self._cfg_rollout.sglang.get("moe_dense_tp_size", None),
-            mem_fraction_static=self._cfg_rollout.gpu_memory_utilization,
-            enable_memory_saver=use_cudagraph,
-            enable_torch_compile=self._cfg_rollout.sglang.use_torch_compile,
-            torch_compile_max_bs=min(
-                self._cfg_rollout.sglang.torch_compile_max_bs,
+            "dp_size": sglang_cfg.get("dp_size", 1),
+            "enable_dp_attention": sglang_cfg.get("enable_dp_attention", False),
+            "enable_dp_lm_head": sglang_cfg.get("enable_dp_lm_head", False),
+            "moe_dense_tp_size": sglang_cfg.get("moe_dense_tp_size", None),
+            "mem_fraction_static": self._cfg_rollout.gpu_memory_utilization,
+            "enable_memory_saver": use_cudagraph,
+            "enable_torch_compile": sglang_cfg.use_torch_compile,
+            "torch_compile_max_bs": min(
+                sglang_cfg.torch_compile_max_bs,
                 self._cfg_rollout.max_running_requests,
             ),
-            load_format=load_format,
-            # disable_overlap_schedule=True,
-            dtype=torch_dtype_from_precision(self._cfg_rollout.model.precision),
+            "load_format": load_format,
+            "dtype": torch_dtype_from_precision(self._cfg_rollout.model.precision),
             # sglang will only return text/output_ids when skip_tokenizer_init=False/True
             # text is not needed in RL training, so set to True can save time.
-            skip_tokenizer_init=not self._cfg_rollout.detokenize,
+            "skip_tokenizer_init": not self._cfg_rollout.detokenize,
             # sglang will print statistics every decode_log_interval decode steps.
-            decode_log_interval=self._cfg_rollout.sglang.decode_log_interval,
-            attention_backend=self._cfg_rollout.sglang.attention_backend,
-            log_level="info",
-            max_running_requests=self._cfg_rollout.max_running_requests,
-            dist_init_addr=f"127.0.0.1:{str(self.acquire_free_port())}",
-            tool_call_parser=self._cfg_rollout.sglang.get("tool_call_parser", None),
-            trust_remote_code=self._cfg_rollout.model.trust_remote_code,
-            **version_dependent_args,
-        )
-
-        if self._cfg_rollout.sglang.get("backend_type", "engine") == "server":
+            "decode_log_interval": sglang_cfg.decode_log_interval,
+            "attention_backend": sglang_cfg.attention_backend,
+            "max_running_requests": self._cfg_rollout.max_running_requests,
+            "dist_init_addr": f"127.0.0.1:{self.acquire_free_port()}",
+            "tool_call_parser": sglang_cfg.get("tool_call_parser", None),
+            "trust_remote_code": self._cfg_rollout.model.trust_remote_code,
+        }
+        if sglang_cfg.get("backend_type", "engine") == "server":
             # Skip sglang's HTTP warmup: the Engine backend never runs it,
             # and the cache state it leaves makes Server outputs differ from
             # Engine. Readiness is checked via /health.
-            server_args.skip_server_warmup = True
+            base_args["skip_server_warmup"] = True
+
+        server_args = build_server_args(
+            base_args=base_args,
+            cuda_graph_max_bs=min(
+                self._cfg_rollout.cuda_graph_max_bs,
+                self._cfg_rollout.max_running_requests,
+            ),
+            version_dependent_defaults=version_dependent_defaults,
+            sglang_cfg=sglang_cfg,
+            valid_fields=_SERVER_ARGS_FIELDS,
+            sync_mtp=bool(self._cfg_rollout.get("sync_mtp", False)),
+            is_rl_weight_sync=self.weight_reload == "sync",
+            log_info=self.log_on_first_rank,
+        )
 
         self.log_on_first_rank(f"{server_args=}")
-        return _server_args_asdict(server_args)
+        return server_args
 
     async def stop(self):
         """Stop the SGLang engine and finalize stats collectors."""

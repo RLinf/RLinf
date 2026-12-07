@@ -156,6 +156,8 @@ rollout
 
    * - 参数
      - 说明
+   * - ``rollout.sglang.backend_type``
+     - rollout 运行模式：\ ``engine``\ （进程内引擎，默认）或 ``server``\ （独立 HTTP 子进程）。
    * - ``rollout.sglang.attention_backend``
      - 注意力内核后端（``flashinfer`` 或 ``triton``）。
    * - ``rollout.sglang.decode_log_interval``
@@ -164,6 +166,39 @@ rollout
      - 在 SGLang 内启用 ``torch.compile``。
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
+   * - ``rollout.sglang.env``
+     - 注入到 ``server`` 子进程的环境变量，键和值都必须是字符串（YAML 中数字需加引号，例如 ``"1"``\ ）。仅支持 ``server`` 模式；``session_server.enable`` 为 ``true`` 时禁止设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``\ 。
+   * - ``rollout.sglang.<option>``
+     - 其他 SGLang 参数会直接透传给 SGLang，在 ``engine`` 和 ``server`` 模式下均有效，启动时按已安装 SGLang 版本校验参数名。
+
+在 ``rollout.sglang`` 下可以直接填写 SGLang 调优参数和 ``server`` 子进程环境变量：
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      backend_type: server
+      attention_backend: flashinfer
+      # Mamba 混合模型缓存调优（仅 Mamba 架构模型需要）
+      max_mamba_cache_size: 160
+      mamba_radix_cache_strategy: extra_buffer
+      # 投机解码（NEXTN / MTP）
+      speculative_algorithm: NEXTN
+      speculative_eagle_topk: 1
+      speculative_num_steps: 3
+      speculative_num_draft_tokens: 4
+      speculative_attention_mode: decode
+      # 子进程环境变量（仅 server 模式支持）
+      env:
+        SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+以下三类字段不能写在 ``rollout.sglang`` 中，启动时会直接报错：RLinf 运行时托管的字段（如地址、端口、权重加载方式）、顶层 ``rollout`` 已管理的字段（如张量并行度、显存占比、CUDA graph 批大小），以及已安装 SGLang 版本不支持的参数。
+
+在启用权重同步的在线 RL 训练中开启投机解码时，RLinf 会自动执行三项保护：
+
+- 显式配置的投机解码接受阈值必须等于 ``1.0``\ ，保证采样分布无偏。
+- ``rollout.sync_mtp`` 为 ``false`` 时，draft（草稿模型）权重从 checkpoint 加载，target（目标模型）权重保持占位初始化等待同步（旧版 SGLang 不支持分离加载时，回退为整体从 checkpoint 加载）。
+- ``rollout.enforce_eager`` 和 ``rollout.sync_mtp`` 均为 ``false`` 时，自动将 draft 权重备份到 CPU，防止显存释放并恢复后未同步的 draft 权重丢失。
 
 **vLLM 后端（``rollout.vllm``）：**
 

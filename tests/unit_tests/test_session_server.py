@@ -618,6 +618,32 @@ class TestSessionServerConfig:
         with pytest.raises(ValueError, match="is not supported for runner.task_type"):
             validate_reasoning_eval_cfg(cfg)
 
+    def test_session_server_rejects_sglang_keep_alive_env_override(self):
+        """SGLANG_TIMEOUT_KEEP_ALIVE is owned by session_server.engine_keep_alive_s."""
+        cfg = OmegaConf.create(
+            {
+                "cluster": {"auto_scheduler": False},
+                "runner": {"async_mode": True},
+                "reward": {"reward_type": "searchr1"},
+                "actor": {"training_backend": "megatron"},
+                "rollout": {
+                    "sglang": {
+                        "backend_type": "server",
+                        "env": {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                    },
+                },
+                "session_server": {
+                    "enable": True,
+                    "keep_alive_s": 60,
+                    "engine_keep_alive_s": 120,
+                    "generate_timeout_s": 600,
+                    "per_task": {},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_session_server_cfg(cfg)
+
 
 class TestAssembly:
     def test_assembled_result_matches_get_rollout_result(self):
