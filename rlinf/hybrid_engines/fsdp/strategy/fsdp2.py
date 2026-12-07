@@ -50,12 +50,6 @@ class FSDP2Strategy(FSDPStrategyBase):
         Returns:
             - FSDPModule: The FSDP2 wrapped model.
         """
-        if hasattr(model, "apply_fsdp2"):
-            return model.apply_fsdp2(
-                device_mesh=device_mesh,
-                fsdp_config=self.cfg.fsdp_config,
-            )
-
         mixed_precision_config = self.cfg.fsdp_config.mixed_precision
         param_dtype = torch_dtype_from_precision(mixed_precision_config.param_dtype)
         reduce_dtype = torch_dtype_from_precision(mixed_precision_config.reduce_dtype)

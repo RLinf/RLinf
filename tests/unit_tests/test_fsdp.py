@@ -3145,13 +3145,13 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
         LOSS_REGISTRY.pop("test_fsdp_stage2_capture", None)
 
 
-def test_composite_optimizer_shares_param_groups_hooks_and_checkpoint_roundtrip():
+def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip():
     from torch.distributed.checkpoint.state_dict import StateDictOptions
 
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
     from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
-    from rlinf.hybrid_engines.fsdp.utils import FSDPVersion
+    from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, get_lr_scheduler
     from rlinf.utils.utils import warmup_optimizer_state
 
     model = torch.nn.Sequential(
@@ -3166,6 +3166,8 @@ def test_composite_optimizer_shares_param_groups_hooks_and_checkpoint_roundtrip(
 
     assert unwrap_optimizers(composite) == [muon_opt, adam_opt]
     assert unwrap_optimizers(adam_opt) == [adam_opt]
+    with pytest.raises(NotImplementedError, match="add_param_group"):
+        composite.add_param_group({"params": [torch.nn.Parameter(torch.zeros(2))]})
 
     hook_calls: list[int] = []
     composite.register_step_pre_hook(lambda opt, args, kwargs: hook_calls.append(1))
@@ -3177,6 +3179,14 @@ def test_composite_optimizer_shares_param_groups_hooks_and_checkpoint_roundtrip(
     assert "momentum_buffer" in muon_opt.state[model[0].weight]
     assert adam_opt.state[model[0].bias]["step"].item() == 0
 
+    # Verify HF cosine scheduler reading optimizer.defaults["lr"] works.
+    cosine_sched = get_lr_scheduler(
+        "cosine", composite, num_warmup_steps=1, num_training_steps=4, min_lr=1e-3
+    )
+    assert cosine_sched is not None
+    # Reset group LRs after probing cosine_sched creation (which sets step 0 LR).
+    for group in composite.param_groups:
+        group["lr"] = 1e-2
     scheduler = torch.optim.lr_scheduler.LambdaLR(composite, lambda step: 0.5**step)
     loss = model(torch.ones(2, 4)).sum()
     loss.backward()
@@ -3189,6 +3199,17 @@ def test_composite_optimizer_shares_param_groups_hooks_and_checkpoint_roundtrip(
     assert adam_opt.param_groups[0]["lr"] == pytest.approx(5e-3)
 
     opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
+    # Verify Checkpoint also materializes generator iterables without exhausting them.
+    gen_ckpt = Checkpoint(
+        model=model,
+        optimizers=(opt for opt in (muon_opt, adam_opt)),
+        lr_schedulers=scheduler,
+        opts=opts,
+        fsdp_version=FSDPVersion.FSDP2,
+        checkpoint_format="local_shard",
+    )
+    assert gen_ckpt.optimizers == [muon_opt, adam_opt]
+
     ckpt = Checkpoint(
         model=model,
         optimizers=composite,
@@ -3204,6 +3225,20 @@ def test_composite_optimizer_shares_param_groups_hooks_and_checkpoint_roundtrip(
     scheduler.step()
     assert muon_opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
     assert adam_opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+
+    bad_saved = dict(saved)
+    bad_saved["optimizers"] = saved["optimizers"][:1]
+    with pytest.raises(ValueError, match="Expected 2 optimizer state_dicts"):
+        ckpt.load_state_dict(bad_saved)
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    strategy = FSDP2Strategy(
+        cfg=OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}}), world_size=1
+    )
+    strategy.onload_optimizer(composite, torch.device("meta"))
+    assert muon_opt.state[model[0].weight]["momentum_buffer"].device.type == "meta"
+    assert adam_opt.state[model[0].bias]["exp_avg"].device.type == "meta"
 
 
 def test_muon_optimizer_orthogonalizes_2d_and_3d_and_partitions_parameters():
@@ -3231,6 +3266,47 @@ def test_muon_optimizer_orthogonalizes_2d_and_3d_and_partitions_parameters():
     torch.testing.assert_close(ortho_batched, ref_batched, rtol=0.0, atol=0.0)
     batched_sv = torch.linalg.svdvals(ortho_batched.float())
     assert batched_sv.min() > 0.5 and batched_sv.max() < 1.3
+
+    # Match PyTorch native Muon on 2D weights when available.
+    if hasattr(torch.optim, "Muon"):
+        w_rlinf = torch.nn.Parameter(torch.randn(8, 16))
+        w_torch = torch.nn.Parameter(w_rlinf.detach().clone())
+        opt_rlinf = Muon(
+            [w_rlinf],
+            lr=1e-2,
+            weight_decay=0.01,
+            momentum=0.95,
+            nesterov=True,
+            ns_steps=5,
+            eps=1e-7,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        opt_torch = torch.optim.Muon(
+            [w_torch],
+            lr=1e-2,
+            weight_decay=0.01,
+            momentum=0.95,
+            nesterov=True,
+            ns_steps=5,
+            eps=1e-7,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        for _ in range(3):
+            g = torch.randn_like(w_rlinf)
+            w_rlinf.grad = g.clone()
+            w_torch.grad = g.clone()
+            opt_rlinf.step()
+            opt_torch.step()
+        torch.testing.assert_close(w_rlinf, w_torch, atol=1e-5, rtol=1e-5)
+
+    # lr=0 accumulates momentum without mutating weights.
+    w_zero_lr = torch.nn.Parameter(torch.randn(4, 4))
+    w_zero_orig = w_zero_lr.detach().clone()
+    opt_zero = Muon([w_zero_lr], lr=0.0, weight_decay=0.1)
+    w_zero_lr.grad = torch.ones_like(w_zero_lr)
+    opt_zero.step()
+    torch.testing.assert_close(w_zero_lr, w_zero_orig, atol=0.0, rtol=0.0)
+    assert opt_zero.state[w_zero_lr]["momentum_buffer"].abs().sum() > 0
 
     class ToyModel(torch.nn.Module):
         def __init__(self):
@@ -3273,195 +3349,267 @@ def test_muon_optimizer_orthogonalizes_2d_and_3d_and_partitions_parameters():
     assert not torch.equal(model.block.weight, before_block)
     assert not torch.equal(model.experts, before_experts)
 
+    # Rejects parameter sets with no eligible matrix parameters instead of
+    # silently falling back to AdamW.
+    with pytest.raises(ValueError, match="matched no trainable matrix parameters"):
+        build_muon(
+            [("norm.weight", torch.nn.Parameter(torch.ones(4)))],
+            lr=1e-2,
+            weight_decay=0.0,
+        )
 
-def test_fsdp_model_manager_build_optimizer_muon_and_model_hooks():
+
+def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
     from unittest.mock import MagicMock
 
+    from rlinf.config import validate_fsdp_cfg
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
 
-    class HookedModel(torch.nn.Module):
-        muon_exclude_patterns = ("special_proj",)
+    class SmallPolicy(torch.nn.Module):
+        lr_multipliers = {"special_proj": 0.5}
 
         def __init__(self):
             super().__init__()
             self.hidden = torch.nn.Linear(4, 4, bias=True)
             self.special_proj = torch.nn.Linear(4, 4, bias=False)
+            self.value_head = torch.nn.Linear(4, 1, bias=True)
+            self.hook_registrations = 0
             self.hook_steps = 0
 
         def register_optimizer_hooks(self, optimizer):
+            self.hook_registrations += 1
             optimizer.register_step_pre_hook(
                 lambda opt, args, kwargs: setattr(
                     self, "hook_steps", self.hook_steps + 1
                 )
             )
 
-    mgr = object.__new__(FSDPModelManager)
-    mgr._logger = MagicMock()
-    mgr.store_requires_grad_param_name = []
-    mgr._cfg = OmegaConf.create(
-        {
-            "optim": {
-                "optimizer": "muon",
-                "lr": 1e-3,
-                "weight_decay": 0.01,
-                "momentum": 0.95,
-                "nesterov": True,
-                "ns_steps": 5,
-            },
-            "fsdp_config": {"sharding_strategy": "full_shard"},
-        }
-    )
+    def make_mgr(optim_cfg, fsdp_cfg):
+        mgr = object.__new__(FSDPModelManager)
+        mgr._logger = MagicMock()
+        mgr.store_requires_grad_param_name = []
+        mgr._cfg = OmegaConf.create({"optim": optim_cfg, "fsdp_config": fsdp_cfg})
+        return mgr
 
-    model = HookedModel()
-    optimizer = mgr.build_optimizer(model)
-    assert isinstance(optimizer, CompositeOptimizer)
-    muon_opt, adam_opt = optimizer.optimizers
+    # Existing configs setting optimizer: adam, adamw, null, or omitted all build AdamW.
+    for opt_name in ("adam", "adamw", None):
+        model = SmallPolicy()
+        mgr = make_mgr(
+            {"optimizer": opt_name, "lr": 1e-3, "value_lr": 2e-3},
+            {"strategy": "fsdp", "sharding_strategy": "full_shard"},
+        )
+        opt = mgr.build_optimizer(model)
+        assert isinstance(opt, torch.optim.AdamW)
+        assert sorted(g["lr"] for g in opt.param_groups) == [5e-4, 1e-3, 2e-3]
+        assert model.hook_registrations == 1
+        assert model.hook_steps == 0
+
+    # Muon on FSDP2 partitions actor matrices and supports critic warmup + rebuild.
+    model = SmallPolicy()
+    mgr = make_mgr(
+        {
+            "optimizer": "muon",
+            "lr": 1e-3,
+            "value_lr": 2e-3,
+            "weight_decay": 0.01,
+            "muon_exclude_patterns": ["bias", "special_proj"],
+        },
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    critic_opt = mgr.build_optimizer(model, enable_critic_warmup=True)
+    assert isinstance(critic_opt, torch.optim.AdamW)
+    # Critic-only warmup must not register actor optimizer hooks.
+    assert model.hook_registrations == 0
+
+    full_opt = mgr.build_optimizer(model, enable_critic_warmup=False)
+    assert isinstance(full_opt, CompositeOptimizer)
+    assert model.hook_registrations == 1
+    assert model.hook_steps == 0
+    muon_opt, adam_opt = full_opt.optimizers
     assert isinstance(muon_opt, Muon)
     muon_params = {p for g in muon_opt.param_groups for p in g["params"]}
     adam_params = {p for g in adam_opt.param_groups for p in g["params"]}
     assert muon_params == {model.hidden.weight}
-    assert adam_params == {model.hidden.bias, model.special_proj.weight}
-    # Warmup must run before register_optimizer_hooks so step 0 does not fire hooks.
-    assert model.hook_steps == 0
+    assert adam_params == {
+        model.hidden.bias,
+        model.special_proj.weight,
+        model.value_head.weight,
+        model.value_head.bias,
+    }
 
     (
-        model.hidden(torch.ones(2, 4)) + model.special_proj(torch.ones(2, 4))
+        model.hidden(torch.ones(2, 4))
+        + model.special_proj(torch.ones(2, 4))
+        + model.value_head(torch.ones(2, 4))
     ).sum().backward()
-    optimizer.step()
+    full_opt.step()
     assert model.hook_steps == 1
 
-    mgr._cfg.optim.optimizer = "unknown_opt"
+    # Config boundary validation rejects FSDP1, use_fp32_master_params, and cpu_offload.
+    for optim_override, fsdp_override, match in (
+        ({}, {"strategy": "fsdp"}, "strategy='fsdp2'"),
+        (
+            {"use_fp32_master_params": True},
+            {"strategy": "fsdp2"},
+            "use_fp32_master_params",
+        ),
+        ({}, {"strategy": "fsdp2", "cpu_offload": True}, "cpu_offload"),
+    ):
+        full_cfg = OmegaConf.create(
+            {
+                "optim": {"optimizer": "muon", **optim_override},
+                "fsdp_config": {
+                    "sharding_strategy": "full_shard",
+                    "mixed_precision": {
+                        "param_dtype": None,
+                        "reduce_dtype": None,
+                        "buffer_dtype": None,
+                    },
+                    **fsdp_override,
+                },
+            }
+        )
+        with pytest.raises(ValueError, match=match):
+            validate_fsdp_cfg(full_cfg)
+
+    unknown_mgr = make_mgr(
+        {"optimizer": "unknown_opt", "lr": 1e-3, "value_lr": 2e-3},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
     with pytest.raises(ValueError, match="Unsupported actor.optim.optimizer"):
-        mgr.build_optimizer(model)
+        unknown_mgr.build_optimizer(SmallPolicy())
 
 
-def test_fsdp2_strategy_delegates_apply_fsdp2_and_offloads_composite_optimizer():
-    from rlinf.hybrid_engines.fsdp.muon import Muon
-    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
-    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
+    from datetime import timedelta
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor
+
+    from rlinf.hybrid_engines.fsdp import MixedPrecisionPolicy, OffloadPolicy
+    from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
     from rlinf.utils.utils import warmup_optimizer_state
 
-    class CustomWrapModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.linear = torch.nn.Linear(4, 4)
-            self.wrapped_with = None
-
-        def apply_fsdp2(self, device_mesh, fsdp_config):
-            self.wrapped_with = (device_mesh, fsdp_config)
-            return self
-
-    cfg = OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}})
-    strategy = FSDP2Strategy(cfg=cfg, world_size=1)
-    model = CustomWrapModel()
-    sentinel_mesh = object()
-
-    wrapped = strategy.wrap_model(model, sentinel_mesh)
-    assert wrapped is model
-    assert model.wrapped_with == (sentinel_mesh, cfg.fsdp_config)
-
-    for strat in (strategy, FSDPStrategy(cfg=cfg, world_size=1)):
-        composite = CompositeOptimizer(
-            [
-                Muon([model.linear.weight], lr=1e-3),
-                torch.optim.AdamW([model.linear.bias], lr=1e-3),
-            ]
-        )
-        warmup_optimizer_state(composite)
-        strat.onload_optimizer(composite, torch.device("meta"))
-        assert (
-            composite.optimizers[0]
-            .state[model.linear.weight]["momentum_buffer"]
-            .device.type
-            == "meta"
-        )
-        assert (
-            composite.optimizers[1].state[model.linear.bias]["exp_avg"].device.type
-            == "meta"
-        )
-
-
-def test_warmup_decay_lr_scheduler_curves_and_validation():
-    from unittest.mock import MagicMock
-
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-    from rlinf.hybrid_engines.fsdp.utils import get_lr_scheduler
-
-    mgr = object.__new__(FSDPModelManager)
-    mgr._logger = MagicMock()
-
-    def run_schedule(**optim_kwargs):
-        param = torch.nn.Parameter(torch.zeros(2))
-        opt = torch.optim.AdamW([param], lr=optim_kwargs["lr"])
-        sched = mgr.build_lr_scheduler(
-            optimizer=opt, optim_config=OmegaConf.create(optim_kwargs)
-        )
-        lrs = []
-        for _ in range(optim_kwargs["total_training_steps"] + 1):
-            lrs.append(opt.param_groups[0]["lr"])
-            opt.step()
-            sched.step()
-        return lrs
-
-    cosine_lrs = run_schedule(
-        lr=1e-3,
-        min_lr=1e-4,
-        lr_start=2e-4,
-        lr_scheduler="warmup_decay",
-        lr_decay_style="cosine",
-        lr_warmup_steps=2,
-        lr_decay_ratio=0.8,
-        total_training_steps=10,
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
     )
-    assert cosine_lrs[0] == pytest.approx(2e-4)
-    assert cosine_lrs[1] == pytest.approx(6e-4)
-    assert cosine_lrs[2] == pytest.approx(1e-3)
-    assert cosine_lrs[5] == pytest.approx(5.5e-4)
-    assert cosine_lrs[8] == pytest.approx(1e-4)
-    assert cosine_lrs[9] == pytest.approx(1e-4)
-    assert cosine_lrs[10] == pytest.approx(1e-4)
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
 
-    linear_lrs = run_schedule(
-        lr=1e-3,
-        min_lr=2e-4,
-        lr_scheduler="warmup_decay",
-        lr_decay_style="linear",
-        lr_warmup_steps=2,
-        lr_decay_ratio=1.0,
-        total_training_steps=10,
+        def build_model_and_opt():
+            torch.manual_seed(7)
+            base = torch.nn.Sequential(
+                torch.nn.Linear(8, 8, bias=True),
+                torch.nn.LayerNorm(8),
+                torch.nn.Linear(8, 4, bias=False),
+            )
+            base._no_split_modules = ["Linear"]
+            model = apply_fsdp2_to_model(
+                base,
+                {},
+                mesh,
+                MixedPrecisionPolicy(),
+                OffloadPolicy(),
+                reshard_after_forward=True,
+            )
+            opt = build_muon(list(model.named_parameters()), lr=1e-2, weight_decay=0.01)
+            warmup_optimizer_state(opt)
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 0.5**step)
+            return model, opt, sched
+
+        cfg = OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}})
+        strategy = FSDP2Strategy(cfg=cfg, world_size=world_size)
+
+        if mode == "save_and_resume":
+            model, opt, sched = build_model_and_opt()
+            muon_sub = opt.optimizers[0]
+            assert isinstance(muon_sub, Muon)
+            muon_weights = [p for g in muon_sub.param_groups for p in g["params"]]
+            assert all(isinstance(p, DTensor) for p in muon_weights)
+            for p in muon_weights:
+                buf = muon_sub.state[p]["momentum_buffer"]
+                assert isinstance(buf, DTensor)
+                assert buf.placements == p.placements
+
+            torch.manual_seed(100)
+            batches = [torch.randn(4, 8) for _ in range(4)]
+            for step in range(2):
+                x = batches[step][rank * 2 : (rank + 1) * 2]
+                opt.zero_grad()
+                model(x).pow(2).mean().backward()
+                opt.step()
+                sched.step()
+
+            # Exercise composite optimizer onload/offload on real FSDP2 states.
+            strategy.offload_optimizer(opt)
+            strategy.onload_optimizer(opt, torch.device("cpu"))
+
+            strategy.save_checkpoint(
+                model, opt, sched, ckpt_dir, save_full_model_weights=False
+            )
+
+            resumed_model, resumed_opt, resumed_sched = build_model_and_opt()
+            strategy.load_checkpoint(
+                resumed_model, resumed_opt, resumed_sched, ckpt_dir
+            )
+
+            for step in range(2, 4):
+                x = batches[step][rank * 2 : (rank + 1) * 2]
+                opt.zero_grad()
+                model(x).pow(2).mean().backward()
+                opt.step()
+                sched.step()
+
+                resumed_opt.zero_grad()
+                resumed_model(x).pow(2).mean().backward()
+                resumed_opt.step()
+                resumed_sched.step()
+
+            sd_live = strategy.get_model_state_dict(
+                model, cpu_offload=True, full_state_dict=True
+            )
+            sd_resumed = strategy.get_model_state_dict(
+                resumed_model, cpu_offload=True, full_state_dict=True
+            )
+            if rank == 0:
+                for key in sd_live:
+                    torch.testing.assert_close(
+                        sd_resumed[key], sd_live[key], atol=0.0, rtol=0.0
+                    )
+                assert resumed_opt.param_groups[0]["lr"] == pytest.approx(
+                    opt.param_groups[0]["lr"]
+                )
+        elif mode == "reshard_load":
+            model, opt, sched = build_model_and_opt()
+            strategy.load_checkpoint(model, opt, sched, ckpt_dir)
+            muon_sub = opt.optimizers[0]
+            w0 = muon_sub.param_groups[0]["params"][0]
+            assert muon_sub.state[w0]["momentum_buffer"].full_tensor().norm() > 0
+            assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
+    ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
+    torch.multiprocessing.spawn(
+        _fsdp2_muon_dcp_worker,
+        args=(2, str(tmp_path / "r_2"), ckpt_dir, "save_and_resume"),
+        nprocs=2,
+        join=True,
     )
-    assert linear_lrs[0] == pytest.approx(0.0)
-    assert linear_lrs[2] == pytest.approx(1e-3)
-    assert linear_lrs[6] == pytest.approx(6e-4)
-    assert linear_lrs[10] == pytest.approx(2e-4)
-
-    const_lrs = run_schedule(
-        lr=1e-3,
-        lr_scheduler="warmup_decay",
-        lr_decay_style="constant",
-        lr_warmup_steps=2,
-        total_training_steps=6,
+    # Cross-world-size reshard: load 2-rank Muon DCP checkpoint on 1 rank.
+    torch.multiprocessing.spawn(
+        _fsdp2_muon_dcp_worker,
+        args=(1, str(tmp_path / "r_1"), ckpt_dir, "reshard_load"),
+        nprocs=1,
+        join=True,
     )
-    assert const_lrs[2:] == pytest.approx([1e-3] * 5)
-
-    param = torch.nn.Parameter(torch.zeros(2))
-    opt = torch.optim.AdamW([param], lr=1e-3)
-    with pytest.raises(ValueError, match="lr_decay_ratio"):
-        get_lr_scheduler(
-            "warmup_decay",
-            opt,
-            num_warmup_steps=0,
-            num_training_steps=10,
-            lr_decay_ratio=0.0,
-        )
-    with pytest.raises(ValueError, match="lr_decay_style"):
-        get_lr_scheduler(
-            "warmup_decay",
-            opt,
-            num_warmup_steps=0,
-            num_training_steps=10,
-            lr_decay_style="poly",
-        )

@@ -1685,19 +1685,6 @@ def test_vla_sft_checkpoint_restores_data_order_and_rng(tmp_path, monkeypatch):
         set_rng_state(original_rng)
 
 
-def test_vla_sft_worker_load_checkpoint_requires_data_checkpoint_before_model_load(
-    tmp_path,
-):
-    from torchdata.stateful_dataloader import StatefulDataLoader
-
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
-
-    worker = object.__new__(FSDPVlaSftWorker)
-    worker.data_loader = StatefulDataLoader(torch.arange(4), batch_size=2)
-    with pytest.raises(FileNotFoundError, match="data\\.pt"):
-        worker.load_checkpoint(str(tmp_path))
-
-
 @pytest.mark.parametrize("with_policy_inputs", [False, True])
 @pytest.mark.parametrize("with_reset_mask", [False, True])
 def test_env_output_preserves_optional_fields_through_policy_transport(

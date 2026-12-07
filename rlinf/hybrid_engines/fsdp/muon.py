@@ -20,7 +20,11 @@ import torch
 from torch.optim import Optimizer
 
 from rlinf.hybrid_engines.fsdp import DTensor
-from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, build_adamw
+from rlinf.hybrid_engines.fsdp.optim import (
+    CompositeOptimizer,
+    build_adamw,
+    group_params_by_lr,
+)
 
 DEFAULT_MUON_EXCLUDE_PATTERNS: tuple[str, ...] = (
     "embed",
@@ -50,11 +54,18 @@ def zeropower_via_newtonschulz5(
     if transposed:
         x = x.mT
 
-    x = x / (x.norm(dim=(-2, -1), keepdim=True) + eps)
+    x = x / x.norm(dim=(-2, -1), keepdim=True).clamp(min=eps)
     for _ in range(steps):
         gram = x @ x.mT
-        poly = b * gram + c * (gram @ gram)
-        x = a * x + poly @ x
+        if gram.ndim == 2:
+            poly = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+            x = torch.addmm(x, poly, x, beta=a)
+        elif gram.ndim == 3:
+            poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            x = torch.baddbmm(x, poly, x, beta=a)
+        else:
+            poly = b * gram + c * (gram @ gram)
+            x = a * x + poly @ x
 
     if transposed:
         x = x.mT
@@ -153,11 +164,17 @@ class Muon(Optimizer):
 
                 state = self.state[param]
                 if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(grad)
+                    state["momentum_buffer"] = torch.zeros_like(param)
 
                 buf = state["momentum_buffer"]
-                buf.mul_(momentum).add_(grad)
-                update = grad.add(buf, alpha=momentum) if nesterov else buf
+                grad_buf = grad if grad.dtype == buf.dtype else grad.to(buf.dtype)
+                buf.lerp_(grad_buf, 1.0 - momentum)
+                if lr == 0.0:
+                    # Skip full-tensor all-gather and Newton-Schulz when lr is
+                    # zero (including warmup_optimizer_state initialization).
+                    continue
+
+                update = grad_buf.lerp(buf, momentum) if nesterov else buf
                 scale = adjust_muon_lr_scale(param.shape, adjust_lr_fn)
 
                 if isinstance(param, DTensor):
@@ -192,38 +209,12 @@ class Muon(Optimizer):
         return loss
 
 
-def _group_by_lr(
-    named_params: list[tuple[str, torch.nn.Parameter]],
-    base_lr: float,
-    lr_multipliers: dict[str, float] | None,
-    extra_group_kwargs: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    extra = extra_group_kwargs or {}
-    if not named_params:
-        return []
-    if not lr_multipliers:
-        return [{"params": [p for _, p in named_params], "lr": base_lr, **extra}]
-
-    grouped: dict[float, list[torch.nn.Parameter]] = {}
-    for name, param in named_params:
-        mult = 1.0
-        for pattern, value in lr_multipliers.items():
-            if pattern in name:
-                mult = float(value)
-                break
-        grouped.setdefault(base_lr * mult, []).append(param)
-    return [
-        {"params": params, "lr": lr_value, **extra}
-        for lr_value, params in sorted(grouped.items())
-    ]
-
-
 def build_muon(
     named_actor_params: Sequence[tuple[str, torch.nn.Parameter]],
     *,
     lr: float,
     weight_decay: float,
-    betas: tuple[float, float] = (0.9, 0.95),
+    betas: tuple[float, float] = (0.9, 0.999),
     adam_eps: float = 1e-8,
     momentum: float = 0.95,
     nesterov: bool = True,
@@ -235,8 +226,8 @@ def build_muon(
     lr_multipliers: dict[str, float] | None = None,
     critic_params: Sequence[torch.nn.Parameter] = (),
     value_lr: float | None = None,
-    use_fp32_master_params: bool = False,
     fused_adamw: bool = False,
+    require_muon_params: bool = True,
 ) -> Optimizer:
     """Build a hybrid Muon + AdamW optimizer partitioned by parameter shape and name.
 
@@ -256,8 +247,14 @@ def build_muon(
         else:
             adamw_named.append((name, param))
 
-    muon_groups = _group_by_lr(muon_named, lr, lr_multipliers)
-    adamw_groups = _group_by_lr(
+    if require_muon_params and not muon_named:
+        raise ValueError(
+            "Muon matched no trainable matrix parameters; ensure FSDP2 is used "
+            "and check actor.optim.muon_exclude_patterns."
+        )
+
+    muon_groups = group_params_by_lr(muon_named, lr, lr_multipliers)
+    adamw_groups = group_params_by_lr(
         adamw_named, lr, lr_multipliers, extra_group_kwargs={"betas": betas}
     )
     if critic_params:
@@ -287,7 +284,6 @@ def build_muon(
                 adamw_groups,
                 eps=adam_eps,
                 weight_decay=weight_decay,
-                use_fp32_master_params=use_fp32_master_params,
                 fused=fused_adamw,
             )
         )
@@ -296,4 +292,4 @@ def build_muon(
         raise ValueError("build_muon received no trainable parameters.")
     if len(optimizers) == 1:
         return optimizers[0]
-    return CompositeOptimizer(optimizers)
+    return CompositeOptimizer(optimizers, lr=lr)

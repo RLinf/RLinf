@@ -29,7 +29,11 @@ class CompositeOptimizer(Optimizer):
     in place.
     """
 
-    def __init__(self, optimizers: Iterable[Optimizer]) -> None:
+    def __init__(
+        self,
+        optimizers: Iterable[Optimizer],
+        lr: float | None = None,
+    ) -> None:
         sub_optimizers = tuple(optimizers)
         if not sub_optimizers:
             raise ValueError("CompositeOptimizer requires at least one optimizer.")
@@ -41,6 +45,7 @@ class CompositeOptimizer(Optimizer):
                 )
 
         self.optimizers: tuple[Optimizer, ...] = sub_optimizers
+        self._initialized = False
         # Initialize PyTorch's hook registries and step wrapper, and validate
         # parameter disjointness across all sub-optimizers.
         group_specs = [
@@ -48,10 +53,32 @@ class CompositeOptimizer(Optimizer):
             for opt in self.optimizers
             for group in opt.param_groups
         ]
-        super().__init__(group_specs, defaults={})
-        self._sync_param_groups()
+        default_lr = (
+            lr
+            if lr is not None
+            else (
+                self.optimizers[0].param_groups[0]["lr"]
+                if self.optimizers[0].param_groups
+                and "lr" in self.optimizers[0].param_groups[0]
+                else self.optimizers[0].defaults.get("lr")
+            )
+        )
+        defaults = {"lr": default_lr} if default_lr is not None else {}
+        super().__init__(group_specs, defaults=defaults)
+        self._initialized = True
+        self.sync_param_groups()
 
-    def _sync_param_groups(self) -> None:
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Reject post-init additions that would desynchronize inner optimizers."""
+        if getattr(self, "_initialized", False):
+            raise NotImplementedError(
+                "CompositeOptimizer does not support add_param_group; "
+                "modify a wrapped optimizer and call sync_param_groups()."
+            )
+        super().add_param_group(param_group)
+
+    def sync_param_groups(self) -> None:
+        """Rebind ``param_groups`` to the wrapped optimizers' active group dicts."""
         self.param_groups = [
             group for opt in self.optimizers for group in opt.param_groups
         ]
@@ -89,7 +116,7 @@ class CompositeOptimizer(Optimizer):
             )
         for opt, sub_sd in zip(self.optimizers, saved, strict=True):
             opt.load_state_dict(sub_sd)
-        self._sync_param_groups()
+        self.sync_param_groups()
 
 
 def unwrap_optimizers(
@@ -102,6 +129,48 @@ def unwrap_optimizers(
             return [leaf for sub in sub_optimizers for leaf in unwrap_optimizers(sub)]
         return [optimizers]
     return [leaf for opt in optimizers for leaf in unwrap_optimizers(opt)]
+
+
+def collect_composite_optimizers(
+    optimizers: Optimizer | Iterable[Optimizer],
+) -> list[CompositeOptimizer]:
+    """Collect all ``CompositeOptimizer`` instances (inner-most first)."""
+    raw = (optimizers,) if isinstance(optimizers, Optimizer) else tuple(optimizers)
+    found: list[CompositeOptimizer] = []
+    for opt in raw:
+        sub_optimizers = getattr(opt, "optimizers", None)
+        if sub_optimizers is not None:
+            found.extend(collect_composite_optimizers(sub_optimizers))
+        if isinstance(opt, CompositeOptimizer):
+            found.append(opt)
+    return found
+
+
+def group_params_by_lr(
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    base_lr: float,
+    lr_multipliers: dict[str, float] | None,
+    extra_group_kwargs: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Group named parameters by effective learning rate using substring multipliers."""
+    extra = extra_group_kwargs or {}
+    if not named_params:
+        return []
+    if not lr_multipliers:
+        return [{"params": [p for _, p in named_params], "lr": base_lr, **extra}]
+
+    grouped: dict[float, list[torch.nn.Parameter]] = {}
+    for name, param in named_params:
+        mult = 1.0
+        for pattern, value in lr_multipliers.items():
+            if pattern in name:
+                mult = float(value)
+                break
+        grouped.setdefault(base_lr * mult, []).append(param)
+    return [
+        {"params": params, "lr": lr_value, **extra}
+        for lr_value, params in sorted(grouped.items())
+    ]
 
 
 class FP32MasterAdamW(Optimizer):

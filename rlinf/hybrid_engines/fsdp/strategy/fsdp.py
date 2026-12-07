@@ -30,7 +30,6 @@ from rlinf.hybrid_engines.fsdp.mixed_precision import (
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
 )
-from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
@@ -318,15 +317,14 @@ class FSDPStrategy(FSDPStrategyBase):
         Args:
             - optimizer (Optimizer): The optimizer used for training.
         """
-        for opt in unwrap_optimizers(optimizer):
-            if not opt.state:
-                continue
-            for param_group in opt.param_groups:
-                for param in param_group["params"]:
-                    state = opt.state[param]
-                    for key, value in state.items():
-                        if isinstance(value, torch.Tensor):
-                            state[key] = value.to("cpu", non_blocking=True)
+        if not optimizer.state:
+            return
+        for param_group in optimizer.param_groups:
+            for param in param_group["params"]:
+                state = optimizer.state[param]
+                for key, value in state.items():
+                    if isinstance(value, torch.Tensor):
+                        state[key] = value.to("cpu", non_blocking=True)
         clear_memory()
 
     @torch.no_grad()
@@ -338,15 +336,14 @@ class FSDPStrategy(FSDPStrategyBase):
             - optimizer (Optimizer): The optimizer used for training.
             - device (torch.device): The device to load the optimizer state to.
         """
-        for opt in unwrap_optimizers(optimizer):
-            if not opt.state:
-                continue
-            for param_group in opt.param_groups:
-                for param in param_group["params"]:
-                    state = opt.state[param]
-                    for key, value in state.items():
-                        if isinstance(value, torch.Tensor):
-                            state[key] = value.to(device, non_blocking=True)
+        if not optimizer.state:
+            return
+        for param_group in optimizer.param_groups:
+            for param in param_group["params"]:
+                state = optimizer.state[param]
+                for key, value in state.items():
+                    if isinstance(value, torch.Tensor):
+                        state[key] = value.to(device, non_blocking=True)
         clear_memory()
 
     @torch.no_grad()

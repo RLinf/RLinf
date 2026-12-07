@@ -647,6 +647,29 @@ def validate_fp32_master_adamw_config(
         )
 
 
+def validate_muon_config(
+    *,
+    strategy: str,
+    use_fp32_master_params: bool = False,
+    cpu_offload: bool = False,
+) -> None:
+    """Validate FSDP settings supported by the hybrid Muon optimizer."""
+    strategy = str(strategy).lower()
+    if strategy != "fsdp2":
+        raise ValueError(
+            "actor.optim.optimizer='muon' requires fsdp_config.strategy='fsdp2', "
+            f"got {strategy!r}."
+        )
+    if use_fp32_master_params:
+        raise ValueError(
+            "actor.optim.optimizer='muon' does not support use_fp32_master_params=true."
+        )
+    if cpu_offload:
+        raise ValueError(
+            "actor.optim.optimizer='muon' does not support fsdp_config.cpu_offload=true."
+        )
+
+
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
@@ -789,10 +812,20 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                     "for its FP32 modules."
                 )
 
-        if cfg.get("optim", {}).get("use_fp32_master_params", False):
+        optim_cfg = cfg.get("optim", {})
+        if optim_cfg.get("use_fp32_master_params", False):
             validate_fp32_master_adamw_config(
                 strategy=cfg.fsdp_config.strategy,
                 sharding_strategy=cfg.fsdp_config.sharding_strategy,
+            )
+        raw_optimizer = optim_cfg.get("optimizer", None)
+        if raw_optimizer is not None and str(raw_optimizer).lower() == "muon":
+            validate_muon_config(
+                strategy=cfg.fsdp_config.strategy,
+                use_fp32_master_params=bool(
+                    optim_cfg.get("use_fp32_master_params", False)
+                ),
+                cpu_offload=bool(cfg.fsdp_config.cpu_offload),
             )
 
     return cfg

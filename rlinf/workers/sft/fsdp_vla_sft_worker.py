@@ -146,12 +146,6 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             torch.distributed.barrier()
 
     def load_checkpoint(self, load_path: str) -> None:
-        if isinstance(self.data_loader, StatefulDataLoader):
-            data_path = os.path.join(load_path, "data.pt")
-            if not os.path.isfile(data_path):
-                raise FileNotFoundError(
-                    f"StatefulDataLoader resume requires data checkpoint '{data_path}'."
-                )
         super().load_checkpoint(load_path)
         self._load_data_checkpoint(load_path)
 
