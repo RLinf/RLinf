@@ -13,12 +13,17 @@
 # limitations under the License.
 
 import os
+import re
+import shutil
 import tempfile
-from typing import Any, Union
+from collections.abc import Iterable
+from typing import Any, Optional, Union
 
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
+
+_GLOBAL_STEP_DIR_RE = re.compile(r"^global_step_(\d+)$")
 
 
 def safe_is_divisible(a, b):
@@ -84,6 +89,71 @@ def local_mkdir_safe(path):
         os.makedirs(path, exist_ok=True)
 
     return path
+
+
+def cleanup_old_checkpoints(
+    checkpoints_dir: str,
+    max_ckpt_to_keep: Optional[int],
+    keep_steps: Optional[Iterable[int]] = None,
+) -> list[str]:
+    """Delete older ``global_step_<N>`` directories beyond ``max_ckpt_to_keep``.
+
+    Only directories strictly matching ``global_step_<digits>`` inside
+    ``checkpoints_dir`` are considered; other files or directories (such as
+    ``best_model``) are left untouched.
+
+    Args:
+        checkpoints_dir: Path to the ``checkpoints`` directory.
+        max_ckpt_to_keep: Maximum number of ``global_step_<N>`` checkpoints to
+            retain. ``None`` or ``<= 0`` disables cleanup.
+        keep_steps: Optional step numbers that must never be deleted (e.g. the
+            checkpoint step that was just saved).
+
+    Returns:
+        List of deleted checkpoint directory paths.
+    """
+    if max_ckpt_to_keep is None or max_ckpt_to_keep <= 0:
+        return []
+    if not os.path.isdir(checkpoints_dir):
+        return []
+
+    protected_steps = {int(step) for step in keep_steps} if keep_steps else set()
+    step_dirs: list[tuple[int, str]] = []
+    for entry in os.scandir(checkpoints_dir):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        match = _GLOBAL_STEP_DIR_RE.match(entry.name)
+        if match is not None:
+            step_dirs.append((int(match.group(1)), entry.path))
+
+    if len(step_dirs) <= max_ckpt_to_keep:
+        return []
+
+    # Keep the newest checkpoints by numeric step, always preserving protected_steps.
+    step_dirs.sort(key=lambda item: item[0])
+    protected = [item for item in step_dirs if item[0] in protected_steps]
+    unprotected = [item for item in step_dirs if item[0] not in protected_steps]
+
+    unprotected_keep_slots = max(max_ckpt_to_keep - len(protected), 0)
+    to_delete = (
+        unprotected[:-unprotected_keep_slots]
+        if unprotected_keep_slots > 0
+        else unprotected
+    )
+
+    deleted_paths: list[str] = []
+    for step_num, path in to_delete:
+        try:
+            shutil.rmtree(path)
+            deleted_paths.append(path)
+            logger.info(
+                f"Removed old checkpoint global_step_{step_num} at {path} "
+                f"(max_ckpt_to_keep={max_ckpt_to_keep})."
+            )
+        except OSError as exc:
+            logger.warning(f"Failed to remove old checkpoint {path}: {exc}")
+
+    return deleted_paths
 
 
 class EarlyStopController:
