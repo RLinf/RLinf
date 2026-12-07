@@ -148,6 +148,9 @@ RealWorld 评测
       * - ``realworld_dual_franka_pi05_RTC.yaml``
         - Dual Franka RTC（单机）
         - π₀.₅
+      * - ``realworld_dual_arx5_openpi_pi05_eval.yaml``
+        - Dual ARX X5（单机或双节点）
+        - π₀.₅
       * - ``realworld_dual_yam_openpi_pi05_eval.yaml``
         - Dual YAM（双节点）
         - π₀.₅
@@ -171,7 +174,7 @@ RealWorld 评测
       * - ``env.eval.teleop``
         - 评测时设为 ``none``，真机 ``total_num_envs`` 通常保持 ``1``。
 
-   自定义 ``FrankaEnv-v1`` 的采集与 SFT 见 :doc:`../../examples/embodied/franka_pi0_sft_deploy`；双节点 Dual Franka 回退配置与采集流程见 :doc:`../../examples/embodied/dual_franka` 与 :doc:`../../examples/embodied/dual_franka_pico_dagger`；DreamZero 真机依赖与权重见 :doc:`../../examples/embodied/sft_dreamzero`。
+   自定义 ``FrankaEnv-v1`` 的采集与 SFT 见 :doc:`../../examples/embodied/franka_pi0_sft_deploy`；双节点 Dual Franka 回退配置与采集流程见 :doc:`../../examples/embodied/dual_franka` 与 :doc:`../../examples/embodied/dual_franka_pico_dagger`；双臂 ARX X5 配置、SFT 与 PICO 评测见 :doc:`../../examples/embodied/arx5`；DreamZero 真机依赖与权重见 :doc:`../../examples/embodied/sft_dreamzero`。
 
 结果与常见问题
 --------------
