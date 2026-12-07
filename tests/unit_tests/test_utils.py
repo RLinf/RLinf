@@ -4239,6 +4239,38 @@ def test_config_importance_sampling_validation_reasoning_and_dynamic(monkeypatch
             cfg_mod.validate_searchr1_cfg(sr1_cfg)
 
 
+@pytest.mark.parametrize(
+    ("model_type", "dynamic_batch", "variable_seq_lengths", "rejected"),
+    [
+        ("qwen3_5", True, False, True),
+        ("qwen3_5", False, True, True),
+        ("qwen3_5", False, False, False),
+        ("qwen3_vl", True, True, False),
+    ],
+)
+def test_fsdp_packing_rejected_for_qwen3_5(
+    model_type, dynamic_batch, variable_seq_lengths, rejected
+):
+    from rlinf.config import validate_fsdp_packing_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_dynamic_batch_size": dynamic_batch},
+            "actor": {
+                "model": {
+                    "model_type": model_type,
+                    "variable_seq_lengths": variable_seq_lengths,
+                }
+            },
+        }
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="Gated DeltaNet"):
+            validate_fsdp_packing_cfg(cfg)
+    else:
+        validate_fsdp_packing_cfg(cfg)
+
+
 def test_safe_normalize_handles_single_valid_element():
     single_mask = torch.tensor([True, False, False])
     single_values = torch.tensor([5.0, 1.0, 2.0])
