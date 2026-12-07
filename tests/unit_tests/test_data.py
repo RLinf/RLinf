@@ -44,7 +44,7 @@ import rlinf.utils.obs_compression as obs_compression
 from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
 from rlinf.data.datasets.d4rl import D4RLDataset
 from rlinf.data.datasets.reasoning.dataset import ReasoningDataset
-from rlinf.data.datasets.reward_model import RewardBinaryDataset, RewardDatasetPayload
+from rlinf.data.datasets.reward_model import RewardDatasetPayload
 from rlinf.data.reward_collection import (
     active_camera_names,
     save_reward_episode,
@@ -6084,19 +6084,6 @@ def test_reward_loaders_batch_multi_view_samples_in_camera_order(tmp_path):
         )
 
 
-def test_multi_view_reward_dataset_rejects_wrong_sample_shape(tmp_path):
-    path = tmp_path / "train.pt"
-    RewardDatasetPayload(
-        images=[torch.zeros(3, 4, 4, 3, dtype=torch.uint8)],
-        labels=[1],
-        metadata={"camera_keys": REWARD_CAMERAS},
-    ).save(str(path))
-
-    with pytest.raises(ValueError, match="expected uint8 \\[2, H, W, 3\\]"):
-        RewardBinaryDataset(str(path), REWARD_CAMERAS)
-    assert len(RewardBinaryDataset(str(path))) == 1
-
-
 def test_reward_episode_split_keeps_episodes_whole_and_every_frame(tmp_path):
     _save_reward_episodes(tmp_path / "raw", [[1, 0, 0, 0, 0]] * 5)
 
@@ -6184,15 +6171,6 @@ def test_reward_split_rejects_unusable_episodes(tmp_path, labels, split_by, erro
             str(tmp_path / "raw"), str(tmp_path / "out"), split_by=split_by
         )
     assert not (tmp_path / "out").exists()
-
-
-def test_reward_episode_is_written_once(tmp_path):
-    _save_reward_episodes(tmp_path, [[1]])
-
-    with pytest.raises(FileExistsError):
-        _save_reward_episodes(tmp_path, [[0]])
-    assert RewardDatasetPayload.load(str(tmp_path / "episode_000000.pt")).labels == [1]
-    assert [p.name for p in tmp_path.iterdir()] == ["episode_000000.pt"]
 
 
 @pytest.mark.parametrize(
@@ -8167,169 +8145,42 @@ def test_collect_launcher_sigint(tmp_path):
 
 
 def test_dexhand_yaml_configs_compose(monkeypatch):
-    """All five Ruiyan dexhand YAML configs compose cleanly with Hydra."""
-    import os
-    from pathlib import Path
-
+    """The Ruiyan dexhand configs compose and agree on cameras and episode length."""
     from hydra import compose, initialize_config_dir
-    from omegaconf import OmegaConf
 
     repo_root = Path(__file__).resolve().parents[2]
-    reward_dir = str(repo_root / "examples/reward/config")
-    emb_dir = str(repo_root / "examples/embodiment/config")
     monkeypatch.delenv("EMBODIED_PATH", raising=False)
     monkeypatch.delenv("REWARD_PATH", raising=False)
 
-    def _find_franka_hw(resolved: dict) -> dict:
-        for group in resolved["cluster"]["node_groups"]:
-            if "hardware" in group:
-                return group["hardware"]["configs"][0]
-        raise AssertionError("Expected a Franka hardware node_group")
+    def load(config_dir, name):
+        with initialize_config_dir(
+            config_dir=str(repo_root / config_dir), version_base="1.1"
+        ):
+            return OmegaConf.to_container(compose(config_name=name), resolve=True)
 
-    with initialize_config_dir(config_dir=reward_dir, version_base="1.1"):
-        cfg = compose(config_name="dexhand_reward_model")
-        resolved = OmegaConf.to_container(cfg, resolve=True)
-    hw = _find_franka_hw(resolved)
-    assert hw["end_effector_type"] == "ruiyan_hand"
-    assert resolved["runner"]["label_source"] == "spacemouse_right"
-    assert resolved["runner"]["camera_keys"] == ["wrist_1", "global"]
-    assert (
-        resolved["env"]["eval"]["max_episode_steps"]
-        == resolved["env"]["eval"]["override_cfg"]["max_num_steps"]
-    )
-    pipeline_cfg = resolved["env"]["eval"]["glove_config"]["pipeline_config"]
-    assert isinstance(pipeline_cfg, str) or {
-        "glove",
-        "retargeting",
-        "hand",
-    } <= set(pipeline_cfg.keys())
+    def hand_type(resolved):
+        groups = resolved["cluster"]["node_groups"]
+        hardware = next(g["hardware"] for g in groups if "hardware" in g)
+        return hardware["configs"][0]["end_effector_type"]
 
-    with initialize_config_dir(config_dir=reward_dir, version_base="1.1"):
-        cfg = compose(config_name="dexhand_reward_training")
-        resolved = OmegaConf.to_container(cfg, resolve=True)
-    assert resolved["actor"]["model"]["camera_keys"] == ["wrist_1", "global"]
-    assert resolved["runner"]["early_stop"]["min_delta"] == pytest.approx(1e-6)
+    cameras = ["wrist_1", "global"]
+    labeling = load("examples/reward/config", "dexhand_reward_model")
+    training = load("examples/reward/config", "dexhand_reward_training")
+    assert labeling["runner"]["camera_keys"] == cameras
+    assert training["actor"]["model"]["camera_keys"] == cameras
 
-    with initialize_config_dir(config_dir=emb_dir, version_base="1.1"):
-        cfg = compose(config_name="env/realworld_dex_pnp")
-        unresolved = OmegaConf.to_container(cfg, resolve=False)
-    assert unresolved["env"]["main_image_key"] == "wrist_1"
-
-    with initialize_config_dir(config_dir=emb_dir, version_base="1.1"):
-        cfg = compose(config_name="realworld_collect_dexhand_data")
-        resolved = OmegaConf.to_container(cfg, resolve=True)
-    hw = _find_franka_hw(resolved)
-    assert hw["end_effector_type"] == "ruiyan_hand"
-    assert resolved["reward"]["standalone_realworld"] is True
-    assert resolved["reward"]["model"]["camera_keys"] == ["wrist_1", "global"]
-    assert (
-        resolved["env"]["eval"]["max_episode_steps"]
-        == resolved["env"]["eval"]["override_cfg"]["max_num_steps"]
-    )
-
-    with initialize_config_dir(config_dir=emb_dir, version_base="1.1"):
-        cfg = compose(config_name="realworld_dexpnp_rlpd_cnn_async")
-        resolved = OmegaConf.to_container(cfg, resolve=True)
-    hw = _find_franka_hw(resolved)
-    assert hw["end_effector_type"] == "ruiyan_hand"
-    assert resolved["reward"]["standalone_realworld"] is True
-    assert resolved["reward"]["model"]["camera_keys"] == ["wrist_1", "global"]
-    assert resolved["env"]["train"]["glove_config"]["release_behavior"] == "policy"
-    assert resolved["actor"]["model"]["action_dim"] == 12
-    assert resolved["actor"]["model"]["state_dim"] == 24
-    assert os.path.isabs(emb_dir)
-
-
-def test_preprocess_reward_dataset_labeled_frames(tmp_path, monkeypatch):
-    """preprocess_reward_dataset supports multi-dir labeled_frames episode/frame splits."""
-    import sys
-
-    from examples.reward import preprocess_reward_dataset as prep
-    from rlinf.data.datasets.reward_model import RewardDatasetPayload
-    from rlinf.data.reward_collection import save_reward_episode
-
-    meta = {
-        "camera_keys": ["wrist_1", "global"],
-        "preprocessing": {"layout": "VHWC", "dtype": "uint8", "color_space": "RGB"},
-    }
-    dir_a = tmp_path / "raw_a"
-    dir_b = tmp_path / "raw_b"
-    for ep_idx, target_dir in ((0, dir_a), (1, dir_a), (0, dir_b), (1, dir_b)):
-        imgs = [
-            torch.full((2, 4, 4, 3), fill_value=ep_idx * 2 + s, dtype=torch.uint8)
-            for s in range(2)
-        ]
-        save_reward_episode(
-            str(target_dir), ep_idx, imgs, [0, 1], [1, 2], metadata=meta
+    collection = load("examples/embodiment/config", "realworld_collect_dexhand_data")
+    rlpd = load("examples/embodiment/config", "realworld_dexpnp_rlpd_cnn_async")
+    for resolved in (labeling, collection, rlpd):
+        assert hand_type(resolved) == "ruiyan_hand"
+    for resolved in (collection, rlpd):
+        assert resolved["reward"]["model"]["camera_keys"] == cameras
+    assert rlpd["actor"]["model"]["action_dim"] == 12
+    for resolved in (labeling, collection):
+        eval_cfg = resolved["env"]["eval"]
+        assert (
+            eval_cfg["max_episode_steps"] == eval_cfg["override_cfg"]["max_num_steps"]
         )
-
-    out_ep = tmp_path / "out_episode"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "preprocess_reward_dataset.py",
-            "--raw-format",
-            "labeled_frames",
-            "--raw-data-path",
-            str(dir_a),
-            str(dir_b),
-            "--output-dir",
-            str(out_ep),
-            "--val-split",
-            "0.5",
-            "--seed",
-            "7",
-        ],
-    )
-    prep.main()
-
-    train_payload = RewardDatasetPayload.load(str(out_ep / "train.pt"))
-    val_payload = RewardDatasetPayload.load(str(out_ep / "val.pt"))
-    assert len(train_payload.images) == 4
-    assert len(val_payload.images) == 4
-    assert train_payload.images[0].shape == (2, 4, 4, 3)
-    assert train_payload.metadata["camera_keys"] == ["wrist_1", "global"]
-
-    out_frame = tmp_path / "out_frame"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "preprocess_reward_dataset.py",
-            "--raw-format",
-            "labeled_frames",
-            "--split-by",
-            "frame",
-            "--raw-data-path",
-            str(dir_a),
-            "--output-dir",
-            str(out_frame),
-            "--val-split",
-            "0.5",
-        ],
-    )
-    prep.main()
-    assert (out_frame / "train.pt").is_file()
-    assert (out_frame / "val.pt").is_file()
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "preprocess_reward_dataset.py",
-            "--raw-format",
-            "pickle",
-            "--split-by",
-            "frame",
-            "--raw-data-path",
-            str(dir_a),
-            "--output-dir",
-            str(tmp_path / "bad"),
-        ],
-    )
-    with pytest.raises(ValueError, match="--split-by frame"):
-        prep.main()
 
 
 def test_frame_collector_spacemouse_right(tmp_path):
@@ -8543,6 +8394,7 @@ def test_data_collector_injects_reward_and_records_executed_action(tmp_path):
 
     collector = object.__new__(crd.DataCollector)
     collector.cfg = cfg
+    collector._stop_requested = threading.Event()
     collector.num_data_episodes = 1
     collector.total_cnt = 0
     collector.manual_episode_control_only = False

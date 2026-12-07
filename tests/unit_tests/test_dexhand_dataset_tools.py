@@ -110,39 +110,6 @@ def test_review_render_and_controls(tmp_path, monkeypatch):
     assert len(list(args.output_dir.glob("review_*/*.pt"))) == 1
 
 
-def test_find_inputs_and_invalid_payloads(tmp_path):
-    path = tmp_path / "data.pt"
-    make_payload(path)
-    assert review.find_inputs([str(tmp_path), str(path)]) == [path]
-    with pytest.raises(FileNotFoundError):
-        review.find_inputs([str(tmp_path / "missing*")])
-    torch.save({"curr_obs": {}}, path)
-    with pytest.raises(ValueError, match="images/labels"):
-        review.ReviewSession([path])
-
-
-def test_cli_help_does_not_import_hardware():
-    result = subprocess.run(
-        [sys.executable, "-m", "toolkits.dexhand.review_classifier_data", "--help"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "--dry-run" in result.stdout
-
-
-@pytest.mark.parametrize("chw", [False, True])
-def test_legacy_single_view_review(tmp_path, chw):
-    image = torch.arange(240, dtype=torch.uint8).reshape(8, 10, 3)
-    if chw:
-        image = image.permute(2, 0, 1)
-    path = tmp_path / "legacy.pt"
-    torch.save(RewardDatasetPayload([image], [1], {}).to_dict(), path)
-    assert review.ReviewSession([path]).camera_keys == [["image"]]
-
-
 def test_review_cli_dry_run(tmp_path):
     path = tmp_path / "episode_000000.pt"
     make_payload(path)

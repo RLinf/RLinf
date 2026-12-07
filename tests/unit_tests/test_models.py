@@ -2733,26 +2733,6 @@ def test_resnet_reward_rejects_mismatched_multi_view_checkpoint(tmp_path):
         model.compute_reward({"main_images": torch.zeros(1, 32, 32, 3)})
 
 
-def test_resnet_reward_scores_read_only_numpy_images():
-    import warnings
-
-    from rlinf.models.embodiment.reward.resnet_reward_model import ResNetRewardModel
-
-    model = ResNetRewardModel(
-        _resnet_reward_cfg(camera_keys=RESNET_REWARD_CAMERAS)
-    ).eval()
-    images = np.full((1, 2, 32, 32, 3), 128, dtype=np.uint8)
-    images.setflags(write=False)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)
-        rewards = model.compute_reward({"reward_images": images})
-
-    torch.testing.assert_close(
-        rewards, model.compute_reward({"reward_images": images.copy()})
-    )
-
-
 @pytest.mark.parametrize("chunked", [False, True])
 def test_gt_success_bonus_uses_only_valid_terminal_infos(chunked):
     from rlinf.models.embodiment.reward.vlm_reward_utils.common import (

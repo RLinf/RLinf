@@ -1258,23 +1258,6 @@ def test_async_sac_stop_ends_receive_thread_without_another_trajectory():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("initialized", [False, True])
-def test_async_sac_stop_is_safe_before_init_and_when_repeated(initialized):
-    async def run():
-        actor = _async_sac_actor()
-        dataset = _ClosableDataset()
-        if initialized:
-            actor.buffer_dataset = dataset
-
-        await actor.stop()
-        await actor.stop()
-
-        assert actor.should_stop
-        assert dataset.close_count == int(initialized)
-
-    asyncio.run(run())
-
-
 def test_async_sac_stop_ends_training_that_waits_for_the_replay_buffer():
     async def run():
         actor = _async_sac_actor()

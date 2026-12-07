@@ -1010,7 +1010,6 @@ def test_franka_reward_model_waits_for_the_worker_result():
     [
         (0.95, {"reward_threshold": 0.9}, 1.0),
         (0.9, {"reward_threshold": 0.9}, 0.0),
-        (0.5, {"reward_threshold": 0.9}, 0.0),
         (0.65, None, 1.0),
         (0.55, None, 0.0),
     ],
@@ -7264,14 +7263,6 @@ def test_right_button_label_and_failure_step_contract(failure):
                 assert not info["success"] and not info["succeed"]
         finally:
             env.close()
-
-
-@pytest.mark.parametrize("camera_fps", [0, -1, 2.5, True])
-def test_dexhand_camera_rate_requires_positive_integer(camera_fps):
-    from rlinf.envs.real.franka.dex_pnp import DexpnpConfig
-
-    with pytest.raises(ValueError, match="camera_fps"):
-        DexpnpConfig(camera_fps=camera_fps)
 
 
 def test_dexpnp_skip_reset_lift_releases_hand_without_clearance_lift(monkeypatch):

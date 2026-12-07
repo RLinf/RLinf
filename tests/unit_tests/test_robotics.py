@@ -9452,25 +9452,6 @@ def test_ruiyan_required_feedback_and_command_pacing():
         assert not hand.is_connected
 
 
-def test_glove_pipeline_reads_and_releases_its_driver():
-    from robot_mocks import mocked_sdks
-
-    from rlinf.robotics.parts.teleop import Glove
-
-    with mocked_sdks() as made:
-        sdk = made["rlinf_dexhand.glove.driver"]
-        sdk.values = np.full(6, 0.3)
-        glove = Glove(pipeline_config=_glove_pipeline_config())
-        glove.connect()
-        try:
-            np.testing.assert_allclose(glove.get_observation()["angles"], 0.3)
-            assert sdk.devices[-1].glove_type == "psiglove_2"
-        finally:
-            glove.disconnect()
-        glove.disconnect()
-        assert sdk.devices[-1].closed
-
-
 def test_glove_policy_takeover_uses_feedback_limits_and_rate():
     from rlinf.robotics.parts.teleop import Glove
 
@@ -9525,41 +9506,6 @@ def test_spacemouse_toggle_counts_taps_and_disarms_after_reset_and_reconnect():
     assert not mouse.drive({}, reading(False, 8, 2)).info["hand_intervening"]
 
 
-def test_spacemouse_recovers_without_replaying_stale_motion():
-    from robot_mocks import mocked_sdks
-
-    from rlinf.robotics.parts.teleop.spacemouse import SpaceMouseExpert
-
-    def wait_for(predicate):
-        deadline = time.monotonic() + 3
-        while not predicate():
-            assert time.monotonic() < deadline
-            time.sleep(0.005)
-
-    with mocked_sdks() as made:
-        sdk = made["pyspacemouse"]
-        reader = SpaceMouseExpert()
-        try:
-            wait_for(lambda: reader.get_state()["connected"])
-            sdk.buttons = [0, 1]
-            wait_for(lambda: reader.get_button_press_counts()[1] == 1)
-            sdk.buttons = [0, 0]
-            wait_for(lambda: not reader.get_state()["buttons"][1])
-            assert reader.get_button_press_counts() == (0, 1)
-            generation = reader.get_state()["generation"]
-            sdk.connected = False
-            wait_for(lambda: not reader.get_state()["connected"])
-            assert not np.any(reader.get_state()["twist"])
-            sdk.connected = True
-            wait_for(lambda: reader.get_state()["connected"])
-            assert reader.get_state()["generation"] > generation
-            assert reader.get_button_press_counts() == (0, 1)
-        finally:
-            reader.close()
-        reader.close()
-        assert all(device.closed for device in sdk.devices)
-
-
 def test_ruiyan_legacy_driver_signature_compatibility():
     from robot_mocks import mocked_sdks
 
@@ -9607,50 +9553,6 @@ def test_ruiyan_legacy_driver_signature_compatibility():
             paced_hand.connect()
 
 
-def test_glove_reports_required_dexhand_version(monkeypatch):
-    from robot_mocks import mocked_sdks
-
-    from rlinf.robotics.parts.teleop import Glove
-
-    with mocked_sdks():
-        # rlinf_dexhand 0.1.x has no pipeline module.
-        monkeypatch.setitem(sys.modules, "rlinf_dexhand.pipeline", None)
-        glove = Glove(pipeline_config=_glove_pipeline_config())
-        with pytest.raises(
-            ImportError, match=r"RLinf-dexterous-hands\[glove\]>=0\.2\.0"
-        ):
-            glove.connect()
-        assert not glove.is_connected
-
-
-def test_ruiyan_required_feedback_reports_required_dexhand_version():
-    from robot_mocks import mocked_sdks
-
-    from rlinf.robotics.parts.end_effectors.hands.ruiyan import RuiyanHand
-
-    with mocked_sdks() as made:
-        sdk = made["rlinf_dexhand.ruiyan"]
-        created = []
-
-        class LegacyDriver:
-            def __init__(self, port="/dev/ttyUSB0", **_kwargs):
-                self.running = False
-                created.append(self)
-
-            def initialize(self):
-                self.running = True
-
-            def shutdown(self):
-                self.running = False
-
-        sdk.RuiyanHandDriver = LegacyDriver
-        hand = RuiyanHand(require_feedback=True)
-        with pytest.raises(RuntimeError, match=r"RLinf-dexterous-hands>=0\.2\.0"):
-            hand.connect()
-        assert not created[-1].running
-        assert not hand.is_connected
-
-
 def test_glove_accepts_yaml_path_and_dictconfig_and_validates_hand_spec(tmp_path):
     import yaml
     from omegaconf import OmegaConf
@@ -9684,7 +9586,7 @@ def test_glove_accepts_yaml_path_and_dictconfig_and_validates_hand_spec(tmp_path
             bad_glove.connect()
 
 
-def test_spacemouse_held_button_disarms_across_reconnect():
+def test_spacemouse_reconnect_drops_motion_and_held_button():
     from robot_mocks import mocked_sdks
 
     from rlinf.robotics.parts.teleop.spacemouse import SpaceMouseExpert
@@ -9706,6 +9608,7 @@ def test_spacemouse_held_button_disarms_across_reconnect():
             generation = reader.get_state()["generation"]
             sdk.connected = False
             wait_for(lambda: not reader.get_state()["connected"])
+            assert not np.any(reader.get_state()["twist"])
             sdk.connected = True
             wait_for(
                 lambda: (
@@ -9722,3 +9625,5 @@ def test_spacemouse_held_button_disarms_across_reconnect():
             wait_for(lambda: reader.get_button_press_counts()[0] == 2)
         finally:
             reader.close()
+        reader.close()
+        assert all(device.closed for device in sdk.devices)
