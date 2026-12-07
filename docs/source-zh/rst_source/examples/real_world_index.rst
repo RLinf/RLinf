@@ -55,7 +55,7 @@
      - ✓
      - ✓
      - ✓
-     - —
+     - ✓
      - —
      - :doc:`ARX X5 指南 <embodied/arx5>`
    * - Dexmal DOS-W1
@@ -144,7 +144,7 @@
       :link: embodied/arx5
       :link-type: doc
 
-      用 PICO 双手柄和三路 RGB 相机采集 LeRobot 格式双臂示教数据。
+      用 PICO 双手柄采集双臂示教数据，微调 OpenPI π₀.₅ 并在双臂上完成真机评估。
 
    .. grid-item-card:: Franka（双臂）
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dual-franka.jpg
