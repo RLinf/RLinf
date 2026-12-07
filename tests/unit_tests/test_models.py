@@ -3236,6 +3236,41 @@ def test_apxinf_close_delegates_to_model():
     assert model.closed
 
 
+@pytest.mark.parametrize(
+    "width,expected",
+    [
+        (62, None),
+        (61, [*range(3), *range(53, 57), *range(3, 10), *range(28, 35), 49, 99]),
+        (
+            256,
+            [
+                *range(253, 256),
+                *range(236, 240),
+                *range(158, 165),
+                *range(197, 204),
+                387,
+                465,
+            ],
+        ),
+    ],
+)
+def test_behavior_openpi_state_features(width, expected):
+    import numpy as np
+
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi.policies.behavior_policy import (
+        extract_state_from_proprio,
+    )
+
+    if expected is None:
+        with pytest.raises(ValueError, match="Expected 61 or 256"):
+            extract_state_from_proprio(np.arange(width))
+    else:
+        np.testing.assert_array_equal(
+            extract_state_from_proprio(np.arange(width)), expected
+        )
+
+
 def test_so101_openpi_transforms_pad_six_joint_contract():
     np = pytest.importorskip("numpy")
     pytest.importorskip("openpi")
