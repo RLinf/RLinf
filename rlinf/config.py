@@ -3385,6 +3385,112 @@ def adv_requires_group_baseline(
     return False
 
 
+def _validate_ascend_fusion_cfg(cfg: DictConfig) -> None:
+    """Validate FSDP2, task, packing, precision, and NPU placement for ascend_fusion."""
+    component_placement = None
+    cluster = None
+    for component in ("actor", "critic", "inference"):
+        component_cfg = cfg.get(component)
+        if component_cfg is None or (
+            component == "critic" and not component_cfg.use_critic_model
+        ):
+            continue
+        model_cfg = component_cfg.get("model")
+        if model_cfg is None or model_cfg.get("attn_implementation") != "ascend_fusion":
+            continue
+        if cfg.runner.task_type not in ("reasoning", "coding_online_rl"):
+            raise ValueError(
+                f"{component}.model.attn_implementation=ascend_fusion is supported "
+                "only for reasoning and coding_online_rl tasks, "
+                f"got runner.task_type={cfg.runner.task_type!r}."
+            )
+        training_backend = (
+            component_cfg.get("training_backend", cfg.actor.training_backend)
+            if component == "inference"
+            else component_cfg.training_backend
+        )
+        fsdp_cfg = component_cfg.get("fsdp_config")
+        if training_backend != "fsdp" or (
+            fsdp_cfg is None or fsdp_cfg.get("strategy") != "fsdp2"
+        ):
+            raise ValueError(
+                f"{component}.model.attn_implementation=ascend_fusion requires "
+                f"{component} to use FSDP2 (training_backend=fsdp and "
+                f"{component}.fsdp_config.strategy=fsdp2)."
+            )
+        param_dtype = torch_dtype_from_precision(
+            OmegaConf.select(
+                component_cfg, "fsdp_config.mixed_precision.param_dtype", default=None
+            )
+        )
+        amp_enabled = bool(
+            OmegaConf.select(
+                component_cfg, "fsdp_config.amp_autocast.enabled", default=False
+            )
+        )
+        amp_dtype = (
+            torch_dtype_from_precision(
+                OmegaConf.select(
+                    component_cfg, "fsdp_config.amp_autocast.precision", default=None
+                )
+            )
+            if amp_enabled
+            else None
+        )
+        model_dtype = torch_dtype_from_precision(model_cfg.get("precision", None))
+        compute_dtype = (
+            param_dtype
+            if param_dtype is not None
+            else (amp_dtype if amp_enabled else model_dtype)
+        )
+        if compute_dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(
+                f"{component}.model.attn_implementation=ascend_fusion requires "
+                "FP16 or BF16 compute precision; set "
+                f"{component}.fsdp_config.mixed_precision.param_dtype to fp16 or bf16, "
+                f"got {compute_dtype}."
+            )
+        uses_ma_actor = component == "actor" and bool(
+            cfg.get("agentloop")
+            and cfg.agentloop.get("is_dynamic_rollout_batch", False)
+        )
+        if uses_ma_actor and not cfg.runner.get("enable_dynamic_batch_size", False):
+            raise ValueError(
+                "ascend_fusion with agentloop.is_dynamic_rollout_batch=True "
+                "requires runner.enable_dynamic_batch_size=True."
+            )
+        if not uses_ma_actor:
+            # FSDPInference inherits FSDPActor, which reads actor.model.variable_seq_lengths.
+            var_seq_owner = "actor" if component == "inference" else component
+            var_seq_cfg = (
+                cfg.actor.get("model") if component == "inference" else model_cfg
+            )
+            if not (
+                (
+                    var_seq_cfg is not None
+                    and var_seq_cfg.get("variable_seq_lengths", False)
+                )
+                or cfg.runner.get("enable_dynamic_batch_size", False)
+            ):
+                raise ValueError(
+                    "ascend_fusion requires packed inputs: enable "
+                    f"{var_seq_owner}.model.variable_seq_lengths or "
+                    "runner.enable_dynamic_batch_size."
+                )
+        if component_placement is None:
+            cluster = Cluster()
+            component_placement = HybridComponentPlacement(cfg, cluster)
+        if component != "inference" or component in component_placement.components:
+            placement = component_placement.get_strategy(component)
+            if any(
+                worker.accelerator_type != AcceleratorType.NPU
+                for worker in placement.get_placement(cluster)
+            ):
+                raise ValueError(
+                    f"ascend_fusion requires every {component} worker to run on an NPU."
+                )
+
+
 def _validate_lm_head_chunk_size(cfg: DictConfig) -> None:
     chunk_size = OmegaConf.select(cfg, "actor.model.lm_head_chunk_size", default=0)
     if chunk_size is None:
@@ -3638,47 +3744,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
             cfg.critic = validate_fsdp_cfg(cfg.critic)
 
-    for component in ("actor", "critic"):
-        component_cfg = cfg.get(component)
-        if component_cfg is None or (
-            component == "critic" and not component_cfg.use_critic_model
-        ):
-            continue
-        if component_cfg.model.get("attn_implementation") != "ascend_fusion":
-            continue
-        if (
-            component_cfg.training_backend != "fsdp"
-            or component_cfg.fsdp_config.strategy != "fsdp2"
-        ):
-            raise ValueError(
-                f"{component}.model.attn_implementation=ascend_fusion requires "
-                f"{component}.training_backend=fsdp and {component}.fsdp_config.strategy=fsdp2."
-            )
-        uses_ma_actor = component == "actor" and bool(
-            cfg.get("agentloop")
-            and cfg.agentloop.get("is_dynamic_rollout_batch", False)
-        )
-        if uses_ma_actor and not cfg.runner.get("enable_dynamic_batch_size", False):
-            raise ValueError(
-                "ascend_fusion with agentloop.is_dynamic_rollout_batch=True "
-                "requires runner.enable_dynamic_batch_size=True."
-            )
-        if not uses_ma_actor and not (
-            component_cfg.model.get("variable_seq_lengths", False)
-            or cfg.runner.get("enable_dynamic_batch_size", False)
-        ):
-            raise ValueError(
-                "ascend_fusion requires packed inputs: enable "
-                f"{component}.model.variable_seq_lengths or runner.enable_dynamic_batch_size."
-            )
-        placement = HybridComponentPlacement(cfg, Cluster()).get_strategy(component)
-        if any(
-            worker.accelerator_type != AcceleratorType.NPU
-            for worker in placement.get_placement(Cluster())
-        ):
-            raise ValueError(
-                f"ascend_fusion requires every {component} worker to run on an NPU."
-            )
+    _validate_ascend_fusion_cfg(cfg)
 
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)

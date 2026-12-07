@@ -123,13 +123,15 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. code-block:: bash
 
-         uv pip install --no-config -r requirements/agentic/agentlightning_npu.txt
+         UV_TORCH_BACKEND=cpu uv pip install --no-config \
+           --override requirements/agentic/sglang_0.5.12.post1_npu_overrides.txt \
+           -r requirements/agentic/agentlightning_npu.txt
 
-      Run training on one Ascend node; training uses all visible NPUs. The shared runtime has been checked on 8×910B3 (64 GB each) with Search-R1. This Calc-X configuration has not been retested on the current revision, and its minimum memory requirement and convergence remain unverified.
+      Training runs on one Ascend node using all visible NPUs. The shared Ascend agentic runtime is verified on 8×910B3 (64 GB each) with Search-R1; minimum NPU memory and convergence for ``calc_x`` remain unverified.
 
       **2. Download**
 
-      Download the model and extract the Calc-X parquet files from `Google Drive <https://drive.google.com/file/d/1FQMyKLLd6hP9dw9rfZn1EZOWNvKaDsqw/view>`_ into ``./calc_x/``:
+      Download the base model, then download and extract the ``calc_x`` dataset (``train.parquet`` and ``test.parquet``) from `Google Drive <https://drive.google.com/file/d/1FQMyKLLd6hP9dw9rfZn1EZOWNvKaDsqw/view>`_ into ``./calc_x/``:
 
       .. code-block:: bash
 
@@ -137,25 +139,20 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       **3. Launch**
 
-      Configure HCCL for multiple processes per NPU before starting this launcher:
+      Export the HCCL settings for multi-process NPU sharing and launch from the repository root (results save to ``./results``):
 
       .. code-block:: bash
 
          export HCCL_INTRA_ROCE_ENABLE=1
          export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
          export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
-
-      Run from the repository root and save results under ``./results``:
-
-      .. code-block:: bash
-
          bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
-           'data.train_data_paths=["./calc_x/train.parquet"]' \
-           'data.val_data_paths=["./calc_x/test.parquet"]' \
+           data.train_data_paths='["./calc_x/train.parquet"]' \
+           data.val_data_paths='["./calc_x/test.parquet"]' \
            runner.output_dir=./results
 
-      Check that rollout is followed by actor updates and finite reward and gradient-norm metrics. A successful startup alone does not verify training.
+      Confirm that rollout is followed by actor updates with finite reward and gradient-norm metrics.
 
 Visualization and Results
 -------------------------

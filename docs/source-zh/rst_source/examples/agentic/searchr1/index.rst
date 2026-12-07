@@ -242,7 +242,7 @@ Search-R1 强化学习训练
    .. tab-item:: 华为昇腾 CANN（实验性）
       :sync: ascend
 
-      **1. 安装依赖**
+      **1. 安装环境**
 
       .. include:: ../_ascend_agentic.rst
 
@@ -257,26 +257,22 @@ Search-R1 强化学习训练
          hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
          hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
 
-      按 :ref:`本地检索服务说明 <searchr1-retriever>`，在配有 NVIDIA GPU 或昇腾 NPU 的独立机器上部署 Qdrant 检索服务，或使用训练 worker 可以访问的现有服务。启动训练前设置服务地址：
+      按 :ref:`本地检索服务说明 <searchr1-retriever>`，在配有 NVIDIA GPU 或昇腾 NPU 的独立主机上部署 Qdrant 检索服务，或使用训练 worker 可以访问的现有服务。
 
-      .. code-block:: bash
+      **3. 启动训练**
 
-         export RETRIEVER_ADDR=your_retriever_host:8000
-
-      **3. 运行训练**
-
-      在仓库根目录运行以下命令，完成 3 步快速验证：
+      在仓库根目录运行 ``examples/agent/searchr1/config/train_qwen2.5_ascend.yaml``\ ，将 ``<server_ip>:8000`` 替换为检索服务地址：
 
       .. code-block:: bash
 
          bash examples/agent/searchr1/run_train_ascend.sh train_qwen2.5_ascend \
            rollout.model.model_path=./Qwen2.5-3B-Instruct \
            'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-           tools.search.server_addr="$RETRIEVER_ADDR" \
-           data.rollout_batch_size=32 runner.max_steps=3 \
-           runner.val_check_interval=-1 runner.save_interval=-1
+           tools.search.server_addr=<server_ip>:8000
 
-      运行应完成 3 个 rollout/训练步和 6 次 actor 更新，且 reward 与梯度范数均为有限值。延长训练前，请先检查当前 batch size 的显存占用。
+      .. note::
+
+         在 8 张昇腾 910B3 上正式训练前，可在命令末尾追加 ``data.rollout_batch_size=32 runner.max_steps=3 runner.val_check_interval=-1 runner.save_interval=-1`` 做 3 步快速验证。验证通过时会完成 3 个 rollout/训练步和 6 次 actor 更新，且 reward 与梯度范数均为有限值；延长训练前请先检查当前 batch size 的显存占用。
 
 可视化与结果
 ------------

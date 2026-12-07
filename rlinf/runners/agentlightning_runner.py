@@ -202,14 +202,7 @@ class AgentLightningRLinfRunner(ReasoningRunner):
 
                     if self.component_placement.is_collocated:
                         agent_metrics = rollout_handle.wait()[0]
-                        offload_handles = []
-                        if self.use_pre_process_policy or (
-                            self.component_placement.is_collocated
-                            or self.component_placement.is_auto
-                        ):
-                            offload_handles.append(self.rollout.offload_engine())
-                        for handle in offload_handles:
-                            handle.wait()
+                        self.rollout.offload_engine().wait()
 
                     if self.recompute_logprobs:
                         infer_handle: Handle = self.inference.run_inference(

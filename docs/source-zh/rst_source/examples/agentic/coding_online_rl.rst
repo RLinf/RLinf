@@ -27,7 +27,7 @@ Coding Online RL
    .. grid-item-card:: 硬件
       :text-align: center
 
-      8 卡（在线）· 1–8 卡（离线） · :ref:`昇腾 <coding-online-rl-hardware>`
+      8 卡（在线）· 1–8 卡（离线）· :ref:`昇腾（离线） <coding-online-rl-hardware>`
 
 | **你将完成：** 安装依赖与 Continue 插件 → 下载 ``Qwen2.5-Coder-1.5B`` → 启动在线 PPO 或离线 GRPO → 用测试客户端验证链路。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · VS Code 与 Continue VSIX（在线）或 LLM-as-judge API key（离线）。
@@ -135,17 +135,17 @@ Coding Online RL
    .. tab-item:: 华为昇腾 CANN（实验性）
       :sync: ascend
 
-      **1. 安装依赖**
+      **1. 安装环境**
 
       .. include:: _ascend_agentic.rst
 
-      在已激活的环境中安装数据下载工具：
+      在已激活的环境中安装 ``httpx``\ （用于请求 LLM judge）和 ``modelscope``\ （用于下载数据集）：
 
       .. code-block:: bash
 
          uv pip install httpx modelscope
 
-      本示例使用 LLM judge 运行离线 GRPO，训练使用单机所有可见 NPU。共用运行环境已在 8 张 910B3（每张 64 GB）上通过 Search-R1 验证。当前版本尚未重测 Coding RL，最低显存要求和收敛效果也未验证。
+      本流程在单台昇腾主机上使用所有可见 NPU，配合 LLM judge 运行离线 GRPO（Continue 在线 PPO 流程尚未在昇腾上验证）。共用昇腾 agentic 环境已在 8 张昇腾 910B3（每张 64 GB）上通过 Search-R1 验证；Coding RL 的最低显存要求和收敛效果尚未验证。
 
       **2. 下载模型与数据**
 
@@ -156,27 +156,24 @@ Coding Online RL
          hf download Qwen/Qwen2.5-Coder-1.5B --local-dir ./Qwen2.5-Coder-1.5B
          modelscope download --dataset "paxionfruit/code-fim-v2-python-filtered" --local_dir ./code-fim-v2-python-filtered
 
-      **3. 运行训练**
+      **3. 启动训练**
 
-      启动前设置 HCCL，支持多个进程共用一张 NPU：
+      配置多进程共享单张 NPU 所需的 HCCL 环境变量与 LLM-as-judge API 凭证，并在仓库根目录启动训练：
 
       .. code-block:: bash
 
          export HCCL_INTRA_ROCE_ENABLE=1
          export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
          export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
-
-      按“离线验证（GRPO + LLM Judge）”标签页中的说明设置 judge API 地址和密钥，再从仓库根目录启动。如果更换 judge 模型，请确认提示词格式兼容。
-
-      .. code-block:: bash
-
+         export LLMASJUDGE_API_URL=your_api_url
+         export LLMASJUDGE_API_KEY=your_api_key
+         export LLMASJUDGE_MODEL=your_model  # 可选；确保 prompt 适配所选模型
          bash examples/agent/coding_online_rl/run_main_coding_rl_llm_judge.sh qwen2.5-1.5b-grpo-llm_judge-fsdp_ascend \
            rollout.model.model_path=./Qwen2.5-Coder-1.5B \
-           'data.train_data_paths=["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \
-           'data.val_data_paths=["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_test_1k.jsonl"]' \
-           runner.output_dir=./results
+           data.train_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \
+           data.val_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_test_1k.jsonl"]'
 
-      检查 judge 请求是否成功，以及 actor 更新后的 reward 和梯度范数是否为有限值。Continue 在线 PPO 流程尚未在 Ascend 上验证。
+      确认 judge 请求成功，且 actor 更新输出的 reward 与梯度范数均为有限值。
 
 .. dropdown:: 验证客户端与故障排查
 

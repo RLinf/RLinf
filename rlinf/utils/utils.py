@@ -38,9 +38,10 @@ def get_current_device() -> torch.device:
     """Return the worker's assigned accelerator device, or CPU without one."""
     if Worker.torch_device_type in (None, "cpu"):
         return torch.device("cpu")
-    return torch.device(
-        Worker.torch_device_type, Worker.torch_platform.current_device()
-    )
+    current = Worker.torch_platform.current_device()
+    if isinstance(current, (str, torch.device)):
+        return torch.device(current)
+    return torch.device(Worker.torch_device_type, current)
 
 
 def clear_memory(sync=True):

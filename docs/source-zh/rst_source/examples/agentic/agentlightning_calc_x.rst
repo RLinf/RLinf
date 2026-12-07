@@ -115,7 +115,7 @@ AgentLightning 强化学习
    .. tab-item:: 华为昇腾 CANN（实验性）
       :sync: ascend
 
-      **1. 安装依赖**
+      **1. 安装环境**
 
       .. include:: _ascend_agentic.rst
 
@@ -123,39 +123,36 @@ AgentLightning 强化学习
 
       .. code-block:: bash
 
-         uv pip install --no-config -r requirements/agentic/agentlightning_npu.txt
+         UV_TORCH_BACKEND=cpu uv pip install --no-config \
+           --override requirements/agentic/sglang_0.5.12.post1_npu_overrides.txt \
+           -r requirements/agentic/agentlightning_npu.txt
 
-      在一台昇腾机器上训练，训练会使用所有可见 NPU。共用运行环境已在 8 张 910B3（每张 64 GB）上通过 Search-R1 验证。当前版本尚未重测 Calc-X，最低显存要求和收敛效果也未验证。
+      在单台昇腾主机上使用所有可见 NPU 训练。共用昇腾 agentic 环境已在 8 张昇腾 910B3（每张 64 GB）上通过 Search-R1 验证；``calc_x`` 的最低显存要求和收敛效果尚未验证。
 
       **2. 下载模型与数据**
 
-      下载模型，并从 `Google Drive <https://drive.google.com/file/d/1FQMyKLLd6hP9dw9rfZn1EZOWNvKaDsqw/view>`_ 下载 Calc-X 数据，将 parquet 文件解压至 ``./calc_x/``：
+      下载基础模型，并从 `Google Drive <https://drive.google.com/file/d/1FQMyKLLd6hP9dw9rfZn1EZOWNvKaDsqw/view>`_ 下载解压 ``calc_x`` 数据集（含 ``train.parquet`` 与 ``test.parquet``）至 ``./calc_x/``：
 
       .. code-block:: bash
 
          hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ./Qwen2.5-1.5B-Instruct
 
-      **3. 运行训练**
+      **3. 启动训练**
 
-      启动前设置 HCCL，支持多个进程共用一张 NPU：
+      配置多进程共享单张 NPU 所需的 HCCL 环境变量，并在仓库根目录启动训练（结果保存在 ``./results``）：
 
       .. code-block:: bash
 
          export HCCL_INTRA_ROCE_ENABLE=1
          export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
          export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
-
-      从仓库根目录启动，结果保存到 ``./results``：
-
-      .. code-block:: bash
-
          bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
-           'data.train_data_paths=["./calc_x/train.parquet"]' \
-           'data.val_data_paths=["./calc_x/test.parquet"]' \
+           data.train_data_paths='["./calc_x/train.parquet"]' \
+           data.val_data_paths='["./calc_x/test.parquet"]' \
            runner.output_dir=./results
 
-      检查 rollout 之后是否完成 actor 更新，以及 reward 和梯度范数是否为有限值。仅启动成功还不能确认训练正常。
+      确认 rollout 后正常完成 actor 更新，且 reward 与梯度范数均为有限值。
 
 可视化与结果
 ------------

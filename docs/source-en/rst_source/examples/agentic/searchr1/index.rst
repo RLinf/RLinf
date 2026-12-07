@@ -257,26 +257,22 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
          hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
          hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
 
-      Follow :ref:`the local retriever setup <searchr1-retriever>` to deploy Qdrant retrieval on a separate host with NVIDIA GPUs or Ascend NPUs, or use an existing endpoint reachable from the training workers. Set its address before launching:
-
-      .. code-block:: bash
-
-         export RETRIEVER_ADDR=your_retriever_host:8000
+      Follow :ref:`the local retriever setup <searchr1-retriever>` to deploy Qdrant retrieval on a separate host with NVIDIA GPUs or Ascend NPUs, or use an existing endpoint reachable from the training workers.
 
       **3. Launch**
 
-      Run this three-step check from the repository root:
+      Launch ``examples/agent/searchr1/config/train_qwen2.5_ascend.yaml`` from the repository root, replacing ``<server_ip>:8000`` with your retriever address:
 
       .. code-block:: bash
 
          bash examples/agent/searchr1/run_train_ascend.sh train_qwen2.5_ascend \
            rollout.model.model_path=./Qwen2.5-3B-Instruct \
            'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-           tools.search.server_addr="$RETRIEVER_ADDR" \
-           data.rollout_batch_size=32 runner.max_steps=3 \
-           runner.val_check_interval=-1 runner.save_interval=-1
+           tools.search.server_addr=<server_ip>:8000
 
-      A successful check completes three rollout/training steps and six actor updates, with finite reward and gradient-norm metrics. Remove the three-step limit only after checking memory use for your batch size.
+      .. note::
+
+         To run the verified three-step check on 8×910B3 before full training, append ``data.rollout_batch_size=32 runner.max_steps=3 runner.val_check_interval=-1 runner.save_interval=-1``. A passing check completes three rollout/training steps and six actor updates with finite reward and gradient-norm metrics; check memory use for your batch size before removing the step limit.
 
 Visualization and Results
 -------------------------

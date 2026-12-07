@@ -124,23 +124,48 @@ def ascend_fusion_attention_forward(
         raise ValueError("ascend_fusion does not support attention dropout.")
     if kwargs.get("sliding_window") is not None:
         raise ValueError("ascend_fusion does not support sliding-window attention.")
-    if query.dtype not in (torch.float16, torch.bfloat16):
+    if kwargs.get("is_causal") is False:
+        raise ValueError("ascend_fusion only supports causal attention.")
+    if kwargs.get("softcap") is not None:
+        raise ValueError("ascend_fusion does not support attention logit softcapping.")
+    if (
+        query.dtype not in (torch.float16, torch.bfloat16)
+        or key.dtype != query.dtype
+        or value.dtype != query.dtype
+    ):
         raise ValueError(
-            "ascend_fusion requires FP16 or BF16 query/key/value; "
+            "ascend_fusion requires matching FP16 or BF16 query/key/value "
+            f"(got query={query.dtype}, key={key.dtype}, value={value.dtype}); "
             "set fsdp_config.mixed_precision.param_dtype to fp16 or bf16 "
-            "on the actor or critic using this attention implementation."
+            "on the component using this attention implementation."
         )
 
     position_ids = kwargs.get("position_ids")
     if position_ids is None:
         raise ValueError("ascend_fusion requires position_ids for packed inputs.")
 
-    actual_seq_lengths = _get_actual_seq_lengths(position_ids)
-    causal_mask = _get_causal_mask(query)
-
     batch_size, num_heads, sequence_length, head_dim = query.shape
-    if batch_size != 1:
-        raise ValueError("ascend_fusion only supports packed batch size 1.")
+    if (
+        batch_size != 1
+        or key.shape[0] != 1
+        or value.shape[0] != 1
+        or key.shape[2] != sequence_length
+        or value.shape[2] != sequence_length
+    ):
+        raise ValueError(
+            "ascend_fusion requires packed batch size 1 with matching "
+            f"query/key/value sequence lengths (got query={tuple(query.shape)}, "
+            f"key={tuple(key.shape)}, value={tuple(value.shape)})."
+        )
+
+    actual_seq_lengths = _get_actual_seq_lengths(position_ids)
+    if position_ids.shape[1] != sequence_length:
+        raise ValueError(
+            "ascend_fusion requires position_ids length to match query sequence "
+            f"length (got position_ids={position_ids.shape[1]}, "
+            f"query={sequence_length})."
+        )
+    causal_mask = _get_causal_mask(query)
 
     query_tnd = query.transpose(1, 2).reshape(-1, num_heads, head_dim).contiguous()
     key_tnd = key.transpose(1, 2).reshape(-1, key.shape[1], head_dim).contiguous()
@@ -170,7 +195,10 @@ def register_ascend_fusion_attention() -> None:
     Older embodied environments (e.g. GR00T with Transformers 4.51) do not
     expose AttentionMaskInterface and keep their existing attention routes.
     """
-    import transformers
+    try:
+        import transformers
+    except ImportError:
+        return
 
     if not hasattr(transformers, "AttentionMaskInterface"):
         return
