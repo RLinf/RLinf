@@ -126,7 +126,23 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         eval_metrics = compute_evaluate_metrics(eval_metrics_list)
         return eval_metrics
 
+    def init_workers(self):
+        try:
+            super().init_workers()
+        except BaseException:
+            self.env.close_train_envs().wait()
+            raise
+
     def run(self):
+        try:
+            self._run()
+        except BaseException as exc:
+            cooperative = any(self.env.close_train_envs().wait())
+            if not cooperative or not isinstance(exc, KeyboardInterrupt):
+                raise
+            self.logger.info("Training interrupted; training environments closed.")
+
+    def _run(self):
         start_step = self.global_step
         start_time = time.time()
         self.rollout.set_global_step(self.global_step).wait()

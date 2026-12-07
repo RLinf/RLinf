@@ -3082,6 +3082,54 @@ def test_online_lerobot_accumulator_applies_recording_controls():
     assert episode[0]["segment_id"].item() == 1
 
 
+@pytest.mark.parametrize("end", [5, 19])
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
+def test_online_lerobot_closes_episodes_after_idle_chunk_tail(end, outcome):
+    accumulator = LeRobotEpisodeAccumulator(
+        num_envs=1, num_action_chunks=20, action_dim=1, only_success=True
+    )
+    for start, success, timeout in (
+        (0, outcome == "success", outcome == "timeout"),
+        (100, True, False),
+    ):
+        observations = [
+            {"states": torch.tensor([[float(start + i + 1)]])} for i in range(20)
+        ]
+        infos = [
+            {
+                "pre_record": torch.tensor([i > end]),
+                "success_once": torch.tensor([success and i == end]),
+                "intervene_flag": torch.tensor([i <= end]),
+                "intervene_action": torch.tensor([[float(start + i)]]),
+            }
+            for i in range(20)
+        ]
+        infos[-1] = {
+            "final_info": infos[-1],
+            "final_observation": observations[-1],
+        }
+        done = torch.zeros(1, 20, dtype=torch.bool)
+        done[0, -1] = True
+        accumulator.append_chunk_episode_data(
+            policy_output=None,
+            chunk_actions=torch.zeros(1, 20, 1),
+            initial_observation={"states": torch.tensor([[float(start)]])},
+            obs_list=observations,
+            infos_list=infos,
+            terminations=torch.zeros_like(done) if timeout else done,
+            truncations=done if timeout else torch.zeros_like(done),
+        )
+    episodes = accumulator.drain_episodes()
+    starts = [0, 100] if outcome == "success" else [100]
+    assert len(episodes) == len(starts)
+    for episode, start in zip(episodes, starts):
+        expected = list(range(start, start + end + 1))
+        assert [frame["state"].item() for frame in episode] == expected
+        assert [frame["actions"].item() for frame in episode] == expected
+        assert episode[-1]["done"].item()
+        assert episode[-1]["is_success"].item()
+
+
 def test_lerobot_frame_owns_observation_and_image_conversion():
     frame = LeRobotFrame.from_step(
         observation={
@@ -3915,6 +3963,10 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
             set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
         )
         runner.update_rollout_weights = Mock(side_effect=_StopRun)
+        if runner_cls is AsyncEmbodiedRunner:
+            runner.env.close_train_envs = Mock(
+                return_value=SimpleNamespace(wait=Mock(return_value=[False]))
+            )
         with pytest.raises(_StopRun):
             runner.run()
         runner.rollout.set_global_step.assert_called_once_with(7)
@@ -4198,6 +4250,7 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
         worker._accelerator_type = AcceleratorType.NO_ACCEL
         worker._timer_metrics = {}
         worker._interact_task = None
+        worker.env_list = []
         worker.rollout_epoch = 1
         worker.stage_num = 1
         worker.n_train_chunk_steps = 1
@@ -4231,6 +4284,64 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
 
         assert worker._interact_task.cancelled()
         assert worker.recv_from.call_args.kwargs["async_op"] is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation", ["reset", "step"])
+def test_async_env_stop_waits_for_blocking_hardware_before_close(operation):
+    class Device:
+        supports_cooperative_stop = True
+
+        def __init__(self):
+            self.entered = threading.Event()
+            self.stopped = threading.Event()
+            self.finished = False
+            self.closed = False
+
+        def read(self):
+            self.entered.set()
+            assert self.stopped.wait(2)
+            self.finished = True
+            raise KeyboardInterrupt
+
+        def reset(self):
+            return self.read()
+
+        def request_stop(self):
+            self.stopped.set()
+
+        def close(self):
+            assert self.finished
+            self.closed = True
+
+    async def run():
+        device = Device()
+        worker = object.__new__(AsyncEnvWorker)
+        worker.env_list = [device]
+        worker.should_stop = False
+        worker._interact_task = None
+        worker._env_future = None
+        worker.log_info = lambda message: None
+        if operation == "reset":
+            worker.stage_num = 1
+            worker.enable_train = True
+            worker.enable_eval = False
+            worker.train_assignment = SimpleNamespace(
+                cfg=SimpleNamespace(auto_reset=True)
+            )
+            worker.last_obs_list = []
+            worker.last_intervened_info_list = []
+            worker.train_enable_offload = False
+            worker._init_env()
+            call = asyncio.create_task(worker._wait_env_call())
+        else:
+            call = asyncio.create_task(worker._call_train_env(device.read))
+        assert await asyncio.to_thread(device.entered.wait, 1)
+        await asyncio.wait_for(worker.stop(), 1)
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert device.closed
 
     asyncio.run(run())
 

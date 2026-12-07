@@ -977,22 +977,18 @@ class LeRobotEpisodeAccumulator:
         if step.info_flag("record_reset"):
             state.reset_episode()
             return
-        if step.info_flag("pre_record"):
-            return
-        if step.info_flag("segment_advance"):
-            state.segment_id += 1
-
-        frame = self._converter.to_frame(
-            step,
-            observation=observation,
-            info=step.info,
-            segment_id=state.segment_id,
-            action_dim=self.action_dim,
-        )
-        if frame is None:
-            return
-
-        state.append(frame)
+        if not step.info_flag("pre_record"):
+            if step.info_flag("segment_advance"):
+                state.segment_id += 1
+            frame = self._converter.to_frame(
+                step,
+                observation=observation,
+                info=step.info,
+                segment_id=state.segment_id,
+                action_dim=self.action_dim,
+            )
+            if frame is not None:
+                state.append(frame)
         if not step.done:
             return
 

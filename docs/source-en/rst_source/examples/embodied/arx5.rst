@@ -232,6 +232,47 @@ Setup and Run
 
          Confirm ``ray status`` on the GPU host lists both nodes before launching (see :doc:`../../guides/multi_node` for multi-NIC settings).
 
+   .. tab-item:: 5. Online DAgger
+
+      Start from a verified SFT checkpoint, let the model run the task, and use PICO to correct its actions. Successful episodes supply human intervention windows for training. The example uses two hosts: a GPU host for training and inference, and a robot host for the arms, cameras, and PICO.
+
+      Use the same RLinf revision on both hosts. Install the robot-host environment from tab 1 and the GPU-host environment from tab 3, then start Ray using the commands in tab 4’s “Two-node Ray evaluation” dropdown. The DAgger YAML already assigns both nodes; no placement changes are needed. Set the CAN ports, camera paths, and rotations in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. For a model trained with state input, also set ``actor.model.openpi.discrete_state_input=true``.
+
+      Set the three ``ARX5_`` environment variables used for evaluation above, then launch on the GPU host:
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_realworld_async.sh realworld_dual_arx5_dagger_openpi
+
+      After the arms reset and PICO calibration finishes, press **B** to start. Hold either controller's grip button to take over its arm and release it to return control to the model. Press **X** for success or **A** for failure. The arms reset after each episode and wait for the next **B** press.
+
+      This example enables smooth intervention by default (``env.train.smooth_intervene: true``), which requires ``runner.enable_decoupled_mode: false``. Holding intervention through the end of a chunk skips the next model inference and continues responding to the controllers. When switching hands, briefly overlap the grip buttons to avoid returning control to the model. Taking over after releasing both grips can wait for the current model request to finish. Data delivery at collection-round boundaries can also pause control.
+
+      The defaults retain successful episodes and train only on action windows whose non-padding frames are all marked as human intervention. Completed episodes are delivered after each round of 1,000 action steps, so pressing **X** does not immediately add data to training. Waiting for the next **B** press can also delay delivery.
+
+      Adjust these settings for the task length and available GPU memory:
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 55 45
+
+         * - Setting
+           - Default and meaning
+         * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
+           - 8 / 256
+         * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
+           - 5e-5 / 80; constant learning rate after warmup
+         * - ``algorithm.dagger.online_lerobot.min_frames``
+           - Start training at 2,000 eligible samples
+         * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
+           - Keep the latest 30,000 training samples
+         * - ``runner.weight_sync_interval`` / ``runner.save_interval``
+           - Sync weights and save a checkpoint every 20 training steps
+
+      Check ``train/dagger/actor_loss`` and ``train/lerobot_dataset/logical_samples`` in TensorBoard to confirm that training receives data. Received episodes are archived under ``online_lerobot`` in the run's log directory, and checkpoints under ``checkpoints`` in the experiment directory. Use a separate log directory for each run.
+
+      Press Ctrl+C to request a stop. The program requests cooperative shutdown of the training environments and waits for the active environment call to finish before closing the robot. Check that completed data has been saved before exiting; undelivered episodes are not guaranteed to reach disk.
+
 Results and Troubleshooting
 ---------------------------
 

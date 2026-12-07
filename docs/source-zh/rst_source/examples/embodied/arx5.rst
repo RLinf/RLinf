@@ -232,6 +232,47 @@ ARX X5
 
          在 GPU 主机执行 ``ray status`` 确认两个节点在线（多网卡配置见 :doc:`../../guides/multi_node`）。
 
+   .. tab-item:: 5. 在线 DAgger
+
+      从已验证的 SFT checkpoint 开始，让模型执行任务，用 PICO 接管并纠正动作，再用成功轨迹中的人工接管片段更新模型。示例使用 2 个节点：GPU 主机负责训练和推理，控制主机连接双臂、相机与 PICO。
+
+      两台主机使用相同版本的 RLinf；运行环境见标签页 1（控制主机）和 3（GPU 主机），Ray 启动命令见标签页 4 的“双节点 Ray 评估”折叠栏。DAgger YAML 已配置为双节点，无需再修改节点分配。在 ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml`` 中填写控制主机的 CAN 接口、相机路径和旋转角度。确认 checkpoint、归一化统计和任务描述与 SFT 一致；带 state 的模型还需设置 ``actor.model.openpi.discrete_state_input=true``。
+
+      在 GPU 主机设置前面评估使用的三个 ``ARX5_`` 环境变量后启动：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_realworld_async.sh realworld_dual_arx5_dagger_openpi
+
+      双臂复位并完成 PICO 校准后，按 **B** 开始；按住对应手柄的握持键接管，松开后交回模型；按 **X** 标记成功，按 **A** 标记失败。每条轨迹结束后，双臂复位并等待下一次 **B**。
+
+      本示例默认开启丝滑接管（``env.train.smooth_intervene: true``），需保持 ``runner.enable_decoupled_mode: false``。持续接管到 chunk 末尾时会跳过下一次模型推理，继续响应手柄。左右手切换时，让两个握持键短暂重叠，避免中途交回模型。两手都松开后再次接管，可能需要等待当前模型请求返回；轮次边界的数据交付也可能造成停顿。
+
+      默认保留成功轨迹，训练只采样非 padding 帧全部带人工接管标记的动作窗口。采集满一轮 1,000 动作步后交付已完成轨迹，因此按 **X** 后数据不一定立即入库；等待下一次 **B** 也可能延后交付。
+
+      关键设置如下，可按任务长度和显存调整：
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 55 45
+
+         * - 配置项
+           - 默认值与含义
+         * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
+           - 8 / 256
+         * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
+           - 5e-5 / 80；预热后学习率恒定
+         * - ``algorithm.dagger.online_lerobot.min_frames``
+           - 2,000 个有效训练样本后开训
+         * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
+           - 保留最近 30,000 个训练样本
+         * - ``runner.weight_sync_interval`` / ``runner.save_interval``
+           - 每 20 个训练步同步权重并保存 checkpoint
+
+      在 TensorBoard 中查看 ``train/dagger/actor_loss`` 和 ``train/lerobot_dataset/logical_samples``，确认数据已进入训练。收到的轨迹保存在本次日志目录的 ``online_lerobot`` 下，checkpoint 位于实验目录的 ``checkpoints`` 下。每次启动使用独立日志目录。
+
+      按 Ctrl+C 请求停止，程序会请求训练环境停止，并等待当前环境调用结束后关闭机械臂。退出前确认已完成的数据已保存；尚未交付的轨迹不保证落盘。
+
 结果与常见问题
 --------------
 

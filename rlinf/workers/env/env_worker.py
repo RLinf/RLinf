@@ -1278,7 +1278,8 @@ class EnvWorker(Worker):
                 env_outputs = self._prefetched_train_bootstrap
                 self._prefetched_train_bootstrap = None
             else:
-                env_outputs = self._bootstrap_and_send_train(
+                env_outputs = await self._call_train_env(
+                    self._bootstrap_and_send_train,
                     rollout_channel,
                     self._trajectory_step,
                     epoch,
@@ -1308,7 +1309,8 @@ class EnvWorker(Worker):
                         initial_observation = clone_nested_to_cpu(
                             env_outputs[stage_id].obs
                         )
-                    env_output, env_info, chunk_step_data = self.env_interact_step(
+                    env_output, env_info, chunk_step_data = await self._call_train_env(
+                        self.env_interact_step,
                         actions,
                         stage_id,
                     )
@@ -1368,6 +1370,9 @@ class EnvWorker(Worker):
             env_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
 
         return {**env_metrics, **self.train_assignment.scoped(env_metrics)}
+
+    async def _call_train_env(self, func, *args):
+        return func(*args)
 
     @Worker.timer("interact")
     async def interact(

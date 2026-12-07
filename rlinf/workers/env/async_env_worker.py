@@ -16,6 +16,7 @@ import asyncio
 
 from omegaconf.omegaconf import DictConfig
 
+from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel, Worker
 from rlinf.workers.env.env_worker import EnvWorker
 
@@ -24,9 +25,55 @@ class AsyncEnvWorker(EnvWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self._interact_task: asyncio.Task = None
+        self._env_future: asyncio.Future | None = None
         assert not (self.train_enable_offload or self.eval_enable_offload), (
             "Offload not supported in AsyncEnvWorker"
         )
+
+    def _can_stop_train(self) -> bool:
+        return bool(self.env_list) and all(
+            get_env_attr(env, "supports_cooperative_stop", False)
+            for env in self.env_list
+        )
+
+    def _call_stoppable(self, func, *args):
+        try:
+            return func(*args)
+        except KeyboardInterrupt:
+            if not self.should_stop:
+                raise
+
+    async def _wait_env_call(self):
+        try:
+            result = await asyncio.shield(self._env_future)
+            if self.should_stop:
+                raise asyncio.CancelledError
+            return result
+        finally:
+            if self._env_future is not None and self._env_future.done():
+                self._env_future = None
+
+    def _init_env(self):
+        if not self._can_stop_train():
+            return super()._init_env()
+        self._env_future = asyncio.get_running_loop().run_in_executor(
+            None, self._call_stoppable, super()._init_env
+        )
+
+    async def init_worker(self):
+        super().init_worker()
+        if self._env_future is not None:
+            await self._wait_env_call()
+
+    async def _call_train_env(self, func, *args):
+        if not self._can_stop_train():
+            return func(*args)
+        if self.should_stop:
+            raise asyncio.CancelledError
+        self._env_future = asyncio.get_running_loop().run_in_executor(
+            None, self._call_stoppable, func, *args
+        )
+        return await self._wait_env_call()
 
     @Worker.timer("interact")
     async def interact(
@@ -79,6 +126,28 @@ class AsyncEnvWorker(EnvWorker):
             }
             metric_channel.put(metrics, async_op=True)
 
+    async def close_train_envs(self) -> bool:
+        if not self._can_stop_train():
+            return False
+        if not self.should_stop:
+            await self.stop()
+        return True
+
     async def stop(self):
+        cooperative = self._can_stop_train()
+        if cooperative:
+            self.should_stop = True
+            for env in self.env_list:
+                get_env_attr(env, "request_stop")()
         if self._interact_task is not None and not self._interact_task.done():
             self._interact_task.cancel()
+        if cooperative:
+            try:
+                if self._env_future is not None:
+                    await asyncio.wait([self._env_future])
+                if self._interact_task is not None:
+                    await asyncio.wait([self._interact_task])
+            finally:
+                for env in self.env_list:
+                    env.close()
+            self.log_info("Training environments closed.")
