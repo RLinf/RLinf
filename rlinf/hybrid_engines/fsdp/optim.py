@@ -223,7 +223,16 @@ def validate_adam_mixed_precision(
 def _clone_optimizer_params(
     params_list: list[torch.Tensor | dict[str, Any]],
 ) -> list[torch.Tensor | dict[str, Any]]:
-    return [dict(item) if isinstance(item, dict) else item for item in params_list]
+    cloned: list[torch.Tensor | dict[str, Any]] = []
+    for item in params_list:
+        if not isinstance(item, dict):
+            cloned.append(item)
+            continue
+        group = dict(item)
+        if "params" in group and not isinstance(group["params"], torch.Tensor):
+            group["params"] = list(group["params"])
+        cloned.append(group)
+    return cloned
 
 
 def _build_torch_optimizer(
@@ -233,11 +242,11 @@ def _build_torch_optimizer(
     fused: bool = False,
     **kwargs: Any,
 ) -> Optimizer:
-    params_list = list(params)
+    params_list = _clone_optimizer_params(list(params))
+    if not fused:
+        return optimizer_cls(params_list, **kwargs)
     try:
-        return optimizer_cls(
-            _clone_optimizer_params(params_list), fused=fused, **kwargs
-        )
+        return optimizer_cls(_clone_optimizer_params(params_list), fused=True, **kwargs)
     except (RuntimeError, TypeError):
         return optimizer_cls(_clone_optimizer_params(params_list), **kwargs)
 

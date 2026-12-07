@@ -745,27 +745,27 @@ def warmup_optimizer_state(optimizer: Optimizer) -> None:
             pass
         return p.detach().new_zeros(p.shape)
 
-    # backup every param group's lr
     saved_lrs = []
-    for g in optimizer.param_groups:
-        saved_lrs.append(g.get("lr", None))
-        g["lr"] = 0.0
-
-    # backup every param's grad, and fill zero grad (ensure every param will init state during step())
     saved_grads = {}
     all_params = []
-    for g in optimizer.param_groups:
-        for p in g.get("params", []):
-            if p is None:
-                continue
-            all_params.append(p)
-            saved_grads[p] = p.grad  # may be None, save as is
-            if p.grad is None:
-                p.grad = zero_grad_like(p)
-
-    # step to create optimizer.state entries
-    # use torch.no_grad to avoid any unexpected side effects from custom optimizers
     try:
+        # backup every param group's lr
+        for g in optimizer.param_groups:
+            saved_lrs.append(g.get("lr", None))
+            g["lr"] = 0.0
+
+        # backup every param's grad, and fill zero grad (ensure every param will init state during step())
+        for g in optimizer.param_groups:
+            for p in g.get("params", []):
+                if p is None:
+                    continue
+                all_params.append(p)
+                saved_grads[p] = p.grad  # may be None, save as is
+                if p.grad is None:
+                    p.grad = zero_grad_like(p)
+
+        # step to create optimizer.state entries
+        # use torch.no_grad to avoid any unexpected side effects from custom optimizers
         with torch.no_grad():
             optimizer.step()
     finally:

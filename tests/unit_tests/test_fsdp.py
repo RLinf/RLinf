@@ -2140,6 +2140,70 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
         wrapped_bf16_mp(raw).float().sum().backward()
         assert wrapped_bf16_mp.frozen._handle.flat_param.grad is None
 
+    # fp32 param_dtype with default cast_forward_inputs=True also needs child
+    # wrappers so internal bf16 activations are cast to fp32 at child boundaries.
+    class _InternalBf16Child(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8, bias=False).to(torch.bfloat16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    class _InternalBf16Model(nn.Module):
+        _no_split_modules = ("_InternalBf16Child",)
+
+        def __init__(self):
+            super().__init__()
+            self.frozen = nn.Linear(8, 8, bias=False)
+            self.frozen.weight.requires_grad_(False)
+            self.child = _InternalBf16Child()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.child(self.frozen(x).to(torch.bfloat16))
+
+    fp32_cast_actor = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "is_lora": False},
+                "fsdp_config": {
+                    "sharding_strategy": "no_shard",
+                    "use_orig_params": True,
+                    "mixed_precision": {"param_dtype": "fp32"},
+                },
+            }
+        )
+    )
+    wrapped_fp32_cast = FSDPStrategy(fp32_cast_actor, 1, dp_group=dp_group).wrap_model(
+        _InternalBf16Model(), mesh
+    )
+    assert isinstance(wrapped_fp32_cast.child, FSDP)
+    wrapped_fp32_cast(torch.randn(2, 8)).sum().backward()
+    assert wrapped_fp32_cast.child.proj.weight.grad is not None
+    assert wrapped_fp32_cast.frozen.weight.grad is None
+
+    # Disabling cast_forward_inputs under fp32 param_dtype permits single-root NO_SHARD.
+    fp32_nocast_actor = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "is_lora": False},
+                "fsdp_config": {
+                    "sharding_strategy": "no_shard",
+                    "use_orig_params": True,
+                    "mixed_precision": {
+                        "param_dtype": "fp32",
+                        "cast_forward_inputs": False,
+                    },
+                },
+            }
+        )
+    )
+    wrapped_fp32_nocast = FSDPStrategy(
+        fp32_nocast_actor, 1, dp_group=dp_group
+    ).wrap_model(_FrozenBackboneModel().to(torch.float32), mesh)
+    assert not isinstance(wrapped_fp32_nocast.frozen, FSDP)
+    assert wrapped_fp32_nocast._handle.flat_param.numel() == 64
+
     full_shard_actor = validate_fsdp_cfg(
         OmegaConf.create(
             {
@@ -2191,7 +2255,7 @@ def test_no_shard_keeps_child_wrappers_when_use_orig_params_is_false(
                 "fsdp_config": {
                     "sharding_strategy": "no_shard",
                     "use_orig_params": False,
-                    "mixed_precision": {"param_dtype": "fp32"},
+                    "mixed_precision": {"param_dtype": None},
                 },
             }
         )
@@ -2246,7 +2310,7 @@ def _no_shard_multirank_worker(
                     "fsdp_config": {
                         "sharding_strategy": "no_shard",
                         "use_orig_params": True,
-                        "mixed_precision": {"param_dtype": "fp32"},
+                        "mixed_precision": {"param_dtype": None},
                     },
                 }
             )
@@ -2309,9 +2373,25 @@ def _no_shard_multirank_worker(
                 return
 
             model = _FrozenBackboneModel().to(torch.float32)
-            with torch.no_grad():
-                model.frozen.proj.weight.fill_(2.0 if rank == 0 else -3.0)
-                model.head.weight.fill_(1.0 if rank == 0 else -1.0)
+            sign = 1.0 if rank == 0 else -1.0
+            expected_frozen = torch.arange(64, dtype=torch.float32).reshape(8, 8).t()
+            expected_head = torch.arange(64, 128, dtype=torch.float32).reshape(8, 8).t()
+            expected_buf = torch.arange(128, 192, dtype=torch.float32).reshape(8, 8).t()
+            model.frozen.proj.weight = nn.Parameter(
+                (sign * torch.arange(64, dtype=torch.float32)).reshape(8, 8).t(),
+                requires_grad=False,
+            )
+            model.head.weight = nn.Parameter(
+                (sign * torch.arange(64, 128, dtype=torch.float32)).reshape(8, 8).t(),
+                requires_grad=True,
+            )
+            model.register_buffer(
+                "non_contig_buf",
+                (sign * torch.arange(128, 192, dtype=torch.float32)).reshape(8, 8).t(),
+            )
+            assert not model.frozen.proj.weight.is_contiguous()
+            assert not model.head.weight.is_contiguous()
+            assert not model.non_contig_buf.is_contiguous()
 
             wrapped = strategy.wrap_model(model, mesh)
             assert not isinstance(wrapped.frozen, FSDP)
@@ -2319,11 +2399,15 @@ def _no_shard_multirank_worker(
 
             torch.testing.assert_close(
                 wrapped.frozen.proj.weight.detach(),
-                torch.full((8, 8), 2.0),
+                expected_frozen,
             )
             torch.testing.assert_close(
                 wrapped.head.weight.detach(),
-                torch.full((8, 8), 1.0),
+                expected_head,
+            )
+            torch.testing.assert_close(
+                wrapped.non_contig_buf.detach(),
+                expected_buf,
             )
             wrapped(torch.ones(2, 8)).sum().backward()
             assert wrapped.head.weight.grad is not None
@@ -2374,7 +2458,7 @@ def _dp_subgroup_cpu_sync_worker(rank: int, rendezvous: str) -> None:
                     "fsdp_config": {
                         "sharding_strategy": "no_shard",
                         "use_orig_params": True,
-                        "mixed_precision": {"param_dtype": "fp32"},
+                        "mixed_precision": {"param_dtype": None},
                     },
                 }
             )
@@ -2673,6 +2757,10 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
             if kwargs.get("fused"):
                 for item in list(args[0]):
                     if isinstance(item, dict):
+                        if "params" in item and not isinstance(
+                            item["params"], torch.Tensor
+                        ):
+                            list(item["params"])
                         item.setdefault("fused", True)
                 raise RuntimeError("fused not supported")
             return _orig(*args, **kwargs)
@@ -2683,7 +2771,11 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
         nn.Linear(4, 2).parameters(), fused=True, capturable=True
     )
     adam_group_fallback = build_adam(
-        [{"params": [nn.Parameter(torch.ones(4))], "lr": 1e-3}], fused=True
+        [{"params": nn.Linear(4, 2).parameters(), "lr": 1e-3}], fused=True
+    )
+    single_tensor_param = nn.Parameter(torch.ones(4, 2))
+    adam_tensor_group = build_adam(
+        [{"params": single_tensor_param, "lr": 1e-3}], fused=True
     )
     adamw_fallback = build_adamw(
         nn.Linear(4, 2).parameters(), eps=1e-8, weight_decay=0.01, fused=True
@@ -2692,8 +2784,22 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
     assert isinstance(adamw_fallback, orig_adamw)
     assert not adam_fallback.defaults.get("fused", False)
     assert adam_fallback.defaults.get("capturable", False) is True
+    assert len(adam_group_fallback.param_groups[0]["params"]) == 2
     assert all(not g.get("fused", False) for g in adam_group_fallback.param_groups)
+    assert adam_tensor_group.param_groups[0]["params"] == [single_tensor_param]
     assert not adamw_fallback.defaults.get("fused", False)
+
+    non_fused_calls = 0
+
+    def _fail_non_fused(*args, **kwargs):
+        nonlocal non_fused_calls
+        non_fused_calls += 1
+        raise RuntimeError("non-fused failure")
+
+    monkeypatch.setattr(torch.optim, "Adam", _fail_non_fused)
+    with pytest.raises(RuntimeError, match="non-fused failure"):
+        build_adam(nn.Linear(4, 2).parameters(), fused=False)
+    assert non_fused_calls == 1
 
     monkeypatch.setattr(torch.optim, "Adam", orig_adam)
     monkeypatch.setattr(torch.optim, "AdamW", orig_adamw)
@@ -2740,20 +2846,56 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
     assert captured_fused == [True]
 
     orig_step = orig_adamw.step
+    fused_step_failures = 0
 
     def _fail_fused_step(self, *args, **kwargs):
+        nonlocal fused_step_failures
         if any(group.get("fused") for group in self.param_groups):
+            fused_step_failures += 1
             raise RuntimeError("step kernel unsupported")
         return orig_step(self, *args, **kwargs)
 
     monkeypatch.setattr(orig_adamw, "step", _fail_fused_step)
     linear = nn.Linear(4, 4)
     built = manager.build_optimizer(linear)
+    assert fused_step_failures == 1
     assert not built.defaults.get("fused", False)
     assert all(not group.get("fused", False) for group in built.param_groups)
     assert built.param_groups[0]["lr"] == pytest.approx(1e-3)
     assert all(param.grad is None for param in linear.parameters())
     assert all("exp_avg" in built.state[param] for param in linear.parameters())
+
+    # If warmup_optimizer_state fails mid-loop while allocating grads, lrs and
+    # earlier grads must still be restored.
+    from rlinf.utils.utils import warmup_optimizer_state
+
+    class _FailingZeroGradParam(nn.Parameter):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if func is torch.zeros_like:
+                raise RuntimeError("simulated warmup grad OOM")
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+        def detach(self):
+            return self
+
+        def new_zeros(self, *args, **kwargs):
+            raise RuntimeError("simulated warmup grad OOM")
+
+    p1 = nn.Parameter(torch.ones(4))
+    p2 = _FailingZeroGradParam(torch.ones(4))
+    p3 = nn.Parameter(torch.ones(4))
+    p3.grad = torch.full((4,), 2.0)
+    warmup_opt = orig_adamw(
+        [{"params": [p1, p2], "lr": 1e-3}, {"params": [p3], "lr": 2e-3}]
+    )
+    with pytest.raises(RuntimeError, match="simulated warmup grad OOM"):
+        warmup_optimizer_state(warmup_opt)
+    assert warmup_opt.param_groups[0]["lr"] == pytest.approx(1e-3)
+    assert warmup_opt.param_groups[1]["lr"] == pytest.approx(2e-3)
+    assert p1.grad is None
+    assert p2.grad is None
+    assert torch.equal(p3.grad, torch.full((4,), 2.0))
 
 
 class _CausalLanguageModel(nn.Module):

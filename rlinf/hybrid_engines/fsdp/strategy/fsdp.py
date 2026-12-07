@@ -174,6 +174,20 @@ class FSDPStrategy(FSDPStrategyBase):
             group for group in groups if torch.distributed.get_world_size(group) > 1
         ]
 
+    @staticmethod
+    @torch.no_grad()
+    def _broadcast_tensor(
+        tensor: torch.Tensor,
+        src: int,
+        group: torch.distributed.ProcessGroup | None,
+    ) -> None:
+        if tensor.is_contiguous():
+            torch.distributed.broadcast(tensor, src=src, group=group)
+            return
+        contiguous = tensor.contiguous()
+        torch.distributed.broadcast(contiguous, src=src, group=group)
+        tensor.copy_(contiguous)
+
     def _sync_cpu_module_states(
         self,
         model: nn.Module,
@@ -206,10 +220,10 @@ class FSDPStrategy(FSDPStrategyBase):
             )
             for param in model.parameters():
                 if param not in ignored_set:
-                    torch.distributed.broadcast(param.data, src=src_rank, group=group)
+                    self._broadcast_tensor(param.data, src=src_rank, group=group)
             for buf in model.buffers():
                 if buf not in ignored_set:
-                    torch.distributed.broadcast(buf.data, src=src_rank, group=group)
+                    self._broadcast_tensor(buf.data, src=src_rank, group=group)
 
     def _prepare_no_shard_states(
         self,
@@ -219,9 +233,12 @@ class FSDPStrategy(FSDPStrategyBase):
         device_mesh: DeviceMesh | None = None,
     ) -> tuple[list[nn.Parameter] | None, bool]:
         """Exclude frozen parameters and check whether a single root NO_SHARD unit is valid."""
-        # Low-precision param_dtype relies on child FSDP handles to cast fp32
-        # submodule inputs at wrapper boundaries.
-        if mixed_precision.param_dtype not in (None, torch.float32):
+        # Parameter casting (or child cast_forward_inputs under fp32 param_dtype)
+        # relies on child FSDP handles at submodule boundaries.
+        if mixed_precision.param_dtype is not None and (
+            mixed_precision.param_dtype != torch.float32
+            or mixed_precision.cast_forward_inputs
+        ):
             return None, False
 
         all_params = list(model.parameters())
@@ -276,9 +293,7 @@ class FSDPStrategy(FSDPStrategyBase):
                         else 0
                     )
                     for param in ignored_states:
-                        torch.distributed.broadcast(
-                            param.data, src=src_rank, group=group
-                        )
+                        self._broadcast_tensor(param.data, src=src_rank, group=group)
 
         managed_params = [param for param in all_params if param not in ignored_set]
         param_dtypes = {param.dtype for param in managed_params}
