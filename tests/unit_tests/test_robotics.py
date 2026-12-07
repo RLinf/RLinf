@@ -10031,25 +10031,19 @@ def test_go2_dummy_and_registration_never_import_sdk():
         env.close()
 
 
-@pytest.mark.parametrize(
-    ("hardware", "stop_code"),
-    [({}, 0), ({"enable_motion": True}, 0), ({"enable_motion": True}, 9)],
-    ids=["readonly", "motion", "stop-fails-during-cleanup"],
-)
-def test_go2_registration_releases_hardware_after_wrapper_failure(
-    go2_sdk, monkeypatch, hardware, stop_code
-):
+def test_go2_registration_defers_hardware_until_first_reset(go2_sdk, monkeypatch):
     import gymnasium as gym
 
     from rlinf.robotics import Go2Config
 
-    config = Go2Config(node_rank=0, interface="fake-go2", **hardware)
+    config = Go2Config(node_rank=0, interface="fake-go2", enable_motion=True)
     discovery = RobotDiscovery.registry["UnitreeGo2"].discovery_cls
     info = discovery.enumerate(0, [config]).infos[0]
 
-    def make(**env_cfg):
+    def make(max_episode_steps=None, **env_cfg):
         return gym.make(
             "rlinf.envs.real.go2:Go2DriveEnv-v1",
+            max_episode_steps=max_episode_steps,
             override_cfg={},
             worker_info=None,
             robot_info=info,
@@ -10057,12 +10051,17 @@ def test_go2_registration_releases_hardware_after_wrapper_failure(
             env_cfg=env_cfg,
         )
 
+    with pytest.raises(AssertionError, match="max_episode_steps"):
+        make(max_episode_steps=0)
+    with make(max_episode_steps=1):
+        pass
+    assert go2_sdk.events == []
+
     with pytest.raises(ValueError, match="Unsupported teleop device"):
         make(teleop="spacemouse")
     assert go2_sdk.events == []
 
     def open_missing_keyboard(path):
-        go2_sdk.stop_code = stop_code
         raise FileNotFoundError(path)
 
     monkeypatch.setitem(
@@ -10077,20 +10076,62 @@ def test_go2_registration_releases_hardware_after_wrapper_failure(
     ) as failure:
         make(keyboard_reward_wrapper="rlt_policy_switch", keyboard_device="missing")
     assert isinstance(failure.value.__cause__, FileNotFoundError)
-    assert go2_sdk.events[-1] == ("close",)
-    assert go2_sdk.events.count(("stop",)) == (2 if config.enable_motion else 0)
-    assert go2_sdk.events.count(("client",)) == int(config.enable_motion)
+    assert go2_sdk.events == []
 
-    go2_sdk.stop_code = 0
     with pytest.warns(
         DeprecationWarning, match="'teleop_device' is retired"
     ) as notices:
-        with make(teleop_device="none") as env:
+        with make(max_episode_steps=1, teleop_device="none") as env:
+            assert go2_sdk.events == []
             observation, _ = env.reset()
             assert env.observation_space.contains(observation)
     assert len(notices) == 1
     assert go2_sdk.events.count(("dds", 0, "fake-go2")) == 1
-    assert go2_sdk.events.count(("subscribe", "rt/lowstate")) == 2
+    assert go2_sdk.events.count(("subscribe", "rt/lowstate")) == 1
+    assert go2_sdk.events.count(("close",)) == 1
+    assert not any(event[0] == "move" for event in go2_sdk.events)
+
+
+def test_go2_close_waits_for_first_reset(go2_sdk, monkeypatch):
+    from unitree_sdk2py.core.channel import ChannelSubscriber
+
+    from rlinf.envs.real.go2 import Go2DriveEnv
+    from rlinf.robotics import Go2Config
+
+    config = Go2Config(node_rank=0, interface="fake-go2", enable_motion=True)
+    discovery = RobotDiscovery.registry["UnitreeGo2"].discovery_cls
+    info = discovery.enumerate(0, [config]).infos[0]
+    entered, release, closing = threading.Event(), threading.Event(), threading.Event()
+    init = ChannelSubscriber.Init
+
+    def pause_init(subscriber, *args):
+        entered.set()
+        assert release.wait(2)
+        return init(subscriber, *args)
+
+    monkeypatch.setattr(ChannelSubscriber, "Init", pause_init)
+    with Go2DriveEnv({}, robot_info=info) as env, ThreadPoolExecutor(2) as pool:
+
+        def close():
+            closing.set()
+            env.close()
+
+        reset = pool.submit(env.reset)
+        try:
+            assert entered.wait(2)
+            closed = pool.submit(close)
+            assert closing.wait(2)
+            with pytest.raises(TimeoutError):
+                closed.result(timeout=0.05)
+        finally:
+            release.set()
+        reset.result(timeout=2)
+        closed.result(timeout=2)
+        with pytest.raises(RuntimeError, match="closed"):
+            env.reset()
+    assert go2_sdk.events.count(("close",)) == 1
+    with Go2DriveEnv({}, robot_info=info) as retry:
+        retry.reset()
     assert go2_sdk.events.count(("close",)) == 2
     assert not any(event[0] == "move" for event in go2_sdk.events)
 
@@ -10236,6 +10277,9 @@ def test_go2_sport_manual_failures_preserve_report_and_cleanup(go2_sdk, failure)
     assert ("stop",) in go2_sdk.events
     assert ("close",) in go2_sdk.events
     assert ("sport_close",) in go2_sdk.events
+    assert go2_sdk.events.index(("dds", 0, "fake-go2")) < go2_sdk.events.index(
+        ("subscribe", "rt/sportmodestate")
+    )
     if failure == "feedback":
         assert not any(e[0] == "move" for e in go2_sdk.events)
 

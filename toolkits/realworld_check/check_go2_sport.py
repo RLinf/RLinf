@@ -162,6 +162,7 @@ def run_check(interface: str, direction: str | None, seconds: int) -> dict[str, 
             env_idx=0,
             env_cfg={},
         )
+        observation, _ = env.reset()
         if direction:
             from unitree_sdk2py.core.channel import ChannelSubscriber
             from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_
@@ -173,7 +174,6 @@ def run_check(interface: str, direction: str | None, seconds: int) -> dict[str, 
                 time.sleep(0.02)
             if not speeds.fresh():
                 raise TimeoutError("No fresh SportModeState; no Move will be sent")
-        observation, _ = env.reset()
         for _ in range(steps):
             if direction:
                 if not speeds.fresh():

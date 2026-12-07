@@ -19,7 +19,6 @@ from typing import Any, Mapping
 import gymnasium as gym
 
 from rlinf.envs.real.wrappers import build_stack
-from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
 from rlinf.robotics import Go2Config, RobotInfo
 from rlinf.scheduler import WorkerInfo
 
@@ -29,11 +28,11 @@ from .base import Go2Env, Go2EnvConfig
 class Go2DriveEnv(Go2Env):
     """Exercise state reception and body velocity commands without training."""
 
-    @classmethod
-    def validate_env_config(
-        cls, override_cfg: Mapping[str, Any], env_cfg: Mapping[str, Any]
-    ) -> list[Any]:
-        """Check the stop boundary and teleop selection before opening DDS."""
+    @staticmethod
+    def _validate_episode_config(
+        override_cfg: Mapping[str, Any], env_cfg: Mapping[str, Any]
+    ) -> None:
+        """Keep episode control consistent with the drive stop boundary."""
         mode = env_cfg.get("keyboard_reward_wrapper")
         if not override_cfg.get("is_dummy") and mode in (
             "single_stage",
@@ -53,9 +52,6 @@ class Go2DriveEnv(Go2Env):
                 f"max_num_steps={inner}. Set max_episode_steps to null or at "
                 "least max_num_steps."
             )
-        return resolve_teleop_devices(
-            env_cfg, supported=cls.TELEOP, default=cls.TELEOP_DEFAULT
-        )
 
     def __init__(
         self,
@@ -66,7 +62,7 @@ class Go2DriveEnv(Go2Env):
         env_cfg: Mapping[str, Any] | None = None,
     ) -> None:
         if env_cfg is not None:
-            self.validate_env_config(override_cfg, env_cfg)
+            self._validate_episode_config(override_cfg, env_cfg)
         super().__init__(Go2EnvConfig(**override_cfg), worker_info, robot_info, env_idx)
 
     @property
@@ -83,7 +79,4 @@ class Go2DriveWrappers(gym.Wrapper, gym.utils.RecordConstructorArgs):
         drive = env.unwrapped
         if isinstance(env, gym.wrappers.TimeLimit):
             drive.episode_limit = min(drive.episode_limit, env.spec.max_episode_steps)
-        # Drive preflight permits only an empty teleop device list.
-        super().__init__(
-            build_stack(env, drive.spec.kwargs.get("env_cfg") or {}, teleop_devices=[])
-        )
+        super().__init__(build_stack(env, drive.spec.kwargs.get("env_cfg") or {}))

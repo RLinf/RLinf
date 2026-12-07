@@ -14,6 +14,7 @@
 
 """Go2 high-level drive environment, without a training reward or cameras."""
 
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -72,6 +73,7 @@ class Go2Env(gym.Env):
         self._num_steps = 0
         self._needs_reset = True
         self._closed = False
+        self._lifecycle_lock = threading.Lock()
         limit = np.asarray([0.3, 0.3, 0.5], dtype=np.float32)
         self.action_space = gym.spaces.Box(-limit, limit)
         self.observation_space = gym.spaces.Dict(
@@ -100,11 +102,6 @@ class Go2Env(gym.Env):
                 state_timeout=self.hardware.state_timeout,
                 rpc_timeout=self.hardware.rpc_timeout,
             )
-            try:
-                self.robot.connect()
-            except BaseException:
-                self.robot.disconnect()
-                raise
 
     @property
     def num_steps(self) -> int:
@@ -122,7 +119,7 @@ class Go2Env(gym.Env):
         return {"state": self.robot.get_observation()["base"]}
 
     def _stop(self) -> None:
-        if self.robot is not None:
+        if self.robot is not None and self.robot.is_connected:
             self.robot.reset()
 
     def reset(
@@ -131,16 +128,19 @@ class Go2Env(gym.Env):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Request stop and read state; never stand up or recover automatically."""
-        if self._closed:
-            raise RuntimeError("Cannot reset a closed Go2 environment.")
-        super().reset(seed=seed)
-        self._needs_reset = True
-        self._stop()
-        observation = self._observation()
-        self._num_steps = 0
-        self._needs_reset = False
-        return observation, {}
+        """Open the connection on first use, request a stop and read state."""
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("Cannot reset a closed Go2 environment.")
+            super().reset(seed=seed)
+            self._needs_reset = True
+            if self.robot is not None:
+                self.robot.connect()
+            self._stop()
+            observation = self._observation()
+            self._num_steps = 0
+            self._needs_reset = False
+            return observation, {}
 
     def step(
         self, action: np.ndarray
@@ -174,10 +174,11 @@ class Go2Env(gym.Env):
 
     def close(self) -> None:
         """Request stop and release the robot; repeated calls are safe."""
-        self._closed = True
-        self._needs_reset = True
-        if self.robot is not None:
-            try:
-                self.robot.disconnect()
-            finally:
-                self.robot = None
+        with self._lifecycle_lock:
+            self._closed = True
+            self._needs_reset = True
+            if self.robot is not None:
+                try:
+                    self.robot.disconnect()
+                finally:
+                    self.robot = None
