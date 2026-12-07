@@ -730,6 +730,12 @@ def warmup_optimizer_state(optimizer: Optimizer) -> None:
     Not suitable for LBFGS (requires closure and multiple forward/backward passes);
     if using LBFGS, please manually initialize or switch to another optimizer and then switch back.
     """
+    sub_optimizers = getattr(optimizer, "optimizers", None)
+    if sub_optimizers is not None:
+        for sub_opt in sub_optimizers:
+            warmup_optimizer_state(sub_opt)
+        return
+
     if isinstance(optimizer, torch.optim.LBFGS):
         raise RuntimeError("fake_optimizer_step does not support LBFGS")
 

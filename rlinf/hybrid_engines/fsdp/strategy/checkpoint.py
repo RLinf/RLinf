@@ -26,6 +26,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
+from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, to_local_if_dtensor
 from rlinf.utils.logging import get_logger
 from rlinf.utils.utils import get_rng_state, set_rng_state
@@ -44,7 +45,21 @@ class Checkpoint(Stateful):
         checkpoint_format: str = "dcp",
     ):
         self.model = model
-        self.optimizers = optimizers
+        self._composite_optimizers = [
+            opt
+            for opt in (
+                (optimizers,)
+                if isinstance(optimizers, Optimizer)
+                else tuple(optimizers)
+            )
+            if hasattr(opt, "_sync_param_groups")
+        ]
+        unwrapped = unwrap_optimizers(optimizers)
+        self.optimizers = (
+            unwrapped[0]
+            if isinstance(optimizers, Optimizer) and len(unwrapped) == 1
+            else unwrapped
+        )
         self.lr_schedulers = (
             (lr_schedulers,)
             if isinstance(lr_schedulers, LRScheduler)
@@ -185,6 +200,11 @@ class Checkpoint(Stateful):
                 optim_state_dict=state.get("optimizers", state.get("optim")),
                 options=self.opts,
             )
+
+        # Rebind composite optimizer param_groups after sub-optimizer loads so
+        # restored LR schedulers mutate the active group dictionaries.
+        for composite in self._composite_optimizers:
+            composite._sync_param_groups()
 
         # lr schedulers
         if "lr_schedulers" in state:

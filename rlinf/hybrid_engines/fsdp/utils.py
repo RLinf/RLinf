@@ -646,6 +646,9 @@ def get_lr_scheduler(
     last_epoch: int = -1,
     min_lr: float = 0.0,
     min_lr_rate: float | None = None,
+    lr_start: float = 0.0,
+    lr_decay_ratio: float = 1.0,
+    lr_decay_style: str = "cosine",
 ):
     # only one of min_lr and min_lr_rate should be set. If min_lr_rate is set, min_lr will be ignored.
     if min_lr_rate is not None:
@@ -771,6 +774,54 @@ def get_lr_scheduler(
             )
             progress = min(1.0, progress)
             return f_min + (f_max - f_min) * (1.0 - progress)
+
+        return LambdaLR(optimizer, lr_lambda, last_epoch=last_epoch)
+    elif lr_scheduler == "warmup_decay":
+        # Linear warmup from ``lr_start`` to peak over ``num_warmup_steps``, then
+        # decay to ``min_lr`` / ``min_lr_rate`` by ``lr_decay_ratio * num_training_steps``.
+        from torch.optim.lr_scheduler import LambdaLR
+
+        if not 0.0 < lr_decay_ratio <= 1.0:
+            raise ValueError(f"Expected 0 < lr_decay_ratio <= 1, got {lr_decay_ratio}.")
+        supported_decay_styles = ("cosine", "linear", "constant", "exponential")
+        if lr_decay_style not in supported_decay_styles:
+            raise ValueError(
+                f"Unsupported lr_decay_style {lr_decay_style!r}; "
+                f"expected one of {supported_decay_styles}."
+            )
+
+        base_lr = optimizer.param_groups[0]["lr"]
+        start_mult = (lr_start / base_lr) if (lr_start and base_lr > 0) else 0.0
+        if min_lr_rate is not None:
+            min_mult = float(min_lr_rate)
+        elif min_lr and base_lr > 0:
+            min_mult = float(min_lr) / float(base_lr)
+        else:
+            min_mult = 0.0
+        if lr_decay_style == "exponential" and min_mult <= 0.0:
+            raise ValueError(
+                "warmup_decay with lr_decay_style='exponential' requires positive "
+                f"min_lr or min_lr_rate, got {min_mult}."
+            )
+        decay_end_step = max(num_warmup_steps, int(num_training_steps * lr_decay_ratio))
+
+        def lr_lambda(current_step):
+            if num_warmup_steps > 0 and current_step < num_warmup_steps:
+                progress = float(current_step) / float(num_warmup_steps)
+                return start_mult + (1.0 - start_mult) * progress
+            if lr_decay_style == "constant":
+                return 1.0
+            if current_step >= decay_end_step:
+                return min_mult
+            progress = float(current_step - num_warmup_steps) / float(
+                max(1, decay_end_step - num_warmup_steps)
+            )
+            if lr_decay_style == "cosine":
+                decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+                return min_mult + (1.0 - min_mult) * decay
+            if lr_decay_style == "linear":
+                return min_mult + (1.0 - min_mult) * (1.0 - progress)
+            return min_mult**progress
 
         return LambdaLR(optimizer, lr_lambda, last_epoch=last_epoch)
     else:

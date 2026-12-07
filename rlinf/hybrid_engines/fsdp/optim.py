@@ -21,6 +21,89 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.optim import Optimizer
 
 
+class CompositeOptimizer(Optimizer):
+    """Wrap multiple optimizers behind one ``torch.optim.Optimizer`` interface.
+
+    ``param_groups`` holds the exact group dictionaries owned by the inner
+    optimizers so PyTorch ``LRScheduler`` instances update every sub-optimizer
+    in place.
+    """
+
+    def __init__(self, optimizers: Iterable[Optimizer]) -> None:
+        sub_optimizers = tuple(optimizers)
+        if not sub_optimizers:
+            raise ValueError("CompositeOptimizer requires at least one optimizer.")
+        for opt in sub_optimizers:
+            if not isinstance(opt, Optimizer):
+                raise TypeError(
+                    "CompositeOptimizer entries must be torch.optim.Optimizer "
+                    f"instances, got {type(opt).__name__}."
+                )
+
+        self.optimizers: tuple[Optimizer, ...] = sub_optimizers
+        # Initialize PyTorch's hook registries and step wrapper, and validate
+        # parameter disjointness across all sub-optimizers.
+        group_specs = [
+            {"params": group["params"]}
+            for opt in self.optimizers
+            for group in opt.param_groups
+        ]
+        super().__init__(group_specs, defaults={})
+        self._sync_param_groups()
+
+    def _sync_param_groups(self) -> None:
+        self.param_groups = [
+            group for opt in self.optimizers for group in opt.param_groups
+        ]
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Clear gradients on every wrapped optimizer."""
+        for opt in self.optimizers:
+            opt.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def step(
+        self, closure: Callable[[], torch.Tensor] | None = None
+    ) -> torch.Tensor | None:
+        """Evaluate ``closure`` once (if given) and step every wrapped optimizer."""
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for opt in self.optimizers:
+            opt.step()
+        return loss
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize each wrapped optimizer's state dictionary."""
+        return {"optimizers": [opt.state_dict() for opt in self.optimizers]}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore each wrapped optimizer and rebind shared ``param_groups``."""
+        saved = state_dict.get("optimizers")
+        if not isinstance(saved, list) or len(saved) != len(self.optimizers):
+            raise ValueError(
+                "CompositeOptimizer state_dict must contain "
+                f"{len(self.optimizers)} sub-optimizer states, got "
+                f"{len(saved) if isinstance(saved, list) else type(saved).__name__}."
+            )
+        for opt, sub_sd in zip(self.optimizers, saved, strict=True):
+            opt.load_state_dict(sub_sd)
+        self._sync_param_groups()
+
+
+def unwrap_optimizers(
+    optimizers: Optimizer | Iterable[Optimizer],
+) -> list[Optimizer]:
+    """Flatten composite optimizers exposing ``.optimizers`` into leaf optimizers."""
+    if isinstance(optimizers, Optimizer):
+        sub_optimizers = getattr(optimizers, "optimizers", None)
+        if sub_optimizers is not None:
+            return [leaf for sub in sub_optimizers for leaf in unwrap_optimizers(sub)]
+        return [optimizers]
+    return [leaf for opt in optimizers for leaf in unwrap_optimizers(opt)]
+
+
 class FP32MasterAdamW(Optimizer):
     """AdamW with FP32 state and master weights for low-precision parameters.
 
