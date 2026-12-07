@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import dataclasses
 import importlib.util
 import logging
@@ -1569,16 +1570,14 @@ def validate_openpi_rl_cfg(
 
     if model_cfg.openpi.get("task", "sft") != "rl":
         return
-    # Merge plain containers: validate_cfg enables struct mode, under which
-    # rollout-only keys would raise ConfigKeyError instead of being compared.
-    rollout_cfg = (
-        None
-        if rollout_override is None
-        else OmegaConf.merge(
-            OmegaConf.to_container(model_cfg, resolve=False),
-            OmegaConf.to_container(rollout_override, resolve=False),
-        )
-    )
+    # Deep-copy model_cfg to preserve its root parent for interpolations like
+    # ${actor.model.num_steps}, while clearing struct mode so rollout-only keys
+    # can be merged and compared instead of raising ConfigKeyError.
+    rollout_cfg = None
+    if rollout_override is not None:
+        rollout_cfg = copy.deepcopy(model_cfg)
+        OmegaConf.set_struct(rollout_cfg, False)
+        rollout_cfg.merge_with(rollout_override)
     for cfg in (model_cfg, rollout_cfg):
         if cfg is not None and (
             cfg.openpi.get("stochastic_step_range") is not None

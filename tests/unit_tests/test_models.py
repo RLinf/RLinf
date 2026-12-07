@@ -1577,6 +1577,45 @@ def test_openpi_rl_validation_compares_rollout_only_keys_under_struct_mode():
         validate_openpi_rl_cfg(actor_cfg, mismatch)
 
 
+def test_openpi_rl_validation_preserves_root_interpolations_under_struct_mode():
+    from rlinf.config import validate_openpi_rl_cfg
+
+    root_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {
+                    "num_steps": 10,
+                    "model_path": "${oc.env:RLINF_UNSET_ENV_SHOULD_NOT_RESOLVE}",
+                    "openpi": {
+                        "task": "rl",
+                        "num_steps": "${actor.model.num_steps}",
+                        "noise_method": "flow_sde",
+                        "noise_level": 0.3,
+                        "stochastic_step_range": [0, 4],
+                        "frozen_vision_mode": "eval",
+                        "train_expert_only": True,
+                    },
+                }
+            },
+            "rollout": {
+                "model": {
+                    "eval_batch_size": 8,
+                }
+            },
+        }
+    )
+    OmegaConf.set_struct(root_cfg, True)
+
+    validate_openpi_rl_cfg(root_cfg.actor.model, root_cfg.rollout.model)
+    assert "eval_batch_size" not in root_cfg.actor.model
+    assert OmegaConf.is_struct(root_cfg.actor.model)
+
+    mismatch_rollout = OmegaConf.create({"openpi": {"num_steps": 5}})
+    OmegaConf.set_struct(mismatch_rollout, True)
+    with pytest.raises(ValueError, match="num_steps"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, mismatch_rollout)
+
+
 @pytest.fixture
 def siglip_with_history():
     torch.manual_seed(0)
