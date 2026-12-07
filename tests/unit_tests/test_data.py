@@ -5159,7 +5159,7 @@ def test_rpent_planner_reads_each_chat_with_its_own_images(
 
     from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
 
-    image = {"type": "image", "artifact": {"path": "images/scene.png"}}
+    image = {"type": "image", "path": "images/scene.png", "media_type": "image/png"}
     text = {"type": "text", "text": "second view"}
     calls = [
         {"id": "a", "name": "look", "arguments": {"view": 2}},
@@ -5182,6 +5182,7 @@ def test_rpent_planner_reads_each_chat_with_its_own_images(
         manifest = tmp_path / episode / "samples.jsonl"
         manifest.parent.mkdir()
         manifest.write_text(json.dumps({**row, "episode_id": episode}) + "\n")
+        (manifest.parent / "report.json").write_text('{"sample_count": 1}\n')
         paths.append(str(manifest))
 
     def encode(messages, *, add_generation_prompt, enable_thinking, tools, **kwargs):
@@ -5226,7 +5227,7 @@ def test_rpent_planner_reads_each_chat_with_its_own_images(
     )
     worker.micro_batch_size = 1
     worker.tokenizer = processor.tokenizer
-    loader, _ = worker.build_dataloader(paths)
+    loader, _ = worker.build_dataloader(str(tmp_path))
 
     for item, path in zip(loader.dataset, paths, strict=True):
         assert item.prompt[~item.label_mask].tolist() == [50, 51, 90]

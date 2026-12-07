@@ -30,7 +30,7 @@ def _chat_message(message: dict[str, Any], image_root: Path) -> dict[str, Any]:
         if block["type"] == "text":
             content.append({"type": "text", "text": block["text"]})
         elif block["type"] == "image":
-            path = image_root / block["artifact"]["path"]
+            path = image_root / block["path"]
             content.append({"type": "image", "image": str(path)})
         else:
             raise ValueError(f"Unsupported RPent content type: {block['type']!r}")
@@ -66,6 +66,21 @@ class RPentPlannerSFTDataset(VLMBaseDataset):
         self.eval_dataset = eval_dataset
         self._processor = None
         self._load_data_files(data_paths, config.data.get("lazy_loading", False))
+
+    def _expand_data_paths(self, inputs: list[str]) -> list[str]:
+        """Collect only JSONL files from directories, ignoring metadata like report.json."""
+        files: list[str] = []
+        for raw_path in inputs:
+            path = Path(raw_path)
+            if path.is_dir():
+                files.extend(
+                    str(candidate)
+                    for candidate in path.rglob("*")
+                    if candidate.is_file() and candidate.suffix.lower() == ".jsonl"
+                )
+            else:
+                files.append(raw_path)
+        return sorted(set(files))
 
     def _process_raw_record(self, raw: dict[str, Any], idx: int) -> SftDatasetItem:
         image_root = Path(self._indices[idx][0]).absolute().parent

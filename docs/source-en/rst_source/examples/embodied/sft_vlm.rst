@@ -140,7 +140,7 @@ Setup and Run
              {"role": "user", "content": [{"type": "text", "text": "Find the cup."}]},
              {"role": "assistant", "content": [], "tool_calls": [{"id": "c1", "name": "look", "arguments": {"view": 1}}]},
              {"role": "tool", "tool_call_id": "c1", "content": [
-               {"type": "image", "artifact": {"path": "images/view1.png"}},
+               {"type": "image", "path": "images/view1.png", "media_type": "image/png"},
                {"type": "text", "text": "Cup on left"}
              ]}
            ],
@@ -294,7 +294,7 @@ Reference runs across model scales (Robo2VLM):
      - 1000
      - 58.4% → 91.3%
 
-For **Qwen3.8-27B (RPent)**, monitor ``train/loss`` in TensorBoard. On 4 × A800 80 GB GPUs, a 48-step LoRA run (``actor.model.lora_rank=592``) reached a final ``train/loss`` of 0.199 and, after merging weights, raised solved RoboTwin planner episodes from 8/50 (base model) to 14/50.
+For **Qwen3.8-27B (RPent)**, monitor ``train/loss`` in TensorBoard. On 4 × A800 80 GB GPUs, a 48-step LoRA run (``actor.model.lora_rank=592``) reached a final ``train/loss`` of 0.199 and, after merging weights, raised solved RoboTwin planner episodes from 8/50 (16%, base model) to 15/50 (30%).
 
 **Qwen2.5-VL-3B** — eval accuracy, grad_norm, and loss every 1000 iterations:
 
