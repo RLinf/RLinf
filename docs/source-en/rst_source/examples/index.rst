@@ -16,13 +16,13 @@ Choose an entry point by benchmark, model family, or training paradigm:
       :link: vla_wam_index
       :link-type: doc
 
-      RL-fine-tune VLA and WAM families — π₀ / π₀.₅, OpenVLA-OFT, GR00T, StarVLA, LingBot-VLA, ABot-M0, and more.
+      Fine-tune VLA and WAM families — OpenPI, OpenVLA-OFT, GR00T, StarVLA, LingBot-VLA, ABot-M0, and more.
 
    .. grid-item-card:: SFT & Imitation
       :link: sft_index
       :link-type: doc
 
-      Supervised fine-tuning and imitation recipes — OpenPI, DreamZero, FastWAM, Cosmos3, Qwen-VL, and DAgger.
+      Supervised fine-tuning and imitation recipes — DreamZero, FastWAM, Cosmos3, Qwen-VL, and DAgger.
 
    .. grid-item-card:: RL Recipes
       :link: methods_index
@@ -81,7 +81,7 @@ Find the right recipe from either a model family or a benchmark.
      - —
      - —
      - ✓
-   * - :doc:`OpenPI π₀ / π₀.₅ <embodied/pi0>`
+   * - :doc:`OpenPI <embodied/openpi_index>`
      - ✓
      - ✓
      - ✓

@@ -6592,3 +6592,468 @@ def test_arx5_collection_preserves_pico_control_and_calibration_defaults(monkeyp
         assert reader.calibration_threshold == 0.5
         np.testing.assert_array_equal(reader.head_forward_axis, [0, 0, -1])
         np.testing.assert_array_equal(reader.base_position, [0, 0, 0])
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("auto_reset", False),
+        ("ignore_terminations", True),
+        ("early_stop_on_done", True),
+        ("total_num_envs", 2),
+        ("data_collection", {"enabled": True}),
+    ],
+)
+def test_arx5_pico_eval_rejects_incompatible_lifecycle(field, value):
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
+
+    base = DualARX5Env({"is_dummy": True})
+    try:
+        with pytest.raises(ValueError, match="pico_reward_wrapper"):
+            PicoEvalControlWrapper.from_cfg(
+                base, {"max_steps_per_rollout_epoch": 20, field: value}
+            )
+    finally:
+        base.close()
+
+
+def test_arx5_observe_does_not_execute_actions_and_honors_stop(monkeypatch):
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    base = DualARX5Env(
+        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+    )
+    try:
+        before = [device.pose.copy() for device in sdk.SingleArm.instances]
+        observation = base.observe()
+        assert observation["state"]["tcp_pose_rot6d"].shape == (18,)
+        assert base._steps == 0
+        for device, pose in zip(sdk.SingleArm.instances, before):
+            np.testing.assert_array_equal(device.pose, pose)
+        base.request_stop()
+        with pytest.raises(KeyboardInterrupt):
+            base.observe()
+    finally:
+        base.close()
+
+
+@pytest.mark.parametrize("button,reward", [("X", 1.0), ("A", 0.0)])
+def test_arx5_pico_eval_stops_chunk_and_closes_owned_reader(
+    monkeypatch, button, reward
+):
+    from robot_mocks import mocked_sdks
+    from robot_mocks.sdks import arx5
+    from robot_mocks.teleop import SCRIPTED_OPERATOR, pico_packet
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import DualARX5Config
+
+    with mocked_sdks(extra=arx5()) as sdks:
+        from rlinf.robotics.parts.transports import pico as transport
+
+        monkeypatch.setattr(transport, "zmq", sdks["zmq"])
+        base = DualARX5Env(
+            {
+                "require_camera": False,
+                "joint_reset_qpos": [[0.0] * 6] * 2,
+                "step_frequency": 20,
+            },
+            robot_info=_robot_info(DualARX5Config(node_rank=0)),
+        )
+        env = build_stack(
+            base,
+            {
+                "teleop": "none",
+                "pico_reward_wrapper": "eval",
+                "max_steps_per_rollout_epoch": 20,
+                "pico": {"zmq_addr": SCRIPTED_OPERATOR},
+            },
+        )
+        # The fake publisher presses B at phase 5; the real reader and wrapper
+        # still process the packet and wait for that rising edge.
+        transport.zmq.operator_started = time.monotonic() - 4.5
+        sockets = []
+        try:
+            obs, _ = env.reset()
+            assert all(
+                device.gripper == 5.0 for device in sdks["bimanual"].SingleArm.instances
+            )
+            assert obs["state"]["tcp_pose_rot6d"].shape == (18,)
+            sockets = list(transport.zmq.sockets)
+            for socket in sockets:
+                socket.address = "mock://controlled"
+            transport.zmq.frame = pico_packet({button: True})
+            action = np.zeros(20, dtype=np.float32)
+            done = False
+            for count in range(1, 11):
+                _, result_reward, done, _, info = env.step(action)
+                if done:
+                    break
+            assert done and result_reward == reward
+            assert info["pico_episode_event"] == (
+                "end_success" if reward else "end_failure"
+            )
+            executed = base._steps
+            transport.zmq.frame = pico_packet({"B": True})
+            for _ in range(20 - count):
+                assert not env.step(action)[2]
+            assert base._steps == executed
+            # The budget is exhausted: final auto-reset must not move or wait for B.
+            final, _ = env.reset()
+            assert final is not None and base._steps == executed
+        finally:
+            env.close()
+            env.close()
+        assert all(socket.closed for socket in sockets)
+        assert all(
+            device.close_count == 1 for device in sdks["bimanual"].SingleArm.instances
+        )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, failed):
+    import asyncio
+    import inspect
+    import logging
+
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    base = DualARX5Env(
+        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+    )
+    # Only the scheduler constructor is bypassed; cleanup runs on a real env
+    # and real drivers backed by the external SDK fake.
+    worker = object.__new__(EnvWorker)
+    worker.eval_env_list = [base]
+    worker.should_stop = False
+    worker._logger = logging.getLogger("arx5-cleanup-test")
+    worker._stacklevel = 1
+
+    async def close():
+        worker._eval_future = asyncio.get_running_loop().create_future()
+        if failed:
+            worker._eval_future.set_exception(RuntimeError("evaluation failed"))
+            await worker.close_eval_envs()
+            assert isinstance(worker._eval_future.exception(), RuntimeError)
+        else:
+            worker._eval_future.set_result({})
+            await worker.close_eval_envs()
+
+    try:
+        asyncio.run(close())
+        assert worker.should_stop
+        assert base._closed
+        assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
+        # Calling evaluate() after close_eval_envs() must return immediately
+        # without resetting should_stop or touching closed envs.
+        assert asyncio.run(inspect.unwrap(EnvWorker.evaluate)(worker, None, None)) == {}
+        assert worker.should_stop
+    finally:
+        base.close()
+
+
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperative):
+    import asyncio
+    import inspect
+    import threading
+
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.workers.env.env_worker import EnvWorker
+    from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
+
+    env = DualARX5Env({"is_dummy": True}) if cooperative else gym.make("CartPole-v1")
+    wrapped = object.__new__(RealWorldEnv)
+    wrapped.env = SimpleNamespace(envs=[env])
+    worker = object.__new__(EnvWorker)
+    worker.eval_env_list = [wrapped if cooperative else env]
+    worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
+    worker._eval_future = None
+    worker.should_stop = False
+    worker.eval_rollout_epoch = 0
+    worker.n_eval_chunk_steps = 1
+    worker.model_cfg = SimpleNamespace(num_action_chunks=1)
+    worker.stage_num = 1
+    worker.eval_enable_offload = False
+    caller_thread = threading.current_thread()
+    eval_threads = []
+    orig_evaluate = EnvWorker._evaluate
+
+    def record_thread(self, *args, **kwargs):
+        eval_threads.append(threading.current_thread())
+        return orig_evaluate(self, *args, **kwargs)
+
+    worker._evaluate = record_thread.__get__(worker, EnvWorker)
+    try:
+        # Unwrap only the scheduler's timing decorator; execute the actual worker.
+        result = asyncio.run(inspect.unwrap(EnvWorker.evaluate)(worker, None, None))
+        assert result == {}
+        assert worker._eval_future is None
+        assert (eval_threads[0] is not caller_thread) == cooperative
+
+        # Subclasses with a sync evaluate() override never report cooperative stop.
+        rtc_worker = object.__new__(RTCEnvWorker)
+        rtc_worker.eval_env_list = [wrapped]
+        assert not rtc_worker.supports_cooperative_stop()
+    finally:
+        env.close()
+
+
+def test_eval_budget_steps_decoupled_from_cooperative_and_validated():
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    base = DualARX5Env({"is_dummy": True})
+    pico_env = PicoEvalControlWrapper(base, budget_steps=100)
+    try:
+        with pytest.raises(ValueError, match="positive integer"):
+            pico_env.set_eval_budget_steps(0)
+
+        wrapped = object.__new__(RealWorldEnv)
+        wrapped.env = SimpleNamespace(envs=[pico_env])
+        worker = object.__new__(EnvWorker)
+        worker.eval_env_list = [wrapped]
+        worker.eval_assignment = SimpleNamespace(
+            cfg=OmegaConf.create({"auto_reset": True}), scoped=lambda metrics: {}
+        )
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 3
+        worker.model_cfg = SimpleNamespace(num_action_chunks=5)
+        worker.stage_num = 1
+        worker.eval_enable_offload = False
+
+        # Even with cooperative=False, _evaluate() propagates the floor-divided
+        # budget via set_eval_budget_steps without passing options to reset().
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 0
+        with pytest.raises(ValueError, match="positive integer"):
+            worker._evaluate(None, None, cooperative=False)
+
+        # Positive budget propagates cleanly and rejects reset(options=...).
+        seen_reset_kwargs = []
+
+        def fake_reset(**kwargs):
+            seen_reset_kwargs.append(kwargs)
+            raise RuntimeError("stop after reset")
+
+        wrapped.reset = fake_reset
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 3
+        worker.eval_num_envs_per_stage = 1
+        worker.eval_prev_done = [None]
+        with pytest.raises(RuntimeError, match="stop after reset"):
+            worker._evaluate(None, None, cooperative=False)
+        assert pico_env.budget_steps == 30
+        assert seen_reset_kwargs == [{}]
+    finally:
+        pico_env.close()
+
+
+def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkeypatch):
+    from rlinf.envs.wrappers.record_video import RecordVideo
+
+    class ClosingEnv(gym.Env):
+        def __init__(self):
+            self.seed = 7
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            del self.seed
+
+    writers = []
+
+    class FakeVideoWriter:
+        def __init__(self, path, fps):
+            self.path = Path(path)
+            self.fps = fps
+            self.frames = []
+            self.closed = False
+
+        def append_data(self, frame):
+            self.frames.append(frame)
+
+        def close(self):
+            self.closed = True
+            self.path.write_bytes(b"mp4")
+
+    def fake_get_writer(path, fps):
+        writer = FakeVideoWriter(path, fps)
+        writers.append(writer)
+        return writer
+
+    monkeypatch.setattr(
+        "rlinf.envs.wrappers.record_video.imageio.get_writer",
+        fake_get_writer,
+    )
+
+    env = ClosingEnv()
+    video_cfg = SimpleNamespace(
+        video_base_dir=str(tmp_path),
+        fps=10,
+        info_on_video=False,
+        extra_info_on_video=[],
+    )
+    wrapper = RecordVideo(env, video_cfg, video_sub_dir="named_task")
+    wrapper.render_images = [np.zeros((8, 8, 3), dtype=np.uint8)]
+    wrapper.close()
+    assert env.closed
+    expected_path = tmp_path / "seed_7" / "named_task" / "0.mp4"
+    assert expected_path.exists()
+    assert len(writers) == 1
+    assert writers[0].path == expected_path
+    assert writers[0].fps == 10
+    assert len(writers[0].frames) == 1
+    assert writers[0].closed
+    wrapper.close()
+    assert len(writers) == 1
+
+    # Partial flush failure still closes the wrapped env and stays idempotent.
+    env2 = ClosingEnv()
+    wrapper2 = RecordVideo(env2, video_cfg, video_sub_dir="retry_task")
+    wrapper2.render_images = [np.zeros((8, 8, 3), dtype=np.uint8)]
+    monkeypatch.setattr(
+        "rlinf.envs.wrappers.record_video.os.makedirs",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        wrapper2.close()
+    assert env2.closed
+    wrapper2.close()
+
+
+def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+
+    events = []
+
+    class ImmediateHandle:
+        def __init__(self, value=None, error=None):
+            self._value = value
+            self._error = error
+
+        def wait(self):
+            if self._error is not None:
+                raise self._error
+            return self._value
+
+    runner = object.__new__(EmbodiedEvalRunner)
+    runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
+    runner.metric_logger = SimpleNamespace(
+        log_path=str(tmp_path),
+        log=lambda step, data: events.append(("metric_log", data)),
+        finish=lambda: events.append(("metric_finish", None)),
+    )
+    runner.evaluate = lambda: {"success_rate": 1.0}
+    runner.env = SimpleNamespace(
+        supports_cooperative_stop=lambda: ImmediateHandle([True]),
+        close_eval_envs=lambda: (
+            events.append(("close_eval_envs", None))
+            or ImmediateHandle(error=RuntimeError("park timeout"))
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="park timeout"):
+        runner.run()
+
+    names = [name for name, _ in events]
+    assert names == ["log", "metric_log", "close_eval_envs", "metric_finish"]
+
+
+def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
+    import asyncio
+    import inspect
+    import logging
+    import threading
+
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    closed = []
+
+    def fail_close():
+        closed.append("stage0")
+        raise RuntimeError("stage0 close failed")
+
+    worker = object.__new__(EnvWorker)
+    worker.eval_env_list = [
+        SimpleNamespace(close=fail_close),
+        SimpleNamespace(close=lambda: closed.append("stage1")),
+    ]
+    worker.should_stop = False
+    worker._eval_future = None
+    worker._logger = logging.getLogger("eval-close-stages-test")
+    worker._stacklevel = 1
+
+    with pytest.raises(RuntimeError, match="stage0 close failed"):
+        asyncio.run(worker.close_eval_envs())
+    assert closed == ["stage0", "stage1"]
+
+    # Cancelling evaluate() must keep _eval_future until the executor thread finishes.
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_eval(*_args, **_kwargs):
+        entered.set()
+        release.wait(5)
+        return {}
+
+    async def cancel_mid_eval():
+        worker2 = object.__new__(EnvWorker)
+        worker2.eval_env_list = [SimpleNamespace(supports_cooperative_stop=True)]
+        worker2.should_stop = False
+        worker2._eval_future = None
+        worker2._evaluate_stoppable = blocked_eval
+        task = asyncio.create_task(
+            inspect.unwrap(EnvWorker.evaluate)(worker2, None, None)
+        )
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert worker2._eval_future is not None and not worker2._eval_future.done()
+        release.set()
+        await asyncio.wait([worker2._eval_future])
+
+    asyncio.run(cancel_mid_eval())
+
+
+def test_data_collector_stop_propagates_teardown_exception():
+    import asyncio
+    import threading
+
+    from examples.embodiment.collect_real_data import DataCollector
+
+    collector = object.__new__(DataCollector)
+    collector._stop_requested = threading.Event()
+    collector._resources_closed = False
+    collector.log_info = lambda *_a, **_kw: None
+    collector.env = SimpleNamespace(
+        request_stop=lambda: None,
+        close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
+    )
+    collector.replay_buffer = None
+
+    async def run_and_stop():
+        loop = asyncio.get_running_loop()
+        collector._run_future = loop.create_future()
+        collector._run_future.set_exception(RuntimeError("park failed"))
+        await collector.stop()
+
+    with pytest.raises(RuntimeError, match="park failed"):
+        asyncio.run(run_and_stop())
