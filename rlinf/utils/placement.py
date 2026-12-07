@@ -399,6 +399,47 @@ class EmbodiedComponentPlacement(HybridComponentPlacement):
         return super()._gen_resource_placement(rank_map, node_groups, component_names)
 
     @property
+    def is_collocated(self) -> bool:
+        return False
+
+    @property
+    def is_disaggregated(self) -> bool:
+        return False
+
+    @property
+    def is_auto(self) -> bool:
+        return False
+
+    @property
+    def is_pipeline(self) -> bool:
+        return False
+
+    @property
+    def rollout_nnodes_per_model_instance(self) -> int:
+        return 1
+
+    @property
+    def rollout_num_model_instances(self) -> int:
+        return self.get_world_size("rollout")
+
+    @property
+    def rollout_num_worker_processes(self) -> int:
+        return self.get_world_size("rollout")
+
+    def rollout_model_instance_id(self, worker_process_rank: int) -> int:
+        """Map a rollout worker process rank to its model instance id."""
+        return worker_process_rank
+
+    def rollout_node_rank_in_model_instance(self, worker_process_rank: int) -> int:
+        """Rank of a worker process's node within its model instance."""
+        del worker_process_rank
+        return 0
+
+    def rollout_model_instance_entry_process_rank(self, model_instance_id: int) -> int:
+        """WorkerGroup rank of a model instance's entry process."""
+        return model_instance_id
+
+    @property
     def rollout_tp_size(self) -> int:
         return self._rollout_tp_size
 

@@ -315,9 +315,8 @@ EMBODIED_ROLLOUT_TASK_TYPES = ("embodied", "embodied_eval")
 def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
     """Select the rollout worker class for the configured task and backend.
 
-    LLM/agent/reasoning workers accept ``(cfg, component_placement)``;
-    embodied workers accept ``(cfg,)`` (RTC evaluation also requires
-    ``RTCEnvWorker``).
+    All returned rollout workers accept ``(cfg, component_placement)`` (RTC
+    evaluation also requires ``RTCEnvWorker``).
 
     Raises:
         ValueError: The task type, rollout backend, serving mode, or execution
@@ -388,11 +387,9 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
                     "Expected sglang.serving_mode='embodied' or unset for embodied "
                     f"rollout, got {serving_mode!r}"
                 )
-            from rlinf.workers.rollout.sglang.sglang_embodied_worker import (
-                SGLangEmbodiedWorker,
-            )
+            from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
-            return SGLangEmbodiedWorker
+            return SGLangWorker
         if rollout_backend == "apxinf":
             if not only_eval:
                 raise ValueError("Embodied backend 'apxinf' requires evaluation mode")

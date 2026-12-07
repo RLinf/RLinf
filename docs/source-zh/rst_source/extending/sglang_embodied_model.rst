@@ -1,7 +1,7 @@
 为 SGLang 适配具身模型
 ======================
 
-将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。完成注册后，``SGLangEmbodiedWorker`` 在分配的 GPU 组上拉起并托管对应的 server 子进程，``EmbodiedSessionServerWorker`` 在 CPU 侧加载适配器，通过 HTTP 发送批量观测并返回环境可直接执行的动作块，不在 session server 内加载模型权重。
+将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。完成注册后，``SGLangWorker`` 在分配的 GPU 组上拉起并托管对应的 server 子进程，``EmbodiedSessionServerWorker`` 在 CPU 侧加载适配器，通过 HTTP 发送批量观测并返回环境可直接执行的动作块，不在 session server 内加载模型权重。
 
 .. note::
 
@@ -48,7 +48,7 @@ SGLang 具身 rollout 将通用调度与模型特定变换拆分为四层：
      - 职责
    * - ``EmbodiedComponentPlacement``
      - 将 rollout GPU 按 server 实例分组，每个实例对应一个 worker 进程，单实例卡数由 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导。
-   * - ``SGLangEmbodiedWorker``
+   * - ``SGLangWorker``
      - 在 GPU 组上拉起并托管专属 server 子进程，负责权重同步与显存 offload/reload 控制。
    * - ``EmbodiedSessionServerWorker``
      - 运行在 CPU 上，加载适配器插件，与 ``EnvWorker`` 交换观测和动作，向 ``SGLangRouterWorker`` 或后端 server 池发 HTTP 请求，并将训练轨迹写入 ``actor_channel``。
@@ -62,7 +62,7 @@ SGLang 具身 rollout 将通用调度与模型特定变换拆分为四层：
    rollout.model.model_type: "<your_model>"
      -> EmbodiedSessionServerWorker -> YourSGLangAdapter(cfg, rank)
         1. build_request(env_obs, mode)        -> (payload, state)
-        2. POST action_path (或 rollout_path)  -> Router / SGLangEmbodiedWorker 池
+        2. POST action_path (或 rollout_path)  -> Router / SGLangWorker 池
         3. parse_response(resp, state)         -> (actions [N, H, D], info)
 
 前置条件
@@ -368,7 +368,7 @@ RLinf 内置了两套完整的 SGLang 具身适配器可供对照：
 
    * - 现象
      - 处理
-   * - Rollout worker 不是 ``SGLangEmbodiedWorker``
+   * - Rollout worker 不是 ``SGLangWorker``
      - 确认同时配置了 ``rollout.rollout_backend: sglang`` 与 ``rollout.sglang.serving_mode: embodied``。
    * - 提示 ``no sglang adapter registered``
      - 核对 ``SupportedModel.register``、``register_sglang_adapter`` 与 ``rollout.model.model_type`` 名称完全一致；仓外适配器确认已导出 ``RLINF_EXT_MODULE``。

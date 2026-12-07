@@ -47,7 +47,7 @@ def main(cfg) -> None:
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
     rollout_worker_cls = get_rollout_backend_worker(cfg)
-    rollout_group = rollout_worker_cls.create_group(cfg).launch(
+    rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
         cluster, name=cfg.rollout.group_name, placement_strategy=rollout_placement
     )
     session_server, session_router = launch_embodied_session_server(

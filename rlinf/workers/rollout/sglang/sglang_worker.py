@@ -20,20 +20,16 @@ import traceback
 from typing import Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
-from sglang.srt.server_args import ServerArgs
-from transformers import AutoTokenizer
 
 from rlinf.config import torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
-from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.scheduler.dynamic_scheduler.manager import RolloutScalingScheduler
 from rlinf.scheduler.dynamic_scheduler.utils import (
     get_scheduler_channel,
 )
-from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.rollout.backend import RlinfContext
-from rlinf.workers.rollout.sglang.backends import make_backend
 from rlinf.workers.rollout.sglang.rendezvous import (
     broadcast_instance_readiness,
     negotiate_model_instance_dist_addr,
@@ -47,34 +43,66 @@ from rlinf.workers.rollout.utils import (
     print_sglang_outputs,
 )
 
-_SERVER_ARGS_FIELDS = {f.name for f in dataclasses.fields(ServerArgs)}
-
 
 class SGLangWorker(Worker):
-    """SGLang-backed rollout worker for LLM response generation.
+    """SGLang-backed rollout worker for SRT (LLM/agent) and embodied servers.
 
-    Owns an SGLang inference backend per model instance and serves rollout
-    requests over channels for reasoning and agentic runs. Receives updated
-    policy weights from actor workers and supports pause, resume, and offload.
+    Owns an SGLang inference backend per model instance and manages server
+    lifecycle, weight synchronization, pause/resume, and memory offload/reload.
+    For SRT tasks it also serves channel-based rollout requests; for embodied
+    tasks, data-plane observation handling and adapter HTTP dispatch live in
+    :class:`EmbodiedSessionServerWorker`.
     """
 
     def __init__(
         self,
         config: DictConfig,
-        placement: ModelParallelComponentPlacement,
+        placement: ComponentPlacement,
         weight_reload: Literal["sync", "cpu", None] = "sync",
-        config_rollout: DictConfig = None,
+        config_rollout: Optional[DictConfig] = None,
     ):
         Worker.__init__(self)
 
         self._cfg = config
-        # 'sync': sync weight from actor;
-        # 'cpu': save weight from cpu and reload weight from cpu
-        # None: no need to reload, only used in eval
-        self.weight_reload = weight_reload
         if config_rollout is None:
             config_rollout = self._cfg.rollout
         self._cfg_rollout = config_rollout
+
+        task_type = config.runner.get("task_type")
+        sglang_cfg = self._cfg_rollout.get("sglang")
+        serving_mode = (
+            sglang_cfg.get("serving_mode") if sglang_cfg is not None else None
+        )
+        self._server_type: Literal["srt", "embodied"] = (
+            "embodied"
+            if task_type in ("embodied", "embodied_eval") or serving_mode == "embodied"
+            else "srt"
+        )
+
+        # 'sync': sync weight from actor;
+        # 'cpu': save weight from cpu and reload weight from cpu
+        # None: no need to reload, only used in eval
+        if self._server_type == "embodied":
+            self.only_eval = bool(
+                config.runner.get("only_eval", False) or task_type == "embodied_eval"
+            )
+            self.weight_reload = None if self.only_eval else weight_reload
+            self.enable_offload = bool(self._cfg_rollout.get("enable_offload", False))
+            if not self.only_eval and self._cfg_rollout.get("enable_cuda_graph", False):
+                raise ValueError(
+                    "SGLang embodied training requires CUDA graphs disabled"
+                )
+            self._model_type = str(
+                self._cfg_rollout.model.get("model_type", "")
+            ).lower()
+        else:
+            self.only_eval = bool(
+                config.runner.get("only_eval", False) or task_type == "reasoning_eval"
+            )
+            self.weight_reload = weight_reload
+            self.enable_offload = False
+            self._model_type = ""
+
         self._placement = placement
         # Only the entry (node_rank 0) of a model instance serves channels
         # and the HTTP control plane; other ranks just keep their sglang
@@ -84,8 +112,10 @@ class SGLangWorker(Worker):
         )
         # Set in init_worker(); declared here so RPC methods can check it.
         self._backend = None
+        self._backend_type: Optional[str] = None
         # Weight version of this instance (advanced training step count).
         self._weight_version: int = 0
+        self._is_offloaded: bool = False
         # Pause mode of the current pause, None when not paused. Remembered
         # so continue_generation knows what to resume.
         self._pause_mode: Optional[str] = None
@@ -101,36 +131,43 @@ class SGLangWorker(Worker):
         self._session_server_enabled = bool(
             OmegaConf.select(config, "session_server.enable", default=False)
         )
-
-        self._tokenizer = AutoTokenizer.from_pretrained(
-            self._cfg_rollout.model.model_path,
-            trust_remote_code=self._cfg_rollout.model.trust_remote_code,
-        )
-        self._return_logprobs = self._cfg_rollout.return_logprobs
-        self._sampling_params = SGLangWorker.get_default_sampling_params(
-            self._cfg, config_rollout
-        )
-
-        self._validate_sampling_params = {"temperature": 0, "max_new_tokens": 32}
-        self._validate_prompts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-
-        self.status_manager = RunningStatusManager()
-
-        # Initialize meta_stats_collector for async operations
-        self._collect_meta_stats = getattr(
-            self._cfg_rollout, "collect_meta_stats", False
-        )
+        self._collect_meta_stats = False
         self._use_auto_scheduler = self._placement.is_auto
 
-        if self._collect_meta_stats:
-            self._init_meta_stats_collector()
-        if self._use_auto_scheduler:
-            self._init_scheduler()
+        if self._server_type == "srt":
+            from transformers import AutoTokenizer
+
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                self._cfg_rollout.model.model_path,
+                trust_remote_code=self._cfg_rollout.model.trust_remote_code,
+            )
+            self._return_logprobs = self._cfg_rollout.return_logprobs
+            self._sampling_params = SGLangWorker.get_default_sampling_params(
+                self._cfg, config_rollout
+            )
+
+            self._validate_sampling_params = {"temperature": 0, "max_new_tokens": 32}
+            self._validate_prompts = [
+                "Hello, my name is",
+                "The president of the United States is",
+                "The capital of France is",
+                "The future of AI is",
+            ]
+
+            self.status_manager = RunningStatusManager()
+
+            # Initialize meta_stats_collector for async operations
+            self._collect_meta_stats = bool(
+                self._cfg_rollout.get("collect_meta_stats", False)
+            )
+            if self._collect_meta_stats:
+                self._init_meta_stats_collector()
+            if self._use_auto_scheduler:
+                self._init_scheduler()
+        else:
+            self._tokenizer = None
+            self._return_logprobs = False
+            self._sampling_params = {}
 
     def _init_scheduler(self):
         self.schedule_channel = self.connect_channel(
@@ -189,11 +226,14 @@ class SGLangWorker(Worker):
         return sampling_params
 
     def _build_server_args(self) -> dict:
-        """Build the shared sglang ServerArgs kwargs for the rollout backend.
+        """Build the shared sglang ServerArgs kwargs for the SRT rollout backend.
 
         Engine and Server backends consume the same product, so
         version-compatibility branches live here only once.
         """
+        from sglang.srt.server_args import ServerArgs
+
+        server_args_fields = {f.name for f in dataclasses.fields(ServerArgs)}
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
         load_format = "dummy"  # dummy means randomize init weight
@@ -221,7 +261,7 @@ class SGLangWorker(Worker):
             ),
         }
         for name in list(version_dependent_args):
-            if name in _SERVER_ARGS_FIELDS:
+            if name in server_args_fields:
                 continue
             value = version_dependent_args.pop(name)
             if name in self._cfg_rollout.sglang:
@@ -232,7 +272,7 @@ class SGLangWorker(Worker):
 
         graph_batch_arg = (
             "cuda_graph_max_bs"
-            if "cuda_graph_max_bs" in _SERVER_ARGS_FIELDS
+            if "cuda_graph_max_bs" in server_args_fields
             else "cuda_graph_max_bs_decode"
         )
         version_dependent_args[graph_batch_arg] = min(
@@ -297,6 +337,63 @@ class SGLangWorker(Worker):
         self.log_on_first_rank(f"{server_args=}")
         return dataclasses.asdict(server_args)
 
+    def _prepare_embodied_server(self) -> tuple[str, dict, bool, bool]:
+        """Validate embodied adapter/GPU setup and build backend launch parameters.
+
+        Returns:
+            ``(backend_type, server_args, expose_to_router, apply_rlinf_patch)``.
+        """
+        adapter_cls = None
+        if self._model_type:
+            from rlinf.models.embodiment.sglang_adapter import (
+                get_sglang_adapter_cls,
+            )
+
+            adapter_cls = get_sglang_adapter_cls(self._model_type)
+        if adapter_cls is None:
+            raise RuntimeError(
+                f"no sglang adapter registered for model_type "
+                f"'{self._model_type}'; cannot run the embodied sglang path"
+            )
+        adapter = adapter_cls(self._cfg, self._rank)
+        if not self.only_eval:
+            adapter.validate_training(self._cfg)
+
+        sglang_cfg = self._cfg_rollout.sglang
+        if not sglang_cfg.get("launch_server", True):
+            raise ValueError("Worker-owned SGLang requires launch_server=true")
+        launch_router = bool(sglang_cfg.get("launch_router", False))
+        if launch_router and not adapter.supports_router:
+            raise ValueError(
+                f"{type(adapter).__name__} maintains per-server session "
+                "state and does not support rollout.sglang.launch_router=true"
+            )
+
+        from rlinf.scheduler.hardware import AcceleratorUtil
+
+        visible_devices = AcceleratorUtil.get_visible_devices(self._accelerator_type)
+        num_gpus = self._placement.rollout_gpus_per_process
+        if len(visible_devices) != num_gpus:
+            raise ValueError(
+                f"SGLang server requires {num_gpus} assigned GPUs, "
+                f"got {visible_devices}; group rollout placement per instance"
+            )
+
+        server_args = OmegaConf.to_container(sglang_cfg.server, resolve=True)
+        server_args["num_gpus"] = num_gpus
+        needs_rlinf_patch = bool(
+            not self.only_eval
+            or self._cfg.runner.get("ckpt_path")
+            or self.enable_offload
+        )
+        expose_to_router = bool(
+            launch_router
+            or int(self._cfg.cluster.get("num_nodes", 1)) > 1
+            or self._cfg.cluster.get("node_groups") is not None
+        )
+        backend_type = sglang_cfg.get("backend_type", "server")
+        return backend_type, server_args, expose_to_router, needs_rlinf_patch
+
     async def stop(self):
         """Stop the SGLang engine and finalize stats collectors."""
         if self._collect_meta_stats:
@@ -320,6 +417,8 @@ class SGLangWorker(Worker):
         self.log_info(f"Stopping SGLang worker {self._rank} ...")
         if self._backend is not None:
             await self._backend.async_shutdown()
+            self._backend = None
+        self._is_offloaded = False
         self.log_info(f"SGLang worker {self._rank} stopped.")
 
     async def _validate_weight_at_first(self):
@@ -386,7 +485,19 @@ class SGLangWorker(Worker):
         assert self.weight_reload in ("sync", "cpu", None), (
             f"weight_reload should be in ['sync', 'cpu', None], but now it's {self.weight_reload}"
         )
-        backend_type = self._cfg_rollout.sglang.get("backend_type", "engine")
+        if self._server_type == "embodied":
+            (
+                backend_type,
+                server_args,
+                expose_to_router,
+                apply_rlinf_patch,
+            ) = self._prepare_embodied_server()
+        else:
+            backend_type = self._cfg_rollout.sglang.get("backend_type", "engine")
+            server_args = self._build_server_args()
+            expose_to_router = False
+            apply_rlinf_patch = True
+        self._backend_type = backend_type
         model_instance_id = self._placement.rollout_model_instance_id(self._rank)
         # A cross-node instance needs the same dist_init_addr (on the entry
         # node) on every rank, agreed on before the backend spawns anything.
@@ -411,9 +522,11 @@ class SGLangWorker(Worker):
                     "nnodes": nnodes,
                     "node_rank": node_rank,
                 }
+        from rlinf.workers.rollout.sglang.backends import make_backend
+
         self._backend = make_backend(
             backend_type,
-            server_args=self._build_server_args(),
+            server_args=server_args,
             rlinf_ctx=RlinfContext(
                 parent_address=self.worker_address,
                 weight_reload=self.weight_reload,
@@ -427,6 +540,9 @@ class SGLangWorker(Worker):
             acquire_free_port=self.acquire_free_port,
             log_info=self.log_info,
             log_error=self.log_error,
+            server_type=self._server_type,
+            expose_to_router=expose_to_router,
+            apply_rlinf_patch=apply_rlinf_patch,
             **server_multi_node_kwargs,
         )
         if multi_node_server:
@@ -436,6 +552,10 @@ class SGLangWorker(Worker):
         else:
             await self._backend.initialize()
         self.log_info(f"SGLang worker {self._rank} initialized.")
+        if self._server_type == "embodied":
+            if self.enable_offload and not self.only_eval:
+                await self.offload_model()
+            return
         if self.weight_reload == "sync":
             if self._cfg_rollout.validate_weight:
                 await self._validate_weight_at_first()
@@ -543,38 +663,73 @@ class SGLangWorker(Worker):
             return
         await self._backend.onload(tags=["kv_cache", "cuda_graph"])
 
+    async def offload_model(self, tags: Optional[list[str]] = None) -> None:
+        """Offload embodied SGLang server modules to CPU."""
+        if self._backend is None or self._is_offloaded:
+            return
+        await self._backend.offload(tags=tags)
+        self._is_offloaded = True
+
+    async def reload_model(self, tags: Optional[list[str]] = None) -> None:
+        """Restore offloaded embodied SGLang server modules back to GPU."""
+        if self._backend is None or not self._is_offloaded:
+            return
+        await self._backend.onload(tags=tags)
+        self._is_offloaded = False
+
     async def abort_generation(self):
         """Abort the generation."""
         if not self._is_model_instance_entry:
             return
         await self._backend.abort_generation()
 
-    async def sync_model_from_actor(self, version: Optional[int] = None):
-        """Update the weights of the SGLang engine.
+    @Worker.timer("sync_model_from_actor")
+    async def sync_model_from_actor(
+        self, version: Optional[int] = None
+    ) -> Optional[int]:
+        """Synchronize weights from actor to the SGLang engine or server.
 
         Args:
-            version: Weight version to record once the sync completes. None
-                keeps the version unchanged (the synchronous training path).
+            version: Weight version supplied by the runner (asynchronous SRT).
+                When None, uses the version returned by the backend (embodied)
+                or keeps the current version (synchronous SRT).
+
+        Returns:
+            The current weight version on entry ranks, or None on non-entry
+            cross-node ranks.
         """
+        if self.weight_reload is None:
+            raise RuntimeError("Standalone evaluation has no actor to synchronize")
         if not self._is_model_instance_entry:
-            return
-        await self._backend.sync_weights(pause_mode=self._pause_mode)
-        if version is not None:
+            return None
+        if self.enable_offload:
+            await self.reload_model()
+        result = await self._backend.sync_weights(pause_mode=self._pause_mode)
+        if isinstance(result, dict) and "version" in result:
+            self._weight_version = int(result["version"])
+        elif version is not None:
             self._weight_version = version
             if self._session_server_enabled:
                 await self._backend.update_weight_version(version)
+        return self._weight_version
 
-    async def get_server_url(self) -> Optional[str]:
-        """The advertised URL of this instance's engine (or None).
+    def get_server_url(self) -> Optional[str]:
+        """Return the advertised HTTP URL of this instance's server, or None.
 
-        The address the router reaches this instance on, for registration
-        from the driver. Only entry workers of the server backend have an
-        HTTP frontend to advertise; the engine backend serves no HTTP.
+        Only entry workers of the server backend expose an HTTP frontend for
+        router or session-server registration; non-entry cross-node ranks and
+        the in-process engine backend return None.
         """
         if not self._is_model_instance_entry:
             return None
-        if self._cfg_rollout.sglang.get("backend_type", "engine") != "server":
+        default_backend = "server" if self._server_type == "embodied" else "engine"
+        backend_type = self._backend_type or self._cfg_rollout.sglang.get(
+            "backend_type", default_backend
+        )
+        if backend_type != "server":
             return None
+        if self._backend is None:
+            raise RuntimeError("Initialize the SGLang server before requesting its URL")
         return self._backend.server_url
 
     async def pause_generation(self, mode: str):

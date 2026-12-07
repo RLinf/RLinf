@@ -13,16 +13,17 @@
 # limitations under the License.
 
 import asyncio
+from typing import Optional
 
 from omegaconf.omegaconf import DictConfig
 
-from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
 class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
-    def __init__(self, cfg: DictConfig):
-        super().__init__(cfg)
+    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
+        super().__init__(cfg, placement)
         self._generate_task: asyncio.Task = None
         self._evaluate_task: asyncio.Task = None
         self.staleness_threshold = cfg.algorithm.get("staleness_threshold", None)

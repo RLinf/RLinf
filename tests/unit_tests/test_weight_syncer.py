@@ -3884,5 +3884,246 @@ def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
     asyncio.run(run())
 
 
+def test_get_rollout_backend_worker_returns_sglang_worker_for_embodied():
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+    from rlinf.workers.rollout.utils import get_rollout_backend_worker
+
+    for task_type in ("embodied", "embodied_eval"):
+        for serving_mode in (None, "embodied"):
+            cfg = OmegaConf.create(
+                {
+                    "runner": {"task_type": task_type},
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "sglang": {"serving_mode": serving_mode},
+                    },
+                }
+            )
+            assert get_rollout_backend_worker(cfg) is SGLangWorker
+
+    bad_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"serving_mode": "worker_http"},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="serving_mode"):
+        get_rollout_backend_worker(bad_cfg)
+
+
+def test_sglang_worker_embodied_train_and_eval_lifecycle(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from test_placement import create_fake_cluster
+
+    from rlinf.models.embodiment.sglang_adapter import (
+        _SGLANG_ADAPTER_REGISTRY,
+        SGLangEmbodiedAdapter,
+        register_sglang_adapter,
+    )
+    from rlinf.scheduler import Worker, WorkerAddress
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.utils.placement import EmbodiedComponentPlacement
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    adapter_key = "test_unified_sglang_embodied"
+
+    class _FakeAdapter(SGLangEmbodiedAdapter):
+        supports_training = True
+        supports_router = True
+
+        def __init__(self, cfg, rank):
+            self.cfg = cfg
+            self.rank = rank
+
+        def validate_training(self, cfg) -> None:
+            del cfg
+
+    class _StatefulAdapter(_FakeAdapter):
+        supports_router = False
+
+    def _fake_worker_init(self, *args, **kwargs):
+        del args, kwargs
+        self._rank = 0
+        self._accelerator_type = AcceleratorType.NV_GPU
+        self._worker_address = WorkerAddress("RolloutGroup", [0])
+        self._timer_metrics = {}
+        self._logger = SimpleNamespace(
+            info=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        )
+        self._stacklevel = 3
+
+    monkeypatch.setattr(Worker, "__init__", _fake_worker_init)
+    monkeypatch.setattr(
+        AcceleratorUtil,
+        "get_visible_devices",
+        classmethod(lambda cls, acc_type: ["0", "1"]),
+    )
+
+    events: list[tuple] = []
+    captured_backend_calls: list[dict] = []
+
+    class _FakeBackend:
+        def __init__(self, url: str):
+            self.server_url = url
+
+        async def initialize(self) -> None:
+            events.append(("initialize",))
+
+        async def offload(self, tags=None) -> None:
+            events.append(("offload", tags))
+
+        async def onload(self, tags=None) -> None:
+            events.append(("onload", tags))
+
+        async def sync_weights(self, pause_mode=None) -> dict:
+            events.append(("sync_weights", pause_mode))
+            return {"version": 7}
+
+        async def async_shutdown(self) -> None:
+            events.append(("shutdown",))
+
+    def _fake_make_backend(backend_type, server_args, rlinf_ctx, **kwargs):
+        captured_backend_calls.append(
+            {
+                "backend_type": backend_type,
+                "server_args": dict(server_args),
+                "weight_reload": rlinf_ctx.weight_reload,
+                "model_instance_id": rlinf_ctx.model_instance_id,
+                **kwargs,
+            }
+        )
+        return _FakeBackend("http://127.0.0.1:31000")
+
+    fake_backends_mod = ModuleType("rlinf.workers.rollout.sglang.backends")
+    fake_backends_mod.make_backend = _fake_make_backend
+    monkeypatch.setitem(
+        sys.modules, "rlinf.workers.rollout.sglang.backends", fake_backends_mod
+    )
+
+    def _make_cfg(*, only_eval: bool, enable_offload: bool, launch_router: bool):
+        return OmegaConf.create(
+            {
+                "cluster": {
+                    "num_nodes": 1,
+                    "node_groups": None,
+                    "component_placement": {"actor,env,rollout": "0-1"},
+                },
+                "runner": {
+                    "task_type": "embodied_eval" if only_eval else "embodied",
+                    "only_eval": only_eval,
+                    "ckpt_path": None,
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "enable_offload": enable_offload,
+                    "enable_cuda_graph": False,
+                    "model": {
+                        "model_type": adapter_key,
+                        "model_path": "/nonexistent/diffusers-model",
+                    },
+                    "sglang": {
+                        "serving_mode": "embodied",
+                        "launch_server": True,
+                        "launch_router": launch_router,
+                        "server": {"dp_size": 1, "tp_size": 2},
+                    },
+                },
+            }
+        )
+
+    register_sglang_adapter(adapter_key, lambda: _FakeAdapter, force=True)
+    try:
+        # Training mode: placement is required, CUDA graph rejected, initial offload, auto-reload on sync.
+        bad_graph_cfg = _make_cfg(
+            only_eval=False, enable_offload=False, launch_router=False
+        )
+        with pytest.raises(TypeError):
+            SGLangWorker(bad_graph_cfg)
+        bad_graph_cfg.rollout.enable_cuda_graph = True
+        with pytest.raises(ValueError, match="CUDA graphs disabled"):
+            SGLangWorker(
+                bad_graph_cfg,
+                EmbodiedComponentPlacement(bad_graph_cfg, create_fake_cluster(1, 2)),
+            )
+
+        train_cfg = _make_cfg(only_eval=False, enable_offload=True, launch_router=False)
+        train_worker = SGLangWorker(
+            train_cfg,
+            EmbodiedComponentPlacement(train_cfg, create_fake_cluster(1, 2)),
+        )
+        assert train_worker._server_type == "embodied"
+        assert train_worker._tokenizer is None
+        with pytest.raises(RuntimeError, match="Initialize the SGLang server"):
+            train_worker.get_server_url()
+
+        async def _run_train():
+            await train_worker.init_worker()
+            assert train_worker.get_server_url() == "http://127.0.0.1:31000"
+            # Idempotent offload/reload.
+            await train_worker.offload_model()
+            await train_worker.reload_model()
+            await train_worker.reload_model()
+            await train_worker.offload_model()
+            version = await train_worker.sync_model_from_actor()
+            assert version == 7
+            await train_worker.stop()
+            with pytest.raises(RuntimeError, match="Initialize the SGLang server"):
+                train_worker.get_server_url()
+
+        asyncio.run(_run_train())
+        assert captured_backend_calls[-1]["backend_type"] == "server"
+        assert captured_backend_calls[-1]["server_type"] == "embodied"
+        assert captured_backend_calls[-1]["server_args"]["num_gpus"] == 2
+        assert captured_backend_calls[-1]["apply_rlinf_patch"] is True
+        assert captured_backend_calls[-1]["weight_reload"] == "sync"
+        assert events == [
+            ("initialize",),
+            ("offload", None),
+            ("onload", None),
+            ("offload", None),
+            ("onload", None),
+            ("sync_weights", None),
+            ("shutdown",),
+        ]
+
+        # Eval mode: no RLinf patch needed without ckpt_path/offload; sync rejected.
+        eval_cfg = _make_cfg(only_eval=True, enable_offload=False, launch_router=False)
+        eval_worker = SGLangWorker(
+            eval_cfg,
+            EmbodiedComponentPlacement(eval_cfg, create_fake_cluster(1, 2)),
+        )
+        assert eval_worker.weight_reload is None
+
+        async def _run_eval():
+            await eval_worker.init_worker()
+            assert eval_worker.get_server_url() == "http://127.0.0.1:31000"
+            with pytest.raises(RuntimeError, match="Standalone evaluation"):
+                await eval_worker.sync_model_from_actor()
+            await eval_worker.stop()
+
+        asyncio.run(_run_eval())
+        assert captured_backend_calls[-1]["apply_rlinf_patch"] is False
+        assert captured_backend_calls[-1]["weight_reload"] is None
+
+        # Router rejection when adapter maintains per-server session state.
+        register_sglang_adapter(adapter_key, lambda: _StatefulAdapter, force=True)
+        router_cfg = _make_cfg(only_eval=True, enable_offload=False, launch_router=True)
+        router_worker = SGLangWorker(
+            router_cfg,
+            EmbodiedComponentPlacement(router_cfg, create_fake_cluster(1, 2)),
+        )
+        with pytest.raises(ValueError, match="launch_router=true"):
+            asyncio.run(router_worker.init_worker())
+    finally:
+        _SGLANG_ADAPTER_REGISTRY.pop(adapter_key, None)
+
+
 if __name__ == "__main__":
     unittest.main()

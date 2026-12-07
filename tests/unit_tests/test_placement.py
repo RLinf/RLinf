@@ -396,6 +396,17 @@ class TestEmbodiedComponentPlacement:
         width = dp * tp * sp * cfg
         workers = placement.get_strategy("rollout").get_placement(cluster)
         assert len(workers) == placement.get_world_size("rollout") == 8 // width
+        assert placement.is_collocated is False
+        assert placement.is_disaggregated is False
+        assert placement.is_auto is False
+        assert placement.is_pipeline is False
+        assert placement.rollout_nnodes_per_model_instance == 1
+        assert placement.rollout_num_model_instances == len(workers)
+        assert placement.rollout_num_worker_processes == len(workers)
+        for rank in range(len(workers)):
+            assert placement.rollout_model_instance_id(rank) == rank
+            assert placement.rollout_node_rank_in_model_instance(rank) == 0
+            assert placement.rollout_model_instance_entry_process_rank(rank) == rank
         assert [p.visible_accelerators for p in workers] == [
             [str(gpu) for gpu in range(start, start + width)]
             for _ in range(2)

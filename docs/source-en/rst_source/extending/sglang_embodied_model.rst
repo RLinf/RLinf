@@ -1,7 +1,7 @@
 Adapting an Embodied Model for SGLang
 =====================================
 
-Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangEmbodiedWorker`` launches one GPU server subprocess per assigned GPU group, while ``EmbodiedSessionServerWorker`` runs your adapter on CPU to send batched observations over HTTP and return environment-ready action chunks without loading model weights inside the session server.
+Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangWorker`` launches one GPU server subprocess per assigned GPU group, while ``EmbodiedSessionServerWorker`` runs your adapter on CPU to send batched observations over HTTP and return environment-ready action chunks without loading model weights inside the session server.
 
 .. note::
 
@@ -48,7 +48,7 @@ The SGLang embodied rollout stack splits orchestration from model-specific trans
      - Responsibility
    * - ``EmbodiedComponentPlacement``
      - Groups rollout GPUs into one worker process per server instance, deriving GPUs per server from ``dp_size * tp_size * sp_degree * cfg_parallel_degree``.
-   * - ``SGLangEmbodiedWorker``
+   * - ``SGLangWorker``
      - Hosts one embodied server subprocess per GPU group and handles weight synchronization and offload/reload control.
    * - ``EmbodiedSessionServerWorker``
      - Runs on CPU, loads the adapter plugin, exchanges observations and actions with ``EnvWorker``, forwards HTTP requests to ``SGLangRouterWorker`` or the server pool, and writes training trajectory parts to ``actor_channel``.
@@ -62,7 +62,7 @@ Parameters under ``rollout.sglang.server`` pass directly to the SGLang server, a
    rollout.model.model_type: "<your_model>"
      -> EmbodiedSessionServerWorker -> YourSGLangAdapter(cfg, rank)
         1. build_request(env_obs, mode)       -> (payload, state)
-        2. POST action_path (or rollout_path) -> Router / SGLangEmbodiedWorker pool
+        2. POST action_path (or rollout_path) -> Router / SGLangWorker pool
         3. parse_response(resp, state)        -> (actions [N, H, D], info)
 
 Prerequisites
@@ -368,7 +368,7 @@ Common issues when integrating an embodied model with SGLang:
 
    * - Symptom
      - Fix
-   * - Rollout worker is not ``SGLangEmbodiedWorker``
+   * - Rollout worker is not ``SGLangWorker``
      - Set both ``rollout.rollout_backend: sglang`` and ``rollout.sglang.serving_mode: embodied``.
    * - ``no sglang adapter registered``
      - Confirm the string matches across ``SupportedModel.register``, ``register_sglang_adapter``, and ``rollout.model.model_type`` (and export ``RLINF_EXT_MODULE`` for out-of-tree adapters).
