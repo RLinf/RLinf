@@ -76,13 +76,13 @@ On an NVIDIA GPU, evaluate a saved RLinf policy from the repository root. Set th
 .. code-block:: bash
 
    TASK=C
-   RUN_DIR=logs/go2-stairs  # Set this to the directory from your RLinf training run.
+   RUN_DIR=logs/YYYYMMDD-HHMMSS-isaaclab_go2_c_ppo  # Use the directory name from your training run.
    CHECKPOINT="$RUN_DIR/${TASK}_rlinf/checkpoints/global_step_1000/actor/model_state_dict/full_weights.pt"
    python -m examples.embodiment.go2_abc.evaluate --task "$TASK" --train-seed 0 "$CHECKPOINT" "$RUN_DIR/eval"
 
-Use a new output directory for each checkpoint. For local Isaac Sim assets, add ``--asset-root "$GO2_ASSET_ROOT"``. Set ``--train-seed`` to the checkpoint's training seed or omit it if unknown.
+The Hydra asset-mirror example above writes to ``logs/go2-stairs``. Use a new output directory for each checkpoint. For local Isaac Sim assets, add ``--asset-root "$GO2_ASSET_ROOT"``. Set ``--train-seed`` to the checkpoint's training seed or omit it if unknown.
 
-To score a frozen baseline or an RSL-RL PPO checkpoint, add ``--checkpoint-format rsl-rl`` and pass that file as the checkpoint. For the C comparison above, use ``logs/go2-c-rsl-s0/model_960.pt``. The final RSL-RL checkpoints for A and B are named ``model_999.pt``. View the results in ``summary.json``.
+To score a frozen baseline or an RSL-RL 3.1.2 PPO checkpoint with a single ``model_state_dict``, add ``--checkpoint-format rsl-rl`` and pass that file as the checkpoint. For the C comparison above, use ``logs/go2-c-rsl-s0/model_960.pt``. The final RSL-RL checkpoints for A and B are named ``model_999.pt``. View the results in ``summary.json``.
 
 Simulation Results
 ------------------
@@ -92,6 +92,8 @@ For each task, RSL-RL PPO and RLinf PPO start from the same baseline and train f
 Each cell shows the success rate and the number of successful episodes out of all episodes pooled across evaluation seeds 23456 and 34567. For task C, the evaluator scores velocity tracking and uses the simulated trajectory to determine whether Go2 crosses the stairs.
 
 At each control step, the evaluator compares the command used for that step with the measured planar and yaw velocities after physics, before the environment resets or updates the command. Task A allows up to 0.25 m/s planar error and 0.50 rad/s yaw error, B allows 0.35 m/s and 0.60 rad/s, and C allows 0.40 m/s and 0.70 rad/s. An episode succeeds if it ends without failure and both limits are met on at least 80% of steps for A, 75% for B, or 70% for C.
+
+Task C scores stair passage separately. The body and all four feet must clear the uphill edge (+x) and maintain a stable landing on the same terrain tile for at least 0.2 seconds. At least two feet must register contact above 1 N at each step, and all four must do so during the landing. An abnormal position jump or failure termination disqualifies the episode. This metric assumes finite foot contact forces.
 
 .. list-table::
    :header-rows: 1

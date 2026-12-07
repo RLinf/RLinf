@@ -76,13 +76,13 @@
 .. code-block:: bash
 
    TASK=C
-   RUN_DIR=logs/go2-stairs  # 改为本次 RLinf 训练的运行目录。
+   RUN_DIR=logs/YYYYMMDD-HHMMSS-isaaclab_go2_c_ppo  # 换成本次训练的目录名。
    CHECKPOINT="$RUN_DIR/${TASK}_rlinf/checkpoints/global_step_1000/actor/model_state_dict/full_weights.pt"
    python -m examples.embodiment.go2_abc.evaluate --task "$TASK" --train-seed 0 "$CHECKPOINT" "$RUN_DIR/eval"
 
-每份权重使用新的输出目录。若使用本地 Isaac Sim 资产，添加 ``--asset-root "$GO2_ASSET_ROOT"``。将 ``--train-seed`` 设为训练该权重时的种子。种子未知时可省略此参数。
+使用上面的 Hydra 资产镜像示例时，运行目录为 ``logs/go2-stairs``。每份权重使用新的输出目录。若使用本地 Isaac Sim 资产，添加 ``--asset-root "$GO2_ASSET_ROOT"``。将 ``--train-seed`` 设为训练该权重时的种子。种子未知时可省略此参数。
 
-评测冻结基线或 RSL-RL PPO 权重时，添加 ``--checkpoint-format rsl-rl`` 并替换权重路径。上面的楼梯对照组使用 ``logs/go2-c-rsl-s0/model_960.pt``。A 和 B 对照组的最终权重文件为 ``model_999.pt``。评测结果见 ``summary.json``。
+评测冻结基线或 RSL-RL 3.1.2 保存为单个 ``model_state_dict`` 的 PPO 权重时，添加 ``--checkpoint-format rsl-rl`` 并替换权重路径。上面的楼梯对照组使用 ``logs/go2-c-rsl-s0/model_960.pt``。A 和 B 对照组的最终权重文件为 ``model_999.pt``。评测结果见 ``summary.json``。
 
 仿真评测结果
 ------------
@@ -92,6 +92,8 @@
 表中成功率按评测种子 23456 和 34567 的全部回合合并计算，括号内为成功回合数与总回合数。任务 C 分别统计速度跟踪和楼梯通过，后者根据 Go2 在仿真中的运动轨迹判定。
 
 每个控制步完成物理仿真后，评测器在环境重置或更新指令前，将本步指令与实测平移速度、偏航角速度比较。任务 A 的两项误差上限分别为 0.25 m/s 和 0.50 rad/s，B 为 0.35 m/s 和 0.60 rad/s，C 为 0.40 m/s 和 0.70 rad/s。回合未因失败而终止，且同时满足两项上限的步数占比在 A、B、C 中分别达到 80%、75%、70% 时，记为成功。
+
+任务 C 的楼梯通过率单独计算。机身和四足须沿上楼方向（+x）越过楼梯外缘，并在同一地形块上稳定落地至少 0.2 秒。期间每步至少两足的接触力超过 1 N，四足各须至少达到一次。出现异常位移或因失败终止的回合计为未通过。此指标要求足端接触力为有限值。
 
 .. list-table::
    :header-rows: 1
