@@ -239,6 +239,82 @@ def test_go2_evaluator_pools_same_task_episodes(
     assert json.loads((output / "summary.json").read_text()) == expected
 
 
+def test_go2_evaluator_tracks_velocity_before_autoreset(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from examples.embodiment.go2_abc._evaluate_runtime import _run_eval_on_env
+    from examples.embodiment.go2_abc.evaluate import TASKS
+
+    command = torch.zeros(3, 3)
+    linear = torch.zeros_like(command)
+    angular = torch.zeros_like(command)
+    terminated = torch.zeros(3, dtype=torch.bool)
+    timeout = torch.zeros_like(terminated)
+    reset_batches = []
+
+    def reset(ids):
+        reset_batches.append(ids.tolist())
+        command[ids] = 2
+        linear[ids] = angular[ids] = -1
+
+    raw = SimpleNamespace(
+        scene={
+            "robot": SimpleNamespace(
+                data=SimpleNamespace(root_lin_vel_b=linear, root_ang_vel_b=angular)
+            )
+        },
+        command_manager=SimpleNamespace(get_command=lambda name: command),
+        termination_manager=SimpleNamespace(terminated=terminated, time_outs=timeout),
+        num_envs=3,
+        step_dt=0.02,
+        _reset_idx=reset,
+    )
+
+    class Wrapper:
+        def __init__(self, env):
+            self.steps = 0
+
+        def get_observations(self):
+            return linear
+
+        def step(self, actions):
+            self.steps += 1
+            terminated.zero_()
+            timeout.zero_()
+            if self.steps == 1:
+                # Row 0 times out on target; row 1 falls; row 2 keeps moving.
+                timeout[0] = terminated[1] = True
+                linear[1, 0], angular[1, 2] = 0.75, 0.25
+                linear[2, 0] = 0.5
+            elif self.steps == 3:
+                timeout[:] = True
+            done = terminated | timeout
+            if done.any():
+                raw._reset_idx(done.nonzero().flatten())
+            # Isaac Lab updates commands after reset, including for live rows.
+            if self.steps == 1:
+                command[2, 0] = 0.5
+            return self.get_observations(), None, done.long(), {}
+
+    monkeypatch.setitem(
+        sys.modules, "isaaclab_rl.rsl_rl", SimpleNamespace(RslRlVecEnvWrapper=Wrapper)
+    )
+    rows = _run_eval_on_env(
+        lambda obs: obs, SimpleNamespace(unwrapped=raw), TASKS["A"], 5, "cpu", None
+    )
+    assert reset_batches == [[0, 1], [0, 1, 2]]
+    assert [row["episode_success"] for row in rows] == [True, False, False, False, True]
+    assert rows[1]["termination_reason"] == "failure"
+    assert [row["mean_lin_vel_error_xy"] for row in rows] == pytest.approx(
+        [0, 0.75, 3 * 2**0.5, 3 * 2**0.5, 0]
+    )
+    assert [row["mean_ang_vel_error_z"] for row in rows] == pytest.approx(
+        [0, 0.25, 3, 3, 0]
+    )
+    assert raw._reset_idx is reset
+
+
 def test_go2_registers_in_tree_task_configs(monkeypatch):
     import gymnasium as gym
 

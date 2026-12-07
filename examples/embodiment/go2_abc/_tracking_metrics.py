@@ -37,6 +37,7 @@ DEFAULT_SUCCESS_CONFIG = SuccessConfig()
 def compute_tracking_errors(
     env,
     *,
+    env_ids: slice | torch.Tensor = slice(None),
     command_name: str = "base_velocity",
     robot_name: str = "robot",
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -49,9 +50,9 @@ def compute_tracking_errors(
     cmd = env.command_manager.get_command(command_name)
 
     lin_err_xy = torch.linalg.vector_norm(
-        cmd[:, :2] - robot.data.root_lin_vel_b[:, :2], dim=1
+        cmd[env_ids, :2] - robot.data.root_lin_vel_b[env_ids, :2], dim=1
     )
-    ang_err_z = torch.abs(cmd[:, 2] - robot.data.root_ang_vel_b[:, 2])
+    ang_err_z = torch.abs(cmd[env_ids, 2] - robot.data.root_ang_vel_b[env_ids, 2])
     return lin_err_xy, ang_err_z
 
 

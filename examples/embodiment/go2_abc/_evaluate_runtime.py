@@ -204,6 +204,31 @@ def _summarize(episodes: list[dict]) -> dict:
     }
 
 
+def _step_with_tracking_errors(wrapped, env, actions):
+    """Use the ending episode's velocity and command for autoreset rows."""
+    reset = env._reset_idx
+    terminal = None
+
+    def capture_then_reset(ids):
+        nonlocal terminal
+        terminal = (ids, *compute_tracking_errors(env, env_ids=ids))
+        return reset(ids)
+
+    env._reset_idx = capture_then_reset
+    try:
+        obs, _, done, _ = wrapped.step(actions)
+    finally:
+        env._reset_idx = reset
+
+    linear, angular = compute_tracking_errors(env)
+    if terminal is not None:
+        ids, final_linear, final_angular = terminal
+        if not torch.equal(ids, done.nonzero().flatten()):
+            raise RuntimeError("Tracking capture and episode end IDs differ")
+        linear[ids], angular[ids] = final_linear, final_angular
+    return obs, linear, angular
+
+
 def _run_eval_on_env(policy, env, task, num_episodes, device, passage):
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 
@@ -221,8 +246,9 @@ def _run_eval_on_env(policy, env, task, num_episodes, device, passage):
     with torch.inference_mode():
         for _ in range(50_001):
             actions = policy(obs)
-            obs, _, _, _ = wrapped.step(actions)
-            lin_err, ang_err = compute_tracking_errors(raw_env)
+            obs, lin_err, ang_err = _step_with_tracking_errors(
+                wrapped, raw_env, actions
+            )
             terminated = raw_env.termination_manager.terminated
             truncated = raw_env.termination_manager.time_outs
             rows = tracker.update(
