@@ -8,35 +8,9 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 的大规模家居场景仿真基
 环境准备
 --------
 
-**安装依赖**
+按 `RLinf #1949 的 2026 安装与资产说明 <https://github.com/Forging-ahead/RLinf/blob/d916132a3819bb05aed80c664a25e7d57f34778d/docs/source-zh/rst_source/evaluations/guides/behavior.rst#L71-L105>`__ 准备 Isaac Sim、接受资产许可并下载公开实例。在本分支的仓库根目录执行安装命令，环境参数用 ``--env behavior``。安装后激活 ``.venv``\ 。
 
-.. code-block:: bash
-
-   # 国内用户可加 --use-mirror 使用镜像源。
-   bash requirements/install.sh embodied --model openpi --env behavior
-   source .venv/bin/activate
-
-当前 ``evaluations/behavior/`` 仅提供 OpenPI π₀.₅ 示例；训练侧还支持 OpenVLA-OFT，可从 ``examples/embodiment/config/`` 中的训练配置派生评测 YAML（见 :doc:`../reference/configuration`）。
-
-**硬件与 Isaac Sim**
-
-RLinf 的安装脚本使用基于 BEHAVIOR-1K v3.9.4 的仿真环境和 Isaac Sim 5.1。BEHAVIOR 对 GPU 与驱动有额外要求，详见训练文档中的 `Isaac Sim 依赖说明 <https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/requirements.html>`_\ 。要点如下：
-
-- 需要配备支持 Ray Tracing、显存至少 16 GB 的 NVIDIA GPU。A100、H100 等无 RT Core 的卡不受支持。
-- Linux 需要 NVIDIA 驱动 580.65.06 或更高版本。
-
-**环境变量**
-
-每次评测前须设置 OmniGibson 数据路径。Isaac Sim 5.1 安装在 Python 环境中。如果当前终端配置过旧版 Isaac Sim，执行 ``unset ISAAC_PATH EXP_PATH CARB_APP_PATH`` 清除旧路径。
-
-.. code-block:: bash
-
-   export OMNIGIBSON_DATA_PATH=/path/to/behavior-2026-data
-   export OMNIGIBSON_DATASET_PATH=${OMNIGIBSON_DATA_PATH}/behavior-1k-assets/
-   export OMNIGIBSON_KEY_PATH=${OMNIGIBSON_DATA_PATH}/omnigibson.key
-   export OMNIGIBSON_ASSET_PATH=${OMNIGIBSON_DATA_PATH}/omnigibson-robot-assets/
-
-BEHAVIOR 资源体积超过 30 GB，2026 资产下载与 license 配置步骤见 :ref:`资源下载 <behavior-sim-assets>`\ 。
+支持的硬件和驱动版本见 `Isaac Sim 5.1 系统要求 <https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/requirements.html>`__\ 。
 
 示例配置
 --------
@@ -54,7 +28,9 @@ BEHAVIOR 资源体积超过 30 GB，2026 资产下载与 license 配置步骤见
      - ``behavior_r1pro``
      - π₀.₅（``openpi``）
 
-若 ``evaluations/behavior/<config>.yaml`` 不存在，``run_eval.sh`` 会回退到 ``examples/embodiment/config/`` 下同名配置（例如 ``behavior_ppo_openpi_pi05``）。回退配置包含 ``actor`` / ``algorithm`` 等训练段，但设置 ``runner.only_eval: True`` 后仍可正常评测。
+如果 ``evaluations/behavior/`` 下没有同名 YAML，``run_eval.sh`` 会到 ``examples/embodiment/config/`` 查找。
+
+评测配置的 ``rollout.model`` 必须完整，包括 ``model_type`` 和 ``num_action_chunks``\ 。
 
 完整评测流程
 ------------
@@ -64,6 +40,7 @@ BEHAVIOR 资源体积超过 30 GB，2026 资产下载与 license 配置步骤见
 .. code-block:: bash
 
    source .venv/bin/activate
+   unset ISAAC_PATH EXP_PATH CARB_APP_PATH
    export OMNIGIBSON_DATA_PATH=/path/to/behavior-2026-data
    export OMNIGIBSON_DATASET_PATH=${OMNIGIBSON_DATA_PATH}/behavior-1k-assets/
    export OMNIGIBSON_KEY_PATH=${OMNIGIBSON_DATA_PATH}/omnigibson.key
@@ -168,8 +145,6 @@ BEHAVIOR 评测 **每次运行对应单个任务** （由 ``omni_config.task.act
            scene_model: house_double_floor_lower
            partial_scene_load: true               # 仅加载任务相关房间，缩短启动时间
 
-更完整的字段说明（``partial_scene_load``、实例设置等）见 :doc:`../../examples/embodied/behavior` 中的「behavior_r1pro.yaml 关键配置说明」。
-
 GPU 与集群布局
 ~~~~~~~~~~~~~~
 
@@ -181,7 +156,7 @@ BEHAVIOR 环境步进较慢，通常建议给 env 分配足够 GPU，并与 roll
      component_placement:
        rollout,env: all          # env 与 rollout 共享全部 GPU（示例默认）
 
-也可将 env 与 rollout 分到不同 GPU 以缓解显存压力，详见训练文档「关键集群配置」一节。
+显存紧张时，可以把 env 和 rollout 放到不同的 GPU 上。配置方法见 :doc:`../../concepts/placement`\ 。
 
 进阶用法
 --------
@@ -220,15 +195,11 @@ BEHAVIOR 环境步进较慢，通常建议给 env 分配足够 GPU，并与 roll
 
 **从训练配置评测**
 
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh behavior behavior_ppo_openpi_pi05 \
-     rollout.model.model_path=/path/to/model
+评测训练得到的模型时，将 checkpoint 路径传给上文的 ``behavior_openpi_pi05_eval``\ 。如需沿用训练设置，先复制示例评测 YAML，再把所需的任务和策略设置写入新文件。必填项见 :doc:`评测配置参考 <../reference/configuration>`\ 。
 
 常见问题
 --------
 
-- **数据下载：** BEHAVIOR 资源体积较大，请按 :doc:`../../examples/embodied/behavior` 完成 Isaac Sim、OmniGibson 资产与 license 配置后再评测。
 - **Isaac Sim 启动失败：** 执行 ``unset ISAAC_PATH EXP_PATH CARB_APP_PATH`` 清除旧版 Isaac Sim 路径，再激活已安装的环境。
 - **Headless 模式：** ``run_eval.sh`` 默认设置 ``OMNIGIBSON_HEADLESS=1``。
 - **显存不足：** 降低 ``total_num_envs`` 或 ``num_env_subprocess``。

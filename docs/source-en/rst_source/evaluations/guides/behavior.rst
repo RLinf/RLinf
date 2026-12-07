@@ -8,35 +8,9 @@ Related training doc: :doc:`../../examples/embodied/behavior`
 Environment Setup
 -----------------
 
-**Install dependencies**
+Follow the `2026 installation and asset setup in RLinf #1949 <https://github.com/Forging-ahead/RLinf/blob/d916132a3819bb05aed80c664a25e7d57f34778d/docs/source-en/rst_source/evaluations/guides/behavior.rst#L71-L105>`__ to prepare Isaac Sim, accept the asset license, and download the public instances. When installing from this checkout, use ``--env behavior`` in the linked command and activate ``.venv``.
 
-.. code-block:: bash
-
-   # Add --use-mirror to use the mainland China mirrors.
-   bash requirements/install.sh embodied --model openpi --env behavior
-   source .venv/bin/activate
-
-``evaluations/behavior/`` currently ships an OpenPI π₀.₅ example only. Training also supports OpenVLA-OFT; you can derive an eval YAML from ``examples/embodiment/config/`` (see :doc:`../reference/configuration`).
-
-**Hardware and Isaac Sim**
-
-The RLinf installer uses its BEHAVIOR-1K v3.9.4 fork with Isaac Sim 5.1. BEHAVIOR has additional GPU and driver requirements; see the `Isaac Sim requirements <https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/requirements.html>`_ in the training doc. Key points:
-
-- Use an NVIDIA GPU with Ray Tracing support and at least 16 GB of GPU memory. GPUs without RT cores (A100, H100, etc.) are unsupported.
-- Linux requires NVIDIA driver 580.65.06 or later.
-
-**Environment variables**
-
-Set OmniGibson data paths before every run. Isaac Sim 5.1 is installed in the Python environment. If this shell points to an older Isaac Sim installation, clear its paths with ``unset ISAAC_PATH EXP_PATH CARB_APP_PATH``.
-
-.. code-block:: bash
-
-   export OMNIGIBSON_DATA_PATH=/path/to/behavior-2026-data
-   export OMNIGIBSON_DATASET_PATH=${OMNIGIBSON_DATA_PATH}/behavior-1k-assets/
-   export OMNIGIBSON_KEY_PATH=${OMNIGIBSON_DATA_PATH}/omnigibson.key
-   export OMNIGIBSON_ASSET_PATH=${OMNIGIBSON_DATA_PATH}/omnigibson-robot-assets/
-
-BEHAVIOR assets exceed 30 GB; see :ref:`Download the BEHAVIOR assets <behavior-sim-assets>` for the 2026 assets and license setup.
+See the `Isaac Sim 5.1 system requirements <https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/requirements.html>`__ for supported hardware and drivers.
 
 Example Configs
 ---------------
@@ -54,7 +28,9 @@ The following example is available under ``evaluations/behavior/``:
      - ``behavior_r1pro``
      - π₀.₅ (``openpi``)
 
-If ``evaluations/behavior/<config>.yaml`` is missing, ``run_eval.sh`` falls back to ``examples/embodiment/config/`` with the same name (e.g. ``behavior_ppo_openpi_pi05``). Fallback configs include ``actor`` / ``algorithm`` sections but still work for evaluation when ``runner.only_eval: True``.
+When the named YAML is absent from ``evaluations/behavior/``, ``run_eval.sh`` looks for it in ``examples/embodiment/config/``.
+
+Evaluation requires a complete ``rollout.model`` section, including ``model_type`` and ``num_action_chunks``.
 
 End-to-End Workflow
 -------------------
@@ -64,6 +40,7 @@ End-to-End Workflow
 .. code-block:: bash
 
    source .venv/bin/activate
+   unset ISAAC_PATH EXP_PATH CARB_APP_PATH
    export OMNIGIBSON_DATA_PATH=/path/to/behavior-2026-data
    export OMNIGIBSON_DATASET_PATH=${OMNIGIBSON_DATA_PATH}/behavior-1k-assets/
    export OMNIGIBSON_KEY_PATH=${OMNIGIBSON_DATA_PATH}/omnigibson.key
@@ -168,8 +145,6 @@ These live under ``env.eval.omni_config`` (inherited from ``examples/embodiment/
            scene_model: house_double_floor_lower
            partial_scene_load: true               # load task-relevant rooms only
 
-For full field descriptions (``partial_scene_load``, instance settings, etc.), see "behavior_r1pro.yaml key settings" in :doc:`../../examples/embodied/behavior`.
-
 GPU and cluster placement
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -181,7 +156,7 @@ BEHAVIOR stepping is slow; allocate enough GPUs to env workers and share or spli
      component_placement:
        rollout,env: all          # share all GPUs (example default)
 
-You can also place env and rollout on separate GPUs to reduce memory pressure; see "Key cluster settings" in the training doc.
+To reduce memory pressure, place env and rollout on separate GPUs. See :doc:`../../concepts/placement`.
 
 Advanced Usage
 --------------
@@ -220,15 +195,11 @@ At each reset, each environment samples a layout from the radio task directory b
 
 **Evaluate from a training config**
 
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh behavior behavior_ppo_openpi_pi05 \
-     rollout.model.model_path=/path/to/model
+Use ``behavior_openpi_pi05_eval`` with the checkpoint from training. To reuse settings from training, copy the example evaluation YAML and apply the task and policy settings you need. See :doc:`../reference/configuration` for the required fields.
 
 FAQ
 ---
 
-- **Data download:** BEHAVIOR assets are large; complete Isaac Sim, OmniGibson asset, and license setup per :doc:`../../examples/embodied/behavior` before evaluation.
 - **Isaac Sim startup failure:** Clear paths from older Isaac Sim installations with ``unset ISAAC_PATH EXP_PATH CARB_APP_PATH`` and activate the installed environment.
 - **Headless mode:** ``run_eval.sh`` sets ``OMNIGIBSON_HEADLESS=1`` by default.
 - **Out of memory:** Lower ``total_num_envs`` or ``num_env_subprocess``.
