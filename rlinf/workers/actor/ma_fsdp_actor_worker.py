@@ -25,6 +25,8 @@ from rlinf.algorithms.registry import (
     policy_loss,
 )
 from rlinf.algorithms.utils import (
+    build_dynamic_advantage_kwargs,
+    build_policy_loss_kwargs,
     kl_penalty,
 )
 from rlinf.data.schema.actor_batch import (
@@ -363,32 +365,24 @@ class MAFSDPActor(FSDPActor):
 
         loss_mask = self.get_response_loss_mask(m_batch)
 
-        clip_ratio = self.cfg.algorithm.ratio_clip_eps
-        clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
-        clip_ratio_high = self.cfg.algorithm.get("clip_ratio_high", None)
-        clip_ratio_low = clip_ratio_low if clip_ratio_low is not None else clip_ratio
-        clip_ratio_high = clip_ratio_high if clip_ratio_high is not None else clip_ratio
-        clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-
         loss, mbs_metrics_data = policy_loss(
-            task_type=self.task_type,
-            loss_type=self.cfg.algorithm.loss_type,
-            loss_agg_func=self.loss_agg_func,
-            logprobs=logprobs,
-            old_logprobs=old_logprobs,
-            advantages=advantages,
-            clip_ratio_c=clip_ratio_c,
-            clip_ratio_low=clip_ratio_low,
-            clip_ratio_high=clip_ratio_high,
-            loss_mask=loss_mask,
-            clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
-            clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
+            **build_policy_loss_kwargs(
+                task_type=self.task_type,
+                algorithm_cfg=self.cfg.algorithm,
+                loss_agg_func=self.loss_agg_func,
+                logprobs=logprobs,
+                old_logprobs=old_logprobs,
+                advantages=advantages,
+                loss_mask=loss_mask,
+                clip_ratio_c=self.cfg.algorithm.get("clip_ratio_c", 3.0),
+                ref_logprobs=ref_logprobs,
+                rollout_logprobs=m_batch.get("rollout_logprobs"),
+            )
         )
 
         entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = self.loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
@@ -555,36 +549,15 @@ class MAFSDPActor(FSDPActor):
         """
         with self.worker_timer():
             if batch.get("advantages", None) is None:
-                mask = batch["response_mask"]
-                logprob = batch.get("recomputed_logprobs")
-                if logprob is None:
-                    logprob = batch.get("rollout_logprobs")
-
                 advantages, _ = calculate_adv_and_returns(
-                    task_type=self.task_type,
-                    adv_type=self.cfg.algorithm.adv_type,
-                    advantage_mode=self.cfg.algorithm.advantage_mode,
-                    rewards=batch["rewards"].to(self.torch_platform.current_device()),
-                    loss_mask=[
-                        row.to(self.torch_platform.current_device()) for row in mask
-                    ],
-                    num_sequence=len(batch["input_ids"]),
-                    group_size=self.cfg.algorithm.group_size,
-                    idx_to_traj=batch["idx_to_traj"],
-                    kl_beta=self.reinpp_kl_beta,
-                    kl_penalty_type=self.kl_penalty_type,
-                    logprob=[
-                        row.to(self.torch_platform.current_device()) for row in logprob
-                    ],
-                    ref_logprob=[
-                        row.to(self.torch_platform.current_device())
-                        for row in batch["ref_logprobs"]
-                    ]
-                    if "ref_logprobs" in batch
-                    else None,
-                    use_reinpp_baseline=self.cfg.algorithm.get(
-                        "use_reinpp_baseline", False
-                    ),
+                    **build_dynamic_advantage_kwargs(
+                        batch,
+                        self.cfg.algorithm,
+                        task_type=self.task_type,
+                        device=self.torch_platform.current_device(),
+                        kl_beta=self.reinpp_kl_beta,
+                        kl_penalty_type=self.kl_penalty_type,
+                    )
                 )
                 batch["advantages"] = [row.cpu() for row in advantages]
 

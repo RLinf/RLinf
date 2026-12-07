@@ -412,6 +412,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "loss_mask": batch.get("loss_mask", None),
                 "loss_mask_sum": batch.get("loss_mask_sum", None),
                 "advantage_mode": algorithm_cfg.get("advantage_mode", None),
+                "algorithm_cfg": algorithm_cfg,
             }
             if normalize_jointly:
                 kwargs["normalize_advantages"] = False
@@ -1112,12 +1113,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "log_logprob_diagnostics": self.cfg.algorithm.get(
                 "log_logprob_diagnostics", False
             ),
+            "algorithm_cfg": self.cfg.algorithm,
+            "importance_sampling_fix": bool(
+                self.cfg.algorithm.get("importance_sampling_fix", False)
+            ),
+            "importance_sampling_clip": self.cfg.algorithm.get(
+                "importance_sampling_clip", None
+            ),
         }
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             loss_kwargs["rollout_logprobs"] = micro_batch["rollout_logprobs"]
-            loss_kwargs["importance_sampling_clip"] = (
-                self.cfg.algorithm.importance_sampling_clip
-            )
 
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.GR00T_N1D6,
