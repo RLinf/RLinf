@@ -4004,16 +4004,33 @@ install_liberoplus_env() {
 
 install_behavior_env() {
     local behavior_dir cuda_version
+    local behavior_repo="${GITHUB_PREFIX}https://github.com/RLinf/BEHAVIOR-1K.git"
+    local behavior_ref=34c155b1420211fa8574ddc165fc1d69b542d767
     behavior_dir=$(clone_or_reuse_repo BEHAVIOR_PATH "$VENV_DIR/BEHAVIOR-1K" \
-        "${GITHUB_PREFIX}https://github.com/RLinf/BEHAVIOR-1K.git" -b RLinf/v3.9 --depth 1)
+        "$behavior_repo" -b RLinf/v3.9 --depth 1)
+    if [[ -z "${BEHAVIOR_PATH:-}" && ! -L "$VENV_DIR/BEHAVIOR-1K" ]] &&
+        [[ "$(git -C "$behavior_dir" rev-parse HEAD)" != "$behavior_ref" ]]; then
+        if ! git -C "$behavior_dir" cat-file -e "${behavior_ref}^{commit}" 2>/dev/null; then
+            git -C "$behavior_dir" fetch --depth 1 "$behavior_repo" "$behavior_ref"
+        fi
+        git -C "$behavior_dir" checkout --detach "$behavior_ref"
+    fi
     cuda_version=$(python -c 'import torch; print(torch.version.cuda or "")')
 
+    local -a sdk_env=()
+    if [ "$USE_MIRRORS" -eq 1 ]; then
+        sdk_env+=("PIP_INDEX_URL=${PIP_INDEX_URL:-$UV_DEFAULT_INDEX}")
+    fi
     pushd "$behavior_dir" >/dev/null
-    ./setup.sh --cuda-version "$cuda_version" --omnigibson --bddl --joylo \
+    env "${sdk_env[@]}" ./setup.sh --cuda-version "$cuda_version" --omnigibson --bddl --joylo \
         --confirm-no-conda --accept-nvidia-eula
     uv pip install "warp-lang==1.12.0" "dm_tree>=0.1.9" "hydra-core>=1.3.2" \
         "msgpack>=1.1.0" "gspread>=6.2.1" "open3d>=0.19.0" av "numpy<2"
     popd >/dev/null
+    export OMNI_KIT_ACCEPT_EULA=YES
+    if ! grep -q '^export OMNI_KIT_ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
+        echo 'export OMNI_KIT_ACCEPT_EULA=YES' >> "$VENV_DIR/bin/activate"
+    fi
     uv pip uninstall flash-attn || true
     uv pip install ml_dtypes==0.5.3 "huggingface-hub>=0.34.4,<1"
 }
