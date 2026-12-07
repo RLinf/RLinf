@@ -53,7 +53,21 @@ class Pi0RLConfig:
     chunk_critic_input: bool = False
     train_expert_only: bool = False
     is_nft: bool = False
+    rl_mode: str = "default"
     config_name: str = ""
+
+    def __post_init__(self) -> None:
+        if self.rl_mode not in {"default", "art"}:
+            raise ValueError(
+                f"openpi.rl_mode must be 'default' or 'art', got {self.rl_mode!r}"
+            )
+        if self.rl_mode == "art" and (
+            self.is_nft or self.noise_method != "flow_ode" or self.noise_level != 0
+        ):
+            raise ValueError(
+                "OpenPi ART requires is_nft=False, noise_method='flow_ode', "
+                "and noise_level=0.0"
+            )
 
 
 PrefixKV = tuple[torch.Tensor, tuple[tuple[torch.Tensor, torch.Tensor], ...]]
@@ -70,11 +84,13 @@ class _DenoiseProbeInputs:
         *,
         image_features: ImageFeatures | None,
         prefix_kv: PrefixKV | None,
+        env_dim: int | None = None,
     ) -> None:
         self.chains = chains
         self.denoise_inds = denoise_inds
         self.image_features = image_features
         self.prefix_kv = prefix_kv
+        self.env_dim = env_dim
         if prefix_kv is not None:
             observation = Observation(
                 images={}, image_masks={}, state=observation.state
@@ -85,7 +101,7 @@ class _DenoiseProbeInputs:
 
 
 class Pi0RL(EnvIO, Pi0):
-    """On-policy flow RL (PPO / GRPO / NFT) inheriting vendored Pi0."""
+    """Flow RL (PPO / GRPO / NFT / ART) inheriting vendored Pi0."""
 
     def __init__(
         self,
@@ -119,7 +135,12 @@ class Pi0RL(EnvIO, Pi0):
             hidden = (1024, 512, 256) if rl_cfg.value_after_vlm else (512, 256, 128)
             if any(
                 name in rl_cfg.config_name
-                for name in ("pi05_maniskill", "pi05_libero", "pi05_droid_polaris")
+                for name in (
+                    "pi05_maniskill",
+                    "pi05_libero",
+                    "pi05_droid_polaris",
+                    "pi05_droid_robolab",
+                )
             ):
                 hidden = (1024, 512, 256)
             if rl_cfg.value_head_hidden_sizes is not None:
@@ -149,6 +170,13 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         self._mark_fsdp_wrap_names()
+
+    def train(self, mode: bool = True) -> Pi0RL:
+        """Keep the frozen vision encoder identical in rollout and actor replay."""
+        super().train(mode)
+        if self.rl_cfg.train_expert_only:
+            self.img.eval()
+        return self
 
     @property
     def _no_split_modules(self) -> list[str] | None:
@@ -199,21 +227,33 @@ class Pi0RL(EnvIO, Pi0):
         *,
         noise: torch.Tensor | None = None,
         rng: torch.Generator | None = None,
+        art_anchor_noise: torch.Tensor | None = None,
+        env_name: str | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Sample action chunks; ``art_anchor_noise`` adds ``art_anchor`` in ART train mode."""
         del kwargs
+        io_spec = self._env_io(env_name)
+        repack_name = self.config_name if io_spec is None else io_spec.config_name
         repacked = repack_env_obs(
-            self.config_name,
+            repack_name,
             env_obs,
             select_state=self._select_configured_state,
         )
         observation = self._observation_dict_to_device(
-            self.input_transform(repacked, transpose=False)
+            self.input_transform(repacked, transpose=False, env_name=env_name)
         )
         if mode == "eval":
-            return self._predict_eval(observation, noise=noise, rng=rng)
+            return self._predict_eval(
+                observation, noise=noise, rng=rng, env_name=env_name
+            )
         actions, result = self._predict_train(
-            observation, noise=noise, rng=rng, compute_values=compute_values
+            observation,
+            noise=noise,
+            rng=rng,
+            compute_values=compute_values,
+            art_anchor_noise=art_anchor_noise,
+            env_name=env_name,
         )
         # Match OpenPI: stash raw env obs so the actor can re-transform.
         result["forward_inputs"].update(_clone_replay_obs(repacked))
@@ -226,9 +266,13 @@ class Pi0RL(EnvIO, Pi0):
         noise: torch.Tensor | None,
         rng: torch.Generator | None,
         compute_values: bool,
+        art_anchor_noise: torch.Tensor | None = None,
+        env_name: str | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         rl_cfg = self.rl_cfg
         device = self.device
+        io_spec = self._env_io(env_name)
+        env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
         observation = preprocess_observation(observation, train=False)
         B = observation.state.shape[0]
         num_steps = self.num_steps
@@ -251,7 +295,13 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         collect_nft = rl_cfg.is_nft
-        if rl_cfg.joint_logprob or collect_nft:
+        collect_art = rl_cfg.rl_mode == "art"
+        if art_anchor_noise is not None and not collect_art:
+            raise ValueError(
+                "art_anchor_noise requires openpi.rl_mode='art', "
+                f"got {rl_cfg.rl_mode!r}."
+            )
+        if rl_cfg.joint_logprob or collect_nft or collect_art:
             chosen_per_step = torch.arange(num_steps, device=device)
             denoise_inds = chosen_per_step[None].expand(B, -1).contiguous()
         else:
@@ -323,9 +373,7 @@ class Pi0RL(EnvIO, Pi0):
         x_0 = x_t
         chains_tensor = torch.stack(chains, dim=1).contiguous()
         log_probs_stacked = torch.stack(log_probs, dim=1)
-        log_probs_stacked = log_probs_stacked[
-            :, :, : self.action_chunk, : self.action_env_dim
-        ]
+        log_probs_stacked = log_probs_stacked[:, :, : self.action_chunk, :env_dim]
         if rl_cfg.joint_logprob:
             log_probs_picked = log_probs_stacked.mean(dim=1)
         else:
@@ -341,7 +389,7 @@ class Pi0RL(EnvIO, Pi0):
         else:
             prev_values = torch.zeros((B, 1), device=device, dtype=torch.float32)
 
-        actions = self.decode_actions(x_0, observation.state)
+        actions = self.decode_actions(x_0, observation.state, env_name=env_name)
 
         forward_inputs: dict[str, torch.Tensor] = {
             "chains": chains_tensor,
@@ -354,6 +402,23 @@ class Pi0RL(EnvIO, Pi0):
         if nft_state is not None:
             forward_inputs.update(nft_state)
             forward_inputs["nft_x0"] = x_0.detach()
+        if collect_art:
+            forward_inputs.update(
+                art_endpoint=x_0[:, : self.action_chunk, :env_dim]
+                .detach()
+                .contiguous(),
+                art_states=chains_tensor[:, :-1].detach().contiguous(),
+                art_sigmas=timesteps[:-1][None].expand(B, -1).contiguous(),
+                art_sigmas_next=timesteps[1:][None].expand(B, -1).contiguous(),
+            )
+            if art_anchor_noise is not None:
+                forward_inputs["art_anchor"] = self._art_anchor(
+                    observation,
+                    art_anchor_noise,
+                    kv_cache,
+                    prefix_mask,
+                    env_dim=env_dim,
+                )
 
         return actions, {
             "prev_logprobs": log_probs_picked,
@@ -361,6 +426,79 @@ class Pi0RL(EnvIO, Pi0):
             "forward_inputs": forward_inputs,
             "model_actions": x_0,
         }
+
+    def _art_anchor(
+        self,
+        observation: Observation,
+        reference_noise: torch.Tensor,
+        kv_cache: tuple,
+        prefix_mask: torch.Tensor,
+        *,
+        env_dim: int | None = None,
+    ) -> torch.Tensor:
+        """Average the ODE endpoints of ``+reference_noise`` and ``-reference_noise``.
+
+        Every row shares the reference noise, so the anchor depends on the
+        observation and estimates its mean executed chunk; two endpoints need
+        not equal the true mean. It draws no random numbers, so enabling it
+        leaves sampled actions unchanged.
+        """
+        shape = (
+            observation.state.shape[0],
+            self.action_horizon,
+            self.model_action_dim,
+        )
+        try:
+            reference = torch.broadcast_to(
+                reference_noise.to(device=self.device, dtype=torch.float32), shape
+            )
+        except RuntimeError as error:
+            raise ValueError(
+                f"art_anchor_noise must broadcast to {shape}, "
+                f"got {tuple(reference_noise.shape)}."
+            ) from error
+        endpoint_sum = sum(
+            self._flow_ode_endpoint(
+                observation, sign * reference, kv_cache, prefix_mask
+            )
+            for sign in (1.0, -1.0)
+        )
+        anchor = 0.5 * endpoint_sum
+        dim = self.action_env_dim if env_dim is None else env_dim
+        return anchor[:, : self.action_chunk, :dim].contiguous()
+
+    def _flow_ode_endpoint(
+        self,
+        observation: Observation,
+        x_t: torch.Tensor,
+        kv_cache: tuple,
+        prefix_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Integrate the deterministic flow ODE from ``x_t`` with a cached prefix."""
+        batch_size = x_t.shape[0]
+        timesteps = rl_sampler.get_timesteps(self.num_steps, x_t.device)
+        idx_step = torch.empty(batch_size, device=x_t.device, dtype=torch.long)
+        for idx in range(self.num_steps):
+            t_tensor = torch.full(
+                (batch_size,),
+                float(timesteps[idx].item()),
+                device=x_t.device,
+                dtype=torch.float32,
+            )
+            suffix_act = self.run_suffix(
+                observation, x_t, t_tensor, kv_cache, prefix_mask
+            )
+            v_t = self.velocity_from_suffix(suffix_act).to(torch.float32)
+            idx_step.fill_(idx)
+            x_t, _ = rl_sampler.sample_mean_var(
+                x_t.to(torch.float32),
+                v_t,
+                idx_step,
+                noise_method="flow_ode",
+                noise_level=0.0,
+                num_steps=self.num_steps,
+            )
+        return x_t
 
     def _init_nft_state(
         self,
@@ -413,7 +551,10 @@ class Pi0RL(EnvIO, Pi0):
         )
 
     def _observation_from_forward_inputs(
-        self, forward_inputs: dict[str, torch.Tensor]
+        self,
+        forward_inputs: dict[str, torch.Tensor],
+        *,
+        env_name: str | None = None,
     ) -> Observation:
         """Rebuild the rollout observation so actor logprobs match sampling.
 
@@ -424,7 +565,9 @@ class Pi0RL(EnvIO, Pi0):
         """
         has_raw_obs = any(key.startswith("observation/") for key in forward_inputs)
         if has_raw_obs:
-            processed = self.input_transform(forward_inputs, transpose=False)
+            processed = self.input_transform(
+                forward_inputs, transpose=False, env_name=env_name
+            )
             observation = self._observation_dict_to_device(processed)
         else:
             images: dict[str, torch.Tensor] = {}
@@ -457,6 +600,8 @@ class Pi0RL(EnvIO, Pi0):
             return self.default_forward(**kwargs)
         if forward_type == ForwardType.NFT:
             return self.nft_forward(**kwargs)
+        if forward_type == ForwardType.ART:
+            return self.art_forward(**kwargs)
         if forward_type == ForwardType.SFT:
             return super().sft_forward(**kwargs)
         raise NotImplementedError(
@@ -467,6 +612,7 @@ class Pi0RL(EnvIO, Pi0):
         self,
         forward_inputs: dict[str, torch.Tensor] | _DenoiseProbeInputs,
         *,
+        env_name: str | None = None,
         denoise_probe: Literal["capture", "score"] | None = None,
         replay_cache: ReplayCache = "observation",
         **kwargs,
@@ -482,16 +628,22 @@ class Pi0RL(EnvIO, Pi0):
         image_features = None
         prefix_kv = None
         capture_prefix_kv = denoise_probe == "capture" and replay_cache == "prefix"
+        io_spec = self._env_io(env_name)
+        env_dim = self.action_env_dim if io_spec is None else io_spec.action_env_dim
         if isinstance(forward_inputs, _DenoiseProbeInputs):
             chains = forward_inputs.chains
             denoise_inds = forward_inputs.denoise_inds
             observation = forward_inputs.observation
             image_features = forward_inputs.image_features
             prefix_kv = forward_inputs.prefix_kv
+            if forward_inputs.env_dim is not None:
+                env_dim = forward_inputs.env_dim
         else:
             chains = forward_inputs["chains"]
             denoise_inds = forward_inputs["denoise_inds"]
-            observation = self._observation_from_forward_inputs(forward_inputs)
+            observation = self._observation_from_forward_inputs(
+                forward_inputs, env_name=env_name
+            )
             if denoise_probe == "capture" and replay_cache == "vision":
                 with torch.no_grad():
                     image_features = self.embed_images(observation)
@@ -549,12 +701,8 @@ class Pi0RL(EnvIO, Pi0):
             )
             if denoise_probe is not None:
                 probe_stats = {
-                    "denoise_mean": x_t_mean[
-                        :, : self.action_chunk, : self.action_env_dim
-                    ].detach(),
-                    "denoise_std": x_t_std[
-                        :, : self.action_chunk, : self.action_env_dim
-                    ].detach(),
+                    "denoise_mean": x_t_mean[:, : self.action_chunk, :env_dim].detach(),
+                    "denoise_std": x_t_std[:, : self.action_chunk, :env_dim].detach(),
                 }
                 if denoise_probe == "score":
                     return probe_stats
@@ -577,7 +725,7 @@ class Pi0RL(EnvIO, Pi0):
                 )
 
         log_probs = torch.stack(step_logprobs, dim=1)
-        log_probs = log_probs[:, :, : self.action_chunk, : self.action_env_dim].float()
+        log_probs = log_probs[:, :, : self.action_chunk, :env_dim].float()
         if rl_cfg.joint_logprob:
             log_probs = log_probs.mean(dim=1)
         else:
@@ -593,7 +741,7 @@ class Pi0RL(EnvIO, Pi0):
             values = torch.zeros(B, device=device, dtype=torch.float32)
 
         entropy = torch.stack(step_entropy, dim=1)
-        entropy = entropy[:, :, : self.action_chunk, : self.action_env_dim]
+        entropy = entropy[:, :, : self.action_chunk, :env_dim]
         if rl_cfg.noise_method == "flow_noise":
             entropy = entropy.mean(dim=[1, 2, 3], keepdim=False)[:, None]
         else:
@@ -612,17 +760,57 @@ class Pi0RL(EnvIO, Pi0):
                     observation,
                     image_features=image_features,
                     prefix_kv=(prefix_mask, kv_cache) if capture_prefix_kv else None,
+                    env_dim=env_dim,
                 ),
             }
         return result
 
-    def nft_forward(self, forward_inputs: dict[str, torch.Tensor], **kwargs):
-        """Compute velocity v_theta at explicit (x_t, timesteps) for NFT loss."""
-        nft_inputs = kwargs["nft_inputs"]
-        observation = self._observation_from_forward_inputs(forward_inputs)
+    def nft_forward(
+        self,
+        forward_inputs: dict[str, torch.Tensor],
+        *,
+        env_name: str | None = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """Predict NFT velocities on the configured action chunk."""
+        result = self._velocity_forward(
+            forward_inputs,
+            kwargs["nft_inputs"],
+            kwargs.get("compute_values", False),
+            env_name=env_name,
+        )
+        result["v_theta"] = result["v_theta"][:, : self.action_chunk, :]
+        return result
+
+    def art_forward(
+        self,
+        forward_inputs: dict[str, torch.Tensor],
+        *,
+        env_name: str | None = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """Predict ART velocities over the full cached denoising state."""
+        return self._velocity_forward(
+            forward_inputs,
+            kwargs["art_inputs"],
+            False,
+            env_name=env_name,
+        )
+
+    def _velocity_forward(
+        self,
+        forward_inputs: dict[str, torch.Tensor],
+        state_inputs: dict[str, torch.Tensor],
+        compute_values: bool,
+        *,
+        env_name: str | None = None,
+    ) -> dict[str, Any]:
+        observation = self._observation_from_forward_inputs(
+            forward_inputs, env_name=env_name
+        )
         device = self.device
-        x_t = nft_inputs["x_t"].to(device)
-        t = nft_inputs["timesteps"].to(device)
+        x_t = state_inputs["x_t"].to(device)
+        t = state_inputs["timesteps"].to(device)
         if t.dim() > 1:
             t = t.reshape(t.shape[0], -1)[:, 0]
         prefix_out, prefix_mask, kv_cache = self._build_prefix_cache_for_actor(
@@ -630,9 +818,8 @@ class Pi0RL(EnvIO, Pi0):
         )
         suffix_act = self.run_suffix(observation, x_t, t, kv_cache, prefix_mask)
         v_theta = self.velocity_from_suffix(suffix_act)
-        v_theta = v_theta[:, : self.action_chunk, :]
         result: dict[str, Any] = {"v_theta": v_theta, "x_t": x_t, "timesteps": t}
-        if kwargs.get("compute_values") and self.rl_cfg.add_value_head:
+        if compute_values and self.rl_cfg.add_value_head:
             if self.rl_cfg.value_after_vlm:
                 result["values"] = rl_sampler.value_from_prefix(
                     self.value_head,
