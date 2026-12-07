@@ -60,7 +60,7 @@ run_eval_cmd() {
     fi
 
     echo "${cmd[*]}" | tee "${log_file}"
-    "${cmd[@]}" 2>&1 | tee -a "${log_file}"
+    "${cmd[@]}" 2>&1 | tee -i -a "${log_file}"
 }
 
 run_mani_ood_eval() {
