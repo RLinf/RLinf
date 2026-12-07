@@ -137,7 +137,7 @@ Setup and Run
 
       **4. Collect reward-guided demonstrations**
 
-      Start a two-node Ray cluster linking the Franka control node (rank 0) and the GPU node (rank 1) per :doc:`../../guides/realworld_robot`. Configure ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` with your robot IP, serial ports, camera serials, and ``reward.model.camera_keys``, then launch demonstration collection with the trained checkpoint from the GPU node, where the reward worker's training dependencies are installed:
+      Start a two-node Ray cluster linking the Franka control node (rank 0) and the GPU node (rank 1) per :doc:`../../guides/realworld_robot`. Configure ``examples/embodiment/config/realworld_collect_dexhand_data.yaml`` with your robot IP, serial ports, camera serials, and ``reward.model.camera_keys``, then launch demonstration collection from the GPU node with the trained checkpoint:
 
       .. code-block:: bash
 

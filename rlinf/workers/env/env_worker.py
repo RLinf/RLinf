@@ -371,10 +371,6 @@ class EnvWorker(Worker):
         reward_camera_keys = self.cfg.reward.model.get("camera_keys", None)
         if reward_camera_keys:
             override_cfg["reward_camera_keys"] = list(reward_camera_keys)
-        # A driver-launched service keeps training imports off the robot node.
-        service_name = self.cfg.reward.get("service_name", None)
-        if service_name:
-            override_cfg["reward_service_name"] = service_name
         setattr(env_cfg, "override_cfg", OmegaConf.create(override_cfg))
 
     def _setup_env_and_wrappers(

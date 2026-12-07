@@ -1040,59 +1040,54 @@ def test_franka_reward_model_probability_above_threshold_is_success(
     assert env._success_hold_counter == (3 if expected else 0)
 
 
-def test_franka_reward_service_name_uses_the_light_client(monkeypatch):
-    import rlinf.utils.realworld_reward as realworld_reward
+def test_franka_env_launches_its_reward_worker_at_the_reward_placement(
+    monkeypatch,
+):
     from rlinf.envs.real.franka.base import FrankaEnvConfig
+    from rlinf.workers.reward.embodied_reward_worker import EmbodiedRewardWorker
 
-    calls = []
+    launched = []
 
-    class Client:
-        def __init__(self, name):
-            calls.append(name)
+    class Group:
+        def init_worker(self):
+            return SimpleNamespace(wait=lambda: None)
 
         def compute_reward(self, _batch):
             return SimpleNamespace(wait=lambda: [np.array([0.95], dtype=np.float32)])
 
-    monkeypatch.setattr(realworld_reward, "RealWorldRewardClient", Client)
+    def launch(**kwargs):
+        launched.append(kwargs)
+        return Group()
+
+    monkeypatch.setattr(EmbodiedRewardWorker, "launch_for_realworld", launch)
     env = FrankaEnv.__new__(FrankaEnv)
     env.config = FrankaEnvConfig(
         use_reward_model=True,
         reward_worker_cfg={"reward_threshold": 0.9},
-        reward_service_name="reward-service",
+        reward_worker_node_rank=1,
+        reward_worker_node_group="gpu",
+        reward_worker_hardware_rank=0,
         enable_gripper_penalty=False,
     )
+    env.env_idx, env.env_worker_rank, env.node_rank = 0, 0, 0
     env._success_hold_counter = 0
 
     env._setup_reward_worker()
 
-    assert calls == ["reward-service"]
-    assert isinstance(env._reward_worker, Client)
+    assert launched == [
+        {
+            "reward_cfg": {"reward_threshold": 0.9},
+            "node_rank": 1,
+            "node_group_label": "gpu",
+            "hardware_rank": 0,
+            "env_idx": 0,
+            "worker_rank": 0,
+        }
+    ]
     reward = env._calc_step_reward(
         {"frames": {"wrist_1": np.zeros((4, 4, 3), dtype=np.uint8)}}
     )
     assert reward == 1.0
-
-
-def test_realworld_reward_client_matches_the_worker_group_calls(monkeypatch):
-    import ray
-
-    from rlinf.utils.realworld_reward import RealWorldRewardClient
-
-    class Method:
-        def remote(self, observations):
-            return ("ref", observations)
-
-    actor = SimpleNamespace(compute_reward=Method())
-    monkeypatch.setattr(ray, "get_actor", lambda name, namespace: actor)
-    monkeypatch.setattr(
-        ray, "get", lambda ref: np.array([[0.5]]) if ref[0] == "ref" else None
-    )
-
-    client = RealWorldRewardClient("reward-service")
-    result = client.compute_reward({"reward_images": np.zeros((1, 2, 4, 4, 3))})
-
-    assert result.wait()[0].tolist() == [[0.5]]
-    client._close()
 
 
 def test_direct_gello_stream_keeps_both_arm_commands_concurrent():

@@ -21,7 +21,6 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.config import validate_cfg
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.utils.realworld_reward import launch_reward_service_for_cfg
 from rlinf.workers.env.async_env_worker import AsyncEnvWorker
 from rlinf.workers.reward.reward_worker import EmbodiedRewardWorker
 from rlinf.workers.rollout.hf.async_huggingface_worker import (
@@ -43,17 +42,6 @@ def main(cfg) -> None:
     )
     component_placement = HybridComponentPlacement(cfg, cluster)
 
-    # Real-world reward model: served from the driver so robot nodes need no
-    # training dependencies; env workers receive only the service name.
-    reward_service = launch_reward_service_for_cfg(cfg, component_placement, cluster)
-    try:
-        _run(cfg, cluster, component_placement)
-    finally:
-        if reward_service is not None:
-            reward_service.close()
-
-
-def _run(cfg, cluster, component_placement) -> None:
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
 

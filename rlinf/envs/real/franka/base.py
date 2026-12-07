@@ -118,9 +118,6 @@ class FrankaEnvConfig:
     reward_worker_node_group: Optional[str] = None
     reward_image_key: Optional[str] = None
     reward_camera_keys: Optional[list[str]] = None
-    # Name of a driver-owned RealWorldRewardService; when set, the env calls it
-    # instead of importing and launching the reward worker itself.
-    reward_service_name: Optional[str] = None
 
     # Poses use xyz position and xyz Euler orientation; the env converts to quaternions.
     target_ee_pose: np.ndarray = field(
@@ -341,13 +338,9 @@ class FrankaEnv(gym.Env):
                 "use_reward_model=True but reward_worker_cfg is not provided in env override_cfg."
             )
 
-        if self.config.reward_service_name is not None:
-            from rlinf.utils.realworld_reward import RealWorldRewardClient
-
-            self._reward_worker = RealWorldRewardClient(self.config.reward_service_name)
-            return
-
-        from rlinf.workers.reward.reward_worker import EmbodiedRewardWorker
+        # The light module keeps training dependencies off the robot node; the
+        # worker itself runs at the configured reward placement.
+        from rlinf.workers.reward.embodied_reward_worker import EmbodiedRewardWorker
 
         reward_node_rank = self.config.reward_worker_node_rank
         if reward_node_rank is None:

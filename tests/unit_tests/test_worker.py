@@ -21,6 +21,7 @@ import logging
 # limitations under the License.
 import os
 import pickle
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1206,6 +1207,26 @@ def test_standalone_reward_worker_scores_multi_view_images(cluster: Cluster):
 
     assert rewards.shape == (1, 1) and rewards.device.type == "cpu"
     assert 0.0 < rewards.item() < 1.0
+
+
+def test_embodied_reward_worker_imports_without_training_dependencies():
+    # Robot control nodes import this module to launch the reward worker.
+    code = (
+        "import sys\n"
+        "import rlinf.workers.reward.embodied_reward_worker\n"
+        "heavy = ('transformers', 'accelerate', 'peft', 'PIL',\n"
+        "         'rlinf.hybrid_engines.fsdp.fsdp_model_manager')\n"
+        "print([name for name in heavy if name in sys.modules])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "[]"
 
 
 def _async_sac_actor():

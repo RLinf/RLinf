@@ -43,7 +43,7 @@ import time
 import hydra
 import numpy as np
 import torch
-from omegaconf import OmegaConf, open_dict
+from omegaconf import OmegaConf
 from tqdm import tqdm
 
 from rlinf.data.schema.embodied_trajectory import TrajectoryAccumulator
@@ -507,28 +507,6 @@ def _inject_realworld_reward_cfg(cfg, component_placement, cluster):
     cfg.env.eval.override_cfg = OmegaConf.create(override_cfg)
 
 
-def _launch_reward_service(cfg):
-    """Start the reward model on the driver, if configured.
-
-    Only the service name reaches the robot env, so the control node needs no
-    training dependencies. Run this driver where those are installed.
-    """
-    override_cfg = cfg.env.eval.get("override_cfg", {})
-    if not override_cfg.get("use_reward_model", False):
-        return None
-    from rlinf.utils.realworld_reward import launch_realworld_reward_service
-
-    owner = launch_realworld_reward_service(override_cfg)
-    try:
-        # Hydra configs are structs; this key is new.
-        with open_dict(cfg.env.eval.override_cfg):
-            cfg.env.eval.override_cfg.reward_service_name = owner.service_name
-    except BaseException:
-        owner.close()
-        raise
-    return owner
-
-
 @hydra.main(
     version_base="1.1", config_path="config", config_name="realworld_collect_data"
 )
@@ -536,17 +514,12 @@ def main(cfg):
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ComponentPlacement(cfg, cluster)
     _inject_realworld_reward_cfg(cfg, component_placement, cluster)
-    reward_owner = _launch_reward_service(cfg)
-    try:
-        env_placement = component_placement.get_strategy("env")
-        _run_collection(
-            lambda: DataCollector.create_group(cfg).launch(
-                cluster, name=cfg.env.group_name, placement_strategy=env_placement
-            )
+    env_placement = component_placement.get_strategy("env")
+    _run_collection(
+        lambda: DataCollector.create_group(cfg).launch(
+            cluster, name=cfg.env.group_name, placement_strategy=env_placement
         )
-    finally:
-        if reward_owner is not None:
-            reward_owner.close()
+    )
 
 
 def _run_collection(launch):
