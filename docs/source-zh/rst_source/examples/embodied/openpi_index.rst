@@ -32,7 +32,7 @@ RLinf 提供与官方 JAX 数值对齐的原生 PyTorch OpenPI 实现，覆盖�
 
       在 LIBERO-Mem 上为 OpenPI π₀.₅ 引入多帧相机历史条件，完成 SFT 与评测。
 
-如需真机端到端指南（遥操作采集 → SFT → 真机部署），请参阅 :doc:`Franka π₀ <franka_pi0_sft_deploy>`、:doc:`双臂 Franka π₀.₅ <dual_franka_openpi_pytorch>`、:doc:`双臂 YAM π₀.₅ <yam_openpi>` 与 :doc:`SO-101 π₀.₅ <so101>`。
+如需真机端到端指南（遥操作采集 → SFT → 真机部署），请参阅 :doc:`双臂 ARX X5 π₀.₅ <arx5>`、:doc:`Franka π₀ <franka_pi0_sft_deploy>`、:doc:`双臂 Franka π₀.₅ <dual_franka_openpi_pytorch>`、:doc:`双臂 YAM π₀.₅ <yam_openpi>` 与 :doc:`SO-101 π₀.₅ <so101>`。
 
 .. toctree::
    :hidden:

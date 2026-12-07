@@ -375,10 +375,13 @@ def compute_rollout_metrics(
     sum_rewards = reward_scores.sum().detach().item()
     sum_end = is_end.sum().detach().item()
 
-    mean_rlen = total_decode_lengths.float().mean().detach().item()
-    var_rlen = total_decode_lengths.float().var().detach().item()
-    min_rlen, max_rlen = total_decode_lengths.float().aminmax()
-    min_rlen, max_rlen = min_rlen.detach().item(), max_rlen.detach().item()
+    if total_decode_lengths.numel() > 0:
+        mean_rlen = total_decode_lengths.float().mean().detach().item()
+        var_rlen = total_decode_lengths.float().var().detach().item()
+        min_rlen, max_rlen = total_decode_lengths.float().aminmax()
+        min_rlen, max_rlen = min_rlen.detach().item(), max_rlen.detach().item()
+    else:
+        mean_rlen = var_rlen = min_rlen = max_rlen = 0.0
 
     valid_adv = torch.masked_select(advantages, mask)
     n_valid_token = mask.sum().detach().item()
@@ -418,26 +421,33 @@ def compute_rollout_metrics(
         group=data_parallel_group,
     )
     neg_adv_min, adv_max = reduce_tensor.tolist()
+    if n_valid_token > 0:
+        adv_min = -neg_adv_min
+    else:
+        adv_min = 0.0
+        adv_max = 0.0
 
     values_metrics = None
     if "values" in rollout_batch:
         values = rollout_batch["values"].float().to(device=device)
         values = torch.masked_select(values, mask)
         sum_values = values.to(torch.float64).sum().detach().item()
-        n_valid_values = values.numel()
+        n_values = values.numel()
         reduce_value_sum = torch.as_tensor(
-            [sum_values, n_valid_values],
+            [sum_values, n_values],
             device=device,
-            dtype=torch.float32,
+            dtype=torch.float64,
         )
         torch.distributed.all_reduce(
             reduce_value_sum,
             op=torch.distributed.ReduceOp.SUM,
             group=data_parallel_group,
         )
-        sum_values, n_valid_values = reduce_value_sum.tolist()
-
-        if values.numel() > 0:
+        total_values_sum, total_values_count = reduce_value_sum.tolist()
+        mean_value = (
+            total_values_sum / total_values_count if total_values_count > 0 else 0.0
+        )
+        if n_values > 0:
             max_value = torch.max(values).detach().item()
             neg_min_value = -torch.min(values).detach().item()
         else:
@@ -454,27 +464,32 @@ def compute_rollout_metrics(
             group=data_parallel_group,
         )
         neg_min_value, max_value = reduce_value_tensor.tolist()
+        if total_values_count > 0:
+            min_value = -neg_min_value
+        else:
+            min_value = 0.0
+            max_value = 0.0
 
         values_metrics = {
-            "values_mean": (sum_values / n_valid_values if n_valid_values > 0 else 0.0),
-            "values_max": max_value if n_valid_values > 0 else 0.0,
-            "values_min": -neg_min_value if n_valid_values > 0 else 0.0,
+            "values_mean": mean_value,
+            "values_max": max_value,
+            "values_min": min_value,
         }
 
     rollout_metrics = {
         "total_num_sequence": num_seq,
-        "prompt_length": sum_plen / num_seq,
-        "response_length": sum_rlen / num_seq,
+        "prompt_length": sum_plen / num_seq if num_seq > 0 else 0.0,
+        "response_length": sum_rlen / num_seq if num_seq > 0 else 0.0,
         "average_response_length": mean_rlen,
         "variance_of_response_length": var_rlen,
         "max_of_response_length": max_rlen,
         "min_of_response_length": min_rlen,
-        "total_length": (sum_plen + sum_rlen) / num_seq,
-        "reward_scores": sum_rewards / num_seq,
-        "fraction_of_samples_properly_ended": sum_end / num_seq,
-        "advantages_mean": sum_adv / n_valid_token,
+        "total_length": (sum_plen + sum_rlen) / num_seq if num_seq > 0 else 0.0,
+        "reward_scores": sum_rewards / num_seq if num_seq > 0 else 0.0,
+        "fraction_of_samples_properly_ended": sum_end / num_seq if num_seq > 0 else 0.0,
+        "advantages_mean": sum_adv / n_valid_token if n_valid_token > 0 else 0.0,
         "advantages_max": adv_max,
-        "advantages_min": -neg_adv_min,
+        "advantages_min": adv_min,
     }
     if values_metrics is not None:
         rollout_metrics.update(values_metrics)
