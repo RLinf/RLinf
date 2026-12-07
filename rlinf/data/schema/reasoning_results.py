@@ -585,29 +585,47 @@ class RolloutResult:
         if self.rewards is not None and self.rewards.numel() == 0:
             device = get_current_device()
             batch = {
-                "input_ids": torch.zeros(0, dtype=torch.long, device=device),
-                "attention_mask": torch.zeros(0, dtype=torch.bool, device=device),
-                "response_mask": torch.zeros(0, dtype=torch.bool, device=device),
+                "input_ids": torch.zeros(
+                    (0, training_seq_length), dtype=torch.long, device=device
+                ),
+                "attention_mask": torch.zeros(
+                    (0, training_seq_length), dtype=torch.bool, device=device
+                ),
+                "response_mask": torch.zeros(
+                    (0, training_seq_length), dtype=torch.bool, device=device
+                ),
                 "is_end": torch.zeros(0, dtype=torch.bool, device=device),
-                "position_ids": torch.zeros(0, dtype=torch.long, device=device),
+                "position_ids": torch.zeros(
+                    (0, training_seq_length), dtype=torch.long, device=device
+                ),
                 "prompt_lengths": torch.zeros(0, dtype=torch.long, device=device),
                 "response_lengths": torch.zeros(0, dtype=torch.long, device=device),
             }
             if self.advantages is not None:
-                batch["advantages"] = torch.zeros(0, dtype=torch.float32, device=device)
+                batch["advantages"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
             if self.recomputed_logprobs is not None:
                 batch["recomputed_logprobs"] = torch.zeros(
-                    0, dtype=torch.float32, device=device
+                    (0, max_response_len), dtype=torch.float32, device=device
                 )
             if self.ref_logprobs is not None:
                 batch["ref_logprobs"] = torch.zeros(
-                    0, dtype=torch.float32, device=device
+                    (0, max_response_len), dtype=torch.float32, device=device
                 )
             if self.rewards is not None:
                 batch["rewards"] = torch.zeros(0, dtype=torch.float32, device=device)
+            if self.values is not None:
+                batch["values"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
+            if self.returns is not None:
+                batch["returns"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
             if self.rollout_logprobs is not None:
                 batch["rollout_logprobs"] = torch.zeros(
-                    0, dtype=torch.float32, device=device
+                    (0, max_response_len), dtype=torch.float32, device=device
                 )
             return batch
 
@@ -1227,6 +1245,7 @@ class DynamicRolloutResult:
                 "response_mask",
                 "recomputed_logprobs",
                 "rollout_logprobs",
+                "ref_logprobs",
                 "advantages",
                 "values",
                 "returns",
@@ -1245,6 +1264,7 @@ class DynamicRolloutResult:
             for key in [
                 "recomputed_logprobs",
                 "rollout_logprobs",
+                "ref_logprobs",
                 "advantages",
                 "values",
                 "returns",
