@@ -38,10 +38,12 @@ left_arm_joint_state, right_arm_joint_state, left_ee_joint_state and
 right_ee_joint_state action keys. Joint ordering and widths belong to task_config;
 the wrapper does not assume a particular robot or import simulator code.
 
-step returns batched observations and (N,) tensors. chunk_step returns one final
-observation/info entry and (N, H) tensors: aggregate reward and terminal flags
-occupy the last column. elapsed_steps counts submitted control steps, including
-the padded remainder after early termination; simulator step limits are conveyed
+step returns batched observations and (N,) tensors. chunk_step returns
+observation/info lists (one entry normally, or one per simulated step when
+save_video is enabled) and (N, H) tensors: aggregate reward and terminal
+flags occupy the last column. elapsed_steps counts executed steps when the
+runtime reports executed_steps and ignore_terminations is false, and
+submitted control steps otherwise; simulator step limits are conveyed
 through truncations. RLinf also enforces cfg.max_episode_steps.
 Keep enable_offload false: this adapter exposes terminal offload, not suspend/resume.
 """
@@ -328,6 +330,7 @@ class RoboDojoEnv(gym.Env):
         self._init_reset_state_ids()
         self._elapsed_steps = torch.zeros(num_envs, dtype=torch.long)
         self.prev_step_reward = torch.zeros(num_envs)
+        self._done = torch.zeros(num_envs, dtype=torch.bool)
         if record_metrics:
             self._init_metrics()
         self._init_env()
@@ -378,6 +381,7 @@ class RoboDojoEnv(gym.Env):
         if self.worker_info is None:
             if resolved_assets is not None:
                 os.environ["ROBODOJO_ASSETS_ROOT"] = resolved_assets
+            os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
             from robodojo_runtime.bridge import VectorEnv
 
             self.venv = VectorEnv(
@@ -400,13 +404,14 @@ class RoboDojoEnv(gym.Env):
         }
         if resolved_assets is not None:
             env_vars["ROBODOJO_ASSETS_ROOT"] = resolved_assets
+        env_vars.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
         # RLinf assigns GPU visibility independently of Ray GPU resources.
         env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
         self.venv = _RemoteVectorEnv(task_config, self.num_envs, env_seeds, env_vars)
 
     @property
     def elapsed_steps(self) -> torch.Tensor:
-        """Return submitted control-step counts for each slot."""
+        """Return elapsed control-step counts for each slot."""
         return self._elapsed_steps
 
     @property
@@ -420,17 +425,25 @@ class RoboDojoEnv(gym.Env):
 
     def _init_metrics(self) -> None:
         self.success_once = torch.zeros(self.num_envs, dtype=torch.bool)
+        self.success_at_end = torch.zeros(self.num_envs, dtype=torch.bool)
         self.returns = torch.zeros(self.num_envs)
 
     def _reset_metrics(self, env_idx: Any = None) -> None:
         index = slice(None) if env_idx is None else env_idx
         self._elapsed_steps[index] = 0
         self.prev_step_reward[index] = 0
+        self._done[index] = False
         if self.record_metrics:
             self.success_once[index] = False
+            self.success_at_end[index] = False
             self.returns[index] = 0
 
-    def _record_metrics(self, reward: torch.Tensor, infos: dict) -> None:
+    def _record_metrics(
+        self,
+        reward: torch.Tensor,
+        infos: dict,
+        active_mask: torch.Tensor | None = None,
+    ) -> None:
         self.returns += reward
         episode = {
             "return": self.returns.clone(),
@@ -441,10 +454,21 @@ class RoboDojoEnv(gym.Env):
             infos["success"] = torch.as_tensor(
                 infos["success"], dtype=torch.bool
             ).reshape(-1)
-            self.success_once |= infos["success"]
+            success = (
+                infos["success"]
+                if active_mask is None
+                else infos["success"] & active_mask
+            )
+            self.success_once |= success
             episode["success_once"] = self.success_once.clone()
             if self.ignore_terminations:
-                episode["success_at_end"] = infos["success"].clone()
+                if active_mask is None:
+                    self.success_at_end = infos["success"].clone()
+                else:
+                    self.success_at_end = torch.where(
+                        active_mask, infos["success"], self.success_at_end
+                    )
+                episode["success_at_end"] = self.success_at_end.clone()
         infos["episode"] = episode
 
     def _extract_obs_image(self, raw_obs: list[dict]) -> dict:
@@ -505,7 +529,11 @@ class RoboDojoEnv(gym.Env):
         return observations, {}
 
     def step(
-        self, actions: torch.Tensor | np.ndarray | dict, auto_reset: bool = True
+        self,
+        actions: torch.Tensor | np.ndarray | dict,
+        auto_reset: bool = True,
+        active_mask: torch.Tensor | None = None,
+        reward_active_mask: torch.Tensor | None = None,
     ) -> tuple[dict, torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         """Submit (N, A) or (N, H, A) actions and return aggregate chunk results."""
         if isinstance(actions, dict):
@@ -528,6 +556,16 @@ class RoboDojoEnv(gym.Env):
         raw_obs, reward, terminated, truncated, info_list = self.venv.step(actions)
         obs = self._extract_obs_image(raw_obs)
         infos = list_of_dict_to_dict_of_list(info_list)
+        active = (
+            None
+            if active_mask is None
+            else active_mask.to(dtype=torch.bool).reshape(self.num_envs)
+        )
+        reward_active = (
+            active
+            if reward_active_mask is None
+            else reward_active_mask.to(dtype=torch.bool).reshape(self.num_envs)
+        )
         terminated = (
             torch.as_tensor(terminated, dtype=torch.bool).reshape(self.num_envs).clone()
         )
@@ -538,13 +576,45 @@ class RoboDojoEnv(gym.Env):
         if self.use_custom_reward:
             current = self.cfg.reward_coef * terminated.float()
             reward = current - self.prev_step_reward if self.use_rel_reward else current
-            self.prev_step_reward = current
-        self._elapsed_steps += actions.shape[1]
-        truncated |= self.elapsed_steps >= self.cfg.max_episode_steps
-        if self.record_metrics:
-            self._record_metrics(reward, infos)
+            if reward_active is not None:
+                reward = torch.where(reward_active, reward, torch.zeros_like(reward))
+            if active is not None:
+                self.prev_step_reward = torch.where(
+                    active, current, self.prev_step_reward
+                )
+            else:
+                self.prev_step_reward = current
+        elif reward_active is not None:
+            reward = torch.where(reward_active, reward, torch.zeros_like(reward))
+        if not self.ignore_terminations and "executed_steps" in infos:
+            step_delta = torch.as_tensor(
+                infos["executed_steps"], dtype=torch.long
+            ).reshape(self.num_envs)
+        else:
+            step_delta = torch.full(
+                (self.num_envs,), actions.shape[1], dtype=torch.long
+            )
+        if active is not None:
+            self._elapsed_steps[active] += step_delta[active]
+        else:
+            self._elapsed_steps += step_delta
         if self.ignore_terminations:
             terminated.zero_()
+        truncated = (
+            truncated | (self.elapsed_steps >= self.cfg.max_episode_steps)
+        ) & ~terminated
+        if active is not None:
+            terminated = terminated & active
+            truncated = truncated & active
+            if "executed_steps" in infos:
+                executed = torch.as_tensor(infos["executed_steps"]).reshape(
+                    self.num_envs
+                )
+                infos["executed_steps"] = torch.where(
+                    active, executed, torch.zeros_like(executed)
+                )
+        if self.record_metrics:
+            self._record_metrics(reward, infos, active_mask=active)
         dones = terminated | truncated
         if auto_reset and self.auto_reset and dones.any():
             obs, infos = self._auto_reset(dones, obs, infos)
@@ -571,16 +641,103 @@ class RoboDojoEnv(gym.Env):
     def chunk_step(
         self, chunk_actions: torch.Tensor | np.ndarray
     ) -> tuple[list[dict], torch.Tensor, torch.Tensor, torch.Tensor, list[dict]]:
-        """Return one final observation and place aggregate results at chunk end."""
+        """Return observations and place aggregate results at chunk end.
+
+        Video runs step one action at a time so the recording has a frame per
+        sim step. The reward and done flags stay the chunk totals.
+        """
         if chunk_actions.ndim != 3 or chunk_actions.shape[1] == 0:
             raise ValueError("Chunk actions must have shape (N, positive horizon, A).")
-        obs, reward, terminated, truncated, infos = self.step(
-            chunk_actions, auto_reset=False
-        )
-        executed_action_count = infos.pop("executed_steps", None)
+        if self.cfg.video_cfg.save_video:
+            obs_list = []
+            reward = torch.zeros(self.num_envs, dtype=torch.float32)
+            terminated = torch.zeros(self.num_envs, dtype=torch.bool)
+            truncated = torch.zeros(self.num_envs, dtype=torch.bool)
+            already_done = self._done.clone()
+            custom_reward_paid = torch.zeros(self.num_envs, dtype=torch.bool)
+            latch_custom_reward = (
+                self.use_custom_reward
+                and not self.use_rel_reward
+                and self.ignore_terminations
+            )
+            terminal_obs: dict[str, Any] | None = None
+            executed_action_count = None
+            infos = {}
+            for index in range(chunk_actions.shape[1]):
+                if already_done.all() and obs_list:
+                    break
+                active = ~already_done
+                step_kwargs: dict[str, Any] = {
+                    "auto_reset": False,
+                    "active_mask": active,
+                }
+                if latch_custom_reward:
+                    step_kwargs["reward_active_mask"] = active & ~custom_reward_paid
+                obs, reward_t, terminated_t, truncated_t, infos = self.step(
+                    chunk_actions[:, index : index + 1],
+                    **step_kwargs,
+                )
+                obs_list.append(obs)
+                reward = reward + reward_t
+                if latch_custom_reward:
+                    custom_reward_paid = custom_reward_paid | (reward_t != 0)
+                newly_done = terminated_t | truncated_t
+                if self.auto_reset and newly_done.any():
+                    if terminal_obs is None:
+                        terminal_obs = {
+                            k: (
+                                None
+                                if v is None
+                                else (
+                                    v.clone()
+                                    if isinstance(v, torch.Tensor)
+                                    else list(v)
+                                )
+                            )
+                            for k, v in obs.items()
+                        }
+                    else:
+                        done_ids = newly_done.nonzero(as_tuple=True)[0].tolist()
+                        for k, v in obs.items():
+                            if v is None:
+                                continue
+                            if isinstance(v, torch.Tensor):
+                                terminal_obs[k][newly_done] = v[newly_done]
+                            else:
+                                for idx in done_ids:
+                                    terminal_obs[k][idx] = v[idx]
+                terminated = terminated | terminated_t
+                truncated = truncated | truncated_t
+                executed_t = infos.pop("executed_steps", None)
+                if executed_t is not None:
+                    executed_action_count = (
+                        executed_t
+                        if executed_action_count is None
+                        else executed_action_count + executed_t
+                    )
+                already_done = already_done | terminated | truncated
+            self._done = already_done
+        else:
+            obs_list = None
+            terminal_obs = None
+            step_kwargs = {"auto_reset": False}
+            if self._done.any():
+                step_kwargs["active_mask"] = ~self._done
+            obs, reward, terminated, truncated, infos = self.step(
+                chunk_actions, **step_kwargs
+            )
+            executed_action_count = infos.pop("executed_steps", None)
+            self._done = self._done | terminated | truncated
         dones = terminated | truncated
         if self.auto_reset and dones.any():
-            obs, infos = self._auto_reset(dones, obs, infos)
+            final_obs = (
+                terminal_obs
+                if terminal_obs is not None
+                else (obs if obs_list is None else obs_list[-1])
+            )
+            obs, infos = self._auto_reset(dones, final_obs, infos)
+            if obs_list is not None:
+                obs_list[-1] = obs
         shape = (self.num_envs, chunk_actions.shape[1])
         rewards = torch.zeros(shape, dtype=torch.float32)
         terminations = torch.zeros(shape, dtype=torch.bool)
@@ -592,7 +749,15 @@ class RoboDojoEnv(gym.Env):
             infos["valid_action_mask"] = valid_action_mask_from_counts(
                 executed_action_count, chunk_actions.shape[1]
             )
-        return [obs], rewards, terminations, truncations, [infos]
+        if obs_list is None:
+            obs_list = [obs]
+        return (
+            obs_list,
+            rewards,
+            terminations,
+            truncations,
+            [{}] * (len(obs_list) - 1) + [infos],
+        )
 
     def update_reset_state_ids(self, env_idx: list[int] | None = None) -> None:
         """Select grouped seeds, preserving unselected slots and fixed reset IDs."""

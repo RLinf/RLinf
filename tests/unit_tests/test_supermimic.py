@@ -522,6 +522,9 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
         def __init__(self, value):
             self._value = value
 
+        def done(self):
+            return True
+
         def wait(self):
             return self._value
 

@@ -83,9 +83,7 @@ from rlinf.utils.utils import (
     configure_batch_sizes,
     cpu_dict,
     cpu_weight_swap,
-    masked_mean,
-    seq_mean_token_mean,
-    seq_mean_token_sum,
+    get_loss_agg_func,
 )
 
 try:
@@ -137,16 +135,11 @@ class MegatronWorker(MegatronModelManager, Worker):
 
         self.kl_beta = self.cfg.algorithm.kl_beta
         self.kl_penalty_type = self.cfg.algorithm.kl_penalty_type
-        if self.cfg.algorithm.loss_agg_func == "token-mean":
-            self.loss_agg_func = masked_mean
-        elif self.cfg.algorithm.loss_agg_func == "seq-mean-token-sum":
-            self.loss_agg_func = seq_mean_token_sum
-        elif self.cfg.algorithm.loss_agg_func == "seq-mean-token-mean":
-            self.loss_agg_func = seq_mean_token_mean
-        else:
-            raise NotImplementedError(
-                f"algorithm.loss_agg_func={self.cfg.algorithm.loss_agg_func} is not supported!"
-            )
+        self.loss_agg_func = get_loss_agg_func(
+            self.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=self.cfg.algorithm,
+            default_norm_constant=self.response_len,
+        )
 
         # Actor configurations
         self.enable_dynamic_batch_size = self.cfg.runner.enable_dynamic_batch_size
@@ -1347,11 +1340,16 @@ class MegatronWorker(MegatronModelManager, Worker):
         with self.worker_timer():
             if batch["rewards"].numel() == 0:
                 batch["advantages"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
                 batch["returns"] = torch.zeros(
-                    0, dtype=torch.float32, device=batch["rewards"].device
+                    (0, self.response_len),
+                    dtype=torch.float32,
+                    device=batch["rewards"].device,
                 )
+                return batch
             prev_values = batch["values"].cuda() if "values" in batch else None
             # Prefer recomputed_logprobs, fallback to rollout_logprobs
             logprob = batch.get("recomputed_logprobs")
@@ -1386,6 +1384,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                     # Normalization of advantages is done in run_training,
                     # so we set this argument to False here
                     normalize_advantages=False,
+                    algorithm_cfg=self.cfg.algorithm,
                 )
                 batch["advantages"] = advantages
                 if returns is not None:
