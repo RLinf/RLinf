@@ -91,7 +91,7 @@ For each task, RSL-RL PPO and RLinf PPO start from the same baseline and train f
 
 Each cell shows the success rate and the number of successful episodes out of all episodes pooled across evaluation seeds 23456 and 34567. For task C, the evaluator scores velocity tracking and uses the simulated trajectory to determine whether Go2 crosses the stairs.
 
-At each control step, the evaluator compares the command used for that step with the measured planar and yaw velocities after physics, before the environment resets or updates the command. An episode succeeds when it ends without failure and enough steps meet both tracking thresholds.
+At each control step, the evaluator compares the command used for that step with the measured planar and yaw velocities after physics, before the environment resets or updates the command. Task A allows up to 0.25 m/s planar error and 0.50 rad/s yaw error, B allows 0.35 m/s and 0.60 rad/s, and C allows 0.40 m/s and 0.70 rad/s. An episode succeeds if it ends without failure and both limits are met on at least 80% of steps for A, 75% for B, or 70% for C.
 
 .. list-table::
    :header-rows: 1
