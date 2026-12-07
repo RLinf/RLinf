@@ -32,8 +32,9 @@ loss is
 Padding is excluded from both the ratio and the advantage reduction. Every
 response has the same weight regardless of length. An empty response contributes
 zero policy loss and gradient and retains its place in the batch denominator.
-The ratio, clipping fraction, and approximate KL diagnostics are averaged over
-nonempty responses.
+Each logged ratio, clipping fraction, and approximate KL averages over the
+nonempty responses in the optimizer step, across microbatches and data-parallel
+ranks. These diagnostics are zero when the entire step has no valid responses.
 
 See equations 5--7 of the `GSPO paper <https://arxiv.org/abs/2507.18071>`_.
 This implementation uses the original sequence objective with a shared advantage
