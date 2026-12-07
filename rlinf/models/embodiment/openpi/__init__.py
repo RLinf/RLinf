@@ -518,6 +518,8 @@ def _install_env_ios(model, cfg) -> None:
             config_name,
             data_kwargs=data_kwargs or None,
             model_overrides=shared_overrides,
+            runtime_model_config=model._config,
+            action_env_dim=action_env_dim,
             use_model_path_assets=False,
         )
         model.register_env_io(

@@ -1649,10 +1649,7 @@ def validate_openpi_rl_cfg(
         OmegaConf.set_struct(rollout_cfg, False)
         rollout_cfg.merge_with(rollout_override)
     for cfg in (model_cfg, rollout_cfg):
-        if cfg is not None and (
-            cfg.openpi.get("stochastic_step_range") is not None
-            or cfg.openpi.get("frozen_vision_mode", "follow_model") != "follow_model"
-        ):
+        if cfg is not None and cfg.openpi.get("stochastic_step_range") is not None:
             break
     else:
         return
@@ -1668,11 +1665,10 @@ def validate_openpi_rl_cfg(
     if rollout_cfg.openpi.get("task", "sft") != "rl" or rollout_steps != num_steps:
         raise ValueError(
             "Expected matching actor/rollout OpenPI task='rl' and num_steps "
-            "when stochastic_step_range or frozen_vision_mode is configured"
+            "when stochastic_step_range is configured"
         )
     for field in (
         "stochastic_step_range",
-        "frozen_vision_mode",
         "noise_method",
         "noise_level",
         "joint_logprob",

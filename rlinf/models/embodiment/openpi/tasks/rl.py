@@ -111,19 +111,16 @@ class Pi0RL(EnvIO, Pi0):
 
         self._mark_fsdp_wrap_names()
         logger.info(
-            "openpi[rl]: stochastic_step_range=%s frozen_vision_mode=%s",
+            "openpi[rl]: stochastic_step_range=%s",
             self._stochastic_step_range
             if not (rl_cfg.joint_logprob or rl_cfg.is_nft)
             else None,
-            rl_cfg.frozen_vision_mode,
         )
 
     def train(self, mode: bool = True) -> Pi0RL:
-        """Keep the frozen vision encoder in eval mode when configured or in ART."""
+        """Keep the frozen vision encoder identical in rollout and actor replay."""
         super().train(mode)
-        if self.rl_cfg.frozen_vision_mode == "eval" or (
-            self.rl_cfg.rl_mode == "art" and self.rl_cfg.train_expert_only
-        ):
+        if self.rl_cfg.train_expert_only:
             self.img.eval()
         return self
 

@@ -1011,7 +1011,6 @@ def test_bench2dex_recipes(
     else:
         rl_cfg = Pi0RLConfig.from_model_config(model)
         assert rl_cfg.stochastic_step_range is None
-        assert rl_cfg.frozen_vision_mode == "follow_model"
 
 
 @pytest.mark.parametrize(
@@ -1136,7 +1135,6 @@ def test_bench2dex_e2e_evaluation_recipe(compose_bench2dex_recipe):
     "override,error",
     [
         ("+rollout.model.openpi.stochastic_step_range=[0,4]", "stochastic_step_range"),
-        ("+rollout.model.openpi.frozen_vision_mode=follow_model", "frozen_vision_mode"),
         ("+rollout.model.openpi.noise_level=0.7", "noise_level"),
         ("+rollout.model.openpi.num_steps=8", "num_steps"),
         ("+rollout.model.openpi.task=eval", "task='rl'"),
@@ -1441,3 +1439,95 @@ def test_bench2dex_validation_skips_unused_eval_when_eval_disabled(
     cfg.runner.val_check_interval = 1
     with pytest.raises(ValueError, match="divisible by env worker count 3, got 16"):
         rlinf_config.validate_embodied_cfg(cfg)
+
+
+def test_openpi_install_env_ios_forwards_runtime_config_for_bench2dex(
+    monkeypatch, tmp_path
+):
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.openpi import _install_env_ios
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms import pipeline
+
+    stats_path = tmp_path / "norm_stats.json"
+    stats_path.write_text("{}")
+
+    captured = {}
+    registered = {}
+
+    def fake_build_openpi_transforms(
+        model_path,
+        config_name,
+        *,
+        data_kwargs=None,
+        model_overrides=None,
+        runtime_model_config=None,
+        action_env_dim=None,
+        use_model_path_assets=True,
+    ):
+        captured.update(
+            model_path=model_path,
+            config_name=config_name,
+            data_kwargs=data_kwargs,
+            model_overrides=model_overrides,
+            runtime_model_config=runtime_model_config,
+            action_env_dim=action_env_dim,
+            use_model_path_assets=use_model_path_assets,
+        )
+        return (["in_t"], ["out_t"])
+
+    monkeypatch.setattr(
+        pipeline, "build_openpi_transforms", fake_build_openpi_transforms
+    )
+
+    class DummyModel:
+        pi05 = True
+        action_dim = 32
+        action_horizon = 20
+        _config = Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=20,
+            max_token_len=200,
+            paligemma_variant="gemma_2b",
+            action_expert_variant="gemma_300m",
+        )
+
+        def register_env_io(
+            self,
+            env_name,
+            *,
+            config_name,
+            action_env_dim,
+            transforms,
+            output_transforms,
+        ):
+            registered[env_name] = (
+                config_name,
+                action_env_dim,
+                list(transforms),
+                list(output_transforms),
+            )
+
+    model = DummyModel()
+    cfg = OmegaConf.create(
+        {
+            "model_path": str(tmp_path),
+            "openpi": {"task": "rl", "model_action_dim": 32},
+            "envs": {
+                "task_a": {
+                    "config_name": "pi05_bench2dex",
+                    "action_dim": 23,
+                    "norm_stats_path": str(stats_path),
+                }
+            },
+        }
+    )
+    _install_env_ios(model, cfg)
+    assert captured["config_name"] == "pi05_bench2dex"
+    assert captured["runtime_model_config"] is model._config
+    assert captured["action_env_dim"] == 23
+    assert captured["use_model_path_assets"] is False
+    assert captured["data_kwargs"] == {"norm_stats_path": str(stats_path)}
+    assert registered["task_a"] == ("pi05_bench2dex", 23, ["in_t"], ["out_t"])

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any
 
 
 @dataclasses.dataclass(frozen=True)
@@ -32,7 +32,6 @@ class Pi0RLConfig:
     joint_logprob: bool = False
     ignore_last: bool = False
     stochastic_step_range: tuple[int, int] | None = None
-    frozen_vision_mode: Literal["follow_model", "eval"] = "follow_model"
     value_after_vlm: bool = False
     value_vlm_mode: str = "mean_token"
     value_head_hidden_sizes: tuple[int, ...] | None = None
@@ -79,7 +78,6 @@ class Pi0RLConfig:
             joint_logprob=bool(model_cfg.get("joint_logprob", False)),
             ignore_last=bool(model_cfg.get("ignore_last", False)),
             stochastic_step_range=step_range,
-            frozen_vision_mode=model_cfg.get("frozen_vision_mode", "follow_model"),
             value_after_vlm=bool(model_cfg.get("value_after_vlm", False)),
             value_vlm_mode=str(model_cfg.get("value_vlm_mode", "mean_token")),
             value_head_hidden_sizes=(
@@ -101,15 +99,6 @@ class Pi0RLConfig:
             or num_steps < 1
         ):
             raise ValueError(f"Expected positive integer num_steps, got {num_steps!r}")
-        if self.frozen_vision_mode not in ("follow_model", "eval"):
-            raise ValueError(
-                "Expected frozen_vision_mode='follow_model' or 'eval', "
-                f"got {self.frozen_vision_mode!r}"
-            )
-        if self.frozen_vision_mode == "eval" and not self.train_expert_only:
-            raise ValueError(
-                "frozen_vision_mode='eval' requires train_expert_only=true"
-            )
         if self.stochastic_step_range is None:
             return
         bounds = self.stochastic_step_range

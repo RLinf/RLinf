@@ -1238,7 +1238,6 @@ def tiny_openpi_rl():
                     "noise_method": "flow_sde",
                     "noise_level": 0.3,
                     "stochastic_step_range": [0, 5],
-                    "frozen_vision_mode": "eval",
                     "train_expert_only": True,
                     "value_after_vlm": True,
                     "value_head_hidden_sizes": [8],
@@ -1269,7 +1268,8 @@ def tiny_openpi_rl():
         model.to_empty(device="cpu")
         for param in model.parameters():
             torch.nn.init.normal_(param, std=0.02)
-        model.freeze_vlm()
+        if model.rl_cfg.train_expert_only:
+            model.freeze_vlm()
         model.setup_transforms(
             [Bench2DexInputs(2, 2), transforms.TokenizePrompt(_OpenPiTestTokenizer())],
             [Bench2DexOutputs(2)],
@@ -1361,16 +1361,19 @@ def test_openpi_rl_joint_logprob_keeps_all_denoising_steps(tiny_openpi_rl):
     torch.testing.assert_close(replayed["logprobs"], sampled["prev_logprobs"])
 
 
-@pytest.mark.parametrize("mode", ["eval", "follow_model"])
-def test_openpi_rl_frozen_vision_mode_survives_training_switches(tiny_openpi_rl, mode):
-    model, env_obs = tiny_openpi_rl(frozen_vision_mode=mode)
+@pytest.mark.parametrize("train_expert_only", [True, False])
+def test_openpi_rl_frozen_vision_survives_training_switches(
+    tiny_openpi_rl, train_expert_only
+):
+    model, env_obs = tiny_openpi_rl(train_expert_only=train_expert_only)
     wrapper = torch.nn.Sequential(model)
     for training in (True, False, True):
         assert wrapper.train(training) is wrapper
-        assert model.img.training is (training and mode == "follow_model")
+        assert model.img.training is (training and not train_expert_only)
         assert model.action_out_proj.training is training
         assert model.value_head.training is training
-        assert all(not p.requires_grad for p in model.img.parameters())
+        if train_expert_only:
+            assert all(not p.requires_grad for p in model.img.parameters())
     model.eval()
     noise = torch.randn(2, 2, 2)
     state = random.getstate()
@@ -1399,7 +1402,6 @@ def test_openpi_rl_default_and_ignore_last_ranges(
     )
     cfg.validate(num_steps)
     assert cfg.stochastic_step_bounds(num_steps) == expected
-    assert cfg.frozen_vision_mode == "follow_model"
 
 
 @pytest.mark.parametrize(
@@ -1417,8 +1419,6 @@ def test_openpi_rl_default_and_ignore_last_ranges(
         ({"joint_logprob": True}, "single-transition"),
         ({"is_nft": True}, "single-transition"),
         ({"noise_method": "flow_ode"}, "stochastic noise_method"),
-        ({"frozen_vision_mode": "train"}, "frozen_vision_mode"),
-        ({"train_expert_only": False}, "requires train_expert_only"),
     ],
 )
 def test_openpi_rl_factory_rejects_invalid_options_before_loading(
@@ -1442,7 +1442,6 @@ def test_openpi_rl_factory_rejects_invalid_options_before_loading(
                 "paligemma_variant": "dummy",
                 "action_expert_variant": "dummy",
                 "stochastic_step_range": [0, 5],
-                "frozen_vision_mode": "eval",
                 "train_expert_only": True,
                 "noise_method": "flow_sde",
                 **options,
@@ -1460,22 +1459,12 @@ def test_openpi_rl_factory_rejects_invalid_options_before_loading(
         ({"num_steps": 4, "openpi": {"num_steps": None}}, None, "0 <= start < end"),
         ({"num_steps": 10.0}, None, "positive integer num_steps"),
         (
-            {
-                "openpi": {
-                    "stochastic_step_range": None,
-                    "frozen_vision_mode": "follow_model",
-                }
-            },
+            {"openpi": {"stochastic_step_range": None}},
             {"openpi": {"task": "eval", "num_steps": 8, "noise_level": 0.7}},
             None,
         ),
         (
-            {
-                "openpi": {
-                    "stochastic_step_range": None,
-                    "frozen_vision_mode": "follow_model",
-                }
-            },
+            {"openpi": {"stochastic_step_range": None}},
             {"openpi": {"stochastic_step_range": [0, 4]}},
             "matching actor/rollout openpi.stochastic_step_range",
         ),
@@ -1495,7 +1484,6 @@ def test_openpi_rl_config_preserves_resolution_and_rollout_overrides(
                 "noise_method": "flow_sde",
                 "noise_level": 0.3,
                 "stochastic_step_range": [0, 5],
-                "frozen_vision_mode": "eval",
                 "train_expert_only": True,
             },
         },
@@ -1543,7 +1531,6 @@ def test_openpi_rl_stochastic_options_resolve_identically_for_actor_and_rollout(
                 "noise_method": "flow_sde",
                 "noise_level": 0.3,
                 "stochastic_step_range": [1, 4],
-                "frozen_vision_mode": "follow_model",
             },
         }
     )
@@ -1553,7 +1540,6 @@ def test_openpi_rl_stochastic_options_resolve_identically_for_actor_and_rollout(
     rollout = Pi0RLConfig.from_model_config(OmegaConf.merge(actor_cfg, rollout_cfg))
     assert actor == rollout
     assert actor.stochastic_step_bounds(10) == (1, 4)
-    assert actor.frozen_vision_mode == "follow_model"
 
 
 def test_openpi_rl_validation_compares_rollout_only_keys_under_struct_mode():
@@ -1592,7 +1578,6 @@ def test_openpi_rl_validation_preserves_root_interpolations_under_struct_mode():
                         "noise_method": "flow_sde",
                         "noise_level": 0.3,
                         "stochastic_step_range": [0, 4],
-                        "frozen_vision_mode": "eval",
                         "train_expert_only": True,
                     },
                 }
