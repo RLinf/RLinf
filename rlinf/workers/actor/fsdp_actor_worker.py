@@ -295,17 +295,13 @@ class FSDPActor(FSDPModelManager, Worker):
         rollout_dtype = None
         if self._cfg.get("sync_precision", None) is not None:
             rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-        rollout_sglang_cfg = (
-            self.cfg.rollout.get("sglang", None)
-            if self.cfg.get("rollout", None) is not None
-            else None
-        )
+        rollout_cfg = self.cfg.get("rollout", None)
         fp32_modules = tuple(
             str(name)
             for name in (
                 (
-                    rollout_sglang_cfg.get("fp32_modules", None)
-                    if rollout_sglang_cfg is not None
+                    rollout_cfg.get("sync_fp32_modules", None)
+                    if rollout_cfg is not None
                     else None
                 )
                 or self._cfg.get("sync_fp32_modules", None)

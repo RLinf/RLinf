@@ -72,7 +72,6 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     ) -> None:
         super().__init__(cfg, placement)
         model_cfg = cfg.rollout.model
-        sglang_cfg = cfg.rollout.get("sglang", {})
         agentloop_cfg = cfg.agentloop
 
         self._model_path = str(model_cfg.model_path)
@@ -83,16 +82,16 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         )
         self._cameras = cameras_for_schema(self._schema)
         self._reasoning_effort = str(
-            sglang_cfg.get(
-                "reasoning_effort",
-                model_cfg.get("reasoning_effort", DEFAULT_REASONING_EFFORT),
-            )
+            model_cfg.get("reasoning_effort", DEFAULT_REASONING_EFFORT)
         )
         self._template_kwargs = chat_template_kwargs(self._reasoning_effort)
         self._response_budget = int(
-            sglang_cfg.get(
+            agentloop_cfg.get(
                 "response_budget",
-                cfg.algorithm.sampling_params.get("max_new_tokens", 160_000),
+                model_cfg.get(
+                    "response_budget",
+                    cfg.algorithm.sampling_params.get("max_new_tokens", 160_000),
+                ),
             )
         )
         raw_max_turns = agentloop_cfg.get("max_turns", None)

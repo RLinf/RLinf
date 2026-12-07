@@ -106,6 +106,7 @@ agentloop:
   task_name: "embodied_vlm"
   is_dynamic_rollout_batch: True
   max_turns: 300
+  response_budget: 160000
   tokens_per_image_estimate: 256
   print_outputs: False
   max_actor_accept_staleness: 4
@@ -154,6 +155,7 @@ rollout:
   validate_weight_first_sync: False
   validate_weight: False
   print_outputs: False
+  sync_fp32_modules: ["visual", "A_log"]
   sglang:
     backend_type: server
     # Let SGLang pick the hardware-optimal backend (flashinfer on Ampere,
@@ -163,12 +165,12 @@ rollout:
     # extra_buffer plus sticky sessions) so default mamba_full_memory_ratio
     # does not squeeze the KV cache pool.
     max_mamba_cache_size: 256
+    mamba_radix_cache_strategy: extra_buffer
     decode_log_interval: 50000
     use_torch_compile: False
     torch_compile_max_bs: 32
-    reasoning_effort: xhigh
-    response_budget: 160000
-    fp32_modules: ["visual", "A_log"]
+    env:
+      SGLANG_MM_PRECOMPUTE_HASH: "1"
   router:
     type: sglang
     policy: manual

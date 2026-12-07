@@ -354,12 +354,14 @@ class Scheduler(_Scheduler):
         rollout_sync_mode_collocated = (
             self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
         )
-        sglang_cfg = (
-            self.cfg.rollout.get("sglang", {})
-            if hasattr(self, "cfg") and self.cfg is not None
-            else {}
+        rollout_cfg = getattr(self, "cfg", None)
+        rollout_cfg = getattr(rollout_cfg, "rollout", None)
+        raw_fp32_modules = (
+            rollout_cfg.get("sync_fp32_modules", None)
+            if hasattr(rollout_cfg, "get")
+            else getattr(rollout_cfg, "sync_fp32_modules", None)
         )
-        fp32_modules = tuple(sglang_cfg.get("fp32_modules", None) or ())
+        fp32_modules = tuple(raw_fp32_modules or ())
         batch_weight = []
         if rollout_sync_mode_collocated:
             for name, handle in state_dict.items():

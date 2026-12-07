@@ -2744,9 +2744,10 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
                 f"rollout_buffer.persist_dir must be a non-empty string or null, "
                 f"found {persist_dir!r}."
             )
-        cfg.rollout_buffer.persist_shared_fs = bool(
-            cfg.rollout_buffer.get("persist_shared_fs", True)
-        )
+        with open_dict(cfg):
+            cfg.rollout_buffer.persist_shared_fs = bool(
+                cfg.rollout_buffer.get("persist_shared_fs", True)
+            )
         if (
             max_actor_accept_staleness is not None
             and rollout_batch_size is not None

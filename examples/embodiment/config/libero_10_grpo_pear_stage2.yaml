@@ -20,10 +20,9 @@ algorithm:
 
 agentloop:
   max_turns: 520
+  response_budget: 262144
 
 rollout:
-  sglang:
-    response_budget: 262144
   model:
     max_new_tokens: 262144
 

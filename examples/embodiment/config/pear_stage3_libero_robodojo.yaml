@@ -23,14 +23,13 @@ algorithm:
 agentloop:
   # PEAR max_off_policy_threshold=5 => staleness <= 4.
   max_actor_accept_staleness: 4
+  response_budget: 4096
 
 session_server:
   topk_log_probs: 32
   keep_sessions_on_weight_sync: True
 
 rollout:
-  sglang:
-    response_budget: 4096
   model:
     embodiment: "robodojo"
     max_new_tokens: 4096

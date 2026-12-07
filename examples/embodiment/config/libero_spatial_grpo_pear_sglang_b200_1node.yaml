@@ -62,6 +62,7 @@ algorithm:
 
 agentloop:
   max_turns: 300
+  response_budget: 160000
   max_actor_accept_staleness: 4
 
 rollout_buffer:
@@ -105,8 +106,6 @@ rollout:
     # Keep use_torch_compile=False: Inductor fails to compile Qwen3.8 Triton GDN RMSNorm kernels on torch 2.14.
     use_torch_compile: False
     torch_compile_max_bs: 96
-    reasoning_effort: xhigh
-    response_budget: 160000
   router:
     request_timeout_secs: 3600
   model:
