@@ -2078,6 +2078,160 @@ def test_openpi_env_io_reads_history():
     )
 
 
+def test_openpi_env_io_dispatches_per_env_pipelines_by_env_name(monkeypatch):
+    if importlib.util.find_spec("openpi") is None:
+        openpi_pkg = ModuleType("openpi")
+        transforms_mod = ModuleType("openpi.transforms")
+
+        def _compose(fns):
+            def _apply(sample):
+                for fn in fns:
+                    sample = fn(sample)
+                return sample
+
+            return _apply
+
+        transforms_mod.compose = _compose
+        openpi_pkg.transforms = transforms_mod
+        monkeypatch.setitem(sys.modules, "openpi", openpi_pkg)
+        monkeypatch.setitem(sys.modules, "openpi.transforms", transforms_mod)
+
+    from rlinf.models.embodiment.openpi.env_io import EnvIO
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    adapter = EnvIO()
+    adapter._config = Pi0Config()
+    adapter.config_name = "pi05_libero"
+    adapter.action_chunk = 4
+    adapter.state_indices = ()
+    adapter.device = torch.device("cpu")
+
+    class _ScaleInput:
+        def __init__(self, scale: float):
+            self.scale = scale
+
+        def __call__(self, sample):
+            return {
+                **sample,
+                "state": np.asarray(sample["observation/state"]) * self.scale,
+            }
+
+    class _SliceOutput:
+        def __init__(self, width: int):
+            self.width = width
+
+        def __call__(self, outputs):
+            return {
+                **outputs,
+                "actions": np.asarray(outputs["actions"])[..., : self.width],
+            }
+
+    adapter.setup_transforms([_ScaleInput(1.0)], [_SliceOutput(7)])
+    adapter.register_env_io(
+        "libero",
+        config_name="pi05_libero",
+        action_env_dim=7,
+        transforms=[_ScaleInput(2.0)],
+        output_transforms=[_SliceOutput(7)],
+    )
+    adapter.register_env_io(
+        "robodojo",
+        config_name="pi05_aloha_robotwin",
+        action_env_dim=14,
+        transforms=[_ScaleInput(3.0)],
+        output_transforms=[_SliceOutput(14)],
+    )
+
+    state = torch.ones(2, 8)
+    model_actions = torch.zeros(2, 4, 32)
+    sample = {"observation/state": state, "prompt": ["a", "b"]}
+    assert adapter.input_transform(sample, env_name="libero")["state"].eq(2.0).all()
+    assert adapter.input_transform(sample, env_name="robodojo")["state"].eq(3.0).all()
+    assert adapter.decode_actions(model_actions, state, env_name="libero").shape == (
+        2,
+        4,
+        7,
+    )
+    assert adapter.decode_actions(model_actions, state, env_name="robodojo").shape == (
+        2,
+        4,
+        14,
+    )
+    assert adapter._env_io("libero").action_env_dim == 7
+    assert adapter._env_io("robodojo").action_env_dim == 14
+    with pytest.raises(KeyError, match="unknown"):
+        adapter._env_io("unknown")
+
+
+def test_openpi_shared_network_slices_each_env_action():
+    transforms = pytest.importorskip("openpi.transforms")
+    from rlinf.models.embodiment.openpi import _shared_openpi_model_overrides
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        build_openpi_transforms,
+    )
+
+    shared_cfg = Pi0Config(
+        pi05=True,
+        action_dim=32,
+        action_horizon=10,
+        discrete_state_input=True,
+    )
+    fake_model = SimpleNamespace(
+        pi05=True,
+        action_dim=shared_cfg.action_dim,
+        action_horizon=shared_cfg.action_horizon,
+        _config=shared_cfg,
+    )
+    # Omitting openpi.discrete_state_input leaves each TrainConfig's default intact.
+    default_overrides = _shared_openpi_model_overrides(
+        fake_model, OmegaConf.create({"openpi": {}})
+    )
+    assert "discrete_state_input" not in default_overrides
+
+    shared_overrides = _shared_openpi_model_overrides(
+        fake_model, OmegaConf.create({"openpi": {"discrete_state_input": True}})
+    )
+    assert shared_overrides["discrete_state_input"] is True
+
+    envs = (
+        ("libero", "pi05_libero", 8, 7, None),
+        ("robodojo", "pi05_aloha_robotwin", 14, 14, {"adapt_to_pi": False}),
+        ("robolab", "pi05_droid_robolab", 8, 8, None),
+    )
+    image = np.zeros((224, 224, 3), dtype=np.uint8)
+    for _name, config_name, state_dim, action_dim, data_kwargs in envs:
+        inputs, outputs = build_openpi_transforms(
+            "",
+            config_name,
+            data_kwargs=data_kwargs,
+            model_overrides=shared_overrides,
+            use_model_path_assets=False,
+        )
+        state = np.zeros(state_dim, dtype=np.float32)
+        wrist = (
+            np.zeros((2, 224, 224, 3), dtype=np.uint8)
+            if config_name == "pi05_aloha_robotwin"
+            else image
+        )
+        encoded = transforms.compose(inputs)(
+            {
+                "observation/image": image,
+                "observation/wrist_image": wrist,
+                "observation/state": state,
+                "prompt": "pick up the object",
+            }
+        )
+        assert "tokenized_prompt" in encoded
+        decoded = transforms.compose(outputs)(
+            {
+                "actions": np.zeros((shared_cfg.action_horizon, shared_cfg.action_dim)),
+                "state": state,
+            }
+        )
+        assert decoded["actions"].shape == (shared_cfg.action_horizon, action_dim)
+
+
 def _make_model(*, prefix_seq_len: int = 5) -> RLTTokenTransformer:
     torch.manual_seed(0)
     return RLTTokenTransformer(
@@ -8742,3 +8896,149 @@ def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
         obs, train=True, image_keys=("base_0_rgb",), image_resolution=(16, 16)
     )
     assert captured.get("interpolation") == TF.InterpolationMode.BILINEAR
+
+
+@pytest.mark.parametrize("main_key", ["base_0_rgb", "left_wrist_0_rgb"])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_arx5_sft_and_eval_preserve_camera_identity(main_key, stacked):
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
+        DualArmTcpRot6dInputs,
+    )
+
+    names = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+    images = {
+        key: np.full((8, 8, 3), i + 1, dtype=np.uint8) for i, key in enumerate(names)
+    }
+    extra = [images[key] for key in names if key != main_key]
+    raw = {
+        "observation/image": images[main_key],
+        "observation/state": np.arange(20),
+        "prompt": b"pick up",
+    }
+    if stacked:
+        raw["observation/extra_view_image"] = np.stack(extra)
+    else:
+        for i, image in enumerate(extra):
+            raw[f"observation/extra_view_image-{i}"] = (
+                image.transpose(2, 0, 1).astype(np.float32) / 255
+            )
+    result = DualArmTcpRot6dInputs(main_image_key=main_key, pad_in_input=False)(raw)
+    for key in names:
+        np.testing.assert_array_equal(result["image"][key], images[key])
+    np.testing.assert_array_equal(result["state"], np.r_[2:11, 0:1, 11:20, 1:2])
+    assert result["prompt"] == "pick up"
+    assert all(result["image_mask"].values())
+
+    if main_key == "left_wrist_0_rgb" and not stacked:
+        padded = DualArmTcpRot6dInputs(action_dim=32)(
+            {**raw, "actions": np.zeros((2, 20), dtype=np.float32)}
+        )
+        assert padded["state"].shape == (32,)
+        assert padded["actions"].shape == (2, 32)
+        for key in names:
+            np.testing.assert_array_equal(padded["image"][key], images[key])
+
+
+def test_arx5_sft_delta_normalization_round_trips_to_eval_actions():
+    pytest.importorskip("openpi")
+    from openpi import transforms
+    from openpi.shared.normalize import NormStats
+    from scipy.spatial.transform import Rotation
+
+    from rlinf.models.embodiment.openpi.policies.dual_arm_tcp_rot6d_policy import (
+        DualArmTcpRot6dInputs,
+        DualArmTcpRot6dOutputs,
+    )
+    from rlinf.models.embodiment.openpi.transforms.rigid_body_delta import (
+        DUAL_ARM_ROT6D_LAYOUT,
+        RigidBodyAbsoluteActions,
+        RigidBodyDeltaActions,
+    )
+    from rlinf.utils.rot6d import matrix_to_rot6d
+
+    state = np.zeros(20, dtype=np.float32)
+    state[:2] = [-0.3, 0.7]
+    state[2:5], state[11:14] = [0.2, 0.1, 0.3], [-0.2, 0.4, 0.1]
+    state[5:11] = matrix_to_rot6d(Rotation.from_euler("z", 0.7).as_matrix())
+    state[14:20] = matrix_to_rot6d(Rotation.from_euler("x", -0.4).as_matrix())
+    frame = {
+        "observation/state": state,
+        "observation/image": np.zeros((8, 8, 3), dtype=np.uint8),
+        "observation/extra_view_image": np.zeros((2, 8, 8, 3), dtype=np.uint8),
+    }
+    mapped = DualArmTcpRot6dInputs(main_image_key="base_0_rgb", pad_in_input=False)(
+        frame
+    )
+    absolute = np.tile(mapped["state"], (4, 1))
+    absolute[:, :3] += [0.05, -0.02, 0.03]
+    absolute[:, 13:19] = matrix_to_rot6d(Rotation.from_euler("y", 0.3).as_matrix())
+    absolute[:, [9, 19]] = [0.8, -0.5]
+    stats = {
+        key: NormStats(
+            mean=np.zeros(20),
+            std=np.ones(20),
+            q01=np.full(20, -2.0),
+            q99=np.full(20, 2.0),
+        )
+        for key in ["state", "actions"]
+    }
+    inputs = transforms.compose(
+        [
+            RigidBodyDeltaActions(DUAL_ARM_ROT6D_LAYOUT),
+            transforms.Normalize(stats, use_quantiles=True),
+            transforms.PadStatesAndActions(32),
+        ]
+    )
+    encoded = inputs({"state": mapped["state"].copy(), "actions": absolute.copy()})
+    assert encoded["state"].shape == (32,)
+    assert encoded["actions"].shape == (4, 32)
+    outputs = transforms.compose(
+        [
+            transforms.Unnormalize(stats, use_quantiles=True),
+            RigidBodyAbsoluteActions(DUAL_ARM_ROT6D_LAYOUT),
+            DualArmTcpRot6dOutputs(),
+        ]
+    )
+    recovered = outputs(encoded)["actions"]
+    np.testing.assert_allclose(recovered, absolute, atol=1e-5)
+
+
+def test_arx5_sft_eval_configs_agree(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+    with initialize_config_dir(
+        version_base=None, config_dir=str(root / "examples/sft/config")
+    ):
+        sft = compose(config_name="realworld_sft_openpi_dual_arx5_tcp_rot6d")
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    for key in ("ARX5_SFT_CHECKPOINT", "ARX5_NORM_STATS", "ARX5_TASK_DESCRIPTION"):
+        monkeypatch.setenv(key, "test-placeholder")
+    with initialize_config_dir(
+        version_base=None, config_dir=str(root / "evaluations/realworld")
+    ):
+        evaluation = compose(config_name="realworld_dual_arx5_openpi_pi05_eval")
+    from rlinf.config import validate_only_eval_rollout_model
+    from rlinf.robotics import DualARX5Config
+
+    validate_only_eval_rollout_model(evaluation.rollout.model)
+    train_model, eval_model = sft.actor.model, evaluation.rollout.model
+    assert train_model.action_dim == eval_model.action_dim == 20
+    assert train_model.openpi.action_horizon == eval_model.openpi.action_horizon == 20
+    assert train_model.openpi.config_name == eval_model.openpi.config_name
+    assert (
+        train_model.openpi.discrete_state_input
+        is eval_model.openpi.discrete_state_input
+        is False
+    )
+    assert (
+        train_model.openpi_data.main_image_key
+        == eval_model.openpi_data.main_image_key
+        == evaluation.env.eval.main_image_key
+    )
+    hardware = evaluation.cluster.node_groups[0].hardware.configs[0]
+    DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
+    assert evaluation.env.eval.total_num_envs == 1
+    assert evaluation.cluster.component_placement.rollout == 0

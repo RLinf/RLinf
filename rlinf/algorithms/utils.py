@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -237,14 +240,15 @@ def preprocess_reasoning_advantages_inputs(
 
     assert rewards.ndim == 1, f"Unsupported reward shape {rewards.shape}"
 
-    if kwargs["adv_type"] == "gae":
+    adv_type = kwargs["adv_type"].lower()
+    if adv_type == "gae":
         expanded_rewards = torch.zeros(
             (seq_len, bsz), dtype=rewards.dtype, device=rewards.device
         )
         expanded_rewards[-1] = rewards  # only last token has reward
         kwargs.update({"rewards": expanded_rewards})
 
-    elif kwargs["adv_type"] == "grpo":
+    elif adv_type == "grpo":
         grouped_rewards = rewards.reshape(-1, kwargs["group_size"]).contiguous()
         kwargs.update(
             {
@@ -252,14 +256,12 @@ def preprocess_reasoning_advantages_inputs(
             }
         )
 
-    elif kwargs["adv_type"] == "reinpp":
+    elif adv_type == "reinpp":
         kwargs.update({"rewards": rewards.unsqueeze(0)})
 
-    elif kwargs["adv_type"] == "raw":
-        kwargs.update({"rewards": rewards})
-
     else:
-        assert False, f"Unsupported adv_type {kwargs['adv_type']}"
+        # "raw" and custom registered reasoning estimators receive 1D rewards [bsz].
+        kwargs.update({"rewards": rewards})
 
     if values is not None:  # [bsz, seq_len]
         assert values.ndim == 2, f"Unsupported values shape {values.shape}"
@@ -315,6 +317,87 @@ def postprocess_reasoning_advantages_outputs(
     return advantages, returns
 
 
+def _to_device(value: Any, device: Optional[torch.device | str]) -> Any:
+    if device is None or value is None:
+        return value
+    if torch.is_tensor(value):
+        return value.to(device)
+    if isinstance(value, list):
+        return [row.to(device) if torch.is_tensor(row) else row for row in value]
+    return value
+
+
+def extract_extra_fields(
+    batch: Mapping[str, Any],
+    device: Optional[torch.device | str] = None,
+) -> dict[str, Any]:
+    """Extract ``extra:<name>`` metadata columns from a dynamic actor batch.
+
+    Keys are returned without the ``extra:`` prefix so custom advantage
+    estimators receive a namespaced dict that cannot collide with core kwargs.
+    """
+    return {
+        key.removeprefix("extra:"): _to_device(value, device)
+        for key, value in batch.items()
+        if key.startswith("extra:")
+    }
+
+
+def build_dynamic_advantage_kwargs(
+    batch: Mapping[str, Any],
+    algorithm_cfg: Mapping[str, Any],
+    *,
+    task_type: str,
+    device: Optional[torch.device | str] = None,
+    kl_beta: float = 0.0,
+    kl_penalty_type: Optional[str] = None,
+    sequence_length: Optional[int] = None,
+    normalize_advantages: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Build ``calculate_adv_and_returns`` kwargs for dynamic multi-turn batches.
+
+    Forwards core ``DynamicActorBatch`` fields, namespaced ``extra:*`` metadata
+    (under ``extra_fields``), and ``algorithm_cfg`` so built-in and out-of-tree
+    dynamic estimators receive a consistent contract across FSDP and Megatron.
+    """
+    logprob = batch.get("recomputed_logprobs")
+    if logprob is None:
+        logprob = batch.get("rollout_logprobs")
+
+    kwargs: dict[str, Any] = {
+        "task_type": task_type,
+        "adv_type": algorithm_cfg["adv_type"],
+        "rewards": _to_device(batch["rewards"], device),
+        "loss_mask": _to_device(batch["response_mask"], device),
+        "num_sequence": len(batch["response_mask"]),
+        "group_size": algorithm_cfg["group_size"],
+        "idx_to_traj": batch["idx_to_traj"],
+        "gamma": algorithm_cfg.get("gamma", 1.0),
+        "kl_beta": kl_beta,
+        "kl_penalty_type": kl_penalty_type,
+        "logprob": _to_device(logprob, device),
+        "ref_logprob": _to_device(batch.get("ref_logprobs"), device),
+        "use_reinpp_baseline": algorithm_cfg.get("use_reinpp_baseline", False),
+        "extra_fields": extract_extra_fields(batch, device=device),
+        "algorithm_cfg": algorithm_cfg,
+    }
+    if "advantage_mode" in algorithm_cfg:
+        kwargs["advantage_mode"] = algorithm_cfg["advantage_mode"]
+    if "gae_lambda" in algorithm_cfg:
+        kwargs["gae_lambda"] = algorithm_cfg["gae_lambda"]
+    if "prompt_lengths" in batch:
+        kwargs["prompt_lengths"] = _to_device(batch["prompt_lengths"], device)
+    if "is_end" in batch:
+        kwargs["is_end"] = _to_device(batch["is_end"], device)
+    if "values" in batch:
+        kwargs["values"] = _to_device(batch["values"], device)
+    if sequence_length is not None:
+        kwargs["sequence_length"] = sequence_length
+    if normalize_advantages is not None:
+        kwargs["normalize_advantages"] = normalize_advantages
+    return kwargs
+
+
 def preprocess_loss_inputs(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
@@ -345,6 +428,9 @@ def preprocess_loss_inputs(
             returns = returns.flatten()
 
     bsz = logprobs.shape[0]
+    # A 3D logprobs tensor [bsz, num_action_chunks, action_dim] already carries
+    # this batch's action width, which can vary across heterogeneous envs.
+    action_dim = int(logprobs.shape[-1]) if logprobs.ndim == 3 else single_action_dim
     proximal_logprobs = kwargs.get("proximal_logprobs", None)
     rollout_logprobs = kwargs.get("rollout_logprobs", None)
     if logprob_type == "sequence_token_level":
@@ -370,15 +456,15 @@ def preprocess_loss_inputs(
 
     elif logprob_type == "token_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz, num_action_chunks, action_dim]
-        logprobs = logprobs.reshape(bsz, -1, single_action_dim)
-        old_logprobs = old_logprobs.reshape(bsz, -1, single_action_dim)
+        logprobs = logprobs.reshape(bsz, -1, action_dim)
+        old_logprobs = old_logprobs.reshape(bsz, -1, action_dim)
         if proximal_logprobs is not None:
-            proximal_logprobs = proximal_logprobs.reshape(bsz, -1, single_action_dim)
+            proximal_logprobs = proximal_logprobs.reshape(bsz, -1, action_dim)
         if rollout_logprobs is not None:
-            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, single_action_dim)
+            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, action_dim)
         if versions is not None:
-            versions = versions.reshape(bsz, -1, single_action_dim)
-        if kwargs.get("loss_type") == "opd":
+            versions = versions.reshape(bsz, -1, action_dim)
+        if str(kwargs.get("loss_type", "")).lower() == "opd":
             assert advantages.shape == logprobs.shape, (
                 f"OPD advantages shape {advantages.shape} must match "
                 f"logprobs shape {logprobs.shape}."
@@ -392,33 +478,31 @@ def preprocess_loss_inputs(
 
     elif logprob_type == "action_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz, num_action_chunks]
-        logprobs = logprobs.reshape(bsz, -1, single_action_dim).sum(dim=-1)
-        old_logprobs = old_logprobs.reshape(bsz, -1, single_action_dim).sum(dim=-1)
+        logprobs = logprobs.reshape(bsz, -1, action_dim).sum(dim=-1)
+        old_logprobs = old_logprobs.reshape(bsz, -1, action_dim).sum(dim=-1)
         if proximal_logprobs is not None:
-            proximal_logprobs = proximal_logprobs.reshape(
-                bsz, -1, single_action_dim
-            ).sum(dim=-1)
-        if rollout_logprobs is not None:
-            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, single_action_dim).sum(
+            proximal_logprobs = proximal_logprobs.reshape(bsz, -1, action_dim).sum(
                 dim=-1
             )
+        if rollout_logprobs is not None:
+            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, action_dim).sum(dim=-1)
         if versions is not None:
-            versions = versions.reshape(bsz, -1, single_action_dim)[..., 0]
+            versions = versions.reshape(bsz, -1, action_dim)[..., 0]
 
     elif logprob_type == "chunk_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz]
-        logprobs = logprobs.reshape(bsz, -1, single_action_dim).sum(dim=[1, 2])
-        old_logprobs = old_logprobs.reshape(bsz, -1, single_action_dim).sum(dim=[1, 2])
+        logprobs = logprobs.reshape(bsz, -1, action_dim).sum(dim=[1, 2])
+        old_logprobs = old_logprobs.reshape(bsz, -1, action_dim).sum(dim=[1, 2])
         if proximal_logprobs is not None:
-            proximal_logprobs = proximal_logprobs.reshape(
-                bsz, -1, single_action_dim
-            ).sum(dim=[1, 2])
+            proximal_logprobs = proximal_logprobs.reshape(bsz, -1, action_dim).sum(
+                dim=[1, 2]
+            )
         if rollout_logprobs is not None:
-            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, single_action_dim).sum(
+            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, action_dim).sum(
                 dim=[1, 2]
             )
         if versions is not None:
-            versions = versions.reshape(bsz, -1, single_action_dim)[:, 0, 0]
+            versions = versions.reshape(bsz, -1, action_dim)[:, 0, 0]
 
     target_shape = logprobs.shape
     advantages = expand_to_target_dim(advantages, target_shape)
@@ -457,6 +541,69 @@ def postprocess_loss_metric(metrics_data: dict) -> dict:
     return metrics_data
 
 
+def build_policy_loss_kwargs(
+    *,
+    task_type: str,
+    algorithm_cfg: Mapping[str, Any],
+    loss_agg_func: Callable[..., torch.Tensor],
+    logprobs: torch.Tensor,
+    old_logprobs: torch.Tensor,
+    advantages: torch.Tensor,
+    loss_mask: torch.Tensor,
+    ref_logprobs: Optional[torch.Tensor] = None,
+    rollout_logprobs: Optional[torch.Tensor] = None,
+    clip_ratio_low: Optional[float] = None,
+    clip_ratio_high: Optional[float] = None,
+    clip_ratio_c: Optional[float] = None,
+    importance_sampling_fix: Optional[bool] = None,
+    importance_sampling_clip: Optional[float] = None,
+    fast_path_zero_loss_mask: bool = True,
+) -> dict[str, Any]:
+    """Build shared ``policy_loss`` kwargs for FSDP and Megatron LLM/agent actors.
+
+    Forwards ``algorithm_cfg``, optional ``ref_logprobs`` / ``rollout_logprobs``,
+    and importance-sampling settings alongside the core tensor and clipping
+    inputs so registered policy losses can read estimator-specific YAML options
+    and behavior-policy log-probabilities without subclassing the actor worker.
+    """
+    clip_ratio = algorithm_cfg.get("ratio_clip_eps", None)
+    if clip_ratio_low is None:
+        clip_ratio_low = algorithm_cfg.get("clip_ratio_low", None)
+        if clip_ratio_low is None:
+            clip_ratio_low = clip_ratio
+    if clip_ratio_high is None:
+        clip_ratio_high = algorithm_cfg.get("clip_ratio_high", None)
+        if clip_ratio_high is None:
+            clip_ratio_high = clip_ratio
+    if importance_sampling_fix is None:
+        importance_sampling_fix = bool(
+            algorithm_cfg.get("importance_sampling_fix", False)
+        )
+    if importance_sampling_clip is None:
+        importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
+
+    return {
+        "task_type": task_type,
+        "loss_type": algorithm_cfg["loss_type"],
+        "loss_agg_func": loss_agg_func,
+        "logprobs": logprobs,
+        "old_logprobs": old_logprobs,
+        "advantages": advantages,
+        "ref_logprobs": ref_logprobs,
+        "rollout_logprobs": rollout_logprobs,
+        "clip_ratio_c": clip_ratio_c,
+        "clip_ratio_low": clip_ratio_low,
+        "clip_ratio_high": clip_ratio_high,
+        "loss_mask": loss_mask,
+        "clip_log_ratio_min": algorithm_cfg.get("clip_log_ratio_min", None),
+        "clip_log_ratio_max": algorithm_cfg.get("clip_log_ratio_max", None),
+        "importance_sampling_fix": importance_sampling_fix,
+        "importance_sampling_clip": importance_sampling_clip,
+        "fast_path_zero_loss_mask": fast_path_zero_loss_mask,
+        "algorithm_cfg": algorithm_cfg,
+    }
+
+
 def expand_to_target_dim(tensor, target_shape):
     if tensor is None:
         return None
@@ -470,7 +617,13 @@ def safe_normalize(array, loss_mask):
     valid_array = array[loss_mask]
     if len(valid_array) > 0:
         mean = valid_array.mean()
-        std = valid_array.std()
+        # Sample std is NaN for a single element, which happens when one env
+        # contributes only one chunk. That sample is already at the mean.
+        std = (
+            valid_array.std()
+            if valid_array.numel() > 1
+            else torch.zeros((), device=valid_array.device, dtype=valid_array.dtype)
+        )
         array = (array - mean) / (std + 1e-5)
 
     return array
@@ -497,7 +650,10 @@ def reshape_entropy(
     """
     if entropy is not None:
         if entropy_type == "action_level":
-            entropy = entropy.reshape(batch_size, -1, action_dim).sum(dim=-1)
+            if entropy.ndim == 3:
+                entropy = entropy.sum(dim=-1)
+            else:
+                entropy = entropy.reshape(batch_size, -1, action_dim).sum(dim=-1)
         elif entropy_type == "chunk_level":
             entropy = entropy.sum(dim=-1)
     return entropy

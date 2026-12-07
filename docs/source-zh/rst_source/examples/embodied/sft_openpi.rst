@@ -75,6 +75,10 @@ OpenPI 监督微调
      - ``realworld_bin_relocation_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_realworld``
+   * - 真机双臂 ARX X5 π₀.₅
+     - ``realworld_sft_openpi_dual_arx5_tcp_rot6d.yaml``
+     - ``model/pi0_5``
+     - ``pi05_dualarx5_tcp_rot6d``
    * - 自定义 LeRobot
      - ``custom_sft_openpi.yaml``
      - ``model/pi0`` / ``pi0_5``
@@ -128,7 +132,7 @@ OpenPI 监督微调
            --action-horizon 10 \
            --max-token-len 200
 
-      按具体任务调整 ``--action-horizon``\ （LIBERO π₀.₅ / ManiSkill 为 10，双臂 Franka 为 20，BEHAVIOR 为 32，RoboTwin / LIBERO π₀ 为 50）。若已有官方 OpenPI PyTorch checkpoint（键名为 ``paligemma_with_expert.*``），RLinf 加载时可自动映射（也可通过 ``--mode openpi_pytorch_to_openpi`` 预先转换），但仍建议优先从 JAX 权重直接导出 FP32 版本。
+      按具体任务调整 ``--action-horizon``\ （LIBERO π₀.₅ / ManiSkill 为 10，双臂 Franka / 双臂 ARX X5 为 20，BEHAVIOR 为 32，RoboTwin / LIBERO π₀ 为 50）。若已有官方 OpenPI PyTorch checkpoint（键名为 ``paligemma_with_expert.*``），RLinf 加载时可自动映射（也可通过 ``--mode openpi_pytorch_to_openpi`` 预先转换），但仍建议优先从 JAX 权重直接导出 FP32 版本。
 
       **4. 启动训练**
 
@@ -342,6 +346,8 @@ JAX 对齐与收敛关键配置
         - LIBERO
       * - ``pi0_realworld``
         - 真机 Franka
+      * - ``pi05_dualarx5_tcp_rot6d``
+        - 真机双臂 ARX X5
       * - ``pi05_yam_joint``
         - 真机双臂 YAM
       * - ``pi05_so101_joint``
