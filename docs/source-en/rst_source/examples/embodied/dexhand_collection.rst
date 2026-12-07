@@ -148,7 +148,7 @@ Setup and Run
 
       - **Remote reward inference**: The reward model runs on the GPU node, so the Franka control node needs no training dependencies.
       - **Success confirmation and manual abort**: Reaching ``reward.reward_threshold`` (default 0.9) for ``success_hold_steps`` consecutive steps (default 3) records success and ends the episode. With ``right_button_ends_episode: True``, clicking the SpaceMouse right button ends the episode immediately as a manual failure.
-      - **Pause between episodes**: Set ``runner.pause_between_episodes: True`` to wait for Enter before resetting for the next episode.
+      - **Pause between episodes**: Set ``runner.pause_between_episodes: True`` to wait for Enter in the terminal that launched collection before resetting for the next episode; Ctrl+C stops collection.
 
       .. dropdown:: Advanced configuration (optional)
 

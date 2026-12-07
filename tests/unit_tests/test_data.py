@@ -7845,6 +7845,96 @@ def test_collect_launcher_skips_cooperative_stop_for_blocking_envs(monkeypatch):
     assert not stop_called
 
 
+def test_data_collector_pause_waits_for_matching_driver_confirmation(monkeypatch):
+    DataCollector = _load_real_data_collector(monkeypatch).DataCollector
+
+    async def run():
+        collector = object.__new__(DataCollector)
+        collector._stop_requested = threading.Event()
+        collector._episode_resume = threading.Event()
+        collector._waiting_episode = None
+        loop = asyncio.get_running_loop()
+        waiting = loop.run_in_executor(None, collector._wait_for_next_episode, 3)
+        while await collector.waiting_episode() != 3:
+            await asyncio.sleep(0.01)
+        await collector.resume_episode(2)
+        await asyncio.sleep(0.15)
+        assert not waiting.done()
+        await collector.resume_episode(3)
+        assert await asyncio.wait_for(waiting, 2)
+        assert await collector.waiting_episode() is None
+
+        waiting = loop.run_in_executor(None, collector._wait_for_next_episode, 4)
+        while await collector.waiting_episode() != 4:
+            await asyncio.sleep(0.01)
+        collector._stop_requested.set()
+        assert not await asyncio.wait_for(waiting, 2)
+
+    asyncio.run(run())
+
+
+def test_collect_driver_releases_pause_from_its_terminal(monkeypatch):
+    module = _load_real_data_collector(monkeypatch)
+    flushed = []
+    resumed = []
+    lines = iter(["\n", ""])
+
+    class Stdin:
+        def fileno(self):
+            return 0
+
+        def readline(self):
+            return next(lines)
+
+    monkeypatch.setattr(module.sys, "stdin", Stdin())
+    monkeypatch.setattr(
+        module.termios, "tcflush", lambda fd, queue: flushed.append((fd, queue))
+    )
+    monkeypatch.setattr(module.select, "select", lambda r, w, x, t: (r, [], []))
+    prompts = []
+    monkeypatch.setattr(
+        module, "print", lambda *a, **k: prompts.append((a, k)), raising=False
+    )
+    episodes = iter([1, 2])
+
+    collector = SimpleNamespace(
+        waiting_episode=lambda: SimpleNamespace(wait=lambda: [next(episodes)]),
+        resume_episode=lambda ep: SimpleNamespace(wait=lambda: resumed.append(ep)),
+    )
+    stop_requested = threading.Event()
+    module._wait_for_collection(
+        collector, SimpleNamespace(done=lambda: False), stop_requested
+    )
+
+    # Episode 1 is released by Enter; EOF at episode 2 stops instead.
+    assert resumed == [1]
+    assert stop_requested.is_set()
+    assert len(flushed) == 2
+    # Piped stdout is block-buffered, so each prompt must be flushed.
+    assert [k.get("flush") for _, k in prompts] == [True, True]
+
+
+def test_collect_launcher_stops_blocking_env_when_pausing(monkeypatch):
+    module = _load_real_data_collector(monkeypatch)
+    calls = []
+    handle = SimpleNamespace(done=lambda: True, wait=lambda: calls.append("wait"))
+
+    def wait_for_collection(collector, run_handle, stop_requested):
+        assert run_handle is handle
+        calls.append("pause")
+
+    monkeypatch.setattr(module, "_wait_for_collection", wait_for_collection)
+    collector = SimpleNamespace(
+        supports_cooperative_stop=lambda: SimpleNamespace(wait=lambda: [False]),
+        run=lambda: handle,
+        stop=lambda: SimpleNamespace(wait=lambda: calls.append("stop")),
+    )
+
+    module._run_collection(lambda: collector, pause_between_episodes=True)
+
+    assert calls == ["pause", "wait", "stop"]
+
+
 def test_arx5_sft_public_builder_reads_export_and_applies_full_pipeline(
     tmp_path, monkeypatch
 ):

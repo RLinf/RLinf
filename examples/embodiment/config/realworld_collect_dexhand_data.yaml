@@ -49,7 +49,7 @@ runner:
     logger_backends: ["tensorboard"] # wandb, swanlab
   num_data_episodes: 20
   record_task_description: False
-  pause_between_episodes: False # Set True to wait for Enter before each reset
+  pause_between_episodes: False # Set True to wait for Enter in the launch terminal before each reset
 
 env:
   group_name: "EnvGroup"

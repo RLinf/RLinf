@@ -148,7 +148,7 @@ Franka 灵巧手数据采集
 
       - **远程奖励推理**：奖励模型运行在 GPU 节点，Franka 控制节点无需安装训练依赖。
       - **成功判定与手动失败**：连续 ``success_hold_steps``\ （默认 3）步达到 ``reward.reward_threshold``\ （默认 0.9）即判定成功并结束回合。开启 ``right_button_ends_episode: True`` 时，点击 SpaceMouse 右键立即以手动失败终止当前回合。
-      - **回合间暂停**：设置 ``runner.pause_between_episodes: True`` 可在每次复位前等待回车，便于整理桌面场景。
+      - **回合间暂停**：设置 ``runner.pause_between_episodes: True`` 可在每次复位前等待启动采集的终端中按回车，便于整理桌面场景；Ctrl+C 结束采集。
 
       .. dropdown:: 进阶配置（可选）
 
