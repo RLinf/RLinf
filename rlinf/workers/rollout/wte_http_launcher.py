@@ -35,7 +35,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ManagedServerConfig:
-    """Configuration for auto-launching an external vLLM or vLLM-Omni HTTP server."""
+    """Configuration for auto-launching an external vLLM or vLLM-Omni HTTP server.
+
+    Use ``env`` to enable the development endpoints on a trusted vLLM server
+    (``VLLM_SERVER_DEV_MODE=1``). CUDA IPC with pickled handles also requires
+    ``VLLM_ALLOW_INSECURE_SERIALIZATION=1`` on the receiver.
+    """
 
     command: list[str]
     host: str = "127.0.0.1"
@@ -139,21 +144,20 @@ class ManagedHttpServerLauncher:
             self.base_url,
             " ".join(self.cfg.command),
         )
-        self._proc = subprocess.Popen(
-            self.cfg.command,
-            env=self._build_env(),
-            stdout=stdout_target,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        self.client = WteHttpClient(self.base_url)
-
-        if wait_ready:
-            try:
+        try:
+            self._proc = subprocess.Popen(
+                self.cfg.command,
+                env=self._build_env(),
+                stdout=stdout_target,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            self.client = WteHttpClient(self.base_url)
+            if wait_ready:
                 self.wait_ready()
-            except Exception:
-                self.stop()
-                raise
+        except BaseException:
+            self.stop()
+            raise
         return self.client
 
     def wait_ready(self) -> None:

@@ -224,6 +224,37 @@ def test_nccl_http_client_discovers_tp_size():
     )
 
 
+def test_nccl_update_options():
+    client = WteHttpClient("http://receiver", wte_backend="nccl", device_index=2)
+    tensors = {"w": torch.ones(1)}
+    with patch.object(client, "update_weights_nccl") as broadcast:
+        with pytest.raises(ValueError, match="lora_adapter"):
+            client.update_weights(tensors, lora_name="adapter")
+        with pytest.raises(ValueError, match="device_index=2"):
+            client.update_weights(tensors, device_index=0)
+        broadcast.assert_not_called()
+        client.update_weights(tensors, device_index=2)
+        broadcast.assert_called_once_with(tensors)
+
+
+def test_launcher_closes_log_on_spawn_failure(tmp_path):
+    launcher = ManagedHttpServerLauncher(
+        ManagedServerConfig(
+            command=[str(tmp_path / "missing")],
+            port=0,
+            log_path=str(tmp_path / "server.log"),
+        )
+    )
+    with (
+        open(tmp_path / "server.log", "ab") as log,
+        patch("builtins.open", return_value=log),
+    ):
+        with pytest.raises(FileNotFoundError):
+            launcher.start()
+        assert log.closed
+        assert launcher._log_file is None
+
+
 def test_managed_launcher_env_isolation_and_restart_catchup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -317,6 +348,45 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
         assert sender.is_initialized is False
 
 
+@pytest.mark.parametrize("operation", ["init", "broadcast"])
+def test_nccl_cleanup_preserves_original_failure(operation, caplog):
+    client = MagicMock()
+    client.post_collective = AsyncMock(return_value={})
+    with (
+        patch("ctypes.CDLL") as cdll,
+        patch("torch.cuda.set_device"),
+        patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
+    ):
+        lib = cdll.return_value
+        sender = NcclWteSender()
+        lib.ncclGetUniqueId.return_value = 0
+        lib.ncclCommAbort.return_value = 2
+        lib.ncclGetErrorString.return_value = None
+
+        def fail_init(comm, *args):
+            comm._obj.value = 123
+            return 3
+
+        if operation == "init":
+            lib.ncclCommInitRankConfig.side_effect = fail_init
+            with pytest.raises(
+                RuntimeError, match=r"collective failed \(rc=3\): unknown error"
+            ):
+                sender.init_group([client])
+        else:
+            sender._comm = ctypes.c_void_p(123)
+            sender._clients = (client,)
+            lib.ncclCommGetAsyncError.return_value = 3
+            with pytest.raises(
+                RuntimeError,
+                match=r"ncclCommGetAsyncError failed \(rc=3\): unknown error",
+            ):
+                sender.broadcast_tensors({}, [client])
+        assert not sender.is_initialized
+        assert not client._wte_initialized
+        assert "ncclCommAbort failed (rc=2)" in caplog.text
+
+
 @pytest.mark.parametrize("backend", ["full", "lora", "nccl"])
 @pytest.mark.parametrize("supports_abort", [True, False])
 @pytest.mark.parametrize("response_status", [None, 408])
@@ -375,7 +445,7 @@ def test_launcher_stops_workers_after_leader_exit(tmp_path):
         "s.bind(sys.argv[1]); s.listen(); signal.pause()"
     )
     command = [sys.executable, "-c", worker, address]
-    leader = ["python", "-c", f"import subprocess; subprocess.Popen({command!r})"]
+    leader = [sys.executable, "-c", f"import subprocess; subprocess.Popen({command!r})"]
     launcher = ManagedHttpServerLauncher(ManagedServerConfig(command=leader))
     launcher.start(wait_ready=False)
     try:
