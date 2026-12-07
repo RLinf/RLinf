@@ -24,7 +24,7 @@ worker:
 1. convert RLinf env observations to DreamZero modality keys;
 2. run DreamZero dataset transforms and metadata-based normalization;
 3. build the request for the SGLang ``/v1/actions/generations`` action endpoint
-   (the HTTP POST itself is performed by ``EmbodiedSessionServerWorker``);
+   (the HTTP POST itself is performed by ``SessionServerWorker``);
 4. invert normalized actions back to environment-scale action chunks.
 
 For a Libero batch of size ``B`` and action horizon ``H``, the main shape flow is
@@ -52,12 +52,9 @@ from rlinf.data.datasets.dreamzero.data_transforms import (
     normalize_instruction_text,
     rollout_obs_layout_for_embodiment,
 )
-from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
-
-_RLINF_POLICY_CONTEXT_KEYS = (
-    "_rlinf_stage_id",
-    "_rlinf_reset",
-    "_rlinf_session_shard",
+from rlinf.models.embodiment.sglang_adapter import (
+    RequestContext,
+    SGLangEmbodiedAdapter,
 )
 
 
@@ -67,15 +64,14 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
     Combines the DreamZero dataset transforms (reused without the HF model) with
     the sglang action-request assembly:
 
-    - :meth:`build_request` turns an env observation into the msgpack action
-      payload (plus a state handed back to :meth:`parse_response`);
-    - :meth:`parse_response` turns the server response into action chunks.
+    - :meth:`encode_request` turns an env observation into the msgpack action
+      payload (plus a state handed back to :meth:`decode_response`);
+    - :meth:`decode_response` turns the server response into action chunks.
 
-    The HTTP round-trip itself is performed by :class:`EmbodiedSessionServerWorker`,
-    which posts :attr:`action_path`.
+    The HTTP round-trip itself is performed by :class:`EmbodiedEntry` inside
+    :class:`SessionServerWorker`.
     """
 
-    action_path = "/v1/actions/generations"
     supports_router = False
 
     def __init__(self, cfg: Any, rank: int):
@@ -109,26 +105,33 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
         )
         self._relative_action_keys = list(model_cfg.get("relative_action_keys") or [])
 
-    def build_request(
-        self, env_obs: dict, mode: Literal["train", "eval"] = "eval"
+    def encode_request(
+        self,
+        env_obs: dict,
+        mode: Literal["train", "eval"] = "eval",
+        context: RequestContext | None = None,
     ) -> tuple[dict, dict]:
-        """env_obs -> (msgpack action payload, state for :meth:`parse_response`).
+        """env_obs -> (msgpack action payload, state for :meth:`decode_response`).
 
         The returned state (converted observation) is handed back to
-        :meth:`parse_response` so action unnormalization can use it. The worker
-        performs the HTTP POST in between.
+        :meth:`decode_response` so action unnormalization can use it.
         """
         if mode != "eval":
             raise NotImplementedError("DreamZero sglang adapter supports eval only.")
-        rollout_obs, context = self._split_context(env_obs)
-        converted = self._observation_convert(rollout_obs)
+        request_context = context if context is not None else RequestContext(mode=mode)
+        converted = self._observation_convert(env_obs)
         normalized = self._normalize_obs(converted)
-        return self._build_payload(normalized, context), converted
+        return self._build_payload(normalized, request_context), converted
 
-    def parse_response(
-        self, resp: dict, converted_obs: dict[str, Any]
+    def decode_response(
+        self,
+        resp: dict,
+        converted_obs: dict[str, Any],
+        mode: Literal["train", "eval"] = "eval",
     ) -> tuple[torch.Tensor, dict]:
         """Server response -> action chunks ``[B, H, action_dim]`` and info dict."""
+        if mode != "eval":
+            raise NotImplementedError("DreamZero sglang adapter supports eval only.")
         try:
             values = resp["data"][0]["action"]["values"]
         except (KeyError, IndexError) as exc:
@@ -293,21 +296,8 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
             )
         return actions
 
-    @staticmethod
-    def _split_context(env_obs: Any) -> tuple[Any, dict[str, Any]]:
-        """Separate RLinf routing metadata (e.g. stage id) from the observation."""
-        if not isinstance(env_obs, Mapping):
-            return env_obs, {}
-        context = {k: env_obs[k] for k in _RLINF_POLICY_CONTEXT_KEYS if k in env_obs}
-        if not context:
-            return env_obs, {}
-        cleaned = {
-            k: v for k, v in env_obs.items() if k not in _RLINF_POLICY_CONTEXT_KEYS
-        }
-        return cleaned, context
-
     def _build_payload(
-        self, normalized: dict[str, Any], context: dict[str, Any]
+        self, normalized: dict[str, Any], context: RequestContext
     ) -> dict:
         """Assemble the DreamZero action-endpoint request payload."""
         observation = dict(normalized)
@@ -322,13 +312,13 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
             observation.pop(key, None)
 
         batch_size = self._infer_batch_size(observation)
-        stage_id = self._stage_id(context)
-        shard_id = context.get("_rlinf_session_shard", self.rank)
+        stage_id = 0 if context.stage_id is None else int(context.stage_id)
+        shard_id = self.rank if context.shard_id is None else int(context.shard_id)
         session_ids = [
             f"rlinf-eval-r{self.rank}-s{shard_id}-stage{stage_id}-slot{i}"
             for i in range(batch_size)
         ]
-        reset = bool(context.get("_rlinf_reset", False))
+        reset = bool(context.reset)
         reset_mask = [reset] * batch_size
         return {
             "model": self._model,
@@ -346,13 +336,6 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
             },
             "runtime": {"response_format": "envelope", "output_format": "numpy"},
         }
-
-    @staticmethod
-    def _stage_id(context: dict[str, Any]) -> int:
-        stage_id = context.get("_rlinf_stage_id", 0)
-        if torch.is_tensor(stage_id) or isinstance(stage_id, np.ndarray):
-            stage_id = stage_id.item()
-        return int(stage_id)
 
     @staticmethod
     def _infer_batch_size(value: Any) -> int:

@@ -2073,7 +2073,9 @@ class TestOverlapEnvBootstrap(unittest.TestCase):
 
         # Manually set required attributes
         self.worker.cfg = self.cfg
-        self.worker.rollout_group_name = self.cfg.rollout.group_name
+        self.worker._session_proxy = None
+        self.worker._pending_proxy_tasks = {}
+        self.worker._pending_proxy_commits = []
         self.worker.train_assignment = EnvAssignment(
             name=None, cfg=self.cfg.env.train, rank=0, world_size=1
         )
@@ -3124,11 +3126,13 @@ def test_embodied_sglang_patch_hooks_checked_before_launch(monkeypatch, has_hook
 def test_sglang_router_verify_routes_and_embodied_paths():
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    from types import SimpleNamespace
 
-    from rlinf.workers.rollout.session_server.embodied_server_worker import (
-        EmbodiedSessionServerWorker,
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
     )
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
+    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
     from rlinf.workers.rollout.sglang.launcher import attach_workers_to_router
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
 
@@ -3158,14 +3162,25 @@ def test_sglang_router_verify_routes_and_embodied_paths():
         server.shutdown()
         server.server_close()
 
-    worker = EmbodiedSessionServerWorker.__new__(EmbodiedSessionServerWorker)
-    worker.sglang_adapter = SimpleNamespace(
-        action_path="/v1/actions/generations",
-        rollout_path="/rollout/generate",
+    class _DualModeAdapter(SGLangEmbodiedAdapter):
+        supports_training = True
+        eval_endpoint = EndpointSpec("/v1/actions/generations")
+        train_endpoint = EndpointSpec("/rollout/generate")
+
+    worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker._embodied_entry = EmbodiedEntry(
+        OmegaConf.create({"rollout": {}}),
+        rank=0,
+        select_backend_client=lambda idx=None: None,
+        backend_client_count=lambda: 0,
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: None,
+        record_forward=lambda elapsed, count=1: None,
+        only_eval=True,
+        adapter=_DualModeAdapter(),
     )
-    worker.only_eval = True
     assert worker.get_required_router_paths() == ["/v1/actions/generations"]
-    worker.only_eval = False
+    worker._embodied_entry._only_eval = False
     assert worker.get_required_router_paths() == [
         "/v1/actions/generations",
         "/rollout/generate",
@@ -3305,20 +3320,20 @@ def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
 def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
     from aiohttp import web
 
-    from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
-    from rlinf.workers.rollout.session_server.embodied_server_worker import (
-        EmbodiedSessionServerWorker,
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
     )
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
+    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
 
     assert not hasattr(SGLangEmbodiedAdapter, "async_send_request")
     assert not hasattr(SGLangEmbodiedAdapter, "async_request_actions")
     assert not hasattr(SGLangEmbodiedAdapter, "async_build_request")
 
     class _PureAdapter(SGLangEmbodiedAdapter):
-        action_request_msgpack = False
-        action_response_msgpack = False
-        rollout_request_msgpack = False
-        rollout_response_msgpack = False
+        eval_endpoint = EndpointSpec("/v1/actions/generations", False, False)
+        train_endpoint = EndpointSpec("/rollout/generate", False, False)
         supports_training = True
 
         def request_groups(self, env_obs):
@@ -3328,22 +3343,22 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
                 by_prompt.setdefault(prompt, []).append(idx)
             return list(by_prompt.values())
 
-        def build_request(self, env_obs, mode="eval"):
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del context
             return {
                 "mode": mode,
                 "ids": env_obs["ids"].tolist(),
                 "prompts": env_obs["task_descriptions"],
             }, {"ids": env_obs["ids"]}
 
-        def parse_response(self, response, state):
+        def decode_response(self, response, state, mode="eval"):
+            if mode == "train":
+                return torch.tensor(response["actions"], dtype=torch.float32), {
+                    "prev_logprobs": torch.zeros(len(state["ids"]), 1),
+                    "forward_inputs": {"ids": state["ids"]},
+                }
             return torch.tensor(response["actions"], dtype=torch.float32), {
                 "server": torch.tensor(response["server_ids"], dtype=torch.long)
-            }
-
-        def parse_rollout_response(self, response, state):
-            return torch.tensor(response["actions"], dtype=torch.float32), {
-                "prev_logprobs": torch.zeros(len(state["ids"]), 1),
-                "forward_inputs": {"ids": state["ids"]},
             }
 
     async def run():
@@ -3372,24 +3387,44 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
             servers.append(runner)
             urls.append(f"http://127.0.0.1:{port}")
 
-        worker = EmbodiedSessionServerWorker.__new__(EmbodiedSessionServerWorker)
-        worker._rank = 0
-        worker.only_eval = False
+        cfg = OmegaConf.create(
+            {"runner": {"task_type": "embodied", "only_eval": False}, "rollout": {}}
+        )
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = cfg
+        worker._server_index = 0
+        worker._is_embodied = True
+        worker._only_eval = False
         worker._loaded_versions = []
         worker._router_client = None
         worker._backend_clients = []
         worker._next_backend_index = 0
+        worker._payload_writer = None
+        worker._http_server = None
+        worker._http_server_task = None
+        worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._stopping = False
         worker._metrics = {
             "session_server/forward_count": 0,
             "session_server/forward_time_total_s": 0.0,
         }
-        worker._http_timeout_s = 10.0
-        worker._http_max_retries = 0
-        worker._http_retry_backoff_s = 0.0
-        worker._max_concurrent_requests = 4
-        worker._stopping = False
-        worker._active_tasks = {}
-        worker.sglang_adapter = _PureAdapter()
+        entry = EmbodiedEntry(
+            cfg,
+            rank=0,
+            select_backend_client=worker.select_backend_client,
+            backend_client_count=lambda: len(worker._backend_clients),
+            has_router=lambda: worker._router_client is not None,
+            get_min_loaded_version=worker.min_loaded_version,
+            record_forward=worker.record_forward,
+            only_eval=False,
+            http_timeout_s=10.0,
+            http_max_retries=0,
+            http_retry_backoff_s=0.0,
+            max_concurrent_requests=4,
+            adapter=_PureAdapter(),
+        )
+        worker._embodied_entry = entry
         try:
             await worker.set_backend_endpoints(server_urls=urls)
             obs = {
@@ -3397,12 +3432,12 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
                 "task_descriptions": ["a", "b", "a", "b"],
             }
             with pytest.raises(RuntimeError, match="not ready for rollout"):
-                await worker.predict(obs, mode="train")
+                await entry.predict(obs, mode="train")
 
             await worker.set_loaded_versions({0: 3, 1: 2})
             assert worker.min_loaded_version() == 2
 
-            actions, info = await worker.predict(obs, mode="train")
+            actions, info = await entry.predict(obs, mode="train")
             assert actions[:, 0].tolist() == [10.0, 20.0, 30.0, 40.0]
             assert sorted(set(actions[:, 1].tolist())) == [0.0, 1.0]
             assert info["forward_inputs"]["ids"].tolist() == [10, 20, 30, 40]
@@ -3461,11 +3496,6 @@ def test_embodied_runner_coordinates_session_offload_and_shutdown():
             events.append(("session_server.set_loaded_versions", dict(versions)))
             return _Done()
 
-        def evaluate(self, input_channel, output_channel):
-            del input_channel, output_channel
-            events.append(("session_server.evaluate",))
-            return _Done()
-
         def stop(self):
             events.append(("session_server.stop",))
             return _Done()
@@ -3481,6 +3511,10 @@ def test_embodied_runner_coordinates_session_offload_and_shutdown():
             events.append(("env.evaluate",))
             return _Done([{"success_once": torch.tensor([1.0])}])
 
+        def close_session_proxy(self):
+            events.append(("env.close_session_proxy",))
+            return _Done()
+
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
     runner.cfg = OmegaConf.create({"runner": {"only_eval": False}})
     runner.actor = _Actor()
@@ -3493,6 +3527,7 @@ def test_embodied_runner_coordinates_session_offload_and_shutdown():
     runner.env = _Env()
     runner.env_channel = object()
     runner.rollout_channel = object()
+    runner.logger = SimpleNamespace(warning=lambda msg: None)
     runner.metric_logger = SimpleNamespace(
         finish=lambda: events.append(("log.finish",))
     )
@@ -3512,8 +3547,8 @@ def test_embodied_runner_coordinates_session_offload_and_shutdown():
         ("session_server.set_loaded_versions", {0: 5, 1: 5}),
         ("rollout.reload_model",),
         ("env.evaluate",),
-        ("session_server.evaluate",),
         ("rollout.offload_model",),
+        ("env.close_session_proxy",),
         ("session_server.stop",),
         ("session_router.stop",),
         ("rollout.stop",),
@@ -3523,53 +3558,59 @@ def test_embodied_runner_coordinates_session_offload_and_shutdown():
 
 
 def test_validate_embodied_sglang_router_cfg():
-    from rlinf.config import validate_embodied_sglang_router_cfg
+    from rlinf.config import validate_session_server_cfg
 
     cfg = OmegaConf.create(
         {
+            "runner": {"task_type": "embodied", "only_eval": False},
             "rollout": {
                 "rollout_backend": "sglang",
-                "sglang": {
-                    "launch_router": True,
-                    "http_timeout_s": 600,
-                },
-            }
+                "sglang": {"backend_type": "server"},
+                "router": {"enable": True},
+            },
+            "session_server": {
+                "enable": True,
+                "generate_timeout_s": 600,
+            },
         }
     )
-    validate_embodied_sglang_router_cfg(cfg)
-    assert cfg.rollout.sglang.engine_keep_alive_s == 120
-    assert cfg.rollout.sglang.router.policy == "round_robin"
-    assert cfg.rollout.sglang.router.disable_health_check is True
-    assert cfg.rollout.sglang.router.disable_retries is True
-    assert cfg.rollout.sglang.router.request_timeout_secs == 600
+    validate_session_server_cfg(cfg)
+    assert cfg.session_server.transport == "channel"
+    assert cfg.session_server.engine_keep_alive_s == 120
+    assert cfg.rollout.router.policy == "round_robin"
+    assert cfg.rollout.router.disable_health_check is True
+    assert cfg.rollout.router.disable_retries is True
+    assert cfg.rollout.router.request_timeout_secs == 600
 
     bad_health = OmegaConf.merge(
-        cfg, {"rollout": {"sglang": {"router": {"disable_health_check": False}}}}
+        cfg, {"rollout": {"router": {"disable_health_check": False}}}
     )
     with pytest.raises(ValueError, match="disable_health_check"):
-        validate_embodied_sglang_router_cfg(bad_health)
+        validate_session_server_cfg(bad_health)
 
     bad_keep_alive = OmegaConf.merge(
-        cfg, {"rollout": {"sglang": {"engine_keep_alive_s": 50}}}
+        cfg, {"session_server": {"engine_keep_alive_s": 50}}
     )
     with pytest.raises(ValueError, match="engine_keep_alive_s"):
-        validate_embodied_sglang_router_cfg(bad_keep_alive)
+        validate_session_server_cfg(bad_keep_alive)
 
     bad_timeout = OmegaConf.merge(
-        cfg, {"rollout": {"sglang": {"router": {"request_timeout_secs": 300}}}}
+        cfg, {"rollout": {"router": {"request_timeout_secs": 300}}}
     )
     with pytest.raises(ValueError, match="request_timeout_secs"):
-        validate_embodied_sglang_router_cfg(bad_timeout)
+        validate_session_server_cfg(bad_timeout)
 
     bad_policy = OmegaConf.merge(
-        cfg, {"rollout": {"sglang": {"router": {"policy": "power_of_two"}}}}
+        cfg, {"rollout": {"router": {"policy": "power_of_two"}}}
     )
     with pytest.raises(ValueError, match="router.policy"):
-        validate_embodied_sglang_router_cfg(bad_policy)
+        validate_session_server_cfg(bad_policy)
 
 
-@pytest.mark.parametrize("launch_router", [False, True])
-def test_embodied_sglang_backend_sets_keep_alive_for_router(monkeypatch, launch_router):
+@pytest.mark.parametrize("session_enabled", [False, True])
+def test_embodied_sglang_backend_sets_keep_alive_for_router(
+    monkeypatch, session_enabled
+):
     from types import SimpleNamespace
 
     pytest.importorskip("sglang.srt.managers.io_struct")
@@ -3588,11 +3629,9 @@ def test_embodied_sglang_backend_sets_keep_alive_for_router(monkeypatch, launch_
 
     cfg = OmegaConf.create(
         {
-            "rollout": {
-                "sglang": {
-                    "launch_router": launch_router,
-                    "engine_keep_alive_s": 120,
-                }
+            "session_server": {
+                "enable": session_enabled,
+                "engine_keep_alive_s": 120,
             }
         }
     )
@@ -3603,14 +3642,14 @@ def test_embodied_sglang_backend_sets_keep_alive_for_router(monkeypatch, launch_
         log_info=lambda msg: None,
         log_error=lambda msg: None,
         server_type="embodied",
-        expose_to_router=launch_router,
+        expose_to_router=session_enabled,
         apply_rlinf_patch=False,
     )
     monkeypatch.setattr(backend, "_initialize_entry_frontend", AsyncMock())
 
     asyncio.run(backend.initialize())
 
-    expected = {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"} if launch_router else None
+    expected = {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"} if session_enabled else None
     assert captured["extra_env"] == expected
 
 
@@ -3619,22 +3658,23 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
 
     from aiohttp import web
 
-    from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
-    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
-    from rlinf.workers.rollout.session_server.embodied_server_worker import (
-        EmbodiedSessionServerWorker,
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
     )
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
+    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
 
     class _SlowAdapter(SGLangEmbodiedAdapter):
-        action_request_msgpack = False
-        action_response_msgpack = False
+        eval_endpoint = EndpointSpec("/v1/actions/generations", False, False)
 
-        def build_request(self, env_obs, mode="eval"):
-            del mode
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
             return {"ids": env_obs["ids"].tolist()}, {}
 
-        def parse_response(self, response, state):
-            del state
+        def decode_response(self, response, state, mode="eval"):
+            del state, mode
             return torch.tensor(response["actions"], dtype=torch.float32), {}
 
     async def run():
@@ -3656,24 +3696,43 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         await site.start()
         port = runner.addresses[0][1]
 
-        worker = EmbodiedSessionServerWorker.__new__(EmbodiedSessionServerWorker)
-        worker._rank = 0
-        worker.only_eval = True
+        cfg = OmegaConf.create(
+            {"runner": {"task_type": "embodied_eval", "only_eval": True}, "rollout": {}}
+        )
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = cfg
+        worker._server_index = 0
+        worker._is_embodied = True
+        worker._only_eval = True
         worker._loaded_versions = []
         worker._router_client = None
         worker._backend_clients = []
         worker._next_backend_index = 0
+        worker._payload_writer = None
+        worker._http_server = None
+        worker._http_server_task = None
+        worker._channel_server_task = None
+        worker._active_tasks = set()
+        worker._stopping = False
         worker._metrics = {
             "session_server/forward_count": 0,
             "session_server/forward_time_total_s": 0.0,
         }
-        worker._http_timeout_s = 10.0
-        worker._http_max_retries = 0
-        worker._http_retry_backoff_s = 0.0
-        worker._max_concurrent_requests = 2
-        worker._stopping = False
-        worker._active_tasks = {}
-        worker.sglang_adapter = _SlowAdapter()
+        worker._embodied_entry = EmbodiedEntry(
+            cfg,
+            rank=0,
+            select_backend_client=worker.select_backend_client,
+            backend_client_count=lambda: len(worker._backend_clients),
+            has_router=lambda: worker._router_client is not None,
+            get_min_loaded_version=worker.min_loaded_version,
+            record_forward=worker.record_forward,
+            only_eval=True,
+            http_timeout_s=10.0,
+            http_max_retries=0,
+            http_retry_backoff_s=0.0,
+            max_concurrent_requests=2,
+            adapter=_SlowAdapter(),
+        )
 
         try:
             await worker.set_backend_endpoints(server_urls=[f"http://127.0.0.1:{port}"])
@@ -3688,18 +3747,18 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
 
             async def _in_flight():
                 try:
-                    await worker.predict({"ids": torch.tensor([1])}, mode="eval")
+                    await worker._handle_embodied_eval({"ids": torch.tensor([1])})
                 except asyncio.CancelledError:
                     events.append("predict_cancelled")
                     raise
 
             predict_task = asyncio.create_task(_in_flight())
+            worker._active_tasks.add(predict_task)
+            predict_task.add_done_callback(worker._active_tasks.discard)
             await request_started.wait()
             await worker.stop()
             assert predict_task.done()
             assert events == ["predict_cancelled", "close_clients"]
-            with pytest.raises(RuntimeError, match="stopping"):
-                await worker.predict({"ids": torch.tensor([1])}, mode="eval")
         finally:
             release_request.set()
             await runner.cleanup()
@@ -3720,10 +3779,16 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         return SimpleNamespace(stop=_stop)
 
     eval_runner = EmbodiedEvalRunner.__new__(EmbodiedEvalRunner)
+    eval_runner.env = SimpleNamespace(
+        close_session_proxy=lambda: (
+            eval_events.append("env.close_session_proxy") or _Done()
+        )
+    )
     eval_runner.session_server = _rec("session_server.stop")
     eval_runner.session_router = _rec("session_router.stop")
     eval_runner.rollout = _rec("rollout.stop")
     eval_runner._session_stopped = False
+    eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
     eval_runner.metric_logger = SimpleNamespace(
         finish=lambda: eval_events.append("log.finish")
     )
@@ -3731,6 +3796,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
     eval_runner._finish_run()
     eval_runner._finish_run()
     assert eval_events == [
+        "env.close_session_proxy",
         "session_server.stop",
         "session_router.stop",
         "rollout.stop",
@@ -3742,9 +3808,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
 def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypatch):
     from types import SimpleNamespace
 
-    from rlinf.workers.rollout.session_server.embodied_server_worker import (
-        EmbodiedSessionServerWorker,
-    )
+    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
     from rlinf.workers.rollout.sglang.launcher import (
         launch_sglang_embodied_session_server,
     )
@@ -3772,7 +3836,7 @@ def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypa
             return SimpleNamespace(worker_group_name=name)
 
     monkeypatch.setattr(
-        EmbodiedSessionServerWorker,
+        SessionServerWorker,
         "create_group",
         classmethod(lambda cls, cfg: _FakeGroupBuilder()),
     )
@@ -3780,12 +3844,10 @@ def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypa
     cfg = OmegaConf.create(
         {
             "cluster": {"num_nodes": 4},
-            "rollout": {
-                "sglang": {
-                    "num_session_servers": 4,
-                    "session_server_node_group": "rollout",
-                    "launch_router": False,
-                }
+            "rollout": {"router": {"enable": False}},
+            "session_server": {
+                "num_servers": 4,
+                "node_group": "rollout",
             },
         }
     )
@@ -3799,7 +3861,7 @@ def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypa
     session_server, session_router = launch_sglang_embodied_session_server(
         cfg, _FakeCluster(), rollout_placement
     )
-    assert session_server.worker_group_name == "SessionServerGroup"
+    assert session_server.worker_group_name == "SessionServer"
     assert session_router is None
     assert [p.cluster_node_rank for p in captured["placements"]] == [2, 2, 3, 3]
 
@@ -3807,21 +3869,22 @@ def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypa
 def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
     from aiohttp import web
 
-    from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
-    from rlinf.workers.rollout.session_server.embodied_server_worker import (
-        EmbodiedSessionServerWorker,
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
     )
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
+    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
 
     class _NonGroupedAdapter(SGLangEmbodiedAdapter):
-        action_request_msgpack = False
-        action_response_msgpack = False
+        eval_endpoint = EndpointSpec("/v1/actions/generations", False, False)
 
-        def build_request(self, env_obs, mode="eval"):
-            del mode
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
             return {"ids": env_obs["ids"].tolist()}, {}
 
-        def parse_response(self, response, state):
-            del state
+        def decode_response(self, response, state, mode="eval"):
+            del state, mode
             return torch.tensor(response["actions"], dtype=torch.float32), {}
 
     async def run():
@@ -3844,35 +3907,55 @@ def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
             runners.append(runner)
             urls.append(f"http://127.0.0.1:{runner.addresses[0][1]}")
 
+        cfg = OmegaConf.create(
+            {"runner": {"task_type": "embodied_eval", "only_eval": True}, "rollout": {}}
+        )
         workers = []
+        entries = []
         try:
             for rank in range(2):
-                worker = EmbodiedSessionServerWorker.__new__(
-                    EmbodiedSessionServerWorker
-                )
-                worker._rank = rank
-                worker.only_eval = True
+                worker = SessionServerWorker.__new__(SessionServerWorker)
+                worker._cfg = cfg
+                worker._server_index = rank
+                worker._is_embodied = True
+                worker._only_eval = True
                 worker._loaded_versions = []
                 worker._router_client = None
                 worker._backend_clients = []
                 worker._next_backend_index = 0
+                worker._payload_writer = None
+                worker._http_server = None
+                worker._http_server_task = None
+                worker._channel_server_task = None
+                worker._active_tasks = set()
+                worker._stopping = False
                 worker._metrics = {
                     "session_server/forward_count": 0,
                     "session_server/forward_time_total_s": 0.0,
                 }
-                worker._http_timeout_s = 10.0
-                worker._http_max_retries = 0
-                worker._http_retry_backoff_s = 0.0
-                worker._max_concurrent_requests = 2
-                worker._stopping = False
-                worker._active_tasks = {}
-                worker.sglang_adapter = _NonGroupedAdapter()
+                entry = EmbodiedEntry(
+                    cfg,
+                    rank=rank,
+                    select_backend_client=worker.select_backend_client,
+                    backend_client_count=lambda: len(worker._backend_clients),
+                    has_router=lambda: worker._router_client is not None,
+                    get_min_loaded_version=worker.min_loaded_version,
+                    record_forward=worker.record_forward,
+                    only_eval=True,
+                    http_timeout_s=10.0,
+                    http_max_retries=0,
+                    http_retry_backoff_s=0.0,
+                    max_concurrent_requests=2,
+                    adapter=_NonGroupedAdapter(),
+                )
+                worker._embodied_entry = entry
                 await worker.set_backend_endpoints(server_urls=urls)
                 workers.append(worker)
+                entries.append(entry)
 
             obs = {"ids": torch.tensor([7])}
-            act0, _ = await workers[0].predict(obs, mode="eval")
-            act1, _ = await workers[1].predict(obs, mode="eval")
+            act0, _ = await entries[0].predict(obs, mode="eval")
+            act1, _ = await entries[1].predict(obs, mode="eval")
             assert act0.tolist() == [[7.0, 0.0]]
             assert act1.tolist() == [[7.0, 1.0]]
         finally:
@@ -3937,10 +4020,12 @@ def test_sglang_worker_embodied_train_and_eval_lifecycle(monkeypatch):
         supports_router = True
 
         def __init__(self, cfg, rank):
-            self.cfg = cfg
-            self.rank = rank
+            raise AssertionError(
+                "SGLangWorker control plane must not instantiate the data-plane adapter"
+            )
 
-        def validate_training(self, cfg) -> None:
+        @classmethod
+        def validate_training(cls, cfg) -> None:
             del cfg
 
     class _StatefulAdapter(_FakeAdapter):
@@ -4028,10 +4113,10 @@ def test_sglang_worker_embodied_train_and_eval_lifecycle(monkeypatch):
                         "model_type": adapter_key,
                         "model_path": "/nonexistent/diffusers-model",
                     },
+                    "router": {"enable": launch_router},
                     "sglang": {
                         "serving_mode": "embodied",
                         "launch_server": True,
-                        "launch_router": launch_router,
                         "server": {"dp_size": 1, "tp_size": 2},
                     },
                 },
@@ -4119,7 +4204,7 @@ def test_sglang_worker_embodied_train_and_eval_lifecycle(monkeypatch):
             router_cfg,
             EmbodiedComponentPlacement(router_cfg, create_fake_cluster(1, 2)),
         )
-        with pytest.raises(ValueError, match="launch_router=true"):
+        with pytest.raises(ValueError, match="rollout.router.enable=true"):
             asyncio.run(router_worker.init_worker())
     finally:
         _SGLANG_ADAPTER_REGISTRY.pop(adapter_key, None)

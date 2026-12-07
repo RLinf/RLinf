@@ -62,12 +62,15 @@ class EnvWorker(Worker):
     _train_policy_obs_spec = PolicyObsSpec()
     _eval_policy_obs_spec = PolicyObsSpec()
     collect_final_values = True
+    _session_proxy = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
 
         self.cfg = cfg
-        self.rollout_group_name = self.cfg.rollout.group_name
+        self._session_proxy = None
+        self._pending_proxy_tasks: dict[tuple[str, int], asyncio.Task] = {}
+        self._pending_proxy_commits: list[asyncio.Task] = []
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
         self.should_stop = False
@@ -971,13 +974,34 @@ class EnvWorker(Worker):
         supplies_actions = not policy_input.requires_inference
         if supplies_actions:
             self._supplied_actions[stage_id] = policy_input.external_actions
+        if self._session_proxy is not None:
+            if is_compression_enabled(getattr(self, "obs_compression_cfg", None)):
+                policy_input.obs = compress_obs(
+                    policy_input.obs, self.obs_compression_cfg
+                )
+                for env_part in policy_input.env_parts:
+                    if env_part is not None and env_part.next_obs is not None:
+                        env_part.next_obs = compress_obs(
+                            env_part.next_obs, self.obs_compression_cfg
+                        )
+            task = asyncio.create_task(
+                self._session_proxy.embodied_step(
+                    policy_input,
+                    stage_id=stage_id,
+                )
+            )
+            if policy_input.is_last or supplies_actions:
+                self._pending_proxy_commits.append(task)
+            else:
+                self._pending_proxy_tasks[("train", stage_id)] = task
+            return
         route_key = (
             (key.step_id if key is not None else self._trajectory_step)
             if self.env_decoupled_mode
             else stage_id
         )
         self.send_to(
-            group_name=self.rollout_group_name,
+            group_name=self.cfg.rollout.group_name,
             channel=rollout_channel,
             data=policy_input,
             mode="train",
@@ -1156,6 +1180,12 @@ class EnvWorker(Worker):
                 "A prefetched train bootstrap already exists. "
                 "Call interact() to consume it before prefetching again."
             )
+        if self._session_proxy is not None:
+            # With a resident session server, only overlap the env reset here;
+            # defer dispatching the RPC until interact() runs after weight sync
+            # and rollout reload finish.
+            self._prefetched_train_bootstrap = self.bootstrap_step()
+            return
         self._prefetched_train_bootstrap = self._bootstrap_and_send_train(
             rollout_channel,
             self._trajectory_step,
@@ -1224,8 +1254,11 @@ class EnvWorker(Worker):
                 return supplied
             tag = "train_policy" if self.env_decoupled_mode else "policy"
             batch_size = self.train_batch_size
+        if self._session_proxy is not None:
+            task = self._pending_proxy_tasks.pop((mode, stage_id))
+            return await task
         return await self.recv_from(
-            group_name=self.rollout_group_name,
+            group_name=self.cfg.rollout.group_name,
             channel=input_channel,
             tag=tag,
             route_key=stage_id if not self.env_decoupled_mode else None,
@@ -1251,6 +1284,13 @@ class EnvWorker(Worker):
             if epoch == 0 and self._prefetched_train_bootstrap is not None:
                 env_outputs = self._prefetched_train_bootstrap
                 self._prefetched_train_bootstrap = None
+                if self._session_proxy is not None:
+                    self._send_train_bootstrap(
+                        rollout_channel,
+                        env_outputs,
+                        self._trajectory_step,
+                        epoch,
+                    )
             else:
                 env_outputs = self._bootstrap_and_send_train(
                     rollout_channel,
@@ -1334,6 +1374,10 @@ class EnvWorker(Worker):
                     if should_record:
                         self.record_env_metrics(env_metrics, env_info)
 
+            if self._session_proxy is not None and self._pending_proxy_commits:
+                commits = list(self._pending_proxy_commits)
+                self._pending_proxy_commits.clear()
+                await asyncio.gather(*commits)
             self.store_last_obs_and_intervened_info(env_outputs)
             self.finish_rollout()
         self._trajectory_step += 1
@@ -1343,9 +1387,30 @@ class EnvWorker(Worker):
 
         return {**env_metrics, **self.train_assignment.scoped(env_metrics)}
 
-    def set_rollout_group_name(self, group_name: str) -> None:
-        """Redirect policy channel traffic to a session server group."""
-        self.rollout_group_name = group_name
+    def set_session_proxy(self, session_proxy: Any) -> None:
+        """Bind a transport-agnostic :class:`SessionProxy` for session-server rollouts."""
+        session_proxy.bind_caller(
+            rank=self._rank,
+            node_rank=int(getattr(self, "_node_rank", 0)),
+        )
+        self._session_proxy = session_proxy
+
+    async def close_session_proxy(self) -> None:
+        """Cancel pending proxy RPCs and close any lazily opened proxy clients."""
+        pending = list(self._pending_proxy_tasks.values()) + list(
+            self._pending_proxy_commits
+        )
+        self._pending_proxy_tasks.clear()
+        self._pending_proxy_commits.clear()
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self._session_proxy is not None:
+            proxy = self._session_proxy
+            self._session_proxy = None
+            await proxy.aclose()
 
     @Worker.timer("interact")
     async def interact(
@@ -1368,7 +1433,122 @@ class EnvWorker(Worker):
         return env_metrics
 
     @Worker.timer("evaluate")
-    def evaluate(self, input_channel: Channel, rollout_channel: Channel):
+    async def evaluate(
+        self,
+        input_channel: Channel | None = None,
+        rollout_channel: Channel | None = None,
+    ):
+        if self._session_proxy is not None:
+            return await self._evaluate_with_proxy()
+        return self._evaluate_with_channels(input_channel, rollout_channel)
+
+    async def _evaluate_with_proxy(self):
+        eval_metrics = defaultdict(list)
+        early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
+
+        def _submit_eval(env_output: EnvOutput, stage_id: int) -> asyncio.Task:
+            env_batch = self._build_rollout_input_data(env_output.to_dict())
+            obs = env_batch["obs"]
+            if is_compression_enabled(getattr(self, "obs_compression_cfg", None)):
+                obs = compress_obs(obs, self.obs_compression_cfg)
+            reset = env_batch.get("final_obs") is not None
+            return asyncio.create_task(
+                self._session_proxy.embodied_eval(
+                    obs,
+                    stage_id=stage_id,
+                    reset=reset,
+                )
+            )
+
+        pending_eval: dict[int, asyncio.Task] = {}
+        try:
+            for eval_rollout_epoch in range(self.eval_rollout_epoch):
+                if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
+                    for stage_id in range(self.stage_num):
+                        self.eval_env_list[stage_id].is_start = True
+                        self.eval_prev_done[stage_id] = torch.zeros(
+                            self.eval_num_envs_per_stage, dtype=torch.bool
+                        )
+                        extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                        env_output = EnvOutput(
+                            obs=extracted_obs,
+                            final_obs=(
+                                infos["final_observation"]
+                                if "final_observation" in infos
+                                else None
+                            ),
+                            env_infos=infos if isinstance(infos, dict) else None,
+                        )
+                        pending_eval[stage_id] = _submit_eval(env_output, stage_id)
+
+                eval_epoch_done = False
+                for eval_step in range(self.n_eval_chunk_steps):
+                    for stage_id in range(self.stage_num):
+                        action_payload = await pending_eval.pop(stage_id)
+                        raw_chunk_actions = self._consume_action_payload(
+                            action_payload,
+                            self.eval_env_list[stage_id],
+                        )
+                        if isinstance(raw_chunk_actions, torch.Tensor):
+                            raw_chunk_actions = raw_chunk_actions.detach().cpu().numpy()
+                        else:
+                            raw_chunk_actions = np.asarray(raw_chunk_actions)
+                        env_output, env_info = self.env_evaluate_step(
+                            raw_chunk_actions, stage_id
+                        )
+
+                        for key, value in env_info.items():
+                            eval_metrics[key].append(value)
+
+                        if (
+                            early_stop_on_done
+                            and env_output.dones is not None
+                            and env_output.dones.any()
+                            and eval_step < self.n_eval_chunk_steps - 1
+                        ):
+                            eval_epoch_done = True
+                            break
+
+                        if self.eval_assignment.cfg.auto_reset:
+                            if (
+                                eval_rollout_epoch == self.eval_rollout_epoch - 1
+                                and eval_step == self.n_eval_chunk_steps - 1
+                            ):
+                                continue
+                        else:
+                            if eval_step == self.n_eval_chunk_steps - 1:
+                                continue
+                        pending_eval[stage_id] = _submit_eval(env_output, stage_id)
+
+                    if eval_epoch_done:
+                        break
+
+                if eval_epoch_done and pending_eval:
+                    for task in pending_eval.values():
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*pending_eval.values(), return_exceptions=True)
+                    pending_eval.clear()
+
+                self.finish_rollout(mode="eval")
+        finally:
+            if pending_eval:
+                for task in pending_eval.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pending_eval.values(), return_exceptions=True)
+                pending_eval.clear()
+
+        for stage_id in range(self.stage_num):
+            if self.eval_enable_offload:
+                get_env_attr(self.eval_env_list[stage_id], "offload")()
+
+        for key, value in eval_metrics.items():
+            eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
+
+        return {**eval_metrics, **self.eval_assignment.scoped(eval_metrics)}
+
+    def _evaluate_with_channels(self, input_channel: Channel, rollout_channel: Channel):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
@@ -1390,7 +1570,7 @@ class EnvWorker(Worker):
                     )
                     env_batch = env_output.to_dict()
                     self.send_to(
-                        group_name=self.rollout_group_name,
+                        group_name=self.cfg.rollout.group_name,
                         channel=rollout_channel,
                         data=self._build_rollout_input_data(env_batch),
                         split_fn=self._obs_split_fn,
@@ -1404,7 +1584,7 @@ class EnvWorker(Worker):
             for eval_step in range(self.n_eval_chunk_steps):
                 for stage_id in range(self.stage_num):
                     action_payload = self.recv_from(
-                        group_name=self.rollout_group_name,
+                        group_name=self.cfg.rollout.group_name,
                         channel=input_channel,
                         tag="eval_rollout_results",
                         route_key=stage_id if not self.env_decoupled_mode else None,
@@ -1438,7 +1618,7 @@ class EnvWorker(Worker):
                         env_batch = self._build_rollout_input_data(env_output.to_dict())
                         env_batch["eval_epoch_done"] = True
                         self.send_to(
-                            group_name=self.rollout_group_name,
+                            group_name=self.cfg.rollout.group_name,
                             channel=rollout_channel,
                             data=env_batch,
                             split_fn=self._obs_split_fn,
@@ -1461,7 +1641,7 @@ class EnvWorker(Worker):
                             continue
                     env_batch = env_output.to_dict()
                     self.send_to(
-                        group_name=self.rollout_group_name,
+                        group_name=self.cfg.rollout.group_name,
                         channel=rollout_channel,
                         data=self._build_rollout_input_data(env_batch),
                         split_fn=self._obs_split_fn,

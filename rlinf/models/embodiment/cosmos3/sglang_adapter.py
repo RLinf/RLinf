@@ -44,6 +44,7 @@ adapter must:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Literal
 
 import numpy as np
@@ -54,13 +55,15 @@ from rlinf.models.embodiment.cosmos3.action_codec import (
     encode_prompts,
     shifted_timesteps,
 )
-from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
+from rlinf.models.embodiment.sglang_adapter import (
+    RequestContext,
+    SGLangEmbodiedAdapter,
+)
 
 
 class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
     """Adapt Cosmos3 observations, actions, and denoising replay for SGLang."""
 
-    action_path = "/v1/actions/generations"
     supports_training = True
 
     def __init__(self, cfg: Any, rank: int):
@@ -100,8 +103,10 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             1, int(server_cfg.get("batching_max_size", 1) or 1)
         )
 
-    def validate_training(self, cfg) -> None:
-        if str(self.model_cfg.model_type) != "cosmos3":
+    @classmethod
+    def validate_training(cls, cfg) -> None:
+        model_cfg = cfg.rollout.model
+        if str(model_cfg.model_type) != "cosmos3":
             raise ValueError("SGLang embodied RL currently requires model_type=cosmos3")
         if (
             cfg.algorithm.get("adv_type") != "grpo"
@@ -153,18 +158,15 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
                 raise ValueError(
                     f"Cosmos3 actor and rollout must use the same model.{key}"
                 )
-        if self.model_cfg.get("ema_enabled", False):
+        if model_cfg.get("ema_enabled", False):
             raise ValueError("Cosmos3 SGLang RL requires ema_enabled=false")
-        if self.model_cfg.get("domain_id") is not None:
+        if model_cfg.get("domain_id") is not None:
             raise ValueError(
                 "Cosmos3 native replay selects the action head by domain_name; leave domain_id unset"
             )
-        if float(self.model_cfg.action_fps) != float(self.model_cfg.fps):
+        if float(model_cfg.action_fps) != float(model_cfg.fps):
             raise ValueError("Cosmos3 native replay requires action_fps=fps")
-        if (
-            int(self.model_cfg.action_dim) != 7
-            or int(self.model_cfg.raw_action_dim) != 10
-        ):
+        if int(model_cfg.action_dim) != 7 or int(model_cfg.raw_action_dim) != 10:
             raise ValueError(
                 "Cosmos3 SGLang RL currently requires LIBERO rot6d actions (raw=10, env=7)"
             )
@@ -184,7 +186,8 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
 
         return actor_to_sglang_key(name)
 
-    def create_weight_target(self, load_weights, model_path: str):
+    @classmethod
+    def create_weight_target(cls, load_weights, model_path: str):
         from pathlib import Path
 
         from rlinf.hybrid_engines.sglang.common.weight_target import (
@@ -195,14 +198,14 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             load_weights,
             checkpoint_dir=Path(model_path) / "transformer",
             target_module="transformer",
-            name_mapper=self.map_weight_name,
+            name_mapper=cls.map_weight_name,
         )
 
     def request_groups(self, env_obs: dict) -> list[list[int]]:
         """Group env indices by prompt, each group at most the server batch size.
 
         Args:
-            env_obs: The env observation batch passed to :meth:`build_request`.
+            env_obs: The env observation batch passed to :meth:`encode_request`.
 
         Returns:
             Lists of env indices that together cover every env once.
@@ -222,40 +225,34 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
         ]
 
     def prepare_request_context(
-        self, env_obs: dict, mode: str = "eval"
-    ) -> dict[str, Any]:
+        self, env_obs: dict, context: RequestContext
+    ) -> RequestContext:
         del env_obs
-        if mode == "train":
-            return {
-                "seed": int(torch.randint(2**31 - 1, (1,)).item()),
-                "nft_noise_seed": int(torch.randint(2**31 - 1, (1,)).item()),
-            }
-        return {}
+        if context.mode == "train":
+            return replace(
+                context,
+                extra={
+                    **context.extra,
+                    "seed": int(torch.randint(2**31 - 1, (1,)).item()),
+                    "nft_noise_seed": int(torch.randint(2**31 - 1, (1,)).item()),
+                },
+            )
+        return context
 
-    def build_request_with_context(
+    def encode_request(
         self,
         env_obs: dict,
-        mode: str = "eval",
-        request_context: dict[str, Any] | None = None,
+        mode: Literal["train", "eval"] = "eval",
+        context: RequestContext | None = None,
     ) -> tuple[dict, dict]:
-        if (
-            mode == "train"
-            and request_context is not None
-            and "seed" in request_context
-        ):
+        """Encode an action evaluation or training rollout request and local state."""
+        if mode == "train":
+            extra = context.extra if context is not None else {}
             return self.build_rollout_request(
                 env_obs,
-                seed=request_context["seed"],
-                nft_noise_seed=request_context.get("nft_noise_seed"),
+                seed=extra.get("seed"),
+                nft_noise_seed=extra.get("nft_noise_seed"),
             )
-        return self.build_request(env_obs, mode=mode)
-
-    def build_request(
-        self, env_obs: dict, mode: Literal["train", "eval"] = "eval"
-    ) -> tuple[dict, dict]:
-        """Build an action evaluation or training rollout request and local state."""
-        if mode == "train":
-            return self.build_rollout_request(env_obs)
         if mode != "eval":
             raise ValueError(f"Unsupported Cosmos3 rollout mode: {mode}")
         tasks = self._codec.extract_tasks(env_obs)
@@ -372,7 +369,20 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             "nft_noise_seed": nft_noise_seed,
         }
 
-    def parse_rollout_response(
+    def decode_response(
+        self,
+        response: Any,
+        state: dict[str, Any],
+        mode: Literal["train", "eval"] = "eval",
+    ) -> tuple[torch.Tensor, dict]:
+        """Decode a training rollout or evaluation action response."""
+        if mode == "train":
+            return self._decode_rollout_response(response, state)
+        if mode == "eval":
+            return self._decode_eval_response(response, state)
+        raise ValueError(f"Unsupported Cosmos3 rollout mode: {mode}")
+
+    def _decode_rollout_response(
         self, response: list[dict], state: dict
     ) -> tuple[torch.Tensor, dict]:
         """Restore NFT actions and joint endpoints in environment order."""
@@ -442,7 +452,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             },
         }
 
-    def parse_response(
+    def _decode_eval_response(
         self, resp: dict, state: dict[str, Any]
     ) -> tuple[torch.Tensor, dict]:
         """/v1/actions/generations response -> [N, num_action_chunks, action_dim]."""

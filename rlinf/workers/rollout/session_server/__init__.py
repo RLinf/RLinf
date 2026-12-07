@@ -16,33 +16,57 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from rlinf.workers.rollout.session_server.base import BaseSessionServerWorker
-    from rlinf.workers.rollout.session_server.embodied_server_worker import (
-        EmbodiedSessionServerWorker,
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
+    from rlinf.workers.rollout.session_server.proxy import (
+        ChannelSessionProxy,
+        HttpSessionProxy,
+        SessionEndpointSpec,
+        SessionProxy,
     )
     from rlinf.workers.rollout.session_server.server_worker import (
+        SessionServerGroup,
         SessionServerWorker,
     )
 
 _LAZY_ATTRS = {
-    "BaseSessionServerWorker": (
-        "rlinf.workers.rollout.session_server.base",
-        "BaseSessionServerWorker",
-    ),
     "SessionServerWorker": (
         "rlinf.workers.rollout.session_server.server_worker",
         "SessionServerWorker",
     ),
-    "EmbodiedSessionServerWorker": (
-        "rlinf.workers.rollout.session_server.embodied_server_worker",
-        "EmbodiedSessionServerWorker",
+    "SessionServerGroup": (
+        "rlinf.workers.rollout.session_server.server_worker",
+        "SessionServerGroup",
+    ),
+    "EmbodiedEntry": (
+        "rlinf.workers.rollout.session_server.embodied_entry",
+        "EmbodiedEntry",
+    ),
+    "SessionEndpointSpec": (
+        "rlinf.workers.rollout.session_server.proxy",
+        "SessionEndpointSpec",
+    ),
+    "SessionProxy": (
+        "rlinf.workers.rollout.session_server.proxy",
+        "SessionProxy",
+    ),
+    "ChannelSessionProxy": (
+        "rlinf.workers.rollout.session_server.proxy",
+        "ChannelSessionProxy",
+    ),
+    "HttpSessionProxy": (
+        "rlinf.workers.rollout.session_server.proxy",
+        "HttpSessionProxy",
     ),
 }
 
 __all__ = [
-    "BaseSessionServerWorker",
-    "EmbodiedSessionServerWorker",
     "SessionServerWorker",
+    "SessionServerGroup",
+    "EmbodiedEntry",
+    "SessionEndpointSpec",
+    "SessionProxy",
+    "ChannelSessionProxy",
+    "HttpSessionProxy",
 ]
 
 

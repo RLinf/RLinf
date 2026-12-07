@@ -12,19 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The session server: an HTTP proxy between agent loops and the router.
+"""Unified data-plane session server for agentic and embodied rollouts.
 
-One worker process holds a FastAPI + uvicorn server (the form of
-:class:`SGLangAgentWorkerWithHTTPServer`) and the per-group state of every
-group routed to it. Agent loops call the data-plane route to generate; the
-component that manages the agents calls the lifecycle routes to close and
-score trajectories and to abort groups. Each generate response becomes one
-:class:`~rlinf.workers.rollout.session_server.payload.PayloadPart` put on a
-same-node payload channel in the background, so an agent's turn latency does
-not include the channel's queueing; a group whose close and reward sets both
-cover every trajectory is finalized: its payload is completed, then its
-:class:`~rlinf.data.schema.reasoning_results.GroupMetadata` is reported.
+A single :class:`SessionServerWorker` class mediates between callers
+(``AgentLoopWorker``, ``EnvWorker``, or external clients) and SGLang backends
+(a shared :class:`SGLangRouterWorker` or direct server URLs):
+
+- Transport is selectable per workflow: HTTP via lazy FastAPI + uvicorn
+  (``http_app.py``) or zero-pickle RLinf channels (:class:`ChannelSessionProxy`).
+- Model/protocol translation is delegated to pure-Python plugins:
+  :class:`ChatCompletions` for agentic tool/chat workflows and
+  :class:`EmbodiedEntry` for embodied SGLang models.
+- All trajectory/payload writes flow through :class:`PayloadWriter` with
+  pending-byte backpressure and failure propagation.
 """
+
+from __future__ import annotations
 
 import asyncio
 import copy
@@ -32,33 +35,39 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-import aiohttp
-import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupMetadata,
     PayloadRef,
 )
-from rlinf.scheduler import Channel
-from rlinf.workers.rollout.session_server.base import BaseSessionServerWorker
+from rlinf.scheduler import Channel, Cluster, Worker
+from rlinf.scheduler.worker.worker_group import WorkerGroup
+from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
     ChatConversation,
 )
+from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
 from rlinf.workers.rollout.session_server.payload import (
     PayloadDiscard,
     PayloadPart,
     PayloadWriter,
+    estimate_payload_bytes,
     payload_key_for,
     payload_locator_for,
     routing_key_for,
+)
+from rlinf.workers.rollout.session_server.proxy import (
+    EmbodiedInferRequest,
+    EmbodiedInferResponse,
+    SessionEndpointSpec,
+    SessionProxy,
+    build_session_proxy,
 )
 from rlinf.workers.rollout.session_server.turns import (
     TurnRecord,
@@ -67,7 +76,9 @@ from rlinf.workers.rollout.session_server.turns import (
     kept_len,
     new_turn_record,
 )
-from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+if TYPE_CHECKING:  # pragma: no cover - optional HTTP dependencies
+    from fastapi.responses import JSONResponse, Response
 
 _WRITE_FAILED = "payload_write_failed"
 # A session serves one request at a time; a second request, or a close,
@@ -158,167 +169,340 @@ class _GroupState:
     pending_settles: list[asyncio.Task] = field(default_factory=list)
 
 
-class SessionServerWorker(BaseSessionServerWorker):
-    """Proxies generates to the router and collects the payload of each group.
+class SessionServerGroup(WorkerGroup):
+    """WorkerGroup for :class:`SessionServerWorker` exposing :meth:`get_proxy`."""
 
-    The runner launches one worker per session server instance (its
-    ``server_index`` fixes the port), calls the resident
-    :meth:`serve` and holds the returned handle for liveness monitoring.
+    def get_proxy(self) -> SessionProxy:
+        """Collect endpoints from every rank and build a serializable SessionProxy."""
+        endpoints = self.get_endpoint().wait()
+        return build_session_proxy(endpoints)
 
-    Two entries forward generates: ``/generate`` for agents that tokenize
-    themselves, and the OpenAI chat completions route for agents that send
-    messages. Both share :meth:`_generate_core`; the chat route renders the
-    messages and parses the engine's answer with
-    :class:`~rlinf.workers.rollout.session_server.chat_completions.ChatCompletions`,
-    and owns the conversation state the two of them need.
+
+class SessionServerWorker(Worker):
+    """Unified data-plane session server mediating callers, backends, and payloads.
+
+    Supports both:
+
+    - **Agentic HTTP mode**: serves ``/sessions/*`` and OpenAI chat completions
+      over FastAPI + uvicorn, tracking per-group state and emitting
+      :class:`PayloadPart` records through :class:`PayloadWriter`.
+    - **Embodied mode**: mounts :class:`EmbodiedEntry` + ``SGLangEmbodiedAdapter``
+      and serves concurrent :class:`EmbodiedInferRequest` RPCs over channels (or
+      HTTP), emitting ``PolicyPart`` and ``EnvPart`` records through
+      :class:`PayloadWriter`.
     """
 
-    _http_server: Optional[uvicorn.Server] = None
-    _http_server_task: Optional[asyncio.Task] = None
-    _payload_writer: Optional[PayloadWriter] = None
-    _serve_ended: bool = False
-    _serve_error: Optional[BaseException] = None
-    _fatal_error: Optional[RuntimeError] = None
+    @classmethod
+    def create_group(cls, *args, **kwargs) -> SessionServerGroup:
+        """Create a :class:`SessionServerGroup` exposing :meth:`get_proxy`."""
+        return SessionServerGroup(cls, args, kwargs)
 
-    def __init__(self, cfg: DictConfig, server_index: int):
-        super().__init__(cfg)
-        self._server_index = server_index
+    def __init__(self, cfg: DictConfig, server_index: Optional[int] = None):
+        super().__init__()
+        self._cfg = cfg
+        self._server_index = self._rank if server_index is None else int(server_index)
 
-        # Defaults live in rlinf.config.validate_session_server_cfg; a cfg
-        # reaching here always carries the full block.
-        session_server_cfg = cfg.session_server
-        self._host = str(session_server_cfg.host)
-        self._port = int(session_server_cfg.port) + server_index
-        self._payload_put_timeout_s = float(session_server_cfg.payload_put_timeout_s)
-        self._generate_timeout_s = float(session_server_cfg.generate_timeout_s)
-        self._keep_alive_s = int(session_server_cfg.keep_alive_s)
-        self._per_task_generate_timeout_s = {
-            str(task_name): float(settings.generate_timeout_s)
-            for task_name, settings in session_server_cfg.per_task.items()
-        }
+        task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
+        serving_mode = str(
+            OmegaConf.select(cfg, "rollout.sglang.serving_mode", default="") or ""
+        )
+        self._is_embodied = (
+            task_type in ("embodied", "embodied_eval") or serving_mode == "embodied"
+        )
+        self._only_eval = bool(
+            OmegaConf.select(cfg, "runner.only_eval", default=False)
+            or task_type == "embodied_eval"
+        )
 
-        self._expected_group_size = int(cfg.algorithm.group_size)
-        # The session server serves only the training policy model, whose
-        # rollout worker is built without config_rollout; if that ever
-        # changes, the runner must hand this server the same block.
-        self._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
-        self._return_logprob = bool(cfg.rollout.return_logprobs)
-        self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
-        # Assembly verification: the agent's close carries a reference
-        # result, the generate responses carry logprobs, and the finalize
-        # part carries both sides' sampling params.
-        self._verify_assembly = bool(session_server_cfg.verify_assembly)
+        default_transport = "channel" if self._is_embodied else "http"
+        self._transport = str(
+            OmegaConf.select(cfg, "session_server.transport", default=default_transport)
+            or default_transport
+        )
+        self._host = str(
+            OmegaConf.select(cfg, "session_server.host", default="0.0.0.0")
+        )
+        self._port = (
+            int(OmegaConf.select(cfg, "session_server.port", default=8030))
+            + self._server_index
+        )
+        self._payload_put_timeout_s = float(
+            OmegaConf.select(cfg, "session_server.payload_put_timeout_s", default=300.0)
+        )
+        self._max_pending_payload_bytes = int(
+            OmegaConf.select(
+                cfg,
+                "session_server.max_pending_payload_bytes",
+                default=512 * 1024 * 1024,
+            )
+        )
+        self._generate_timeout_s = float(
+            OmegaConf.select(cfg, "session_server.generate_timeout_s", default=600.0)
+        )
+        self._keep_alive_s = int(
+            OmegaConf.select(cfg, "session_server.keep_alive_s", default=5)
+        )
 
-        self._groups: dict[int, _GroupState] = {}
-        self._sessions: dict[str, _SessionState] = {}
-        self._agent_output_channel: Optional[Channel] = None
-        # Built by serve(), once the payload channels exist.
+        # Shared backend pool, weight-version tracking, and lifecycle state.
+        self._loaded_versions: list[int] = []
+        self._router_client: Optional[InferenceHTTPClient] = None
+        self._backend_clients: list[InferenceHTTPClient] = []
+        self._next_backend_index = 0
+        self._global_step = 0
         self._payload_writer: Optional[PayloadWriter] = None
-        # Shard handed to the next group created; advanced in creation order
-        # so every shard of this session server is used, whatever
-        # num_servers is.
-        self._next_payload_shard = 0
-        self._http_server: Optional[uvicorn.Server] = None
+        self._http_server: Optional[Any] = None
         self._http_server_task: Optional[asyncio.Task] = None
-        # Set when serving has ended (normally or not), with the exception
-        # serve() re-raised, if any: wait_until_serving reports an early
-        # end instead of hanging on a server that never listened.
+        self._channel_server_task: Optional[asyncio.Task] = None
+        self._req_channel: Optional[Channel] = None
+        self._resp_channel: Optional[Channel] = None
+        self._active_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         self._serve_ended = False
         self._serve_error: Optional[BaseException] = None
-        # Recently delivered groups, oldest first, with their session ids.
-        # The group state is gone after delivery, so this is what answers
-        # late calls for it: an abort must not add a second record for the
-        # buffer worker, and a close or reward that the client resends after
-        # losing the response must still succeed.
-        self._reported_groups: dict[int, tuple[str, ...]] = {}
-        # Session id to its delivered group, for the resent close and reward.
-        self._reported_sessions: dict[str, int] = {}
         self._fatal_error: Optional[RuntimeError] = None
-        self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
-        # The chat route's format converter, built by _setup_chat when the
-        # config names an agentic tokenizer family; None serves the
-        # generate entry only.
-        self._chat_entry: Optional[ChatCompletions] = None
-        self._setup_http_routes()
+        self._embodied_entry: Optional[EmbodiedEntry] = None
 
-    def _default_metrics(self) -> dict[str, int | float]:
-        return {
-            "session_server/chat_tool_call_parse_failed": 0,
-            "session_server/chat_tool_call_responses": 0,
-            "session_server/chat_reasoning_responses": 0,
-            "session_server/prefix_continuous": 0,
-            "session_server/prefix_underreported": 0,
-            "session_server/prefix_rewritten": 0,
-            "session_server/payload_write_failed": 0,
+        self._metrics: dict[str, int | float] = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
         }
 
-    def _before_drain_metrics(self) -> None:
-        self._expire_discard_records()
+        if not self._is_embodied:
+            from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
-    def _extra_metric_gauges(self) -> dict[str, int | float]:
+            session_server_cfg = cfg.session_server
+            self._per_task_generate_timeout_s = {
+                str(task_name): float(settings.generate_timeout_s)
+                for task_name, settings in session_server_cfg.per_task.items()
+            }
+            self._expected_group_size = int(cfg.algorithm.group_size)
+            self._sampling_params = SGLangWorker.get_default_sampling_params(cfg)
+            self._return_logprob = bool(cfg.rollout.return_logprobs)
+            self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
+            self._verify_assembly = bool(session_server_cfg.verify_assembly)
+            self._groups: dict[int, _GroupState] = {}
+            self._sessions: dict[str, _SessionState] = {}
+            self._agent_output_channel: Optional[Channel] = None
+            self._next_payload_shard = 0
+            self._reported_groups: dict[int, tuple[str, ...]] = {}
+            self._reported_sessions: dict[str, int] = {}
+            self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
+            self._chat_entry: Optional[ChatCompletions] = None
+            self._metrics.update(
+                {
+                    "session_server/chat_tool_call_parse_failed": 0,
+                    "session_server/chat_tool_call_responses": 0,
+                    "session_server/chat_reasoning_responses": 0,
+                    "session_server/prefix_continuous": 0,
+                    "session_server/prefix_underreported": 0,
+                    "session_server/prefix_rewritten": 0,
+                    "session_server/payload_write_failed": 0,
+                }
+            )
+        else:
+            self._groups = {}
+            self._sessions = {}
+            self._agent_output_channel = None
+            self._reported_groups = {}
+            self._reported_sessions = {}
+            self._chat_entry = None
+
+    # ------------------------------------------------------------------
+    # Backend HTTP endpoint management
+    # ------------------------------------------------------------------
+    async def set_backend_endpoints(
+        self,
+        *,
+        router_url: Optional[str] = None,
+        server_urls: Optional[list[str]] = None,
+        keepalive_timeout: float = 4.0,
+    ) -> None:
+        """Bind this session server to a router URL or direct server URLs."""
+        await self._close_backend_clients()
+        if router_url:
+            self._router_client = InferenceHTTPClient(
+                router_url, keepalive_timeout=keepalive_timeout
+            )
+            return
+        if server_urls:
+            self._backend_clients = [
+                InferenceHTTPClient(url, keepalive_timeout=keepalive_timeout)
+                for url in server_urls
+            ]
+            self._next_backend_index = self._server_index % len(self._backend_clients)
+            return
+        raise ValueError(
+            "SessionServerWorker.set_backend_endpoints requires router_url or "
+            "at least one server_url"
+        )
+
+    def select_backend_client(
+        self, routing_index: Optional[int] = None
+    ) -> InferenceHTTPClient:
+        """Return the router client when bound, else pick a direct server client."""
+        if self._router_client is not None:
+            return self._router_client
+        if not self._backend_clients:
+            raise RuntimeError(
+                "SessionServerWorker backend endpoints are not configured; "
+                "call set_backend_endpoints() before forwarding requests"
+            )
+        if routing_index is not None:
+            return self._backend_clients[routing_index % len(self._backend_clients)]
+        index = self._next_backend_index % len(self._backend_clients)
+        self._next_backend_index += 1
+        return self._backend_clients[index]
+
+    async def _close_backend_clients(self) -> None:
+        """Close all backend HTTP clients idempotently with per-client error isolation."""
+        first_error: Optional[BaseException] = None
+        if self._router_client is not None:
+            client = self._router_client
+            self._router_client = None
+            try:
+                await client.aclose()
+            except BaseException as exc:
+                self.log_error(f"Failed to close router HTTP client: {exc!r}")
+                first_error = exc
+        if self._backend_clients:
+            clients = list(self._backend_clients)
+            self._backend_clients = []
+            for client in clients:
+                try:
+                    await client.aclose()
+                except BaseException as exc:
+                    self.log_error(f"Failed to close backend HTTP client: {exc!r}")
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    # ------------------------------------------------------------------
+    # Weight version, step, metrics, and initialization
+    # ------------------------------------------------------------------
+    async def set_loaded_versions(self, versions: dict[int, int]) -> None:
+        """Record the weight versions every serving instance has loaded."""
+        self._loaded_versions = [int(version) for version in versions.values()]
+
+    def min_loaded_version(self) -> Optional[int]:
+        """Return the lowest loaded weight version across serving instances."""
+        return min(self._loaded_versions) if self._loaded_versions else None
+
+    def set_global_step(self, global_step: int) -> None:
+        """Record the runner's current training step."""
+        self._global_step = int(global_step)
+
+    def record_forward(self, elapsed_s: float, count: int = 1) -> None:
+        """Accumulate backend HTTP forward count and wall-clock duration."""
+        self._metrics["session_server/forward_count"] = (
+            self._metrics.get("session_server/forward_count", 0) + count
+        )
+        self._metrics["session_server/forward_time_total_s"] = (
+            self._metrics.get("session_server/forward_time_total_s", 0.0) + elapsed_s
+        )
+
+    async def get_metrics(self) -> dict[str, int | float]:
+        """Drain per-step counters and attach instantaneous gauges."""
+        if not self._is_embodied:
+            self._expire_discard_records()
+        metrics = dict(self._metrics)
+        for key, value in self._metrics.items():
+            self._metrics[key] = 0.0 if isinstance(value, float) else 0
         pending = (
             self._payload_writer.pending_bytes
             if self._payload_writer is not None
             else 0
         )
-        return {"session_server/pending_payload_bytes": pending}
+        metrics["session_server/pending_payload_bytes"] = pending
+        return metrics
+
+    async def init_worker(self) -> None:
+        """Initialize mode-specific plugin state (embodied adapter entry)."""
+        if not self._is_embodied:
+            return
+        from rlinf.utils.placement import EmbodiedComponentPlacement
+
+        placement = EmbodiedComponentPlacement(self._cfg, Cluster())
+        configured_concurrency = OmegaConf.select(
+            self._cfg, "session_server.max_concurrent_requests", default=None
+        )
+        default_concurrency = max(
+            2,
+            placement.get_world_size("rollout") * placement.rollout_dp_size * 2,
+        )
+        max_concurrent_requests = (
+            default_concurrency
+            if configured_concurrency is None
+            else int(configured_concurrency)
+        )
+        default_retries = 5 if self._only_eval else 0
+        http_max_retries = int(
+            OmegaConf.select(
+                self._cfg, "session_server.http_max_retries", default=default_retries
+            )
+        )
+        http_retry_backoff_s = float(
+            OmegaConf.select(
+                self._cfg, "session_server.http_retry_backoff_s", default=1.0
+            )
+        )
+        self._embodied_entry = EmbodiedEntry(
+            self._cfg,
+            rank=self._server_index,
+            select_backend_client=self.select_backend_client,
+            backend_client_count=lambda: len(self._backend_clients),
+            has_router=lambda: self._router_client is not None,
+            get_min_loaded_version=self.min_loaded_version,
+            record_forward=self.record_forward,
+            only_eval=self._only_eval,
+            http_timeout_s=self._generate_timeout_s,
+            http_max_retries=http_max_retries,
+            http_retry_backoff_s=http_retry_backoff_s,
+            max_concurrent_requests=max_concurrent_requests,
+        )
+
+    def get_required_router_paths(self) -> list[str]:
+        """Return HTTP paths the router must expose for the active embodied adapter."""
+        if self._embodied_entry is None:
+            return []
+        return self._embodied_entry.required_router_paths()
+
+    def get_endpoint(self) -> SessionEndpointSpec:
+        """Return serializable endpoint metadata for :meth:`SessionServerGroup.get_proxy`."""
+        node_rank = int(getattr(self, "_node_rank", 0))
+        if self._transport == "channel":
+            req_name = getattr(self._req_channel, "_channel_name", None)
+            resp_name = getattr(self._resp_channel, "_channel_name", None)
+            return SessionEndpointSpec(
+                rank=self._server_index,
+                node_rank=node_rank,
+                transport="channel",
+                req_channel=None if req_name is not None else self._req_channel,
+                resp_channel=None if resp_name is not None else self._resp_channel,
+                req_channel_name=req_name,
+                resp_channel_name=resp_name,
+                request_timeout_s=self._generate_timeout_s,
+            )
+        return SessionEndpointSpec(
+            rank=self._server_index,
+            node_rank=node_rank,
+            transport="http",
+            http_url=f"http://{self.get_server_address()}",
+            request_timeout_s=self._generate_timeout_s,
+            keepalive_timeout_s=max(1.0, float(self._keep_alive_s) - 1.0),
+        )
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     def _setup_http_routes(self) -> None:
-        app = FastAPI(title="RLinf-SessionServer", version="1.0.0")
+        from rlinf.workers.rollout.session_server.http_app import build_http_server
 
-        @app.post("/sessions")
-        async def handle_create_session(raw_request: Request):
-            body = await raw_request.json()
-            return await self._create_session(body)
-
-        @app.post("/sessions/{sid}/generate")
-        async def handle_generate(sid: str, raw_request: Request):
-            body = await raw_request.json()
-            return await self._generate(sid, body)
-
-        @app.post("/sessions/{sid}/v1/chat/completions")
-        async def handle_chat_completions(sid: str, raw_request: Request):
-            body = await raw_request.json()
-            return await self._chat_completions(sid, body)
-
-        @app.post("/sessions/{sid}/close")
-        async def handle_close(sid: str, raw_request: Request):
-            body = await raw_request.json()
-            return await self._close_session(sid, body)
-
-        @app.post("/sessions/{sid}/reward")
-        async def handle_reward(sid: str, raw_request: Request):
-            body = await raw_request.json()
-            return await self._reward(sid, body)
-
-        @app.post("/groups/{group_id}/abort")
-        async def handle_abort(group_id: int, raw_request: Request):
-            body = await raw_request.json()
-            return await self._abort(group_id, body)
-
-        @app.get("/health")
-        async def handle_health():
-            return {"status": "healthy", "server_index": self._server_index}
-
-        self._http_server = uvicorn.Server(
-            uvicorn.Config(
-                app,
-                host=self._host,
-                port=self._port,
-                log_level="warning",
-                access_log=False,
-                # Explicit so the agent-loop client's keepalive (this
-                # value minus 1, set by the runner) stays shorter than
-                # the server's for any configured value.
-                timeout_keep_alive=self._keep_alive_s,
-                # A fatal error only asks uvicorn to exit; graceful shutdown
-                # would otherwise wait for every in-flight request — up to a
-                # full generate timeout — before serve() can re-raise.
-                timeout_graceful_shutdown=5,
-            )
+        self._http_server = build_http_server(
+            self,
+            host=self._host,
+            port=self._port,
+            keep_alive_s=self._keep_alive_s,
         )
 
     def _setup_chat(self) -> None:
@@ -330,8 +514,6 @@ class SessionServerWorker(BaseSessionServerWorker):
         chat requests then fail with 500.
         """
         self._chat_entry = None
-        # A config without an agentloop block (or without the family key)
-        # serves the generate entry only.
         agentloop_cfg = self._cfg.get("agentloop", None)
         family = (
             agentloop_cfg.get("agentic_tokenizer", None)
@@ -362,43 +544,44 @@ class SessionServerWorker(BaseSessionServerWorker):
 
     async def serve(
         self,
-        router_url: str,
-        agent_output_channel: Channel,
-        payload_channels: list[Channel],
+        router_url: Optional[str] = None,
+        agent_output_channel: Optional[Channel] = None,
+        payload_channels: Optional[list[Channel]] = None,
+        *,
+        req_channel: Optional[Channel] = None,
+        resp_channel: Optional[Channel] = None,
+        actor_channel: Optional[Channel] = None,
     ) -> None:
-        """Serve until the HTTP server exits.
+        """Start serving agentic HTTP requests or embodied channel/HTTP requests.
 
-        Binds the channels the traffic flows through, starts uvicorn on this
-        actor's event loop, and awaits the server task itself, so this handle
-        returns or raises exactly when uvicorn does. The runner holds the
-        handle for liveness monitoring; :meth:`stop` ends it.
-
-        Args:
-            router_url: Base URL (``http://host:port``) requests are forwarded
-                to, with the group's routing key in the
-                ``X-SMG-Routing-Key`` header.
-            agent_output_channel: Channel completed-group metadata and
-                discard records are reported on.
-            payload_channels: The same-node payload channels, one per shard.
-                Every part of a group goes to one of them.
+        Agentic callers pass ``(router_url, agent_output_channel, payload_channels)``
+        and hold the returned handle while uvicorn runs until :meth:`stop`.
+        Embodied callers pass ``req_channel`` / ``resp_channel`` / ``actor_channel``;
+        this starts the resident listener (channel task or HTTP server) and returns
+        once ready to accept requests.
         """
+        if self._is_embodied and agent_output_channel is None:
+            await self._start_embodied_serving(
+                req_channel=req_channel,
+                resp_channel=resp_channel,
+                actor_channel=actor_channel,
+            )
+            return
+
         assert self._http_server_task is None, "serve is already running."
         assert payload_channels, "serve needs at least one payload channel."
         try:
-            # The length the actor trains on, which the chat entry enforces.
             self._max_seq_length = int(self._cfg.runner.seq_length)
-            # Load the chat entry's tokenizer now, so a bad model path or chat
-            # template fails at startup instead of on the first chat request.
             self._setup_chat()
+            if self._http_server is None:
+                self._setup_http_routes()
             await self.set_backend_endpoints(
                 router_url=router_url, keepalive_timeout=4.0
             )
             self._agent_output_channel = agent_output_channel
             self._payload_writer = PayloadWriter(
                 payload_channels,
-                max_pending_bytes=int(
-                    self._cfg.session_server.max_pending_payload_bytes
-                ),
+                max_pending_bytes=self._max_pending_payload_bytes,
                 put_timeout_s=self._payload_put_timeout_s,
                 on_write_failure=self._note_write_failure,
                 on_peer_failure=lambda exc: self._fail_serving("payload put", exc),
@@ -416,20 +599,168 @@ class SessionServerWorker(BaseSessionServerWorker):
             self._http_server_task = None
             self._serve_ended = True
         if self._fatal_error is not None:
-            # Component death (an agent_output_channel we cannot write to)
-            # ends serving; re-raise so the runner's liveness monitor ends
-            # the run instead of leaking admission slots.
+            raise self._fatal_error
+
+    async def _start_embodied_serving(
+        self,
+        *,
+        req_channel: Optional[Channel] = None,
+        resp_channel: Optional[Channel] = None,
+        actor_channel: Optional[Channel] = None,
+    ) -> None:
+        if self._embodied_entry is None:
+            raise RuntimeError(
+                "Call init_worker() before serve() on embodied SessionServerWorker"
+            )
+        if actor_channel is not None:
+            self._payload_writer = PayloadWriter(
+                [actor_channel],
+                max_pending_bytes=self._max_pending_payload_bytes,
+                put_timeout_s=self._payload_put_timeout_s,
+                on_write_failure=self._note_embodied_write_failure,
+                on_peer_failure=lambda exc: self._fail_serving(
+                    "actor payload put", exc
+                ),
+                size_fn=estimate_payload_bytes,
+            )
+        if self._transport == "channel":
+            if req_channel is None or resp_channel is None:
+                raise ValueError(
+                    "Embodied channel transport requires req_channel and resp_channel"
+                )
+            if self._channel_server_task is not None:
+                raise RuntimeError("Channel server loop is already running")
+            self._req_channel = req_channel
+            self._resp_channel = resp_channel
+            self._stopping = False
+            self._channel_server_task = asyncio.create_task(self._run_channel_loop())
+            return
+
+        if self._transport == "http":
+            if self._http_server_task is not None:
+                raise RuntimeError("HTTP server is already running")
+            self._stopping = False
+            self._serve_ended = False
+            self._serve_error = None
+            if self._http_server is None:
+                self._setup_http_routes()
+            self._http_server_task = asyncio.create_task(self._run_http_server())
+            await self.wait_until_serving()
+            return
+
+        raise ValueError(f"Unsupported session_server.transport: {self._transport!r}")
+
+    async def _note_embodied_write_failure(self, write_key: Any) -> None:
+        self._fail_serving(
+            f"embodied payload write (key={write_key!r})",
+            RuntimeError("payload write failed or timed out"),
+        )
+
+    async def _run_channel_loop(self) -> None:
+        assert self._req_channel is not None
+        assert self._resp_channel is not None
+        try:
+            while not self._stopping:
+                request = await self._req_channel.get(
+                    key=self._server_index, async_op=True
+                ).async_wait()
+                if request is None:
+                    break
+                task = asyncio.create_task(self._handle_channel_request(request))
+                self._active_tasks.add(task)
+                task.add_done_callback(self._active_tasks.discard)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            self._fail_serving("channel request loop", exc)
+            raise
+
+    async def _handle_channel_request(self, request: EmbodiedInferRequest) -> None:
+        assert self._resp_channel is not None
+        try:
+            if self._stopping:
+                raise RuntimeError("SessionServerWorker is stopping")
+            if self._fatal_error is not None:
+                raise self._fatal_error
+            if request.mode == "train":
+                if request.policy_input is None:
+                    raise ValueError("Embodied train request is missing policy_input")
+                actions = await self._handle_embodied_train(
+                    request.policy_input,
+                    stage_id=request.stage_id,
+                    routing_key=request.routing_key,
+                )
+            elif request.mode == "eval":
+                if request.obs is None:
+                    raise ValueError("Embodied eval request is missing obs")
+                actions = await self._handle_embodied_eval(
+                    request.obs,
+                    stage_id=request.stage_id,
+                    reset=request.reset,
+                    routing_key=request.routing_key,
+                )
+            else:
+                raise ValueError(f"Unsupported embodied mode: {request.mode!r}")
+            response = EmbodiedInferResponse(req_id=request.req_id, actions=actions)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            self.log_error(
+                f"Embodied request failed (req_id={request.req_id}): "
+                f"{type(exc).__name__}: {exc}"
+            )
+            response = EmbodiedInferResponse(
+                req_id=request.req_id,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        await self._resp_channel.put(
+            response, key=request.req_id, async_op=True
+        ).async_wait()
+
+    async def _handle_embodied_train(
+        self,
+        policy_input: Any,
+        *,
+        stage_id: Optional[int] = None,
+        routing_key: Optional[int] = None,
+    ) -> Any:
+        if self._embodied_entry is None:
+            raise RuntimeError("EmbodiedEntry is not initialized")
+        if self._payload_writer is None:
+            raise RuntimeError("Embodied train request requires an actor PayloadWriter")
+        return await self._embodied_entry.handle_train_request(
+            policy_input,
+            self._payload_writer,
+            stage_id=stage_id,
+            routing_key=routing_key,
+        )
+
+    async def _handle_embodied_eval(
+        self,
+        obs: dict[str, Any],
+        *,
+        stage_id: Optional[int] = None,
+        reset: bool = False,
+        routing_key: Optional[int] = None,
+    ) -> Any:
+        if self._embodied_entry is None:
+            raise RuntimeError("EmbodiedEntry is not initialized")
+        return await self._embodied_entry.handle_eval_request(
+            obs,
+            stage_id=stage_id,
+            reset=reset,
+            routing_key=routing_key,
+        )
+
+    async def flush(self) -> None:
+        """Wait for pending payload writes to settle and surface any fatal error."""
+        if self._payload_writer is not None:
+            await self._payload_writer.flush()
+        if self._fatal_error is not None:
             raise self._fatal_error
 
     async def _run_http_server(self) -> None:
-        """Run uvicorn, turning its process-exit startup failures into errors.
-
-        uvicorn calls ``sys.exit`` when it cannot bind (the port is taken),
-        and a ``SystemExit`` escaping a task is not delivered to whoever
-        awaits it: it unwinds the event loop instead, killing the actor and
-        leaving the failure unattributable. Catching it inside the coroutine
-        keeps it on the ordinary exception path.
-        """
+        """Run uvicorn, turning its process-exit startup failures into errors."""
         try:
             await self._http_server.serve()
         except SystemExit as exc:
@@ -437,27 +768,85 @@ class SessionServerWorker(BaseSessionServerWorker):
                 f"session server {self._server_index} failed to start on "
                 f"{self._host}:{self._port} (see the uvicorn error above)"
             ) from exc
-
-    async def _on_stop(self) -> None:
-        """Stop the HTTP server and the background put settlements."""
-        if self._http_server_task is not None:
-            self._http_server.should_exit = True
-            await self._http_server_task
-            self._http_server_task = None
+        except BaseException as exc:
+            self._serve_error = exc
+            raise
+        finally:
             self._serve_ended = True
+
+    async def stop(self) -> None:
+        """Stop all serving loops, payload writers, and backend clients with error isolation."""
+        self._stopping = True
+        first_error: Optional[BaseException] = None
+
+        if self._channel_server_task is not None:
+            channel_task = self._channel_server_task
+            self._channel_server_task = None
+            try:
+                channel_task.cancel()
+                await asyncio.gather(channel_task, return_exceptions=True)
+            except BaseException as exc:
+                self.log_error(f"Failed stopping channel loop: {exc!r}")
+                first_error = exc
+
+        if self._active_tasks:
+            current = asyncio.current_task()
+            pending = [
+                task
+                for task in list(self._active_tasks)
+                if not task.done() and task is not current
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                try:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except BaseException as exc:
+                    self.log_error(f"Failed draining active tasks: {exc!r}")
+                    if first_error is None:
+                        first_error = exc
+            self._active_tasks.clear()
+
+        if self._http_server_task is not None:
+            http_task = self._http_server_task
+            self._http_server_task = None
+            try:
+                if self._http_server is not None:
+                    self._http_server.should_exit = True
+                await http_task
+            except BaseException as exc:
+                self.log_error(f"Failed stopping HTTP server: {exc!r}")
+                if first_error is None:
+                    first_error = exc
+            finally:
+                self._serve_ended = True
+
         if self._payload_writer is not None:
-            await self._payload_writer.aclose()
+            writer = self._payload_writer
+            self._payload_writer = None
+            try:
+                await writer.aclose()
+            except BaseException as exc:
+                self.log_error(f"Failed closing PayloadWriter: {exc!r}")
+                if first_error is None:
+                    first_error = exc
+
+        try:
+            await self._close_backend_clients()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+
+        if first_error is not None:
+            raise first_error
 
     async def wait_until_serving(self) -> None:
         """Wait until the HTTP server accepts connections.
 
         Raises when serving ends before that, chaining serve()'s exception
-        if it had one: a startup failure such as the fixed port already
-        being taken must surface here, not as the agent loop's
-        connection-refused error after the URLs were handed out. Call
-        only after serve() has been dispatched.
+        if it had one. Call only after serve() has been dispatched.
         """
-        while not self._http_server.started:
+        while self._http_server is None or not self._http_server.started:
             if self._serve_ended:
                 raise RuntimeError(
                     f"session server {self._server_index} stopped serving "
@@ -557,7 +946,7 @@ class SessionServerWorker(BaseSessionServerWorker):
         session.session_id = session_id
         self._sessions[session_id] = session
         group.sessions[traj_index] = session
-        return JSONResponse(content={"session_id": session_id})
+        return self._json_response({"session_id": session_id})
 
     def _session(
         self, sid: str
@@ -670,7 +1059,7 @@ class SessionServerWorker(BaseSessionServerWorker):
                 # Only the verification needs the agent-side logprobs; normal
                 # responses keep them out of the data plane.
                 content["logprobs"] = result["logprobs"]
-            return JSONResponse(content=content)
+            return self._json_response(content)
         finally:
             session.inflight = False
 
@@ -852,6 +1241,8 @@ class SessionServerWorker(BaseSessionServerWorker):
         resending would re-roll the turn, and the failure goes back to the
         agent instead.
         """
+        import aiohttp
+
         timeout_s = self._per_task_generate_timeout_s.get(
             task_name, self._generate_timeout_s
         )
@@ -1002,13 +1393,13 @@ class SessionServerWorker(BaseSessionServerWorker):
                 body, parsed, result, rendered.input_ids
             )
             if body.get("stream"):
-                return Response(
-                    content=self._chat_entry.stream_body(response),
+                return self._raw_response(
+                    self._chat_entry.stream_body(response),
                     status_code=200,
                     media_type="text/event-stream",
                     headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
                 )
-            return JSONResponse(content=response)
+            return self._json_response(response)
         finally:
             session.inflight = False
 
@@ -1100,7 +1491,7 @@ class SessionServerWorker(BaseSessionServerWorker):
         if sid in self._reported_sessions:
             # A close resent after its response was lost: the group it
             # belonged to is already delivered, so nothing is left to close.
-            return JSONResponse(content={})
+            return self._json_response({})
         session, error = self._session(sid)
         if error is not None:
             return self._error(*error)
@@ -1108,7 +1499,7 @@ class SessionServerWorker(BaseSessionServerWorker):
         if group is None:
             status, message = error
             if status < 400:
-                return JSONResponse(content={})
+                return self._json_response({})
             return self._error(status, message)
 
         if session.inflight:
@@ -1116,7 +1507,7 @@ class SessionServerWorker(BaseSessionServerWorker):
         if session.traj_index in group.closed:
             # A close retried after its response was lost, or sent twice: the
             # trajectory is already closed, so there is nothing to classify.
-            return JSONResponse(content={})
+            return self._json_response({})
 
         turns = session.turns
         verdict = body.get("verdict") or {}
@@ -1211,13 +1602,13 @@ class SessionServerWorker(BaseSessionServerWorker):
 
         group.closed.add(session.traj_index)
         await self._maybe_finalize(group)
-        return JSONResponse(content={})
+        return self._json_response({})
 
     async def _reward(self, sid: str, body: dict) -> JSONResponse:
         if sid in self._reported_sessions:
             # A reward resent after its response was lost: the group is
             # already delivered, so nothing is left to record.
-            return JSONResponse(content={"group_complete": True})
+            return self._json_response({"group_complete": True})
         session, error = self._session(sid)
         if error is not None:
             return self._error(*error)
@@ -1225,7 +1616,7 @@ class SessionServerWorker(BaseSessionServerWorker):
         if group is None:
             status, message = error
             if status < 400:
-                return JSONResponse(content={})
+                return self._json_response({})
             return self._error(status, message)
 
         reward = body.get("reward")
@@ -1234,7 +1625,7 @@ class SessionServerWorker(BaseSessionServerWorker):
         group.rewarded.add(session.traj_index)
         group.rewards[session.traj_index] = float(reward)
         group_complete = await self._maybe_finalize(group)
-        return JSONResponse(content={"group_complete": group_complete})
+        return self._json_response({"group_complete": group_complete})
 
     async def _abort(self, group_id: int, body: dict) -> JSONResponse:
         reason = body.get("reason")
@@ -1245,7 +1636,7 @@ class SessionServerWorker(BaseSessionServerWorker):
             if group_id in self._reported_groups:
                 # Already reported complete; a second record would make the
                 # buffer worker fail the run.
-                return JSONResponse(content={})
+                return self._json_response({})
             # The buffer worker admitted the group, so an abort can arrive
             # before any session does (a failed preprocess, say). It still
             # gets a discard record — a 404 here would leak the admission
@@ -1261,14 +1652,14 @@ class SessionServerWorker(BaseSessionServerWorker):
             group.discarded_at = time.monotonic()
             self._groups[group_id] = group
             await self._report_discard(group_id, reason)
-            return JSONResponse(content={})
+            return self._json_response({})
         if group.reported or group.finalized or group.discard_reason is not None:
             # First discard wins: a second discard record would make the
             # buffer worker fail the run, and an already-finalized group has
             # nothing left to discard.
-            return JSONResponse(content={})
+            return self._json_response({})
         await self._void_group(group_id, reason)
-        return JSONResponse(content={})
+        return self._json_response({})
 
     # ------------------------------------------------------------------
     # Finalization and discard
@@ -1470,7 +1861,8 @@ class SessionServerWorker(BaseSessionServerWorker):
         if self._fatal_error is None:
             self._fatal_error = RuntimeError(f"{context} failed: {exc!r}")
         self.log_error(f"{context} failed ({exc!r}); stopping the session server.")
-        self._http_server.should_exit = True
+        if self._http_server is not None:
+            self._http_server.should_exit = True
 
     def _take_payload_shard(self) -> int:
         """The shard for the next group, taken in creation order."""
@@ -1515,14 +1907,39 @@ class SessionServerWorker(BaseSessionServerWorker):
         return value
 
     @staticmethod
+    def _json_response(content: Any, *, status_code: int = 200) -> JSONResponse:
+        from rlinf.workers.rollout.session_server.http_app import json_response
+
+        return json_response(content, status_code=status_code)
+
+    @staticmethod
+    def _raw_response(
+        content: Any,
+        *,
+        status_code: int = 200,
+        media_type: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
+    ) -> Response:
+        from rlinf.workers.rollout.session_server.http_app import raw_response
+
+        return raw_response(
+            content,
+            status_code=status_code,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    @staticmethod
     def _error(status_code: int, message: str) -> JSONResponse:
-        return JSONResponse(status_code=status_code, content={"error": message})
+        return SessionServerWorker._json_response(
+            {"error": message}, status_code=status_code
+        )
 
     @staticmethod
     def _openai_error(status_code: int, message: str, code: str) -> JSONResponse:
         """An error body of the OpenAI shape, for the chat entry."""
         error_type = "invalid_request_error" if status_code < 500 else "server_error"
-        return JSONResponse(
+        return SessionServerWorker._json_response(
+            {"error": {"message": message, "type": error_type, "code": code}},
             status_code=status_code,
-            content={"error": {"message": message, "type": error_type, "code": code}},
         )

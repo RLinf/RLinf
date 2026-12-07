@@ -252,11 +252,6 @@ class SGLangServerBackend(RolloutBackend):
         # (ECONNRESET race); validate_session_server_cfg checks the
         # configured values. Without the session server, uvicorn's
         # default of 5 s stays.
-        embodied_router_enabled = self._server_type == "embodied" and bool(
-            OmegaConf.select(
-                self._rlinf_ctx.cfg, "rollout.sglang.launch_router", default=False
-            )
-        )
         extra_env = None
         if session_server_enabled:
             extra_env = {
@@ -264,15 +259,6 @@ class SGLangServerBackend(RolloutBackend):
                     self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
                 )
             }
-        elif embodied_router_enabled:
-            engine_keep_alive_s = int(
-                OmegaConf.select(
-                    self._rlinf_ctx.cfg,
-                    "rollout.sglang.engine_keep_alive_s",
-                    default=120,
-                )
-            )
-            extra_env = {"SGLANG_TIMEOUT_KEEP_ALIVE": str(engine_keep_alive_s)}
         expose_to_router = session_server_enabled or self._expose_to_router
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,

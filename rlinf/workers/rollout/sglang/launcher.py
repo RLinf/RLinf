@@ -19,7 +19,7 @@ Entrypoints:
 * :func:`attach_workers_to_router` — register an existing worker group's
   servers on an existing ``SGLangRouterWorker`` group and return its URL.
 * :func:`launch_sglang_embodied_session_server` — launch the CPU
-  ``EmbodiedSessionServerWorker`` group and optional ``SGLangRouterWorker``
+  :class:`SessionServerWorker` group and optional ``SGLangRouterWorker``
   group over the rollout nodes.
 * :func:`launch_sglang_router_and_server` — returns the worker-group
   handles.
@@ -102,37 +102,33 @@ def launch_sglang_embodied_session_server(
     cluster: Cluster,
     rollout_placement: PlacementStrategy,
 ) -> tuple[WorkerGroup, WorkerGroup | None]:
-    """Launch embodied SGLang session server and optional router groups.
+    """Launch the unified :class:`SessionServerWorker` group and optional router.
 
-    Places the CPU :class:`EmbodiedSessionServerWorker` group across the
-    rollout nodes under its own group name (defaulting to one session server
-    per rollout node when ``cfg.rollout.sglang.num_session_servers`` is unset),
-    and launches a :class:`SGLangRouterWorker` only when
-    ``cfg.rollout.sglang.launch_router`` is True.
+    Reads placement and routing settings exclusively from ``cfg.session_server``
+    and ``cfg.rollout.router``. When ``session_server.num_servers`` is unset,
+    defaults to one session server per rollout node.
     """
-    from rlinf.workers.rollout.session_server.embodied_server_worker import (
-        EmbodiedSessionServerWorker,
+    from rlinf.workers.rollout.session_server.server_worker import (
+        SessionServerWorker,
     )
 
-    sglang_cfg = cfg.rollout.sglang
     rollout_placements = rollout_placement.get_placement(cluster)
     rollout_node_ranks = list(
         dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
     ) or [0]
 
-    raw_num_session_servers = sglang_cfg.get("num_session_servers", None)
+    raw_num_servers = OmegaConf.select(cfg, "session_server.num_servers", default=None)
     num_session_servers = (
-        len(rollout_node_ranks)
-        if raw_num_session_servers is None
-        else int(raw_num_session_servers)
+        len(rollout_node_ranks) if raw_num_servers is None else int(raw_num_servers)
     )
     if num_session_servers < 1:
         raise ValueError(
-            "Expected rollout.sglang.num_session_servers >= 1, "
-            f"got {num_session_servers}"
+            f"Expected session_server.num_servers >= 1, got {num_session_servers}"
         )
 
-    session_node_group = sglang_cfg.get("session_server_node_group")
+    session_node_group = OmegaConf.select(
+        cfg, "session_server.node_group", default=None
+    )
     if session_node_group is not None:
         labels = (
             [session_node_group]
@@ -150,9 +146,13 @@ def launch_sglang_embodied_session_server(
             for idx in range(num_session_servers)
         ]
 
-    session_server = EmbodiedSessionServerWorker.create_group(cfg).launch(
+    session_group_name = str(
+        OmegaConf.select(cfg, "session_server.group_name", default="SessionServer")
+        or "SessionServer"
+    )
+    session_server = SessionServerWorker.create_group(cfg).launch(
         cluster=cluster,
-        name=sglang_cfg.get("session_server_group_name", "SessionServerGroup"),
+        name=session_group_name,
         placement_strategy=NodePlacementStrategy(
             node_ranks=session_node_ranks,
             node_group_label=session_node_group,
@@ -160,13 +160,24 @@ def launch_sglang_embodied_session_server(
     )
 
     session_router = None
-    if bool(sglang_cfg.get("launch_router", False)):
-        router_node_group = sglang_cfg.get("router_node_group")
+    router_enabled = bool(OmegaConf.select(cfg, "rollout.router.enable", default=False))
+    if router_enabled:
+        router_cfg = OmegaConf.select(cfg, "rollout.router", default=None)
+        router_node_group = OmegaConf.select(
+            cfg, "rollout.router.node_group", default=None
+        )
+        router_group_name = str(
+            OmegaConf.select(
+                cfg, "rollout.router.group_name", default="SGLangRouterGroup"
+            )
+            or "SGLangRouterGroup"
+        )
         router_node_rank = 0 if router_node_group is not None else rollout_node_ranks[0]
         session_router = SGLangRouterWorker.create_group(
             config=cfg,
-            router_cfg=sglang_cfg.get("router")
-            or OmegaConf.create(
+            router_cfg=router_cfg
+            if router_cfg is not None
+            else OmegaConf.create(
                 {
                     "policy": "round_robin",
                     "disable_retries": True,
@@ -175,7 +186,7 @@ def launch_sglang_embodied_session_server(
             ),
         ).launch(
             cluster=cluster,
-            name=sglang_cfg.get("router_group_name", "SGLangRouterGroup"),
+            name=router_group_name,
             placement_strategy=NodePlacementStrategy(
                 node_ranks=[router_node_rank],
                 node_group_label=router_node_group,

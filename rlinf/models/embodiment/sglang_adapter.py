@@ -24,7 +24,8 @@ An adapter whose server cannot batch every env together also defines
 ``request_groups(env_obs)``; the worker then sends one request per group.
 """
 
-from typing import Any, Callable
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal, Optional
 
 import torch
 
@@ -34,26 +35,64 @@ from rlinf.utils.obs_compression import infer_obs_batch_size
 _SGLANG_ADAPTER_REGISTRY: dict[str, Callable[[], type]] = {}
 
 
+@dataclass(frozen=True)
+class EndpointSpec:
+    """HTTP route path and msgpack framing for one serving mode."""
+
+    path: str
+    request_msgpack: bool = False
+    response_msgpack: bool = False
+
+
+@dataclass(frozen=True)
+class RequestContext:
+    """Explicit per-request routing and deterministic sampling context."""
+
+    mode: Literal["train", "eval"] = "eval"
+    shard_id: Optional[int] = None
+    stage_id: Optional[int] = None
+    reset: bool = False
+    routing_key: Optional[int] = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
 class SGLangEmbodiedAdapter:
     """Model-specific HTTP requests and weight loading for embodied serving."""
 
-    action_path = "/v1/actions/generations"
-    rollout_path = "/rollout/generate"
-    action_request_msgpack = True
-    action_response_msgpack = False
-    rollout_request_msgpack = False
-    rollout_response_msgpack = True
+    eval_endpoint = EndpointSpec(
+        path="/v1/actions/generations",
+        request_msgpack=True,
+        response_msgpack=False,
+    )
+    train_endpoint = EndpointSpec(
+        path="/rollout/generate",
+        request_msgpack=False,
+        response_msgpack=True,
+    )
     supports_training = False
     supports_router = True
 
-    def validate_training(self, cfg) -> None:
-        if not self.supports_training:
-            raise ValueError(f"{type(self).__name__} supports evaluation only")
+    @classmethod
+    def endpoint_spec(cls, mode: Literal["train", "eval"]) -> EndpointSpec:
+        """Return the HTTP endpoint specification for ``mode``."""
+        if mode == "eval":
+            return cls.eval_endpoint
+        if mode == "train":
+            if not cls.supports_training:
+                raise ValueError(f"{cls.__name__} does not support training rollout")
+            return cls.train_endpoint
+        raise ValueError(f"Unsupported embodied serving mode: {mode!r}")
 
-    def create_weight_target(self, load_weights, model_path: str):
+    @classmethod
+    def validate_training(cls, cfg) -> None:
+        if not cls.supports_training:
+            raise ValueError(f"{cls.__name__} supports evaluation only")
+
+    @classmethod
+    def create_weight_target(cls, load_weights, model_path: str):
         """Return a SGLangWeightTarget using the server-local loading callback."""
         raise NotImplementedError(
-            f"{type(self).__name__} must implement create_weight_target() "
+            f"{cls.__name__} must implement create_weight_target() "
             "to load or synchronize serving weights"
         )
 
@@ -62,53 +101,41 @@ class SGLangEmbodiedAdapter:
         """Map an actor key to serving state, or return None to exclude it."""
         raise NotImplementedError("Training adapters must implement map_weight_name()")
 
-    def build_request(
-        self, env_obs: dict[str, Any], mode: str = "eval"
-    ) -> tuple[dict[str, Any], Any]:
-        """Build an HTTP payload and local state for parsing the server response."""
-        raise NotImplementedError(
-            f"{type(self).__name__} must implement build_request()"
-        )
-
-    def parse_response(
-        self, response: Any, state: Any
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Parse an evaluation action response into ``(actions, info)``."""
-        raise NotImplementedError(
-            f"{type(self).__name__} must implement parse_response()"
-        )
-
-    def parse_rollout_response(
-        self, response: Any, state: Any
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Parse a training rollout response into ``(actions, info)``."""
-        raise NotImplementedError(
-            f"{type(self).__name__} must implement parse_rollout_response()"
-        )
-
     def prepare_request_context(
-        self, env_obs: dict[str, Any], mode: str = "eval"
-    ) -> dict[str, Any]:
+        self, env_obs: dict[str, Any], context: RequestContext
+    ) -> RequestContext:
         """Extract deterministic per-group state on the event loop before off-thread encoding."""
-        del env_obs, mode
-        return {}
+        del env_obs
+        return context
 
-    def build_request_with_context(
+    def encode_request(
         self,
         env_obs: dict[str, Any],
-        mode: str = "eval",
-        request_context: dict[str, Any] | None = None,
-    ):
-        """Build a request using any pre-drawn deterministic context."""
-        del request_context
-        return self.build_request(env_obs, mode=mode)
+        mode: Literal["train", "eval"] = "eval",
+        context: Optional[RequestContext] = None,
+    ) -> tuple[dict[str, Any], Any]:
+        """Encode observations into an HTTP payload and local decode state."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement encode_request()"
+        )
+
+    def decode_response(
+        self,
+        response: Any,
+        state: Any,
+        mode: Literal["train", "eval"] = "eval",
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Decode a server response into ``(actions, info)``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement decode_response()"
+        )
 
 
 def select_env_rows(env_obs: dict[str, Any], indices: list[int]) -> dict[str, Any]:
     """Select the envs at ``indices`` from an env observation batch.
 
     Args:
-        env_obs: An env observation batch as passed to ``build_request``.
+        env_obs: An env observation batch as passed to ``encode_request``.
         indices: Env indices to keep.
 
     Returns:

@@ -116,6 +116,12 @@ class EmbodiedRunner:
         # Data channels
         self.env_channel = Channel.create("Env")
         self.rollout_channel = Channel.create("Rollout")
+        if self.session_server is not None:
+            self.session_req_channel = Channel.create("SessionReq")
+            self.session_resp_channel = Channel.create("SessionResp")
+        else:
+            self.session_req_channel = None
+            self.session_resp_channel = None
         # Trajectory assembly runs on the channel worker, so neither the env
         # nor the rollout worker has to hold partial trajectory state.
         self.actor_channel = None
@@ -217,11 +223,15 @@ class EmbodiedRunner:
             connect_embodied_session_server(
                 self.session_server, self.rollout, self.session_router
             )
+            self.session_server.serve(
+                req_channel=self.session_req_channel,
+                resp_channel=self.session_resp_channel,
+                actor_channel=self.actor_channel,
+            ).wait()
         env_handle.wait()
         if self.session_server is not None:
-            self.env.set_rollout_group_name(
-                self.session_server.worker_group_name
-            ).wait()
+            session_proxy = self.session_server.get_proxy()
+            self.env.set_session_proxy(session_proxy).wait()
         self.actor.init_worker().wait()
 
         resume_dir = self.cfg.runner.get("resume_dir", None)
@@ -254,12 +264,15 @@ class EmbodiedRunner:
                 input_channel=self.env_channel,
                 rollout_channel=self.rollout_channel,
             )
-            rollout_handle: Handle = self._rollout_data_worker.evaluate(
-                input_channel=self.rollout_channel,
-                output_channel=self.env_channel,
-            )
-            env_results = env_handle.wait()
-            rollout_handle.wait()
+            if self.session_server is None:
+                rollout_handle: Handle = self._rollout_data_worker.evaluate(
+                    input_channel=self.rollout_channel,
+                    output_channel=self.env_channel,
+                )
+                env_results = env_handle.wait()
+                rollout_handle.wait()
+            else:
+                env_results = env_handle.wait()
         finally:
             if self._session_rollout_offload and not self.cfg.runner.get(
                 "only_eval", False
@@ -410,9 +423,13 @@ class EmbodiedRunner:
         env_time_metrics, env_time_metrics_per_rank = env_handle.consume_durations(
             return_per_rank=True
         )
-        rollout_time_metrics, rollout_time_metrics_per_rank = (
-            rollout_handle.consume_durations(return_per_rank=True)
-        )
+        if rollout_handle is not None:
+            rollout_time_metrics, rollout_time_metrics_per_rank = (
+                rollout_handle.consume_durations(return_per_rank=True)
+            )
+        else:
+            rollout_time_metrics = {}
+            rollout_time_metrics_per_rank = None
         actor_time_metrics, actor_time_metrics_per_rank = (
             actor_training_handle.consume_durations(return_per_rank=True)
         )
@@ -518,17 +535,38 @@ class EmbodiedRunner:
         )
 
     def _finish_run(self) -> None:
+        errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             self._session_stopped = True
-            self.session_server.stop().wait()
+            steps = [
+                (
+                    "env.close_session_proxy",
+                    lambda: self.env.close_session_proxy().wait(),
+                ),
+                ("session_server.stop", lambda: self.session_server.stop().wait()),
+            ]
             if self.session_router is not None:
-                self.session_router.stop().wait()
-            self.rollout.stop().wait()
-        self.metric_logger.finish()
+                steps.append(
+                    ("session_router.stop", lambda: self.session_router.stop().wait())
+                )
+            steps.append(("rollout.stop", lambda: self.rollout.stop().wait()))
+            for label, action in steps:
+                try:
+                    action()
+                except BaseException as exc:
+                    self.logger.warning(f"Teardown step {label} failed: {exc!r}")
+                    errors.append(exc)
+        try:
+            self.metric_logger.finish()
+        except BaseException as exc:
+            self.logger.warning(f"Teardown step metric_logger.finish failed: {exc!r}")
+            errors.append(exc)
 
         self.log_queue.put(None)
         self.log_queue.join()
         self.log_thread.join(timeout=1.0)
+        if errors:
+            raise errors[0]
 
     def _should_profile_step(self, step_idx: int) -> bool:
         return self._profile_all_steps or (
@@ -592,11 +630,13 @@ class EmbodiedRunner:
                             rollout_channel=self.rollout_channel,
                             reward_channel=self.reward_channel,
                         )
-                        rollout_handle: Handle = self._rollout_data_worker.generate(
-                            input_channel=self.rollout_channel,
-                            output_channel=self.env_channel,
-                            actor_channel=self.actor_channel,
-                        )
+                        rollout_handle: Handle | None = None
+                        if self.session_server is None:
+                            rollout_handle = self._rollout_data_worker.generate(
+                                input_channel=self.rollout_channel,
+                                output_channel=self.env_channel,
+                                actor_channel=self.actor_channel,
+                            )
                         reward_handle = None
                         if self.reward is not None:
                             reward_handle: Handle = self.reward.compute_rewards(
@@ -606,7 +646,10 @@ class EmbodiedRunner:
                         self.actor.recv_rollout_trajectories(
                             input_channel=self.actor_channel
                         ).wait()
-                        rollout_handle.wait()
+                        if rollout_handle is not None:
+                            rollout_handle.wait()
+                        else:
+                            self.session_server.flush().wait()
                         if self.reward is not None:
                             reward_handle.wait()
                     finally:
@@ -686,11 +729,13 @@ class EmbodiedRunner:
                         rollout_channel=self.rollout_channel,
                         reward_channel=self.reward_channel,
                     )
-                    rollout_handle: Handle = self._rollout_data_worker.generate(
-                        input_channel=self.rollout_channel,
-                        output_channel=self.env_channel,
-                        actor_channel=self.actor_channel,
-                    )
+                    rollout_handle: Handle | None = None
+                    if self.session_server is None:
+                        rollout_handle = self._rollout_data_worker.generate(
+                            input_channel=self.rollout_channel,
+                            output_channel=self.env_channel,
+                            actor_channel=self.actor_channel,
+                        )
                     reward_handle = None
                     if self.reward is not None:
                         reward_handle: Handle = self.reward.compute_rewards(
@@ -702,7 +747,11 @@ class EmbodiedRunner:
                         input_channel=self.actor_channel
                     )
                     with self.timer("generate_rollouts"):
-                        rollout_handle.wait()
+                        if rollout_handle is not None:
+                            rollout_handle.wait()
+                        else:
+                            env_handle.wait()
+                            self.session_server.flush().wait()
                         if self.reward is not None:
                             reward_handle.wait()
                 finally:

@@ -96,10 +96,9 @@ class Scheduler(_Scheduler):
         adapter_cls = get_sglang_adapter_cls(config.rollout.model.model_type)
         if adapter_cls is None:
             raise ValueError(f"No SGLang adapter for {config.rollout.model.model_type}")
-        adapter = adapter_cls(config, 0)
         if not only_eval:
-            adapter.validate_training(config)
-        self.weight_target = adapter.create_weight_target(
+            adapter_cls.validate_training(config)
+        self.weight_target = adapter_cls.create_weight_target(
             self._load_weights, self.server_args.model_path
         )
         if only_eval:

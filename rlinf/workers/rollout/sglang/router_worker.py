@@ -170,9 +170,10 @@ class SGLangRouterWorker(Worker):
         # `port: null` in the config must also grab a free port, and the
         # grab must only happen when no usable port was configured.
         self._port = router_cfg.pop("port", None) or self.acquire_free_port()
-        # RLinf-side selector of whether a router runs at all; not a
-        # RouterArgs field, so it never reaches the CLI.
-        router_cfg.pop("type", None)
+        # RLinf-side orchestration keys; not RouterArgs fields, so they never
+        # reach the CLI.
+        for key in ("type", "enable", "group_name", "node_group"):
+            router_cfg.pop(key, None)
 
         cmd = [
             sys.executable,
@@ -319,7 +320,7 @@ class SGLangRouterWorker(Worker):
             raise RuntimeError(
                 f"SGLang router at {self._router_url} does not expose required "
                 f"route(s) {missing} (HTTP 404). Install a router build with "
-                "embodied route support or set rollout.sglang.launch_router=false."
+                "embodied route support or set rollout.router.enable=false."
             )
 
     # ------------------------------------------------------------------

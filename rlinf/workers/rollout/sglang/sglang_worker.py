@@ -51,7 +51,7 @@ class SGLangWorker(Worker):
     lifecycle, weight synchronization, pause/resume, and memory offload/reload.
     For SRT tasks it also serves channel-based rollout requests; for embodied
     tasks, data-plane observation handling and adapter HTTP dispatch live in
-    :class:`EmbodiedSessionServerWorker`.
+    :class:`SessionServerWorker`.
     """
 
     def __init__(
@@ -355,18 +355,19 @@ class SGLangWorker(Worker):
                 f"no sglang adapter registered for model_type "
                 f"'{self._model_type}'; cannot run the embodied sglang path"
             )
-        adapter = adapter_cls(self._cfg, self._rank)
         if not self.only_eval:
-            adapter.validate_training(self._cfg)
+            adapter_cls.validate_training(self._cfg)
 
         sglang_cfg = self._cfg_rollout.sglang
         if not sglang_cfg.get("launch_server", True):
             raise ValueError("Worker-owned SGLang requires launch_server=true")
-        launch_router = bool(sglang_cfg.get("launch_router", False))
-        if launch_router and not adapter.supports_router:
+        router_enabled = bool(
+            OmegaConf.select(self._cfg_rollout, "router.enable", default=False)
+        )
+        if router_enabled and not adapter_cls.supports_router:
             raise ValueError(
-                f"{type(adapter).__name__} maintains per-server session "
-                "state and does not support rollout.sglang.launch_router=true"
+                f"{adapter_cls.__name__} maintains per-server session "
+                "state and does not support rollout.router.enable=true"
             )
 
         from rlinf.scheduler.hardware import AcceleratorUtil
@@ -387,7 +388,7 @@ class SGLangWorker(Worker):
             or self.enable_offload
         )
         expose_to_router = bool(
-            launch_router
+            router_enabled
             or int(self._cfg.cluster.get("num_nodes", 1)) > 1
             or self._cfg.cluster.get("node_groups") is not None
         )

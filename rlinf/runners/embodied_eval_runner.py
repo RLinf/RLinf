@@ -54,8 +54,16 @@ class EmbodiedEvalRunner:
         self.env = env
 
         # Data channels
-        self.env_channel = Channel.create("Env")
-        self.rollout_channel = Channel.create("Rollout")
+        if self.session_server is None:
+            self.env_channel = Channel.create("Env")
+            self.rollout_channel = Channel.create("Rollout")
+            self.session_req_channel = None
+            self.session_resp_channel = None
+        else:
+            self.env_channel = None
+            self.rollout_channel = None
+            self.session_req_channel = Channel.create("SessionReq")
+            self.session_resp_channel = Channel.create("SessionResp")
 
         # this timer checks if we should stop training
         self.run_timer = run_timer
@@ -85,13 +93,26 @@ class EmbodiedEvalRunner:
             connect_embodied_session_server(
                 self.session_server, self.rollout, self.session_router
             )
+            self.session_server.serve(
+                req_channel=self.session_req_channel,
+                resp_channel=self.session_resp_channel,
+            ).wait()
         env_handle.wait()
         if self.session_server is not None:
-            self.env.set_rollout_group_name(
-                self.session_server.worker_group_name
-            ).wait()
+            session_proxy = self.session_server.get_proxy()
+            self.env.set_session_proxy(session_proxy).wait()
 
     def evaluate(self):
+        if self.session_server is not None:
+            env_results = self.env.evaluate(
+                input_channel=self.env_channel,
+                rollout_channel=self.rollout_channel,
+            ).wait()
+            env_metrics_list = [
+                results for results in env_results if results is not None
+            ]
+            return compute_evaluate_metrics(env_metrics_list)
+
         # Channel direction convention (names follow the receiver, not the sender):
         #   rollout_channel: env -> rollout  (env sends obs/RTC requests, rollout receives)
         #   env_channel:     rollout -> env  (rollout sends actions/RTC responses, env receives)
@@ -122,13 +143,34 @@ class EmbodiedEvalRunner:
         return eval_metrics
 
     def _finish_run(self) -> None:
+        errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             self._session_stopped = True
-            self.session_server.stop().wait()
+            steps = [
+                (
+                    "env.close_session_proxy",
+                    lambda: self.env.close_session_proxy().wait(),
+                ),
+                ("session_server.stop", lambda: self.session_server.stop().wait()),
+            ]
             if self.session_router is not None:
-                self.session_router.stop().wait()
-            self.rollout.stop().wait()
-        self.metric_logger.finish()
+                steps.append(
+                    ("session_router.stop", lambda: self.session_router.stop().wait())
+                )
+            steps.append(("rollout.stop", lambda: self.rollout.stop().wait()))
+            for label, action in steps:
+                try:
+                    action()
+                except BaseException as exc:
+                    self.logger.warning(f"Teardown step {label} failed: {exc!r}")
+                    errors.append(exc)
+        try:
+            self.metric_logger.finish()
+        except BaseException as exc:
+            self.logger.warning(f"Teardown step metric_logger.finish failed: {exc!r}")
+            errors.append(exc)
+        if errors:
+            raise errors[0]
 
     def run(self):
         start_time = time.time()

@@ -4057,8 +4057,8 @@ def test_cosmos3_sglang_response_keeps_every_env_in_input_order():
         values[:, 9] = gripper
         return {"input_index": input_index, "action": {"values": values}}
 
-    actions, _ = adapter.parse_response(
-        {"data": [entry(1, 0.5), entry(0, -0.5)]}, state={}
+    actions, _ = adapter.decode_response(
+        {"data": [entry(1, 0.5), entry(0, -0.5)]}, state={}, mode="eval"
     )
 
     assert actions.shape == (2, 16, 7)
@@ -5295,7 +5295,7 @@ def test_cosmos3_sglang_training_returns_nft_endpoints_without_logprobs():
         "main_images": torch.zeros(2, 32, 32, 3, dtype=torch.uint8),
         "task_descriptions": ["pick the bowl", "pick the bowl"],
     }
-    payload, state = adapter.build_request(obs, mode="train")
+    payload, state = adapter.encode_request(obs, mode="train")
     assert payload["rollout_return_step_indices"] == [4]
 
     def tensor(value):
@@ -5320,7 +5320,7 @@ def test_cosmos3_sglang_training_returns_nft_endpoints_without_logprobs():
         for i in range(2)
     ]
 
-    actions, info = adapter.parse_rollout_response(response, state)
+    actions, info = adapter.decode_response(response, state, mode="train")
     assert actions.shape == (2, 2, 7)
     torch.testing.assert_close(actions[:, :, 6], raw_actions[:, :, 9])
     inputs = info["forward_inputs"]
@@ -7356,6 +7356,7 @@ def test_cosmos3_convert_checkpoint_export_from_template_handles_wrapped_keys(tm
 
 def test_cosmos3_sglang_adapter_preserves_seed_zero_and_independent_nft_seed():
     from rlinf.models.embodiment.cosmos3.sglang_adapter import Cosmos3SGLangAdapter
+    from rlinf.models.embodiment.sglang_adapter import RequestContext
 
     cfg = OmegaConf.create(
         {
@@ -7379,13 +7380,15 @@ def test_cosmos3_sglang_adapter_preserves_seed_zero_and_independent_nft_seed():
         "task_descriptions": ["pick up cup"],
         "main_images": np.zeros((1, 16, 16, 3), dtype=np.uint8),
     }
-    payload, _ = adapter.build_request(obs, mode="eval")
+    payload, _ = adapter.encode_request(obs, mode="eval")
     assert payload["parameters"]["seed"] == 0
 
-    ctx = adapter.prepare_request_context(obs, mode="train")
-    assert "seed" in ctx and "nft_noise_seed" in ctx
-    train_payload, state = adapter.build_request_with_context(
-        obs, mode="train", request_context={"seed": 11, "nft_noise_seed": 22}
+    ctx = adapter.prepare_request_context(obs, RequestContext(mode="train"))
+    assert "seed" in ctx.extra and "nft_noise_seed" in ctx.extra
+    train_payload, state = adapter.encode_request(
+        obs,
+        mode="train",
+        context=RequestContext(mode="train", extra={"seed": 11, "nft_noise_seed": 22}),
     )
     assert train_payload["seed"] == 11
     assert state["nft_noise_seed"] == 22
