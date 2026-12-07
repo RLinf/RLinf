@@ -92,7 +92,7 @@ Setup and Run
 
          python -m toolkits.realworld_check.check_go2_sport --interface <interface> --readonly
 
-      This writes ten state-validation results to ``outputs/go2_sport/``. To inspect a single checksum-verified joint and IMU sample from ``rt/lowstate``, run the read-only subscriber in a fresh process.
+      Open the report under ``outputs/go2_sport/``. Before testing motion, confirm that ``errors`` is empty and all ten steps have ``observation_valid`` set to true. To inspect a single checksum-verified joint and IMU sample from ``rt/lowstate``, run the read-only subscriber in a fresh process.
 
       .. code-block:: bash
 
@@ -100,19 +100,19 @@ Setup and Run
 
       For motion, keep the original controller active, verify standing posture and clear space, and have the remote ready on site. Close other motion programs before running one direction:
 
+      .. warning::
+
+         A stop request or a low SDK velocity estimate does not establish physical rest. Observe the robot directly and use the remote if motion continues. Network loss or process failure can defeat software stop requests.
+
       .. code-block:: bash
 
          python -m toolkits.realworld_check.check_go2_sport --interface <interface> --direction forward
 
       Choose one of the six direction names above and enter ``GO`` after the on-site checks. The check sends the command at 10 Hz for one second, then requests a stop. Use ``--seconds 2`` for two seconds or ``--output <path>`` to choose a new report file.
 
-      .. warning::
-
-         A stop request or a low SDK velocity estimate does not establish physical rest. Observe the robot directly and use the remote if motion continues. Network loss or process failure can defeat software stop requests.
-
 Visualization and Results
 -------------------------
 
-A successful default read-only check has an empty ``errors`` list and ten steps with ``observation_valid`` set to true. A motion check also requires ``sdk_stop_estimate`` to be ``below_thresholds``. Record your observation of the motion and stop separately. Measure travel distance, turn angle, and stopping distance separately if your application requires them.
+A successful motion check requires ``sdk_stop_estimate`` to be ``below_thresholds``. Record your observation of the motion and stop separately. Measure travel distance, turn angle, and stopping distance separately if your application requires them.
 
 If the Gym environment reports a motion fault that requires reconnection, confirm the robot has stopped, close the environment, then create a new one and call ``reset()``.

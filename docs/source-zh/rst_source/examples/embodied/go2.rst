@@ -92,7 +92,7 @@ Go2 高层运动控制
 
          python -m toolkits.realworld_check.check_go2_sport --interface <interface> --readonly
 
-      十次状态检查结果写入 ``outputs/go2_sport/``。如需从 ``rt/lowstate`` 读取一帧通过校验的关节和 IMU 数据，在新进程中启动只读订阅程序。
+      查看 ``outputs/go2_sport/`` 中的报告。确认 ``errors`` 为空且 10 条记录的 ``observation_valid`` 均为真，再进行运动检查。如需从 ``rt/lowstate`` 读取一帧通过校验的关节和 IMU 数据，在新进程中启动只读订阅程序。
 
       .. code-block:: bash
 
@@ -100,19 +100,19 @@ Go2 高层运动控制
 
       运动测试须保持原厂控制器启用，现场确认机器人已站立、场地空旷、遥控器可用，并关闭其他运动程序，再运行单个方向：
 
+      .. warning::
+
+         停止请求和 SDK 低速估计均不能证明物理停稳。请直接观察机器人，运动未停止就使用遥控器。网络断开或进程故障可能导致软件无法请求停止。
+
       .. code-block:: bash
 
          python -m toolkits.realworld_check.check_go2_sport --interface <interface> --direction forward
 
       每次选上表中的一个方向，完成现场检查后输入 ``GO``。程序默认以 10 Hz 发送 1 秒速度指令，随后请求停止。用 ``--seconds 2`` 可延长至 2 秒，用 ``--output <path>`` 可指定新的报告文件。
 
-      .. warning::
-
-         停止请求和 SDK 低速估计均不能证明物理停稳。请直接观察机器人，运动未停止就使用遥控器。网络断开或进程故障可能导致软件无法请求停止。
-
 可视化与结果
 ------------
 
-默认只读检查通过时，``errors`` 为空，10 条记录的 ``observation_valid`` 均为真。运动检查还要求 ``sdk_stop_estimate`` 为 ``below_thresholds``。请另行记录在现场观察到的运动和停稳情况。如果应用需要行进距离、转角或停止距离，请单独测量。
+运动检查通过时，报告中的 ``sdk_stop_estimate`` 为 ``below_thresholds``。请另行记录在现场观察到的运动和停稳情况。如果应用需要行进距离、转角或停止距离，请单独测量。
 
 若 Gym 环境报告运动故障需重新连接，先确认真机已停稳，关闭该环境，再新建环境并调用 ``reset()``。
