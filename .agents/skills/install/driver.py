@@ -46,7 +46,9 @@ try:
     import yaml
 except ImportError:
     # System python on the embodied runner has PyYAML; if not, bootstrap via uv.
-    os.execvp("uv", ["uv", "run", "--with", "pyyaml", "python3", *sys.argv])
+    os.execvp(
+        "uv", ["uv", "run", "--no-project", "--with", "pyyaml", "python3", *sys.argv]
+    )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -67,7 +69,10 @@ def repo_root():
 
 ROOT = repo_root()
 WF = os.path.join(ROOT, ".github", "workflows", "embodied-e2e-tests.yml")
-E2E_DIR = os.path.join(ROOT, "tests", "e2e_tests", "embodied")
+E2E_DIRS = (
+    ("embodied", os.path.join(ROOT, "tests", "e2e_tests", "embodied")),
+    ("evaluations", os.path.join(ROOT, "tests", "e2e_tests", "evaluations")),
+)
 
 # Config keys whose value is an *input* artifact that must already exist.
 REQUIRED_KEY = re.compile(
@@ -76,9 +81,9 @@ REQUIRED_KEY = re.compile(
     re.I,
 )
 # Keys that are outputs (created by the run) — existence is not required.
-OUTPUT_KEY = re.compile(r"(log_path|output|save|video|results?)", re.I)
+OUTPUT_KEY = re.compile(r"(log_path|log_dir|output|save|video|results?)", re.I)
 
-RUN_RE = re.compile(r"tests/e2e_tests/embodied/(run\w*)\.sh\s+(\S+)(.*)")
+RUN_RE = re.compile(r"tests/e2e_tests/(embodied|evaluations)/(run\w*)\.sh\s+(\S+)(.*)")
 
 
 # --------------------------------------------------------------------------- #
@@ -113,15 +118,19 @@ def load_jobs():
                 job.model = m.group(1) if m else None
                 job.env = e.group(1).rstrip(";") if e else None
                 job.platform = p.group(1) if p else None
-            if "tests/e2e_tests/embodied/run" in run:
+            if (
+                "tests/e2e_tests/embodied/run" in run
+                or "tests/e2e_tests/evaluations/run" in run
+            ):
                 for line in run.splitlines():
                     rm = RUN_RE.search(line)
                     if rm:
                         job.tests.append(
                             {
-                                "runner": rm.group(1),
-                                "config": rm.group(2),
-                                "args": rm.group(3).strip(),
+                                "subdir": rm.group(1),
+                                "runner": rm.group(2),
+                                "config": rm.group(3),
+                                "args": rm.group(4).strip(),
                                 "run": run,
                             }
                         )
@@ -151,11 +160,25 @@ def match_jobs(jobs, model, env):
 # --------------------------------------------------------------------------- #
 # Path checking for an e2e config yaml.
 # --------------------------------------------------------------------------- #
+def resolve_config_path(config):
+    """Find an e2e YAML under embodied/ or evaluations/ (or by direct path)."""
+    direct = os.path.join(ROOT, config)
+    if os.path.isfile(direct):
+        return direct
+    stem = config[:-5] if config.endswith(".yaml") else config
+    for _, directory in E2E_DIRS:
+        candidate = os.path.join(directory, stem + ".yaml")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def scan_config_paths(config):
     """Return list of (key, value, kind, exists) for absolute paths in config."""
-    path = os.path.join(E2E_DIR, config + ".yaml")
-    if not os.path.isfile(path):
-        sys.exit(f"error: no e2e config at {os.path.relpath(path, ROOT)}")
+    path = resolve_config_path(config)
+    if not path:
+        searched = ", ".join(os.path.relpath(d, ROOT) for _, d in E2E_DIRS)
+        sys.exit(f"error: no e2e config '{config}' under {searched}")
     found = []
     seen = set()
     # Line-based scan: robust to Hydra structure, catches `key: /abs/path`.
@@ -205,13 +228,18 @@ def cmd_check_paths(args):
 
 def cmd_check_all(_args):
     rc = 0
-    configs = sorted(f[:-5] for f in os.listdir(E2E_DIR) if f.endswith(".yaml"))
-    for cfg in configs:
-        _, found = scan_config_paths(cfg)
+    configs = [
+        (subdir, f[:-5])
+        for subdir, directory in E2E_DIRS
+        for f in sorted(os.listdir(directory))
+        if f.endswith(".yaml")
+    ]
+    for subdir, cfg in configs:
+        _, found = scan_config_paths(f"tests/e2e_tests/{subdir}/{cfg}.yaml")
         miss = [(k, v) for k, v, kind, ex in found if kind == "required" and not ex]
         if miss:
             rc = 1
-            print(f"MISSING  {cfg}")
+            print(f"MISSING  {subdir}/{cfg}")
             for k, v in miss:
                 print(f"           {k} = {v}")
     if rc == 0:
@@ -308,20 +336,21 @@ def cmd_test(args):
     if not test:
         # Config exists but isn't wired into CI: run it directly, ask the user
         # to confirm the runner.
-        cfg_file = os.path.join(E2E_DIR, args.config + ".yaml")
-        if not os.path.isfile(cfg_file):
+        cfg_file = resolve_config_path(args.config)
+        if not cfg_file:
             sys.exit(f"error: no e2e config '{args.config}' and not in CI.")
+        subdir = os.path.basename(os.path.dirname(cfg_file))
         runner = args.runner or "run"
         print(
             f"# '{args.config}' is not referenced by any CI job.\n"
-            f"# Falling back to tests/e2e_tests/embodied/{runner}.sh — pass "
+            f"# Falling back to tests/e2e_tests/{subdir}/{runner}.sh — pass "
             f"--runner run|run_async|run_offline if that's wrong.",
             file=sys.stderr,
         )
         test = {
             "run": f"unset PYTHONPATH\nexport REPO_PATH=$(pwd)\n"
             f"source .venv/bin/activate\n"
-            f"bash tests/e2e_tests/embodied/{runner}.sh {args.config}"
+            f"bash tests/e2e_tests/{subdir}/{runner}.sh {args.config}"
         }
     return _run_shell(_test_script(test, args.venv), args.dry_run)
 

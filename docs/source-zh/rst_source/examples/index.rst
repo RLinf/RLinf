@@ -16,13 +16,13 @@
       :link: vla_wam_index
       :link-type: doc
 
-      微调 VLA / WAM 模型——π₀ / π₀.₅、OpenVLA-OFT、GR00T、StarVLA、LingBot-VLA、ABot-M0 等。
+      微调 VLA / WAM 模型——OpenPI、OpenVLA-OFT、GR00T、StarVLA、LingBot-VLA、ABot-M0 等。
 
    .. grid-item-card:: SFT 与模仿学习
       :link: sft_index
       :link-type: doc
 
-      监督微调与模仿学习配方——OpenPI、DreamZero、FastWAM、Cosmos3、Qwen-VL 与 DAgger。
+      监督微调与模仿学习配方——DreamZero、FastWAM、Cosmos3、Qwen-VL 与 DAgger。
 
    .. grid-item-card:: RL 算法示例
       :link: methods_index
@@ -81,7 +81,7 @@
      - —
      - —
      - ✓
-   * - :doc:`OpenPI π₀ / π₀.₅ <embodied/pi0>`
+   * - :doc:`OpenPI <embodied/openpi_index>`
      - ✓
      - ✓
      - ✓
