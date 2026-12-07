@@ -223,7 +223,7 @@ actor:
 
     mixed_precision:            # mixed precision settings for fsdp/fsdp2 Do not enable fsdp mixed_precision simultaneously with amp_autocast.
       param_dtype: "fp16"
-      reduce_dtype: "fp16"
+      reduce_dtype: "fp32"
       buffer_dtype: "fp32"
 
     amp_autocast:                       # Do not enable `amp_autocast` with FSDP `mixed_precision` enabled, using both will result in conflict.

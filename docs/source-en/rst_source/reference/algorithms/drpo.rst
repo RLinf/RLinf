@@ -56,11 +56,14 @@ The shared reasoning entry point samples responses, verifies answers, and
 updates the actor with ``algorithm.loss_type: drpo``. The example uses SGLang,
 collocated FSDP actors, and math-verifier rewards of 0 and 1. The ``raw``
 advantage setting satisfies the shared runner interface; DRPO computes its
-objective from rewards and current log probabilities directly.
+objective from rewards and current log probabilities directly. The example and
+CI recipe both reduce gradients across FSDP ranks in fp32.
 
 Keep complete prompt groups together: ``training_batch_size_per_gpu`` must
 be a multiple of ``group_size``, and each rank's rollout batch must divide
-evenly into the configured mini-batches and micro-batches. Set
+evenly into the configured mini-batches and micro-batches.
+
+Set
 ``shuffle_rollout``, ``normalize_advantages``, ``runner.enable_dynamic_batch_size``,
 ``actor.enable_dp_load_balance`` and ``actor.model.variable_seq_lengths`` to
 false. The data loader can still shuffle prompts between training batches.

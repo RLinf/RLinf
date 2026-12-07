@@ -1,7 +1,7 @@
 DRPO
 ====
 
-使用Decoupled Reward Policy Optimization（DRPO），分别利用答案正确性和回答长度训练推理模型。本页说明目标函数、支持的 FSDP 配置，以及如何检查准确率与回答长度之间的权衡。
+使用 Decoupled Reward Policy Optimization（DRPO），分别利用答案正确性和回答长度训练推理模型。本页说明目标函数、支持的 FSDP 配置，以及如何检查准确率与回答长度之间的权衡。
 
 目标函数
 --------
@@ -30,9 +30,11 @@ DRPO
 
    bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-drpo-fsdp
 
-共用推理入口完成回答采样、答案验证，再通过 ``algorithm.loss_type: drpo`` 更新 actor。示例使用 SGLang、共置 FSDP actor，以及输出 0/1 的数学验证器。``raw`` advantage 设置用于满足共用 runner 接口；DRPO 直接根据奖励与当前对数概率计算目标。
+共用推理入口完成回答采样、答案验证，再通过 ``algorithm.loss_type: drpo`` 更新 actor。示例使用 SGLang、共置 FSDP actor，以及输出 0/1 的数学验证器。``raw`` advantage 设置用于满足共用 runner 接口，DRPO 直接根据奖励与当前对数概率计算目标。示例和 CI 配置均使用 fp32 做 FSDP 梯度归约。
 
-保持每道题的回答组完整：``training_batch_size_per_gpu`` 必须为 ``group_size`` 的整数倍，各 rank 的 rollout batch 必须能均匀划分为配置的 mini-batch 和 micro-batch。将 ``shuffle_rollout``、``normalize_advantages``、``runner.enable_dynamic_batch_size``、``actor.enable_dp_load_balance`` 和 ``actor.model.variable_seq_lengths`` 设为 false。数据加载器仍可在训练 batch 之间打乱题目。本实现支持共置推理 FSDP 训练；这些检查防止回答级打乱或负载均衡悄悄改变分组。
+为保持每道题的回答组完整，``training_batch_size_per_gpu`` 必须为 ``group_size`` 的整数倍，各 rank 的 rollout batch 必须能均匀划分为配置的 mini-batch 和 micro-batch。
+
+将 ``shuffle_rollout``、``normalize_advantages``、``runner.enable_dynamic_batch_size``、``actor.enable_dp_load_balance`` 和 ``actor.model.variable_seq_lengths`` 设为 false。数据加载器仍可在训练 batch 之间打乱题目。这些设置能在共置 FSDP 训练中保持回答分组。
 
 .. list-table:: DRPO 参数
    :header-rows: 1
