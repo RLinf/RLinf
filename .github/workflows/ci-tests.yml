@@ -90,6 +90,7 @@ jobs:
               - 'rlinf/robotics/**'
               - 'rlinf/workers/actor/async_ppo_fsdp_worker.py'
               - 'rlinf/workers/actor/fsdp_iql_policy_worker.py'
+              - 'rlinf/workers/actor/qam_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
               - 'rlinf/runners/offline_runner.py'
               - 'rlinf/workers/actor/async_fsdp_dagger_policy_worker.py'
@@ -117,6 +118,7 @@ jobs:
               - 'rlinf/runners/*reward*.py'
               - 'examples/embodiment/*'
               - 'examples/embodiment/config/*/**'
+              - 'examples/embodiment/config/ogbench_qam_offline.yaml'
               # The SuperMimic CI configs build on this recipe.
               - 'examples/embodiment/config/supermimic*.yaml'
               - 'examples/diffusion/**'
@@ -210,6 +212,7 @@ jobs:
             unit_test_filter: &unit
               - 'examples/agent/tools/search_local_server_qdrant/**'
               - *shared
+              - 'rlinf/models/embodiment/qam_policy.py'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
