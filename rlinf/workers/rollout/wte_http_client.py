@@ -389,6 +389,12 @@ class WteHttpClient:
     ) -> Any:
         """Dispatch tensor transfer to the configured WTE backend (``ipc`` or ``nccl``)."""
         if self.wte_backend == "nccl":
+            if lora_name is not None:
+                raise ValueError("For NCCL, pass lora_adapter to start_weight_update()")
+            if device_index is not None and device_index != self.device_index:
+                raise ValueError(
+                    f"NCCL uses device_index={self.device_index}, got {device_index}"
+                )
             return self.update_weights_nccl(tensors)
         return self.update_weights_ipc(
             tensors, lora_name=lora_name, device_index=device_index

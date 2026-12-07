@@ -176,7 +176,8 @@ class NcclWteSender:
 
     def _check(self, rc: int, op: str) -> None:
         if rc != 0:
-            msg = self._lib.ncclGetErrorString(rc).decode("utf-8", errors="replace")
+            raw = self._lib.ncclGetErrorString(rc) or b"unknown error"
+            msg = raw.decode("utf-8", errors="replace")
             raise RuntimeError(f"NCCL {op} failed (rc={rc}): {msg}")
 
     @property
@@ -194,6 +195,12 @@ class NcclWteSender:
                 for client in self._clients:
                     client._wte_initialized = False
                 self._clients = ()
+
+    def _abort_after_failure(self) -> None:
+        try:
+            self.destroy(abort=True)
+        except Exception:
+            logger.exception("Could not abort the failed NCCL communicator")
 
     def _wait_collective(self, result, requests, deadline, stream=None) -> None:
         """Poll both NCCL and HTTP so a failed receiver can unblock rank 0."""
@@ -296,7 +303,7 @@ class NcclWteSender:
                     for future in futs
                 ]
             except BaseException:
-                self.destroy(abort=True)
+                self._abort_after_failure()
                 raise
         for client in clients:
             client._wte_initialized = True
@@ -366,7 +373,7 @@ class NcclWteSender:
                     for future in futs
                 ]
             except BaseException:
-                self.destroy(abort=True)
+                self._abort_after_failure()
                 raise
 
     def sync_weights(
