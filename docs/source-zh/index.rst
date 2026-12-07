@@ -152,6 +152,7 @@
   配置与运行 <rst_source/guides/configure/index>
   扩展到多机集群 <rst_source/guides/launch-scale/index>
   性能诊断与提速 <rst_source/guides/performance/index>
+  Agentic 工作流 <rst_source/guides/agent-workflows/index>
   Rollout 后端与服务 <rst_source/guides/rollout-engines/index>
 
 .. toctree::
@@ -162,12 +163,12 @@
   :hidden:
 
   总览 <rst_source/extending/index>
-  新增模型 <rst_source/extending/models/index>
-  新增 Env 与真机 <rst_source/extending/envs-robots/index>
-  新增算法 <rst_source/extending/new_algorithm>
-  新增 Reward <rst_source/extending/rewards/index>
-  新增 Agent <rst_source/extending/agents/index>
   新增硬件后端 <rst_source/extending/new_accelerator>
+  新增 Env 与真机 <rst_source/extending/envs-robots/index>
+  新增 Agent <rst_source/extending/agents/index>
+  新增模型 <rst_source/extending/models/index>
+  新增 Reward <rst_source/extending/rewards/index>
+  新增算法 <rst_source/extending/new_algorithm>
 
 .. toctree::
   :caption: 原理与参考
