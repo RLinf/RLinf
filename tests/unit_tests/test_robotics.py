@@ -9874,6 +9874,33 @@ def test_go2_watchdog_stops_without_another_step_and_latches(go2_sdk, connect_go
     assert sum(e[0] == "move" for e in go2_sdk.events) == 1
 
 
+def test_go2_motion_fault_health_requires_reconnect(go2_sdk):
+    from rlinf.robotics import Go2Robot
+
+    robot = Go2Robot.build(interface="fake-go2", enable_motion=True)
+    try:
+        robot.connect()
+        assert robot.diagnose().healthy
+        go2_sdk.move_code = 5
+        with pytest.raises(RuntimeError, match="Move"):
+            robot.send_action({"base": {"velocity": [0.1, 0, 0]}})
+        status = robot.diagnose()
+        assert not status.healthy and not status.recoverable
+        assert "reconnect" in status.error_message
+        assert not robot.clear_errors()
+        with pytest.raises(RuntimeError, match="reconnect"):
+            robot.recover()
+        go2_sdk.move_code = 0
+        with pytest.raises(RuntimeError, match="reconnect"):
+            robot.send_action({"base": {"velocity": [0.1, 0, 0]}})
+        robot.disconnect()
+        robot.connect()
+        assert robot.diagnose().healthy
+        robot.send_action({"base": {"velocity": [0.1, 0, 0]}})
+    finally:
+        robot.disconnect()
+
+
 @pytest.mark.parametrize("raises", [False, True])
 def test_go2_watchdog_retries_unconfirmed_stop_and_keeps_motion_latched(
     monkeypatch, go2_sdk, connect_go2, raises
@@ -10048,7 +10075,7 @@ def test_go2_registration_releases_hardware_after_wrapper_failure(
     with pytest.raises(
         RuntimeError, match="keyboard_device='missing' does not exist"
     ) as failure:
-        make(keyboard_reward_wrapper="single_stage", keyboard_device="missing")
+        make(keyboard_reward_wrapper="rlt_policy_switch", keyboard_device="missing")
     assert isinstance(failure.value.__cause__, FileNotFoundError)
     assert go2_sdk.events[-1] == ("close",)
     assert go2_sdk.events.count(("stop",)) == (2 if config.enable_motion else 0)
@@ -10066,6 +10093,57 @@ def test_go2_registration_releases_hardware_after_wrapper_failure(
     assert go2_sdk.events.count(("subscribe", "rt/lowstate")) == 2
     assert go2_sdk.events.count(("close",)) == 2
     assert not any(event[0] == "move" for event in go2_sdk.events)
+
+
+@pytest.mark.parametrize(
+    "mode", ["single_stage", "multi_stage", "start_end", "eval_control"]
+)
+def test_go2_rejects_keyboard_episode_control_before_connect(go2_sdk, mode):
+    import gymnasium as gym
+
+    from rlinf.robotics import Go2Config
+
+    config = Go2Config(node_rank=0, interface="fake-go2", enable_motion=True)
+    discovery = RobotDiscovery.registry["UnitreeGo2"].discovery_cls
+    info = discovery.enumerate(0, [config]).infos[0]
+    with pytest.raises(ValueError, match="keyboard_reward_wrapper"):
+        gym.make(
+            "rlinf.envs.real.go2:Go2DriveEnv-v1",
+            override_cfg={},
+            worker_info=None,
+            robot_info=info,
+            env_idx=0,
+            env_cfg={"keyboard_reward_wrapper": mode},
+        )
+    assert go2_sdk.events == []
+
+
+def test_go2_native_gym_limit_stops_before_returning(go2_sdk):
+    import gymnasium as gym
+
+    from rlinf.robotics import Go2Config
+
+    config = Go2Config(node_rank=0, interface="fake-go2", enable_motion=True)
+    discovery = RobotDiscovery.registry["UnitreeGo2"].discovery_cls
+    info = discovery.enumerate(0, [config]).infos[0]
+    action = np.array([0.1, 0, 0], dtype=np.float32)
+    with gym.make(
+        "rlinf.envs.real.go2:Go2DriveEnv-v1",
+        max_episode_steps=1,
+        override_cfg={"max_num_steps": 20},
+        worker_info=None,
+        robot_info=info,
+        env_idx=0,
+        env_cfg={},
+    ) as env:
+        for episode in range(2):
+            env.reset()
+            _, _, terminated, truncated, info = env.step(action)
+            assert not terminated and truncated and info["requires_reset"]
+            assert go2_sdk.events[-1] == ("stop",)
+            with pytest.raises(RuntimeError, match="Reset"):
+                env.step(action)
+            assert sum(e[0] == "move" for e in go2_sdk.events) == episode + 1
 
 
 def test_go2_close_cannot_be_followed_by_a_racing_move(go2_sdk, connect_go2):

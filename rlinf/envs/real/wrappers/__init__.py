@@ -35,6 +35,7 @@ from rlinf.envs.real.wrappers.transforms import (
     Quat2EulerWrapper,
     RelativeFrame,
 )
+from rlinf.utils.logging import get_logger
 
 #: Wrappers available to ``ACTION_WRAPPERS`` and ``TRANSFORMS`` declarations.
 WRAPPERS: dict[str, type] = {
@@ -138,6 +139,19 @@ class WrapperStack:
             self.env = extra(self.env)
 
 
-def build_stack(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
-    """Apply the wrappers declared by the environment and configuration."""
-    return WrapperStack(env, cfg).build()
+def build_stack(
+    env: gym.Env, cfg: Mapping[str, Any], *, teleop_devices: list[Any] | None = None
+) -> gym.Env:
+    """Apply the configured wrappers, closing the environment if setup fails."""
+    stack = WrapperStack(env, cfg)
+    try:
+        return stack.build(teleop_devices=teleop_devices)
+    except BaseException:
+        try:
+            stack.env.close()
+        except BaseException:
+            get_logger().exception(
+                "Failed to close %s after wrapper construction failed",
+                type(env.unwrapped).__name__,
+            )
+        raise

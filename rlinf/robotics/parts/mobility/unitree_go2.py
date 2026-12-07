@@ -33,7 +33,7 @@ import numpy as np
 from rlinf.robotics.go2_dds import go2_dds_session
 from rlinf.utils.logging import get_logger
 
-from ..base import Action, Features, Observation
+from ..base import Action, FaultLevel, Features, HealthStatus, Observation
 from .base import MobileBase
 
 STATE_SHAPES = {
@@ -236,6 +236,22 @@ class Go2Base(MobileBase):
                     self._logger.exception(
                         "Go2 stop unconfirmed; use remote emergency stop"
                     )
+
+    def diagnose(self) -> HealthStatus:
+        """Report a latched motion fault until the operator reconnects."""
+        with self._lock:
+            if self._fault is not None:
+                return HealthStatus(
+                    healthy=False,
+                    level=FaultLevel.UNRECOVERABLE_FAULT,
+                    error_message=self._fault,
+                )
+            return super().diagnose()
+
+    def clear_errors(self) -> bool:
+        """A motion fault can only be cleared by reconnecting."""
+        with self._lock:
+            return self._fault is None
 
     def reset(self) -> None:
         """Request StopMove after pending sends; faults remain latched until reconnect."""

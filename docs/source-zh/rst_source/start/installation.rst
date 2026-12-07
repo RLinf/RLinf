@@ -104,7 +104,7 @@
    * - ``--env``\ （:doc:`世界模型 <../examples/world_model_index>`）
      - ``opensora``、``wan``
    * - ``--env``\ （:doc:`真机 <../examples/real_world_index>`）
-     - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``lekiwi``、``piper``、``so101``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
+     - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``go2_sport``、``lekiwi``、``piper``、``so101``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
    * - ``--engine``
      - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
    * - ``--platform``

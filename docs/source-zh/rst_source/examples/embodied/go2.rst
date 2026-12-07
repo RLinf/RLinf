@@ -3,6 +3,8 @@ Go2 高层运动控制
 
 Gymnasium 环境 ``Go2DriveEnv-v1`` 默认从 ``rt/lowstate`` 读取 Go2 EDU 的关节和 IMU 数据。检查运动方向时，RLinf 通过宇树 ``SportClient`` 发送机身速度指令，机载控制器负责步态和关节控制。
 
+用 ``max_num_steps`` 设置每回合的速度指令数，达到上限后环境会请求停车。真机行驶时请关闭键盘回合控制。
+
 概览
 ----
 

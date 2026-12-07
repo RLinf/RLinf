@@ -3,6 +3,8 @@ Go2 High-Level Control
 
 The Gymnasium task ``Go2DriveEnv-v1`` reads joint and IMU data from ``rt/lowstate`` by default. For a direction check, RLinf sends a body velocity command through Unitree's ``SportClient``. The Go2's onboard controller handles gait and joint control.
 
+Set ``max_num_steps`` to the number of velocity commands per episode. The drive task requests a stop at that limit. Leave keyboard episode control disabled when driving hardware.
+
 Overview
 --------
 

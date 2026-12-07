@@ -61,6 +61,7 @@ class Go2Env(gym.Env):
         if not isinstance(config.max_num_steps, int) or config.max_num_steps <= 0:
             raise ValueError("max_num_steps must be a positive integer.")
         self.config = config
+        self.episode_limit = config.max_num_steps
         self.robot_info = robot_info
         self.hardware = get_hardware_config(
             Go2Config, robot_info, is_dummy=config.is_dummy
@@ -161,7 +162,7 @@ class Go2Env(gym.Env):
             )
             observation = self._observation()
             self._num_steps += 1
-            truncated = self._num_steps >= self.config.max_num_steps
+            truncated = self._num_steps >= self.episode_limit
             if truncated:
                 self._needs_reset = True
                 self._stop()

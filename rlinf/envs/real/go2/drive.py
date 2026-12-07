@@ -16,6 +16,9 @@
 
 from typing import Any, Mapping
 
+import gymnasium as gym
+
+from rlinf.envs.real.wrappers import build_stack
 from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
 from rlinf.robotics import Go2Config, RobotInfo
 from rlinf.scheduler import WorkerInfo
@@ -31,6 +34,17 @@ class Go2DriveEnv(Go2Env):
         cls, override_cfg: Mapping[str, Any], env_cfg: Mapping[str, Any]
     ) -> list[Any]:
         """Check the stop boundary and teleop selection before opening DDS."""
+        mode = env_cfg.get("keyboard_reward_wrapper")
+        if not override_cfg.get("is_dummy") and mode in (
+            "single_stage",
+            "multi_stage",
+            "start_end",
+            "eval_control",
+        ):
+            raise ValueError(
+                f"Go2 keyboard_reward_wrapper={mode!r} overrides the drive episode "
+                "boundary. Use max_num_steps to end the episode and request a stop."
+            )
         outer = env_cfg.get("max_episode_steps")
         inner = override_cfg.get("max_num_steps", Go2EnvConfig.max_num_steps)
         if outer is not None and isinstance(inner, int) and outer < inner:
@@ -49,10 +63,27 @@ class Go2DriveEnv(Go2Env):
         worker_info: WorkerInfo | None = None,
         robot_info: RobotInfo[Go2Config] | None = None,
         env_idx: int = 0,
+        env_cfg: Mapping[str, Any] | None = None,
     ) -> None:
+        if env_cfg is not None:
+            self.validate_env_config(override_cfg, env_cfg)
         super().__init__(Go2EnvConfig(**override_cfg), worker_info, robot_info, env_idx)
 
     @property
     def task_description(self) -> str:
         """Return the task name used by language-conditioned policies."""
         return "drive the Go2 mobile base"
+
+
+class Go2DriveWrappers(gym.Wrapper, gym.utils.RecordConstructorArgs):
+    """Apply drive controls after Gymnasium has installed the caller's time limit."""
+
+    def __init__(self, env: gym.Env) -> None:
+        gym.utils.RecordConstructorArgs.__init__(self)
+        drive = env.unwrapped
+        if isinstance(env, gym.wrappers.TimeLimit):
+            drive.episode_limit = min(drive.episode_limit, env.spec.max_episode_steps)
+        # Drive preflight permits only an empty teleop device list.
+        super().__init__(
+            build_stack(env, drive.spec.kwargs.get("env_cfg") or {}, teleop_devices=[])
+        )

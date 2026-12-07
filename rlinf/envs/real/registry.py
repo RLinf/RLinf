@@ -21,9 +21,7 @@ from typing import Any, Callable, Mapping
 import gymnasium as gym
 from gymnasium.envs.registration import register
 
-from rlinf.utils.logging import get_logger
-
-from .wrappers import WrapperStack
+from .wrappers import build_stack
 
 ConfigValidator = Callable[[Mapping[str, Any], Mapping[str, Any]], list[Any] | None]
 
@@ -49,18 +47,7 @@ def task_factory(
             robot_info=robot_info,
             env_idx=env_idx,
         )
-        stack = WrapperStack(env, env_cfg)
-        try:
-            return stack.build(teleop_devices=devices)
-        except BaseException:
-            try:
-                stack.env.close()
-            except BaseException:
-                get_logger().exception(
-                    "Failed to close %s after wrapper construction failed",
-                    env_cls.__name__,
-                )
-            raise
+        return build_stack(env, env_cfg, teleop_devices=devices)
 
     create.__name__ = f"create_{env_cls.__name__}"
     create.__qualname__ = create.__name__
