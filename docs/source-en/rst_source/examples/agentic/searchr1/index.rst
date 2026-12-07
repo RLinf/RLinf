@@ -47,19 +47,27 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
    .. tab-item:: 1. Local Wiki Retriever
       :sync: searchr1-retriever
 
-      Both backends expose ``POST /retrieve`` and ``POST /access`` on port ``8000`` using `intfloat/e5-base-v2 <https://huggingface.co/intfloat/e5-base-v2>`__. Prebuilt Qdrant is recommended: Qdrant runs on CPU, so only the encoder uses GPU memory (~1 GB).
+      Both backends expose ``POST /retrieve`` and ``POST /access`` on port ``8000`` using `intfloat/e5-base-v2 <https://huggingface.co/intfloat/e5-base-v2>`__. The prebuilt Qdrant index is recommended. Qdrant stores and searches vectors on CPU; the E5 encoder runs on NVIDIA GPUs or Ascend NPUs.
 
       **1. Install & Download (Qdrant, recommended)**
 
       .. code-block:: bash
 
-         uv pip install qdrant-client==1.16.2
+         uv pip install qdrant-client==1.16.2 datasets transformers fastapi uvicorn
          hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
          hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
 
       **2. Start Qdrant & Retrieval Server**
 
-      Start Qdrant in tmux (``cd ./Wiki-2018-Corpus/qdrant && ./qdrant``), then configure ``WIKI2018_DIR``, ``retriever_path``, and ``qdrant_url`` in ``examples/agent/tools/search_local_server_qdrant/launch_local_server.sh`` (collection wiki_collection_m32_cef512, HNSW ef 256) and launch:
+      Start Qdrant in tmux (``cd ./Wiki-2018-Corpus/qdrant && ./qdrant``). In ``examples/agent/tools/search_local_server_qdrant/launch_local_server.sh``, set ``WIKI2018_DIR`` to the downloaded corpus directory and ``retriever_path`` to the E5 model directory.
+
+      Set ``qdrant_url`` to the server URL. For the prebuilt index, use ``qdrant_collection_name=wiki_collection_m32_cef512`` and ``qdrant_search_param='{"hnsw_ef":256}'``.
+
+      .. note::
+
+         For Ascend, install compatible PyTorch, torch-npu, and CANN versions and load the CANN environment. Set ``device_type=npu`` in the launch script and, when building an index, in the build script. Use ``ASCEND_RT_VISIBLE_DEVICES`` to select the NPUs before launching; a single NPU is sufficient.
+
+      Start the retrieval service and wait for ``Server is ready at port 8000`` before sending requests:
 
       .. code-block:: bash
 
@@ -69,7 +77,19 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       .. dropdown:: Custom Qdrant index and FAISS GPU (ASearcher) option
 
-         **Custom Qdrant index:** download a binary from `Qdrant Releases <https://github.com/qdrant/qdrant/releases>`__, configure ``examples/agent/tools/search_local_server_qdrant/build_index.sh``, and run it (see the `Qdrant optimization guide <https://qdrant.tech/documentation/guides/optimize/>`__).
+         **Custom Qdrant index:** download a binary from `Qdrant Releases <https://github.com/qdrant/qdrant/releases>`__ and start Qdrant from its directory. In ``examples/agent/tools/search_local_server_qdrant/build_index.sh``, set ``WIKI2018_DIR`` to the directory containing ``wiki_corpus.jsonl`` and ``retriever_path`` to the E5 model directory.
+
+         Set ``qdrant_url`` and ``qdrant_collection_name`` to the same values in the build and launch scripts, then build the index:
+
+         .. code-block:: bash
+
+            bash examples/agent/tools/search_local_server_qdrant/build_index.sh
+
+         .. warning::
+
+            Building an index replaces the selected Qdrant collection. Choose a new collection name in both scripts to preserve an existing index.
+
+         Start the retrieval service after the build completes. See the `Qdrant optimization guide <https://qdrant.tech/documentation/guides/optimize/>`__ for HNSW tuning.
 
          **FAISS GPU (ASearcher):** create a ``retriever`` conda environment with PyTorch 2.4.0, ``faiss-gpu=1.8.0``, transformers, datasets, pyserini, uvicorn, and fastapi. Set paths in both scripts under ``examples/agent/tools/search_local_server_faiss/``, then download, index, and serve:
 
@@ -137,12 +157,12 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
               --load-path "${CKPT_PATH_MF}" --save-path "${CKPT_PATH_HF}" --model qwen_2.5_3b --use-gpu-num 0 --process-num 16
             # FSDP
             python -m rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf \
-              convertor.train_config_path=/path/to/config.yaml \
-              convertor.ckpt_path=/path/to/checkpoints/global_step_xxx/actor/model_state_dict/full_weights.pt \
-              convertor.save_path=/path/to/hf_model
+              convertor.train_config_path=./examples/agent/searchr1/config/train_qwen2.5_fsdp.yaml \
+              convertor.ckpt_path=./logs/checkpoints/global_step_xxx/actor/model_state_dict/full_weights.pt \
+              convertor.save_path=./hf_model
             # Standalone evaluation
             bash examples/agent/searchr1/run_eval.sh eval_qwen2.5 \
-              rollout.model.model_path=/path/to/hf_model 'data.val_data_paths=["./Search-R1-Data/eval.jsonl"]'
+              rollout.model.model_path=./hf_model 'data.val_data_paths=["./Search-R1-Data/eval.jsonl"]'
 
    .. tab-item:: 3. GLM-4.7-Flash
       :sync: searchr1-glm
@@ -207,7 +227,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000
 
-      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain). To run with the session server, add ``session_server.enable=true`` (see :doc:`Session Server </rst_source/guides/session_server>`).
+      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain). To run with the session server—including a single-node 8-GPU FSDP2 example—see :doc:`Session Server </rst_source/guides/session_server>`.
 
       .. dropdown:: Async metrics, resume, and limitations
 
@@ -215,7 +235,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
          **Resume:** checkpoints save the dataloader position to ``data/data.pt`` and skip prompts already issued before saving (192 on the default Qwen config: 128 in-flight/buffered + 64 prefetched).
 
-         **Limitations:** requires Megatron actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+         **Limitations:** requires a Megatron or FSDP actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
 
 Visualization and Results
 -------------------------
