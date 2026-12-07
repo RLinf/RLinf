@@ -878,7 +878,7 @@ jobs:
           unset PYTHONPATH
           export REPO_PATH=$(pwd)
           source .venv/bin/activate
-          python -m pytest -q tests/unit_tests/test_worker.py -k test_behavior_
+          python -m pytest -q tests/unit_tests/test_envs.py tests/unit_tests/test_models.py -k test_behavior_
           bash tests/e2e_tests/evaluations/run.sh behavior_openpi_eval
 
       - name: Clean up
