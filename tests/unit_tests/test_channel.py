@@ -14,6 +14,7 @@
 
 # ruff: noqa: D103
 import asyncio
+import itertools
 import logging
 import threading
 import time
@@ -66,7 +67,10 @@ from rlinf.scheduler.collective.async_work import (
     AsyncFuncWork,
     PeerCommunicationError,
 )
-from rlinf.scheduler.collective.collective_group import CollectiveGroup
+from rlinf.scheduler.collective.collective_group import (
+    CollectiveGroup,
+    CollectiveWorkQueue,
+)
 from rlinf.scheduler.worker import WorkerAddress, WorkerGroup
 
 # --- Constants ---
@@ -2873,3 +2877,147 @@ def _raise_peer_error():
 
 def _raise_zero_division():
     raise ZeroDivisionError("division by zero")
+
+
+class TestChannelWorkerAsyncPut:
+    """ChannelWorker.put awaits async recv so one slow peer cannot stall others."""
+
+    @pytest.fixture(autouse=True)
+    def _worker_context(self, monkeypatch):
+        monkeypatch.setattr(
+            Worker, "current_worker", SimpleNamespace(has_accelerator=False)
+        )
+
+    @staticmethod
+    def _peer_group(name: str, atomic_recv=None, atomic_send=None) -> CollectiveGroup:
+        group = CollectiveGroup.__new__(CollectiveGroup)
+        group._group_name = name
+        group._logger = logging.getLogger(f"test.{name}")
+        group._worker = Worker.current_worker
+        group._direction_failures = {"send": None, "recv": None}
+        group._send_comm_id_iter = itertools.count()
+        group._recv_comm_id_iter = itertools.count()
+        group._send_work_queues = [
+            CollectiveWorkQueue(CollectiveWorkQueue.SEND, group._logger)
+            for _ in range(CollectiveGroup.POOL_SIZE)
+        ]
+        group._recv_work_queues = [
+            CollectiveWorkQueue(CollectiveWorkQueue.RECV, group._logger)
+            for _ in range(CollectiveGroup.POOL_SIZE)
+        ]
+        if atomic_recv is not None:
+            group._atomic_recv = atomic_recv
+        if atomic_send is not None:
+            group._atomic_send = atomic_send
+        return group
+
+    def test_put_does_not_block_concurrent_peer_put_or_get(self):
+        """A pending put recv from one peer does not block puts or gets for others."""
+        producer_a = WorkerAddress("producer_a", ranks=0)
+        producer_b = WorkerAddress("producer_b", ranks=0)
+        consumer = WorkerAddress("consumer", ranks=0)
+
+        release_a = threading.Event()
+        unblocked_a: list[bool] = []
+        sent_to_consumer: list[tuple[Any, Any]] = []
+
+        def _recv_a(work, **kwargs):
+            unblocked_a.append(release_a.wait(timeout=0.5))
+            return "item_a", ("key_a", 1)
+
+        def _recv_b(work, **kwargs):
+            return "item_b", ("key_b", 1)
+
+        def _send_consumer(work, **kwargs):
+            sent_to_consumer.append((kwargs["object"], kwargs["piggyback_payload"]))
+
+        groups = {
+            producer_a.get_name(): self._peer_group("cg-a", atomic_recv=_recv_a),
+            producer_b.get_name(): self._peer_group("cg-b", atomic_recv=_recv_b),
+            consumer.get_name(): self._peer_group("cg-c", atomic_send=_send_consumer),
+        }
+
+        async def _run():
+            worker = _stub_worker()
+            worker._get_collective_group = lambda addr: groups[addr.get_name()]
+            await worker._enqueue("key_get", "queued_item", weight=1)
+
+            put_a = asyncio.create_task(worker.put(producer_a))
+            put_b = asyncio.create_task(worker.put(producer_b))
+            get_c = asyncio.create_task(worker.get(consumer, query_id=7, key="key_get"))
+            try:
+                await asyncio.gather(put_b, get_c)
+                assert not put_a.done(), (
+                    "Expected peer B put and consumer get to finish while peer A recv "
+                    "was still blocked, but peer A put already ran to completion"
+                )
+                assert [wi.item for wi in worker.peek_all("key_b")] == ["item_b"]
+                assert sent_to_consumer == [("queued_item", 7)]
+            finally:
+                release_a.set()
+            await put_a
+
+            assert unblocked_a == [True], (
+                "Expected peer A recv to unblock after release_a was set, not time out"
+            )
+            assert [wi.item for wi in worker.peek_all("key_a")] == ["item_a"]
+
+        asyncio.run(_run())
+
+    def test_same_producer_puts_preserve_fifo_order(self):
+        """Concurrent puts from the same producer enqueue in FIFO order."""
+        producer = WorkerAddress("producer_fifo", ranks=0)
+        release_first = threading.Event()
+        first_unblocked: list[bool] = []
+        payloads = iter([(f"item_{i}", ("fifo_key", 1)) for i in range(5)])
+
+        def _recv_fifo(work, **kwargs):
+            item, meta = next(payloads)
+            if item == "item_0":
+                first_unblocked.append(release_first.wait(timeout=0.5))
+            return item, meta
+
+        group = self._peer_group("cg-fifo", atomic_recv=_recv_fifo)
+
+        async def _run():
+            worker = _stub_worker()
+            worker._get_collective_group = lambda addr: group
+
+            tasks = [asyncio.create_task(worker.put(producer)) for _ in range(5)]
+            try:
+                await asyncio.sleep(0)
+            finally:
+                release_first.set()
+            await asyncio.gather(*tasks)
+
+            assert first_unblocked == [True], (
+                "Expected first put recv to yield the event loop until released"
+            )
+            assert [wi.item for wi in worker.peek_all("fifo_key")] == [
+                f"item_{i}" for i in range(5)
+            ]
+
+        asyncio.run(_run())
+
+    def test_put_propagates_recv_failure(self):
+        """ChannelWorker.put propagates async recv failures and poisons only that peer."""
+        producer = WorkerAddress("producer_fail", ranks=0)
+
+        def _failing_recv(work, **kwargs):
+            raise RuntimeError("peer recv failed")
+
+        group = self._peer_group("cg-fail", atomic_recv=_failing_recv)
+
+        async def _run():
+            worker = _stub_worker()
+            worker._get_collective_group = lambda addr: group
+
+            with pytest.raises(RuntimeError, match="peer recv failed"):
+                await worker.put(producer)
+            assert worker.empty()
+
+            with pytest.raises(PeerCommunicationError) as excinfo:
+                await worker.put(producer)
+            assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+        asyncio.run(_run())
