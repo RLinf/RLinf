@@ -35,6 +35,20 @@ from rlinf.utils.logging import get_logger
 from rlinf.utils.utils import clear_memory, get_rng_state, set_rng_state
 
 
+def save_model_state_dict(state_dict: dict, weights_path: Path | str) -> None:
+    """Save a full model state dict to disk, moving NPU tensors to CPU first."""
+    if Worker.torch_device_type == "npu":
+        state_dict = {
+            key: value.cpu()
+            if isinstance(value, torch.Tensor) and getattr(value, "is_npu", False)
+            else value
+            for key, value in state_dict.items()
+        }
+        torch.save(state_dict, weights_path, _use_new_zipfile_serialization=True)
+    else:
+        torch.save(state_dict, weights_path)
+
+
 class OptimizerProgress(TypedDict):
     """Update count and configured warmup length for the saved optimizer."""
 
@@ -338,17 +352,5 @@ class Checkpoint:
             if rank == 0:
                 weights_dir = self._path / "model_state_dict"
                 weights_dir.mkdir(parents=True, exist_ok=True)
-                weights_path = weights_dir / "full_weights.pt"
-                if Worker.torch_device_type == "npu":
-                    model_state = {
-                        key: value.cpu()
-                        if isinstance(value, torch.Tensor) and value.is_npu
-                        else value
-                        for key, value in model_state.items()
-                    }
-                    torch.save(
-                        model_state, weights_path, _use_new_zipfile_serialization=True
-                    )
-                else:
-                    torch.save(model_state, weights_path)
+                save_model_state_dict(model_state, weights_dir / "full_weights.pt")
             torch.distributed.barrier()
