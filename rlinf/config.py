@@ -28,7 +28,7 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType
+from rlinf.envs import SupportedEnvType, get_env_spec
 from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
@@ -1630,6 +1630,7 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
 
 
 def validate_embodied_cfg(cfg):
+    load_user_extension_module()
     only_eval = (
         cfg.runner.get("only_eval", False)
         or cfg.runner.get("task_type") == "embodied_eval"
@@ -2353,7 +2354,14 @@ def validate_embodied_cfg(cfg):
         }
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
             env_type = SupportedEnvType(env_cfg.env_type)
-            if env_type in terminal_offload_envs:
+            env_spec = get_env_spec(env_type)
+            if env_spec is not None:
+                if not env_spec.supports_offload:
+                    assert not env_cfg.get("enable_offload", False), (
+                        f"{env_path}.enable_offload must be false for {env_type.value}; "
+                        "this environment is registered with supports_offload=False."
+                    )
+            elif env_type in terminal_offload_envs:
                 assert not env_cfg.get("enable_offload", False), (
                     f"{env_path}.enable_offload must be false for {env_type.value}; "
                     "its Isaac simulator lifecycle does not support suspend/resume."
@@ -2393,6 +2401,9 @@ def validate_embodied_cfg(cfg):
                     f"Only r1pro_behavior is supported for omnigibson, got "
                     f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
                 )
+            env_spec = get_env_spec(env_type)
+            if env_spec is not None and env_spec.validate_cfg is not None:
+                env_spec.validate_cfg(cfg, env_path, env_cfg)
 
     if model_type == SupportedModel.SUPERMIMIC:
         from rlinf.algorithms.supermimic.validate import (

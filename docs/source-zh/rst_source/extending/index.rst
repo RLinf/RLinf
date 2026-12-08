@@ -22,8 +22,8 @@
    * - 适配新的 GPU / NPU 加速卡后端
      - ``AcceleratorManager`` 与 ``install.sh --platform``
      - :doc:`新增加速卡后端 <new_accelerator>`
-   * - 接入新的物理仿真 Env
-     - ``SupportedEnvType`` 与 ``get_env_cls()``
+   * - 接入新的物理模拟器
+     - ``register_env`` / ``get_env_cls``
      - :doc:`仿真 Env <new_env>`
    * - 接入新的传感器、机械臂或真机硬件
      - 单部件本地验证 → 组合整机 → 远程 Placement
@@ -67,7 +67,7 @@
 
 .. tip::
 
-   **无需 fork 主仓库：** 可以在自己的外部仓库里注册自定义模型、Advantage、Policy Loss、基于规则的 Reward 或工具调用解析器——只需暴露 ``register()`` 函数并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``\ （完整示例见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 中的 :ref:`out-of-tree-extensions` 与 :doc:`Advantage 与 Policy Loss <new_algorithm>`\ ）。
+   **无需 fork 主仓库：**\ 在外部仓库中定义 ``register()`` 函数，并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``，即可注册自定义模型、仿真 Env、Advantage、Policy Loss、基于规则的 Reward 或工具调用解析器。示例见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 的 :ref:`out-of-tree-extensions`，以及 :doc:`仿真 Env <new_env>` 和 :doc:`Advantage 与 Policy Loss <new_algorithm>`。
 
 按组件类别进入
 --------------

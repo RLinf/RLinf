@@ -1,7 +1,7 @@
 仿真 Env
 ========
 
-将向量化仿真器封装为 ``gym.Env``、注册环境类型、完成动作格式映射，并在本地 CPU 上验证接口契约。注册完成后，任意具身强化学习配置都可以通过 ``env.train.env_type`` 或 ``env.eval.env_type`` 直接选用该环境。
+将向量化模拟器封装为 ``gym.Env`` 并注册后，任意具身 RL 配置都可以用 ``env.train.env_type`` 或 ``env.eval.env_type`` 选用它。
 
 接入速览
 --------
@@ -13,13 +13,13 @@
    * - 项目
      - 说明
    * - 新增或修改的文件
-     - ``rlinf/envs/sim/<name>/``、``rlinf/envs/__init__.py``、``rlinf/envs/action_utils.py``、``examples/embodiment/config/env/<name>.yaml``
+     - ``rlinf/envs/sim/<name>/``\ （或外部包）与 ``examples/embodiment/config/env/<name>.yaml``
    * - 扩展点
-     - ``rlinf/envs/__init__.py`` 中的 ``SupportedEnvType`` 与 ``get_env_cls()``
+     - ``register_env`` 与 ``RLINF_EXT_MODULE``\ （外部仓库），或 ``rlinf/envs/__init__.py``\ （主仓库内）
    * - 必选接口
      - 继承 ``gym.Env``，提供 ``reset``、``step``、``num_envs``、``total_num_group_envs`` 与 ``device``
    * - 本地 CPU 验证
-     - 无需启动 Ray，直接在 CPU 上运行纯 PyTorch 示例环境的 ``reset`` 与 ``step`` 检查
+     - 不启动 Ray，直接验证示例环境的注册、``reset`` 与 ``step``
 
 1. 实现向量化环境
 -----------------
@@ -162,50 +162,94 @@
 3. 注册环境并适配动作格式
 -------------------------
 
-在 ``rlinf/envs/__init__.py`` 的 ``SupportedEnvType`` 枚举中新增成员，并在 ``get_env_cls()`` 中补充延迟导入分支。将导入放在 ``elif`` 分支内部，确保未选中该环境时不会加载可选仿真器依赖：
+注册 ``env_type`` 后，Hydra 即可在配置中识别它，RLinf 也只在选中时才导入可选模拟器依赖。如果模拟器直接使用 policy 输出的动作，无需编写动作转换函数，RLinf 会原样传入。按代码存放位置选择注册方式：
 
-.. code-block:: python
+.. tab-set::
 
-   class SupportedEnvType(Enum):
-       ...
-       POINT_REACH = "point_reach"
+   .. tab-item:: 外部仓库注册（Out-of-Tree）
+      :sync: ext-out-of-tree
 
+      在外部包中定义 ``register()`` 函数，让 RLinf 在校验配置和创建 env worker 前自动注册：
 
-   def get_env_cls(env_type: str, env_cfg=None):
-       env_type = SupportedEnvType(env_type)
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+      .. code-block:: python
 
-           return PointReachEnv
+         # my_pkg/rlinf_ext.py
+         import numpy as np
 
-接着检查 ``rlinf/envs/action_utils.py`` 中的 ``prepare_actions()``。如果仿真器可以直接消费策略输出的动作张量，默认的 ``else`` 分支会原样透传 ``raw_chunk_actions``；如果需要缩放、夹爪二值化或坐标映射，则按对应的 ``SupportedEnvType`` 新增处理分支：
-
-.. code-block:: python
-
-   def prepare_actions_for_point_reach(raw_chunk_actions, action_scale: float):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+         from rlinf.envs import register_env
 
 
-   def prepare_actions(
-       raw_chunk_actions,
-       env_type: str,
-       model_type: str,
-       num_action_chunks,
-       action_dim,
-       action_scale: float = 1.0,
-       policy: str = "widowx_bridge",
-       wm_env_type=None,
-       env_cfg=None,
-   ):
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           chunk_actions = prepare_actions_for_point_reach(
-               raw_chunk_actions=raw_chunk_actions,
-               action_scale=action_scale,
-           )
-       ...
-       return chunk_actions
+         def load_point_reach(env_cfg):
+             from my_pkg.point_reach_env import PointReachEnv
+
+             return PointReachEnv
+
+
+         def prepare_point_reach_actions(raw_chunk_actions, action_scale=1.0, **_kwargs):
+             return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+
+         def register():
+             register_env(
+                 "point_reach",
+                 load_point_reach,
+                 prepare_actions=prepare_point_reach_actions,
+             )
+
+      启动前导出模块路径：
+
+      .. code-block:: bash
+
+         export RLINF_EXT_MODULE=my_pkg.rlinf_ext
+
+      如果模拟器不支持挂起和恢复，传入 ``supports_offload=False``；需要自定义配置校验或覆盖内置环境时，传入 ``validate_cfg`` 或 ``force=True``\ （完整参数见 :doc:`../reference/api/env`\ ）。
+
+   .. tab-item:: 主仓库内注册（In-Tree）
+      :sync: ext-in-tree
+
+      在 ``rlinf/envs/__init__.py`` 中为 ``SupportedEnvType`` 添加新成员，并在 ``get_env_cls`` 中加入延迟导入分支：
+
+      .. code-block:: python
+
+         SupportedEnvType.POINT_REACH = SupportedEnvType.register(
+             "point_reach", force=True
+         )
+
+
+         def get_env_cls(env_type: str, env_cfg=None):
+             ...
+             elif env_type == SupportedEnvType.POINT_REACH:
+                 from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+                 return PointReachEnv
+
+      如果仿真器需要动作缩放、夹爪二值化或坐标映射，在 ``rlinf/envs/action_utils.py`` 的 ``prepare_actions()`` 中补充对应分支：
+
+      .. code-block:: python
+
+         def prepare_actions_for_point_reach(raw_chunk_actions, action_scale: float):
+             return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+
+         def prepare_actions(
+             raw_chunk_actions,
+             env_type: str,
+             model_type: str,
+             num_action_chunks,
+             action_dim,
+             action_scale: float = 1.0,
+             policy: str = "widowx_bridge",
+             wm_env_type=None,
+             env_cfg=None,
+         ):
+             ...
+             elif env_type == SupportedEnvType.POINT_REACH:
+                 chunk_actions = prepare_actions_for_point_reach(
+                     raw_chunk_actions=raw_chunk_actions,
+                     action_scale=action_scale,
+                 )
+             ...
+             return chunk_actions
 
 4. 添加 Hydra 配置预设
 ----------------------
@@ -229,14 +273,18 @@
 5. 在本地 CPU 上验证
 --------------------
 
-启动完整 Ray 训练前，直接在本地 CPU 上验证 ``reset``、``step``、张量形状、数据类型以及必选属性：
+启动 Ray 训练前，运行下面的脚本验证注册、``reset`` 与 ``step``：
 
 .. code-block:: python
 
    import torch
    from omegaconf import OmegaConf
 
+   from rlinf.envs import SupportedEnvType, get_env_cls, register_env
    from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+   register_env("point_reach", PointReachEnv, force=True)
+   assert SupportedEnvType("point_reach").value == "point_reach"
 
    cfg = OmegaConf.create(
        {
@@ -247,7 +295,8 @@
            "seed": 42,
        }
    )
-   env = PointReachEnv(cfg, num_envs=cfg.total_num_envs)
+   env_cls = get_env_cls(cfg.env_type, cfg)
+   env = env_cls(cfg, num_envs=cfg.total_num_envs)
 
    obs, info = env.reset(seed=42)
    assert obs["states"].shape == (8, 4) and info == {}

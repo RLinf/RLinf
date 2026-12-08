@@ -1,7 +1,7 @@
 Env 接口
 ========
 
-查阅分布式环境 worker、通过 ``env_type`` 解析环境类的工厂接口，以及真机环境封装类。接入新仿真器的步骤见 :doc:`../../extending/new_env`。
+提供分布式 env worker、按 ``env_type`` 注册与解析环境类的工厂接口，以及真机环境封装类。接入新模拟器的步骤见 :doc:`../../extending/new_env`。
 
 EnvWorker
 ---------
@@ -11,13 +11,21 @@ EnvWorker
    :members:
    :member-order: bysource
 
-环境工厂
---------
+环境注册与工厂
+--------------
 
 .. autoclass:: rlinf.envs.SupportedEnvType
    :members:
    :undoc-members:
    :member-order: bysource
+
+.. autoclass:: rlinf.envs.EnvSpec
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.register_env
+
+.. autofunction:: rlinf.envs.get_env_spec
 
 .. autofunction:: rlinf.envs.get_env_cls
 

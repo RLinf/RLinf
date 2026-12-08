@@ -17,7 +17,7 @@ import torch
 from scipy.spatial.transform import Rotation as R
 
 from rlinf.config import SupportedModel
-from rlinf.envs import SupportedEnvType
+from rlinf.envs import SupportedEnvType, get_env_spec
 
 
 def _is_openpi_family(model_type) -> bool:
@@ -382,6 +382,17 @@ def prepare_actions(
         raw_chunk_actions = raw_chunk_actions.numpy()
 
     env_type = SupportedEnvType(env_type)
+    env_spec = get_env_spec(env_type)
+    if env_spec is not None and env_spec.prepare_actions is not None:
+        return env_spec.prepare_actions(
+            raw_chunk_actions=raw_chunk_actions,
+            model_type=model_type,
+            num_action_chunks=num_action_chunks,
+            action_dim=action_dim,
+            action_scale=action_scale,
+            policy=policy,
+            env_cfg=env_cfg,
+        )
     if env_type == SupportedEnvType.LIBERO:
         chunk_actions = prepare_actions_for_libero(
             raw_chunk_actions=raw_chunk_actions,

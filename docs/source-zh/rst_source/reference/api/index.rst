@@ -22,7 +22,7 @@ Python API
    * - :doc:`Embodied Data <embodied_data>`
      - 具身环境与 rollout 数据结构。
    * - :doc:`Env <env>`
-     - 环境 worker、环境工厂（``get_env_cls``、``SupportedEnvType``）与 ``RealWorldEnv``。
+     - 环境 worker、环境注册与工厂（``register_env``、``get_env_cls``、``SupportedEnvType``）与 ``RealWorldEnv``。
    * - :doc:`Model <models>`
      - 模型注册表（``register_model``、``get_model``）与具身 ``BasePolicy`` 接口。
    * - :doc:`Placement <placement>`

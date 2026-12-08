@@ -1327,3 +1327,345 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+def test_supported_env_type_preserves_builtin_identity_aliases_and_pickle():
+    import dataclasses
+    import pickle
+
+    from rlinf.envs import SupportedEnvType
+
+    for member in list(SupportedEnvType.envs.values()):
+        assert SupportedEnvType(member.value) is member
+        assert SupportedEnvType(member) is member
+        assert pickle.loads(pickle.dumps(member)) is member
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        SupportedEnvType.LIBERO.value = "other"
+
+    with pytest.warns(DeprecationWarning, match="'realworld' is retired"):
+        resolved_real = SupportedEnvType("realworld")
+    assert resolved_real is SupportedEnvType.REAL
+    assert SupportedEnvType.REAL.value == "real"
+
+    with pytest.warns(DeprecationWarning, match="'wan_wm' is retired"):
+        resolved_wm = SupportedEnvType("wan_wm")
+    assert resolved_wm is SupportedEnvType.WORLD_MODEL
+    assert SupportedEnvType.WORLD_MODEL.value == "world_model"
+
+    with pytest.raises(ValueError, match="Unsupported env_type 'no_such_env'"):
+        SupportedEnvType("no_such_env")
+    with pytest.raises(ValueError, match="Unsupported env_type ''"):
+        SupportedEnvType("")
+
+
+def test_register_env_class_lazy_loader_and_override():
+    from rlinf.envs import (
+        _ENV_REGISTRY,
+        SupportedEnvType,
+        get_env_cls,
+        get_env_spec,
+        register_env,
+    )
+
+    class _DirectEnv:
+        pass
+
+    class _AltEnv:
+        pass
+
+    class _EvalVariantEnv:
+        pass
+
+    loader_calls: list[Any] = []
+
+    def _lazy_loader(env_cfg):
+        loader_calls.append(env_cfg)
+        if env_cfg is not None and env_cfg.get("eval_variant", False):
+            return _EvalVariantEnv
+        return _AltEnv
+
+    direct_name = "test_direct_registered_env"
+    lazy_name = "test_lazy_registered_env"
+    prev_libero_spec = _ENV_REGISTRY.get("libero")
+
+    try:
+        token = register_env(direct_name, _DirectEnv)
+        assert token is SupportedEnvType(direct_name)
+        assert token.value == direct_name
+        assert get_env_cls(direct_name) is _DirectEnv
+        assert get_env_spec(direct_name).env_type == direct_name
+
+        # Duplicate registration without force=True fails for custom and built-in envs.
+        with pytest.raises(ValueError, match="already registered"):
+            register_env(direct_name, _AltEnv)
+        with pytest.raises(ValueError, match="already registered"):
+            register_env("libero", _AltEnv)
+
+        # Invalid arguments fail before mutating the registry.
+        with pytest.raises(ValueError, match="non-empty string"):
+            register_env("   ", _DirectEnv)
+        with pytest.raises(TypeError, match="env_cls_or_loader"):
+            register_env("test_bad_loader", "not_callable")
+        with pytest.raises(TypeError, match="prepare_actions"):
+            register_env("test_bad_action_hook", _DirectEnv, prepare_actions=123)
+        with pytest.raises(TypeError, match="validate_cfg"):
+            register_env("test_bad_validator", _DirectEnv, validate_cfg=123)
+        with pytest.raises(TypeError, match="supports_offload"):
+            register_env("test_bad_offload", _DirectEnv, supports_offload="no")
+        for bad_name in (
+            "test_bad_loader",
+            "test_bad_action_hook",
+            "test_bad_validator",
+            "test_bad_offload",
+        ):
+            assert bad_name not in SupportedEnvType.envs
+            assert bad_name not in _ENV_REGISTRY
+
+        # Lazy loader is not called at registration time and receives env_cfg on lookup.
+        register_env(lazy_name, _lazy_loader)
+        assert loader_calls == []
+        assert (
+            get_env_cls(lazy_name, OmegaConf.create({"eval_variant": False})) is _AltEnv
+        )
+        assert (
+            get_env_cls(lazy_name, OmegaConf.create({"eval_variant": True}))
+            is _EvalVariantEnv
+        )
+        assert len(loader_calls) == 2
+
+        # force=True replaces the spec while preserving SupportedEnvType identity.
+        replaced = register_env(direct_name, _AltEnv, force=True)
+        assert replaced is token
+        assert get_env_cls(direct_name) is _AltEnv
+
+        # force=True can also override a built-in env without importing its simulator.
+        libero_token = register_env("libero", _DirectEnv, force=True)
+        assert libero_token is SupportedEnvType.LIBERO
+        assert get_env_cls("libero") is _DirectEnv
+    finally:
+        for name in (direct_name, lazy_name):
+            _ENV_REGISTRY.pop(name, None)
+            SupportedEnvType.envs.pop(name, None)
+        if prev_libero_spec is None:
+            _ENV_REGISTRY.pop("libero", None)
+        else:
+            _ENV_REGISTRY["libero"] = prev_libero_spec
+
+
+def test_register_env_prepare_actions_hook_and_passthrough():
+    from rlinf.envs import _ENV_REGISTRY, SupportedEnvType, register_env
+    from rlinf.envs.action_utils import prepare_actions
+
+    class _DummyEnv:
+        pass
+
+    captured: dict[str, Any] = {}
+
+    def _custom_prepare_actions(
+        *,
+        raw_chunk_actions,
+        model_type,
+        num_action_chunks,
+        action_dim,
+        action_scale,
+        policy,
+        env_cfg,
+    ):
+        captured.update(
+            {
+                "is_ndarray": isinstance(raw_chunk_actions, np.ndarray),
+                "model_type": model_type,
+                "num_action_chunks": num_action_chunks,
+                "action_dim": action_dim,
+                "action_scale": action_scale,
+                "policy": policy,
+                "env_cfg": env_cfg,
+            }
+        )
+        return raw_chunk_actions * action_scale + 1.0
+
+    passthrough_name = "test_passthrough_env"
+    hook_name = "test_custom_actions_env"
+    prev_simple_spec = _ENV_REGISTRY.get("simple")
+
+    try:
+        register_env(passthrough_name, _DummyEnv)
+        raw_tensor = torch.tensor([[1.0, -2.0]], dtype=torch.float32)
+        out_passthrough = prepare_actions(
+            raw_chunk_actions=raw_tensor,
+            env_type=passthrough_name,
+            model_type="openpi",
+            num_action_chunks=1,
+            action_dim=2,
+        )
+        assert isinstance(out_passthrough, np.ndarray)
+        np.testing.assert_allclose(out_passthrough, np.array([[1.0, -2.0]]))
+
+        register_env(hook_name, _DummyEnv, prepare_actions=_custom_prepare_actions)
+        env_cfg = OmegaConf.create({"env_type": hook_name, "gain": 2.0})
+        out_hook = prepare_actions(
+            raw_chunk_actions=raw_tensor,
+            env_type=hook_name,
+            model_type="openpi",
+            num_action_chunks=4,
+            action_dim=2,
+            action_scale=2.5,
+            policy="custom_policy",
+            env_cfg=env_cfg,
+        )
+        np.testing.assert_allclose(out_hook, np.array([[3.5, -4.0]]))
+        assert captured == {
+            "is_ndarray": True,
+            "model_type": "openpi",
+            "num_action_chunks": 4,
+            "action_dim": 2,
+            "action_scale": 2.5,
+            "policy": "custom_policy",
+            "env_cfg": env_cfg,
+        }
+
+        # Overriding a built-in env without prepare_actions preserves built-in formatting.
+        register_env("simple", _DummyEnv, force=True)
+        with pytest.raises(ValueError, match=r"SIMPLE expects actions shaped"):
+            prepare_actions(
+                raw_chunk_actions=np.zeros((2, 3), dtype=np.float32),
+                env_type="simple",
+                model_type="openpi",
+                num_action_chunks=1,
+                action_dim=3,
+            )
+    finally:
+        for name in (passthrough_name, hook_name):
+            _ENV_REGISTRY.pop(name, None)
+            SupportedEnvType.envs.pop(name, None)
+        if prev_simple_spec is None:
+            _ENV_REGISTRY.pop("simple", None)
+        else:
+            _ENV_REGISTRY["simple"] = prev_simple_spec
+
+
+def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    import rlinf.config as config_module
+    from rlinf.envs import _ENV_REGISTRY, SupportedEnvType, register_env
+
+    ext_name = "_test_rlinf_ext_custom_env"
+    env_name = "test_ext_custom_sim"
+    created: list[tuple[str, int, int, int]] = []
+    validated_paths: list[str] = []
+
+    class _ExtSimEnv:
+        def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
+            created.append((cfg.env_type, num_envs, seed_offset, total_num_processes))
+
+    def _validate_ext_env_cfg(_cfg, env_path, env_cfg):
+        validated_paths.append(env_path)
+        dt = float(env_cfg.get("dt", 0.0))
+        assert dt > 0.0, f"Expected positive {env_path}.dt, got {dt}."
+
+    ext_mod = types.ModuleType(ext_name)
+
+    def _register():
+        register_env(
+            env_name,
+            lambda _env_cfg: _ExtSimEnv,
+            validate_cfg=_validate_ext_env_cfg,
+            supports_offload=False,
+        )
+
+    ext_mod.register = _register
+    monkeypatch.setitem(sys.modules, ext_name, ext_mod)
+    monkeypatch.setenv("RLINF_EXT_MODULE", ext_name)
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        config_module,
+        "HybridComponentPlacement",
+        lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
+    )
+    monkeypatch.setattr(
+        config_module, "validate_rollout_cfg", lambda rollout, *_: rollout
+    )
+    monkeypatch.setattr(config_module, "validate_fsdp_cfg", lambda actor: actor)
+
+    def _make_cfg(*, enable_offload: bool = False, dt: float = 0.02):
+        return OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "embodied",
+                    "only_eval": False,
+                    "val_check_interval": -1,
+                },
+                "actor": {
+                    "training_backend": "fsdp",
+                    "global_batch_size": 1,
+                    "micro_batch_size": 1,
+                    "model": {
+                        "model_type": "openvla",
+                        "add_value_head": True,
+                        "action_dim": 7,
+                        "num_action_chunks": 1,
+                    },
+                },
+                "rollout": {
+                    "rollout_backend": "huggingface",
+                    "pipeline_stage_num": 1,
+                    "model": {"model_type": "openvla"},
+                    "sampling_params": {"max_new_tokens": 8},
+                },
+                "env": {
+                    "train": _env(
+                        env_name,
+                        2,
+                        max_episode_steps=8,
+                        max_steps_per_rollout_epoch=8,
+                        enable_offload=enable_offload,
+                        dt=dt,
+                    ),
+                },
+                "algorithm": {
+                    "loss_type": "actor_critic",
+                    "adv_type": "gae",
+                    "reward_type": "chunk_level",
+                    "logprob_type": "chunk_level",
+                    "loss_agg_func": "token-mean",
+                    "n_chunk_steps": 1,
+                    "n_eval_chunk_steps": 1,
+                    "n_minibatches": 1,
+                    "num_group_envs": 1,
+                    "group_size": 1,
+                },
+            }
+        )
+
+    try:
+        # validate_embodied_cfg loads RLINF_EXT_MODULE and invokes env hooks.
+        validate_embodied_cfg(_make_cfg(enable_offload=False, dt=0.02))
+        assert validated_paths == ["env.train"]
+
+        with pytest.raises(
+            AssertionError, match=f"enable_offload must be false for {env_name}"
+        ):
+            validate_embodied_cfg(_make_cfg(enable_offload=True, dt=0.02))
+
+        with pytest.raises(AssertionError, match=r"Expected positive env\.train\.dt"):
+            validate_embodied_cfg(_make_cfg(enable_offload=False, dt=-0.1))
+
+        # EnvWorker resolves the registered env through real get_env_cls.
+        mode_cfg = OmegaConf.create(_env(env_name, 4, dt=0.02))
+        worker = object.__new__(EnvWorker)
+        worker.cfg = OmegaConf.create({"env": {}})
+        worker.stage_num = 2
+        worker._worker_info = None
+        worker.train_assignment = EnvLayout(mode_cfg, 2, "env.train").assign(1)
+        envs = worker._setup_env_and_wrappers(
+            worker.train_assignment, num_envs_per_stage=1, insert_delay=False
+        )
+        assert all(isinstance(env, _ExtSimEnv) for env in envs)
+        assert created == [(env_name, 1, 2, 4), (env_name, 1, 3, 4)]
+    finally:
+        _ENV_REGISTRY.pop(env_name, None)
+        SupportedEnvType.envs.pop(env_name, None)
