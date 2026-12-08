@@ -25,7 +25,7 @@ import gymnasium as gym
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from rlinf.robotics.parts.transports.pico import PicoExpert
+from rlinf.robotics.parts.transports.pico import R_PICO_TO_WORLD_ROT, PicoExpert
 
 
 @dataclass(frozen=True)
@@ -41,9 +41,7 @@ class TianjiPicoConfig:
     gripper_closed_m: float = 0.0
     gripper_open_m: float = 0.10
     gripper_rate: float = 2.0
-    gripper_toggle_buttons: tuple[str | None, str | None] | None = None
-    trigger_deadzone: float = 0.08
-    thumbstick_deadzone: float = 0.20
+    gripper_toggle_buttons: tuple[str | None, str | None] = ("Y", "B")
 
     def __post_init__(self) -> None:
         limits = (
@@ -62,17 +60,14 @@ class TianjiPicoConfig:
         if not 0 <= self.gripper_closed_m < self.gripper_open_m <= 0.150:
             raise ValueError("Tianji PICO expects 0 <= closed < open <= 0.150 m.")
         buttons = self.gripper_toggle_buttons
-        if buttons is not None and (
-            len(buttons) != 2
+        if (
+            buttons is None
+            or len(buttons) != 2
             or any(b not in (None, "A", "B", "X", "Y") for b in buttons)
             or (buttons[0] is not None and buttons[0] == buttons[1])
         ):
             raise ValueError(
                 "Expected distinct left and right PICO face buttons or null."
-            )
-        if not (0 <= self.trigger_deadzone < 1 and 0 <= self.thumbstick_deadzone < 1):
-            raise ValueError(
-                "Tianji PICO trigger and stick deadzones must lie in [0, 1)."
             )
 
 
@@ -87,7 +82,6 @@ class _Anchor:
 @dataclass
 class _Hand:
     arm_armed: bool = False
-    jaw_armed: bool = False
     tracking: bool = False
     anchor: _Anchor | None = None
     jaw_goal: float | None = None
@@ -121,15 +115,14 @@ def _head_yaw(head_pose: Any) -> Rotation:
 
 def _controller(
     packet: Mapping[str, Any], side: str
-) -> tuple[np.ndarray, Rotation, float, float, float]:
+) -> tuple[np.ndarray, Rotation, float]:
     ctrl = packet[f"{side}_controller"]
     pose = _vector(ctrl["position"], 3)
     rotation = _rotation(_vector(ctrl["orientation"], 4))
-    grip, trigger = _vector([ctrl["grip"], ctrl["trigger"]], 2)
-    axis = _vector(ctrl["axis"], 2)
-    if not (0 <= grip <= 1 and 0 <= trigger <= 1 and np.all(np.abs(axis) <= 1)):
-        raise ValueError("Invalid trigger, Grip or stick reading")
-    return pose, rotation, grip, trigger, axis[1]
+    grip = float(ctrl["grip"])
+    if not 0 <= grip <= 1:
+        raise ValueError("Invalid Grip reading")
+    return pose, rotation, grip
 
 
 def _bounded(delta: np.ndarray, limit: float) -> np.ndarray:
@@ -142,9 +135,6 @@ class TianjiPicoMapper:
 
     def __init__(self, config: TianjiPicoConfig) -> None:
         self.config = config
-        # The standalone Marvin teleop world differs from RLinf's CCS-680 world
-        # by a half-turn about Z. OpenXR right/up/back therefore map to -Y/+Z/-X.
-        self.axes = Rotation.from_matrix([[0, 0, -1], [-1, 0, 0], [0, 1, 0]])
         self.reset()
 
     def reset(self) -> None:
@@ -177,8 +167,9 @@ class TianjiPicoMapper:
         if not hand.arm_armed:
             return False
         if self._basis is None:
-            # Both arms keep the heading of the first Grip until both release.
-            self._basis = self.axes * yaw.inv()
+            # OpenXR right/up/back map to CCS-680 -Y/+Z/-X. Both arms keep the
+            # heading of the first Grip until both release.
+            self._basis = R_PICO_TO_WORLD_ROT * yaw.inv()
         current_rotation = Rotation.from_euler("xyz", target[3:6])
         if hand.anchor is None:
             hand.anchor = _Anchor(
@@ -206,37 +197,21 @@ class TianjiPicoMapper:
     def _move_jaw(
         self,
         hand: _Hand,
-        trigger: float,
-        stick: float,
         dt: float,
         target: np.ndarray,
-        press_count: int | None,
+        press_count: int,
     ) -> bool:
         cfg = self.config
-        if press_count is None:
-            close = trigger > cfg.trigger_deadzone or stick < -cfg.thumbstick_deadzone
-            opened = stick > cfg.thumbstick_deadzone
-            if not (close or opened):
-                hand.jaw_armed = True
-            if not hand.jaw_armed:
-                return False
-            if close:
-                hand.jaw_goal = cfg.gripper_closed_m
-            elif opened:
-                hand.jaw_goal = cfg.gripper_open_m
-        else:
-            previous = hand.last_toggle_count
-            hand.last_toggle_count = press_count
-            if previous is not None and press_count > previous:
-                # Reverse the latched goal even when the jaw is still moving.
-                goal = target[6] if hand.jaw_goal is None else hand.jaw_goal
-                midpoint = (cfg.gripper_open_m + cfg.gripper_closed_m) / 2
-                open_goal = goal >= midpoint
-                if (press_count - previous) % 2:
-                    open_goal = not open_goal
-                hand.jaw_goal = (
-                    cfg.gripper_open_m if open_goal else cfg.gripper_closed_m
-                )
+        previous = hand.last_toggle_count
+        hand.last_toggle_count = press_count
+        if previous is not None and press_count > previous:
+            # Reverse the latched goal even when the jaw is still moving.
+            goal = target[6] if hand.jaw_goal is None else hand.jaw_goal
+            midpoint = (cfg.gripper_open_m + cfg.gripper_closed_m) / 2
+            open_goal = goal >= midpoint
+            if (press_count - previous) % 2:
+                open_goal = not open_goal
+            hand.jaw_goal = cfg.gripper_open_m if open_goal else cfg.gripper_closed_m
         if hand.jaw_goal is None:
             return False
         step = dt * cfg.gripper_rate * (cfg.gripper_open_m - cfg.gripper_closed_m)
@@ -285,20 +260,17 @@ class TianjiPicoMapper:
         active = False
         for index, side in enumerate(("left", "right")):
             try:
-                pose, rotation, grip, trigger, stick = _controller(packet, side)
+                pose, rotation, grip = _controller(packet, side)
             except (KeyError, TypeError, ValueError, OverflowError):
                 self._hands[index] = _Hand()
                 continue
             hand = self._hands[index]
             driving = self._move_arm(hand, pose, rotation, yaw, grip, target[index])
-            buttons = self.config.gripper_toggle_buttons
-            count = (
-                None
-                if buttons is None
-                else packet["button_press_counts"].get(buttons[index], 0)
-            )
-            gripping = self._move_jaw(hand, trigger, stick, dt, target[index], count)
-            active |= driving or gripping
+            button = self.config.gripper_toggle_buttons[index]
+            if button is not None:
+                count = packet["button_press_counts"].get(button, 0)
+                active |= self._move_jaw(hand, dt, target[index], count)
+            active |= driving
         if all(hand.anchor is None for hand in self._hands):
             self._basis = None
         return target.astype(np.float32).ravel(), bool(active)
@@ -332,10 +304,6 @@ class TianjiPicoWrapper(gym.Wrapper):
             return None
         return packet["stream_epoch"]
 
-    def pico_ready(self) -> bool:
-        """Check for a fresh tracked headset and both hands before starting collection."""
-        return self._tracked_epoch() is not None
-
     def poll_episode_buttons(self) -> tuple[int | None, list[str]]:
         """Read edges from one tracked stream, dropping taps that span a reconnect."""
         before = self.pico_reader.get_packet()
@@ -344,11 +312,6 @@ class TianjiPicoWrapper(gym.Wrapper):
         if before is None or epoch is None or before["stream_epoch"] != epoch:
             return None, []
         return epoch, events
-
-    def pop_button_presses(self) -> list[str]:
-        """Drain rising edges from the same live stream used for motion."""
-        events = self.pico_reader.pop_button_presses()
-        return events if self.pico_reader.get_packet() is not None else []
 
     def reset(self, **kwargs: Any) -> tuple[dict, dict]:
         """Drop both clutch anchors and any latched jaw movement between episodes."""

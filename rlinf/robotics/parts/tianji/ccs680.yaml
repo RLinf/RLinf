@@ -5,7 +5,6 @@ arm_control_mode: joint_impedance
 control_hz: 50.0
 ready_timeout: 10.0
 das_stale_timeout: 0.5
-das_command_hz: 50.0
 use_kinematics_batch: true
 nsp_mode: enabled
 nsp_search:
@@ -138,17 +137,13 @@ fingers:
     closed_distance_m: 0.01
     open_distance_m: 0.151
     startup_distance_m: 0.05
-    invert: false
     camera_fps: 30
     camera_resolution: 320x240
-    tactile_hz: 30.0
   right:
     serial_port: /dev/serial/by-path/pci-0000:00:14.0-usb-0:7.3.3:1.0-port0
     camera_device: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:7.3.4:1.0-video-index0
     closed_distance_m: 0.01
     open_distance_m: 0.151
     startup_distance_m: 0.05
-    invert: false
     camera_fps: 30
     camera_resolution: 320x240
-    tactile_hz: 30.0

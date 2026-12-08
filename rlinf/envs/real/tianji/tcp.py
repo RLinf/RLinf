@@ -177,10 +177,12 @@ class TianjiTCPEnv(gym.Env):
         """Attach a single bimanual receiver to the real or dummy station."""
         if list(devices) != ["pico"]:
             raise ValueError("Tianji uses one dual-hand stream. Set teleop: pico.")
-        from .pico import TianjiPicoWrapper
+        from .pico import TianjiPicoConfig, TianjiPicoWrapper
 
         options = dict(cfg.get("pico", {}))
-        buttons = options.get("gripper_toggle_buttons")
+        buttons = options.get(
+            "gripper_toggle_buttons", TianjiPicoConfig.gripper_toggle_buttons
+        )
         episode = cfg.get("tianji_episode", {})
         if buttons is not None and episode.get("enabled"):
             # A custom recording shortcut owns its button exclusively.

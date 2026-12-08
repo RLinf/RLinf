@@ -110,11 +110,7 @@ class MarvinArmConfig:
         (0.0,) * 10,
     )
 
-    arm_control_mode: str = "joint_impedance"
-
     def __post_init__(self) -> None:
-        if self.arm_control_mode not in ("position", "joint_impedance"):
-            raise ValueError("arm_control_mode must be position or joint_impedance")
         if not str(self.robot_ip).strip():
             raise ValueError("robot_ip must not be empty")
         object.__setattr__(self, "sdk_root", Path(self.sdk_root).expanduser())
@@ -196,18 +192,11 @@ class MarvinModeError(RuntimeError):
 class MarvinArmSdk:
     """Own one vendor connection and commit dual-arm commands atomically."""
 
-    def __init__(
-        self, config: MarvinArmConfig, robot: Any = None, dcss: Any = None
-    ) -> None:
+    def __init__(self, config: MarvinArmConfig) -> None:
         if not isinstance(config, MarvinArmConfig):
             raise TypeError("config must be MarvinArmConfig")
-        if (robot is None) != (dcss is None):
-            raise ValueError("robot and dcss must be injected together")
-        if robot is None:
-            robot, dcss = _load_vendor_sdk(config.sdk_root)
         self.config = config
-        self._robot = robot
-        self._dcss = dcss
+        self._robot, self._dcss = _load_vendor_sdk(config.sdk_root)
         self._connected = False
         self._closed = False
 
@@ -405,16 +394,12 @@ class MarvinArmSdk:
         timeout: float,
         *,
         require_configuration: bool = False,
-        require_impedance: bool = False,
-        require_position: bool = False,
     ) -> ArmFeedback:
         """Confirm a new frame from both arms and requested startup settings.
 
         Command acknowledgements alone do not prove K/D or impedance type has
         propagated. Read the vendor input echo alongside the measured state.
         """
-        if require_position and require_impedance:
-            raise ValueError("cannot require position and impedance simultaneously")
         self._require_connected()
         deadline = time.monotonic() + float(timeout)
         baseline = None
@@ -432,11 +417,10 @@ class MarvinArmSdk:
             )
             if baseline is None:
                 baseline = feedback.frame_serial
-            matches = True
-            if (
-                require_configuration
-                and self.config.arm_control_mode == "joint_impedance"
-            ):
+            matches = feedback.arm_state == (3, 3) and self._arm_values(
+                raw, "inputs", "imp_type"
+            ) == (1, 1)
+            if require_configuration:
                 for field, expected in (
                     ("joint_k", (self.config.left_k, self.config.right_k)),
                     ("joint_d", (self.config.left_d, self.config.right_d)),
@@ -445,12 +429,6 @@ class MarvinArmSdk:
                     matches &= bool(
                         np.allclose(actual, np.concatenate(expected), rtol=0, atol=1e-4)
                     )
-            if require_impedance:
-                matches &= feedback.arm_state == (3, 3) and tuple(
-                    self._arm_values(raw, "inputs", "imp_type")
-                ) == (1, 1)
-            if require_position:
-                matches &= feedback.arm_state == (1, 1)
             diagnostic = {
                 "frames": feedback.frame_serial,
                 "state": feedback.arm_state,
@@ -466,10 +444,8 @@ class MarvinArmSdk:
             }
             if fresh and matches:
                 logger.info(
-                    "Marvin startup feedback (configuration=%s, impedance=%s, position=%s): %s",
+                    "Marvin joint impedance feedback (configuration=%s): %s",
                     require_configuration,
-                    require_impedance,
-                    require_position,
                     diagnostic,
                 )
                 return feedback
@@ -552,18 +528,12 @@ class MarvinArmSdk:
         while True:
             raw = self._robot.subscribe(self._dcss)
             feedback = self._decode_state(raw)
-            # Position startup seeds the target register before enabling servos.
-            allowed = (0, 1) if self.config.arm_control_mode == "position" else (3,)
-            if any(feedback.error_code) or any(
-                s not in allowed for s in feedback.arm_state
-            ):
+            if any(feedback.error_code) or feedback.arm_state != (3, 3):
                 raise RuntimeError(
                     f"Marvin joint command feedback error: state={feedback.arm_state}, "
                     f"errors={feedback.error_code}"
                 )
-            if self.config.arm_control_mode == "joint_impedance" and self._arm_values(
-                raw, "inputs", "imp_type"
-            ) != (1, 1):
+            if self._arm_values(raw, "inputs", "imp_type") != (1, 1):
                 raise RuntimeError(
                     "Marvin left joint impedance mode during joint command"
                 )
@@ -633,17 +603,14 @@ class MarvinArmSdk:
             ("A", config.left_k, config.left_d),
             ("B", config.right_k, config.right_d),
         ):
-            if config.arm_control_mode == "joint_impedance":
-                setters.append(
-                    (
-                        f"arm {arm_name} joint impedance",
-                        lambda arm=arm_name, k=stiffness, d=damping: (
-                            self._robot.set_joint_kd_params(
-                                arm=arm, K=list(k), D=list(d)
-                            )
-                        ),
-                    )
+            setters.append(
+                (
+                    f"arm {arm_name} joint impedance",
+                    lambda arm=arm_name, k=stiffness, d=damping: (
+                        self._robot.set_joint_kd_params(arm=arm, K=list(k), D=list(d))
+                    ),
                 )
+            )
             setters.append(
                 (
                     f"arm {arm_name} velocity limits",

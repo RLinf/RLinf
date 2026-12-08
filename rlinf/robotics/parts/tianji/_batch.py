@@ -104,10 +104,6 @@ class SdkKinematicsBatch:
         ]
         self._fk_joints.restype = ctypes.c_int
 
-    @property
-    def fk_enabled(self) -> bool:
-        return self._fk is not None
-
     def fk_world_list(
         self, sdk_arm: Any, joints_rad: ArrayLike, world_from_base: np.ndarray
     ) -> np.ndarray:

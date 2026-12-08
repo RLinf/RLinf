@@ -103,14 +103,6 @@ def check(root: Path) -> None:
     ctrl = load_module("_check_tianji_ctrl", bindings / "fx_robot.py")
     kine = load_module("_check_tianji_kine", bindings / "fx_kine.py")
     das = load_module("_check_tianji_das", root / "das_sdk/scripts/__init__.py")
-    params = inspect.signature(das.FingerSystem).parameters
-    for name in (
-        "install_signal_handlers",
-        "initial_distance_m",
-        "capture_frames_callback",
-    ):
-        if name not in params:
-            raise RuntimeError(f"DAS FingerSystem lacks {name}")
     if "initial_distance_m" not in inspect.signature(das.DataBus).parameters:
         raise RuntimeError("DAS DataBus lacks explicit startup distance")
     # Only local SDK version/type introspection. No connection, serial or camera.

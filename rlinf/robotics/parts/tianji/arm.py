@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from collections.abc import Callable
@@ -35,7 +34,6 @@ from ._nsp import NspSearchConfig, select_nsp_candidate
 from ._types import ArmFeedback, pose6_to_transform, transform_to_pose6
 from .front_home import FrontHome
 
-_LOG = logging.getLogger(__name__)
 _SIDES = ("left", "right")
 _SESSION = threading.Lock()
 _FRONT_START_TOLERANCE_RAD = np.deg2rad(0.5)
@@ -53,7 +51,6 @@ class NativeArm:
         self._config = MarvinArmConfig(
             sdk_root=root,
             robot_ip=profile["robot_ip"],
-            arm_control_mode=profile.get("arm_control_mode", "joint_impedance"),
             enable_hardware=profile.get("enable_hardware", False),
             confirmed_estop=profile.get("confirmed_estop", False),
             confirmed_joint_mapping=profile.get("confirmed_joint_mapping", False),
@@ -67,7 +64,7 @@ class NativeArm:
             joint_velocity_ratio=profile["joint_velocity_ratio"],
             joint_acceleration_ratio=profile["joint_acceleration_ratio"],
         )
-        if self._config.arm_control_mode != "joint_impedance":
+        if profile.get("arm_control_mode", "joint_impedance") != "joint_impedance":
             raise ValueError("Tianji native control requires joint_impedance mode")
         self._timeout = float(profile.get("ready_timeout", 10.0))
         self._stale = float(profile.get("arm_stale_timeout", 0.5))
@@ -84,7 +81,7 @@ class NativeArm:
             )
         self._dt = 1.0 / hz
         self._mode = profile.get("nsp_mode", "off")
-        if self._mode not in ("off", "shadow", "enabled"):
+        if self._mode not in ("off", "enabled"):
             raise ValueError(f"Unsupported Tianji NSP mode: {self._mode!r}")
         self._search = NspSearchConfig(**profile.get("nsp_search", {}))
         self.kinematics = MarvinKinematics(
@@ -266,7 +263,7 @@ class NativeArm:
             return False
 
         check(feedback, physical, (3, 3))
-        sdk.wait_for_startup_feedback(min(self._timeout, 1.0), require_impedance=True)
+        sdk.wait_for_startup_feedback(min(self._timeout, 1.0))
         if not confirm_release():
             raise RuntimeError("Tianji hold release cancelled; collection stopped")
 
@@ -289,7 +286,7 @@ class NativeArm:
                     )
                 break
             time.sleep(0.02)
-        sdk.wait_for_startup_feedback(min(self._timeout, 1.0), require_impedance=True)
+        sdk.wait_for_startup_feedback(min(self._timeout, 1.0))
         feedback, physical = self._sample()
         check(feedback, physical, (3, 3))
         if np.max(np.abs(feedback.q_rad - reference)) > np.deg2rad(0.25):
@@ -351,9 +348,7 @@ class NativeArm:
             self._owns_mode = True
             sdk.enter_joint_impedance()
             sdk.hold(q)
-            sdk.wait_for_startup_feedback(
-                self._timeout, require_configuration=True, require_impedance=True
-            )
+            sdk.wait_for_startup_feedback(self._timeout, require_configuration=True)
             self._q_previous = q
             self._tracking = (True, True)
             self.idle()
@@ -535,48 +530,30 @@ class NativeArm:
             ordinary = self.kinematics.ik_world(i, transform, reference)
             candidate = ordinary.q_rad
             reason = ordinary.failure_reason
-            if self._mode != "off":
-                try:
-                    choice = select_nsp_candidate(
-                        self.kinematics,
-                        i,
-                        transform,
-                        reference,
-                        self._step[joints],
-                        self._dt,
-                        self.kinematics.elbow_world,
-                        self._search,
-                        previous_nsp_step_deg=float(self._offset[i]),
-                        previous_limit_multiplier=float(self._multiplier[i]),
-                        previous_nsp_acceleration_deg_s2=float(self._acceleration[i]),
-                        ordinary_result=ordinary,
+            if self._mode == "enabled":
+                choice = select_nsp_candidate(
+                    self.kinematics,
+                    i,
+                    transform,
+                    reference,
+                    self._step[joints],
+                    self._dt,
+                    self.kinematics.elbow_world,
+                    self._search,
+                    previous_nsp_step_deg=float(self._offset[i]),
+                    previous_limit_multiplier=float(self._multiplier[i]),
+                    previous_nsp_acceleration_deg_s2=float(self._acceleration[i]),
+                    ordinary_result=ordinary,
+                )
+                if choice.selected_index is None:
+                    failures[_SIDES[i]] = "NSP no feasible candidate: " + "; ".join(
+                        sorted({c.rejection for c in choice.candidates if c.rejection})
                     )
-                except Exception:
-                    if self._mode == "enabled":
-                        raise
-                    _LOG.warning(
-                        "Tianji shadow NSP failed for %s", _SIDES[i], exc_info=True
-                    )
-                else:
-                    if self._mode == "enabled":
-                        if choice.selected_index is None:
-                            failures[_SIDES[i]] = (
-                                "NSP no feasible candidate: "
-                                + "; ".join(
-                                    sorted(
-                                        {
-                                            c.rejection
-                                            for c in choice.candidates
-                                            if c.rejection
-                                        }
-                                    )
-                                )
-                            )
-                            continue
-                        candidate = choice.q_rad
-                        offsets[i] = choice.applied_offset_deg
-                        accelerations[i] = choice.applied_acceleration_deg_s2
-                        multipliers[i] = choice.limit_multiplier
+                    continue
+                candidate = choice.q_rad
+                offsets[i] = choice.applied_offset_deg
+                accelerations[i] = choice.applied_acceleration_deg_s2
+                multipliers[i] = choice.limit_multiplier
             if candidate is None:
                 failures[_SIDES[i]] = reason or "IK failed"
                 continue

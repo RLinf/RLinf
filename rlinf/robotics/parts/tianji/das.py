@@ -281,7 +281,6 @@ class NativeFingers:
                     f"{side}_wrist_view": image.copy()
                     for side, image in zip(SIDES, self._images)
                 },
-                "encoder_times": self._encoder_times.copy(),
                 "image_times": self._image_times.copy(),
             }
 

@@ -123,13 +123,11 @@ class MarvinKinematics:
     """Run both arms' vendor FK/IK behind one explicit SI-unit contract."""
 
     @_serialized_sdk
-    def __init__(
-        self, config: MarvinKinematicsConfig, sdk_module: ModuleType | None = None
-    ) -> None:
+    def __init__(self, config: MarvinKinematicsConfig) -> None:
         if not isinstance(config, MarvinKinematicsConfig):
             raise TypeError("config must be MarvinKinematicsConfig")
         self.config = config
-        self._sdk_module = sdk_module or _load_vendor_module(config)
+        self._sdk_module = _load_vendor_module(config)
         from ._batch import SdkKinematicsBatch
 
         self._sdk_batch = None

@@ -186,25 +186,10 @@ class NspSearchConfig:
 @dataclass
 class NspCandidate:
     offset_deg: float
-    target_limit_multiplier: float = 1.0
     limit_multiplier: float = 1.0
-    nsp_speed_limit_deg_s: float | None = None
-    nsp_acceleration_limit_deg_s2: float | None = None
     applied_acceleration_deg_s2: float | None = None
-    q_rad: np.ndarray | None = None
-    command_q_rad: np.ndarray | None = None
     applied_offset_deg: float | None = None
-    goal_angle_penalty_m: float | None = None
-    elbow_world_m: np.ndarray | None = None
-    distance_m: float | None = None
-    distance_score_m: float | None = None
-    speed_rms_rad_s: float | None = None
-    acceleration_rms_rad_s2: float | None = None
-    speed_penalty_m: float | None = None
-    acceleration_penalty_m: float | None = None
     score: float | None = None
-    position_error_m: float | None = None
-    rotation_error_rad: float | None = None
     rejection: str | None = None
 
 
@@ -238,9 +223,9 @@ def _transition(
     if tiers is None:
         scale = 1.0
     else:
-        candidate.target_limit_multiplier = tiers[(index + 1) // 2]
+        target_scale = tiers[(index + 1) // 2]
         scale = previous_scale + dt / (config.limit_transition_s + dt) * (
-            candidate.target_limit_multiplier - previous_scale
+            target_scale - previous_scale
         )
     if tiers is None:
         speed_step = config.max_nsp_speed_deg_s * dt
@@ -313,8 +298,6 @@ def _transition(
             abs(acceleration) / config.max_nsp_acceleration_deg_s2,
         )
     candidate.limit_multiplier = float(scale)
-    candidate.nsp_speed_limit_deg_s = config.max_nsp_speed_deg_s * scale
-    candidate.nsp_acceleration_limit_deg_s2 = config.max_nsp_acceleration_deg_s2 * scale
     candidate.applied_offset_deg = applied
     candidate.applied_acceleration_deg_s2 = (applied - previous_step) / dt**2
 
@@ -494,7 +477,6 @@ def select_nsp_candidate(
         if not result.success:
             candidate.rejection = f"IK failed: {result.failure_reason}"
             continue
-        candidate.q_rad = result.q_rad.copy()
         goal_pos_error, goal_rot_error = goal_errors[index]
         if (
             goal_pos_error > config.tcp_position_tolerance_m
@@ -506,14 +488,11 @@ def select_nsp_candidate(
         if not command.success:
             candidate.rejection = f"transition IK failed: {command.failure_reason}"
             continue
-        candidate.command_q_rad = command.q_rad.copy()
-        step = candidate.command_q_rad - previous
+        step = command.q_rad - previous
         velocity = step / dt_s
         joint_acceleration = (step - previous_step) / dt_s**2
-        candidate.speed_rms_rad_s = float(np.sqrt(np.mean(velocity**2)))
-        candidate.acceleration_rms_rad_s2 = float(
-            np.sqrt(np.mean(joint_acceleration**2))
-        )
+        speed_rms_rad_s = float(np.sqrt(np.mean(velocity**2)))
+        acceleration_rms_rad_s2 = float(np.sqrt(np.mean(joint_acceleration**2)))
         speed = config.max_joint_speed_rad_s
         if speed is not None and np.max(np.abs(step)) > speed * dt_s + 1e-12:
             candidate.rejection = "joint speed limit"
@@ -525,38 +504,31 @@ def select_nsp_candidate(
         ):
             candidate.rejection = "joint acceleration limit"
             continue
-        candidate.position_error_m, candidate.rotation_error_rad = command_errors[index]
+        position_error_m, rotation_error_rad = command_errors[index]
         if (
-            candidate.position_error_m > config.tcp_position_tolerance_m
-            or candidate.rotation_error_rad > config.tcp_rotation_tolerance_rad
+            position_error_m > config.tcp_position_tolerance_m
+            or rotation_error_rad > config.tcp_rotation_tolerance_rad
         ):
             candidate.rejection = "TCP error tolerance"
             continue
         elbow = np.asarray(
             goal_points[index][3]
             if index in goal_points
-            else elbow_fk(arm, candidate.q_rad),
+            else elbow_fk(arm, result.q_rad),
             dtype=float,
         )
         if elbow.shape != (3,) or not np.all(np.isfinite(elbow)):
             raise ValueError("elbow_fk must return three finite world coordinates")
-        candidate.elbow_world_m = elbow.copy()
-        candidate.distance_m = float(
-            np.linalg.norm(elbow[:2] - np.asarray(config.axis_xy_m))
-        )
-        candidate.distance_score_m = config.distance_score(candidate.distance_m)
-        candidate.goal_angle_penalty_m = (
-            config.goal_angle_weight * candidate.offset_deg**2
-        )
-        candidate.speed_penalty_m = config.speed_weight * candidate.speed_rms_rad_s**2
-        candidate.acceleration_penalty_m = (
-            config.acceleration_weight * candidate.acceleration_rms_rad_s2**2
-        )
+        distance_m = float(np.linalg.norm(elbow[:2] - np.asarray(config.axis_xy_m)))
+        distance_score_m = config.distance_score(distance_m)
+        goal_angle_penalty_m = config.goal_angle_weight * candidate.offset_deg**2
+        speed_penalty_m = config.speed_weight * speed_rms_rad_s**2
+        acceleration_penalty_m = config.acceleration_weight * acceleration_rms_rad_s2**2
         candidate.score = (
-            candidate.distance_score_m
-            - candidate.goal_angle_penalty_m
-            - candidate.speed_penalty_m
-            - candidate.acceleration_penalty_m
+            distance_score_m
+            - goal_angle_penalty_m
+            - speed_penalty_m
+            - acceleration_penalty_m
         )
 
     valid = [
@@ -574,7 +546,7 @@ def select_nsp_candidate(
         best = 0
     selected = candidates[best]
     return NspSelection(
-        selected.command_q_rad.copy(),
+        command_results[best].q_rad.copy(),
         best,
         candidates,
         selected.applied_offset_deg,
