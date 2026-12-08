@@ -289,29 +289,31 @@ NVIDIA CUDA 按模型选择对应标签页；AMD GPU 请切换到 **AMD ROCm** �
 
       **1. 安装环境**
 
-      在已安装 ROCm 的宿主机上安装，随后克隆 ``RLinf_support`` 分支的 RoboTwin 并下载资产（省略 ``--rocm`` 可自动检测已安装版本；``--model`` 也可替换为 ``openvla-oft`` 或 ``lingbotvla``）：
+      在 ROCm 10.2 宿主机上安装，随后克隆 ``RLinf_support`` 分支的 RoboTwin 并下载资产（``--model`` 也可替换为 ``openvla-oft`` 或 ``lingbotvla``）。安装脚本会识别出 ROCm 10.2，从 `AMD 的 wheel 索引 <https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html>`_ 安装 PyTorch，并为检测到的 GPU 装上对应的 kernel：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
-         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env robotwin && source .venv/bin/activate
+         rlinf install --platform amd embodied --model openpi --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin
          (cd ../RoboTwin && bash script/_download_assets.sh)
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
 
+      OpenVLA-OFT GRPO、LingBotVLA GRPO 和 π₀.₅ PPO 已按这种方式在 8 张 Radeon PRO W7900D（``gfx1100``\ ）上验证，其他 ROCm 10 版本尚未测试。
+
       .. dropdown:: 构建并启动 ROCm Docker 镜像（可选）
 
-         如需从当前代码构建 ROCm 版 RoboTwin 镜像，在宿主机运行以下命令，并将 ``ROCM_ARCHS`` 设置为 GPU 的 ``gfx`` 架构（Radeon PRO W7900 为 ``gfx1100``）：
+         如需从当前代码构建 ROCm 版 RoboTwin 镜像，在宿主机运行以下命令，并将 ``ROCM_ARCHS`` 设置为 GPU 的 ``gfx`` 架构（Radeon PRO W7900 为 ``gfx1100``）。ROCm 10 的基础镜像标签形如 ``<major>.<minor>.<patch>-full``\ ，所以用 ``AMD_BASE_IMAGE`` 直接指定基础镜像：
 
          .. code-block:: bash
 
             DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile \
                --build-arg PLATFORM=amd \
-               --build-arg ROCM_VER=7.2 \
+               --build-arg AMD_BASE_IMAGE=rocm/dev-ubuntu-22.04:10.2.0-full \
                --build-arg ROCM_ARCHS=gfx1100 \
                --build-arg BUILD_TARGET=embodied-robotwin \
-               -t rlinf:embodied-robotwin-rocm7.2 .
+               -t rlinf:embodied-robotwin-rocm10.2 .
 
          使用 AMD 内核与渲染设备启动容器：
 
@@ -321,11 +323,11 @@ NVIDIA CUDA 按模型选择对应标签页；AMD GPU 请切换到 **AMD ROCm** �
                --device=/dev/kfd --device=/dev/dri --group-add video \
                --ipc=host --shm-size 32g --network host \
                -v "$PWD":/workspace/RLinf -w /workspace/RLinf \
-               rlinf:embodied-robotwin-rocm7.2 bash
+               rlinf:embodied-robotwin-rocm10.2 bash
 
          .. warning::
 
-            ``ROCM_ARCHS`` 必须与目标 GPU 匹配。Docker 构建期间可能无法访问设备，``flash-attn`` 等扩展需要显式指定架构。在 ``gfx90a`` 与 ``gfx942`` 以外的 GPU 上，安装脚本还会将 ``flash-attn`` 切换到 Triton 后端。
+            ``ROCM_ARCHS`` 必须与目标 GPU 匹配。Docker 构建时看不到 GPU，安装脚本只为这些架构安装 GPU kernel、构建 flash-attn，镜像也只能在这些 GPU 上运行。在 gfx90a 与 gfx942 以外的 GPU 上，flash-attn 使用 Triton 后端。
 
       **2. 下载资源与模型**
 

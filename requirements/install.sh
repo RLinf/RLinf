@@ -42,6 +42,10 @@ PLATFORM_TORCH_INDEX_FORMAT="simple"
 # deps that only live on the platform-specific index (e.g. pytorch-triton-rocm
 # for ROCm). Set per-platform by configure_<platform>.
 PLATFORM_TORCH_PACKAGES=()
+# torchvision and torchaudio versions paired with torch when the platform's
+# index does not follow their usual numbering. Set by configure_amd.
+PLATFORM_TORCHVISION_VERSION=""
+PLATFORM_TORCHAUDIO_VERSION=""
 # Lines appended to the venv's bin/activate by embodied installers (each is a
 # full shell statement, e.g. `export VK_DRIVER_FILES=...`). Populated per-
 # platform by configure_<platform>; other targets ignore the array.
@@ -96,6 +100,10 @@ PLATFORM_EXTRA_CONSTRAINTS=()
 # Use this for packages with no wheel for the target ABI, where an override
 # can't help (e.g. tensorflow-addons has no cp312 wheel for any version).
 PLATFORM_EXCLUDE_DEPS=()
+# Markers for the pyproject.toml `environments` array, for torch wheels that
+# cover only some of the Pythons and platforms `uv sync` resolves for. Set by
+# configure_<platform>.
+PLATFORM_UV_ENVIRONMENTS=()
 # Extra flags appended to every `uv sync`. Set by configure_<platform>.
 PLATFORM_UV_SYNC_ARGS=()
 # Whether the venv exposes the interpreter's system site-packages.
@@ -116,7 +124,11 @@ DEFAULT_BACKEND_NVIDIA="auto"
 # AMD composes UV_TORCH_BACKEND=rocm<version>; --rocm picks the version. When
 # unset, configure_amd detects the system's ROCm version and auto-picks the
 # minimum torch version on https://download.pytorch.org/whl/torch/ that has a
-# matching +rocm<version> wheel.
+# matching +rocm<version> wheel. ROCm 10 and later use AMD_TORCH_INDEX instead.
+AMD_TORCH_INDEX="https://stable.repo.amd.com/rocm/whl-next"
+# The uv constraint file pinning a ROCm 10 install to AMD_TORCH_INDEX's torch
+# builds. configure_amd creates it, install_amd_extras removes it.
+AMD_TORCH_CONSTRAINT_FILE=""
 # Add new platforms by extending SUPPORTED_PLATFORMS, defining
 # configure_<platform> + install_<platform>_extras, and routing in their
 # respective dispatchers below.
@@ -204,7 +216,8 @@ Common options:
                            are reused.
     --rocm <version>       ROCm version for --platform amd. When unset, auto-detected from the
                            system (/opt/rocm/.info/version, hipconfig, rocminfo). Composes
-                           UV_TORCH_BACKEND=rocm<version>. Ignored on other platforms.
+                           UV_TORCH_BACKEND=rocm<version>; ROCm 10 and later install torch
+                           from AMD's index instead. Ignored on other platforms.
     --python <version>     Python version for the venv (e.g. 3.11.14). Defaults to 3.11.14,
                            3.12 for arx5, or 3.12.12 for agentic on the torch 2.11 stack.
                            Must be >=3.10. Some envs (behavior, d4rl) require 3.10 and will override this.
@@ -487,6 +500,12 @@ detect_rocm_version() {
     if [ -f /opt/rocm/.info/version ]; then
         raw=$(head -n1 /opt/rocm/.info/version 2>/dev/null)
     fi
+    # ROCm 10 has no .info/version, and its hipconfig reports the HIP version
+    # (7.17 on ROCm 10.2), so read rocm-core's header first.
+    local version_h=/opt/rocm/include/rocm-core/rocm_version.h
+    if [ -z "$raw" ] && [ -f "$version_h" ]; then
+        raw=$(awk '/#define ROCM_VERSION_(MAJOR|MINOR)[[:space:]]/ {printf "%s%s", sep, $3; sep="."}' "$version_h")
+    fi
     if [ -z "$raw" ] && command -v hipconfig &>/dev/null; then
         raw=$(hipconfig --version 2>/dev/null | head -n1)
     fi
@@ -541,12 +560,38 @@ amd_flash_attn_needs_triton() {
     return 1
 }
 
+# Whether ROCm $1 takes torch from AMD_TORCH_INDEX.
+amd_rocm_uses_amd_index() {
+    [ "${1%%.*}" -ge 10 ]
+}
+
+# The device-<gfx> extras for PYTORCH_ROCM_ARCH (set by docker builds, or to
+# cover several GPU types), else the detected ISA ($1), else device-all.
+amd_torch_device_extras() {
+    local archs="${PYTORCH_ROCM_ARCH:-${1:-}}" arch extras=""
+    for arch in ${archs//;/ }; do
+        extras="${extras:+${extras},}device-${arch%%:*}"
+    done
+    echo "${extras:-device-all}"
+}
+
+# "<torchvision> <torchaudio>" that AMD_TORCH_INDEX pairs with torch $2 on
+# ROCm $1 (X.Y.Z); they break the usual torchvision/torchaudio numbering.
+amd_index_torch_companions() {
+    case "$1:$2" in
+        10.2.0:2.13.0) echo "0.28.0 2.11.0.2" ;;
+        10.2.0:2.14.0) echo "0.29.0 2.11.0.3" ;;
+        10.2.0:2.15.0) echo "0.29.2 2.11.1" ;;
+        *) return 1 ;;
+    esac
+}
+
 # Find a torch version on the PyTorch wheel index that has a +rocm<rocm_ver>
 # Linux x86_64 wheel matching PYTHON_VERSION's cpXY tag. Prefers the smallest
 # version >= 2.5; falls back to the highest available wheel if no >= 2.5 wheel
 # exists. Uses the NJU mirror (per-ROCm subdir) when --use-mirror is set,
 # otherwise the upstream universal index. Echoes X.Y.Z on success, returns 1
-# on failure.
+# on failure. ROCm 10 and later use AMD_TORCH_INDEX.
 detect_torch_for_rocm() {
     local rocm_ver="$1"
 
@@ -556,7 +601,9 @@ detect_torch_for_rocm() {
     fi
 
     local url
-    if [ "$USE_MIRRORS" -eq 1 ]; then
+    if amd_rocm_uses_amd_index "$rocm_ver"; then
+        url="${AMD_TORCH_INDEX}/torch/"
+    elif [ "$USE_MIRRORS" -eq 1 ]; then
         url="https://mirrors.nju.edu.cn/pytorch/whl/rocm${rocm_ver}/torch/"
     else
         url="https://download.pytorch.org/whl/torch/"
@@ -818,27 +865,57 @@ configure_amd() {
         echo "[install.sh] Auto-selected torch version for ROCm ${ROCM_VERSION}: ${TORCH_VERSION}"
     fi
 
-    PLATFORM_TORCH_STR="+rocm${ROCM_VERSION}"
-    if [ "$USE_MIRRORS" -eq 1 ]; then
-        PLATFORM_TORCH_INDEX="https://mirrors.nju.edu.cn/pytorch/whl/rocm${ROCM_VERSION}"
+    local gfx_arch
+    gfx_arch=$(detect_amd_gfx_arch) || gfx_arch=""
+    if amd_rocm_uses_amd_index "$ROCM_VERSION"; then
+        # +rocmX.Y.Z wheels; triton and the ROCm runtime come from this index.
+        local rocm_tag="$ROCM_VERSION"
+        if [[ "$rocm_tag" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            rocm_tag="${rocm_tag}.0"
+        fi
+        PLATFORM_TORCH_STR="+rocm${rocm_tag}"
+        PLATFORM_TORCH_INDEX="${AMD_TORCH_INDEX}/"
+        PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio" "triton" "rocm" "rocm-bootstrap" "rocm-sdk-core" "rocm-sdk-libraries")
+        # The ROCm 10.2 wheels exist for Linux x86_64 and Python >= 3.11 only.
+        PLATFORM_UV_ENVIRONMENTS=("sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version >= '3.11'")
+        if ! read -r PLATFORM_TORCHVISION_VERSION PLATFORM_TORCHAUDIO_VERSION \
+            < <(amd_index_torch_companions "$rocm_tag" "$TORCH_VERSION"); then
+            echo "[install.sh] WARNING: no known torchvision/torchaudio pairing for torch ${TORCH_VERSION} on ROCm ${rocm_tag}; using the usual numbering." >&2
+        fi
+        # uv has no ROCm 10 torch backend, so pin later `uv pip install`
+        # calls to these builds. install_amd_extras removes the file.
+        AMD_TORCH_CONSTRAINT_FILE=$(mktemp "${TMPDIR:-/tmp}/rlinf-torch-constraint.XXXXXX")
+        echo "torch==${TORCH_VERSION}${PLATFORM_TORCH_STR}" > "$AMD_TORCH_CONSTRAINT_FILE"
+        if [ -n "$PLATFORM_TORCHVISION_VERSION" ]; then
+            echo "torchvision==${PLATFORM_TORCHVISION_VERSION}${PLATFORM_TORCH_STR}" >> "$AMD_TORCH_CONSTRAINT_FILE"
+            echo "torchaudio==${PLATFORM_TORCHAUDIO_VERSION}${PLATFORM_TORCH_STR}" >> "$AMD_TORCH_CONSTRAINT_FILE"
+        fi
+        export UV_CONSTRAINT="${UV_CONSTRAINT:+${UV_CONSTRAINT} }${AMD_TORCH_CONSTRAINT_FILE}"
+        echo "[install.sh] ROCm ${rocm_tag}: torch ${TORCH_VERSION}[$(amd_torch_device_extras "$gfx_arch")] from ${AMD_TORCH_INDEX}."
     else
-        PLATFORM_TORCH_INDEX="https://download.pytorch.org/whl/rocm${ROCM_VERSION}"
+        PLATFORM_TORCH_STR="+rocm${ROCM_VERSION}"
+        if [ "$USE_MIRRORS" -eq 1 ]; then
+            PLATFORM_TORCH_INDEX="https://mirrors.nju.edu.cn/pytorch/whl/rocm${ROCM_VERSION}"
+        else
+            PLATFORM_TORCH_INDEX="https://download.pytorch.org/whl/rocm${ROCM_VERSION}"
+        fi
+        # All four packages are routed through the ROCm index (and only that
+        # index — see explicit=true on [[tool.uv.index]]). torchvision/torchaudio
+        # arrive transitively via vllm/etc.; pytorch-triton-rocm arrives
+        # transitively via torch. apply_torch_override promotes them to direct
+        # deps in [project.dependencies] so [tool.uv.sources] mappings actually
+        # take effect (uv only applies sources to direct deps).
+        PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio" "pytorch-triton-rocm" "triton-rocm")
+        if [ -z "${UV_TORCH_BACKEND:-}" ]; then
+            export UV_TORCH_BACKEND="rocm${ROCM_VERSION}"
+        fi
     fi
-    # All four packages are routed through the ROCm index (and only that
-    # index — see explicit=true on [[tool.uv.index]]). torchvision/torchaudio
-    # arrive transitively via vllm/etc.; pytorch-triton-rocm arrives
-    # transitively via torch. apply_torch_override promotes them to direct
-    # deps in [project.dependencies] so [tool.uv.sources] mappings actually
-    # take effect (uv only applies sources to direct deps).
-    PLATFORM_TORCH_PACKAGES=("torch" "torchvision" "torchaudio" "pytorch-triton-rocm" "triton-rocm")
     # The Vulkan driver follows the GPU ISA, not the platform. RADV renders on
     # RDNA; on CDNA it reports the card as a usable discrete GPU and then fails
     # when SAPIEN allocates a render image, so those hosts render on Mesa's
     # software rasterizer. VK_DRIVER_FILES wins over VK_ICD_FILENAMES and
     # AMD_VULKAN_ICD steers Mesa back to RADV, so all three move together.
     # Undetected GPUs keep the RADV defaults.
-    local gfx_arch
-    gfx_arch=$(detect_amd_gfx_arch) || gfx_arch=""
     if [ -n "$gfx_arch" ] && amd_gfx_is_cdna "$gfx_arch"; then
         echo "[install.sh] Detected CDNA (${gfx_arch}); rendering with Mesa lavapipe."
         PLATFORM_VENV_EXPORTS=(
@@ -853,10 +930,12 @@ configure_amd() {
             "export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"
         )
     fi
-    # flash-attn selects its backend at import time from this variable.
+    # flash-attn selects its backend at import time from this variable. A
+    # source build reads it too and then skips the Composable Kernel code.
     if amd_flash_attn_needs_triton "$gfx_arch"; then
         echo "[install.sh] flash-attn will use its Triton backend on ${gfx_arch:-${PYTORCH_ROCM_ARCH}}."
         PLATFORM_VENV_EXPORTS+=("export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE")
+        export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE
     fi
     PLATFORM_FLASH_ATTN_INSTALL=1
     PLATFORM_FLASH_ATTN_PREBUILT=1
@@ -867,9 +946,6 @@ configure_amd() {
     PLATFORM_SYSTEM_SITE_PACKAGES=0
     PLATFORM_VENV_HOOK=""
     PLATFORM_COMMON_REQ_EXCLUDE_RE=""
-    if [ -z "${UV_TORCH_BACKEND:-}" ]; then
-        export UV_TORCH_BACKEND="rocm${ROCM_VERSION}"
-    fi
 }
 
 configure_ascend() {
@@ -1289,7 +1365,75 @@ install_nvidia_extras() {
       # into target installers where they are actually used.
 }
 
+# Triton 3.9 (ROCm 10.2) rejects autotune keys that are not kernel arguments,
+# and flash-attn 2.8.3's Triton backward kernels use some. Keep only the keys
+# older Triton used, so tuning is unchanged.
+patch_flash_attn_triton_keys() {
+    local fa_dir fa_file
+    fa_dir=$(python -c 'import importlib.util as u; s = u.find_spec("flash_attn"); print(s.submodule_search_locations[0] if s else "")' 2>/dev/null) || return 0
+    fa_file="${fa_dir}/flash_attn_triton_amd/bwd_prefill_onekernel.py"
+    if [ -z "$fa_dir" ] || [ ! -f "$fa_file" ] || grep -q '^preprocess_autotune_keys = ' "$fa_file"; then
+        return 0
+    fi
+    sed -i '/^(preprocess_autotune_configs, preprocess_autotune_keys), .* = get_autotune_configs()$/a\
+preprocess_autotune_keys = ["ACTUAL_HEAD_DIM", "IS_VARLEN"]\
+causal_autotune_keys = noncausal_autotune_keys = ["dropout_p", "ACTUAL_HEAD_DIM", "IS_VARLEN", "HQ", "HK"]' "$fa_file"
+    echo "[install.sh] Limited flash-attn's Triton backward autotune keys to kernel arguments."
+}
+
+# Installs the GPU kernel packages that torch's and torchvision's device extras
+# list, after the last `uv sync` (which would remove them). They are named
+# because `uv pip install torch[<extra>]` skips the extra of an installed torch.
+install_amd_device_packages() {
+    local extras pkg_list pkgs=() index_args=()
+    if ! python -c 'import importlib.metadata as m; m.version("torch")' 2>/dev/null; then
+        return 0
+    fi
+    extras=$(amd_torch_device_extras "$(detect_amd_gfx_arch || true)")
+    pkg_list=$(python - "$extras" <<'EOF'
+import re
+import sys
+from importlib.metadata import PackageNotFoundError, requires
+
+extras = sys.argv[1].split(",")
+for dist in ("torch", "torchvision"):
+    try:
+        reqs = requires(dist) or []
+    except PackageNotFoundError:
+        continue
+    for req in reqs:
+        spec, _, marker = req.partition(";")
+        if any(re.search(r"""extra\s*==\s*["']%s["']""" % re.escape(e), marker) for e in extras):
+            print(spec.replace(" ", ""))
+EOF
+    )
+    mapfile -t pkgs < <(printf '%s\n' "$pkg_list" | sed '/^$/d' | sort -u)
+    if [ ${#pkgs[@]} -eq 0 ]; then
+        echo "[install.sh] ERROR: torch lists no packages for ${extras}; set PYTORCH_ROCM_ARCH to your GPU's architecture (e.g. gfx1100)." >&2
+        exit 1
+    fi
+    mapfile -t index_args < <(platform_index_args)
+    echo "[install.sh] Installing the GPU kernels for ${extras}: ${pkgs[*]}"
+    uv pip install "${index_args[@]}" "${pkgs[@]}"
+}
+
 install_amd_extras() {
+    if [ "${FLASH_ATTENTION_TRITON_AMD_ENABLE:-}" = "TRUE" ]; then
+        patch_flash_attn_triton_keys
+    fi
+    if amd_rocm_uses_amd_index "$ROCM_VERSION"; then
+        install_amd_device_packages
+        # Ray counts AMD GPUs with amdsmi; its 27+ wheels bundle their library.
+        # torch brings triton here, so the shim below is not needed.
+        uv pip install "amdsmi>=27"
+        # Drop the torch constraint configure_amd added.
+        rm -f "$AMD_TORCH_CONSTRAINT_FILE"
+        UV_CONSTRAINT=$(echo "${UV_CONSTRAINT//${AMD_TORCH_CONSTRAINT_FILE}/}" | xargs)
+        if [ -z "$UV_CONSTRAINT" ]; then
+            unset UV_CONSTRAINT
+        fi
+        return 0
+    fi
     # Some downstream packages (vllm and friends) import `triton` directly even
     # when running on ROCm. pytorch-triton-rocm provides the ROCm runtime but
     # is not importable as `triton`, so install the `triton` shim package at
@@ -1845,7 +1989,8 @@ apply_torch_override() {
         && [ ${#PLATFORM_EXTRA_OVERRIDES[@]} -eq 0 ] \
         && [ ${#ENV_OVERRIDE_REPLACEMENTS[@]} -eq 0 ] \
         && [ ${#PLATFORM_EXTRA_CONSTRAINTS[@]} -eq 0 ] \
-        && [ ${#PLATFORM_EXCLUDE_DEPS[@]} -eq 0 ]; then
+        && [ ${#PLATFORM_EXCLUDE_DEPS[@]} -eq 0 ] \
+        && [ ${#PLATFORM_UV_ENVIRONMENTS[@]} -eq 0 ]; then
         return 0
     fi
 
@@ -1925,6 +2070,15 @@ apply_torch_override() {
         echo "[install.sh] Added exclude-dependencies entries: ${PLATFORM_EXCLUDE_DEPS[*]}"
     fi
 
+    if [ ${#PLATFORM_UV_ENVIRONMENTS[@]} -gt 0 ]; then
+        local joined="" entry
+        for entry in "${PLATFORM_UV_ENVIRONMENTS[@]}"; do
+            joined="${joined}${joined:+, }\"${entry}\""
+        done
+        sed -i "/^override-dependencies = \\[\$/i environments = [${joined}]" "$PYPROJECT_FILE"
+        echo "[install.sh] Limited uv resolution to environments: ${PLATFORM_UV_ENVIRONMENTS[*]}"
+    fi
+
     if [ "$needs_torch_rewrite" -eq 0 ]; then
         echo "[install.sh] Original pyproject.toml will be restored on exit."
         return 0
@@ -1964,6 +2118,12 @@ apply_torch_override() {
         fi
     fi
 
+    if [ -n "$PLATFORM_TORCHVISION_VERSION" ]; then
+        torchvision_version="$PLATFORM_TORCHVISION_VERSION"
+    fi
+    if [ -n "$PLATFORM_TORCHAUDIO_VERSION" ]; then
+        torchaudio_version="$PLATFORM_TORCHAUDIO_VERSION"
+    fi
     if [ -n "$ENV_TORCHVISION_VERSION" ]; then
         torchvision_version="$ENV_TORCHVISION_VERSION"
     fi
