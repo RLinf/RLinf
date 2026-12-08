@@ -367,37 +367,51 @@ class CollectEpisode(gym.Wrapper):
             chunk_actions
         )
 
-        chunk_size = len(obs_list) if isinstance(obs_list, (list, tuple)) else 1
-        for step_idx in range(chunk_size):
-            step_action = (
-                chunk_actions[:, step_idx]
-                if isinstance(chunk_actions, (torch.Tensor, np.ndarray))
-                and chunk_actions.ndim > 1
-                else chunk_actions
+        observations = obs_list if isinstance(obs_list, (list, tuple)) else [obs_list]
+        infos = (
+            infos_list
+            if isinstance(infos_list, (list, tuple))
+            else [infos_list] * len(observations)
+        )
+        end_info = infos[-1]
+        mask = (
+            self._to_numpy(end_info.get("valid_action_mask"))
+            if isinstance(end_info, dict)
+            else None
+        )
+        chunk_end = None
+        record_term, record_trunc = terminations, truncations
+        if mask is not None and mask.shape[1] == len(observations):
+            # Done and reset data arrive at the chunk boundary, even for a shorter episode.
+            last_step = np.maximum(mask.sum(axis=1) - 1, 0)
+            ending = np.arange(len(observations)) == last_step[:, None]
+            record_term = ending & self._to_numpy(terminations).any(
+                axis=1, keepdims=True
             )
-            step_obs = (
-                obs_list[step_idx] if isinstance(obs_list, (list, tuple)) else obs_list
+            record_trunc = ending & self._to_numpy(truncations).any(
+                axis=1, keepdims=True
             )
-            step_reward = (
-                rewards[:, step_idx] if getattr(rewards, "ndim", 1) > 1 else rewards
-            )
-            step_term = (
-                terminations[:, step_idx]
-                if getattr(terminations, "ndim", 1) > 1
-                else terminations
-            )
-            step_trunc = (
-                truncations[:, step_idx]
-                if getattr(truncations, "ndim", 1) > 1
-                else truncations
-            )
-            step_info = (
-                copy.deepcopy(infos_list[step_idx])
-                if isinstance(infos_list, (list, tuple))
-                else infos_list
-            )
+            chunk_end = (observations[-1], end_info)
+
+        def step_values(batch, index):
+            return batch[:, index] if getattr(batch, "ndim", 1) > 1 else batch
+
+        for step_idx, step_obs in enumerate(observations):
+            step_term = step_values(record_term, step_idx)
+            step_trunc = step_values(record_trunc, step_idx)
+            valid = mask[:, step_idx] if chunk_end is not None else None
+            if valid is not None and not (valid | step_term | step_trunc).any():
+                continue
             self._record_step(
-                step_action, step_obs, step_reward, step_term, step_trunc, step_info
+                step_values(chunk_actions, step_idx),
+                step_obs,
+                step_values(rewards, step_idx),
+                step_term,
+                step_trunc,
+                infos[step_idx],
+                valid=valid,
+                chunk_end=chunk_end,
+                step_index=step_idx if chunk_end is not None else -1,
             )
             self._maybe_flush(step_term, step_trunc)
 
@@ -507,39 +521,61 @@ class CollectEpisode(gym.Wrapper):
             return False
         return bool(np.asarray(env_info[key]).any())
 
-    def _record_step(self, action, obs, reward, terminated, truncated, info) -> None:
+    def _record_step(
+        self,
+        action,
+        obs,
+        reward,
+        terminated,
+        truncated,
+        info,
+        *,
+        valid=None,
+        chunk_end=None,
+        step_index=-1,
+    ) -> None:
         """Record one transition into every env's buffer."""
         self._global_step += 1
 
-        has_final_obs = isinstance(info, dict) and "final_observation" in info
-        if has_final_obs:
-            final_observation = info["final_observation"]
-            final_info_batch = info["final_info"]
-            info_no_reset = copy.deepcopy(info)
-            info_no_reset.pop("final_observation")
-            info_no_reset.pop("final_info")
-
+        reset_obs, reset_info = (obs, info) if chunk_end is None else chunk_end
+        has_final_obs = (
+            isinstance(reset_info, dict) and "final_observation" in reset_info
+        )
         for env_idx in range(self.num_envs):
-            # Auto-reset envs store the pre-reset obs in info["final_observation"];
-            # the current `obs` is the post-reset obs for the *next* episode.
-            # Only use final_observation for envs that are actually done this step.
             env_done = self._scalar_flag(terminated, env_idx) or self._scalar_flag(
                 truncated, env_idx
             )
             if has_final_obs and env_done:
-                env_obs = self._slice_copy(final_observation, env_idx)
-                env_info = self._slice_copy(final_info_batch, env_idx)
-                self._pending_obs[env_idx] = self._slice_copy(obs, env_idx)
-                self._pending_info[env_idx] = self._slice_copy(info_no_reset, env_idx)
+                env_obs = self._slice_copy(reset_info["final_observation"], env_idx)
+                env_info = self._slice_copy(reset_info["final_info"], env_idx)
+                self._pending_obs[env_idx] = self._slice_copy(reset_obs, env_idx)
+                self._pending_info[env_idx] = self._slice_copy(
+                    {
+                        k: v
+                        for k, v in reset_info.items()
+                        if k not in ("final_observation", "final_info")
+                    },
+                    env_idx,
+                )
                 if "intervene_action" in env_info:
-                    env_info["intervene_action"] = env_info["intervene_action"][-1]
-                    env_info["intervene_flag"] = env_info["intervene_flag"][-1]
+                    flags = self._to_numpy(env_info["intervene_flag"]).reshape(-1)
+                    if flags.size > 1:
+                        env_info["intervene_action"] = env_info[
+                            "intervene_action"
+                        ].reshape(flags.size, -1)[step_index]
+                        env_info["intervene_flag"] = flags[step_index]
             else:
                 env_obs = self._slice_copy(obs, env_idx)
                 env_info = self._slice_copy(info, env_idx)
                 if "final_observation" in env_info:
                     env_info.pop("final_observation")
                     env_info.pop("final_info")
+                if chunk_end is not None and env_done:
+                    # Without auto-reset the chunk-end info still carries the outcome.
+                    self._update_success(env_idx, self._slice_data(reset_info, env_idx))
+
+            if valid is not None and not valid[env_idx]:
+                continue
 
             record_reset = self._bool_from_env_info(env_info, "record_reset")
             pre_record = self._bool_from_env_info(env_info, "pre_record")
@@ -581,6 +617,7 @@ class CollectEpisode(gym.Wrapper):
     def _reset_env_buffer(self, env_idx: int) -> None:
         """Advance episode counter, clear the buffer, and carry over pending obs."""
         self._episode_ids[env_idx] += 1
+        self._episode_discarded[env_idx] = False
         self._buffers[env_idx] = self._new_buffer()
         self._episode_success[env_idx] = False
         self._segment_ids[env_idx] = 0
@@ -614,17 +651,10 @@ class CollectEpisode(gym.Wrapper):
             is_success = self._get_episode_success(self._buffers[env_idx], env_idx)
             done_by_term = self._scalar_flag(terminated, env_idx)
             done_by_trunc = self._scalar_flag(truncated, env_idx)
-            if self.only_success:
-                if is_success and done_by_term:
+            if done_by_term or done_by_trunc:
+                if not self.only_success or (is_success and done_by_term):
                     self._flush_episode(env_idx, is_success)
-                    self._reset_env_buffer(env_idx)
-                else:
-                    if done_by_trunc:
-                        self._reset_env_buffer(env_idx)
-            else:
-                if done_by_term or done_by_trunc:
-                    self._flush_episode(env_idx, is_success)
-                    self._reset_env_buffer(env_idx)
+                self._reset_env_buffer(env_idx)
 
     def _flush_episode(self, env_idx: int, is_success: bool) -> None:
         """Dispatch a completed episode to the appropriate format writer."""

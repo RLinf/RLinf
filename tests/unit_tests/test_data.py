@@ -3245,6 +3245,61 @@ def test_lerobot_frame_records_executed_action(executed, expected):
     assert not frame.intervene_flag
 
 
+@pytest.mark.parametrize("pre_record", [False, True])
+def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
+    actions = np.arange(10, 51, 10).reshape(1, 5, 1).repeat(2, axis=0)
+    mask = np.array([[True, True, False, False, False], [True] * 5])
+    dones = np.zeros_like(mask)
+    dones[:, -1] = True
+    infos = [{} for _ in range(5)]
+    infos[-1] = {
+        "valid_action_mask": mask,
+        "final_observation": np.array([[20], [50]]),
+        "final_info": {
+            "pre_record": [pre_record, False],
+            "success": [True, True],
+            "intervene_action": actions.copy(),
+            "intervene_flag": mask.copy(),
+        },
+    }
+    obs = [actions[:, i] for i in range(4)] + [np.array([[101], [102]])]
+    env = SimpleNamespace(
+        reset=lambda **kwargs: (np.zeros((2, 1)), {}),
+        chunk_step=lambda _: (
+            obs,
+            np.ones_like(mask),
+            dones,
+            np.zeros_like(mask),
+            infos,
+        ),
+    )
+    collector = CollectEpisode(env, str(tmp_path), num_envs=2, only_success=True)
+    collector.reset()
+    for success in (True, False, True):
+        infos[-1]["final_info"]["success"] = [success, success]
+        collector.chunk_step(actions)
+    collector.close()
+
+    for env_idx, expected_actions in enumerate(
+        ([10] if pre_record else [10, 20], [10, 20, 30, 40, 50])
+    ):
+        files = sorted(tmp_path.rglob(f"*_env_{env_idx}_*.pkl"))
+        assert len(files) == 2
+        for episode_id, file in enumerate(files):
+            with file.open("rb") as f:
+                episode = pickle.load(f)
+            assert np.asarray(episode["actions"]).ravel().tolist() == expected_actions
+            assert episode["observations"][0].item() == (
+                101 + env_idx if episode_id else 0
+            )
+            if not (env_idx == 0 and pre_record):
+                assert episode["terminated"][-1]
+                assert (
+                    episode["infos"][-1]["intervene_action"].item()
+                    == expected_actions[-1]
+                )
+
+
 def test_offline_lerobot_export_reuses_canonical_frame_conversion():
     collector = object.__new__(CollectEpisode)
     collector.num_envs = 1
