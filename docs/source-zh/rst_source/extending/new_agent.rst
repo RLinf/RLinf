@@ -327,8 +327,12 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 
       class VisionAgentLoopWorker(MultiAgentLoopWorker):
-          async def step_env(self, turn: int, rows: list, **kwargs):
-              # 替换为你的环境或工具逻辑，返回 (png_or_jpeg_bytes | None, obs_text, done, reward)。
+          async def reset_env(self, **kwargs):
+              # 替换为你的环境初始化逻辑，返回初始 (png_or_jpeg_bytes | None, obs_text)。
+              raise NotImplementedError
+
+          async def step_env(self, turn: int, result: dict, **kwargs):
+              # 根据模型输出推进环境，返回 (next_image_bytes | None, next_obs_text, done, reward)。
               raise NotImplementedError
 
           async def run_one_query(
@@ -338,11 +342,9 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
               rows = []
               max_turns = int(self.cfg.agentloop.get("max_turns", 3))
               sampling_params = {"max_new_tokens": 256}
+              image_bytes, obs_text = await self.reset_env(**kwargs)
 
               for turn in range(max_turns):
-                  image_bytes, obs_text, done, reward = await self.step_env(
-                      turn, rows, **kwargs
-                  )
                   if image_bytes is not None:
                       await state.append_image_async(image_bytes)
                   if obs_text:
@@ -351,6 +353,9 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
                       state.prompt_ids,
                       sampling_params=sampling_params,
                       **state.generate_kwargs(),
+                  )
+                  image_bytes, obs_text, done, reward = await self.step_env(
+                      turn, result, **kwargs
                   )
                   is_last = done or turn == max_turns - 1
                   rows.append(
@@ -364,10 +369,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
       Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这几个 token，并在 ``sampling_params["logit_bias"]`` 中屏蔽它们，防止模型自行生成。
 
-   正式训练前，可针对本地 Qwen3.5 checkpoint 目录（例如 ``./Qwen3.5-4B``）运行 rollout 与训练对齐检查，并设置 ``CUDA_VISIBLE_DEVICES`` 选择检查模式：
-
-   - **2 张 GPU**\ （``CUDA_VISIBLE_DEVICES=0,1``）：运行 SGLang rollout 检查与 Megatron-Bridge Actor/Critic 更新，打印 Actor/Critic 更新摘要并返回退出码 ``0``。
-   - **1 张 GPU**\ （``CUDA_VISIBLE_DEVICES=0``）：仅运行 SGLang rollout 检查，打印跳过 Actor/Critic 更新的提示并返回退出码 ``0``。
+   正式训练前，可针对本地 Qwen3.5 checkpoint 目录（例如 ``./Qwen3.5-4B``）运行对齐检查：``CUDA_VISIBLE_DEVICES=0,1`` 会完整执行 SGLang rollout 检查及 Megatron-Bridge Actor/Critic 更新，``CUDA_VISIBLE_DEVICES=0`` 则仅执行 SGLang rollout 检查并跳过 Actor/Critic 更新（成功均返回退出码 ``0``）：
 
    .. code-block:: bash
 

@@ -3812,7 +3812,10 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             _resolve_megatron_model_type(cfg.rollout.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
         validate_multimodal_model_arch(cfg, actor_hf_config)
-    elif rollout_aligns_multimodal_inputs(cfg):
+    elif (
+        rollout_aligns_multimodal_inputs(cfg)
+        and cfg.runner.task_type != "reasoning_eval"
+    ):
         _validate_rollout_multimodal_hf_config(cfg)
 
     if cfg.runner.task_type == "embodied":

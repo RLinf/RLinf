@@ -142,21 +142,26 @@ def _prepare_cached_mm_item(raw_item):
     return cached_item
 
 
+_SEQUENCE_RESET_FIELDS = (
+    "mrope_positions",
+    "mrope_position_delta",
+    "padded_input_ids",
+    "vision_position_ids",
+    "media_nums_per_sample",
+    "visible_frame_counts",
+    "token_type_ids",
+)
+
+
+def _reset_sequence_field_updates(native) -> dict[str, None]:
+    """Return None overrides for sequence-specific optional fields present on native."""
+    field_names = _struct_or_dataclass_field_names(native)
+    return {name: None for name in _SEQUENCE_RESET_FIELDS if name in field_names}
+
+
 def _build_template_output(native):
     """Strip sequence-specific tensors/items from native output to reuse container metadata."""
-    field_names = _struct_or_dataclass_field_names(native)
-    updates = {"input_ids": [], "mm_items": []}
-    for optional_none in (
-        "mrope_positions",
-        "mrope_position_delta",
-        "padded_input_ids",
-        "vision_position_ids",
-        "media_nums_per_sample",
-        "visible_frame_counts",
-        "token_type_ids",
-    ):
-        if optional_none in field_names:
-            updates[optional_none] = None
+    updates = {"input_ids": [], "mm_items": [], **_reset_sequence_field_updates(native)}
     return _replace_fields(native, **updates)
 
 
@@ -384,6 +389,7 @@ else:
                 image_grid_thw=grid.cpu(),
             )
             updates = {
+                **_reset_sequence_field_updates(native),
                 "input_ids": list(ids),
                 "mm_items": items,
                 "mrope_positions": positions.squeeze(1),

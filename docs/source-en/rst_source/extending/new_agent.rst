@@ -312,7 +312,7 @@ Call Flow
 Image Inputs (Optional)
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-In multi-turn visual agent RL, mismatched image preprocessing between SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training causes pixel or placeholder-token drift. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront and shares the same CPU image preprocessing and per-image cache as SGLang rollout. This aligns rollout and training inputs without re-encoding earlier images on each turn (supports Qwen3.5 with SGLang rollout and Megatron-Bridge; not supported with FSDP or Session Server).
+In multi-turn visual agent RL, mismatched image preprocessing between SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training causes pixel or placeholder-token drift. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront and shares the same CPU image preprocessing and per-image cache as SGLang rollout. This aligns rollout and training inputs without re-encoding earlier images on each turn (Qwen3.5 with SGLang rollout and Megatron-Bridge only; not supported with FSDP or Session Server).
 
 .. dropdown:: Enable multimodal alignment in MultiAgentLoopWorker
 
@@ -327,8 +327,12 @@ In multi-turn visual agent RL, mismatched image preprocessing between SGLang rol
 
 
       class VisionAgentLoopWorker(MultiAgentLoopWorker):
-          async def step_env(self, turn: int, rows: list, **kwargs):
-              # Return (png_or_jpeg_bytes | None, obs_text, done, reward).
+          async def reset_env(self, **kwargs):
+              # Return initial (png_or_jpeg_bytes | None, obs_text).
+              raise NotImplementedError
+
+          async def step_env(self, turn: int, result: dict, **kwargs):
+              # Step with model output and return (next_image_bytes | None, next_obs_text, done, reward).
               raise NotImplementedError
 
           async def run_one_query(
@@ -338,11 +342,9 @@ In multi-turn visual agent RL, mismatched image preprocessing between SGLang rol
               rows = []
               max_turns = int(self.cfg.agentloop.get("max_turns", 3))
               sampling_params = {"max_new_tokens": 256}
+              image_bytes, obs_text = await self.reset_env(**kwargs)
 
               for turn in range(max_turns):
-                  image_bytes, obs_text, done, reward = await self.step_env(
-                      turn, rows, **kwargs
-                  )
                   if image_bytes is not None:
                       await state.append_image_async(image_bytes)
                   if obs_text:
@@ -351,6 +353,9 @@ In multi-turn visual agent RL, mismatched image preprocessing between SGLang rol
                       state.prompt_ids,
                       sampling_params=sampling_params,
                       **state.generate_kwargs(),
+                  )
+                  image_bytes, obs_text, done, reward = await self.step_env(
+                      turn, result, **kwargs
                   )
                   is_last = done or turn == max_turns - 1
                   rows.append(
@@ -364,10 +369,7 @@ In multi-turn visual agent RL, mismatched image preprocessing between SGLang rol
 
       Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]``.
 
-   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``). Set ``CUDA_VISIBLE_DEVICES`` to select the check mode:
-
-   - **2 GPUs** (``CUDA_VISIBLE_DEVICES=0,1``): runs SGLang rollout checks plus Megatron-Bridge Actor and Critic updates, prints Actor/Critic update summaries, and exits ``0``.
-   - **1 GPU** (``CUDA_VISIBLE_DEVICES=0``): runs SGLang rollout checks only, skips Actor/Critic updates with a notice, and exits ``0``.
+   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``): ``CUDA_VISIBLE_DEVICES=0,1`` runs both SGLang rollout checks and Megatron-Bridge Actor/Critic updates, while ``CUDA_VISIBLE_DEVICES=0`` runs SGLang rollout checks only and skips Actor/Critic updates (both exit ``0`` on success):
 
    .. code-block:: bash
 

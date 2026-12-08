@@ -424,6 +424,8 @@ def test_aligned_qwen_vl_processor_offline_and_cross_version_structs(monkeypatch
         mrope_positions: torch.Tensor | None = None
         mrope_position_delta: torch.Tensor | None = None
         padded_input_ids: list[int] | None = None
+        vision_position_ids: torch.Tensor | None = None
+        token_type_ids: list[int] | None = None
 
         @staticmethod
         def build_padded_input_ids(input_ids, mm_items):
@@ -461,10 +463,13 @@ def test_aligned_qwen_vl_processor_offline_and_cross_version_structs(monkeypatch
                 model_specific_data=cached_meta,
             )
         ],
+        vision_position_ids=torch.tensor([0, 1]),
+        token_type_ids=[0, 1, 1],
     )
     placed = processor._place_images(ids, [(1, 5)], native)
     assert isinstance(placed, StructNative)
     assert placed.input_ids == ids and placed.padded_input_ids == [999, 11, 1]
+    assert placed.vision_position_ids is None and placed.token_type_ids is None
     assert (
         placed.mm_items[0].offsets == [(1, 4)]
         and placed.mm_items[0].model_specific_data is not cached_meta

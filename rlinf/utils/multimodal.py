@@ -28,10 +28,10 @@ _DEFAULT_IMAGE_CACHE_MAX_ITEMS = 1024
 _IMAGE_CACHE_LOCK = threading.Lock()
 
 
-def image_processor_pixel_policy(
+def _image_processor_pixel_policy(
     image_processor: Any,
-) -> tuple[int, int, int]:
-    """Return ``(factor, min_pixels, max_pixels)`` for vision image preprocessing."""
+) -> tuple[int, int]:
+    """Return ``(min_pixels, max_pixels)`` for vision image preprocessing."""
     patch_size = int(getattr(image_processor, "patch_size", 14))
     merge_size = int(getattr(image_processor, "merge_size", 2))
     factor = patch_size * merge_size
@@ -50,7 +50,7 @@ def image_processor_pixel_policy(
         raise ValueError(
             f"Invalid image pixel policy: factor={factor}, min={min_pixels}, max={max_pixels}."
         )
-    return factor, min_pixels, max_pixels
+    return min_pixels, max_pixels
 
 
 def process_single_image(
@@ -82,7 +82,7 @@ def process_single_image(
     from PIL import Image
 
     image_processor = getattr(processor, "image_processor", processor)
-    _factor, min_pixels, max_pixels = image_processor_pixel_policy(image_processor)
+    min_pixels, max_pixels = _image_processor_pixel_policy(image_processor)
     with Image.open(io.BytesIO(image_bytes)) as opened:
         rgb = opened.convert("RGB")
     try:
@@ -113,6 +113,11 @@ def process_single_image(
 
     merge_size = int(getattr(image_processor, "merge_size", 2))
     num_tokens = int(image_grid_thw.prod(dim=1).sum().item()) // (merge_size**2)
+    if num_tokens <= 0:
+        raise ValueError(
+            f"Preprocessed image produced non-positive token count ({num_tokens}) "
+            f"for grid {image_grid_thw.tolist()} and merge_size={merge_size}."
+        )
     result = (pixel_values.contiguous(), image_grid_thw.contiguous(), num_tokens)
     if use_cache:
         with _IMAGE_CACHE_LOCK:

@@ -82,7 +82,28 @@ def update(worker, rows_file: str, critic: bool) -> dict:
         batch["loss_scales"] = [torch.ones_like(row) for row in batch["advantages"]]
     worker.return_loss = True
     output, loss_fn = forward(iter([batch]), model)
-    loss, _ = loss_fn(output)
+    loss, metrics = loss_fn(output)
+    parity = {}
+    if not critic and not worker.cfg.algorithm.recompute_logprobs:
+        ratio = float(metrics["actor/ratio"].item())
+        ratio_abs = float(metrics["actor/ratio_abs"].item())
+        approx_kl = float(metrics["actor/approx_kl"].item())
+        if not (
+            math.isfinite(ratio)
+            and math.isfinite(ratio_abs)
+            and math.isfinite(approx_kl)
+            and ratio_abs <= 0.15
+        ):
+            raise RuntimeError(
+                "Rollout/training logprob drift exceeds tolerance: "
+                f"actor/ratio={ratio:.4f}, actor/ratio_abs={ratio_abs:.4f}, "
+                f"actor/approx_kl={approx_kl:.4f}"
+            )
+        parity = {
+            "ratio": ratio,
+            "ratio_abs": ratio_abs,
+            "approx_kl": approx_kl,
+        }
     loss.backward()
     finalize_model_grads(worker.model)
     module = worker.get_model_module_list()[0]
@@ -108,6 +129,7 @@ def update(worker, rows_file: str, critic: bool) -> dict:
         "loss": loss.item(),
         "grad_norm": float(norm),
         "changed": changed,
+        **parity,
     }
 
 

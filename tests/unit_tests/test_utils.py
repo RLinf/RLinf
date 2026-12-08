@@ -4513,6 +4513,16 @@ def test_process_single_image_cache_precision_and_cpu_device():
     assert ip.calls[0][1]["size"] == {"shortest_edge": 56 * 56, "longest_edge": 100000}
     assert ntok1 == 4 and grid1.tolist() == [[1, 4, 4]]
 
+    class DegenerateImageProc(FakeImageProc):
+        def __call__(self, images, **kwargs):
+            return {
+                "pixel_values": torch.zeros((1, 16)),
+                "image_grid_thw": torch.tensor([[1, 1, 1]]),
+            }
+
+    with pytest.raises(ValueError, match="non-positive token count"):
+        process_single_image(raw, DegenerateImageProc())
+
 
 def test_process_single_image_threadsafe_lru_eviction():
     import hashlib
@@ -4754,6 +4764,40 @@ def test_validate_multimodal_learner_cfg(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="only supports architectures"):
         validate_cfg(fsdp_eval_cfg)
+
+    # reasoning_eval through validate_cfg should load rollout HF config only once.
+    from transformers import AutoConfig
+
+    load_calls: list[str] = []
+    orig_from_pretrained = AutoConfig.from_pretrained
+
+    def _counting_from_pretrained(path, *args, **kwargs):
+        load_calls.append(str(path))
+        return orig_from_pretrained(path, *args, **kwargs)
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", _counting_from_pretrained)
+    reasoning_eval_full_cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 1, "component_placement": {"rollout": "0"}},
+            "runner": {
+                "task_type": "reasoning_eval",
+                "seq_length": 512,
+                "logger": {"log_path": str(tmp_path), "experiment_name": "exp"},
+            },
+            "data": {"max_prompt_length": 256},
+            "algorithm": {"recompute_logprobs": False},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "return_logprobs": False,
+                "model": {"model_type": None, "model_path": str(q35_dir)},
+                "sglang": {"align_multimodal_inputs": True},
+            },
+        }
+    )
+    validated_reasoning_eval = validate_cfg(reasoning_eval_full_cfg)
+    assert validated_reasoning_eval.rollout.model.model_type == "qwen3_5"
+    assert load_calls == [str(q35_dir)]
 
     rollout_cfg = OmegaConf.create(
         {
