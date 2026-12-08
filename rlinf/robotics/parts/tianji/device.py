@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 import socket
@@ -333,8 +334,16 @@ class _Session:
             self.ready.set()
 
 
+@Arm.register("tianji")
 class TianjiDevice(Arm):
     """Expose world-frame Cartesian setpoints and physical feedback as RLinf features."""
+
+    @classmethod
+    def declare(
+        cls, address: str, *, runtime_dir: str = "", **settings: Any
+    ) -> TianjiDevice:
+        """Map the controller address to the SDK kit's connection arguments."""
+        return super().declare(runtime_dir, robot_ip=address, **settings)
 
     def __init__(
         self,
@@ -350,9 +359,14 @@ class TianjiDevice(Arm):
         post_front_reset_delay_s: float = 0.0,
         collection_start_tcp: list[list[float]] | None = None,
         policy_view_right_joints_deg: list[float] | None = None,
+        *,
+        robot_ip: str = "",
     ) -> None:
         self.runtime_dir = runtime_dir or os.environ.get("TIANJI_SDK_ROOT", "")
         self.profile = load_profile(profile_path)
+        self.profile["robot_ip"] = str(
+            ipaddress.IPv4Address(robot_ip or self.profile["robot_ip"])
+        )
         if right_max_joint_step_rad is not None:
             self.profile["right_max_joint_step_rad"] = right_max_joint_step_rad
         if not np.isfinite(post_front_reset_delay_s) or post_front_reset_delay_s < 0:

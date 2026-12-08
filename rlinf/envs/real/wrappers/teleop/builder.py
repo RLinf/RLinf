@@ -47,6 +47,7 @@ def build_teleop(
     spec = action_spec(env)
     facts = EnvFacts.about(env, spec.layout, spec.kinds)
 
+    device_types = getattr(env.unwrapped, "teleop_device_types", {})
     entries: list[Any] = []
     asked: list[type[TeleopDevice]] = []
     for item in devices:
@@ -54,7 +55,7 @@ def build_teleop(
             name, options = item, {}
         else:
             ((name, options),) = dict(item).items()
-        device_cls = TeleopDevice.named(name)
+        device_cls = device_types.get(name) or TeleopDevice.named(name)
         entries.append(device_cls.from_config(cfg, options or {}, facts))
         if device_cls not in asked:
             asked.append(device_cls)

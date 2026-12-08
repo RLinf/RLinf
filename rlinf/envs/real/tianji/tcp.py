@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -28,7 +28,9 @@ import gymnasium as gym
 import numpy as np
 
 from rlinf.envs.real.utils.config import get_hardware_config
+from rlinf.robotics.actions import ActionKind, ActionPart
 from rlinf.robotics.discovery import RobotInfo
+from rlinf.robotics.parts.teleop import TeleopDevice
 from rlinf.robotics.robots.tianji import TianjiConfig, TianjiRobot
 
 _WRISTS = ("left_wrist_view", "right_wrist_view")
@@ -82,6 +84,27 @@ class TianjiTCPEnv(gym.Env):
     """Actions are world XYZ (m), XYZ Euler (rad), and jaw aperture (m), left then right."""
 
     TELEOP = ("pico",)
+    TELEOP_DEFAULT = "none"
+    TELEOP_IN_DUMMY = True
+
+    def action_parts(self) -> tuple[ActionPart, ...]:
+        """Declare both world-frame TCP targets and jaw apertures in command order."""
+        from rlinf.envs.real.wrappers.teleop.layout import mirrored
+
+        return mirrored(
+            (
+                ActionPart("arm", 6, ActionKind.CARTESIAN_POSE_RPY),
+                ActionPart("end_effector", 1, ActionKind.GRIPPER),
+            ),
+            ("left", "right"),
+        )
+
+    @property
+    def teleop_device_types(self) -> dict[str, type[TeleopDevice]]:
+        """Select one synchronized two-hand receiver for this station."""
+        from .pico import TianjiPico
+
+        return {"pico": TianjiPico}
 
     def __init__(
         self,
@@ -171,32 +194,6 @@ class TianjiTCPEnv(gym.Env):
         if self.robot is not None:
             self.robot.connect()
 
-    def wrap_teleop(
-        self, env: gym.Env, cfg: Mapping[str, Any], devices: Sequence[Any]
-    ) -> gym.Env:
-        """Attach a single bimanual receiver to the real or dummy station."""
-        if list(devices) != ["pico"]:
-            raise ValueError("Tianji uses one dual-hand stream. Set teleop: pico.")
-        from .pico import TianjiPicoConfig, TianjiPicoWrapper
-
-        options = dict(cfg.get("pico", {}))
-        buttons = options.get(
-            "gripper_toggle_buttons", TianjiPicoConfig.gripper_toggle_buttons
-        )
-        episode = cfg.get("tianji_episode", {})
-        if buttons is not None and episode.get("enabled"):
-            # A custom recording shortcut owns its button exclusively.
-            reserved = {
-                episode.get("start_button", "X"),
-                episode.get("success_button", "X"),
-                episode.get("failure_button"),
-                episode.get("return_button"),
-            }
-            options["gripper_toggle_buttons"] = tuple(
-                None if button in reserved else button for button in buttons
-            )
-        return TianjiPicoWrapper(env, config=options)
-
     def episode_wrappers(self, cfg: Mapping[str, Any]) -> tuple[Callable, ...]:
         """Optionally let the handheld buttons delimit demonstrations."""
         options = dict(cfg.get("tianji_episode", {}))
@@ -204,7 +201,7 @@ class TianjiTCPEnv(gym.Env):
             return ()
         from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
 
-        if resolve_teleop_devices(cfg, supported=self.TELEOP) != ["pico"]:
+        if not resolve_teleop_devices(cfg, supported=self.TELEOP):
             raise ValueError("Tianji PICO episode control requires teleop: pico.")
         from .pico_episode import TianjiPicoEpisode
 
@@ -269,11 +266,18 @@ class TianjiTCPEnv(gym.Env):
             )
         return target
 
+    def get_teleop_context(self) -> dict[str, Any]:
+        """Supply one coherent measured hold to the bimanual PICO mapper."""
+        return {
+            "hold_action": self.get_hold_action(),
+            "step_period_s": 1.0 / self.config.step_frequency,
+        }
+
     @contextmanager
-    def track_arms(self, tracking: tuple[bool, bool]) -> Iterator[None]:
+    def teleop_step_context(self, info: Mapping[str, Any]) -> Iterator[None]:
         """Select which physical arms follow Cartesian targets during this PICO step."""
         previous = self._tracking
-        self._tracking = tracking
+        self._tracking = info["arm_tracking"]
         try:
             yield
         finally:
@@ -316,6 +320,8 @@ class TianjiTCPEnv(gym.Env):
             )
         obs, info = self._unpack(self._snapshot())
         info["accepted_action"] = accepted
+        if self._tracking is not None:
+            info["intervene_action"] = accepted.copy()
         if clipped:
             info["requested_gripper_apertures"] = requested_grippers
         if rejects:

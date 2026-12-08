@@ -2813,6 +2813,12 @@ EOF
             install_flash_attn
             install_roboverse_env
             ;;
+        tianji)
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_tianji_env "rlinf-openpi==0.1.1"
+            install_flash_attn
+            ;;
         franka)
             create_and_sync_venv
             install_common_embodied_deps
@@ -3698,7 +3704,7 @@ install_env_only() {
             install_yam_env
             ;;
         tianji)
-            uv pip install -r "$SCRIPT_DIR/embodied/envs/tianji.txt"
+            install_tianji_env
             ;;
         polaris)
             install_polaris_env
@@ -4297,6 +4303,13 @@ install_franka_franky_env() {
     # Ruiyan dexterous-hand and data-glove drivers.
     uv pip install "RLinf-dexterous-hands[glove]"
     use_opencv_gui_wheel
+}
+
+install_tianji_env() {
+    # OpenPI pins Torch, and the LeRobot writer needs the common environment's
+    # matching torchvision/torchcodec and NumPy-compatible PyArrow.
+    install_lerobot -r "$SCRIPT_DIR/embodied/envs/tianji.txt" "$@" \
+        --overrides <(uv pip list --format freeze | grep -E '^(torch|torchvision|torchaudio|torchcodec|pyarrow|datasets)==')
 }
 
 install_arx5_env() {

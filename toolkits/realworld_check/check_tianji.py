@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inspect a Tianji profile, read arm feedback, or hold a connected CCS-680."""
+"""Inspect a Tianji station, supervise a hold release, or hold a connected CCS-680."""
 
 import argparse
 import json
@@ -23,81 +23,26 @@ import time
 from pathlib import Path
 from types import FrameType
 
-from omegaconf import DictConfig
-
 from rlinf.robotics.parts.claims import DeviceClaim
 from rlinf.robotics.parts.tianji.arm import NativeArm
 from rlinf.robotics.parts.tianji.device import (
     TianjiDevice,
-    load_profile,
     require_das_devices,
     require_sdk_port,
 )
+from rlinf.robotics.robots.tianji import TianjiConfig, TianjiRobot
 
 
-def prepare_local_collection(cfg: DictConfig) -> None:
-    """Verify the local real Tianji controller before the Ray driver starts."""
-    if cfg.env.eval.override_cfg.is_dummy:
-        return
-    placement = cfg.cluster.component_placement.env
-    groups = [g for g in cfg.cluster.node_groups if g.label == placement.node_group]
-    if (
-        cfg.cluster.num_nodes != 1
-        or len(groups) != 1
-        or groups[0].node_ranks != 0
-        or groups[0].hardware.type != "Tianji"
-        or len(groups[0].hardware.configs) != 1
-    ):
-        raise ValueError(
-            "Tianji local preflight requires a single local Tianji station"
+def _confirm_release() -> bool:
+    if not sys.stdin.isatty():
+        raise RuntimeError(
+            "Releasing a held station requires an interactive control-host terminal."
         )
-    hw = groups[0].hardware.configs[0]
-    if hw.node_rank != 0 or not (
-        hw.enable_hardware is True
-        and hw.confirmed_estop is True
-        and hw.confirmed_joint_mapping is True
-        and hw.confirmed_robot_model == "CCS-680"
-    ):
-        raise PermissionError("Tianji preflight requires the confirmed local CCS-680")
-    device = TianjiDevice(
-        hw.runtime_dir,
-        hw.profile_path,
-        hw.enable_hardware,
-        hw.confirmed_estop,
-        hw.confirmed_joint_mapping,
-        hw.confirmed_robot_model,
+    answer = input(
+        "双臂仍在持位，退出持位会解除支撑。请确认双臂静止、无悬吊负载、"
+        "工作区无人、急停可用且无其他控制端。确认后输入 IDLE 并回车，其他输入取消："
     )
-    if not device.runtime_dir:
-        raise ValueError("Set TIANJI_SDK_ROOT or runtime_dir for the station")
-
-    def confirm_release() -> bool:
-        if not sys.stdin.isatty():
-            raise RuntimeError(
-                "双臂仍在持位。请在 NUC 的交互终端运行采集命令，确认后才能解除持位。"
-            )
-        answer = input(
-            "双臂仍在持位，退出持位会解除支撑。请确认双臂静止、无悬吊负载、"
-            "工作区无人、急停可用且无其他控制端。确认后输入 IDLE 并回车，其他输入取消："
-        )
-        return answer.strip() == "IDLE"
-
-    with DeviceClaim(
-        f"tianji:{device.profile['robot_ip']}", "Tianji collection preflight"
-    ):
-        require_sdk_port()
-        require_das_devices(device.profile)
-        arm = NativeArm(str(Path(device.runtime_dir) / "arm_sdk"), device.profile)
-        try:
-            arm.open()
-            released = arm.prepare_collection_idle(confirm_release)
-            print(
-                "双臂已退出持位，已读回空闲。"
-                if released
-                else "双臂已空闲，启动预检通过。",
-                flush=True,
-            )
-        finally:
-            arm.close()
+    return answer.strip() == "IDLE"
 
 
 def main() -> None:
@@ -113,24 +58,48 @@ def main() -> None:
         action="store_true",
         help="Enable joint impedance and start both DAS grippers at their configured startup apertures",
     )
+    mode.add_argument(
+        "--prepare-idle",
+        action="store_true",
+        help="Check idle feedback, or interactively release a verified stationary hold",
+    )
+    parser.add_argument(
+        "--robot-ip",
+        default=os.environ.get("TIANJI_ROBOT_IP", ""),
+        help="Override the robot IP in the installation profile",
+    )
     parser.add_argument("--sdk-root", default=os.environ.get("TIANJI_SDK_ROOT", ""))
     parser.add_argument(
         "--profile",
+        default=os.environ.get("TIANJI_PROFILE") or None,
         help="Installation YAML; defaults to the packaged CCS-680 calibration",
     )
     parser.add_argument("--confirmed-estop", action="store_true")
     parser.add_argument("--confirmed-joint-mapping", action="store_true")
     parser.add_argument("--confirmed-robot-model", default="")
     args = parser.parse_args()
-    device = TianjiDevice(
-        args.sdk_root,
-        args.profile,
-        args.hold,
-        args.confirmed_estop,
-        args.confirmed_joint_mapping,
-        args.confirmed_robot_model,
+    if args.prepare_idle and not (
+        args.confirmed_estop
+        and args.confirmed_joint_mapping
+        and args.confirmed_robot_model == "CCS-680"
+    ):
+        parser.error(
+            "--prepare-idle requires --confirmed-estop, --confirmed-joint-mapping and --confirmed-robot-model CCS-680"
+        )
+    robot = TianjiRobot.build(
+        TianjiConfig(
+            node_rank=0,
+            runtime_dir=args.sdk_root,
+            profile_path=args.profile,
+            robot_ip=args.robot_ip,
+            enable_hardware=args.hold or args.prepare_idle,
+            confirmed_estop=args.confirmed_estop,
+            confirmed_joint_mapping=args.confirmed_joint_mapping,
+            confirmed_robot_model=args.confirmed_robot_model,
+        )
     )
-    if not args.probe and not args.hold:
+    device = robot.child("station", TianjiDevice)
+    if not (args.probe or args.hold or args.prepare_idle):
         print(
             json.dumps(
                 {
@@ -141,15 +110,26 @@ def main() -> None:
             )
         )
         return
-    if not args.sdk_root:
+    if not device.runtime_dir:
         parser.error("Set --sdk-root or TIANJI_SDK_ROOT")
-    if args.probe:
-        profile = load_profile(args.profile)
-        with DeviceClaim(f"tianji:{profile['robot_ip']}", "Tianji probe"):
+    if args.probe or args.prepare_idle:
+        with DeviceClaim(
+            f"tianji:{device.profile['robot_ip']}", "Tianji controller check"
+        ):
             require_sdk_port()
-            arm = NativeArm(str(Path(args.sdk_root) / "arm_sdk"), profile)
+            if args.prepare_idle:
+                require_das_devices(device.profile)
+            arm = NativeArm(str(Path(device.runtime_dir) / "arm_sdk"), device.profile)
             try:
                 arm.open()
+                if args.prepare_idle:
+                    released = arm.prepare_collection_idle(_confirm_release)
+                    print(
+                        "Station hold released; idle feedback confirmed."
+                        if released
+                        else "Station already idle."
+                    )
+                    return
                 frame = arm.read()
                 print(
                     json.dumps(
@@ -169,7 +149,7 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, stop)
     try:
-        device.connect()
+        robot.connect()
         print("Joint impedance active. Press Ctrl+C to release.", flush=True)
         while True:
             sample = device.get_observation()
@@ -184,7 +164,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        device.disconnect()
+        robot.disconnect()
 
 
 if __name__ == "__main__":

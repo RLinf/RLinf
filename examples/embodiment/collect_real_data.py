@@ -499,9 +499,6 @@ class DataCollector(Worker):
     version_base="1.1", config_path="config", config_name="realworld_collect_data"
 )
 def main(cfg):
-    preflight = cfg.runner.get("local_startup_check")
-    if preflight:
-        hydra.utils.get_method(preflight)(cfg)
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ComponentPlacement(cfg, cluster)
     env_placement = component_placement.get_strategy("env")

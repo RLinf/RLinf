@@ -4,22 +4,17 @@ defaults:
   - _self_
 
 runner:
-  local_startup_check: toolkits.realworld_check.check_tianji.prepare_local_collection
   num_data_episodes: 20
 
 cluster:
   node_groups:
     - label: tianji
       node_ranks: 0
-      env_configs:
-        - node_ranks: 0
-          env_vars:
-            # Hydra expands the timestamp on the driver before Ray starts the collector.
-            - TIANJI_PICO_SAVE_DIR: ${oc.env:PWD,.}/results/tianji_pico/${now:%Y%m%d-%H%M%S}
       hardware:
         type: Tianji
         configs:
           - node_rank: 0
+            robot_ip: ${oc.env:TIANJI_ROBOT_IP,''}
             runtime_dir: ${oc.env:TIANJI_SDK_ROOT,../tianji-runtime/sdk}
             profile_path: ${oc.env:TIANJI_PROFILE,null}
             enable_hardware: true

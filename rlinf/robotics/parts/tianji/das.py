@@ -14,6 +14,8 @@
 
 """Two DAS finger drivers with encoder and wrist-camera feedback in SI units."""
 
+from __future__ import annotations
+
 import hashlib
 import importlib.util
 import re
@@ -22,10 +24,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import cv2
 import numpy as np
 from numpy.typing import ArrayLike
+
+if TYPE_CHECKING:
+    import cv2
 
 SIDES = ("left", "right")
 GRIPPER_MIN_M = 0.0  # DataBus rejects every negative setpoint.
@@ -151,6 +156,8 @@ class NativeFingers:
             self._fail(exc)
 
     def _start_camera(self, index: int, cfg: dict) -> None:
+        import cv2
+
         cap = cv2.VideoCapture(cfg["camera_device"], cv2.CAP_V4L2)
         try:
             if not cap.isOpened():

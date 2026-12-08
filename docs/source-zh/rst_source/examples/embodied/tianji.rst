@@ -1,9 +1,9 @@
 天机 CCS-680 双臂
 =================
 
-在直连控制器和两侧 DAS 的 Linux x86-64 主机上，用 RLinf 启动双臂阻抗保持，并通过 Gym 环境采集两路腕部 RGB 图像和双臂位姿。这个示例使用当前位姿作为目标，运行时无需 GPU 或模型权重。
+天机 CCS-680 与双臂 Franka 使用同一套 RLinf 真机框架和采集入口。在环境节点组中选择硬件类型 ``Tianji``。分配到这台控制机的环境进程通过一个 SDK 会话控制双臂，同时管理两只 DAS 夹爪和两路腕部相机。双机推理时，将环境进程放在 NUC，将 rollout 推理进程放在 GPU 主机。
 
-**前置条件：** Linux x86-64、Python 3.11、uv 和现场配套的私有 SDK 归档。GPU 推理节点的环境配置见 :doc:`RLinf 安装说明 <../../start/installation>`。
+**准备条件**：控制机使用 Linux x86-64、Python 3.11 和 uv，并备好配套的 CCS-680 运行库压缩包。用 PICO 采集真机数据还需要本站点的碰撞模型。GPU 主机环境见 :doc:`RLinf 安装指南 <../../start/installation>`。
 
 安装与运行
 ----------
@@ -27,19 +27,28 @@
          python toolkits/realworld_check/tianji_sdk.py check --sdk-root "$TIANJI_SDK_ROOT"
          python toolkits/realworld_check/check_tianji.py
 
-      更换控制主机后，核对控制器 IP、左右 USB 串口及 V4L2 设备、基座变换、工具偏置与负载。可复制整份配置，检查工具使用 ``--profile 路径``，采集配置使用 ``cluster.node_groups.0.hardware.configs.0.profile_path``。
+      配置文件记录了控制柜 IP、左右夹爪的串口和相机路径、工具标定及负载。首次部署时，复制默认配置，核对本站点的参数，并在控制机上导出文件的绝对路径。
 
       .. code-block:: bash
 
          cp rlinf/robotics/parts/tianji/ccs680.yaml ./my-ccs680.yaml
+         export TIANJI_PROFILE="$PWD/my-ccs680.yaml"
 
-   .. tab-item:: 离线采集
+   .. tab-item:: 安装到 GPU 主机
 
-      用模拟设备运行正式采集入口。默认采集一个 10 步的持位 episode，文件写入 ``results/tianji_hold/pickle_episode/``。通用环境的奖励为零，文件名中的 ``fail`` 表示未标注任务成功。
+      在 GPU 主机检出与 NUC 相同版本的 RLinf，通过通用安装脚本配置 OpenPI 推理环境。两台主机应使用相同的 Python 和 Ray 版本。加入已有集群时，在头节点运行 ``ray --version`` 查看版本，再在新节点的环境中安装同一版本。例如，头节点运行 Ray 2.60.1 时，在新节点运行 ``uv pip install 'ray[default]==2.60.1'``。
 
       .. code-block:: bash
 
-         python examples/embodiment/collect_real_data.py --config-name realworld_tianji_hold
+         bash requirements/install.sh embodied --model openpi --env tianji
+
+   .. tab-item:: 离线采集
+
+      用模拟设备运行正式采集入口。默认采集一个 10 步的持位 episode，文件写入 ``logs/`` 下本次运行目录的 ``pickle_episode/`` 子目录。通用环境的奖励为零，文件名中的 ``fail`` 表示未标注任务成功。
+
+      .. code-block:: bash
+
+         bash examples/embodiment/collect_data.sh realworld_tianji_hold
 
    .. tab-item:: 真机反馈与保持
 
@@ -56,16 +65,12 @@
          python toolkits/realworld_check/check_tianji.py --hold \
            --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
-      要验证完整的 RLinf 环境和采集流程，退出上一个持位进程，再运行下面的命令。环境以当前双臂位姿和已有夹爪目标开始采集，10 步后关闭设备。
+      如果上一次会话结束后双臂仍在持位，在控制机终端运行以下命令。工具会核对双臂反馈，请你在现场确认解除支撑的条件并输入 ``IDLE``。双臂已经空闲时可直接开始采集。
 
       .. code-block:: bash
 
-         python examples/embodiment/collect_real_data.py --config-name realworld_tianji_hold \
-           env.eval.override_cfg.is_dummy=false \
-           cluster.node_groups.0.hardware.configs.0.enable_hardware=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_estop=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_joint_mapping=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_robot_model=CCS-680
+         python toolkits/realworld_check/check_tianji.py --prepare-idle \
+           --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
 动作与观测
 ----------
@@ -97,30 +102,17 @@ PICO 手柄遥操作
 
          python toolkits/realworld_check/test_pico_data.py \
            --zmq-addr tcp://127.0.0.1:5557 --max-messages 30
-         python examples/embodiment/collect_real_data.py \
-           --config-name realworld_tianji_collect_data_pico
+         bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico
 
    .. tab-item:: 遥操作和记录真机
 
-      保持第一个终端的发布器运行。退出第二个终端的模拟采集程序，并释放占用控制柜的持位工具、旧 robot server 或 Marvin Platform。按前文用 ``--probe`` 确认双臂就绪。启动真机时，两夹爪将到达现场配置的启动开度。
+      保持发布器运行，退出模拟采集。默认从 ``../tianji-runtime/models/marvin/`` 加载站点碰撞模型。使用其他位置时，将 ``TIANJI_FRONT_MODEL`` 设为模型文件的绝对路径。确认急停、工具标定和夹爪净空，清空回位路径，松开两侧握键。启动这套配置会将夹爪开度设为 100 毫米，并让双臂返回采集预备位。
 
       .. code-block:: bash
 
-         python examples/embodiment/collect_real_data.py \
-           --config-name realworld_tianji_collect_data_pico \
-           env.eval.override_cfg.is_dummy=false \
-           cluster.node_groups.0.hardware.configs.0.enable_hardware=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_estop=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_joint_mapping=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_robot_model=CCS-680
+         bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico_real
 
-      换过 USB 接口或工具标定时，将 ``"cluster.node_groups.0.hardware.configs.0.profile_path=$TIANJI_PROFILE"`` 加到命令末尾，并让 ``TIANJI_PROFILE`` 指向与探测时相同的完整配置。
-
-真机采集使用原遥操作程序的正面预备位。请从仓库根目录启动，将站点模型放在 ``../tianji-runtime/models/marvin/marvin_dual.mujoco.xml``，也可通过 ``TIANJI_FRONT_MODEL`` 指定模型的绝对路径。启动前清空双臂到预备位之间的工作区，松开手柄侧握键，再运行：
-
-.. code-block:: bash
-
-   bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico_real
+      采集器将 LeRobot 数据集写到本次运行目录下的 ``lerobot_dataset/``。如需指定运行目录，将 ``RLINF_LOG_DIR`` 设为绝对路径。双机部署时，控制机需要能写入这个路径。如需单独指定数据集的父目录，在采集命令末尾加上 ``env.eval.data_collection.save_dir=/absolute/path``。
 
 程序用实测关节角检查两臂朝向和沿途的模型间隙，然后以最高 8 度/秒的关节指令速度回位。两臂在 1 度误差内静止后才进入 PICO 预览。后方起步或间隙不足会使启动中止。模型覆盖双臂、固定夹爪、立柱和底座，现场桌面及物品仍需操作员确认。启动时自动回位一次。
 

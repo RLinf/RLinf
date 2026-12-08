@@ -21,8 +21,9 @@ cluster:
         type: Tianji
         configs:
           - node_rank: 0
+            robot_ip: ${oc.env:TIANJI_ROBOT_IP,''}
             runtime_dir: ${oc.env:TIANJI_SDK_ROOT,''}
-            profile_path: null
+            profile_path: ${oc.env:TIANJI_PROFILE,null}
             enable_hardware: false
             confirmed_estop: false
             confirmed_joint_mapping: false

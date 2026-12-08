@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:  # pragma: no cover - typing only
     # Static declarations for the names __getattr__ resolves lazily.
     # A test keeps this block synchronized with _MODULE_BY_NAME.
+    from ..tianji.device import TianjiDevice
     from .arx5 import ARX5Arm, ARX5State
     from .base import (
         ARM_STATE_FIELDS,
@@ -101,6 +102,7 @@ _MODULE_BY_NAME: dict[str, str] = {
     "R2RobotState": ".r2",
     "SO101Arm": ".so101",
     "SO101RobotState": ".so101",
+    "TianjiDevice": "..tianji.device",
     "Turtle2Connection": ".turtle2",
     "Turtle2RobotState": ".turtle2",
     "YamArm": ".yam",
@@ -136,6 +138,7 @@ __all__ = [
     "R2RobotState",
     "SO101Arm",
     "SO101RobotState",
+    "TianjiDevice",
     "Turtle2Connection",
     "Turtle2RobotState",
     "YamArm",

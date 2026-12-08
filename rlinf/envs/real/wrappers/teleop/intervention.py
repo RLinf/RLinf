@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -147,10 +148,13 @@ class TeleopIntervention(gym.Wrapper):
         else:
             applied, overridden = action, False
 
-        obs, reward, terminated, truncated, info = self.env.step(applied)
+        # Some stations need per-arm clutch state for this command only.
+        scope = getattr(self.env.unwrapped, "teleop_step_context", None)
+        with scope(sample.info) if scope is not None else nullcontext():
+            obs, reward, terminated, truncated, info = self.env.step(applied)
 
         if overridden:
-            info["intervene_action"] = applied
+            info.setdefault("intervene_action", applied)
             if self.mark_flag:
                 info["intervene_flag"] = np.ones(1)
         info.update(sample.info)

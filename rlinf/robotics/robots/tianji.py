@@ -17,12 +17,16 @@
 from dataclasses import dataclass
 
 from ..discovery import RobotConfig
+from ..parts.arms.base import Arm
 from ..robot import Robot
 
 
 @dataclass
 class TianjiConfig(RobotConfig):
     """Node-local vendor runtime, calibration, and physical startup settings."""
+
+    robot_ip: str = ""
+    """Controller IPv4 address. An empty value uses the station profile."""
 
     runtime_dir: str = ""
     profile_path: str | None = None
@@ -42,16 +46,16 @@ class TianjiRobot(Robot):
     """A single native device session for the complete dual-arm station."""
 
     ROBOT_TYPE = "Tianji"
+    BACKEND = "tianji"
 
     @classmethod
     def build(
         cls, config: TianjiConfig, *, node_rank: int | None = None
     ) -> "TianjiRobot":
         """Declare the station without opening the vendor SDK or DAS devices."""
-        from ..parts.tianji.device import TianjiDevice
-
         return cls(
-            station=TianjiDevice(
+            station=Arm.backend(cls.BACKEND).declare(
+                config.robot_ip,
                 runtime_dir=config.runtime_dir,
                 profile_path=config.profile_path,
                 right_max_joint_step_rad=config.right_max_joint_step_rad,

@@ -1,9 +1,9 @@
 Tianji CCS-680 Dual Arms
 ========================
 
-Use RLinf on the Linux x86-64 host connected to the controller and both DAS fingers to hold the arms in joint impedance and collect wrist RGB images and measured poses. The example holds the current pose and runs on a CPU without a policy checkpoint.
+RLinf runs the Tianji CCS-680 through the same real-robot framework and collection entry point as dual-arm Franka. Select the ``Tianji`` hardware type in the environment worker's node group. That worker owns one SDK connection for both arms, the DAS grippers and the two wrist cameras. For two-host inference, place this group on the control host and the rollout worker on the GPU host.
 
-**Prerequisites:** Linux x86-64, Python 3.11, uv, and the matched private SDK archive. For GPU policy workers, follow :doc:`RLinf installation <../../start/installation>`.
+**Prerequisites:** A Linux x86-64 control host with Python 3.11, uv and the matched CCS-680 runtime archive. Place the station collision model on this host for physical PICO collection. See :doc:`RLinf installation <../../start/installation>` for the GPU host setup.
 
 Setup and Run
 -------------
@@ -27,19 +27,28 @@ Setup and Run
          python toolkits/realworld_check/tianji_sdk.py check --sdk-root "$TIANJI_SDK_ROOT"
          python toolkits/realworld_check/check_tianji.py
 
-      Review the installation profile for the controller IP, left and right serial and V4L2 devices, base transforms, tool offsets, and payload. To use another installation, copy the complete profile and select it with ``--profile`` for the check tool or ``cluster.node_groups.0.hardware.configs.0.profile_path`` for collection.
+      The profile declares the controller IP, both serial ports and V4L2 paths, tool calibration and payload. To use a site profile, copy the packaged file, edit it, and export its absolute path on the control host.
 
       .. code-block:: bash
 
          cp rlinf/robotics/parts/tianji/ccs680.yaml ./my-ccs680.yaml
+         export TIANJI_PROFILE="$PWD/my-ccs680.yaml"
 
-   .. tab-item:: Collect offline
+   .. tab-item:: Install on the GPU host
 
-      Run the collection entry point with its default dummy device. It records one ten-step hold episode under ``results/tianji_hold/pickle_episode/``. The generic environment returns zero reward, so the episode has no success label and its filename ends in ``fail``.
+      From the same RLinf revision, install the OpenPI policy environment through the embodied installer. Use the same Python and Ray versions on both nodes. For an existing cluster, run ``ray --version`` on the head, then install that exact version in the new node's environment. For example, a head running Ray 2.60.1 requires ``uv pip install 'ray[default]==2.60.1'`` on the new node.
 
       .. code-block:: bash
 
-         python examples/embodiment/collect_real_data.py --config-name realworld_tianji_hold
+         bash requirements/install.sh embodied --model openpi --env tianji
+
+   .. tab-item:: Collect offline
+
+      Run the collection entry point with its default dummy device. It records one ten-step hold episode in the run directory under ``logs/``, in the ``pickle_episode/`` subdirectory. The generic environment returns zero reward, so the episode has no success label and its filename ends in ``fail``.
+
+      .. code-block:: bash
+
+         bash examples/embodiment/collect_data.sh realworld_tianji_hold
 
    .. tab-item:: Read feedback and hold
 
@@ -56,16 +65,12 @@ Setup and Run
          python toolkits/realworld_check/check_tianji.py --hold \
            --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
-      To exercise the RLinf environment and data collection, exit the hold process and run the following command. The environment starts at the measured arm poses, retains the current gripper targets, and releases the hardware after ten steps.
+      If the previous session left both arms in a stationary hold, run this command at the control host. It checks the controller feedback and asks for ``IDLE`` before releasing support. A station already reporting idle can go straight to collection.
 
       .. code-block:: bash
 
-         python examples/embodiment/collect_real_data.py --config-name realworld_tianji_hold \
-           env.eval.override_cfg.is_dummy=false \
-           cluster.node_groups.0.hardware.configs.0.enable_hardware=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_estop=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_joint_mapping=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_robot_model=CCS-680
+         python toolkits/realworld_check/check_tianji.py --prepare-idle \
+           --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
 Actions and Observations
 ------------------------
@@ -97,30 +102,17 @@ Run XRoboToolkit PC Service and the RLinf publisher on the Tianji control host. 
 
          python toolkits/realworld_check/test_pico_data.py \
            --zmq-addr tcp://127.0.0.1:5557 --max-messages 30
-         python examples/embodiment/collect_real_data.py \
-           --config-name realworld_tianji_collect_data_pico
+         bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico
 
    .. tab-item:: Drive and record the physical arms
 
-      Leave the publisher running. Exit dummy collection and release the controller from the hold utility, the old robot server or Marvin Platform. Check both arms with the read-only probe described above. On connection, the fingers move to their configured startup apertures.
+      Keep the publisher running and close the dummy collector. Set ``TIANJI_FRONT_MODEL`` to the station's collision model if it is outside the default ``../tianji-runtime/models/marvin/`` directory. Verify the e-stop, tool calibration and gripper clearance, clear the return path, and release both Grips. Starting this profile opens the grippers to 100 mm and returns both arms to the collection preset.
 
       .. code-block:: bash
 
-         python examples/embodiment/collect_real_data.py \
-           --config-name realworld_tianji_collect_data_pico \
-           env.eval.override_cfg.is_dummy=false \
-           cluster.node_groups.0.hardware.configs.0.enable_hardware=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_estop=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_joint_mapping=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_robot_model=CCS-680
+         bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico_real
 
-      For a different USB layout or tool calibration, append ``"cluster.node_groups.0.hardware.configs.0.profile_path=$TIANJI_PROFILE"`` with the same full profile path used for the probe.
-
-The real collection profile starts from the original front teleoperation preset. Run it from the repository root with the station model at ``../tianji-runtime/models/marvin/marvin_dual.mujoco.xml``, or set ``TIANJI_FRONT_MODEL`` to the absolute model path. Clear the return path, release both Grips, and run:
-
-.. code-block:: bash
-
-   bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico_real
+      The collector writes ``lerobot_dataset/`` in the run directory. By default, each run has its own directory under ``logs/``. Set ``RLINF_LOG_DIR`` to choose an absolute run directory. In a multi-host setup, use a path writable on the control host. To place just the dataset elsewhere, pass ``env.eval.data_collection.save_dir=/absolute/path`` to the collection command.
 
 The collector checks each arm's direction and modeled clearances from the measured joints, then commands at most 8 degrees per second per joint. PICO preview starts after both arms settle within 1 degree of the preset. A rear start or insufficient clearance stops startup. The model covers the arms, fixed grippers, column and base. The operator checks the table and nearby objects. The arms return automatically at startup.
 

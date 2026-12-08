@@ -106,13 +106,10 @@ class WrapperStack:
             supported=getattr(self.inner, "TELEOP", ()),
             default=getattr(self.inner, "TELEOP_DEFAULT", NO_DEVICE),
         )
-        if not devices:
-            return
-        wrap_teleop = getattr(self.inner, "wrap_teleop", None)
-        if wrap_teleop is not None:
-            self.env = wrap_teleop(self.env, self.cfg, devices)
-            return
-        if getattr(self.inner.config, "is_dummy", False):
+        if not devices or (
+            getattr(self.inner.config, "is_dummy", False)
+            and not getattr(self.inner, "TELEOP_IN_DUMMY", False)
+        ):
             return
         self.env = TeleopIntervention(
             self.env,

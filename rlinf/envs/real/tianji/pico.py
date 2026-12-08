@@ -21,10 +21,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-import gymnasium as gym
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from rlinf.envs.real.wrappers.teleop.facts import EnvFacts
+from rlinf.robotics.actions import ActionKind
+from rlinf.robotics.parts.base import Features, Observation
+from rlinf.robotics.parts.teleop import TeleopAction, TeleopDevice, TeleopEntry
 from rlinf.robotics.parts.transports.pico import R_PICO_TO_WORLD_ROT, PicoExpert
 
 
@@ -276,24 +279,72 @@ class TianjiPicoMapper:
         return target.astype(np.float32).ravel(), bool(active)
 
 
-class TianjiPicoWrapper(gym.Wrapper):
-    """Drive a native Tianji environment with one shared dual-hand PICO stream."""
+class TianjiPico(TeleopDevice):
+    """One PICO reader produces synchronized absolute arm and gripper targets."""
 
-    def __init__(self, env: gym.Env, *, config: Mapping[str, Any]) -> None:
-        super().__init__(env)
-        cfg = TianjiPicoConfig(**config)
-        self.mapper = TianjiPicoMapper(cfg)
-        self._period = 1.0 / env.unwrapped.config.step_frequency
+    PRODUCES = {
+        "left.arm": ActionKind.CARTESIAN_POSE_RPY,
+        "left.end_effector": ActionKind.GRIPPER,
+        "right.arm": ActionKind.CARTESIAN_POSE_RPY,
+        "right.end_effector": ActionKind.GRIPPER,
+    }
+    NEEDS = ("hold_action", "step_period_s")
+    APPLIES_WHILE_IDLE = True
+    HOLD_WINDOW = 0.0
+
+    def __init__(self, config: TianjiPicoConfig, layout: Mapping[str, slice]) -> None:
+        self.mapper = TianjiPicoMapper(config)
+        self._layout = layout
         self._last_step = time.monotonic()
-        self.pico_reader = PicoExpert(
+
+    @classmethod
+    def from_config(
+        cls, cfg: Mapping[str, Any], options: Mapping[str, Any], facts: EnvFacts
+    ) -> TeleopEntry:
+        """Bind one input stream to both arms; reserve the recording buttons."""
+        if "drives" in options:
+            raise ValueError("Tianji PICO drives both arms from the same frame.")
+        settings = {**cfg.get("pico", {}), **options}
+        buttons = settings.get(
+            "gripper_toggle_buttons", TianjiPicoConfig.gripper_toggle_buttons
+        )
+        episode = cfg.get("tianji_episode", {})
+        if buttons is not None and episode.get("enabled"):
+            reserved = {
+                episode.get("start_button", "X"),
+                episode.get("success_button", "X"),
+                episode.get("failure_button"),
+                episode.get("return_button"),
+            }
+            settings["gripper_toggle_buttons"] = tuple(
+                None if button in reserved else button for button in buttons
+            )
+        return TeleopEntry(cls(TianjiPicoConfig(**settings), facts.layout))
+
+    def _open(self) -> PicoExpert:
+        cfg = self.mapper.config
+        return PicoExpert(
             zmq_addr=cfg.zmq_addr,
             max_stale_s=cfg.max_stale_s,
             require_timestamp=True,
             control_threshold=cfg.grip_threshold,
         )
 
+    @property
+    def ready(self) -> bool:
+        """A connected reader can return a measured hold before the first packet."""
+        return self.is_connected
+
+    @property
+    def observation_features(self) -> Features:
+        return {"packet": {}}
+
+    def get_observation(self) -> Observation:
+        """Read both hands and buttons from one frame, or report a stale stream."""
+        return {"packet": self._device.get_packet()}
+
     def _tracked_epoch(self) -> int | None:
-        packet = self.pico_reader.get_packet()
+        packet = self._device.get_packet()
         if packet is None:
             return None
         try:
@@ -306,36 +357,32 @@ class TianjiPicoWrapper(gym.Wrapper):
 
     def poll_episode_buttons(self) -> tuple[int | None, list[str]]:
         """Read edges from one tracked stream, dropping taps that span a reconnect."""
-        before = self.pico_reader.get_packet()
-        events = self.pico_reader.pop_button_presses()
+        before = self._device.get_packet()
+        events = self._device.pop_button_presses()
         epoch = self._tracked_epoch()
         if before is None or epoch is None or before["stream_epoch"] != epoch:
             return None, []
         return epoch, events
 
-    def reset(self, **kwargs: Any) -> tuple[dict, dict]:
-        """Drop both clutch anchors and any latched jaw movement between episodes."""
+    def on_reset(self, context: Mapping[str, Any]) -> None:
         self.mapper.reset()
         self._last_step = time.monotonic()
-        return self.env.reset(**kwargs)
 
-    def step(self, action: np.ndarray) -> tuple[dict, float, bool, bool, dict]:
-        """Apply one manually controlled target and record the accepted environment action."""
-        hold = self.env.get_wrapper_attr("get_hold_action")()
-        packet = self.pico_reader.get_packet()
+    def _parts(self, target: np.ndarray) -> dict[str, np.ndarray]:
+        return {key: target[self._layout[key]] for key in self.PRODUCES}
+
+    def hold(self, context: Mapping[str, Any]) -> dict[str, np.ndarray]:
+        return self._parts(context["hold_action"])
+
+    def action(
+        self, reading: Mapping[str, Any], context: Mapping[str, Any]
+    ) -> TeleopAction:
         now = time.monotonic()
-        dt = min(now - self._last_step, 2 * self._period)
+        dt = min(now - self._last_step, 2 * context["step_period_s"])
         self._last_step = now
-        target, active = self.mapper.map(packet, hold, dt)
-        with self.env.unwrapped.track_arms(self.mapper.tracking):
-            obs, reward, terminated, truncated, info = self.env.step(target)
-        info["pico_active"] = active
-        info["intervene_action"] = info["accepted_action"].copy()
-        return obs, reward, terminated, truncated, info
-
-    def close(self) -> None:
-        """Release the controller reader and the wrapped hardware or dummy environment."""
-        try:
-            self.pico_reader.stop()
-        finally:
-            self.env.close()
+        target, active = self.mapper.map(reading["packet"], context["hold_action"], dt)
+        return TeleopAction(
+            parts=self._parts(target),
+            driving=active,
+            info={"pico_active": active, "arm_tracking": self.mapper.tracking},
+        )

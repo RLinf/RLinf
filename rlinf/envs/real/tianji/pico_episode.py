@@ -59,7 +59,8 @@ class TianjiPicoEpisode(PicoEpisodeControlWrapper):
         self._record_steps = 0
 
     def _drain_presses(self) -> list[str]:
-        epoch, presses = self.env.get_wrapper_attr("poll_episode_buttons")()
+        (device,) = self.env.get_wrapper_attr("device").group.devices
+        epoch, presses = device.poll_episode_buttons()
         if self._pending_return_epoch != epoch:
             self._pending_return_epoch = None
         if self._between_takes and self.return_button in presses:
