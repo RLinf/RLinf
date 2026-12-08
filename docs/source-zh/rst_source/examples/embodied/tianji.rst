@@ -129,3 +129,46 @@ PICO 手柄遥操作
 按左手 Y 切换左爪，按右手 B 切换右爪。真机 PICO 采集启动时两爪的目标开度均为 100 mm，第一次按下以 0 mm 为目标闭合，再按一次以 100 mm 为目标张开。长按只算一次，松开侧握键也能操作夹爪。停流超过 0.25 秒会放弃原锚点，恢复追踪后先松键、回中，再握紧。
 
 默认可在录制前自由摆位。按一次左手 X 开始，再次按 X 保存。真机采集时，每保存一段就回到预览。按右手 A 可以让双臂回到正面预备位。双臂到位后，两爪都会收到 100 mm 的张开目标。等双臂到位后再按 X 开始下一段，也可以跳过 A 直接按 X。第 20 段保存后程序自动退出。每条 ``actions`` 记录天机执行器接受的目标。头显重启导致源时间戳倒退时，重新启动发布器和采集程序。手柄运动对应的公式见 `独立实现的位姿映射 <https://github.com/BAWANGLONGB/teleop/blob/8373d727c99fd5b8a6530e5e716ecd5a7531a1c9/src/xr_marvin_teleop/control/mapping.py>`_。
+
+双机运行 Pi0 评估
+-----------------
+
+GPU 主机负责推理，天机控制机负责环境。两台机器检出同一个 RLinf 版本，在 GPU 主机激活 OpenPI 环境，在控制机激活天机环境。
+
+启动专用的 Ray 集群。GPU 主机的 rank 为 0，控制机的 rank 为 1。下面两条命令分别在对应主机执行。
+
+.. code-block:: bash
+
+   RLINF_NODE_RANK=0 ray start --head --port=6389
+
+.. code-block:: bash
+
+   export RAY_ADDRESS="<gpu-ip>:6389"
+   RLINF_NODE_RANK=1 ray start --address="$RAY_ADDRESS"
+
+在 GPU 主机上填写控制机的 Python 与 RLinf 路径，并指定同一次微调得到的模型目录和归一化文件。
+
+.. code-block:: bash
+
+   export RAY_ADDRESS="<gpu-ip>:6389"
+   export TIANJI_NUC_PYTHON="<control-host-venv>/bin/python"
+   export TIANJI_NUC_REPO="<control-host-rlinf-checkout>"
+   export TIANJI_PI0_MODEL_PATH="<model-directory>"
+   export TIANJI_PI0_NORM_STATS="<norm-stats-json>"
+   bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval \
+     env.eval.max_episode_steps=4 env.eval.max_steps_per_rollout_epoch=4
+
+控制机提供模拟观测，每轮执行一组 4 步、每步 14 个值的动作。如果要检查模型在采集画面上的输出，在 GPU 主机把一条轨迹的 Parquet 文件传给回放工具。
+
+.. code-block:: bash
+
+   python toolkits/realworld_check/replay_tianji_pi0.py "<episode-parquet>" --frame 0
+
+运行真机评估前，在 GPU 主机设置 `TIANJI_SDK_ROOT` 和 `TIANJI_FRONT_MODEL`，填写控制机上的 SDK 和站点模型路径。需要自定义控制器配置时，通过 `TIANJI_PROFILE` 指定控制机上的配置文件。核对 `realworld_tianji_pi0_eval_real_4step.yaml` 的采集起姿与权重和工位一致。真机先回采集位，再调整右腕视角，持位三秒后开始推理。确认工作区、急停、夹爪间隙和左右臂映射后，用以下参数启用硬件。
+
+.. code-block:: bash
+
+   station=cluster.node_groups.1.hardware.configs.0
+   bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval_real_4step \
+     "$station.enable_hardware=true" "$station.confirmed_estop=true" \
+     "$station.confirmed_joint_mapping=true" "$station.confirmed_robot_model=CCS-680"

@@ -1,0 +1,50 @@
+defaults:
+  - env/realworld_tianji_tcp@env.eval
+  - model/pi0@rollout.model
+  - tianji/pi0_dual_node
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+# Select after checking the on-site E-stop, arm mapping and robot model.
+cluster:
+  node_groups:
+    - label: gpu
+      node_ranks: 0
+    - label: tianji
+      node_ranks: 1
+      env_configs: ${tianji_node_env.nuc}
+      hardware:
+        type: Tianji
+        configs:
+          - node_rank: 1
+            runtime_dir: ${oc.env:TIANJI_SDK_ROOT}
+            profile_path: ${oc.env:TIANJI_PROFILE,null}
+            # Reference for the example checkpoint. Set both TCPs to your collection start.
+            # World XYZ (m), XYZ Euler (rad), in left then right arm order.
+            collection_start_tcp:
+              - [0.189574689, 0.268116295, -0.368153542, -0.000121415, 0.000383905, -0.511457443]
+              - [0.189568520, -0.267254233, -0.366884619, -0.000133378, -0.003708842, 0.516149700]
+            startup_front_model: ${oc.env:TIANJI_FRONT_MODEL}
+            front_gripper_aperture_m: 0.10
+            post_front_reset_delay_s: 3.0
+            # Right TCP local +Y 5 deg from FRONT, with the same target XYZ.
+            policy_view_right_joints_deg: [-122.17211, -55.99541, 84.30020, -116.67819, -66.80354, -10.01528, -6.74058]
+            right_max_joint_step_rad: 0.325
+            enable_hardware: false
+            confirmed_estop: false
+            confirmed_joint_mapping: false
+            confirmed_robot_model: ""
+
+env:
+  eval:
+    max_episode_steps: 4
+    max_steps_per_rollout_epoch: 4
+    override_cfg:
+      is_dummy: false

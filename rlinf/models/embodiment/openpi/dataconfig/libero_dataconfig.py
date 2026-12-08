@@ -35,6 +35,7 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
     wrist_image_key: str = "wrist_image"
     state_key: str = "state"
     action_key: str = "actions"
+    output_action_dim: int = 7
 
     @override
     def create(
@@ -69,8 +70,13 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
         # how to modify the transforms to match your dataset. Once you created your own transforms, you can
         # replace the transforms below with your own.
         data_transforms = _transforms.Group(
-            inputs=[libero_policy.LiberoInputs(model_type=model_config.model_type)],
-            outputs=[libero_policy.LiberoOutputs()],
+            inputs=[
+                libero_policy.LiberoInputs(
+                    model_type=model_config.model_type,
+                    wrist_from_extra_view=self.wrist_image_key == "extra_view_image",
+                )
+            ],
+            outputs=[libero_policy.LiberoOutputs(action_dim=self.output_action_dim)],
         )
 
         # One additional data transform: pi0 models are trained on delta actions (relative to the first
