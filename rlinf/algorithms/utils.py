@@ -22,8 +22,6 @@ import torch
 
 from rlinf.utils.utils import masked_mean
 
-_UNSET = object()
-
 
 def resolve_clip_ratio_c(clip_ratio_c: Any) -> Optional[float]:
     """Validate and normalize PPO dual-clip bound ``algorithm.clip_ratio_c``.
@@ -44,36 +42,6 @@ def resolve_clip_ratio_c(clip_ratio_c: Any) -> Optional[float]:
             f"got {clip_ratio_c!r}."
         )
     return float(clip_ratio_c)
-
-
-def validate_ppo_clip_cfg(algorithm_cfg: Mapping[str, Any]) -> None:
-    """Validate PPO dual-clip and log-ratio clipping options in ``algorithm``."""
-    resolve_clip_ratio_c(algorithm_cfg.get("clip_ratio_c", None))
-    clip_min = algorithm_cfg.get("clip_log_ratio_min", None)
-    clip_max = algorithm_cfg.get("clip_log_ratio_max", None)
-    for name, value in (
-        ("algorithm.clip_log_ratio_min", clip_min),
-        ("algorithm.clip_log_ratio_max", clip_max),
-    ):
-        if value is None:
-            continue
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-        ):
-            raise ValueError(
-                f"Expected {name} to be None or a finite number, got {value!r}."
-            )
-    if (
-        clip_min is not None
-        and clip_max is not None
-        and float(clip_min) > float(clip_max)
-    ):
-        raise ValueError(
-            "Expected algorithm.clip_log_ratio_min <= algorithm.clip_log_ratio_max, "
-            f"got {clip_min!r} > {clip_max!r}."
-        )
 
 
 def apply_importance_sampling_correction(
@@ -608,7 +576,7 @@ def build_policy_loss_kwargs(
     rollout_logprobs: Optional[torch.Tensor] = None,
     clip_ratio_low: Optional[float] = None,
     clip_ratio_high: Optional[float] = None,
-    clip_ratio_c: Any = _UNSET,
+    clip_ratio_c: Optional[float] = None,
     importance_sampling_fix: Optional[bool] = None,
     importance_sampling_clip: Optional[float] = None,
     fast_path_zero_loss_mask: bool = True,
@@ -629,7 +597,7 @@ def build_policy_loss_kwargs(
         clip_ratio_high = algorithm_cfg.get("clip_ratio_high", None)
         if clip_ratio_high is None:
             clip_ratio_high = clip_ratio
-    if clip_ratio_c is _UNSET:
+    if clip_ratio_c is None:
         clip_ratio_c = algorithm_cfg.get("clip_ratio_c", None)
     clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     if importance_sampling_fix is None:

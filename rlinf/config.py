@@ -2684,6 +2684,7 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
                 )
             ),
         )
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3342,6 +3343,7 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
         _validate_importance_sampling_cfg(cfg.algorithm)
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3484,10 +3486,35 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
 
 
 def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
-    """Validate PPO dual-clip and log-ratio clipping options."""
-    from rlinf.algorithms.utils import validate_ppo_clip_cfg
+    """Validate PPO dual-clip and log-ratio clipping options in ``algorithm``."""
+    from rlinf.algorithms.utils import resolve_clip_ratio_c
 
-    validate_ppo_clip_cfg(algorithm_cfg)
+    resolve_clip_ratio_c(algorithm_cfg.get("clip_ratio_c", None))
+    clip_min = algorithm_cfg.get("clip_log_ratio_min", None)
+    clip_max = algorithm_cfg.get("clip_log_ratio_max", None)
+    for name, value in (
+        ("algorithm.clip_log_ratio_min", clip_min),
+        ("algorithm.clip_log_ratio_max", clip_max),
+    ):
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(
+                f"Expected {name} to be None or a finite number, got {value!r}."
+            )
+    if (
+        clip_min is not None
+        and clip_max is not None
+        and float(clip_min) > float(clip_max)
+    ):
+        raise ValueError(
+            "Expected algorithm.clip_log_ratio_min <= algorithm.clip_log_ratio_max, "
+            f"got {clip_min!r} > {clip_max!r}."
+        )
 
 
 def validate_cfg(cfg: DictConfig) -> DictConfig:
@@ -3601,7 +3628,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             )
         if cfg.runner.task_type != "offline" and cfg.get("algorithm", None) is not None:
             _validate_loss_agg_cfg(cfg.algorithm)
-            _validate_ppo_clip_cfg(cfg.algorithm)
 
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."

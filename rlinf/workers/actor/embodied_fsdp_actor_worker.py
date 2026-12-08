@@ -1107,8 +1107,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             advantages=advantages,
             loss_mask=loss_mask,
             rollout_logprobs=rollout_logprobs,
-            clip_ratio_high=self.cfg.algorithm.clip_ratio_high,
-            clip_ratio_low=self.cfg.algorithm.clip_ratio_low,
             fast_path_zero_loss_mask=False,
             logprob_type=self.cfg.algorithm.logprob_type,
             reward_type=self.cfg.algorithm.reward_type,

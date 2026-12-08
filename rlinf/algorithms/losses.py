@@ -54,9 +54,12 @@ def compute_decoupled_ppo_actor_loss(
     loss_mask_ratio: Optional[torch.Tensor] = None,
     critic_warmup: Optional[bool] = False,
     behave_weight_threshold: Optional[float] = None,
+    clip_log_ratio_min: Optional[float] = None,
+    clip_log_ratio_max: Optional[float] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """Compute actor loss for decoupled PPO with optional proximal policy anchor."""
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     assert logprobs.dtype == torch.float32, (
         "logprobs must be float32 to keep numerical stability"
     )
@@ -97,9 +100,12 @@ def compute_decoupled_ppo_actor_loss(
         "proximal_logprobs must be float32 to keep numerical stability"
     )
 
-    proximal_ratio = torch.where(
-        loss_mask, torch.exp(logprobs - proximal_logprobs), 0.0
-    )
+    log_ratio = torch.where(loss_mask, logprobs - proximal_logprobs, 0.0)
+    if clip_log_ratio_min is not None:
+        log_ratio = torch.clamp(log_ratio, min=clip_log_ratio_min)
+    if clip_log_ratio_max is not None:
+        log_ratio = torch.clamp(log_ratio, max=clip_log_ratio_max)
+    proximal_ratio = torch.where(loss_mask, torch.exp(log_ratio), 0.0)
     clipped_proximal_ratio = torch.clamp(
         proximal_ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high
     )
@@ -108,7 +114,6 @@ def compute_decoupled_ppo_actor_loss(
     pg_loss2 = -advantages * clipped_proximal_ratio
     pg_loss = torch.max(pg_loss1, pg_loss2)
 
-    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     if clip_ratio_c is not None:
         pg_loss3 = torch.sign(advantages) * clip_ratio_c * advantages
         dual_clip_mask = pg_loss3.detach() < pg_loss.detach()
@@ -151,7 +156,7 @@ def compute_decoupled_ppo_actor_loss(
     with torch.no_grad():
         clip_fraction = masked_mean((pg_loss1 < pg_loss2).float(), metric_mask)
         dual_clip_fraction = masked_mean(dual_clip_mask.float(), metric_mask)
-        proximal_approx_kl = -masked_mean(logprobs - proximal_logprobs, metric_mask)
+        proximal_approx_kl = -masked_mean(log_ratio.detach(), metric_mask)
         behav_approx_kl = -masked_mean(
             proximal_logprobs - old_logprobs, metric_behav_mask
         )
@@ -229,6 +234,7 @@ def compute_ppo_actor_loss(
     Returns:
         Tuple[torch.Tensor, Dict]: (actor_loss, metrics_dict)
     """
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     apply_importance_sampling = (
         rollout_logprobs is not None
         if importance_sampling_fix is None
@@ -348,7 +354,6 @@ def compute_ppo_actor_loss(
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
 
     policy_loss = torch.max(policy_loss1, policy_loss2)
-    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     if clip_ratio_c is not None:
         policy_loss3 = torch.sign(advantages) * clip_ratio_c * advantages
         dual_clip_mask = policy_loss3.detach() < policy_loss.detach()

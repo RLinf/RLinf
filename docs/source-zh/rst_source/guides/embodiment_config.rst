@@ -123,7 +123,7 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - 重要性比值的 PPO 上/下裁剪界（非对称裁剪）。
    * - ``algorithm.clip_ratio_c``
-     - 悲观 PPO 界的 dual-clip 常数（``null`` 或省略表示禁用；设为大于 ``1.0`` 的有限数值，如 ``3.0``，即可启用）。
+     - PPO 的 dual-clip 边界常数（``null`` 或省略表示禁用；设为大于 ``1.0`` 的有限数值，如 ``3.0``，即可启用）。
    * - ``algorithm.value_clip``
      - 价值函数裁剪阈值（PPO 价值损失）。
    * - ``algorithm.huber_delta``

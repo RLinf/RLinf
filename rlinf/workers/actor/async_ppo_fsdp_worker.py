@@ -413,8 +413,6 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                         old_logprobs=old_logprobs,
                         advantages=advantages,
                         loss_mask=loss_mask,
-                        clip_ratio_high=self.cfg.algorithm.clip_ratio_high,
-                        clip_ratio_low=self.cfg.algorithm.clip_ratio_low,
                         fast_path_zero_loss_mask=False,
                         logprob_type=self.cfg.algorithm.logprob_type,
                         reward_type=self.cfg.algorithm.reward_type,
