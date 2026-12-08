@@ -174,6 +174,7 @@ def main(cfg) -> None:
         tool_workers=tool_workers,
         session_servers=session_servers,
         session_router=session_router,
+        cluster=cluster,
     )
 
     runner.init_workers()

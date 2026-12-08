@@ -539,6 +539,28 @@ class SessionServerWorker(Worker):
         ):
             await self._engine_sessions.close_all(self._groups)
 
+    async def register_engine_url(self, server_url: str) -> bool:
+        """Attach a dynamically scaled-out rollout engine URL on the direct engine path."""
+        if not self._engine_session and self._router_client is not None:
+            return False
+        added = self._engine_sessions.register_engine_url(server_url)
+        if added:
+            self.log_info(
+                f"Session server {self._server_index} registered dynamic rollout engine {server_url}"
+            )
+        return added
+
+    async def unregister_engine_url(self, server_url: str) -> bool:
+        """Detach a scaled-in rollout engine URL from new group pinning on the direct path."""
+        if not self._engine_session and self._router_client is not None:
+            return False
+        removed = self._engine_sessions.unregister_engine_url(server_url)
+        if removed:
+            self.log_info(
+                f"Session server {self._server_index} unregistered rollout engine {server_url}"
+            )
+        return removed
+
     async def get_metrics(self) -> dict:
         """Drain the per-step counters under the ``session_server/`` prefix.
 

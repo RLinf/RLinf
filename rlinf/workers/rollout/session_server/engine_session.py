@@ -56,6 +56,8 @@ class EngineSessionManager:
 
         self._router_client: Optional[InferenceHTTPClient] = None
         self._engine_clients: list[InferenceHTTPClient] = []
+        self._engine_urls: list[str] = []
+        self._draining_indices: set[int] = set()
         self._group_engine_idx: dict[int, int] = {}
         self._engine_active_groups: list[int] = []
         self._discarded_groups: set[int] = set()
@@ -80,9 +82,37 @@ class EngineSessionManager:
         """Bind router and direct engine HTTP clients at server startup."""
         self._router_client = router_client
         self._engine_clients = list(engine_clients)
+        self._engine_urls = [
+            getattr(client, "base_url", "").rstrip("/")
+            for client in self._engine_clients
+        ]
+        self._draining_indices.clear()
         self._engine_active_groups = [0] * len(self._engine_clients)
         self._group_engine_idx.clear()
         self._discarded_groups.clear()
+
+    def register_engine_url(self, server_url: str) -> bool:
+        """Dynamically attach a newly scaled-out SGLang engine URL."""
+        norm = server_url.rstrip("/")
+        if norm in self._engine_urls:
+            idx = self._engine_urls.index(norm)
+            if idx in self._draining_indices:
+                self._draining_indices.remove(idx)
+                return True
+            return False
+        self._engine_clients.append(InferenceHTTPClient(norm, keepalive_timeout=4.0))
+        self._engine_urls.append(norm)
+        self._engine_active_groups.append(0)
+        return True
+
+    def unregister_engine_url(self, server_url: str) -> bool:
+        """Stop pinning new groups to a scaled-in SGLang engine URL."""
+        norm = server_url.rstrip("/")
+        if norm not in self._engine_urls:
+            return False
+        idx = self._engine_urls.index(norm)
+        self._draining_indices.add(idx)
+        return True
 
     async def aclose(self) -> None:
         """Close all direct engine HTTP clients and clear load-balancing state."""
@@ -92,6 +122,8 @@ class EngineSessionManager:
                 return_exceptions=True,
             )
         self._engine_clients = []
+        self._engine_urls = []
+        self._draining_indices.clear()
         self._engine_active_groups = []
         self._group_engine_idx.clear()
         self._discarded_groups.clear()
@@ -124,10 +156,14 @@ class EngineSessionManager:
                 return self._engine_clients[idx]
             if not allow_pin or group_id in self._discarded_groups:
                 return self._router_client
-            idx = min(
-                range(len(self._engine_clients)),
-                key=lambda i: self._engine_active_groups[i],
-            )
+            eligible = [
+                i
+                for i in range(len(self._engine_clients))
+                if i not in self._draining_indices
+            ]
+            if not eligible:
+                return self._router_client
+            idx = min(eligible, key=lambda i: self._engine_active_groups[i])
             self._group_engine_idx[group_id] = idx
             self._engine_active_groups[idx] += 1
             return self._engine_clients[idx]

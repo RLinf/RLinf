@@ -277,10 +277,10 @@ class RolloutScaler:
         return self._cluster
 
     def _assert_scaling_supported(self) -> None:
-        if self._runner._session_router is None:
+        if self._runner._session_router is None and not self._runner._session_servers:
             raise RuntimeError(
-                "Dynamic rollout scaling requires SGLang server/router mode "
-                "(session_server.enable=True with SGLangRouterWorker)."
+                "Dynamic rollout scaling requires SGLang server/router or "
+                "session_server direct-engine mode (session_server.enable=True)."
             )
         if not self._runner.component_placement.is_disaggregated:
             raise RuntimeError(
@@ -292,6 +292,20 @@ class RolloutScaler:
                 f"Dynamic rollout scaling requires rollout.sglang.backend_type='server', "
                 f"got {backend_type!r}."
             )
+
+    def _register_rollout_url(self, url: str) -> None:
+        if self._runner._session_router is not None:
+            self._runner._session_router.register_server(url).wait()
+        for server in self._runner._session_servers or []:
+            if hasattr(server, "register_engine_url"):
+                server.register_engine_url(url).wait()
+
+    def _unregister_rollout_url(self, url: str) -> None:
+        if self._runner._session_router is not None:
+            self._runner._session_router.unregister_server(url).wait()
+        for server in self._runner._session_servers or []:
+            if hasattr(server, "unregister_engine_url"):
+                server.unregister_engine_url(url).wait()
 
     def _record_event(
         self,
@@ -698,7 +712,7 @@ class RolloutScaler:
             for item in promoted:
                 for inst_id in item.instance_ids:
                     url = item.url_by_instance[inst_id]
-                    self._runner._session_router.register_server(url).wait()
+                    self._register_rollout_url(url)
                     registered_urls.append(url)
                 if item.request.max_inflight_groups is not None:
                     new_max_inflight = item.request.max_inflight_groups
@@ -738,7 +752,7 @@ class RolloutScaler:
         except BaseException as exc:
             for url in registered_urls:
                 try:
-                    self._runner._session_router.unregister_server(url).wait()
+                    self._unregister_rollout_url(url)
                 except Exception:
                     pass
             self.rollback_promoted_scale_outs(promoted, exc)
@@ -825,7 +839,7 @@ class RolloutScaler:
 
             # 1. Stop routing new traffic to the instances being removed.
             for url in urls:
-                self._runner._session_router.unregister_server(url).wait()
+                self._unregister_rollout_url(url)
 
             # 2. Best-effort drain in-flight requests, then abort any stragglers.
             self._drain_or_abort_instances(entry_ranks, req.drain_timeout_s)

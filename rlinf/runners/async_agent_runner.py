@@ -152,10 +152,11 @@ class AsyncAgentRunner(AgentRunner):
             self.global_steps,
         )
         # Dynamic rollout scaling controller (enabled whenever the HTTP router
-        # path is active; watches an optional out-of-band control file when
-        # configured and also exposes direct programmatic scale-out / scale-in).
+        # or direct session-server path is active; watches an optional
+        # out-of-band control file when configured and also exposes direct
+        # programmatic scale-out / scale-in).
         self._rollout_scaler: Optional[RolloutScaler] = None
-        if self._session_router is not None:
+        if self._session_router is not None or self._session_servers is not None:
             control_file = cfg.runner.get("rollout_scale_control_file", None)
             if control_file is None and cfg.runner.get(
                 "enable_dynamic_rollout_scaling", False
