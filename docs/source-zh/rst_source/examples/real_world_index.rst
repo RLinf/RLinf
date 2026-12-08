@@ -58,6 +58,13 @@
      - ✓
      - —
      - :doc:`ARX X5 指南 <embodied/arx5>`
+   * - 天机 CCS-680
+     - ✓
+     - —
+     - ✓
+     - —
+     - —
+     - :doc:`天机 CCS-680 <embodied/tianji>`
    * - Dexmal DOS-W1
      - ✓
      - ✓
@@ -183,6 +190,12 @@
 
 .. grid:: 1 2 3 3
    :gutter: 3
+
+   .. grid-item-card:: 天机 CCS-680
+      :link: embodied/tianji
+      :link-type: doc
+
+      按实测位姿保持双臂，采集左右腕部图像与关节反馈。
 
    .. grid-item-card:: Dexmal DOS-W1
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dos-w1.png

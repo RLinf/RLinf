@@ -1,0 +1,40 @@
+defaults:
+  - realworld_tianji_hold
+  - _self_
+
+runner:
+  logger:
+    log_path: ./results/tianji_pico
+    experiment_name: tianji_pico
+  num_data_episodes: 1
+  collection_target: successful
+
+env:
+  group_name: TianjiPicoEnvGroup
+  eval:
+    teleop: pico
+    max_episode_steps: 1800
+    max_steps_per_rollout_epoch: 1800
+    pico:
+      zmq_addr: tcp://127.0.0.1:5557
+      max_stale_s: 0.25
+      position_scale: 1.2
+      grip_threshold: 0.9
+      gripper_toggle_buttons: [Y, B]  # Left and right rising edges.
+      gripper_closed_m: 0.0
+      gripper_open_m: 0.10
+      max_position_step_m: 0.02
+      max_rotation_step_rad: 0.15
+    tianji_episode:
+      enabled: true
+      start_button: X
+      success_button: X
+      failure_button: null
+    override_cfg:
+      # An operator can try the same handheld against the dummy arms first.
+      is_dummy: true
+      step_frequency: 30.0
+      manual_episode_control_only: true
+    data_collection:
+      only_success: true
+      pickle_action_key: accepted_action

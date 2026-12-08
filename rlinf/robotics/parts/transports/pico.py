@@ -118,6 +118,7 @@ class PicoExpert:
         timeout_ms: int = 1000,
         reconnect_interval_ms: int = 500,
         max_stale_s: float = 0.25,
+        require_timestamp: bool = False,
         calibration: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if zmq_config is None:
@@ -166,6 +167,12 @@ class PicoExpert:
             float(zmq_cfg.get("reconnect_interval_ms", reconnect_interval_ms)) / 1000.0
         )
         self.max_stale_s = float(max_stale_s)
+        self.require_timestamp = require_timestamp
+        self._clock = time.monotonic if require_timestamp else time.time
+        self._stream_epoch = 0
+        self._was_gripping = [False, False]
+        self._release_seq = [0, 0]
+        self._both_released_seq = 0
 
         calibration_cfg = dict(calibration or {})
         self.calibration_enabled = bool(calibration_cfg.get("enabled", True))
@@ -202,6 +209,7 @@ class PicoExpert:
         self._last_timestamp_ns: Optional[int] = None
         self._button_events: deque[str] = deque(maxlen=64)
         self._previous_buttons: dict[str, bool] = {}
+        self._button_press_counts: dict[str, int] = {}
 
         self._context = None
         self._socket = None
@@ -232,7 +240,7 @@ class PicoExpert:
         with self._lock:
             return (
                 self._latest_data is not None
-                and time.time() - self._last_update_time <= self.max_stale_s
+                and self._clock() - self._last_update_time <= self.max_stale_s
             )
 
     def start(self) -> None:
@@ -422,24 +430,7 @@ class PicoExpert:
             try:
                 msg_bytes = self._socket.recv()
                 data = json.loads(msg_bytes.decode("utf-8"))
-                raw_ts = data.get("timestamp_ns")
-                ts_ns = int(raw_ts) if isinstance(raw_ts, (int, float)) else None
-                now = time.time()
-                buttons = data.get("buttons", {})
-                if not isinstance(buttons, Mapping):
-                    buttons = {}
-                current_buttons = {
-                    str(name): bool(pressed) for name, pressed in buttons.items()
-                }
-                with self._lock:
-                    for name, pressed in current_buttons.items():
-                        if pressed and not self._previous_buttons.get(name, False):
-                            self._button_events.append(name)
-                    self._previous_buttons = current_buttons
-                    self._latest_data = data
-                    if ts_ns is None or ts_ns != self._last_timestamp_ns:
-                        self._last_timestamp_ns = ts_ns
-                        self._last_update_time = now
+                self._accept_packet(data)
             except zmq.error.Again:
                 continue
             except Exception as exc:
@@ -448,6 +439,80 @@ class PicoExpert:
                 logger.warning("Error receiving PICO data: %s", exc)
                 time.sleep(self.reconnect_interval_s)
 
+    def _accept_packet(self, data: Mapping[str, Any]) -> None:
+        raw_ts = data.get("timestamp_ns")
+        if self.require_timestamp and (type(raw_ts) is not int or raw_ts <= 0):
+            return
+        ts_ns = int(raw_ts) if isinstance(raw_ts, (int, float)) else None
+        buttons = data.get("buttons", {})
+        current = (
+            {str(name): bool(pressed) for name, pressed in buttons.items()}
+            if isinstance(buttons, Mapping)
+            else {}
+        )
+        with self._lock:
+            now = self._clock()
+            if self.require_timestamp:
+                if (
+                    self._last_timestamp_ns is not None
+                    and ts_ns <= self._last_timestamp_ns
+                ):
+                    return
+                if (
+                    self._latest_data is None
+                    or now - self._last_update_time > self.max_stale_s
+                ):
+                    # A button already held when the link opens is not a new press.
+                    self._stream_epoch += 1
+                    self._button_events.clear()
+                    self._button_press_counts.clear()
+                    self._previous_buttons = current
+                    self._was_gripping = [False, False]
+                had_grip = any(self._was_gripping)
+                for i, side in enumerate(("left", "right")):
+                    controller = data.get(f"{side}_controller")
+                    grip = (
+                        controller.get("grip")
+                        if isinstance(controller, Mapping)
+                        else None
+                    )
+                    gripping = (
+                        isinstance(grip, (float, int))
+                        and self.control_threshold < grip <= 1.0
+                    )
+                    if self._was_gripping[i] and not gripping:
+                        self._release_seq[i] += 1
+                    self._was_gripping[i] = gripping
+                if had_grip and not any(self._was_gripping):
+                    self._both_released_seq += 1
+            for name, pressed in current.items():
+                if pressed and not self._previous_buttons.get(name, False):
+                    self._button_events.append(name)
+                    self._button_press_counts[name] = (
+                        self._button_press_counts.get(name, 0) + 1
+                    )
+            self._previous_buttons = current
+            self._latest_data = dict(data)
+            if ts_ns is None or ts_ns != self._last_timestamp_ns:
+                self._last_timestamp_ns = ts_ns
+                self._last_update_time = now
+
+    def get_packet(self) -> dict[str, Any] | None:
+        """Read both raw OpenXR hands from the same fresh publisher frame."""
+        with self._lock:
+            if (
+                self._latest_data is None
+                or self._clock() - self._last_update_time > self.max_stale_s
+            ):
+                return None
+            return {
+                **self._latest_data,
+                "stream_epoch": self._stream_epoch,
+                "release_seq": tuple(self._release_seq),
+                "both_released_seq": self._both_released_seq,
+                "button_press_counts": self._button_press_counts.copy(),
+            }
+
     def pop_button_presses(self) -> list[str]:
         """Return rising-edge button presses since the previous poll.
 
@@ -455,6 +520,11 @@ class PicoExpert:
         button taps are retained instead of being lost between ``env.step`` calls.
         """
         with self._lock:
+            if (
+                self.require_timestamp
+                and self._clock() - self._last_update_time > self.max_stale_s
+            ):
+                self._button_events.clear()
             presses = list(self._button_events)
             self._button_events.clear()
         return presses
@@ -463,7 +533,7 @@ class PicoExpert:
         with self._lock:
             if self._latest_data is None:
                 return None
-            if time.time() - self._last_update_time > self.max_stale_s:
+            if self._clock() - self._last_update_time > self.max_stale_s:
                 return None
             return dict(self._latest_data)
 

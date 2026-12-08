@@ -120,6 +120,7 @@
   AgileX Piper <rst_source/examples/embodied/piper>
   ARX X5 <rst_source/examples/embodied/arx5>
   Dexmal DOS-W1 <rst_source/examples/embodied/dosw1>
+  天机 CCS-680 <rst_source/examples/embodied/tianji>
   Franka（双臂） <rst_source/examples/embodied/dual_franka_index>
   Franka（单臂） <rst_source/examples/embodied/franka_index>
   GimArm <rst_source/examples/embodied/gim_arm>

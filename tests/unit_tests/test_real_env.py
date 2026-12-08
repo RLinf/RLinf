@@ -7057,3 +7057,646 @@ def test_data_collector_stop_propagates_teardown_exception():
 
     with pytest.raises(RuntimeError, match="park failed"):
         asyncio.run(run_and_stop())
+
+
+def test_tianji_real_collection_resolves_front_gripper_aperture():
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.scheduler.cluster.config import ClusterConfig
+
+    config_dir = _ROOT / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(config_name="realworld_tianji_collect_data_pico_real")
+    cluster = ClusterConfig.from_dict_cfg(cfg.cluster)
+    station = cluster.node_groups[0].hardware.configs[0]
+    assert station.front_gripper_aperture_m == cfg.env.eval.pico.gripper_open_m == 0.10
+
+
+def test_tianji_dummy_through_real_env_factory():
+    from rlinf.envs import get_env_cls
+
+    config = OmegaConf.load(
+        _ROOT / "examples/embodiment/config/env/realworld_tianji_tcp.yaml"
+    )
+    config.max_episode_steps = 1
+    env = get_env_cls(config.env_type, config)(
+        config, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
+    )
+    try:
+        first, _ = env.reset()
+        hold = env.get_hold_actions(np.zeros((1, 14), dtype=np.float32))
+        np.testing.assert_allclose(hold, first["states"].numpy())
+        assert first["main_images"].shape == (1, 240, 320, 3)
+        assert first["extra_view_images"].shape == (1, 1, 240, 320, 3)
+        assert hold[0, 0] != 0.0
+        target = hold.copy()
+        target[0, 0] += 0.001
+        result, reward, terminated, truncated, info = env.step(target)
+        np.testing.assert_allclose(result["states"].numpy(), target)
+        np.testing.assert_allclose(info["accepted_action"][0], target[0])
+        assert reward.item() == 0 and not terminated.item() and truncated.item()
+        retained, _ = env.reset()
+        np.testing.assert_array_equal(retained["states"], result["states"])
+        for width in (-0.001, 0.151):
+            bad = target.copy()
+            bad[0, 6] = width
+            with pytest.raises(ValueError, match="aperture"):
+                env.step(bad)
+    finally:
+        env.close()
+
+
+def test_tianji_hold_uses_existing_gripper_commands_and_fresh_feedback(
+    monkeypatch, tmp_path, tianji_pico_frame
+):
+    import yaml
+
+    from rlinf.envs.real.tianji import TianjiTCPEnv
+    from rlinf.envs.real.tianji import pico as tianji_pico
+    from rlinf.robotics.parts.tianji.device import TianjiDevice, load_profile
+    from rlinf.robotics.robots.tianji import TianjiConfig
+
+    # Supply the open vendor handle. The real registered robot, RLinf connection,
+    # observation, and freshness checks run as they would on the NUC.
+    profile = load_profile(None)
+    profile["fingers"]["left"]["camera_resolution"] = "160x120"
+    profile_path = tmp_path / "station.yaml"
+    profile_path.write_text(yaml.safe_dump(profile))
+    measured = np.arange(14, dtype=np.float32) * 0.01
+    jaws = np.array([0.043, 0.058], dtype=np.float32)
+    close = Mock()
+    handle = SimpleNamespace(
+        error=None,
+        stop=threading.Event(),
+        sampled_at=time.monotonic(),
+        stale=10.0,
+        condition=threading.Condition(),
+        snapshot={
+            "state": measured,
+            "joint_state": np.zeros(14, dtype=np.float32),
+            "gripper_targets": jaws,
+            "left_wrist_view": np.zeros((120, 160, 3), dtype=np.uint8),
+            "right_wrist_view": np.zeros((240, 320, 3), dtype=np.uint8),
+        },
+        close=close,
+    )
+    monkeypatch.setattr(TianjiDevice, "_open", lambda self: handle)
+    env = TianjiTCPEnv(
+        {"is_dummy": False},
+        robot_info=_robot_info(
+            TianjiConfig(node_rank=0, profile_path=str(profile_path))
+        ),
+    )
+    try:
+        observation, info = env.reset()
+        assert env.observation_space.contains(observation)
+        assert observation["frames"]["left_wrist_view"].shape == (120, 160, 3)
+        assert observation["frames"]["right_wrist_view"].shape == (240, 320, 3)
+        np.testing.assert_array_equal(
+            observation["state"]["tcp_gripper_pose"], measured
+        )
+        np.testing.assert_array_equal(info["gripper_targets"], jaws)
+        expected = measured.copy()
+        expected[[6, 13]] = jaws
+        np.testing.assert_array_equal(env.get_hold_action(np.zeros(14)), expected)
+        accepted = Mock(side_effect=lambda cmd: {"arms": cmd["arms"].copy()})
+        monkeypatch.setattr(env.station, "send_action", accepted)
+        reader = Mock()
+        monkeypatch.setattr(tianji_pico, "PicoExpert", lambda **kwargs: reader)
+        teleop = tianji_pico.TianjiPicoWrapper(env, config={})
+        for packet, tracking in (
+            (tianji_pico_frame(), (False, False)),
+            (tianji_pico_frame(right={"grip": 1.0}), (False, False)),
+            (tianji_pico_frame(right={"grip": 1.0}), (False, True)),
+            (tianji_pico_frame(left={"trigger": 1.0}), (False, False)),
+            (None, (False, False)),
+        ):
+            reader.get_packet.return_value = packet
+            teleop.step(expected)
+            assert accepted.call_args.args[0]["tracking"] == tracking
+        env.step(expected)
+        assert set(accepted.call_args.args[0]) == {"arms"}
+        handle.sampled_at -= 20
+        with pytest.raises(TimeoutError):
+            env.get_hold_action()
+    finally:
+        env.close()
+    close.assert_called_once_with()
+
+
+@pytest.fixture
+def tianji_pico_frame():
+    """Produce one fresh OpenXR PUB packet for each simulated controller poll."""
+    from itertools import count
+
+    from scipy.spatial.transform import Rotation
+
+    stamps = count(1)
+
+    def frame(*, left=None, right=None, yaw=0.0, epoch=1, buttons=None):
+        neutral = {
+            "position": [0.02, 1.25, -0.30],
+            "orientation": [0.0, 0.0, 0.0, 1.0],
+            "grip": 0.0,
+            "trigger": 0.0,
+            "axis": [0.0, 0.0],
+        }
+        return {
+            "timestamp_ns": next(stamps),
+            "stream_epoch": epoch,
+            "headset_pose": [0.0, 1.60, 0.0, *Rotation.from_euler("y", yaw).as_quat()],
+            "left_controller": {**neutral, **(left or {})},
+            "right_controller": {**neutral, **(right or {})},
+            "buttons": buttons or {},
+        }
+
+    return frame
+
+
+@pytest.fixture
+def tianji_pico_hold():
+    # Measured TCP and last commanded jaw targets as supplied by get_hold_action.
+    return np.array(
+        [
+            0.2,
+            0.3,
+            -0.4,
+            0.3,
+            -0.4,
+            0.7,
+            0.055,
+            0.19,
+            -0.3,
+            -0.4,
+            -0.5,
+            0.2,
+            0.3,
+            0.045,
+        ],
+        dtype=np.float32,
+    )
+
+
+@pytest.mark.parametrize(
+    "xr_axis,world_direction", [(0, (0, -1, 0)), (1, (0, 0, 1)), (2, (-1, 0, 0))]
+)
+def test_tianji_pico_world_tcp_frame_and_quaternion_order(
+    xr_axis, world_direction, tianji_pico_frame, tianji_pico_hold
+):
+    from scipy.spatial.transform import Rotation
+
+    from rlinf.envs.real.tianji.pico import TianjiPicoConfig, TianjiPicoMapper
+
+    mapper = TianjiPicoMapper(TianjiPicoConfig())
+    hold = tianji_pico_hold
+    dt = 0.02
+    position = np.array([0.20, 1.25, -0.3])
+    anchor = Rotation.from_euler("yz", [0.4, -0.6])
+    hand = {
+        "grip": 1.0,
+        "position": position.tolist(),
+        "orientation": anchor.as_quat().tolist(),
+    }
+    mapper.map(tianji_pico_frame(), hold, dt)
+    start, _ = mapper.map(tianji_pico_frame(left=hand), hold, dt)
+    assert mapper.tracking == (False, False)
+    np.testing.assert_allclose(start, hold, atol=1e-6)
+
+    # Heading-relative OpenXR right/up/back are -Y/+Z/-X in RLinf world.
+    # The turn is about a world axis even when grip starts with a tilted wrist.
+    xr_direction = np.eye(3)[xr_axis]
+    world_direction = np.asarray(world_direction)
+    angle = 0.04
+    turned = Rotation.from_rotvec(xr_direction * angle) * anchor
+    hand.update(
+        position=(position + xr_direction * 0.005).tolist(),
+        orientation=turned.as_quat().tolist(),
+    )
+    moved, active = mapper.map(tianji_pico_frame(left=hand), hold, dt)
+    assert active and moved.shape == (14,)
+    assert mapper.tracking == (True, False)
+    np.testing.assert_allclose(
+        moved[:3] - hold[:3], world_direction * 1.2 * 0.005, atol=1e-6
+    )
+    expected = Rotation.from_rotvec(world_direction * angle) * Rotation.from_euler(
+        "xyz", hold[3:6]
+    )
+    np.testing.assert_allclose(
+        Rotation.from_euler("xyz", moved[3:6]).as_matrix(),
+        expected.as_matrix(),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(moved[6:], hold[6:], atol=1e-6)
+
+
+def test_tianji_pico_shares_heading_until_both_grips_release(
+    tianji_pico_frame, tianji_pico_hold
+):
+    from rlinf.envs.real.tianji.pico import TianjiPicoConfig, TianjiPicoMapper
+
+    mapper = TianjiPicoMapper(TianjiPicoConfig())
+    hold = tianji_pico_hold
+    grip = {"grip": 1.0, "position": [0.0, 1.1, -0.3]}
+    moved = {**grip, "position": [0.005, 1.1, -0.3]}
+    mapper.map(tianji_pico_frame(), hold, 0.02)
+    mapper.map(tianji_pico_frame(left=grip, yaw=np.pi / 2), hold, 0.02)
+    mapper.map(tianji_pico_frame(left=grip, right=grip, yaw=0.0), hold, 0.02)
+    target, _ = mapper.map(
+        tianji_pico_frame(left=moved, right=moved, yaw=-0.2), hold, 0.02
+    )
+    for i in (0, 7):
+        np.testing.assert_allclose(
+            target[i : i + 3] - hold[i : i + 3], [-0.006, 0, 0], atol=1e-6
+        )
+
+    released, _ = mapper.map(tianji_pico_frame(), target, 0.02)
+    mapper.map(tianji_pico_frame(right=grip, yaw=0), released, 0.02)
+    reacquired, _ = mapper.map(
+        tianji_pico_frame(right=moved, yaw=np.pi / 2), released, 0.02
+    )
+    np.testing.assert_allclose(reacquired[:7], released[:7], atol=1e-6)
+    np.testing.assert_allclose(
+        reacquired[7:10] - released[7:10], [0, -0.006, 0], atol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "interrupt", ["timeout", "stream_restart", "invalid_quaternion"]
+)
+def test_tianji_pico_requires_reclutch_after_tracking_loss(
+    interrupt, tianji_pico_frame, tianji_pico_hold
+):
+    from rlinf.envs.real.tianji.pico import TianjiPicoConfig, TianjiPicoMapper
+
+    mapper = TianjiPicoMapper(TianjiPicoConfig())
+    hold = tianji_pico_hold
+    grip = {"grip": 1.0}
+    start, _ = mapper.map(tianji_pico_frame(left=grip), hold, 0.02)
+    np.testing.assert_allclose(start, hold)
+    mapper.map(tianji_pico_frame(), hold, 0.02)
+    mapper.map(tianji_pico_frame(left=grip), hold, 0.02)
+    moved = {**grip, "position": [0.02, 1.255, -0.3]}
+    target, active = mapper.map(tianji_pico_frame(left=moved), hold, 0.02)
+    assert active and target[2] > hold[2]
+    epoch = 2 if interrupt == "stream_restart" else 1
+    if interrupt == "timeout":
+        invalid = None
+    elif interrupt == "stream_restart":
+        invalid = tianji_pico_frame(left=moved, epoch=epoch)
+    else:
+        invalid = tianji_pico_frame(left={**moved, "orientation": [0, 0, 0, 0]})
+    held, _ = mapper.map(invalid, target, 0.02)
+    assert mapper.tracking == (False, False)
+    np.testing.assert_allclose(held, target, atol=1e-6)
+    far = {**grip, "position": [0.35, 1.45, -0.2]}
+    still_held, _ = mapper.map(tianji_pico_frame(left=far, epoch=epoch), target, 0.02)
+    np.testing.assert_allclose(still_held, target, atol=1e-6)
+    mapper.map(tianji_pico_frame(epoch=epoch), target, 0.02)
+    reclutched, _ = mapper.map(tianji_pico_frame(left=far, epoch=epoch), target, 0.02)
+    np.testing.assert_allclose(reclutched, target, atol=1e-6)
+    fresh_move = {**far, "position": [0.35, 1.455, -0.2]}
+    after, _ = mapper.map(tianji_pico_frame(left=fresh_move, epoch=epoch), target, 0.02)
+    np.testing.assert_allclose(after[2] - target[2], 0.006, atol=1e-6)
+
+
+def test_tianji_pico_independent_latched_jaws_and_step_limits(
+    tianji_pico_frame, tianji_pico_hold
+):
+    from scipy.spatial.transform import Rotation
+
+    from rlinf.envs.real.tianji.pico import TianjiPicoConfig, TianjiPicoMapper
+
+    mapper = TianjiPicoMapper(TianjiPicoConfig())
+    hold = tianji_pico_hold
+    mapper.map(tianji_pico_frame(), hold, 0.02)
+    close, _ = mapper.map(tianji_pico_frame(left={"trigger": 0.8}), hold, 0.02)
+    assert mapper.tracking == (False, False)
+    assert 0 < hold[6] - close[6] <= 0.004001
+    assert close[13] == pytest.approx(hold[13])
+    next_close, _ = mapper.map(tianji_pico_frame(), close, 0.02)
+    assert next_close[6] < close[6]
+    opening, _ = mapper.map(
+        tianji_pico_frame(left={"axis": [0.0, 1.0]}, right={"axis": [0.0, -1.0]}),
+        next_close,
+        0.02,
+    )
+    assert opening[6] > next_close[6] and opening[13] < next_close[13]
+
+    mapper.map(tianji_pico_frame(right={"grip": 1.0}), opening, 0.02)
+    jumped, _ = mapper.map(
+        tianji_pico_frame(
+            right={
+                "grip": 1.0,
+                "position": [0.85, 1.6, -0.01],
+                "orientation": Rotation.from_euler("x", 1.4).as_quat().tolist(),
+            }
+        ),
+        opening,
+        0.02,
+    )
+    assert 0 < np.linalg.norm(jumped[7:10] - opening[7:10]) <= 0.020001
+    turn = (
+        Rotation.from_euler("xyz", jumped[10:13])
+        * Rotation.from_euler("xyz", opening[10:13]).inv()
+    )
+    assert 0 < turn.magnitude() <= 0.150001
+
+
+def test_tianji_pico_face_buttons_toggle_once_per_press(
+    monkeypatch, tianji_pico_frame, tianji_pico_hold
+):
+    from rlinf.envs.real.tianji.pico import TianjiPicoConfig, TianjiPicoMapper
+    from rlinf.robotics.parts.transports.pico import PicoExpert
+
+    monkeypatch.setattr(PicoExpert, "start", lambda self: None)
+    reader = PicoExpert(require_timestamp=True)
+    now = 0.0
+    reader._clock = lambda: now
+    mapper = TianjiPicoMapper(TianjiPicoConfig(gripper_toggle_buttons=("Y", "B")))
+    hold = tianji_pico_hold.copy()
+    hold[[6, 13]] = 0.05
+
+    def send(*keys):
+        # Analog inputs stay active to prove they cannot also drive these jaws.
+        analog = {"trigger": 1.0, "axis": [0.0, 1.0]}
+        reader._accept_packet(
+            tianji_pico_frame(
+                left=analog, right=analog, buttons=dict.fromkeys(keys, True)
+            )
+        )
+
+    def step():
+        nonlocal hold
+        hold, _ = mapper.map(reader.get_packet(), hold, 0.02)
+        assert mapper.tracking == (False, False)
+        return hold[[6, 13]] * 1000
+
+    send("B")  # Already down when the headset first connects.
+    np.testing.assert_allclose(step(), [50, 50])
+    send()
+    send("B", "X")
+    send()  # A complete tap between control ticks.
+    assert reader.pop_button_presses() == ["B", "X"]
+    np.testing.assert_allclose(step(), [50, 46])
+    send("Y", "B")  # Right reverses mid-stroke while left starts closing.
+    np.testing.assert_allclose(step(), [46, 50])
+    for _ in range(30):
+        send("Y", "B")
+        result = step()
+    np.testing.assert_allclose(result, [0, 100], atol=1e-4)
+    send()
+    send("Y")
+    send()
+    send("Y")  # Two left taps within one tick restore its closed goal.
+    np.testing.assert_allclose(step(), [0, 100], atol=1e-4)
+
+    now += 1.0  # Reconnect with both buttons held. A fresh tap is required.
+    send("Y", "B")
+    np.testing.assert_allclose(step(), [0, 100], atol=1e-4)
+    send()
+    send("Y")
+    np.testing.assert_allclose(step(), [4, 100], atol=1e-4)
+
+
+def test_tianji_optional_a_return_between_saved_episodes(
+    monkeypatch, tianji_pico_frame
+):
+    from rlinf.envs.real.tianji.pico import TianjiPicoWrapper
+    from rlinf.envs.real.tianji.pico_episode import TianjiPicoEpisode
+    from rlinf.envs.real.tianji.tcp import TianjiTCPEnv
+    from rlinf.robotics.parts.transports.pico import PicoExpert
+
+    monkeypatch.setattr(PicoExpert, "start", lambda self: None)
+    base = TianjiTCPEnv({"is_dummy": True})
+    teleop = TianjiPicoWrapper(base, config={"gripper_toggle_buttons": ("Y", "B")})
+    episode = TianjiPicoEpisode(teleop, max_record_steps=1800, return_button="A")
+    action = np.zeros(14, np.float32)
+    reader = teleop.pico_reader
+    grip = {"grip": 1.0}
+    clock = [0.0]
+    monkeypatch.setattr(reader, "_clock", lambda: clock[0])
+
+    def send(*buttons, right=None):
+        reader._accept_packet(
+            tianji_pico_frame(buttons=dict.fromkeys(buttons, True), right=right)
+        )
+
+    def step(*buttons, right=None):
+        send(*buttons, right=right)
+        return episode.step(action)[-1]["pico_episode_event"]
+
+    returned = []
+    move = base.return_to_front
+
+    def return_during_press():
+        returned.append(True)
+        move()
+        # Motion runs on the station. The reader still queues edges in parallel.
+        send()
+        send("X", "A", "B", "Y", right=grip)
+
+    monkeypatch.setattr(base, "return_to_front", return_during_press)
+
+    try:
+        episode.reset()
+        step()
+        step("A")  # Disabled before a successful take.
+        assert not returned
+        step()
+        assert step("X") == "start"
+        step("A")
+        step()
+        assert step("X") == "end_success"
+        assert not returned
+
+        # An A tap after the stop edge, before env.reset(), must be retained.
+        send()
+        send("A")
+        episode.reset()
+        home = base.get_hold_action()
+        offset = home.copy()
+        offset[0] += 0.03
+        offset[[6, 13]] = [0.021, 0.087]
+        base.step(offset)
+        assert step("A") is None
+        assert len(returned) == 1
+        assert step("X", "A", "B", "Y", right=grip) is None
+        assert (
+            step("X", "A", "B", "Y", right={**grip, "position": [0.2, 1.25, -0.3]})
+            is None
+        )
+        actual = base.get_hold_action()
+        expected = home.copy()
+        expected[[6, 13]] = offset[[6, 13]]
+        np.testing.assert_allclose(actual, expected)
+        assert len(returned) == 1
+        step()
+        assert step("X") == "start"
+        step()
+        assert step("X") == "end_success"
+        send()
+        send("A")
+        episode.reset()
+        clock[0] += 1  # Do not replay a queued return from the previous stream.
+        assert step("A") is None
+        assert len(returned) == 1
+        step()
+        assert step("X") == "start"  # X still works without returning first.
+    finally:
+        episode.close()
+
+
+@pytest.mark.parametrize("discard", [False, True], ids=["x-saves", "explicit-discard"])
+def test_tianji_pico_registered_collection_replays_only_accepted_actions(
+    monkeypatch, tmp_path, tianji_pico_frame, discard
+):
+    import json
+
+    from hydra import compose, initialize_config_dir
+    from robot_mocks.teleop import vr
+
+    from rlinf.envs import get_env_cls
+    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+    from rlinf.robotics.parts.transports import pico as transport
+
+    source = vr()
+    monkeypatch.setattr(transport, "zmq", source)
+    with initialize_config_dir(
+        config_dir=str(_ROOT / "examples/embodiment/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name="realworld_tianji_collect_data_pico")
+    config = cfg.env.eval
+    assert config.override_cfg.is_dummy
+    if discard:
+        config.tianji_episode.failure_button = "B"
+    robot = get_env_cls(config.env_type, config)(
+        config, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
+    )
+    env = CollectEpisode(
+        robot,
+        save_dir=str(tmp_path),
+        robot_type="tianji",
+        only_success=config.data_collection.only_success,
+        pickle_action_key=config.data_collection.pickle_action_key,
+    )
+    zeros = np.zeros((1, 14), dtype=np.float32)
+    reader = robot.env.envs[0].get_wrapper_attr("pico_reader")
+
+    def send(frame):
+        source.packets.append(json.dumps(frame))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            data = reader.get_packet()
+            if data and data["timestamp_ns"] == frame["timestamp_ns"]:
+                return
+            time.sleep(0.002)
+        pytest.fail("The Tianji receiver did not deliver the published frame")
+
+    try:
+        initial, _ = env.reset()
+        assert len(source.sockets) == 1
+        send(tianji_pico_frame())
+        untracked = tianji_pico_frame(buttons={"X": True})
+        del untracked["right_controller"]
+        send(untracked)
+        _, _, _, _, idle_info = env.step(zeros)
+        assert idle_info["pre_record"][0] and idle_info["pico_episode_event"][0] is None
+
+        # Move the right arm before the X edge. Preview must update physical
+        # actions and the starting observation without writing them to the take.
+        for preview in (
+            tianji_pico_frame(),
+            tianji_pico_frame(right={"grip": 1.0}),
+            tianji_pico_frame(right={"grip": 1.0, "position": [0.024, 1.25, -0.30]}),
+        ):
+            send(preview)
+            aligned, _, _, _, preview_info = env.step(zeros)
+            assert preview_info["pre_record"][0]
+        assert aligned["states"][0, 8] - initial["states"][0, 8] == pytest.approx(
+            -0.0048, abs=1e-6
+        )
+        send(tianji_pico_frame(buttons={"X": True}))
+        marked, _, _, _, start_info = env.step(zeros)
+        assert (
+            start_info["pico_episode_event"][0] == "start"
+            and start_info["record_reset"][0]
+        )
+
+        expected = []
+        for frame in (
+            tianji_pico_frame(buttons={"X": True}),
+            tianji_pico_frame(left={"grip": 1.0}),
+            tianji_pico_frame(left={"grip": 1.0, "position": [0.024, 1.25, -0.30]}),
+            # A Y/A/B press cannot save the take. B can be assigned explicitly to discard.
+            tianji_pico_frame(buttons={"Y": True, "A": True, "B": not discard}),
+            tianji_pico_frame(),
+            tianji_pico_frame(buttons={"B" if discard else "X": True}),
+        ):
+            send(frame)
+            obs, reward, terminated, _, info = env.step(zeros)
+            expected.append(np.asarray(info["accepted_action"][0]).copy())
+            np.testing.assert_allclose(obs["states"][0], expected[-1])
+        assert terminated.item()
+        assert reward.item() == (not discard)
+        np.testing.assert_allclose(expected[0], marked["states"][0])
+        # The recording wrapper and the jaws independently see each edge.
+        assert expected[3][6] < expected[2][6]
+        if discard:
+            assert expected[-1][13] == pytest.approx(expected[2][13])
+        else:
+            assert expected[3][13] < expected[2][13]
+        assert expected[2][1] - expected[0][1] == pytest.approx(-0.0048, abs=1e-6)
+        np.testing.assert_allclose(expected[2][7:], expected[0][7:])
+    finally:
+        env.close()
+    assert source.sockets[0].closed
+    files = list(tmp_path.rglob("*.pkl"))
+    if not discard:
+        assert len(files) == 1
+        with files[0].open("rb") as stream:
+            episode = pickle.load(stream)
+        np.testing.assert_allclose(episode["actions"], expected)
+        np.testing.assert_allclose(
+            episode["observations"][0]["states"], marked["states"][0]
+        )
+    else:
+        assert not files
+
+
+@pytest.mark.parametrize("other_held", [False, True])
+def test_tianji_pico_fast_regrip_reanchors_between_steps(
+    monkeypatch, tianji_pico_frame, tianji_pico_hold, other_held
+):
+    from rlinf.envs.real.tianji.pico import TianjiPicoConfig, TianjiPicoMapper
+    from rlinf.robotics.parts.transports.pico import PicoExpert
+
+    monkeypatch.setattr(PicoExpert, "start", lambda self: None)
+    reader = PicoExpert(require_timestamp=True, control_threshold=0.9)
+    mapper = TianjiPicoMapper(TianjiPicoConfig())
+    hold = tianji_pico_hold
+    stamp = 0
+
+    def sample(x, grip, yaw=0, *, process=True, right=False):
+        nonlocal stamp
+        packet = tianji_pico_frame(
+            left={"position": [x, 1.1, -0.3], "grip": float(grip)},
+            right={"grip": float(right)},
+            yaw=yaw,
+        )
+        stamp += 1
+        reader._accept_packet({**packet, "timestamp_ns": stamp})
+        if process:
+            return mapper.map(reader.get_packet(), hold, 0.02)[0]
+        return None
+
+    sample(0, False)
+    sample(0, True, right=other_held)
+    sample(0.004, True, right=other_held)
+    # The next pose is from a new clutch; the environment saw no released frame.
+    sample(0.1, False, process=False, right=other_held)
+    regrip = sample(0.3, True, np.pi / 2, right=other_held)
+    np.testing.assert_allclose(regrip[:6], hold[:6], atol=1e-6)
+    assert not mapper.tracking[0]
+    moved = sample(0.305, True, np.pi / 2, right=other_held)
+    expected = [0, -0.006, 0] if other_held else [-0.006, 0, 0]
+    np.testing.assert_allclose(moved[:3] - hold[:3], expected, atol=1e-6)

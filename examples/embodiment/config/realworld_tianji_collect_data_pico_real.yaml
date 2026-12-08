@@ -1,0 +1,41 @@
+# Select this profile only after checking the E-stop, arm mapping and CCS-680 model.
+defaults:
+  - realworld_tianji_collect_data_pico
+  - _self_
+
+runner:
+  local_startup_check: toolkits.realworld_check.check_tianji.prepare_local_collection
+  num_data_episodes: 20
+
+cluster:
+  node_groups:
+    - label: tianji
+      node_ranks: 0
+      env_configs:
+        - node_ranks: 0
+          env_vars:
+            # Hydra expands the timestamp on the driver before Ray starts the collector.
+            - TIANJI_PICO_SAVE_DIR: ${oc.env:PWD,.}/results/tianji_pico/${now:%Y%m%d-%H%M%S}
+      hardware:
+        type: Tianji
+        configs:
+          - node_rank: 0
+            runtime_dir: ${oc.env:TIANJI_SDK_ROOT,../tianji-runtime/sdk}
+            profile_path: ${oc.env:TIANJI_PROFILE,null}
+            enable_hardware: true
+            confirmed_estop: true
+            confirmed_joint_mapping: true
+            confirmed_robot_model: CCS-680
+            front_gripper_aperture_m: 0.10
+            # Return once before enabling PICO preview, using the station's collision model.
+            startup_front_model: ${oc.env:TIANJI_FRONT_MODEL,../tianji-runtime/models/marvin/marvin_dual.mujoco.xml}
+
+env:
+  eval:
+    tianji_episode:
+      return_button: A
+    override_cfg:
+      is_dummy: false
+    data_collection:
+      export_format: lerobot_dataset
+      save_dir: ${oc.env:TIANJI_PICO_SAVE_DIR,${runner.logger.log_path}}
