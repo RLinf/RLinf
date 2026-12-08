@@ -171,6 +171,7 @@ class SGLangServerBackend(RolloutBackend):
         acquire_free_port: Callable[[Optional[int]], int],
         log_info: Callable[[str], None],
         log_error: Callable[[str], None],
+        extra_env: Optional[dict[str, str]] = None,
         nnodes: int = 1,
         node_rank: int = 0,
         dist_init_addr: Optional[str] = None,
@@ -179,6 +180,7 @@ class SGLangServerBackend(RolloutBackend):
         self._acquire_free_port = acquire_free_port
         self._log_info = log_info or (lambda msg: None)
         self._log_error = log_error or (lambda msg: None)
+        self._extra_env = dict(extra_env) if extra_env else None
         self._nnodes = nnodes
         self._node_rank = node_rank
         self._dist_init_addr = dist_init_addr
@@ -236,30 +238,6 @@ class SGLangServerBackend(RolloutBackend):
             )
         )
         server_args_kwargs = dict(self._server_args)
-        # The server's /server_info serializes ServerArgs to JSON and the
-        # router's registration reads it; torch.dtype objects fail that
-        # encoding. Hand the subprocess sglang's string dtype name (same
-        # choices as ServerArgs --dtype); None stays None.
-        if server_args_kwargs.get("dtype") is not None:
-            server_args_kwargs["dtype"] = str(server_args_kwargs["dtype"]).removeprefix(
-                "torch."
-            )
-        # With the session server, the router's forwarding client holds
-        # idle connections to the engines for 50 s (sgl-model-gateway
-        # app_context.rs, hardcoded `.pool_idle_timeout(50s)` in
-        # sglang-router 0.3.x; the CLI flag of newer routers defaults to
-        # the same). The engine's uvicorn keep-alive must outlive that or
-        # the router reuses a connection the engine just closed
-        # (ECONNRESET race); validate_session_server_cfg checks the
-        # configured values. Without the session server, uvicorn's
-        # default of 5 s stays.
-        extra_env = None
-        if session_server_enabled:
-            extra_env = {
-                "SGLANG_TIMEOUT_KEEP_ALIVE": str(
-                    self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-                )
-            }
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
@@ -270,7 +248,7 @@ class SGLangServerBackend(RolloutBackend):
             bind_host="0.0.0.0" if session_server_enabled else "127.0.0.1",
             advertise_host=None if session_server_enabled else "127.0.0.1",
             apply_rlinf_patch=True,
-            extra_env=extra_env,
+            extra_env=self._extra_env,
             log_info=self._log_info,
             log_error=self._log_error,
         )
@@ -417,6 +395,7 @@ def make_backend(
     acquire_free_port: Optional[Callable[[Optional[int]], int]] = None,
     log_info: Optional[Callable[[str], None]] = None,
     log_error: Optional[Callable[[str], None]] = None,
+    extra_env: Optional[dict[str, str]] = None,
     nnodes: int = 1,
     node_rank: int = 0,
     dist_init_addr: Optional[str] = None,
@@ -433,6 +412,8 @@ def make_backend(
             port lock); required by the server backend.
         log_info: Worker-bound info logger (server backend only).
         log_error: Worker-bound error logger (server backend only).
+        extra_env: Environment variable overrides for the spawned server
+            subprocess (server backend only).
         nnodes: Nodes spanned by one model instance (server backend only,
             multi-node; the engine backend is always single-node).
         node_rank: This process's node rank within its model instance
@@ -457,6 +438,7 @@ def make_backend(
             acquire_free_port=acquire_free_port,
             log_info=log_info,
             log_error=log_error,
+            extra_env=extra_env,
             nnodes=nnodes,
             node_rank=node_rank,
             dist_init_addr=dist_init_addr,

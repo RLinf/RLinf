@@ -754,6 +754,37 @@ class TestSessionServerConfig:
         with pytest.raises(ValueError, match="importance_sampling_fix"):
             cfg_mod.validate_async_agent_cfg(bad_fsdp_is)
 
+    def test_sglang_env_rejects_session_managed_keep_alive(self, monkeypatch):
+        """rollout.sglang.env cannot override SGLANG_TIMEOUT_KEEP_ALIVE when
+        session_server.enable is true."""
+        import rlinf.config as cfg_mod
+
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda: object())
+        placement = SimpleNamespace(rollout_num_model_instances=2)
+        monkeypatch.setattr(
+            cfg_mod, "ModelParallelComponentPlacement", lambda *a, **kw: placement
+        )
+        cfg = OmegaConf.create(
+            {
+                "cluster": {},
+                "runner": {"async_mode": True},
+                "actor": {"training_backend": "megatron"},
+                "rollout": {
+                    "sglang": {
+                        "backend_type": "server",
+                        "env": {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                    },
+                    "pause_mode": "retract",
+                },
+                "session_server": {"enable": True},
+            }
+        )
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_session_server_cfg(cfg)
+
+        cfg.rollout.sglang.env = {"SGLANG_MM_PRECOMPUTE_HASH": "1"}
+        assert validate_session_server_cfg(cfg).session_server.enable is True
+
 
 class TestAssembly:
     def test_assembled_result_matches_get_rollout_result(self):

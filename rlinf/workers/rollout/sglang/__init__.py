@@ -26,20 +26,25 @@ def get_version(pkg):
         return None
 
 
-package_name = "sglang"
-package_version = get_version(package_name)
+_sglang_version = None
 
-sglang_version = None
 
-if package_version is None:
-    raise ValueError("sglang is not installed.")
-elif package_version >= parse("0.4.4") and package_version <= parse("0.5.19"):
-    sglang_version = package_version
-else:
-    raise ValueError(
-        f"sglang version {package_version} is not supported "
-        "(supported range: >=0.4.4, <=0.5.19)."
-    )
+def ensure_sglang_version():
+    """Verify that a supported SGLang version is installed and return it."""
+    global _sglang_version
+    if _sglang_version is not None:
+        return _sglang_version
+    package_version = get_version("sglang")
+    if package_version is None:
+        raise ValueError("sglang is not installed.")
+    if not (parse("0.4.4") <= package_version <= parse("0.5.19")):
+        raise ValueError(
+            f"sglang version {package_version} is not supported "
+            "(supported range: >=0.4.4, <=0.5.19)."
+        )
+    _sglang_version = package_version
+    return _sglang_version
+
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from rlinf.hybrid_engines.sglang.common import io_struct
@@ -93,6 +98,7 @@ __all__ = [
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_ATTRS:
+        ensure_sglang_version()
         module_name, attr = _LAZY_ATTRS[name]
         module = import_module(module_name)
         value = module if attr is None else getattr(module, attr)
