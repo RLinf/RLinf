@@ -1,4 +1,4 @@
-# Copyright 2025 The RLinf Authors.
+# Copyright 2025-2026 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,38 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING
 
-from importlib.metadata import PackageNotFoundError, version
+if TYPE_CHECKING:
+    from ._native import VLLM_WORKER_CLS, VLLMExecutor
+    from .vllm_http_worker import VllmHttpRolloutWorker
 
-from packaging.version import parse
-
-
-def get_version(pkg):
-    try:
-        return parse(version(pkg))
-    except PackageNotFoundError:
-        return None
+__all__ = ["VllmHttpRolloutWorker", "VLLMExecutor", "VLLM_WORKER_CLS"]
 
 
-package_name = "vllm"
-package_version = get_version(package_name)
+def __getattr__(name: str):
+    if name == "VllmHttpRolloutWorker":
+        from .vllm_http_worker import VllmHttpRolloutWorker
 
+        return VllmHttpRolloutWorker
+    if name in {"VLLMExecutor", "VLLM_WORKER_CLS", "get_version"}:
+        from . import _native
 
-if package_version is None:
-    raise ValueError(
-        "vllm package is not installed or its version could not be determined."
-    )
-elif package_version >= parse("0.8.5") and package_version < parse("0.9.0"):
-    # torch 2.6 stack
-    from rlinf.hybrid_engines.vllm.vllm_0_8_5.executor import VLLMExecutor
-
-    VLLM_WORKER_CLS = "rlinf.hybrid_engines.vllm.vllm_0_8_5.worker.VLLMWorker"
-elif package_version >= parse("0.22.0") and package_version < parse("0.24.0"):
-    # torch 2.11 stack
-    from rlinf.hybrid_engines.vllm.vllm_0_23.executor import VLLMExecutor
-
-    VLLM_WORKER_CLS = "rlinf.hybrid_engines.vllm.vllm_0_23.worker.VLLMWorker"
-else:
-    raise ValueError(f"vllm version {package_version} not supported")
-
-__all__ = ["VLLMExecutor", "VLLM_WORKER_CLS"]
+        return getattr(_native, name)
+    raise AttributeError(name)
