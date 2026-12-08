@@ -1691,6 +1691,47 @@ def test_envs_with_model_env_profiles_stay_in_separate_pools_even_with_same_shap
         assert seen == {"env_a": 1.0, "env_b": 2.0}
 
 
+def _dagger_lerobot_io_metrics(rank, root):
+    from types import SimpleNamespace
+
+    from rlinf.data.datasets.dagger import RollingLeRobotDataset
+    from rlinf.workers.actor import fsdp_dagger_policy_worker as dagger
+
+    Worker.torch_platform = torch.cpu
+    actor = object.__new__(dagger.EmbodiedDAGGERFSDPPolicy)
+    actor.enable_online_lerobot = True
+    actor.dataset = RollingLeRobotDataset(root_dir=root, in_memory_mode=True)
+    actor._lerobot_resume_done = True
+    actor._lerobot_resume_error = actor._lerobot_resume_thread = None
+    actor._lerobot_archive_error = OSError("write failed") if rank == 1 else None
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root}/group", rank=rank, world_size=2
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(dagger, "time", SimpleNamespace(monotonic=lambda: 100.0))
+            for timestamps, expected_age in (
+                ((None, None), -1),
+                ((None, 94.0), 6),
+                ((98.0, 94.0), 4),
+            ):
+                actor._last_lerobot_episode_time = timestamps[rank]
+                metrics = actor.process_train_metrics(
+                    {"dagger/actor_loss": [2 * rank, 2 * rank + 2]}
+                )
+                assert metrics["dagger/actor_loss"] == 2
+                assert (
+                    metrics["lerobot_dataset/recv/last_episode_age_s"] == expected_age
+                )
+                assert metrics["lerobot_dataset/archive/errors"] == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dagger_lerobot_io_metrics_exclude_ranks_without_episodes(tmp_path):
+    torch.multiprocessing.spawn(_dagger_lerobot_io_metrics, args=(tmp_path,), nprocs=2)
+
+
 def test_preprocess_loss_inputs_reads_trailing_action_dim_for_3d_logprobs():
     from rlinf.algorithms.utils import preprocess_loss_inputs
 

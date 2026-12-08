@@ -393,9 +393,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self.dataset.append_episode_to_memory(archive_path, ep_frames)
             self._pending_archive_episodes.append(ep_frames)
             self._next_lerobot_archive_id += 1
-            finalize_interval = OmegaConf.select(
-                self.cfg, "algorithm.dagger.online_lerobot.finalize_interval", default=8
-            )
+            finalize_interval = self._online_lerobot_cfg().get("finalize_interval")
+            if finalize_interval is None:
+                finalize_interval = 8
             if 0 < finalize_interval <= len(self._pending_archive_episodes):
                 self._archive_pending_lerobot_episodes()
 
@@ -612,7 +612,6 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     ),
                 }
             )
-            lerobot_dataset_stats.update(self._lerobot_io_stats())
             append_to_dict(metrics, lerobot_dataset_stats)
 
         mean_metric_dict = {}
@@ -630,7 +629,25 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     else value
                 )
 
-        return all_reduce_dict(mean_metric_dict, op=torch.distributed.ReduceOp.AVG)
+        if self.enable_online_lerobot:
+            io_stats = self._lerobot_io_stats()
+            age = io_stats["recv/last_episode_age_s"]
+            mean_metric_dict.update(
+                age_sum=max(age, 0),
+                receiving_ranks=int(age >= 0),
+                archive_errors=io_stats["archive/errors"],
+            )
+        totals = all_reduce_dict(mean_metric_dict, op=torch.distributed.ReduceOp.SUM)
+        world_size = torch.distributed.get_world_size()
+        reduced_metrics = {key: totals[key] / world_size for key in metrics}
+        if self.enable_online_lerobot:
+            reduced_metrics["lerobot_dataset/recv/last_episode_age_s"] = (
+                totals["age_sum"] / totals["receiving_ranks"]
+                if totals["receiving_ranks"]
+                else -1
+            )
+            reduced_metrics["lerobot_dataset/archive/errors"] = totals["archive_errors"]
+        return reduced_metrics
 
     def _lerobot_io_stats(self) -> dict[str, float | int]:
         """Return elapsed seconds since a received episode, or -1 before the first."""
