@@ -1,4 +1,4 @@
-# CCS-680 host dependencies. Install the matched native SDK with tianji_sdk.py.
+# CCS-680 Python dependencies. Supply TIANJI_SDK_ARCHIVE to install the private SDK.
 # OpenCV comes from the embodied extra (or the CPU host's headless wheel).
 numpy
 scipy

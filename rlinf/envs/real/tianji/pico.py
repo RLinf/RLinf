@@ -343,26 +343,18 @@ class TianjiPico(TeleopDevice):
         """Read both hands and buttons from one frame, or report a stale stream."""
         return {"packet": self._device.get_packet()}
 
-    def _tracked_epoch(self) -> int | None:
-        packet = self._device.get_packet()
-        if packet is None:
-            return None
-        try:
-            _head_yaw(packet["headset_pose"])
-            for side in ("left", "right"):
-                _controller(packet, side)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return None
-        return packet["stream_epoch"]
-
     def poll_episode_buttons(self) -> tuple[int | None, list[str]]:
         """Read edges from one tracked stream, dropping taps that span a reconnect."""
         before = self._device.get_packet()
         events = self._device.pop_button_presses()
-        epoch = self._tracked_epoch()
-        if before is None or epoch is None or before["stream_epoch"] != epoch:
+        after = self._device.get_packet()
+        if (
+            before is None
+            or after is None
+            or before["stream_epoch"] != after["stream_epoch"]
+        ):
             return None, []
-        return epoch, events
+        return after["stream_epoch"], events
 
     def on_reset(self, context: Mapping[str, Any]) -> None:
         self.mapper.reset()

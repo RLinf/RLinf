@@ -58,6 +58,7 @@ jobs:
               - 'pyproject.toml'
               - 'requirements/*.sh'
               - 'requirements/**/*.txt'
+              - 'requirements/embodied/install_tianji_sdk.py'
               - '.github/workflows/install.yml'
             docker_filter: &docker
               - *install

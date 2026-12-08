@@ -21,11 +21,12 @@ Setup and Run
          uv pip install -r requirements/embodied/envs/tianji-cpu.txt
          uv pip install --no-deps -e .
          export TIANJI_SDK_ROOT="$PWD/../tianji-runtime/sdk"
-         python toolkits/realworld_check/tianji_sdk.py install \
+         python requirements/embodied/install_tianji_sdk.py install \
            --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz" \
            --sdk-root "$TIANJI_SDK_ROOT"
-         python toolkits/realworld_check/tianji_sdk.py check --sdk-root "$TIANJI_SDK_ROOT"
-         python toolkits/realworld_check/check_tianji.py
+         python -m toolkits.realworld_check.test_tianji
+
+      The installer verifies the bundle's hashes and native ABI. To prepare an archive from a working station, run ``python requirements/embodied/install_tianji_sdk.py pack --archive ccs680-sdk-linux-x86_64.tar.gz`` with ``TIANJI_SDK_ROOT`` set on that station. If you use the standard embodied installer on a control host, set both ``TIANJI_SDK_ARCHIVE`` and ``TIANJI_SDK_ROOT`` before running ``bash requirements/install.sh embodied --env tianji``.
 
       The profile declares the controller IP, both serial ports and V4L2 paths, tool calibration and payload. To use a site profile, copy the packaged file, edit it, and export its absolute path on the control host.
 
@@ -56,20 +57,20 @@ Setup and Run
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/check_tianji.py --probe
+         python -m toolkits.realworld_check.test_tianji --probe
 
       Verify the e-stop, joint mapping, model and clearance on site before enabling the station. Both grippers move to their configured startup aperture (0.05 m by default), and the arms enter joint impedance at their measured joints. Press Ctrl+C to release the device.
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/check_tianji.py --hold \
+         python -m toolkits.realworld_check.test_tianji --hold \
            --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
       If the previous session left both arms in a stationary hold, run this command at the control host. It checks the controller feedback and asks for ``IDLE`` before releasing support. A station already reporting idle can go straight to collection.
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/check_tianji.py --prepare-idle \
+         python -m toolkits.realworld_check.test_tianji --prepare-idle \
            --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
 Actions and Observations
@@ -82,25 +83,24 @@ Observations contain 14 measured TCP and aperture values and two 240 × 320 × 3
 PICO Teleoperation
 ------------------
 
-Run XRoboToolkit PC Service and the RLinf publisher on the Tianji control host. The headset sends OpenXR poses and buttons. RLinf maps both hands from each frame to its 14-dimensional Tianji action. Open two terminals in the RLinf repository and activate the Tianji Python environment in each.
+Tianji uses the same XRoboToolkit publisher and ZeroMQ receiver as Franka. RLinf takes both hand poses and button states from each message to generate the 14-dimensional station action.
 
 .. tab-set::
 
    .. tab-item:: Connect the headset and try the dummy arms
 
-      The standalone project uses `PC Service 1.0.0 <https://github.com/XR-Robotics/XRoboToolkit-PC-Service/releases/tag/v1.0.0>`_ and the `PICO client 1.1.1 <https://github.com/XR-Robotics/XRoboToolkit-Unity-Client/releases/tag/v1.1.1>`_. The headset must be able to reach the control host. In the first terminal, start the installed service and the publisher. If the service is already running, run just the two Python commands.
+      Follow :ref:`the Franka PICO setup <pico-software-setup>` to install PC Service and set up the publisher environment on the control host. Connect one headset and enable streaming. In the publisher repository, set ``zmq.ipc_addr`` in ``configs/vr_bridge.yaml`` to ``tcp://127.0.0.1:5557`` to match the Tianji collection profile. With PC Service running, start the publisher in its own terminal.
 
       .. code-block:: bash
 
-         bash /opt/apps/roboticsservice/runService.sh
-         python toolkits/realworld_check/publish_tianji_pico.py --check-sdk
-         python toolkits/realworld_check/publish_tianji_pico.py
+         source XRoboToolkit-Teleop-Sample-Python/.venv/bin/activate
+         python -m vr_data_publisher --config configs/vr_bridge.yaml
 
-      Connect the headset client to the control host's reachable IP address and enable Send. Once the publisher receives both hands, use the second terminal to inspect 30 frames and drive the dummy arms with the headset. Preview and recording are available in this mode.
+      In a second terminal, activate the Tianji environment at the RLinf repository root. Inspect 30 frames for both hands and buttons, then drive the dummy arms with the headset.
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/test_pico_data.py \
+         python -m toolkits.realworld_check.test_pico_data \
            --zmq-addr tcp://127.0.0.1:5557 --max-messages 30
          bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico
 

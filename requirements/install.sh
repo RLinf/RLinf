@@ -4310,6 +4310,9 @@ install_tianji_env() {
     # matching torchvision/torchcodec and NumPy-compatible PyArrow.
     install_lerobot -r "$SCRIPT_DIR/embodied/envs/tianji.txt" "$@" \
         --overrides <(uv pip list --format freeze | grep -E '^(torch|torchvision|torchaudio|torchcodec|pyarrow|datasets)==')
+    if [ -n "${TIANJI_SDK_ARCHIVE:-}" ]; then
+        python "$SCRIPT_DIR/embodied/install_tianji_sdk.py" install --archive "$TIANJI_SDK_ARCHIVE"
+    fi
 }
 
 install_arx5_env() {

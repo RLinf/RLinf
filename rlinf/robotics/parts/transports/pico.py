@@ -83,6 +83,31 @@ def _is_valid_pose(pose: Any) -> bool:
     return abs(np.linalg.norm(quat) - 1.0) < 1e-3
 
 
+def _is_tracked_frame(data: Mapping[str, Any]) -> bool:
+    """Both hands, the head and the face buttons must belong to one usable sample."""
+    try:
+        if type(data["timestamp_ns"]) is not int or data["timestamp_ns"] <= 0:
+            return False
+        if len(data["headset_pose"]) != 7 or not _is_valid_pose(data["headset_pose"]):
+            return False
+        for side in ("left", "right"):
+            hand = data[f"{side}_controller"]
+            position, orientation = hand["position"], hand["orientation"]
+            if len(position) != 3 or len(orientation) != 4:
+                return False
+            if (
+                not _is_valid_pose([*position, *orientation])
+                or not 0 <= hand["grip"] <= 1
+                or not 0 <= hand["trigger"] <= 1
+                or len(hand["axis"]) != 2
+                or not all(-1 <= axis <= 1 for axis in hand["axis"])
+            ):
+                return False
+        return all(type(data["buttons"][key]) is bool for key in "XYAB")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _button_name(side: str, name: str) -> str:
     if name == "menu_button":
         return f"{side}_menu_button"
@@ -441,7 +466,7 @@ class PicoExpert:
 
     def _accept_packet(self, data: Mapping[str, Any]) -> None:
         raw_ts = data.get("timestamp_ns")
-        if self.require_timestamp and (type(raw_ts) is not int or raw_ts <= 0):
+        if self.require_timestamp and not _is_tracked_frame(data):
             return
         ts_ns = int(raw_ts) if isinstance(raw_ts, (int, float)) else None
         buttons = data.get("buttons", {})
@@ -470,15 +495,8 @@ class PicoExpert:
                     self._was_gripping = [False, False]
                 had_grip = any(self._was_gripping)
                 for i, side in enumerate(("left", "right")):
-                    controller = data.get(f"{side}_controller")
-                    grip = (
-                        controller.get("grip")
-                        if isinstance(controller, Mapping)
-                        else None
-                    )
                     gripping = (
-                        isinstance(grip, (float, int))
-                        and self.control_threshold < grip <= 1.0
+                        data[f"{side}_controller"]["grip"] > self.control_threshold
                     )
                     if self._was_gripping[i] and not gripping:
                         self._release_seq[i] += 1

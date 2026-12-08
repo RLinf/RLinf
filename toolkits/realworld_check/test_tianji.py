@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inspect a Tianji station, supervise a hold release, or hold a connected CCS-680."""
+"""Check a Tianji CCS-680 station on its control host.
+
+With no arguments, print the action and observation schemas offline. Pass
+``--probe`` to read live feedback from both arms. The hold and idle modes
+use the station's hardware confirmation options.
+"""
 
 import argparse
 import json
@@ -22,15 +27,6 @@ import sys
 import time
 from pathlib import Path
 from types import FrameType
-
-from rlinf.robotics.parts.claims import DeviceClaim
-from rlinf.robotics.parts.tianji.arm import NativeArm
-from rlinf.robotics.parts.tianji.device import (
-    TianjiDevice,
-    require_das_devices,
-    require_sdk_port,
-)
-from rlinf.robotics.robots.tianji import TianjiConfig, TianjiRobot
 
 
 def _confirm_release() -> bool:
@@ -45,24 +41,17 @@ def _confirm_release() -> bool:
     return answer.strip() == "IDLE"
 
 
-def main() -> None:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--probe",
-        action="store_true",
-        help="Read fresh arm feedback over an exclusive SDK connection",
-    )
-    mode.add_argument(
-        "--hold",
-        action="store_true",
-        help="Enable joint impedance and start both DAS grippers at their configured startup apertures",
-    )
-    mode.add_argument(
-        "--prepare-idle",
-        action="store_true",
-        help="Check idle feedback, or interactively release a verified stationary hold",
-    )
+    for name, description in (
+        ("probe", "Read fresh feedback from both arms"),
+        ("hold", "Hold both arms and move the grippers to their startup apertures"),
+        ("prepare-idle", "Check idle feedback or release a verified stationary hold"),
+    ):
+        mode.add_argument(
+            f"--{name}", dest="mode", action="store_const", const=name, help=description
+        )
     parser.add_argument(
         "--robot-ip",
         default=os.environ.get("TIANJI_ROBOT_IP", ""),
@@ -78,28 +67,47 @@ def main() -> None:
     parser.add_argument("--confirmed-joint-mapping", action="store_true")
     parser.add_argument("--confirmed-robot-model", default="")
     args = parser.parse_args()
-    if args.prepare_idle and not (
+    if args.mode in ("hold", "prepare-idle") and not (
         args.confirmed_estop
         and args.confirmed_joint_mapping
         and args.confirmed_robot_model == "CCS-680"
     ):
         parser.error(
-            "--prepare-idle requires --confirmed-estop, --confirmed-joint-mapping and --confirmed-robot-model CCS-680"
+            f"--{args.mode} requires --confirmed-estop, --confirmed-joint-mapping "
+            "and --confirmed-robot-model CCS-680"
         )
+    if args.mode and not args.sdk_root:
+        parser.error("Set --sdk-root or TIANJI_SDK_ROOT")
+    return args
+
+
+def main() -> None:
+    """Inspect the station or run the selected physical check."""
+    args = _parse_args()
+
+    from rlinf.robotics.parts.claims import DeviceClaim
+    from rlinf.robotics.parts.tianji.arm import NativeArm
+    from rlinf.robotics.parts.tianji.device import (
+        TianjiDevice,
+        require_das_devices,
+        require_sdk_port,
+    )
+    from rlinf.robotics.robots.tianji import TianjiConfig, TianjiRobot
+
     robot = TianjiRobot.build(
         TianjiConfig(
             node_rank=0,
             runtime_dir=args.sdk_root,
             profile_path=args.profile,
             robot_ip=args.robot_ip,
-            enable_hardware=args.hold or args.prepare_idle,
+            enable_hardware=args.mode in ("hold", "prepare-idle"),
             confirmed_estop=args.confirmed_estop,
             confirmed_joint_mapping=args.confirmed_joint_mapping,
             confirmed_robot_model=args.confirmed_robot_model,
         )
     )
     device = robot.child("station", TianjiDevice)
-    if not (args.probe or args.hold or args.prepare_idle):
+    if args.mode is None:
         print(
             json.dumps(
                 {
@@ -110,19 +118,17 @@ def main() -> None:
             )
         )
         return
-    if not device.runtime_dir:
-        parser.error("Set --sdk-root or TIANJI_SDK_ROOT")
-    if args.probe or args.prepare_idle:
+    if args.mode in ("probe", "prepare-idle"):
         with DeviceClaim(
             f"tianji:{device.profile['robot_ip']}", "Tianji controller check"
         ):
             require_sdk_port()
-            if args.prepare_idle:
+            if args.mode == "prepare-idle":
                 require_das_devices(device.profile)
             arm = NativeArm(str(Path(device.runtime_dir) / "arm_sdk"), device.profile)
             try:
                 arm.open()
-                if args.prepare_idle:
+                if args.mode == "prepare-idle":
                     released = arm.prepare_collection_idle(_confirm_release)
                     print(
                         "Station hold released; idle feedback confirmed."
@@ -130,14 +136,9 @@ def main() -> None:
                         else "Station already idle."
                     )
                     return
-                frame = arm.read()
                 print(
                     json.dumps(
-                        {
-                            key: value.tolist() if hasattr(value, "tolist") else value
-                            for key, value in frame.items()
-                        },
-                        indent=2,
+                        arm.read(), default=lambda array: array.tolist(), indent=2
                     )
                 )
             finally:

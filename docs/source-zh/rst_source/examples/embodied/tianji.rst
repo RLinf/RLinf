@@ -21,11 +21,12 @@
          uv pip install -r requirements/embodied/envs/tianji-cpu.txt
          uv pip install --no-deps -e .
          export TIANJI_SDK_ROOT="$PWD/../tianji-runtime/sdk"
-         python toolkits/realworld_check/tianji_sdk.py install \
+         python requirements/embodied/install_tianji_sdk.py install \
            --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz" \
            --sdk-root "$TIANJI_SDK_ROOT"
-         python toolkits/realworld_check/tianji_sdk.py check --sdk-root "$TIANJI_SDK_ROOT"
-         python toolkits/realworld_check/check_tianji.py
+         python -m toolkits.realworld_check.test_tianji
+
+      安装器会校验文件哈希和原生库的 ABI。如果需要从已经配好的控制机制作用于部署的包，在那台机器设置 ``TIANJI_SDK_ROOT`` 后运行 ``python requirements/embodied/install_tianji_sdk.py pack --archive ccs680-sdk-linux-x86_64.tar.gz``。如果控制机使用通用安装脚本，先设置 ``TIANJI_SDK_ARCHIVE`` 和 ``TIANJI_SDK_ROOT``，再运行 ``bash requirements/install.sh embodied --env tianji`` 即可一并安装私有 SDK。
 
       配置文件记录了控制柜 IP、左右夹爪的串口和相机路径、工具标定及负载。首次部署时，复制默认配置，核对本站点的参数，并在控制机上导出文件的绝对路径。
 
@@ -56,20 +57,20 @@
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/check_tianji.py --probe
+         python -m toolkits.realworld_check.test_tianji --probe
 
       现场确认急停、关节映射、机器人型号和工作区后，启动持位。连接时两夹爪会向配置的启动开度运动，默认均为 0.05 米。两臂在当前关节位置进入阻抗保持。按 Ctrl+C 退出并释放设备。
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/check_tianji.py --hold \
+         python -m toolkits.realworld_check.test_tianji --hold \
            --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
       如果上一次会话结束后双臂仍在持位，在控制机终端运行以下命令。工具会核对双臂反馈，请你在现场确认解除支撑的条件并输入 ``IDLE``。双臂已经空闲时可直接开始采集。
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/check_tianji.py --prepare-idle \
+         python -m toolkits.realworld_check.test_tianji --prepare-idle \
            --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
 动作与观测
@@ -82,25 +83,24 @@
 PICO 手柄遥操作
 ------------------
 
-在天机控制主机上运行 XRoboToolkit PC Service 和 RLinf 发布器。头显向控制主机发送 OpenXR 位姿和按键，RLinf 将同一帧里的左右手动作映射到天机的 14 维目标。准备两个终端，都进入本仓库根目录并激活天机 Python 环境。
+天机沿用 Franka 的 XRoboToolkit 发布器和 ZeroMQ 接收器。RLinf 从同一条消息中读取双手位姿和按键，生成天机的 14 维动作。
 
 .. tab-set::
 
    .. tab-item:: 连接头显并试操
 
-      参考独立遥操作项目使用的 `PC Service 1.0.0 <https://github.com/XR-Robotics/XRoboToolkit-PC-Service/releases/tag/v1.0.0>`_ 和 `PICO 客户端 1.1.1 <https://github.com/XR-Robotics/XRoboToolkit-Unity-Client/releases/tag/v1.1.1>`_。头显与控制主机需网络互通。在已安装服务的控制主机上，先在第一个终端启动服务和发布器。如果服务已运行，直接执行两条 Python 命令。
+      按 :ref:`Franka 的 PICO 安装步骤 <pico-software-setup>` 在控制机配置 PC Service 和发布器环境。连接一台头显并打开发送。在发布器仓库的 ``configs/vr_bridge.yaml`` 中，将 ``zmq.ipc_addr`` 设为天机采集配置使用的 ``tcp://127.0.0.1:5557``。启动 PC Service 后，在发布器仓库单独开一个终端运行：
 
       .. code-block:: bash
 
-         bash /opt/apps/roboticsservice/runService.sh
-         python toolkits/realworld_check/publish_tianji_pico.py --check-sdk
-         python toolkits/realworld_check/publish_tianji_pico.py
+         source XRoboToolkit-Teleop-Sample-Python/.venv/bin/activate
+         python -m vr_data_publisher --config configs/vr_bridge.yaml
 
-      在头显 XRoboToolkit 客户端连接头显可达的控制主机 IP，打开 Send。发布器显示收到双手数据后，在第二个终端查看 30 帧，再用同一副真实手柄驱动模拟双臂。预览和采集均可在此模式验证。
+      在第二个终端进入 RLinf 仓库并激活天机环境。先查看 30 帧数据，确认左右手位姿和按键都有反馈，再用手柄试操模拟双臂。
 
       .. code-block:: bash
 
-         python toolkits/realworld_check/test_pico_data.py \
+         python -m toolkits.realworld_check.test_pico_data \
            --zmq-addr tcp://127.0.0.1:5557 --max-messages 30
          bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico
 
