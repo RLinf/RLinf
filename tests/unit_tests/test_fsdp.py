@@ -2536,7 +2536,47 @@ def test_streamed_adamw_load_state_dict_keeps_cpu_fp32_precision_and_numeric_ste
         assert torch.equal(tensor, expected)
 
     p.grad = torch.ones_like(p)
-    assert opt.is_ready()
+    opt.step()
+    assert float(opt.state[p]["step"].item()) == 9.0
+
+
+def test_streamed_adamw_load_state_dict_normalizes_backend_flags_and_validates_groups():
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
+    from rlinf.scheduler import Worker
+
+    accel_avail = _has_test_accelerator()
+    device = torch.device(Worker.torch_device_type if accel_avail else "cpu")
+    p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16, device=device))
+    opt = StreamedAdamW([p], lr=1e-3, eps=1e-8, weight_decay=0.01)
+
+    # Resuming a checkpoint saved by native AdamW with fused=True / foreach=False
+    # must normalize execution-backend flags so the subsequent step() succeeds.
+    native_opt = torch.optim.AdamW([p], lr=1e-3, fused=False, foreach=False)
+    sd = native_opt.state_dict()
+    sd["param_groups"][0]["fused"] = True
+    sd["param_groups"][0]["foreach"] = False
+    sd["state"] = {
+        0: {
+            "step": torch.tensor(4.0, dtype=torch.float32),
+            "exp_avg": torch.zeros(8, dtype=torch.bfloat16, device=device),
+            "exp_avg_sq": torch.zeros(8, dtype=torch.bfloat16, device=device),
+        }
+    }
+    opt.load_state_dict(sd)
+    assert opt.param_groups[0]["fused"] is False
+    assert opt.param_groups[0]["foreach"] is None
+    p.grad = torch.ones_like(p)
+    opt.step()
+    assert float(opt.state[p]["step"].item()) == 5.0
+
+    # Unsupported algorithmic/execution flags must be rejected during load_state_dict
+    # without mutating existing optimizer state.
+    for flag in ("amsgrad", "capturable", "differentiable"):
+        bad_sd = opt.state_dict()
+        bad_sd["param_groups"][0][flag] = True
+        with pytest.raises(ValueError, match=flag):
+            opt.load_state_dict(bad_sd)
+        assert float(opt.state[p]["step"].item()) == 5.0
 
 
 def test_streamed_adamw_restore_host_state_handles_missing_step_and_device_bf16():
@@ -2559,16 +2599,20 @@ def test_streamed_adamw_restore_host_state_handles_missing_step_and_device_bf16(
     assert isinstance(state["step"], torch.Tensor)
     assert state["step"].device.type == "cpu"
     assert float(state["step"].item()) == 0.0
-    assert state["exp_avg"].device.type == "cpu"
-    assert state["exp_avg"].dtype == torch.float32
-    assert state["exp_avg_sq"].device.type == "cpu"
-    assert state["exp_avg_sq"].dtype == torch.float32
-    assert "fp32_master_param" in state
-    assert state["fp32_master_param"].device.type == "cpu"
-    assert state["fp32_master_param"].dtype == torch.float32
+    for key in ("exp_avg", "exp_avg_sq", "fp32_master_param"):
+        assert key in state
+        assert state[key].device.type == "cpu"
+        assert state[key].dtype == torch.float32
+        if accel_avail:
+            assert state[key].is_pinned()
 
+    # Stepping with unpinned CPU FP32 state must also pin it when an accelerator exists.
+    opt.state[p]["exp_avg"] = torch.ones(8, dtype=torch.float32)
     p.grad = torch.ones_like(p)
-    assert opt.is_ready()
+    opt.step()
+    assert float(opt.state[p]["step"].item()) == 1.0
+    if accel_avail:
+        assert opt.state[p]["exp_avg"].is_pinned()
 
 
 def test_streamed_adamw_validation_and_chunk_budget():
@@ -2579,10 +2623,15 @@ def test_streamed_adamw_validation_and_chunk_budget():
         StreamedAdamW([p], chunk_bytes=0)
     with pytest.raises(ValueError, match="chunk_bytes"):
         StreamedAdamW([p], chunk_bytes=-128)
-    with pytest.raises(ValueError, match="amsgrad"):
-        StreamedAdamW([p], amsgrad=True)
-    with pytest.raises(ValueError, match="amsgrad"):
-        StreamedAdamW([{"params": [p], "amsgrad": True}])
+    for flag in ("amsgrad", "capturable", "differentiable"):
+        with pytest.raises(ValueError, match=flag):
+            StreamedAdamW([p], **{flag: True})
+        with pytest.raises(ValueError, match=flag):
+            StreamedAdamW([{"params": [p], flag: True}])
+    with pytest.raises(ValueError, match="multi-tensor"):
+        StreamedAdamW([p], fused=True)
+    with pytest.raises(ValueError, match="multi-tensor"):
+        StreamedAdamW([p], foreach=False)
 
     # 3 BF16 params, each needing 3 * 32 * 4 = 384 bytes; chunk_bytes=512 must pack 1 per chunk
     # (pre-append flush prevents packing 2 params = 768 bytes into one chunk).
@@ -2592,6 +2641,52 @@ def test_streamed_adamw_validation_and_chunk_budget():
     opt = StreamedAdamW(params, chunk_bytes=512)
     chunks = opt.chunks(params)
     assert [len(c) for c in chunks] == [1, 1, 1]
+    p_extra = torch.nn.Parameter(torch.randn(4, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="capturable"):
+        opt.add_param_group({"params": [p_extra], "capturable": True})
+    with pytest.raises(ValueError, match="differentiable"):
+        opt.add_param_group({"params": [p_extra], "differentiable": True})
+
+
+def test_streamed_adamw_step_accel_synchronizes_streams_on_exception(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
+    from rlinf.scheduler import Worker
+
+    params = [
+        torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16)) for _ in range(3)
+    ]
+    for p in params:
+        p.grad = torch.ones_like(p)
+
+    opt = StreamedAdamW(params, chunk_bytes=256)
+    fake_platform = MagicMock()
+    fake_platform.stream.side_effect = lambda _stream: nullcontext()
+    fake_platform.current_stream.return_value = MagicMock()
+    fake_platform.Event.side_effect = lambda: MagicMock()
+    opt.h2d = MagicMock()
+    opt.d2h = MagicMock()
+    monkeypatch.setattr(Worker, "torch_platform", fake_platform)
+
+    calls = 0
+
+    def _failing_multi_tensor_adam(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated OOM during update")
+
+    with (
+        pytest.raises(RuntimeError, match="simulated OOM"),
+        torch.no_grad(),
+    ):
+        opt._step_accel_group(opt.param_groups[0], params, _failing_multi_tensor_adam)
+
+    assert calls == 2
+    opt.h2d.synchronize.assert_called_once()
+    opt.d2h.synchronize.assert_called_once()
 
 
 def test_streamed_adamw_step_cpu_fallback_late_trainable_and_scheduler():
