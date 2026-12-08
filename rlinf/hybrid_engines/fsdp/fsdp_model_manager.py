@@ -690,6 +690,7 @@ class FSDPModelManager:
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict
         # in save/load_checkpoint calls
+        optimizer = None
         try:
             optimizer = build_adamw(
                 [dict(group) for group in param_groups],
@@ -699,9 +700,17 @@ class FSDPModelManager:
                 fused=use_fused_adamw,
             )
             warmup_optimizer_state(optimizer)
-        except (RuntimeError, TypeError):
-            if not use_fused_adamw:
+        except torch.OutOfMemoryError:
+            raise
+        except (RuntimeError, TypeError) as exc:
+            is_fused = optimizer is not None and any(
+                group.get("fused", False) for group in optimizer.param_groups
+            )
+            if not is_fused:
                 raise
+            self._logger.warning(
+                f"[FSDP] Fused AdamW warmup failed ({exc}); retrying with fused=False."
+            )
             optimizer = build_adamw(
                 [dict(group) for group in param_groups],
                 eps=adam_eps,

@@ -247,6 +247,8 @@ def _build_torch_optimizer(
         return optimizer_cls(params_list, **kwargs)
     try:
         return optimizer_cls(_clone_optimizer_params(params_list), fused=True, **kwargs)
+    except torch.OutOfMemoryError:
+        raise
     except (RuntimeError, TypeError):
         return optimizer_cls(_clone_optimizer_params(params_list), **kwargs)
 

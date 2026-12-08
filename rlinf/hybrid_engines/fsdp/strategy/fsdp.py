@@ -343,7 +343,8 @@ class FSDPStrategy(FSDPStrategyBase):
         sharding_strategy = get_sharding_strategy(
             self.cfg.fsdp_config.sharding_strategy
         )
-        local_rank = int(os.environ["LOCAL_RANK"])
+        has_accelerator = self._has_accelerator()
+        local_rank = int(os.environ["LOCAL_RANK"]) if has_accelerator else 0
 
         ignored_states = None
         use_single_root_no_shard = False
@@ -374,7 +375,6 @@ class FSDPStrategy(FSDPStrategyBase):
         )
 
         cpu_offload = CPUOffload(offload_params=self.cfg.fsdp_config.cpu_offload)
-        has_accelerator = self._has_accelerator()
         device_id = local_rank if has_accelerator else torch.device("cpu")
         if not has_accelerator:
             # PyTorch FSDP rejects sync_module_states=True for CPU modules.

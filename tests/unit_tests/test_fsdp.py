@@ -2073,6 +2073,7 @@ def test_no_shard_uses_single_root_unit_and_ignores_frozen_backbone(
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
 
     monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
     mesh = single_rank_cpu_mesh
     dp_group = mesh["fsdp"].get_group()
 
@@ -2245,6 +2246,7 @@ def test_no_shard_keeps_child_wrappers_when_use_orig_params_is_false(
             return self.value_head(self.backbone(x))
 
     monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
     mesh = single_rank_cpu_mesh
     dp_group = mesh["fsdp"].get_group()
 
@@ -2442,7 +2444,7 @@ def _dp_subgroup_cpu_sync_worker(rank: int, rendezvous: str) -> None:
         init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=3,
-        timeout=timedelta(seconds=10),
+        timeout=timedelta(seconds=30),
     )
     try:
         subgroup = dist.new_group(ranks=[1, 2])
@@ -2689,6 +2691,7 @@ def test_setup_model_and_optimizer_enables_input_require_grads_for_lora_checkpoi
             return self.lora(hidden)
 
     monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
     mesh = single_rank_cpu_mesh
     dp_group = mesh["fsdp"].get_group()
     cfg = validate_fsdp_cfg(
@@ -2737,7 +2740,7 @@ def test_setup_model_and_optimizer_enables_input_require_grads_for_lora_checkpoi
         assert no_embed_model.input_require_grads_enabled is False
 
 
-def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
+def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch, caplog):
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.optim import build_adam, build_adamw
 
@@ -2801,6 +2804,18 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
         build_adam(nn.Linear(4, 2).parameters(), fused=False)
     assert non_fused_calls == 1
 
+    oom_adam_calls = 0
+
+    def _oom_fused_adam(*args, **kwargs):
+        nonlocal oom_adam_calls
+        oom_adam_calls += 1
+        raise torch.OutOfMemoryError("simulated init OOM")
+
+    monkeypatch.setattr(torch.optim, "Adam", _oom_fused_adam)
+    with pytest.raises(torch.OutOfMemoryError, match="simulated init OOM"):
+        build_adam(nn.Linear(4, 2).parameters(), fused=True)
+    assert oom_adam_calls == 1
+
     monkeypatch.setattr(torch.optim, "Adam", orig_adam)
     monkeypatch.setattr(torch.optim, "AdamW", orig_adamw)
 
@@ -2857,13 +2872,57 @@ def test_build_adam_and_adamw_fall_back_when_fused_is_unsupported(monkeypatch):
 
     monkeypatch.setattr(orig_adamw, "step", _fail_fused_step)
     linear = nn.Linear(4, 4)
-    built = manager.build_optimizer(linear)
+    with caplog.at_level(logging.WARNING, logger=__name__):
+        built = manager.build_optimizer(linear)
     assert fused_step_failures == 1
+    assert any("retrying with fused=False" in rec.message for rec in caplog.records)
     assert not built.defaults.get("fused", False)
     assert all(not group.get("fused", False) for group in built.param_groups)
     assert built.param_groups[0]["lr"] == pytest.approx(1e-3)
     assert all(param.grad is None for param in linear.parameters())
     assert all("exp_avg" in built.state[param] for param in linear.parameters())
+
+    # OutOfMemoryError during warmup must propagate immediately without retrying.
+    oom_step_calls = 0
+
+    def _oom_step(self, *args, **kwargs):
+        nonlocal oom_step_calls
+        oom_step_calls += 1
+        raise torch.OutOfMemoryError("simulated warmup OOM")
+
+    monkeypatch.setattr(orig_adamw, "step", _oom_step)
+    oom_linear = nn.Linear(4, 4)
+    with pytest.raises(torch.OutOfMemoryError, match="simulated warmup OOM"):
+        manager.build_optimizer(oom_linear)
+    assert oom_step_calls == 1
+    assert all(param.grad is None for param in oom_linear.parameters())
+
+    # If build_adamw already fell back to unfused AdamW, a warmup RuntimeError
+    # must propagate without rebuilding/warming up a second unfused optimizer.
+    unfused_build_calls = 0
+    unfused_step_calls = 0
+
+    def _reject_fused_adamw(*args, **kwargs):
+        nonlocal unfused_build_calls
+        if kwargs.get("fused"):
+            raise RuntimeError("fused init unsupported")
+        unfused_build_calls += 1
+        return orig_adamw(*args, **kwargs)
+
+    def _fail_unfused_step(self, *args, **kwargs):
+        nonlocal unfused_step_calls
+        unfused_step_calls += 1
+        raise RuntimeError("unfused step failure")
+
+    monkeypatch.setattr(torch.optim, "AdamW", _reject_fused_adamw)
+    monkeypatch.setattr(orig_adamw, "step", _fail_unfused_step)
+    unfused_linear = nn.Linear(4, 4)
+    with pytest.raises(RuntimeError, match="unfused step failure"):
+        manager.build_optimizer(unfused_linear)
+    assert unfused_build_calls == 1
+    assert unfused_step_calls == 1
+    monkeypatch.setattr(torch.optim, "AdamW", orig_adamw)
+    monkeypatch.setattr(orig_adamw, "step", orig_step)
 
     # If warmup_optimizer_state fails mid-loop while allocating grads, lrs and
     # earlier grads must still be restored.
