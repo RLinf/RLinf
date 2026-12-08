@@ -195,7 +195,7 @@ class KeyboardListener:
                     self.device.close()
                 except Exception:
                     pass
-                # Keep retrying until the device returns or the process exits.
+                next_warning = 0.0
                 while True:
                     time.sleep(0.5)
                     try:
@@ -208,8 +208,16 @@ class KeyboardListener:
                             raise
                         self.device = device
                         break
-                    except (FileNotFoundError, OSError):
-                        continue
+                    except OSError as reopen_error:
+                        now = time.monotonic()
+                        if now >= next_warning:
+                            _logger.warning(
+                                "Cannot reopen keyboard %s: %s. Check device "
+                                "permissions and the selected input path; retrying.",
+                                device_path,
+                                reopen_error,
+                            )
+                            next_warning = now + 30.0
                 _logger.info("Keyboard device %s reopened.", device_path)
 
     def _handle_event(self, event: Any) -> None:

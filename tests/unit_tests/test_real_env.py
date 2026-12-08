@@ -1585,7 +1585,7 @@ def test_streaming_device_lifecycle_without_hardware():
 # Keyboard sessions
 
 
-def test_keyboard_reopens_its_stable_path_after_a_connection_reset(monkeypatch):
+def test_keyboard_reopens_its_stable_path_after_a_connection_reset(monkeypatch, caplog):
     """A reset drops stale edges and resumes reading from the selected keyboard."""
     from collections import deque
 
@@ -1630,13 +1630,18 @@ def test_keyboard_reopens_its_stable_path_after_a_connection_reset(monkeypatch):
 
     def reopen(path):
         opened.append(path)
+        if len(opened) <= 2:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
         return Device(failed=False)
 
     listener._input_device_cls = reopen
     monkeypatch.setattr(keyboard.time, "sleep", lambda _: None)
     with pytest.raises(Finished):
         listener._listen_loop()
-    assert opened == ["/dev/input/by-id/test-keyboard"]
+    assert opened == ["/dev/input/by-id/test-keyboard"] * 3
+    warnings = [r.getMessage() for r in caplog.records if "Cannot reopen" in r.msg]
+    assert len(warnings) == 1
+    assert opened[0] in warnings[0] and "Permission denied" in warnings[0]
     assert listener.pop_pressed_keys() == ["a"]
 
 
