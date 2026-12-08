@@ -10,25 +10,16 @@ Prerequisites and Setup
 - **Environment:** Follow :ref:`SGLang RL and Evaluation Environment <cosmos3-sglang-install>` in :doc:`Cosmos3 SFT and NFT Training </rst_source/examples/embodied/sft_cosmos3>` to create ``.venv-sglang`` with LIBERO, the Cosmos3 SGLang Diffusion runtime, and ``cosmos-framework`` (including ``libero_native_frame_wise_relative_rot6d.json``).
 - **Checkpoint:** Export an RLinf SFT or Diffusion-NFT checkpoint to ``model_diffusers`` following :ref:`Export RLinf Checkpoints to Diffusers Format <cosmos3-checkpoint-conversion>`. Once exported, evaluation runs offline because the tokenizer and processor files live inside ``model_diffusers``.
 
-In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
+See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and Docker Hub images.
 
-.. note::
+.. dropdown:: Lightweight eval-only setup
 
-   **Lightweight eval-only option:** if you only run SGLang evaluation without Cosmos3 actor training dependencies, omit ``--model cosmos3`` and run ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang`` (add ``--use-mirror`` in mainland China). This skips ``cosmos-framework``, so point ``action_stats_path`` at an existing ``.venv/cosmos-framework/...`` from SFT, or clone the repo manually:
+   Hosts that only run SGLang evaluation without Cosmos3 actor training dependencies can omit ``--model cosmos3`` and clone ``cosmos-framework`` separately for the normalization JSON:
 
-   .. tab-set::
+   .. code-block:: bash
 
-      .. tab-item:: Global
-
-         .. code-block:: bash
-
-            git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
-
-      .. tab-item:: China Mirror
-
-         .. code-block:: bash
-
-            git clone https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+      bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang
+      git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
 
 Run Evaluation
 --------------
@@ -87,7 +78,7 @@ Inspect ``logs/<timestamp>-<config>/eval_embodiment.log`` to confirm the run pro
 3. Per-episode outcomes: ``[libero eval] task_id=.., trial_id=.., success=..``
 4. Final summary table: ``eval/success_once``, ``eval/success_at_end``, and ``eval/num_trajectories`` (500 trajectories for a full LIBERO-Spatial pass)
 
-To record evaluation videos, set ``env.eval.video_cfg.save_video: true`` in the YAML; RLinf writes them under ``<log_path>/video/eval``. See :ref:`libero-eval-config` for LIBERO trajectory counting rules and :doc:`../reference/results` for log formats.
+To record evaluation videos, set ``env.eval.video_cfg.save_video: true`` in the YAML; RLinf writes them under ``<log_path>/video/eval``. See :ref:`LIBERO evaluation configuration <libero-eval-config>` for LIBERO trajectory counting rules and :doc:`../reference/results` for log formats.
 
 Configuration Parameters
 ------------------------

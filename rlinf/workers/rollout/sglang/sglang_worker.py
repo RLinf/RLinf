@@ -82,7 +82,14 @@ class SGLangWorker(Worker):
         # 'sync': sync weight from actor;
         # 'cpu': save weight from cpu and reload weight from cpu
         # None: no need to reload, only used in eval
-        if self._server_type == "embodied":
+        if self._server_type == "srt":
+            self.only_eval = bool(
+                config.runner.get("only_eval", False) or task_type == "reasoning_eval"
+            )
+            self.weight_reload = weight_reload
+            self.enable_offload = False
+            self._model_type = ""
+        else:
             self.only_eval = bool(
                 config.runner.get("only_eval", False) or task_type == "embodied_eval"
             )
@@ -95,13 +102,6 @@ class SGLangWorker(Worker):
             self._model_type = str(
                 self._cfg_rollout.model.get("model_type", "")
             ).lower()
-        else:
-            self.only_eval = bool(
-                config.runner.get("only_eval", False) or task_type == "reasoning_eval"
-            )
-            self.weight_reload = weight_reload
-            self.enable_offload = False
-            self._model_type = ""
 
         self._placement = placement
         # Only the entry (node_rank 0) of a model instance serves channels
@@ -503,18 +503,18 @@ class SGLangWorker(Worker):
         assert self.weight_reload in ("sync", "cpu", None), (
             f"weight_reload should be in ['sync', 'cpu', None], but now it's {self.weight_reload}"
         )
-        if self._server_type == "embodied":
+        if self._server_type == "srt":
+            backend_type = self._cfg_rollout.sglang.get("backend_type", "engine")
+            server_args = self._build_server_args()
+            expose_to_router = False
+            apply_rlinf_patch = True
+        else:
             (
                 backend_type,
                 server_args,
                 expose_to_router,
                 apply_rlinf_patch,
             ) = self._prepare_embodied_server()
-        else:
-            backend_type = self._cfg_rollout.sglang.get("backend_type", "engine")
-            server_args = self._build_server_args()
-            expose_to_router = False
-            apply_rlinf_patch = True
         self._backend_type = backend_type
         model_instance_id = self._placement.rollout_model_instance_id(self._rank)
         # A cross-node instance needs the same dist_init_addr (on the entry
@@ -570,20 +570,20 @@ class SGLangWorker(Worker):
         else:
             await self._backend.initialize()
         self.log_info(f"SGLang worker {self._rank} initialized.")
-        if self._server_type == "embodied":
+        if self._server_type == "srt":
+            if self.weight_reload == "sync":
+                if self._cfg_rollout.validate_weight:
+                    await self._validate_weight_at_first()
+                if self._placement.is_collocated:
+                    await self.offload_engine()
+                if self._use_auto_scheduler:
+                    asyncio.create_task(self._scheduler.main_loop())
+            elif self.weight_reload == "cpu":
+                if self._placement.is_collocated:
+                    await self.offload_engine()
+        else:
             if self.enable_offload and not self.only_eval:
                 await self.offload_model()
-            return
-        if self.weight_reload == "sync":
-            if self._cfg_rollout.validate_weight:
-                await self._validate_weight_at_first()
-            if self._placement.is_collocated:
-                await self.offload_engine()
-            if self._use_auto_scheduler:
-                asyncio.create_task(self._scheduler.main_loop())
-        elif self.weight_reload == "cpu":
-            if self._placement.is_collocated:
-                await self.offload_engine()
 
     async def _initialize_multi_node_server_backend(self) -> None:
         """Server-backend init with instance-wide readiness signaling.

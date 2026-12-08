@@ -43,15 +43,6 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
-from rlinf.data.datasets.dreamzero.data_transforms import (
-    build_dreamzero_composed_transform,
-    collect_dreamzero_dataset_keys,
-    convert_rollout_env_obs,
-    format_training_prompt,
-    load_dreamzero_dataset_metadata,
-    normalize_instruction_text,
-    rollout_obs_layout_for_embodiment,
-)
 from rlinf.models.embodiment.sglang_adapter import (
     RequestContext,
     SGLangEmbodiedAdapter,
@@ -83,6 +74,13 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
         self._seed = int(sglang_cfg.get("seed", 1140))
 
         # DreamZero dataset transforms (obs normalization + action unnormalization).
+        from rlinf.data.datasets.dreamzero.data_transforms import (
+            build_dreamzero_composed_transform,
+            collect_dreamzero_dataset_keys,
+            load_dreamzero_dataset_metadata,
+            rollout_obs_layout_for_embodiment,
+        )
+
         model_cfg = self.model_cfg.copy()
         self.embodiment_tag = str(model_cfg.embodiment_tag)
         self._rollout_obs_layout = rollout_obs_layout_for_embodiment(
@@ -158,6 +156,10 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
         ``task_descriptions``.  The converted observation is the same structure
         consumed by the HF policy's DreamZero data transforms.
         """
+        from rlinf.data.datasets.dreamzero.data_transforms import (
+            convert_rollout_env_obs,
+        )
+
         converted = convert_rollout_env_obs(self.embodiment_tag, env_obs)
         tasks = converted.get("annotation.task")
         if isinstance(tasks, list) and all(isinstance(item, str) for item in tasks):
@@ -199,6 +201,11 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
     def _collate_server_dream_batch(
         self, features: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        from rlinf.data.datasets.dreamzero.data_transforms import (
+            format_training_prompt,
+            normalize_instruction_text,
+        )
+
         batch: dict[str, Any] = {}
         for key in features[0]:
             if key == "text":
@@ -314,8 +321,13 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
         batch_size = self._infer_batch_size(observation)
         stage_id = 0 if context.stage_id is None else int(context.stage_id)
         shard_id = self.rank if context.shard_id is None else int(context.shard_id)
+        caller_tag = (
+            f"r{self.rank}"
+            if context.caller_rank is None
+            else f"r{self.rank}-c{int(context.caller_rank)}"
+        )
         session_ids = [
-            f"rlinf-eval-r{self.rank}-s{shard_id}-stage{stage_id}-slot{i}"
+            f"rlinf-eval-{caller_tag}-s{shard_id}-stage{stage_id}-slot{i}"
             for i in range(batch_size)
         ]
         reset = bool(context.reset)

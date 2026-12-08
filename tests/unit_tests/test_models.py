@@ -4124,18 +4124,6 @@ def test_phyai_eval_requires_a_nonempty_openpi_config_name(phyai_example_cfg):
         validate_embodied_cfg(phyai_example_cfg)
 
 
-<<<<<<< HEAD
-def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
-    from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
-
-    state_key = "omni.net.language_model.model.layers.0.self_attn.q_proj_moe_gen.weight"
-    wrapped_key = state_key.replace(
-        "layers.0.", "layers.0._checkpoint_wrapped_module._orig_mod."
-    )
-    assert actor_to_sglang_key(state_key) == "layers.0.self_attn.add_q_proj.weight"
-    assert actor_to_sglang_key(wrapped_key) == actor_to_sglang_key(state_key)
-    assert actor_to_sglang_key("omni.net_ema.language_model.weight") is None
-=======
 def test_phyai_rejects_unknown_serving_mode(phyai_example_cfg):
     OmegaConf.update(
         phyai_example_cfg,
@@ -4232,7 +4220,18 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
         force_add=True,
     )
     validate_embodied_cfg(phyai_example_cfg)
->>>>>>> origin/feature/sync_main
+
+
+def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
+    from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
+
+    state_key = "omni.net.language_model.model.layers.0.self_attn.q_proj_moe_gen.weight"
+    wrapped_key = state_key.replace(
+        "layers.0.", "layers.0._checkpoint_wrapped_module._orig_mod."
+    )
+    assert actor_to_sglang_key(state_key) == "layers.0.self_attn.add_q_proj.weight"
+    assert actor_to_sglang_key(wrapped_key) == actor_to_sglang_key(state_key)
+    assert actor_to_sglang_key("omni.net_ema.language_model.weight") is None
 
 
 def _cosmos3_sglang_cfg(batching_max_size=None):
@@ -8024,37 +8023,53 @@ def test_embodied_router_evaluate_preserves_channels_and_stops(
     assert torch.equal(sent[0]["data"], actions)
 
 
-def test_embodied_router_grouped_transport_without_sglang(_http_router_scheduler):
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "rlinf/workers/rollout/sglang/sglang_embodied_worker.py"
+def test_embodied_router_grouped_transport_without_sglang():
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
     )
-    spec = importlib.util.spec_from_file_location("sglang_worker_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    worker = module.SGLangEmbodiedWorker(_http_router_cfg(), SimpleNamespace())
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
 
-    class Adapter:
-        action_path = "/actions"
+    class Adapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec(
+            path="/actions", request_msgpack=True, response_msgpack=False
+        )
 
-        def request_groups(self, obs):
+        def request_groups(self, env_obs):
             return [[2], [0, 1]]
 
-        def build_request(self, obs, mode="eval"):
-            return {"ids": obs["ids"]}, {"ids": obs["ids"]}
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
+            return {"ids": env_obs["ids"]}, {"ids": env_obs["ids"]}
 
-        def parse_response(self, response, state):
+        def decode_response(self, response, state, mode="eval"):
+            del response, mode
             return state["ids"].float().view(-1, 1, 1), {"ids": state["ids"]}
 
-    worker.sglang_adapter = Adapter()
     calls = []
 
-    def post(path, payload):
-        calls.append(payload["ids"].tolist())
-        return {}
+    class FakeClient:
+        async def async_post(self, path, payload, **kwargs):
+            del kwargs
+            assert path == "/actions"
+            calls.append(payload["ids"].tolist())
+            return {}
 
-    worker._post_msgpack = post
-    actions, info = worker.predict({"ids": torch.tensor([0, 1, 2])})
+    client = FakeClient()
+    entry = EmbodiedEntry(
+        _http_router_cfg(),
+        rank=0,
+        select_backend_client=lambda routing_key: client,
+        backend_client_count=lambda: 1,
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 0,
+        record_forward=lambda elapsed_s, num_requests: None,
+        only_eval=True,
+        adapter=Adapter(),
+    )
+    actions, info = asyncio.run(
+        entry.predict({"ids": torch.tensor([0, 1, 2])}, mode="eval")
+    )
     assert calls == [[2], [0, 1]]
     assert actions[:, 0, 0].tolist() == [0.0, 1.0, 2.0]
     assert info["ids"].tolist() == [0, 1, 2]

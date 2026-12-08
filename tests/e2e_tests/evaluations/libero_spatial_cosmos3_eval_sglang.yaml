@@ -79,7 +79,6 @@ rollout:
       backend: sglang
       pipeline_class_name: Cosmos3OmniDiffusersPipeline
       tp_size: ${..tensor_parallel_size}
-      num_gpus: 1  # launcher/placement key: should be TP size * PP size * CFG degree * SP degree
       attention_backend: FA  # FA or TORCH_SDPA
       dit_cpu_offload: false
       cfg_parallel_degree: 1

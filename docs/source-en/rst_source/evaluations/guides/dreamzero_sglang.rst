@@ -34,53 +34,25 @@ Compared with the native evaluation path in :doc:`../../examples/embodied/sft_dr
 Setup and Run
 -------------
 
-DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× 80 GB NVIDIA GPUs (at least one 80 GB GPU; scale GPUs per server with TP, SP, or CFG parallelism).
-
-Clone RLinf and install the embodied, LIBERO, and DreamZero dependencies:
+DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× 80 GB NVIDIA GPUs (scale GPUs per server with TP, SP, or CFG parallelism). See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and GitHub mirrors.
 
 .. tab-set::
 
-   .. tab-item:: Global
+   .. tab-item:: DreamZero WAN2.2-5B
+
+      **1. Install**
+
+      Clone RLinf, install the LIBERO and DreamZero dependencies, and export ``DREAMZERO_PATH`` if ``RLinf/dreamzero`` is not already in the environment:
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero
-         cd ./RLinf-dreamzero
+         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
          bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero
          source .venv-dreamzero/bin/activate
-
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         git clone https://gh-proxy.com/github.com/RLinf/RLinf.git ./RLinf-dreamzero
-         cd ./RLinf-dreamzero
-         bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero --use-mirror
-         source .venv-dreamzero/bin/activate
-
-Clone ``RLinf/dreamzero`` and export ``DREAMZERO_PATH`` if it is not already present in the virtualenv:
-
-.. tab-set::
-
-   .. tab-item:: Global
-
-      .. code-block:: bash
-
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$PWD/../dreamzero"
 
-   .. tab-item:: China Mirror
-
-      .. code-block:: bash
-
-         git clone https://gh-proxy.com/github.com/RLinf/dreamzero.git ../dreamzero
-         export DREAMZERO_PATH="$PWD/../dreamzero"
-
-DreamZero serving support is tracked in `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_. Clone that branch and install it with the ``diffusion`` extra:
-
-.. tab-set::
-
-   .. tab-item:: Global
+      DreamZero serving support is tracked in `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_. Install that branch with the ``diffusion`` extra:
 
       .. code-block:: bash
 
@@ -89,51 +61,34 @@ DreamZero serving support is tracked in `sgl-project/sglang#30679 <https://githu
          git -C ../sglang-dreamzero checkout pr-30679
          uv pip install -e "../sglang-dreamzero/python[diffusion]"
 
-   .. tab-item:: China Mirror
+      **2. Download Checkpoint**
 
-      .. code-block:: bash
-
-         git clone https://gh-proxy.com/github.com/sgl-project/sglang.git ../sglang-dreamzero
-         git -C ../sglang-dreamzero fetch origin pull/30679/head:pr-30679
-         git -C ../sglang-dreamzero checkout pr-30679
-         uv pip install -e "../sglang-dreamzero/python[diffusion]"
-
-Download the LIBERO SFT Diffusers checkpoint from `RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_ and point ``rollout.model.model_path`` at the downloaded directory:
-
-.. tab-set::
-
-   .. tab-item:: Global
+      Download `RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_:
 
       .. code-block:: bash
 
          hf download RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
            --local-dir ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
-   .. tab-item:: China Mirror
+      .. dropdown:: Generate custom ``metadata.json``
+
+         The checkpoint includes ``experiment_cfg/metadata.json``. If you evaluate a checkpoint without metadata, generate it from the LIBERO dataset and pass ``rollout.model.metadata_json_path=./assets/metadata.json`` when launching:
+
+         .. code-block:: bash
+
+            python toolkits/lerobot/generate_dreamzero_metadata.py \
+              --preset libero_sim \
+              --dataset-root ./data/libero \
+              --output-metadata ./assets/metadata.json
+
+      **3. Evaluate**
+
+      Launch evaluation from the repository root:
 
       .. code-block:: bash
 
-         export HF_ENDPOINT=https://hf-mirror.com
-         hf download RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
-           --local-dir ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
-
-The checkpoint should contain ``experiment_cfg/metadata.json``. If metadata is missing, generate it from the LIBERO dataset and set ``rollout.model.metadata_json_path`` explicitly:
-
-.. code-block:: bash
-
-   python toolkits/lerobot/generate_dreamzero_metadata.py \
-     --preset libero_sim \
-     --dataset-root ./data/libero \
-     --output-metadata ./assets/metadata.json
-
-Set ``rollout.model.model_path`` in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` (or pass it on the command line) and launch evaluation:
-
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-     rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
-
-For a custom metadata file, append ``rollout.model.metadata_json_path=./assets/metadata.json``.
+         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+           rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 Configuration Parameters
 ------------------------
@@ -164,6 +119,10 @@ Configuration Parameters
      - Normalization statistics used before and after action inference.
    * - ``rollout.model.num_action_chunks``
      - Actions returned per request; ``env.eval.max_steps_per_rollout_epoch`` must be divisible by this value.
+   * - ``session_server.generate_timeout_s``
+     - Per-request HTTP timeout in seconds (default ``600`` in the example config).
+   * - ``session_server.http_max_retries``
+     - Retry count for failed evaluation HTTP requests (default ``5`` in the example config).
 
 Parallel Overrides
 ------------------

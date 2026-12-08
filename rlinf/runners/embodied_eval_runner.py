@@ -104,13 +104,7 @@ class EmbodiedEvalRunner:
             self.env.set_session_proxy(session_proxy).wait()
 
     def evaluate(self):
-        if self.session_server is not None:
-            env_results = self.env.evaluate(
-                input_channel=self.env_channel,
-                rollout_channel=self.rollout_channel,
-            ).wait()
-            rollout_metrics = {}
-        else:
+        if self.session_server is None:
             # Channel direction convention (names follow the receiver, not the sender):
             #   rollout_channel: env -> rollout  (env sends obs/RTC requests, rollout receives)
             #   env_channel:     rollout -> env  (rollout sends actions/RTC responses, env receives)
@@ -152,6 +146,12 @@ class EmbodiedEvalRunner:
             finally:
                 if env_decoupled_mode:
                     self.rollout.stop_evaluate_service().wait()
+        else:
+            env_results = self.env.evaluate(
+                input_channel=self.env_channel,
+                rollout_channel=self.rollout_channel,
+            ).wait()
+            rollout_metrics = {}
 
         finalized = self.env.execute_on(0).finalize_eval_results(env_results).wait()[0]
         if finalized is not None:

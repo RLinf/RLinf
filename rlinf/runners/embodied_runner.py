@@ -116,12 +116,12 @@ class EmbodiedRunner:
         # Data channels
         self.env_channel = Channel.create("Env")
         self.rollout_channel = Channel.create("Rollout")
-        if self.session_server is not None:
-            self.session_req_channel = Channel.create("SessionReq")
-            self.session_resp_channel = Channel.create("SessionResp")
-        else:
+        if self.session_server is None:
             self.session_req_channel = None
             self.session_resp_channel = None
+        else:
+            self.session_req_channel = Channel.create("SessionReq")
+            self.session_resp_channel = Channel.create("SessionResp")
         # Trajectory assembly runs on the channel worker, so neither the env
         # nor the rollout worker has to hold partial trajectory state.
         self.actor_channel = None
@@ -653,13 +653,16 @@ class EmbodiedRunner:
                                 input_channel=self.reward_channel,
                                 output_channel=self.env_channel,
                             )
-                        self.actor.recv_rollout_trajectories(
+                        actor_recv_handle = self.actor.recv_rollout_trajectories(
                             input_channel=self.actor_channel
-                        ).wait()
+                        )
                         if rollout_handle is not None:
+                            actor_recv_handle.wait()
                             rollout_handle.wait()
                         else:
+                            env_handle.wait()
                             self.session_server.flush().wait()
+                            actor_recv_handle.wait()
                         if self.reward is not None:
                             reward_handle.wait()
                     finally:

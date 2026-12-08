@@ -101,6 +101,7 @@ def build_http_server(
                 policy_input,
                 stage_id=body.get("stage_id"),
                 routing_key=body.get("routing_key"),
+                caller_rank=body.get("caller_rank"),
             )
             payload = {
                 "actions": (
@@ -130,6 +131,7 @@ def build_http_server(
                 stage_id=body.get("stage_id"),
                 reset=bool(body.get("reset", False)),
                 routing_key=body.get("routing_key"),
+                caller_rank=body.get("caller_rank"),
             )
             payload = {
                 "actions": pickle.dumps(actions, protocol=pickle.HIGHEST_PROTOCOL),

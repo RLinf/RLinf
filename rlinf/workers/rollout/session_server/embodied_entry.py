@@ -136,6 +136,7 @@ class EmbodiedEntry:
         stage_id: Optional[int] = None,
         reset: bool = False,
         routing_key: Optional[int] = None,
+        caller_rank: Optional[int] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Encode observations through the adapter, forward over HTTP, and decode."""
         if mode == "train" and self._get_min_loaded_version() is None:
@@ -149,11 +150,13 @@ class EmbodiedEntry:
             )
 
         start_time = time.perf_counter()
+        owner_rank = self._rank if caller_rank is None else int(caller_rank)
         base_context = RequestContext(
             mode=mode,
             stage_id=stage_id,
             reset=reset,
             routing_key=routing_key,
+            caller_rank=caller_rank,
         )
 
         request_groups_fn = getattr(self.adapter, "request_groups", None)
@@ -206,11 +209,12 @@ class EmbodiedEntry:
                     stage_id=stage_id,
                     reset=reset,
                     routing_key=routing_key,
+                    caller_rank=caller_rank,
                 )
                 request_context = self.adapter.prepare_request_context(
                     shard_obs, shard_context
                 )
-                client_index = (self._rank * num_shards + shard_id) % backend_count
+                client_index = (owner_rank * num_shards + shard_id) % backend_count
                 prepared.append(
                     (
                         self._select_backend_client(client_index),
@@ -225,7 +229,7 @@ class EmbodiedEntry:
             info = gather_env_rows([meta for _, meta in outputs], order)
             return actions, info
 
-        pinned_index = self._rank if routing_key is None else routing_key
+        pinned_index = owner_rank if routing_key is None else routing_key
         actions, info = await self._request_actions(
             self._select_backend_client(pinned_index),
             env_obs,
@@ -241,6 +245,7 @@ class EmbodiedEntry:
         stage_id: Optional[int] = None,
         reset: bool = False,
         routing_key: Optional[int] = None,
+        caller_rank: Optional[int] = None,
     ) -> torch.Tensor:
         """Handle one embodied evaluation observation batch and return CPU actions."""
         decompressed = decompress_obs(obs)
@@ -250,6 +255,7 @@ class EmbodiedEntry:
             stage_id=stage_id,
             reset=reset,
             routing_key=routing_key,
+            caller_rank=caller_rank,
         )
         if isinstance(actions, torch.Tensor):
             return actions.detach().cpu().contiguous()
@@ -262,6 +268,7 @@ class EmbodiedEntry:
         *,
         stage_id: Optional[int] = None,
         routing_key: Optional[int] = None,
+        caller_rank: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         """Handle one embodied training step, emit trajectory parts, and return actions."""
         if self._only_eval:
@@ -283,6 +290,7 @@ class EmbodiedEntry:
                     mode="train",
                     stage_id=stage_id,
                     routing_key=routing_key,
+                    caller_rank=caller_rank,
                 )
                 logprobs = result["prev_logprobs"] if self._collect_prev_infos else None
                 output = PolicyOutput(
@@ -316,6 +324,7 @@ class EmbodiedEntry:
             payload_writer,
             stage_id=stage_id,
             routing_key=routing_key,
+            caller_rank=caller_rank,
         )
 
         if policy_input.is_last or not policy_input.requires_inference:
@@ -330,6 +339,7 @@ class EmbodiedEntry:
         *,
         stage_id: Optional[int] = None,
         routing_key: Optional[int] = None,
+        caller_rank: Optional[int] = None,
     ) -> None:
         if not policy_input.env_parts:
             return
@@ -361,6 +371,7 @@ class EmbodiedEntry:
                     mode="train",
                     stage_id=stage_id,
                     routing_key=routing_key,
+                    caller_rank=caller_rank,
                 )
                 final_values = result.get("prev_values")
             completed = part.complete(

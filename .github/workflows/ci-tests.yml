@@ -119,6 +119,7 @@ jobs:
               - 'examples/embodiment/config/*/**'
               # The SuperMimic CI configs build on this recipe.
               - 'examples/embodiment/config/supermimic*.yaml'
+              - 'examples/embodiment/config/*cosmos3*.yaml'
               - 'examples/diffusion/**'
               - 'examples/reward/**'
               - 'tests/e2e_tests/embodied/**'
@@ -193,7 +194,6 @@ jobs:
               - 'evaluations/libero/*fastwam*'
               - 'examples/embodiment/config/model/cosmos3*.yaml'
               - 'examples/embodiment/config/model/fastwam.yaml'
-              - 'rlinf/models/embodiment/cosmos3/**'
             offline_rl_filter: &offline_rl
               - *shared
               - 'rlinf/workers/sft/**'
@@ -220,6 +220,8 @@ jobs:
               - 'toolkits/rlt/**'
               - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
+              - 'rlinf/models/embodiment/dreamzero/sglang_adapter.py'
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
               # Unit tests import env modules directly (robot task envs, the
@@ -227,6 +229,8 @@ jobs:
               # sampler), so env changes have to trigger this job.
               - 'rlinf/envs/**'
               - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/fsdp_nft_policy_worker.py'
+              - 'rlinf/workers/env/env_worker.py'
               # test_supermimic.py imports SuperMimic models, workers, runners,
               # toolkit prep, and configs directly.
               - 'rlinf/models/embodiment/base_policy.py'

@@ -38,22 +38,20 @@ Cosmos3 监督微调与 NFT 训练（LIBERO）
 | **你将完成：** 安装环境 → 准备基座权重与 LIBERO 数据 → 运行 SFT → 导出 ``model_diffusers`` → 运行 Edge Diffusion-NFT 训练。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · Cosmos3 基座权重（DCP）· Wan2.2 VAE · LIBERO LeRobot v3 数据集（仅 SFT 需要）。
 
-安装
-----
+.. _cosmos3-sglang-install:
+
+安装与运行
+----------
 
 .. include:: _setup_common.rst
-   :end-before: 然后，使用下列两种方式之一准备依赖
 
-按使用阶段安装对应的虚拟环境：
-
-SFT 与原生 Hugging Face 环境
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-使用 ``.venv`` 运行 Cosmos3-Nano / Cosmos3-Edge SFT、基座权重转 DCP，以及原生 Hugging Face 后端的 NFT 训练与评测：
+SFT 在 ``.venv`` 中读取 DCP 基座权重；Diffusion-NFT 训练与 SGLang 评测在 ``.venv-sglang`` 中读取导出后的 ``model_diffusers`` 目录。
 
 .. tab-set::
 
-   .. tab-item:: 海外源
+   .. tab-item:: Cosmos3-Edge SFT
+
+      **1. 安装环境**
 
       .. code-block:: bash
 
@@ -61,24 +59,64 @@ SFT 与原生 Hugging Face 环境
          bash requirements/install.sh embodied --model cosmos3 --env libero
          source .venv/bin/activate
 
-   .. tab-item:: 国内镜像
+      **2. 下载基座权重并转为 DCP**
+
+      下载固定版本的 ``nvidia/Cosmos3-Edge`` 基座权重与 Wan2.2 VAE：
 
       .. code-block:: bash
 
-         unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero --use-mirror
-         source .venv/bin/activate
+         hf download nvidia/Cosmos3-Edge \
+           --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
+           --local-dir ./assets/Cosmos3-Edge
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+           --local-dir ./assets/Wan2.2-TI2V-5B
 
-.. _cosmos3-sglang-install:
+      在 ``.venv`` 中将 Edge 权重转为 DCP，覆盖远端 bucket 配置以读取本地 VAE 文件：
 
-SGLang 训练与评测环境
-~~~~~~~~~~~~~~~~~~~~~
+      .. code-block:: bash
 
-使用 ``.venv-sglang`` 运行 SGLang 加速的 Cosmos3-Edge Diffusion-NFT 训练和 SGLang 评测。下面的命令会自动安装 LIBERO、含 Cosmos3 动作采样扩展的 SGLang 0.5.19 Diffusion 运行时以及 ``cosmos-framework``：
+         COSMOS_DEVICE=cpu python -m cosmos_framework.scripts.convert_model_to_dcp \
+           --checkpoint-path "$PWD/assets/Cosmos3-Edge" \
+           --config-file "$VIRTUAL_ENV/cosmos-framework/cosmos_framework/inference/configs/model/Cosmos3-Edge.yaml" \
+           --output-path "$PWD/assets/Cosmos3-Edge-DCP-py311" \
+           --experiment-overrides \
+             'model.config.tokenizer.bucket_name=""' \
+             'model.config.tokenizer.object_store_credential_path_pretrained=""' \
+             "model.config.tokenizer.vae_path=$PWD/assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth" \
+             model.config.vlm_config.tokenizer.repository=null \
+             "model.config.vlm_config.tokenizer.tokenizer_type=$PWD/assets/Cosmos3-Edge"
 
-.. tab-set::
+      保留 ``./assets/Cosmos3-Edge`` 目录：SFT 需要读取其中的 tokenizer 与 processor 配置，后续导出也会将它作为模板。
 
-   .. tab-item:: 海外源
+      **3. 下载 LIBERO 数据**
+
+      下载 4 个 LIBERO LeRobot v3 套件（``data_type: libero_all`` 需要至少 4 张 GPU；若只跑 ``libero_10``，只下载 ``libero_10`` 即可）：
+
+      .. code-block:: bash
+
+         for suite in libero_spatial libero_object libero_goal libero_10; do
+           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
+         done
+
+      **4. 启动 SFT**
+
+      在仓库根目录使用 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 启动 Edge SFT：
+
+      .. code-block:: bash
+
+         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge \
+           data.train_data_paths=./data/LIBERO_LeRobot_v3 \
+           actor.model.model_path=./assets/Cosmos3-Edge-DCP-py311 \
+           actor.model.tokenizer_path=./assets/Cosmos3-Edge \
+           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+   .. tab-item:: Cosmos3-Edge Diffusion-NFT
+
+      **1. 安装 SGLang 环境**
+
+      在 ``.venv-sglang`` 中安装 LIBERO、含 Cosmos3 动作采样扩展的 SGLang 0.5.19 Diffusion 运行时以及 ``cosmos-framework``：
 
       .. code-block:: bash
 
@@ -86,241 +124,103 @@ SGLang 训练与评测环境
          bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang
          source .venv-sglang/bin/activate
 
-   .. tab-item:: 国内镜像
+      **2. 导出 SFT 权重为 Diffusers 格式**
+
+      用 ``./assets/Cosmos3-Edge`` 作为模板将 SFT 权重导出为 ``model_diffusers``\ （SFT 与 NFT 权重文件差异见 :ref:`权重导出与动作归一化 <cosmos3-checkpoint-conversion>`）：
+
+      .. code-block:: bash
+
+         python -m toolkits.cosmos3.convert_checkpoint \
+           --src ./results/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
+           --base-model-path ./assets/Cosmos3-Edge \
+           --out ./assets/cosmos3-edge-policy-liberoall-10k
+
+      **3. 启动 Diffusion-NFT**
+
+      在 4 张 80 GB GPU（``0-3`` 同卡部署）上用 SGLang rollout 启动 Diffusion-NFT：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang \
+           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           actor.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      初始化阶段 RLinf 会按并行配置在 rollout GPU 上自动拉起 SGLang Diffusion server，训练结束时自动关闭。如需改用原生 Hugging Face rollout，激活 ``.venv`` 并用相同覆盖参数运行 ``libero_spatial_nft_cosmos3_edge_hf``。
+
+   .. tab-item:: Cosmos3-Nano SFT
+
+      **1. 安装环境**
 
       .. code-block:: bash
 
          unset PYTHONPATH
-         bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang --use-mirror
-         source .venv-sglang/bin/activate
+         bash requirements/install.sh embodied --model cosmos3 --env libero
+         source .venv/bin/activate
+
+      **2. 下载基座权重并转为 DCP**
+
+      下载 ``nvidia/Cosmos3-Nano``、Qwen3-VL tokenizer 文件与 Wan2.2 VAE：
+
+      .. code-block:: bash
+
+         hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
+         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+           --local-dir ./assets/Wan2.2-TI2V-5B
+
+      在 ``.venv`` 中将 Nano 基座权重转为 DCP：
+
+      .. code-block:: bash
+
+         python -m cosmos_framework.scripts.convert_model_to_dcp \
+           --checkpoint-path ./assets/Cosmos3-Nano \
+           --no-use-ema-weights \
+           -o ./assets/Cosmos3-Nano-DCP-py311
+
+      **3. 下载 LIBERO 数据**
+
+      .. code-block:: bash
+
+         for suite in libero_spatial libero_object libero_goal libero_10; do
+           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
+         done
+
+      **4. 启动 SFT**
+
+      在仓库根目录使用 ``examples/sft/config/libero_sft_cosmos3.yaml`` 启动 Nano SFT：
+
+      .. code-block:: bash
+
+         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3 \
+           data.train_data_paths=./data/LIBERO_LeRobot_v3 \
+           actor.model.model_path=./assets/Cosmos3-Nano-DCP-py311 \
+           actor.model.tokenizer_path=./assets/Qwen3-VL-8B-Instruct-tokenizer \
+           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
 .. note::
 
-   ``install.sh`` 会自动将已验证版本的 ``NVIDIA/cosmos-framework`` 克隆到 ``.venv/cosmos-framework`` 与 ``.venv-sglang/cosmos-framework``，其中包含 LIBERO 动作归一化统计文件。
+   ``install.sh`` 会将已验证版本的 ``NVIDIA/cosmos-framework`` 克隆到 ``.venv/cosmos-framework`` 与 ``.venv-sglang/cosmos-framework``，其中包含 LIBERO 动作归一化统计文件。
 
-   如需复用本地已有目录，可在安装前导出 ``COSMOS_FRAMEWORK_PATH`` 或 ``SGLANG_COSMOS3_PATH``。
-
-下载权重与转换
---------------
-
-按目标模型准备基座权重。SFT 读取 DCP 格式的基座权重；Diffusion-NFT 训练与 SGLang 评测读取导出后的 Diffusers 目录 ``model_diffusers``。
-
-Cosmos3-Edge 基座权重（推荐）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-下载固定版本的 ``nvidia/Cosmos3-Edge`` 基座权重与 Wan2.2 VAE：
-
-.. tab-set::
-
-   .. tab-item:: 海外源
-
-      .. code-block:: bash
-
-         hf download nvidia/Cosmos3-Edge \
-           --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
-           --local-dir ./assets/Cosmos3-Edge
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
-           --local-dir ./assets/Wan2.2-TI2V-5B
-
-   .. tab-item:: 国内镜像
-
-      .. code-block:: bash
-
-         export HF_ENDPOINT=https://hf-mirror.com
-         hf download nvidia/Cosmos3-Edge \
-           --revision 344d602b128d1bbdacb43b08d0a3626f46343e29 \
-           --local-dir ./assets/Cosmos3-Edge
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
-           --local-dir ./assets/Wan2.2-TI2V-5B
-
-在 ``.venv`` 中将 Edge 基座权重转为 DCP（覆盖远端 bucket 与凭据配置，直接读取本地 VAE 文件）：
-
-.. code-block:: bash
-
-   COSMOS_DEVICE=cpu python -m cosmos_framework.scripts.convert_model_to_dcp \
-     --checkpoint-path "$PWD/assets/Cosmos3-Edge" \
-     --config-file "$VIRTUAL_ENV/cosmos-framework/cosmos_framework/inference/configs/model/Cosmos3-Edge.yaml" \
-     --output-path "$PWD/assets/Cosmos3-Edge-DCP-py311" \
-     --experiment-overrides \
-       'model.config.tokenizer.bucket_name=""' \
-       'model.config.tokenizer.object_store_credential_path_pretrained=""' \
-       "model.config.tokenizer.vae_path=$PWD/assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth" \
-       model.config.vlm_config.tokenizer.repository=null \
-       "model.config.vlm_config.tokenizer.tokenizer_type=$PWD/assets/Cosmos3-Edge"
-
-保留原始 ``./assets/Cosmos3-Edge`` 目录：SFT 需要读取其中的 tokenizer 与 processor 配置，后续导出 ``model_diffusers`` 也会将它作为模板。
-
-Cosmos3-Nano 基座权重
-~~~~~~~~~~~~~~~~~~~~~
-
-下载 ``nvidia/Cosmos3-Nano``、Qwen3-VL tokenizer 文件与 Wan2.2 VAE：
-
-.. tab-set::
-
-   .. tab-item:: 海外源
-
-      .. code-block:: bash
-
-         hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
-         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
-           --local-dir ./assets/Wan2.2-TI2V-5B
-
-   .. tab-item:: 国内镜像
-
-      .. code-block:: bash
-
-         export HF_ENDPOINT=https://hf-mirror.com
-         hf download nvidia/Cosmos3-Nano --local-dir ./assets/Cosmos3-Nano
-         hf download Qwen/Qwen3-VL-8B-Instruct --include "*token*" "vocab.json" "merges.txt" --local-dir ./assets/Qwen3-VL-8B-Instruct-tokenizer
-         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
-           --local-dir ./assets/Wan2.2-TI2V-5B
-
-在 ``.venv`` 中将 Nano 基座权重转为 DCP：
-
-.. code-block:: bash
-
-   python -m cosmos_framework.scripts.convert_model_to_dcp \
-     --checkpoint-path ./assets/Cosmos3-Nano \
-     --no-use-ema-weights \
-     -o ./assets/Cosmos3-Nano-DCP-py311
+   如需复用本地目录，可在安装前导出 ``COSMOS_FRAMEWORK_PATH`` 或 ``SGLANG_COSMOS3_PATH``。
 
 .. _cosmos3-checkpoint-conversion:
 
-导出为 Diffusers 格式
-~~~~~~~~~~~~~~~~~~~~~
+权重导出与动作归一化
+~~~~~~~~~~~~~~~~~~~~
 
-SFT 完成后（进入 Diffusion-NFT 或 SGLang 评测前），或 NFT 完成后（进入评测前），用对应的基座模型目录（``./assets/Cosmos3-Edge`` 或 ``./assets/Cosmos3-Nano``）作为模板，将 RLinf checkpoint 导出为 ``model_diffusers``：
-
-.. code-block:: bash
-
-   python -m toolkits.cosmos3.convert_checkpoint \
-     --src ./logs/<时间戳>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
-     --base-model-path ./assets/Cosmos3-Edge \
-     --out ./assets/cosmos3-edge-policy-liberoall-10k
-
-脚本会校验全部 transformer 权重键名与形状，将权重写入 ``<out>/model_diffusers``，并从模板复制 tokenizer、VAE、scheduler 和配置文件。``<out>/model_diffusers`` 不能已存在，且必须位于模板目录之外。
+``python -m toolkits.cosmos3.convert_checkpoint`` 会校验全部 transformer 权重键名与形状，将权重写入 ``<out>/model_diffusers``，并从模板复制 tokenizer、VAE、scheduler 和配置文件。输出目录不能已存在，且必须位于 ``--base-model-path`` 目录之外。
 
 ``--src`` 按训练阶段选择：
 
 - **SFT checkpoint**：``.../checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。默认导出在线权重；传入 ``--use-ema-weights`` 可改为导出 SFT EMA 权重。
 - **Diffusion-NFT checkpoint**：``.../checkpoints/global_step_<N>/actor/nft_rollout_state.pt``\ （rollout 使用的滞后 NFT EMA 权重）或 ``.../actor/model_state_dict/full_weights.pt``\ （actor 在线权重）。导出这两个文件都不要加 ``--use-ema-weights``。
 
-.. note::
+如果本地没有匹配的 Diffusers 模板，可在 cosmos-framework 导出环境（transformers 4.57.x + diffusers 0.39.0）中省略 ``--base-model-path`` 并设置 ``LIBERO_ROOT`` 直接导出。训练完成后导出最终权重，再按 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>` 评测。
 
-   如果本地没有匹配的 Diffusers 模板，可在 cosmos-framework 导出环境（transformers 4.57.x + diffusers 0.39.0）中省略 ``--base-model-path`` 并设置 ``LIBERO_ROOT`` 直接导出，详见 ``python -m toolkits.cosmos3.convert_checkpoint --help``。
-
-准备数据
---------
-
-本节仅 SFT 阶段需要。如果已有导出好的 ``model_diffusers`` 目录且只运行 Diffusion-NFT 训练，可直接跳到 **运行** 一节。
-
-将 4 个 LIBERO LeRobot v3 套件下载到 ``./data/LIBERO_LeRobot_v3``。``data_type: libero_all`` 需要至少 4 张 GPU 并行加载全部套件；如果只跑 ``data_type: libero_10``，只下载 ``libero_10`` 即可：
-
-.. tab-set::
-
-   .. tab-item:: 海外源
-
-      .. code-block:: bash
-
-         for suite in libero_spatial libero_object libero_goal libero_10; do
-           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
-         done
-
-   .. tab-item:: 国内镜像
-
-      .. code-block:: bash
-
-         export HF_ENDPOINT=https://hf-mirror.com
-         for suite in libero_spatial libero_object libero_goal libero_10; do
-           hf download "lerobot/${suite}" --repo-type dataset --local-dir "./data/LIBERO_LeRobot_v3/${suite}"
-         done
-
-训练时，数据加载器会在线将 LIBERO 的 7 维 axis-angle 动作（3 平移 + 3 axis-angle + 1 夹爪）转为 10 维 rot6d（3 平移 + 6 rot6d + 1 夹爪），并用 ``.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json`` 做 quantile 归一化。
-
-这个统计文件按 20 FPS 的 LIBERO 数据计算；如果换用 10 FPS 社区数据集，需重算统计文件，并保证训练与评测使用一致的 ``action_normalization``\ （``quantile_rot``）和 ``action_stats_path``。
-
-运行
-----
-
-Cosmos3-Edge SFT
-~~~~~~~~~~~~~~~~
-
-激活 ``.venv``，在 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 中填写本地路径：
-
-.. code-block:: yaml
-
-   data:
-     train_data_paths: ./data/LIBERO_LeRobot_v3
-
-   actor:
-     model:
-       model_path: ./assets/Cosmos3-Edge-DCP-py311
-       tokenizer_path: ./assets/Cosmos3-Edge
-       wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-       action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-在仓库根目录启动 Edge SFT：
-
-.. code-block:: bash
-
-   bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge
-
-Cosmos3-Nano SFT
-~~~~~~~~~~~~~~~~
-
-激活 ``.venv``，在 ``examples/sft/config/libero_sft_cosmos3.yaml`` 中填写本地路径：
-
-.. code-block:: yaml
-
-   data:
-     train_data_paths: ./data/LIBERO_LeRobot_v3
-
-   actor:
-     model:
-       model_path: ./assets/Cosmos3-Nano-DCP-py311
-       tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
-       wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-       action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-在仓库根目录启动 Nano SFT：
-
-.. code-block:: bash
-
-   bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
-
-SFT 日志写入 ``logs/<时间戳>-<config>/``，每隔 ``runner.save_interval`` 步将 checkpoint 存至 ``<log_path>/<experiment_name>/checkpoints/global_step_<N>/``。
-
-Cosmos3-Edge Diffusion-NFT（SGLang）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-先按 :ref:`导出为 Diffusers 格式 <cosmos3-checkpoint-conversion>` 将 SFT 权重导出为 ``model_diffusers``，再激活 ``.venv-sglang``。随后在 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 中填写以下三个本地路径（默认面向 4 张 80 GB GPU，``0-3`` 同卡部署）：
-
-.. code-block:: yaml
-
-   actor:
-     model:
-       model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
-       wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-       action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-在仓库根目录启动 Diffusion-NFT 训练：
-
-.. code-block:: bash
-
-   bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang
-
-初始化阶段 RLinf 会按并行配置在 rollout GPU 上自动拉起 SGLang Diffusion server，训练结束时自动关闭。
-
-.. note::
-
-   如果不用 SGLang，可激活 ``.venv``，在 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml`` 中填入相同的三个本地路径，运行 ``bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_hf`` 使用原生 Hugging Face rollout。
-
-训练完成后，先导出最终权重（见 :ref:`导出为 Diffusers 格式 <cosmos3-checkpoint-conversion>`），再按 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>` 评测。
+SFT 阶段，数据加载器会在线将 LIBERO 的 7 维 axis-angle 动作（3 平移 + 3 axis-angle + 1 夹爪）转为 10 维 rot6d，并用 ``libero_native_frame_wise_relative_rot6d.json`` 做 quantile 归一化。该统计文件按 20 FPS 的 LIBERO 数据计算；如果换用 10 FPS 社区数据集，需重算统计文件，并保证训练与评测使用一致的 ``action_normalization``\ （``quantile_rot``）和 ``action_stats_path``。
 
 可视化与结果
 ------------

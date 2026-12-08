@@ -34,53 +34,25 @@ DreamZero SGLang 评测
 安装与运行
 ----------
 
-DreamZero SGLang 评测需要 CUDA 13.0 及以上版本，以及 1–8 张 80 GB NVIDIA GPU（至少 1 张 80 GB GPU，可按需通过 TP、SP 或 CFG 并行扩展单实例卡数）。
-
-克隆 RLinf，安装 embodied、LIBERO 与 DreamZero 依赖：
+DreamZero SGLang 评测需要 CUDA 13.0 及以上版本，以及 1–8 张 80 GB NVIDIA GPU（可按需通过 TP、SP 或 CFG 并行扩展单实例卡数）。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 GitHub 镜像见 :doc:`安装 </rst_source/start/installation>`。
 
 .. tab-set::
 
-   .. tab-item:: 海外源
+   .. tab-item:: DreamZero WAN2.2-5B
+
+      **1. 安装环境**
+
+      克隆 RLinf 并安装 LIBERO 与 DreamZero 依赖；如果环境中未包含 ``RLinf/dreamzero``，一并克隆并导出 ``DREAMZERO_PATH``：
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero
-         cd ./RLinf-dreamzero
+         git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
          bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero
          source .venv-dreamzero/bin/activate
-
-   .. tab-item:: 国内镜像
-
-      .. code-block:: bash
-
-         git clone https://gh-proxy.com/github.com/RLinf/RLinf.git ./RLinf-dreamzero
-         cd ./RLinf-dreamzero
-         bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero --use-mirror
-         source .venv-dreamzero/bin/activate
-
-如果虚拟环境中未包含 ``RLinf/dreamzero``，克隆仓库并导出 ``DREAMZERO_PATH``：
-
-.. tab-set::
-
-   .. tab-item:: 海外源
-
-      .. code-block:: bash
-
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$PWD/../dreamzero"
 
-   .. tab-item:: 国内镜像
-
-      .. code-block:: bash
-
-         git clone https://gh-proxy.com/github.com/RLinf/dreamzero.git ../dreamzero
-         export DREAMZERO_PATH="$PWD/../dreamzero"
-
-DreamZero 的 SGLang 服务支持在 `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_ 中维护。拉取对应 PR 分支并安装带 ``diffusion`` extra 的版本：
-
-.. tab-set::
-
-   .. tab-item:: 海外源
+      DreamZero 的 SGLang 服务支持在 `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_ 中维护，拉取该分支并安装 ``diffusion`` extra：
 
       .. code-block:: bash
 
@@ -89,51 +61,34 @@ DreamZero 的 SGLang 服务支持在 `sgl-project/sglang#30679 <https://github.c
          git -C ../sglang-dreamzero checkout pr-30679
          uv pip install -e "../sglang-dreamzero/python[diffusion]"
 
-   .. tab-item:: 国内镜像
+      **2. 下载权重**
 
-      .. code-block:: bash
-
-         git clone https://gh-proxy.com/github.com/sgl-project/sglang.git ../sglang-dreamzero
-         git -C ../sglang-dreamzero fetch origin pull/30679/head:pr-30679
-         git -C ../sglang-dreamzero checkout pr-30679
-         uv pip install -e "../sglang-dreamzero/python[diffusion]"
-
-从 `RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_ 下载 LIBERO SFT Diffusers checkpoint，并将 ``rollout.model.model_path`` 指向下载目录：
-
-.. tab-set::
-
-   .. tab-item:: 海外源
+      下载 `RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_：
 
       .. code-block:: bash
 
          hf download RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
            --local-dir ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
-   .. tab-item:: 国内镜像
+      .. dropdown:: 生成自定义 ``metadata.json``
+
+         checkpoint 中默认包含 ``experiment_cfg/metadata.json``。如果待测权重缺少该文件，可从 LIBERO 数据集生成并在启动时追加 ``rollout.model.metadata_json_path=./assets/metadata.json``：
+
+         .. code-block:: bash
+
+            python toolkits/lerobot/generate_dreamzero_metadata.py \
+              --preset libero_sim \
+              --dataset-root ./data/libero \
+              --output-metadata ./assets/metadata.json
+
+      **3. 启动评测**
+
+      在仓库根目录启动评测：
 
       .. code-block:: bash
 
-         export HF_ENDPOINT=https://hf-mirror.com
-         hf download RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
-           --local-dir ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
-
-checkpoint 中通常包含 ``experiment_cfg/metadata.json``。如缺失，可从 LIBERO 数据集生成并显式设置 ``rollout.model.metadata_json_path``：
-
-.. code-block:: bash
-
-   python toolkits/lerobot/generate_dreamzero_metadata.py \
-     --preset libero_sim \
-     --dataset-root ./data/libero \
-     --output-metadata ./assets/metadata.json
-
-在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中配置 ``rollout.model.model_path``\ （或通过命令行覆盖）后启动评测：
-
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-     rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
-
-如需自定义 metadata 文件，追加 ``rollout.model.metadata_json_path=./assets/metadata.json``。
+         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+           rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 相关参数说明
 ------------
@@ -164,6 +119,10 @@ checkpoint 中通常包含 ``experiment_cfg/metadata.json``。如缺失，可从
      - 动作推理前后归一化所用的统计文件。
    * - ``rollout.model.num_action_chunks``
      - 单次请求返回的动作步数；``env.eval.max_steps_per_rollout_epoch`` 须能被这个值整除。
+   * - ``session_server.generate_timeout_s``
+     - 单次 HTTP 请求超时秒数（示例配置默认为 ``600``）。
+   * - ``session_server.http_max_retries``
+     - 评测阶段失败请求的重试次数（示例配置默认为 ``5``）。
 
 并行覆盖参数
 ------------

@@ -689,6 +689,7 @@ class SessionServerWorker(Worker):
                     request.policy_input,
                     stage_id=request.stage_id,
                     routing_key=request.routing_key,
+                    caller_rank=request.caller_rank,
                 )
             elif request.mode == "eval":
                 if request.obs is None:
@@ -698,6 +699,7 @@ class SessionServerWorker(Worker):
                     stage_id=request.stage_id,
                     reset=request.reset,
                     routing_key=request.routing_key,
+                    caller_rank=request.caller_rank,
                 )
             else:
                 raise ValueError(f"Unsupported embodied mode: {request.mode!r}")
@@ -723,6 +725,7 @@ class SessionServerWorker(Worker):
         *,
         stage_id: Optional[int] = None,
         routing_key: Optional[int] = None,
+        caller_rank: Optional[int] = None,
     ) -> Any:
         if self._embodied_entry is None:
             raise RuntimeError("EmbodiedEntry is not initialized")
@@ -733,6 +736,7 @@ class SessionServerWorker(Worker):
             self._payload_writer,
             stage_id=stage_id,
             routing_key=routing_key,
+            caller_rank=caller_rank,
         )
 
     async def _handle_embodied_eval(
@@ -742,6 +746,7 @@ class SessionServerWorker(Worker):
         stage_id: Optional[int] = None,
         reset: bool = False,
         routing_key: Optional[int] = None,
+        caller_rank: Optional[int] = None,
     ) -> Any:
         if self._embodied_entry is None:
             raise RuntimeError("EmbodiedEntry is not initialized")
@@ -750,6 +755,7 @@ class SessionServerWorker(Worker):
             stage_id=stage_id,
             reset=reset,
             routing_key=routing_key,
+            caller_rank=caller_rank,
         )
 
     async def flush(self) -> None:

@@ -10,25 +10,16 @@ Cosmos3 SGLang 评测
 - **环境**：按 :doc:`Cosmos3 监督微调与 NFT 训练 </rst_source/examples/embodied/sft_cosmos3>` 中的 :ref:`SGLang 训练与评测环境 <cosmos3-sglang-install>` 创建 ``.venv-sglang``，安装 LIBERO、Cosmos3 SGLang Diffusion 运行时及 ``cosmos-framework``\ （内含 ``libero_native_frame_wise_relative_rot6d.json``）。
 - **权重**：按 :ref:`导出为 Diffusers 格式 <cosmos3-checkpoint-conversion>` 将 RLinf SFT 或 Diffusion-NFT checkpoint 导出为 ``model_diffusers``。导出后 tokenizer 与 processor 文件已包含在内，评测可直接离线运行。
 
-中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
 
-.. note::
+.. dropdown:: 精简纯评测安装
 
-   **精简纯评测模式**：如果只做 SGLang 评测、不需要 Cosmos3 训练依赖，可省略 ``--model cosmos3``，执行 ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``\ （国内镜像可添加 ``--use-mirror``）。这种模式不会安装 ``cosmos-framework``，需要将 ``action_stats_path`` 指向已有 SFT 环境中的 ``.venv/cosmos-framework/...``，或手动克隆仓库获取归一化统计文件：
+   只做 SGLang 评测、无需 Cosmos3 训练依赖时，可省略 ``--model cosmos3``，并单独克隆 ``cosmos-framework`` 获取归一化统计文件：
 
-   .. tab-set::
+   .. code-block:: bash
 
-      .. tab-item:: 海外源
-
-         .. code-block:: bash
-
-            git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
-
-      .. tab-item:: 国内镜像
-
-         .. code-block:: bash
-
-            git clone https://gh-proxy.com/github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+      bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang
+      git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
 
 启动评测
 --------
@@ -87,7 +78,7 @@ Cosmos3-Nano（LIBERO-Spatial）
 3. 逐 episode 输出：``[libero eval] task_id=.., trial_id=.., success=..``
 4. 汇总表格：输出 ``eval/success_once``、``eval/success_at_end`` 与 ``eval/num_trajectories``\ （完整 LIBERO-Spatial 评测共 500 条轨迹）
 
-如需保存评测视频，在 YAML 中设置 ``env.eval.video_cfg.save_video: true``，视频会写入 ``<log_path>/video/eval``。LIBERO 轨迹计数规则见 :ref:`libero-eval-config`，日志与指标格式见 :doc:`../reference/results`。
+如需保存评测视频，在 YAML 中设置 ``env.eval.video_cfg.save_video: true``，视频会写入 ``<log_path>/video/eval``。LIBERO 轨迹计数规则见 :ref:`LIBERO 评测配置 <libero-eval-config>`，日志与指标格式见 :doc:`../reference/results`。
 
 相关参数说明
 ------------

@@ -53,6 +53,7 @@ class RequestContext:
     stage_id: Optional[int] = None
     reset: bool = False
     routing_key: Optional[int] = None
+    caller_rank: Optional[int] = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 

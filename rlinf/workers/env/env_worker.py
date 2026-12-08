@@ -76,10 +76,12 @@ class EnvWorker(Worker):
     # ``split_fn`` (see ``_split_and_compress_obs``).
     _obs_split_fn = None
     _policy_input_split_fn = None
+    obs_compression_cfg = None
     # Same reason; ``__init__`` installs the specs ``env.<mode>.policy_obs`` gives.
     _train_policy_obs_spec = PolicyObsSpec()
     _eval_policy_obs_spec = PolicyObsSpec()
     collect_final_values = True
+    should_stop = False
     _session_proxy = None
 
     def __init__(self, cfg: DictConfig):
@@ -1001,16 +1003,34 @@ class EnvWorker(Worker):
         supplies_actions = not policy_input.requires_inference
         if supplies_actions:
             self._supplied_actions[stage_id] = policy_input.external_actions
-        if self._session_proxy is not None:
-            if is_compression_enabled(getattr(self, "obs_compression_cfg", None)):
-                policy_input.obs = compress_obs(
-                    policy_input.obs, self.obs_compression_cfg
+        if self._session_proxy is None:
+            route_key = (
+                (key.step_id if key is not None else self._trajectory_step)
+                if self.env_decoupled_mode
+                else stage_id
+            )
+            self.send_to(
+                group_name=self.cfg.rollout.group_name,
+                channel=rollout_channel,
+                data=policy_input,
+                mode="train",
+                tag="policy",
+                route_key=route_key,
+                async_op=supplies_actions,
+                batch_size=self.train_batch_size,
+                split_fn=self._policy_input_split_fn or PolicyInput.split,
+                decoupled_mode=self.env_decoupled_mode,
+            )
+        else:
+            if not (policy_input.is_last or supplies_actions) and (
+                ("train", stage_id) in self._pending_proxy_tasks
+            ):
+                raise RuntimeError(
+                    f"Expected no pending train proxy task for stage_id={stage_id}, "
+                    f"found {self._pending_proxy_tasks[('train', stage_id)]!r}."
                 )
-                for env_part in policy_input.env_parts:
-                    if env_part is not None and env_part.next_obs is not None:
-                        env_part.next_obs = compress_obs(
-                            env_part.next_obs, self.obs_compression_cfg
-                        )
+            if is_compression_enabled(self.obs_compression_cfg):
+                self._compress_policy_input(policy_input)
             task = asyncio.create_task(
                 self._session_proxy.embodied_step(
                     policy_input,
@@ -1021,24 +1041,6 @@ class EnvWorker(Worker):
                 self._pending_proxy_commits.append(task)
             else:
                 self._pending_proxy_tasks[("train", stage_id)] = task
-            return
-        route_key = (
-            (key.step_id if key is not None else self._trajectory_step)
-            if self.env_decoupled_mode
-            else stage_id
-        )
-        self.send_to(
-            group_name=self.cfg.rollout.group_name,
-            channel=rollout_channel,
-            data=policy_input,
-            mode="train",
-            tag="policy",
-            route_key=route_key,
-            async_op=supplies_actions,
-            batch_size=self.train_batch_size,
-            split_fn=self._policy_input_split_fn or PolicyInput.split,
-            decoupled_mode=self.env_decoupled_mode,
-        )
 
     def _publish_step(
         self,
@@ -1140,18 +1142,22 @@ class EnvWorker(Worker):
             for shard in split_batch(data, split_sizes)
         ]
 
+    def _compress_policy_input(self, policy_input: PolicyInput) -> None:
+        """Compress observation tensors inside a policy request."""
+        policy_input.obs = compress_obs(policy_input.obs, self.obs_compression_cfg)
+        for env_part in policy_input.env_parts:
+            if env_part is not None and env_part.next_obs is not None:
+                env_part.next_obs = compress_obs(
+                    env_part.next_obs, self.obs_compression_cfg
+                )
+
     def _split_and_compress_policy_input(
         self, policy_input: PolicyInput, split_sizes: list[int]
     ) -> list[PolicyInput]:
         """Split a policy request, then compress its observation payloads."""
         shards = policy_input.split(split_sizes)
         for shard in shards:
-            shard.obs = compress_obs(shard.obs, self.obs_compression_cfg)
-            for env_part in shard.env_parts:
-                if env_part is not None and env_part.next_obs is not None:
-                    env_part.next_obs = compress_obs(
-                        env_part.next_obs, self.obs_compression_cfg
-                    )
+            self._compress_policy_input(shard)
         return shards
 
     def _send_train_bootstrap(
@@ -1207,17 +1213,17 @@ class EnvWorker(Worker):
                 "A prefetched train bootstrap already exists. "
                 "Call interact() to consume it before prefetching again."
             )
-        if self._session_proxy is not None:
+        if self._session_proxy is None:
+            self._prefetched_train_bootstrap = self._bootstrap_and_send_train(
+                rollout_channel,
+                self._trajectory_step,
+                0,
+            )
+        else:
             # With a resident session server, only overlap the env reset here;
             # defer dispatching the RPC until interact() runs after weight sync
             # and rollout reload finish.
             self._prefetched_train_bootstrap = self.bootstrap_step()
-            return
-        self._prefetched_train_bootstrap = self._bootstrap_and_send_train(
-            rollout_channel,
-            self._trajectory_step,
-            0,
-        )
 
     def record_env_metrics(
         self,
@@ -1272,29 +1278,38 @@ class EnvWorker(Worker):
         mode: Literal["train", "eval"] = "train",
     ) -> Any:
         """Return supplied train actions or receive a reply on the mode's route."""
-        if mode == "eval":
-            tag = "eval_rollout_results"
-            batch_size = self.eval_batch_size
+        supplied = (
+            self._supplied_actions.pop(stage_id, None) if mode == "train" else None
+        )
+        if supplied is not None:
+            actions = supplied
+        elif self._session_proxy is None:
+            if mode == "eval":
+                tag = "eval_rollout_results"
+                batch_size = self.eval_batch_size
+            else:
+                tag = "train_policy" if self.env_decoupled_mode else "policy"
+                batch_size = self.train_batch_size
+            actions = await self.recv_from(
+                group_name=self.cfg.rollout.group_name,
+                channel=input_channel,
+                tag=tag,
+                route_key=stage_id if not self.env_decoupled_mode else None,
+                batch_size=batch_size,
+                merge_fn=self._merge_action_batches,
+                infer_batch_size_fn=self._infer_action_batch_size,
+                async_op=True,
+                decoupled_mode=self.env_decoupled_mode,
+            ).async_wait()
         else:
-            supplied = self._supplied_actions.pop(stage_id, None)
-            if supplied is not None:
-                return supplied
-            tag = "train_policy" if self.env_decoupled_mode else "policy"
-            batch_size = self.train_batch_size
-        if self._session_proxy is not None:
-            task = self._pending_proxy_tasks.pop((mode, stage_id))
-            return await task
-        return await self.recv_from(
-            group_name=self.cfg.rollout.group_name,
-            channel=input_channel,
-            tag=tag,
-            route_key=stage_id if not self.env_decoupled_mode else None,
-            batch_size=batch_size,
-            merge_fn=self._merge_action_batches,
-            infer_batch_size_fn=self._infer_action_batch_size,
-            async_op=True,
-            decoupled_mode=self.env_decoupled_mode,
-        ).async_wait()
+            task = self._pending_proxy_tasks.pop((mode, stage_id), None)
+            if task is None:
+                raise RuntimeError(
+                    f"Expected pending {mode} proxy task for stage_id={stage_id}, "
+                    f"found keys {sorted(self._pending_proxy_tasks)}."
+                )
+            actions = await task
+        return actions
 
     @Worker.timer("run_interact_once")
     async def _run_interact_once(
@@ -1307,106 +1322,118 @@ class EnvWorker(Worker):
     ) -> dict[str, torch.Tensor]:
         env_metrics = defaultdict(list)
 
-        for epoch in range(self.rollout_epoch):
-            if epoch == 0 and self._prefetched_train_bootstrap is not None:
-                env_outputs = self._prefetched_train_bootstrap
-                self._prefetched_train_bootstrap = None
-                if self._session_proxy is not None:
-                    self._send_train_bootstrap(
+        try:
+            for epoch in range(self.rollout_epoch):
+                if epoch == 0 and self._prefetched_train_bootstrap is not None:
+                    env_outputs = self._prefetched_train_bootstrap
+                    self._prefetched_train_bootstrap = None
+                    if self._session_proxy is not None:
+                        self._send_train_bootstrap(
+                            rollout_channel,
+                            env_outputs,
+                            self._trajectory_step,
+                            epoch,
+                        )
+                else:
+                    env_outputs = self._bootstrap_and_send_train(
                         rollout_channel,
-                        env_outputs,
                         self._trajectory_step,
                         epoch,
                     )
-            else:
-                env_outputs = self._bootstrap_and_send_train(
-                    rollout_channel,
-                    self._trajectory_step,
-                    epoch,
-                )
-            # Preserve the pre-action boundary until chunk zero completes.
-            initial_transitions = [
-                self._build_env_transition(env_output) for env_output in env_outputs
-            ]
+                # Preserve the pre-action boundary until chunk zero completes.
+                initial_transitions = [
+                    self._build_env_transition(env_output) for env_output in env_outputs
+                ]
 
-            for stage_id in range(self.stage_num):
-                await self._maybe_wait_env_delay(stage_id)
-
-            for chunk_step_idx in range(self.n_train_chunk_steps):
                 for stage_id in range(self.stage_num):
-                    if cooperative_yield:
-                        await asyncio.sleep(0)
-
-                    action_payload = await self._recv_actions(input_channel, stage_id)
-                    actions = self._consume_action_payload(
-                        action_payload,
-                        self.env_list[stage_id],
-                    )
-                    self.smooth_intervene.remember_actions(stage_id, actions)
-
-                    if self.enable_online_lerobot:
-                        # Snapshot before stepping; environments may reuse obs buffers.
-                        initial_observation = clone_nested_to_cpu(
-                            env_outputs[stage_id].obs
-                        )
-                    env_output, env_info, chunk_step_data = self.env_interact_step(
-                        actions,
-                        stage_id,
-                    )
-                    if self.enable_online_lerobot:
-                        chunk_step_data["initial_observation"] = initial_observation
-                    # Delay the next observation without blocking other worker tasks.
                     await self._maybe_wait_env_delay(stage_id)
 
-                    reward_model_output = None
-                    if reward_channel is not None:
-                        reward_model_output = self.get_reward_model_output(
-                            env_output,
-                            send_channel=reward_channel,
-                            recv_channel=input_channel,
-                            stage_id=stage_id,
-                            last_run=(
-                                epoch == self.rollout_epoch - 1
-                                and chunk_step_idx == self.n_train_chunk_steps - 1
-                            ),
+                for chunk_step_idx in range(self.n_train_chunk_steps):
+                    for stage_id in range(self.stage_num):
+                        if cooperative_yield:
+                            await asyncio.sleep(0)
+
+                        action_payload = await self._recv_actions(
+                            input_channel, stage_id
                         )
-                        if reward_model_output is not None:
-                            env_metrics["reward_model_output"].append(
-                                reward_model_output.detach().float().reshape(-1).cpu()
+                        actions = self._consume_action_payload(
+                            action_payload,
+                            self.env_list[stage_id],
+                        )
+                        self.smooth_intervene.remember_actions(stage_id, actions)
+
+                        if self.enable_online_lerobot:
+                            # Snapshot before stepping; environments may reuse obs buffers.
+                            initial_observation = clone_nested_to_cpu(
+                                env_outputs[stage_id].obs
                             )
-
-                    self._publish_step(
-                        rollout_channel,
-                        env_output,
-                        initial_transitions[stage_id],
-                        reward_model_output,
-                        chunk_step_data,
-                        epoch,
-                        chunk_step_idx,
-                        stage_id,
-                    )
-                    if (
-                        get_env_attr(self.env_list[stage_id], "insert_delay_metrics")
-                        is not None
-                    ):
-                        env_metrics["time/interact_delay"].append(
-                            self.env_list[stage_id].insert_delay_metrics()
+                        env_output, env_info, chunk_step_data = self.env_interact_step(
+                            actions,
+                            stage_id,
                         )
-                    env_outputs[stage_id] = env_output
-                    should_record = (
-                        self.train_assignment.cfg.auto_reset
-                        or self.train_assignment.cfg.ignore_terminations
-                        or chunk_step_idx == self.n_train_chunk_steps - 1
-                    )
-                    if should_record:
-                        self.record_env_metrics(env_metrics, env_info)
+                        if self.enable_online_lerobot:
+                            chunk_step_data["initial_observation"] = initial_observation
+                        # Delay the next observation without blocking other worker tasks.
+                        await self._maybe_wait_env_delay(stage_id)
 
-            if self._session_proxy is not None and self._pending_proxy_commits:
-                commits = list(self._pending_proxy_commits)
-                self._pending_proxy_commits.clear()
-                await asyncio.gather(*commits)
-            self.store_last_obs_and_intervened_info(env_outputs)
-            self.finish_rollout()
+                        reward_model_output = None
+                        if reward_channel is not None:
+                            reward_model_output = self.get_reward_model_output(
+                                env_output,
+                                send_channel=reward_channel,
+                                recv_channel=input_channel,
+                                stage_id=stage_id,
+                                last_run=(
+                                    epoch == self.rollout_epoch - 1
+                                    and chunk_step_idx == self.n_train_chunk_steps - 1
+                                ),
+                            )
+                            if reward_model_output is not None:
+                                env_metrics["reward_model_output"].append(
+                                    reward_model_output.detach()
+                                    .float()
+                                    .reshape(-1)
+                                    .cpu()
+                                )
+
+                        self._publish_step(
+                            rollout_channel,
+                            env_output,
+                            initial_transitions[stage_id],
+                            reward_model_output,
+                            chunk_step_data,
+                            epoch,
+                            chunk_step_idx,
+                            stage_id,
+                        )
+                        if (
+                            get_env_attr(
+                                self.env_list[stage_id], "insert_delay_metrics"
+                            )
+                            is not None
+                        ):
+                            env_metrics["time/interact_delay"].append(
+                                self.env_list[stage_id].insert_delay_metrics()
+                            )
+                        env_outputs[stage_id] = env_output
+                        should_record = (
+                            self.train_assignment.cfg.auto_reset
+                            or self.train_assignment.cfg.ignore_terminations
+                            or chunk_step_idx == self.n_train_chunk_steps - 1
+                        )
+                        if should_record:
+                            self.record_env_metrics(env_metrics, env_info)
+
+                if self._session_proxy is not None and self._pending_proxy_commits:
+                    commits = list(self._pending_proxy_commits)
+                    self._pending_proxy_commits.clear()
+                    await asyncio.gather(*commits)
+                self.store_last_obs_and_intervened_info(env_outputs)
+                self.finish_rollout()
+        except BaseException:
+            if self._session_proxy is not None:
+                await self._cancel_pending_proxy_tasks()
+            raise
         self._trajectory_step += 1
 
         for key, value in env_metrics.items():
@@ -1422,8 +1449,8 @@ class EnvWorker(Worker):
         )
         self._session_proxy = session_proxy
 
-    async def close_session_proxy(self) -> None:
-        """Cancel pending proxy RPCs and close any lazily opened proxy clients."""
+    async def _cancel_pending_proxy_tasks(self) -> None:
+        """Cancel and drain any pending proxy RPC tasks."""
         pending = list(self._pending_proxy_tasks.values()) + list(
             self._pending_proxy_commits
         )
@@ -1434,6 +1461,10 @@ class EnvWorker(Worker):
                 task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+
+    async def close_session_proxy(self) -> None:
+        """Cancel pending proxy RPCs and close any lazily opened proxy clients."""
+        await self._cancel_pending_proxy_tasks()
         if self._session_proxy is not None:
             proxy = self._session_proxy
             self._session_proxy = None
@@ -1476,20 +1507,26 @@ class EnvWorker(Worker):
         rollout_channel: Channel | None = None,
     ):
         if self.should_stop:
-            return {}
-        if self._session_proxy is not None:
-            return await self._evaluate_with_proxy()
-        assert input_channel is not None and rollout_channel is not None
-        if not self.supports_cooperative_stop():
-            return self._evaluate(input_channel, rollout_channel)
-        self._eval_future = asyncio.get_running_loop().run_in_executor(
-            None, self._evaluate_stoppable, input_channel, rollout_channel
-        )
-        try:
-            return await asyncio.shield(self._eval_future)
-        finally:
-            if self._eval_future is not None and self._eval_future.done():
-                self._eval_future = None
+            result = {}
+        elif self._session_proxy is None:
+            assert input_channel is not None and rollout_channel is not None, (
+                "Channel evaluation requires both input_channel and rollout_channel, "
+                f"got input_channel={input_channel!r}, rollout_channel={rollout_channel!r}."
+            )
+            if not self.supports_cooperative_stop():
+                result = self._evaluate(input_channel, rollout_channel)
+            else:
+                self._eval_future = asyncio.get_running_loop().run_in_executor(
+                    None, self._evaluate_stoppable, input_channel, rollout_channel
+                )
+                try:
+                    result = await asyncio.shield(self._eval_future)
+                finally:
+                    if self._eval_future is not None and self._eval_future.done():
+                        self._eval_future = None
+        else:
+            result = await self._evaluate_with_proxy()
+        return result
 
     async def _evaluate_with_proxy(self):
         eval_metrics = defaultdict(list)
@@ -1507,12 +1544,14 @@ class EnvWorker(Worker):
                 if callable(set_budget):
                     set_budget(eval_budget_steps)
 
-        def _submit_eval(env_output: EnvOutput, stage_id: int) -> asyncio.Task:
+        def _submit_eval(
+            env_output: EnvOutput, stage_id: int, *, force_reset: bool = False
+        ) -> asyncio.Task:
             env_batch = self._build_rollout_input_data(env_output.to_dict())
             obs = env_batch["obs"]
-            if is_compression_enabled(getattr(self, "obs_compression_cfg", None)):
+            if is_compression_enabled(self.obs_compression_cfg):
                 obs = compress_obs(obs, self.obs_compression_cfg)
-            reset = env_batch.get("final_obs") is not None
+            reset = force_reset or (env_batch.get("final_obs") is not None)
             return asyncio.create_task(
                 self._session_proxy.embodied_eval(
                     obs,
@@ -1522,8 +1561,12 @@ class EnvWorker(Worker):
             )
 
         pending_eval: dict[int, asyncio.Task] = {}
+        eval_stopped = False
         try:
             for eval_rollout_epoch in range(self.eval_rollout_epoch):
+                if self.should_stop:
+                    eval_stopped = True
+                    break
                 if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
                     for stage_id in range(self.stage_num):
                         self.eval_env_list[stage_id].is_start = True
@@ -1540,12 +1583,20 @@ class EnvWorker(Worker):
                             ),
                             env_infos=infos if isinstance(infos, dict) else None,
                         )
-                        pending_eval[stage_id] = _submit_eval(env_output, stage_id)
+                        pending_eval[stage_id] = _submit_eval(
+                            env_output, stage_id, force_reset=True
+                        )
 
                 eval_epoch_done = False
                 for eval_step in range(self.n_eval_chunk_steps):
                     for stage_id in range(self.stage_num):
+                        if self.should_stop:
+                            eval_stopped = True
+                            break
                         action_payload = await pending_eval.pop(stage_id)
+                        if self.should_stop:
+                            eval_stopped = True
+                            break
                         raw_chunk_actions = self._consume_action_payload(
                             action_payload,
                             self.eval_env_list[stage_id],
@@ -1581,8 +1632,11 @@ class EnvWorker(Worker):
                                 continue
                         pending_eval[stage_id] = _submit_eval(env_output, stage_id)
 
-                    if eval_epoch_done:
+                    if eval_epoch_done or eval_stopped:
                         break
+
+                if eval_stopped:
+                    break
 
                 if eval_epoch_done and pending_eval:
                     for task in pending_eval.values():
@@ -1600,14 +1654,18 @@ class EnvWorker(Worker):
                 await asyncio.gather(*pending_eval.values(), return_exceptions=True)
                 pending_eval.clear()
 
-        for stage_id in range(self.stage_num):
-            if self.eval_enable_offload:
-                get_env_attr(self.eval_env_list[stage_id], "offload")()
+        if eval_stopped:
+            result = {}
+        else:
+            for stage_id in range(self.stage_num):
+                if self.eval_enable_offload:
+                    get_env_attr(self.eval_env_list[stage_id], "offload")()
 
-        for key, value in eval_metrics.items():
-            eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
+            for key, value in eval_metrics.items():
+                eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
 
-        return {**eval_metrics, **self.eval_assignment.scoped(eval_metrics)}
+            result = {**eval_metrics, **self.eval_assignment.scoped(eval_metrics)}
+        return result
 
     def _evaluate_stoppable(self, input_channel: Channel, rollout_channel: Channel):
         try:

@@ -72,6 +72,7 @@ class EmbodiedInferRequest:
     stage_id: Optional[int] = None
     reset: bool = False
     routing_key: Optional[int] = None
+    caller_rank: Optional[int] = None
 
 
 @dataclass(kw_only=True)
@@ -94,6 +95,11 @@ class SessionProxy:
         )
         self._caller_rank: int = 0
         self._caller_node_rank: Optional[int] = None
+        self._caller_bound: bool = False
+
+    @property
+    def _bound_caller_rank(self) -> Optional[int]:
+        return self._caller_rank if self._caller_bound else None
 
     @property
     def transport(self) -> Literal["http", "channel"]:
@@ -107,6 +113,7 @@ class SessionProxy:
         """Bind caller topology for local-node routing preference."""
         self._caller_rank = int(rank)
         self._caller_node_rank = None if node_rank is None else int(node_rank)
+        self._caller_bound = True
 
     def select_endpoint(self, routing_key: Optional[int] = None) -> SessionEndpointSpec:
         """Pick the target server endpoint.
@@ -198,6 +205,7 @@ class ChannelSessionProxy(SessionProxy):
             policy_input=policy_input,
             stage_id=stage_id,
             routing_key=routing_key,
+            caller_rank=self._bound_caller_rank,
         )
         response = await self._rpc(request)
         return response.actions
@@ -217,6 +225,7 @@ class ChannelSessionProxy(SessionProxy):
             stage_id=stage_id,
             reset=reset,
             routing_key=routing_key,
+            caller_rank=self._bound_caller_rank,
         )
         response = await self._rpc(request)
         if response.actions is None:
@@ -246,12 +255,14 @@ class HttpSessionProxy(SessionProxy):
             "endpoints": self.endpoints,
             "_caller_rank": self._caller_rank,
             "_caller_node_rank": self._caller_node_rank,
+            "_caller_bound": self._caller_bound,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.endpoints = state["endpoints"]
         self._caller_rank = state["_caller_rank"]
         self._caller_node_rank = state["_caller_node_rank"]
+        self._caller_bound = bool(state.get("_caller_bound", False))
         self._clients = {}
 
     def _client_for(self, endpoint: SessionEndpointSpec) -> Any:
@@ -285,6 +296,7 @@ class HttpSessionProxy(SessionProxy):
                 ),
                 "stage_id": stage_id,
                 "routing_key": routing_key,
+                "caller_rank": self._bound_caller_rank,
             },
             msgpack=True,
             response_msgpack=True,
@@ -317,6 +329,7 @@ class HttpSessionProxy(SessionProxy):
                 "stage_id": stage_id,
                 "reset": reset,
                 "routing_key": routing_key,
+                "caller_rank": self._bound_caller_rank,
             },
             msgpack=True,
             response_msgpack=True,
