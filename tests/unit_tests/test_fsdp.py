@@ -1237,6 +1237,7 @@ def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=
                 "seed": 3,
                 "global_batch_size": 4 * world_size,
                 "micro_batch_size": 2,
+                "model": {},
             },
             "algorithm": {"loss_type": "actor_critic", "reward_type": "action_level"},
             "env": {"train": mode_cfg},
@@ -1610,8 +1611,8 @@ def test_unmixed_global_batches_hold_one_env_in_an_order_all_ranks_share():
         actor._order_training_batch()
 
         markers = [
-            torch.cat([batch["advantages"] for batch in micro_batches]).unique()
-            for micro_batches in actor._global_batches()
+            torch.cat([batch["advantages"] for _, batch in micro_batches]).unique()
+            for micro_batches in actor._global_batch_entries()
         ]
         assert all(len(marker) == 1 for marker in markers)
         env_orders.append([marker.item() for marker in markers])
@@ -1634,7 +1635,9 @@ def test_envs_with_different_policy_inputs_train_in_separate_micro_batches():
 
     actor.rollout_batches = actor._merge_env_batches()
     actor._order_training_batch()
-    global_batches = list(actor._global_batches())
+    global_batches = [
+        [batch for _, batch in entries] for entries in actor._global_batch_entries()
+    ]
 
     assert len(actor.rollout_batches) == 2
     # 8 samples make 2 global batches of 4, each taking 2 samples of each format.
@@ -1649,6 +1652,62 @@ def test_envs_with_different_policy_inputs_train_in_separate_micro_batches():
         for batch in micro_batches:
             views = batch["forward_inputs"]["pixel_values"].shape[1]
             assert views == batch["advantages"].unique().item()
+
+
+def test_envs_with_model_env_profiles_stay_in_separate_pools_even_with_same_shape():
+    actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"env_a": _embodied_env(2), "env_b": _embodied_env(2)}}
+        )
+    )
+    actor.cfg.actor.model = OmegaConf.create(
+        {
+            "model_type": "openpi",
+            "envs": {
+                "env_a": {"config_name": "pi05_libero", "action_dim": 7},
+                "env_b": {"config_name": "pi05_droid_robolab", "action_dim": 8},
+            },
+        }
+    )
+    # Identical tensor keys and shapes on purpose: model.envs profiles alone
+    # must keep them in separate pools and pass env_name to each micro-batch.
+    batch_a = _embodied_batch(2, 2, marker=1.0)
+    batch_a["forward_inputs"] = {"state": torch.zeros(2, 2, 8)}
+    batch_b = _embodied_batch(2, 2, marker=2.0)
+    batch_b["forward_inputs"] = {"state": torch.zeros(2, 2, 8)}
+    actor.env_batches = {"env_a": batch_a, "env_b": batch_b}
+
+    actor.rollout_batches = actor._merge_env_batches()
+    actor._order_training_batch()
+    entries = list(actor._global_batch_entries())
+
+    assert len(actor.rollout_batches) == 2
+    assert actor._pool_env_names == ["env_a", "env_b"]
+    for global_entries in entries:
+        seen = {
+            env_name: batch["advantages"].unique().item()
+            for env_name, batch in global_entries
+        }
+        assert seen == {"env_a": 1.0, "env_b": 2.0}
+
+
+def test_preprocess_loss_inputs_reads_trailing_action_dim_for_3d_logprobs():
+    from rlinf.algorithms.utils import preprocess_loss_inputs
+
+    for env_action_dim in (7, 8, 14):
+        logprobs = torch.randn(2, 5, env_action_dim)
+        old_logprobs = torch.randn(2, 5, env_action_dim)
+        advantages = torch.randn(2, 1)
+        out = preprocess_loss_inputs(
+            logprobs=logprobs,
+            old_logprobs=old_logprobs,
+            advantages=advantages,
+            logprob_type="chunk_level",
+            reward_type="chunk_level",
+            single_action_dim=14,
+        )
+        assert out["logprobs"].shape == (2,)
+        torch.testing.assert_close(out["logprobs"], logprobs.sum(dim=(1, 2)))
 
 
 @pytest.mark.parametrize("all_inactive", [False, True])
@@ -1734,6 +1793,7 @@ def _multi_turn_actor(dynamic):
     from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 
     actor = object.__new__(MAFSDPActor)
+    actor._payload_channels = None
     actor.torch_platform = torch.cpu
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
@@ -2092,6 +2152,212 @@ def test_multi_turn_fsdp_receive_and_advantages_use_shared_rows(
             torch.testing.assert_close(row, mask.float() * sign / (2**0.5))
     finally:
         dist.destroy_process_group()
+
+
+def test_multi_turn_fsdp_forwards_extra_fields_and_algorithm_cfg():
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    captured = {}
+
+    @register_advantage("test_fsdp_custom_dynamic", dynamic=True)
+    def _custom_adv(
+        rewards,
+        loss_mask,
+        extra_fields,
+        prompt_lengths,
+        is_end,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["anchor_state_id"] = extra_fields["anchor_state_id"].cpu()
+        captured["prompt_lengths"] = prompt_lengths.cpu()
+        captured["is_end"] = is_end.cpu()
+        captured["step_advantage_w"] = algorithm_cfg["step_advantage_w"]
+        weight = algorithm_cfg["step_advantage_w"]
+        anchors = extra_fields["anchor_state_id"].to(rewards.dtype)
+        return [
+            mask.to(rewards.dtype) * (reward + weight * anchor)
+            for mask, reward, anchor in zip(loss_mask, rewards, anchors)
+        ], None
+
+    actor = _multi_turn_actor(False)
+    actor.cfg.algorithm.adv_type = "test_fsdp_custom_dynamic"
+    actor.cfg.algorithm.group_size = 2
+    actor.cfg.algorithm.step_advantage_w = 0.25
+    actor.task_type, actor.reinpp_kl_beta, actor.kl_penalty_type = (
+        "reasoning",
+        0.0,
+        "low_var_kl",
+    )
+    actor._timer_metrics = {}
+    result = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=2,
+        idx_to_traj=[0, 1],
+        input_ids=[[1, 2, 3], [1, 2, 3, 4]],
+        prompt_lengths=[1, 2],
+        response_lengths=[2, 2],
+        rewards=[1.0, 2.0],
+        is_end=[False, True],
+        rollout_logprobs=[[-0.5, -0.5], [-0.25, -0.25]],
+        extra_fields_train={"anchor_state_id": [4, 8]},
+    )
+    try:
+        batch = actor.compute_advantages_and_returns(result.to_actor_batch())
+        torch.testing.assert_close(
+            captured["anchor_state_id"], torch.tensor([4, 8], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            captured["prompt_lengths"], torch.tensor([1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(captured["is_end"], torch.tensor([False, True]))
+        assert captured["step_advantage_w"] == 0.25
+        torch.testing.assert_close(
+            batch["advantages"][0], torch.tensor([0.0, 2.0, 2.0])
+        )
+        torch.testing.assert_close(
+            batch["advantages"][1], torch.tensor([0.0, 0.0, 4.0, 4.0])
+        )
+    finally:
+        ADV_REGISTRY.pop("test_fsdp_custom_dynamic", None)
+
+
+def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    captured = {}
+
+    @register_advantage("test_fsdp_single_turn_custom", requires_group_baseline=True)
+    def _custom_single_turn(
+        rewards: torch.Tensor,
+        loss_mask: torch.Tensor,
+        group_size: int,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["rewards_shape"] = tuple(rewards.shape)
+        captured["mask_shape"] = tuple(loss_mask.shape)
+        captured["scale"] = algorithm_cfg["custom_scale"]
+        grouped = rewards.reshape(-1, group_size)
+        centered = (grouped - grouped.mean(dim=-1, keepdim=True)).reshape(-1)
+        return (
+            (centered * algorithm_cfg["custom_scale"]).unsqueeze(0).expand_as(loss_mask)
+            * loss_mask.to(rewards.dtype),
+            None,
+        )
+
+    actor = object.__new__(FSDPActor)
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_type": "test_fsdp_single_turn_custom",
+                "group_size": 2,
+                "custom_scale": 1.5,
+            }
+        }
+    )
+    actor.task_type = "reasoning"
+    actor.response_len = 3
+    actor.reinpp_kl_beta = 0.0
+    actor.kl_penalty_type = "low_var_kl"
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor.worker_timer = lambda *_args, **_kwargs: nullcontext()
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    batch = {
+        "rewards": torch.tensor([1.0, 3.0]),
+        "response_mask": torch.tensor(
+            [[False, True, True, False], [False, True, True, True]]
+        ),
+        "rollout_logprobs": torch.zeros((2, 3)),
+    }
+    try:
+        out = actor.compute_advantages_and_returns(batch)
+        assert captured["rewards_shape"] == (2,)
+        assert captured["mask_shape"] == (3, 2)
+        assert captured["scale"] == 1.5
+        expected = torch.tensor([[-1.5, -1.5, 0.0], [1.5, 1.5, 1.5]])
+        torch.testing.assert_close(out["advantages"], expected)
+    finally:
+        ADV_REGISTRY.pop("test_fsdp_single_turn_custom", None)
+
+
+def test_embodied_fsdp_forwards_algorithm_cfg_to_custom_advantage(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: torch.device("cpu")),
+    )
+
+    captured = {}
+
+    @register_advantage("test_embodied_custom_adv")
+    def _custom_embodied_adv(rewards, algorithm_cfg, **kwargs):
+        captured["scale"] = algorithm_cfg["custom_scale"]
+        return rewards * algorithm_cfg["custom_scale"], None
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    algo_cfg = OmegaConf.create(
+        {
+            "adv_type": "test_embodied_custom_adv",
+            "loss_type": "actor",
+            "reward_type": "chunk_level",
+            "gamma": 0.99,
+            "gae_lambda": 0.95,
+            "group_size": 1,
+            "custom_scale": 3.0,
+        }
+    )
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"num_action_chunks": 1}},
+            "algorithm": algo_cfg,
+        }
+    )
+    actor._rollout_geometry = SimpleNamespace(
+        layout=SimpleNamespace(
+            specs=[SimpleNamespace(name="default", scoped=lambda _metrics: {})],
+            reference_lengths=lambda _weighting: {"default": 1},
+        )
+    )
+    actor._env_algorithm_cfgs = {"default": algo_cfg}
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._group_success_metrics = {}
+    actor.env_batches = {
+        "default": {
+            "rewards": torch.tensor([[[1.0], [2.0]]]),
+            "dones": torch.zeros((2, 2, 1), dtype=torch.bool),
+            "loss_mask": torch.ones((1, 2, 1), dtype=torch.bool),
+            "prev_logprobs": torch.zeros((1, 2, 1)),
+        }
+    }
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1
+    )
+    try:
+        actor.compute_advantages_and_returns()
+        assert captured["scale"] == 3.0
+        torch.testing.assert_close(
+            actor.rollout_batches[0]["advantages"],
+            torch.tensor([[3.0], [6.0]]),
+        )
+    finally:
+        dist.destroy_process_group()
+        ADV_REGISTRY.pop("test_embodied_custom_adv", None)
 
 
 @pytest.mark.parametrize("dense", [False, True])
@@ -2456,6 +2722,427 @@ def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
         scheduler.step()
     # Must stay constant (1e-3) instead of silently decaying via cosine.
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypatch):
+    from rlinf.algorithms.registry import (
+        LOSS_REGISTRY,
+        get_loss_agg_func,
+        register_policy_loss,
+    )
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    captured: list[float] = []
+
+    @register_policy_loss("test_fsdp_custom_cfg_loss")
+    def _custom_loss(
+        logprobs,
+        advantages,
+        loss_mask,
+        loss_agg_func,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        weight = float(algorithm_cfg["custom_weight"])
+        captured.append(weight)
+        loss = loss_agg_func(-logprobs * advantages * weight, loss_mask)
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    try:
+        # 1. Multi-turn MAFSDPActor
+        ma_actor = _multi_turn_actor(dynamic=False)
+        ma_actor.task_type = "reasoning"
+        ma_actor.gradient_accumulation = 1
+        ma_actor.calculate_entropy = ma_actor.calculate_entropy_loss = False
+        ma_actor.kl_beta = 0.0
+        ma_actor.kl_penalty_type = "low_var_kl"
+        ma_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        ma_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        ma_actor.cfg.algorithm.update(
+            {
+                "loss_type": "test_fsdp_custom_cfg_loss",
+                "loss_agg_func": "seq-mean-token-sum-norm",
+                "loss_agg_norm_constant": 16.0,
+                "ratio_clip_eps": 0.2,
+                "custom_weight": 1.75,
+            }
+        )
+        ma_actor.loss_agg_func = get_loss_agg_func(
+            ma_actor.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=ma_actor.cfg.algorithm,
+            default_norm_constant=32,
+        )
+        ma_batch = _multi_turn_batch()
+        with torch.no_grad():
+            old = ma_actor.forward_batch(ma_batch)
+        ma_batch["recomputed_logprobs"] = old
+        ma_batch["advantages"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_batch["loss_scales"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_metrics = ma_actor.forward_backward_batch(0, ma_batch, 1)
+        assert captured[-1] == 1.75
+        assert "actor/policy_loss" in ma_metrics
+        assert any(
+            p.grad is not None and p.grad.count_nonzero()
+            for p in ma_actor.model.parameters()
+        )
+
+        # 2. Single-turn FSDPActor
+        from contextlib import nullcontext
+
+        st_actor = object.__new__(FSDPActor)
+        st_actor.torch_platform = torch.cpu
+        st_actor.amp_context = nullcontext()
+        st_actor.entropy_op_type = "torch"
+        st_actor.cfg = OmegaConf.create(
+            {
+                "algorithm": {
+                    "loss_type": "test_fsdp_custom_cfg_loss",
+                    "loss_agg_func": "seq-mean-token-sum-norm",
+                    "loss_agg_norm_constant": 8.0,
+                    "ratio_clip_eps": 0.2,
+                    "custom_weight": 0.5,
+                    "sampling_params": {"temperature": 1.0},
+                },
+                "runner": {"seq_length": 12},
+            }
+        )
+        st_actor.task_type = "reasoning"
+        st_actor.response_len = 6
+        st_actor.gradient_accumulation = 1
+        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
+        st_actor.kl_beta = 0.0
+        st_actor.kl_penalty_type = "low_var_kl"
+        st_actor.max_tokens_per_mbs = 64
+        st_actor.enable_dynamic_batch_size = False
+        st_actor.variable_seq_lengths = False
+        st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        st_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        st_actor.loss_agg_func = get_loss_agg_func(
+            st_actor.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=st_actor.cfg.algorithm,
+            default_norm_constant=st_actor.response_len,
+        )
+        torch.manual_seed(42)
+        st_actor.model = _CausalLanguageModel()
+        st_actor.model.train()
+        st_batch = {
+            "input_ids": torch.tensor(
+                [[1, 2, 3, 4, 5, 6, 7, 8], [2, 3, 4, 5, 6, 7, 8, 9]]
+            ),
+            "attention_mask": torch.ones((2, 8), dtype=torch.bool),
+            "position_ids": torch.arange(8).unsqueeze(0).expand(2, 8).clone(),
+            "response_mask": torch.tensor(
+                [
+                    [False, False, True, True, True, False, False, False],
+                    [False, False, True, True, False, False, False, False],
+                ]
+            ),
+            "advantages": torch.full((2, 6), 1.0),
+            "recomputed_logprobs": torch.zeros((2, 6)),
+        }
+        st_metrics = st_actor.forward_backward_batch(0, st_batch, 1)
+        assert captured[-1] == 0.5
+        assert "actor/policy_loss" in st_metrics
+        assert any(
+            p.grad is not None and p.grad.count_nonzero()
+            for p in st_actor.model.parameters()
+        )
+    finally:
+        LOSS_REGISTRY.pop("test_fsdp_custom_cfg_loss", None)
+
+
+def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import LOSS_REGISTRY, register_policy_loss
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    captured: list[dict] = []
+
+    @register_policy_loss("test_embodied_custom_cfg_loss")
+    def _embodied_loss(
+        logprobs,
+        advantages,
+        loss_mask,
+        algorithm_cfg,
+        importance_sampling_fix=None,
+        importance_sampling_clip=None,
+        **kwargs,
+    ):
+        weight = float(algorithm_cfg["custom_embodied_weight"])
+        captured.append(
+            {
+                "weight": weight,
+                "importance_sampling_fix": importance_sampling_fix,
+                "importance_sampling_clip": importance_sampling_clip,
+            }
+        )
+        loss = (-logprobs * advantages * weight).mean()
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    class _TinyEmbodiedPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((2, 1, 2)))
+
+        def forward(self, **kwargs):
+            return {"logprobs": self.w}
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    actor.device = torch.device("cpu")
+    actor.amp_context = nullcontext()
+    actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor.gradient_accumulation = 1
+    actor.optimizer_steps = 0
+    actor.critic_warmup_steps = 0
+    actor.enable_sft_co_train = False
+    actor.model = _TinyEmbodiedPolicy()
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"model_type": "mlp_policy", "action_dim": 2}},
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "test_embodied_custom_cfg_loss",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "clip_ratio_high": 0.2,
+                "clip_ratio_low": 0.2,
+                "entropy_bonus": 0.0,
+                "custom_embodied_weight": 3.5,
+            },
+        }
+    )
+    micro_batch = {
+        "prev_logprobs": torch.zeros((2, 1, 2)),
+        "advantages": torch.ones((2,)),
+        "loss_mask": torch.ones((2,), dtype=torch.bool),
+        "loss_mask_ratio": torch.ones((2,)),
+        "forward_inputs": {},
+    }
+    try:
+        metrics: dict[str, list[float]] = {}
+        actor.train_micro_batch(micro_batch, metrics, is_last=True, global_batch_rows=2)
+        assert captured == [
+            {
+                "weight": 3.5,
+                "importance_sampling_fix": False,
+                "importance_sampling_clip": None,
+            }
+        ]
+        assert "actor/policy_loss" in metrics
+        assert actor.model.w.grad is not None and actor.model.w.grad.abs().sum() > 0
+    finally:
+        LOSS_REGISTRY.pop("test_embodied_custom_cfg_loss", None)
+
+
+def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import (
+        LOSS_REGISTRY,
+        get_loss_agg_func,
+        register_policy_loss,
+    )
+    from rlinf.algorithms.utils import apply_importance_sampling_correction
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    seen: list[dict] = []
+
+    @register_policy_loss("test_fsdp_stage2_capture")
+    def _capture_loss(
+        logprobs,
+        old_logprobs,
+        advantages,
+        loss_mask,
+        loss_agg_func,
+        ref_logprobs=None,
+        rollout_logprobs=None,
+        importance_sampling_fix=False,
+        **kwargs,
+    ):
+        seen.append(
+            {
+                "ref_logprobs": ref_logprobs,
+                "rollout_logprobs": rollout_logprobs,
+                "importance_sampling_fix": importance_sampling_fix,
+            }
+        )
+        loss = loss_agg_func(-logprobs * advantages, loss_mask)
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    try:
+        # 1. Single-turn FSDPActor
+        st_actor = object.__new__(FSDPActor)
+        st_actor.torch_platform = torch.cpu
+        st_actor.amp_context = nullcontext()
+        st_actor.entropy_op_type = "torch"
+        st_actor.cfg = OmegaConf.create(
+            {
+                "algorithm": {
+                    "loss_type": "test_fsdp_stage2_capture",
+                    "loss_agg_func": "token-mean",
+                    "clip_ratio_low": 0.2,
+                    "clip_ratio_high": 0.2,
+                    "clip_ratio_c": None,
+                    "entropy_bonus": 0.0,
+                    "importance_sampling_fix": False,
+                    "importance_sampling_clip": 2.0,
+                    "sampling_params": {"temperature": 1.0},
+                },
+                "runner": {"seq_length": 12},
+            }
+        )
+        st_actor.task_type = "reasoning"
+        st_actor.response_len = 6
+        st_actor.gradient_accumulation = 1
+        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
+        st_actor.kl_beta = 0.0
+        st_actor.kl_penalty_type = "low_var_kl"
+        st_actor.max_tokens_per_mbs = 64
+        st_actor.enable_dynamic_batch_size = False
+        st_actor.variable_seq_lengths = False
+        st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        st_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        st_actor.loss_agg_func = get_loss_agg_func("token-mean")
+        torch.manual_seed(42)
+        st_actor.model = _CausalLanguageModel()
+        st_actor.model.train()
+        base_state = {k: v.clone() for k, v in st_actor.model.state_dict().items()}
+
+        st_batch = {
+            "input_ids": torch.tensor(
+                [[1, 2, 3, 4, 5, 6, 7, 8], [2, 3, 4, 5, 6, 7, 8, 9]]
+            ),
+            "attention_mask": torch.ones((2, 8), dtype=torch.bool),
+            "position_ids": torch.arange(8).unsqueeze(0).expand(2, 8).clone(),
+            "response_mask": torch.tensor(
+                [
+                    [False, False, True, True, True, False, False, False],
+                    [False, False, True, True, False, False, False, False],
+                ]
+            ),
+            "advantages": torch.full((2, 6), 1.0),
+            "recomputed_logprobs": torch.full((2, 6), -0.4),
+            "rollout_logprobs": torch.full((2, 6), -1.0),
+            "ref_logprobs": torch.full((2, 6), -0.7),
+        }
+        st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert torch.equal(seen[-1]["ref_logprobs"], st_batch["ref_logprobs"])
+        assert torch.equal(seen[-1]["rollout_logprobs"], st_batch["rollout_logprobs"])
+        assert seen[-1]["importance_sampling_fix"] is False
+
+        # Built-in actor loss: importance_sampling_fix=False skips IS even with rollout_logprobs.
+        st_actor.cfg.algorithm.loss_type = "actor"
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        metrics_off = st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert "actor/importance_sampling_weight" not in metrics_off
+
+        # Built-in actor loss: importance_sampling_fix=True applies IS inside policy_loss
+        # and matches explicit apply_importance_sampling_correction.
+        st_actor.cfg.algorithm.importance_sampling_fix = True
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        metrics_on = st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert "actor/importance_sampling_weight" in metrics_on
+        assert "actor/behav_approx_kl" in metrics_on
+
+        corrected_adv, _, _ = apply_importance_sampling_correction(
+            st_batch["advantages"],
+            st_batch["recomputed_logprobs"],
+            st_batch["rollout_logprobs"],
+            2.0,
+        )
+        st_actor.cfg.algorithm.importance_sampling_fix = False
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        manual_batch = dict(st_batch)
+        manual_batch["advantages"] = corrected_adv
+        metrics_manual = st_actor.forward_backward_batch(0, manual_batch, 1)
+        torch.testing.assert_close(
+            metrics_on["actor/policy_loss"], metrics_manual["actor/policy_loss"]
+        )
+
+        # Missing rollout_logprobs fails clearly when importance_sampling_fix=True.
+        st_actor.cfg.algorithm.importance_sampling_fix = True
+        missing_batch = dict(st_batch)
+        del missing_batch["rollout_logprobs"]
+        with pytest.raises(
+            ValueError, match="requires both rollout_logprobs and recomputed_logprobs"
+        ):
+            st_actor.forward_backward_batch(0, missing_batch, 1)
+
+        # Positional-only custom loss_agg_func works with calculate_entropy=True.
+        st_actor.cfg.algorithm.loss_type = "test_fsdp_stage2_capture"
+        st_actor.cfg.algorithm.importance_sampling_fix = False
+        st_actor.calculate_entropy = True
+        st_actor.calculate_entropy_loss = True
+        st_actor.cfg.algorithm.entropy_bonus = 0.01
+        st_actor.loss_agg_func = lambda vals, m: (vals * m).sum() / m.sum().clamp_min(1)
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        entropy_metrics = st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert "actor/entropy_loss" in entropy_metrics
+
+        # 2. Multi-turn MAFSDPActor forwards ref_logprobs and rollout_logprobs.
+        ma_actor = _multi_turn_actor(dynamic=False)
+        ma_actor.task_type = "reasoning"
+        ma_actor.gradient_accumulation = 1
+        ma_actor.calculate_entropy = ma_actor.calculate_entropy_loss = False
+        ma_actor.kl_beta = 0.0
+        ma_actor.kl_penalty_type = "low_var_kl"
+        ma_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        ma_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        ma_actor.cfg.algorithm.update(
+            {
+                "loss_type": "test_fsdp_stage2_capture",
+                "loss_agg_func": "token-mean",
+                "importance_sampling_fix": False,
+            }
+        )
+        ma_actor.loss_agg_func = get_loss_agg_func("token-mean")
+        ma_batch = _multi_turn_batch()
+        with torch.no_grad():
+            old = ma_actor.forward_batch(ma_batch)
+        ma_batch["recomputed_logprobs"] = old
+        ma_batch["rollout_logprobs"] = [torch.full_like(t, -0.9) for t in old]
+        ma_batch["ref_logprobs"] = [torch.full_like(t, -0.5) for t in old]
+        ma_batch["advantages"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_batch["loss_scales"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_actor.forward_backward_batch(0, ma_batch, 1)
+        assert seen[-1]["ref_logprobs"] is not None
+        assert seen[-1]["rollout_logprobs"] is not None
+        assert seen[-1]["importance_sampling_fix"] is False
+    finally:
+        LOSS_REGISTRY.pop("test_fsdp_stage2_capture", None)
 
 
 def _cpu_slab_allocator(num_bytes: int) -> torch.Tensor:
