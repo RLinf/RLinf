@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import multiprocessing
+import os
 import warnings
+from contextlib import contextmanager
+from functools import cache
 from multiprocessing import connection
 from typing import Any, Callable, Optional, Union
 
@@ -39,6 +42,61 @@ gym_new_venv_step_type = tuple[
 warnings.simplefilter("once", DeprecationWarning)
 
 LIBERO_CAMERA_OBS_NAMES = ("agentview_image", "robot0_eye_in_hand_image")
+
+
+@cache
+def _libero_egl_gpu_uuid(egl_index: int) -> str:
+    """Look up the selected EGL device in this worker's fixed GPU namespace."""
+    from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
+        NvidiaGPUManager,
+        _query_egl_index_by_cuda_ordinal,
+    )
+
+    try:
+        for ordinal, index in _query_egl_index_by_cuda_ordinal().items():
+            if index == egl_index:
+                cuda = NvidiaGPUManager.get_torch_platform()
+                gpu_uuid = bytes(cuda.get_device_properties(ordinal).uuid.bytes)
+                if len(gpu_uuid) == 16 and any(gpu_uuid):
+                    return gpu_uuid.hex()
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"RLINF_LIBERO_EGL_LOCK=1 could not query the GPU for EGL device {egl_index}: {exc}"
+        ) from exc
+    raise RuntimeError(
+        f"RLINF_LIBERO_EGL_LOCK=1 cannot identify the GPU for EGL device {egl_index}. "
+        "Check that the rendering device is CUDA-visible and the NVIDIA EGL driver "
+        "exposes its CUDA ordinal."
+    )
+
+
+def _libero_egl_lock_path() -> str | None:
+    if os.environ.get("RLINF_LIBERO_EGL_LOCK", "0") != "1":
+        return None
+    # robosuite gives an explicit EGL index precedence over CUDA_VISIBLE_DEVICES.
+    # A list leaves the choice to each environment's render_gpu_device_id.
+    selected = os.environ.get(
+        "MUJOCO_EGL_DEVICE_ID", os.environ.get("CUDA_VISIBLE_DEVICES")
+    )
+    if selected is None or not selected.isascii() or not selected.isdecimal():
+        raise ValueError(
+            "RLINF_LIBERO_EGL_LOCK=1 requires an unambiguous render device. "
+            "Set MUJOCO_EGL_DEVICE_ID to the single EGL index used by this worker."
+        )
+    gpu_uuid = _libero_egl_gpu_uuid(int(selected))
+    return f"/tmp/rlinf_libero_egl_gpu{gpu_uuid}.lock"
+
+
+@contextmanager
+def _libero_egl_lock(path: str | None):
+    if path is None:
+        yield
+        return
+    import fcntl
+
+    with open(path, "a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        yield  # Closing this descriptor also releases the lock on exceptions.
 
 
 def _update_subgoal_progress(env) -> dict[str, float | int | bool]:
@@ -75,6 +133,7 @@ def _worker(
     env_fn_wrapper: CloudpickleWrapper,
     obs_bufs: Optional[Union[dict, tuple, ShArray]] = None,
     is_libero_mem: bool = False,
+    egl_lock_path: str | None = None,
 ) -> None:
     def _encode_obs(
         obs: Union[dict, tuple, np.ndarray], buffer: Union[dict, tuple, ShArray]
@@ -89,28 +148,9 @@ def _worker(
                 _encode_obs(obs[k], buffer[k])
         return None
 
-    import fcntl as _fcntl
-    import os as _os
-
-    def _libero_egl_lock():
-        if _os.environ.get("RLINF_LIBERO_EGL_LOCK", "1") != "1":
-            return None
-        dev = _os.environ.get("MUJOCO_EGL_DEVICE_ID", _os.environ.get("CUDA_VISIBLE_DEVICES", "0")).split(",")[0]
-        f = open(f"/tmp/rlinf_libero_egl_gpu{dev}.lock", "w")
-        _fcntl.flock(f, _fcntl.LOCK_EX)
-        return f
-
-    def _libero_egl_unlock(f):
-        if f is not None:
-            _fcntl.flock(f, _fcntl.LOCK_UN)
-            f.close()
-
     parent.close()
-    _lf = _libero_egl_lock()
-    try:
+    with _libero_egl_lock(egl_lock_path):
         env = env_fn_wrapper.data()
-    finally:
-        _libero_egl_unlock(_lf)
     _needs_egl_reset_lock = True
     _needs_egl_step_lock = True
     # Reset settling steps must not advance LIBERO-Mem subgoals.
@@ -124,11 +164,8 @@ def _worker(
                 break
             if cmd == "step":
                 if _needs_egl_step_lock:
-                    _lf = _libero_egl_lock()
-                    try:
+                    with _libero_egl_lock(egl_lock_path):
                         env_return = env.step(data)
-                    finally:
-                        _libero_egl_unlock(_lf)
                     _needs_egl_step_lock = False
                 else:
                     env_return = env.step(data)
@@ -148,11 +185,8 @@ def _worker(
             elif cmd == "reset":
                 track_subgoals = False
                 if _needs_egl_reset_lock:
-                    _lf = _libero_egl_lock()
-                    try:
+                    with _libero_egl_lock(egl_lock_path):
                         retval = env.reset(**data)
-                    finally:
-                        _libero_egl_unlock(_lf)
                     _needs_egl_reset_lock = False
                 else:
                     retval = env.reset(**data)
@@ -201,14 +235,11 @@ def _worker(
                 p.send(obs)
             elif cmd == "reconfigure":
                 OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
-                _lf = _libero_egl_lock()
-                try:
+                with _libero_egl_lock(egl_lock_path):
                     env.close()
                     seed = data.pop("seed")
                     env = OffScreenRenderEnv(**data)
                     env.seed(seed)
-                finally:
-                    _libero_egl_unlock(_lf)
                 _needs_egl_reset_lock = True
                 _needs_egl_step_lock = True
                 track_subgoals = False
@@ -278,21 +309,29 @@ def _worker(
 
 
 class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
+    """Set RLINF_LIBERO_EGL_LOCK=1 to serialize EGL startup on each rendering GPU.
+
+    A worker needs one explicit EGL index or a single numeric CUDA_VISIBLE_DEVICES
+    value, and workers on the same host must share /tmp.
+    """
+
     def __init__(
         self,
         env_fn: Callable[[], gym.Env],
         share_memory: bool = False,
         is_libero_mem: bool = False,
     ):
+        egl_lock_path = _libero_egl_lock_path()
         ctx = multiprocessing.get_context("spawn")
         self.parent_remote, self.child_remote = ctx.Pipe()
         self.share_memory = share_memory
         self.buffer: Optional[Union[dict, tuple, ShArray]] = None
         if self.share_memory:
-            dummy = env_fn()
-            obs_space = dummy.observation_space
-            dummy.close()
-            del dummy
+            with _libero_egl_lock(egl_lock_path):
+                dummy = env_fn()
+                obs_space = dummy.observation_space
+                dummy.close()
+                del dummy
             self.buffer = _setup_buf(obs_space)
         args = (
             self.parent_remote,
@@ -300,6 +339,7 @@ class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
             CloudpickleWrapper(env_fn),
             self.buffer,
             is_libero_mem,
+            egl_lock_path,
         )
         self.process = ctx.Process(target=_worker, args=args, daemon=True)
         self.process.start()
