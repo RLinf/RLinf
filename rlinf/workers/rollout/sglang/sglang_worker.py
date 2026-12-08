@@ -226,6 +226,20 @@ class SGLangWorker(Worker):
                 "enable_deterministic_inference", False
             ),
         }
+        session_cfg = self._cfg.get("session_server", None)
+        cache_mb = sglang_cfg.get("mm_preprocess_cache_size_mb", None)
+        if (
+            session_cfg is not None
+            and bool(session_cfg.get("enable", False))
+            and bool(session_cfg.get("use_media_urls", True))
+            and isinstance(cache_mb, (int, float))
+            and not isinstance(cache_mb, bool)
+            and cache_mb > 0
+        ):
+            # SessionServer serves content-addressed /media/<sha256> URLs and
+            # TokenizerManager infers mm_content_hashes from the URL path, so
+            # trusting those digests unlocks zero-I/O preprocess cache hits.
+            version_dependent_defaults["trust_mm_content_hashes"] = True
 
         base_args: dict[str, Any] = {
             "model_path": self._cfg_rollout.model.model_path,

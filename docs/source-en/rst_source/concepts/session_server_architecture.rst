@@ -65,7 +65,7 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Required
      - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and assigns disjoint GPU placements for actor and rollout.
 
-The built-in configuration supports Megatron and FSDP actors with multi-turn text, tool-calling, and multimodal embodied VLM agents (including direct non-streaming SGLang engine sessions and optional rollout-side payload disk spilling); see :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
+The built-in configuration supports Megatron and FSDP actors with multi-turn text, tool-calling, and multimodal embodied VLM agents (including content-addressed ``/media/<sha256>`` URL caching through ``SGLangRouterWorker`` and optional rollout-side payload disk spilling); see :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
 
 .. _session-server-custom-runner:
 

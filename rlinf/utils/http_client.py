@@ -375,7 +375,7 @@ class InferenceHTTPClient:
                     )
                 raise RuntimeError(f"POST {url} failed: {detail}")
             if not resp.content:
-                # /close_session in SGLang 0.5.19 is an empty 200.
+                # Some SGLang control endpoints return an empty 200 body.
                 return {}
             if msgpack:
                 if "msgpack" not in resp.headers.get("content-type", "").lower():

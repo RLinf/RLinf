@@ -187,9 +187,9 @@ Start a multi-node Ray cluster before launching (2 nodes for the default and Sta
             * - Buffer and staleness
               - ``rollout_buffer.max_inflight_groups``, ``rollout_buffer.max_buffered_groups``, ``agentloop.max_actor_accept_staleness``
               - Keep engines saturated while bounding policy lag.
-            * - Engine sessions
-              - ``session_server.engine_session``, ``session_server.keep_sessions_on_weight_sync``, ``session_server.payload_shards``
-              - Use non-streaming SGLang engine sessions (chained via ``session_params.rid``) to preserve cross-turn KV/GDN caches and store heavy frames locally on rollout nodes.
+            * - Multimodal media cache
+              - ``session_server.use_media_urls``, ``rollout.sglang.mm_preprocess_cache_size_mb``, ``session_server.payload_shards``
+              - Serve turn frames as content-addressed ``/media/<sha256>`` URLs through ``SGLangRouterWorker`` with SGLang's multimodal preprocess cache to reuse cross-turn KV/GDN and vision caches while storing heavy frames locally on rollout nodes.
             * - SGLang and FSDP2 memory
               - ``rollout.sglang.attention_backend``, ``rollout.sglang.max_mamba_cache_size``, ``actor.fsdp_config.enable_gradient_accumulation``
               - Keep ``attention_backend: null``, ``max_mamba_cache_size: 256``, and ``enable_gradient_accumulation: False`` on 80 GB GPUs.
@@ -267,7 +267,7 @@ Troubleshooting
    Keep ``actor.fsdp_config.enable_gradient_accumulation: False`` and ``actor.fsdp_config.gradient_checkpointing_use_reentrant: False`` so FSDP2 reduce-scatters gradients per layer instead of retaining full unsharded 27B gradients.
 
 **Rollout stalls before filling a batch**
-   Increase ``rollout.sglang.max_mamba_cache_size`` (default ``256``) if you raise ``rollout.max_running_requests`` or ``rollout_buffer.max_inflight_groups``, because each active engine session holds recurrent-state slots across turns.
+   Increase ``rollout.sglang.max_mamba_cache_size`` (default ``256``) if you raise ``rollout.max_running_requests`` or ``rollout_buffer.max_inflight_groups``, because active multi-turn trajectories hold recurrent-state slots across turns.
 
 Next Steps
 ----------
@@ -275,6 +275,6 @@ Next Steps
 - :doc:`../../concepts/session_server_architecture`: review the Session Server control-plane / data-plane architecture and multi-turn group lifecycle.
 - :doc:`index`: browse embodied agent recipes and guidelines.
 - :doc:`../../guides/async_agentic`: tune admission caps, staleness bounds, and weight-sync pause modes.
-- :doc:`../../guides/session_server`: configure session servers, payload shards, engine sessions, and router policies.
+- :doc:`../../guides/session_server`: configure session servers, payload shards, media URL caching, and router policies.
 - :doc:`../../guides/multi_node`: set up multi-node Ray clusters and ``RLINF_NODE_RANK``.
 - :doc:`../../reference/metrics`: inspect rollout, staleness, and actor training metrics.

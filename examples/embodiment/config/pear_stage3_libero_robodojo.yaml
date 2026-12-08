@@ -27,7 +27,6 @@ agentloop:
 
 session_server:
   topk_log_probs: 32
-  keep_sessions_on_weight_sync: True
 
 rollout:
   model:

@@ -277,10 +277,10 @@ class RolloutScaler:
         return self._cluster
 
     def _assert_scaling_supported(self) -> None:
-        if self._runner._session_router is None and not self._runner._session_servers:
+        if self._runner._session_router is None:
             raise RuntimeError(
-                "Dynamic rollout scaling requires SGLang server/router or "
-                "session_server direct-engine mode (session_server.enable=True)."
+                "Dynamic rollout scaling requires SGLang server/router "
+                "(session_server.enable=True with SGLangRouterWorker)."
             )
         if not self._runner.component_placement.is_disaggregated:
             raise RuntimeError(
@@ -294,18 +294,12 @@ class RolloutScaler:
             )
 
     def _register_rollout_url(self, url: str) -> None:
-        if self._runner._session_router is not None:
-            self._runner._session_router.register_server(url).wait()
-        for server in self._runner._session_servers or []:
-            if hasattr(server, "register_engine_url"):
-                server.register_engine_url(url).wait()
+        assert self._runner._session_router is not None
+        self._runner._session_router.register_server(url).wait()
 
     def _unregister_rollout_url(self, url: str) -> None:
-        if self._runner._session_router is not None:
-            self._runner._session_router.unregister_server(url).wait()
-        for server in self._runner._session_servers or []:
-            if hasattr(server, "unregister_engine_url"):
-                server.unregister_engine_url(url).wait()
+        assert self._runner._session_router is not None
+        self._runner._session_router.unregister_server(url).wait()
 
     def _record_event(
         self,

@@ -187,9 +187,9 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
             * - 缓冲与滞后上限
               - ``rollout_buffer.max_inflight_groups``、``rollout_buffer.max_buffered_groups``、``agentloop.max_actor_accept_staleness``
               - 让推理引擎保持满载，同时约束 policy 滞后。
-            * - 引擎会话与缓存
-              - ``session_server.engine_session``、``session_server.keep_sessions_on_weight_sync``、``session_server.payload_shards``
-              - 通过非流式 SGLang 引擎会话（使用 ``session_params.rid`` 串联轮次）跨轮复用 KV/GDN 前缀缓存，并将多模态帧暂存在采样节点本地。
+            * - 多模态缓存与数据面
+              - ``session_server.use_media_urls``、``rollout.sglang.mm_preprocess_cache_size_mb``、``session_server.payload_shards``
+              - 通过标准 ``SGLangRouterWorker`` 与内容寻址 ``/media/<sha256>`` URL 配合 SGLang 多模态预处理缓存，跨轮复用 KV/GDN 与视觉预处理缓存，并将多模态帧暂存在采样节点本地。
             * - SGLang 与 FSDP2 显存
               - ``rollout.sglang.attention_backend``、``rollout.sglang.max_mamba_cache_size``、``actor.fsdp_config.enable_gradient_accumulation``
               - 80 GB 显存下保持 ``attention_backend: null``、``max_mamba_cache_size: 256`` 与 ``enable_gradient_accumulation: False``。
@@ -267,7 +267,7 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
    保持 ``actor.fsdp_config.enable_gradient_accumulation: False`` 与 ``actor.fsdp_config.gradient_checkpointing_use_reentrant: False``，让 FSDP2 在每个 micro-batch 逐层归约梯度，避免在显存中常驻未分片的 27B 完整梯度。
 
 **采样在凑满一个批次前长时间卡住**
-   调高 ``rollout.max_running_requests`` 或 ``rollout_buffer.max_inflight_groups`` 时，同步调大 ``rollout.sglang.max_mamba_cache_size``\ （默认 ``256``），确保每条活跃引擎会话都有足够的循环状态槽位。
+   调高 ``rollout.max_running_requests`` 或 ``rollout_buffer.max_inflight_groups`` 时，同步调大 ``rollout.sglang.max_mamba_cache_size``\ （默认 ``256``），确保活跃多轮轨迹有足够的循环状态槽位。
 
 延伸阅读
 --------
@@ -275,6 +275,6 @@ VLM-as-Policy：LIBERO + Qwen3.8-27B
 - :doc:`../../concepts/session_server_architecture`：了解 Session Server 控制面 / 数据面分离架构与单组多轮生命周期。
 - :doc:`index`：浏览具身智能体示例与适用场景。
 - :doc:`../../guides/async_agentic`：调整准入上限、滞后上限与权重同步暂停模式。
-- :doc:`../../guides/session_server`：配置 session server、payload 分片、引擎会话与路由策略。
+- :doc:`../../guides/session_server`：配置 session server、payload 分片、媒体 URL 缓存与路由策略。
 - :doc:`../../guides/multi_node`：多节点 Ray 集群与 ``RLINF_NODE_RANK`` 配置说明。
 - :doc:`../../reference/metrics`：查看 rollout、policy 滞后与训练指标。

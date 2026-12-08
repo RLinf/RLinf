@@ -361,20 +361,15 @@ class AsyncAgentRunner(AgentRunner):
             "no rollout instance advertised a server URL: the session server "
             "requires rollout.sglang.backend_type 'server'."
         )
-        router_url: Optional[str] = None
-        if self._session_router is not None:
-            self._session_router.init_router().wait()
-            for url in instance_urls:
-                self._session_router.register_server(url).wait()
-            router_url = self._session_router.get_router_url().wait()[0]
+        assert self._session_router is not None, (
+            "session_server requires SGLangRouterWorker."
+        )
+        self._session_router.init_router().wait()
+        for url in instance_urls:
+            self._session_router.register_server(url).wait()
+        router_url = self._session_router.get_router_url().wait()[0]
         if getattr(self, "_rollout_scaler", None) is not None:
             self._rollout_scaler.register_initial_urls(instance_urls)
-        use_direct_engines = bool(
-            self.cfg.session_server.get(
-                "engine_session",
-                self.cfg.session_server.get("engine_streaming_session", False),
-            )
-        ) or (router_url is None)
         session_urls = []
         for server, payload_channels in zip(
             self._session_servers, self._session_payload_channels
@@ -388,7 +383,6 @@ class AsyncAgentRunner(AgentRunner):
                     router_url,
                     self.agent_output_channel,
                     payload_channels,
-                    engine_urls=instance_urls if use_direct_engines else None,
                 )
             )
             server.wait_until_serving().wait()

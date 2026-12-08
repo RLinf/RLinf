@@ -198,13 +198,14 @@ class SessionServerClient:
         image_data: Optional[list[str]] = None,
         sampling_params: Optional[dict] = None,
         input_ids: Optional[list[int]] = None,
-        engine_session: Optional[bool] = None,
     ) -> dict:
-        """Run one multimodal / streaming-text generate call on a session.
+        """Run one multimodal / text generate call on a session.
 
         Sends only the incremental turn ``text`` and new ``image_data``; the
-        session server manages any engine-side streaming session and records
-        the incremental turn into the group's payload channel.
+        session server appends them to the session's stateless history, serves
+        images via content-addressed ``/media/<digest>`` URLs, forwards through
+        the router, and records the incremental turn into the group's payload
+        channel.
         """
         body: dict[str, Any] = {"text": text}
         if image_data is not None:
@@ -213,8 +214,6 @@ class SessionServerClient:
             body["sampling_params"] = sampling_params
         if input_ids is not None:
             body["input_ids"] = input_ids
-        if engine_session is not None:
-            body["engine_session"] = engine_session
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",

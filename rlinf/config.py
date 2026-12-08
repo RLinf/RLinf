@@ -2877,24 +2877,25 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
-        if (
-            "engine_streaming_session" in session_cfg
-            and "engine_session" not in session_cfg
-        ):
-            logging.warning(
-                "session_server.engine_streaming_session is deprecated; "
-                "use session_server.engine_session instead."
+        removed_engine_session_keys = [
+            key
+            for key in (
+                "engine_session",
+                "engine_streaming_session",
+                "keep_sessions_on_weight_sync",
+                "engine_session_capacity",
             )
-            session_cfg.engine_session = bool(session_cfg.engine_streaming_session)
-        else:
-            session_cfg.engine_session = bool(session_cfg.get("engine_session", False))
-        session_cfg.keep_sessions_on_weight_sync = bool(
-            session_cfg.get("keep_sessions_on_weight_sync", False)
-        )
+            if key in session_cfg
+        ]
+        if removed_engine_session_keys:
+            raise ValueError(
+                f"Removed session_server keys {removed_engine_session_keys}: "
+                "direct SGLang engine_session routing has been removed in favor "
+                "of standard SGLangRouterWorker with session_server.use_media_urls=True "
+                "and rollout.sglang.mm_preprocess_cache_size_mb > 0."
+            )
         session_cfg.topk_log_probs = int(session_cfg.get("topk_log_probs", 0))
-        session_cfg.engine_session_capacity = int(
-            session_cfg.get("engine_session_capacity", 1_000_000)
-        )
+        session_cfg.use_media_urls = bool(session_cfg.get("use_media_urls", True))
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -3058,13 +3059,28 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             backend_type=sglang_cfg.get("backend_type", "engine"),
             session_server_enabled=True,
         )
-    if not cfg.session_server.engine_session:
-        try:
-            import sglang_router  # noqa: F401
-        except ImportError:
-            raise ValueError(
-                "rollout.router.type 'sglang' requires the sglang_router "
-                "package; install it in the training environment."
+    try:
+        import sglang_router  # noqa: F401
+    except ImportError:
+        raise ValueError(
+            "rollout.router.type 'sglang' requires the sglang_router "
+            "package; install it in the training environment."
+        )
+    if reward_type == "embodied_vlm" and cfg.session_server.use_media_urls:
+        cache_mb = OmegaConf.select(
+            cfg, "rollout.sglang.mm_preprocess_cache_size_mb", default=None
+        )
+        if not (
+            isinstance(cache_mb, (int, float))
+            and not isinstance(cache_mb, bool)
+            and cache_mb > 0
+        ):
+            logging.warning(
+                "session_server.use_media_urls=True on embodied_vlm without "
+                "rollout.sglang.mm_preprocess_cache_size_mb > 0: SGLang will "
+                "re-fetch and re-preprocess historical /media/<sha256> images "
+                "on every turn. Set rollout.sglang.mm_preprocess_cache_size_mb "
+                "(e.g. 8192 or 16384) to enable O(1) preprocess cache hits."
             )
     if cfg.session_server.num_servers < 1 or cfg.session_server.payload_shards < 1:
         raise ValueError(

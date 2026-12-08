@@ -50,7 +50,7 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
    * - ``cluster.auto_scheduler``
      - ``False``
    * - Python 包
-     - 已安装 ``sglang_router``\ （``session_server.engine_session`` 为 ``False`` 时）
+     - 已安装 ``sglang_router``
 
 示例：Search-R1
 ~~~~~~~~~~~~~~~
@@ -275,15 +275,9 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - ``chat_template_kwargs``
         - ``{}``
         - 固定传给 ``/v1/chat/completions`` 模板的参数（如 ``clear_thinking``）。
-      * - ``engine_session``
-        - ``False``
-        - 将同组轨迹直接绑定到单个 SGLang 引擎实例并开启非流式引擎会话（通过 ``session_params.rid`` 串联轮次），用于增量多模态/文本轮次。
-      * - ``keep_sessions_on_weight_sync``
-        - ``False``
-        - 权重同步期间保持引擎会话不关闭，避免在 session server 内存中保留完整历史图像/文本（关闭时的回退重发模式需配合有界的 ``rollout_buffer.max_inflight_groups``）。
-      * - ``engine_session_capacity``
-        - ``1000000``
-        - 传给 SGLang ``/open_session`` 的 ``capacity_of_str_len``。
+      * - ``use_media_urls``
+        - ``True``
+        - 通过内容寻址的 ``GET /media/<sha256>`` URL 向推理端提供多模态图像（配合 ``rollout.sglang.mm_preprocess_cache_size_mb > 0`` 与 ``trust_mm_content_hashes: True``，在标准 ``SGLangRouterWorker`` 路径下实现跨轮 O(1) 预处理缓存命中）。
       * - ``topk_log_probs``
         - ``0``
         - 大于 ``0`` 时从 SGLang 采集并记录逐 token top-K 候选 logprob（供 PEAR score centering 使用）。

@@ -122,8 +122,7 @@ session_server:
   enable: True
   num_servers: 1
   payload_shards: 2
-  engine_session: True
-  keep_sessions_on_weight_sync: True
+  use_media_urls: True
   topk_log_probs: 32
   generate_timeout_s: 1800.0
   payload_put_timeout_s: 300.0
@@ -161,11 +160,12 @@ rollout:
     # Let SGLang pick the hardware-optimal backend (flashinfer on Ampere,
     # fa3 on Hopper) instead of hardcoding triton.
     attention_backend: null
-    # Bound GDN recurrent-state slots (~4-5 per running request under
-    # extra_buffer plus sticky sessions) so default mamba_full_memory_ratio
-    # does not squeeze the KV cache pool.
+    # Bound GDN recurrent-state slots under extra_buffer so default
+    # mamba_full_memory_ratio does not squeeze the KV cache pool.
     max_mamba_cache_size: 256
     mamba_radix_cache_strategy: extra_buffer
+    mm_preprocess_cache_size_mb: 16384
+    trust_mm_content_hashes: True
     decode_log_interval: 50000
     use_torch_compile: False
     torch_compile_max_bs: 32
@@ -178,7 +178,7 @@ rollout:
     disable_retries: True
     disable_health_check: True
     request_timeout_secs: 1800
-    max_idle_secs: 600
+    max_idle_secs: 3600
     log_level: warn
   model:
     model_path: "/path/to/model/Qwen3.8-27B" # https://huggingface.co/Qwen/Qwen3.8-27B

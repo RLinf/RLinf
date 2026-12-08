@@ -50,7 +50,7 @@ Startup config validation requires:
    * - ``cluster.auto_scheduler``
      - ``False``
    * - Python package
-     - ``sglang_router`` installed (when ``session_server.engine_session`` is ``False``)
+     - ``sglang_router`` installed
 
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
@@ -275,15 +275,9 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
-      * - ``engine_session``
-        - ``False``
-        - Pin each group directly to an SGLang engine instance and open non-streaming SGLang sessions (chained via ``session_params.rid``) for incremental multimodal/text turns.
-      * - ``keep_sessions_on_weight_sync``
-        - ``False``
-        - Keep active engine sessions open across weight syncs (avoids retaining full fallback image/text history in session server RAM; fallback mode requires bounded ``rollout_buffer.max_inflight_groups``).
-      * - ``engine_session_capacity``
-        - ``1000000``
-        - ``capacity_of_str_len`` passed to SGLang ``/open_session``.
+      * - ``use_media_urls``
+        - ``True``
+        - Serve multimodal turn images via content-addressed ``GET /media/<sha256>`` URLs (paired with ``rollout.sglang.mm_preprocess_cache_size_mb > 0`` and ``trust_mm_content_hashes: True`` for O(1) cross-turn preprocess cache hits through ``SGLangRouterWorker``).
       * - ``topk_log_probs``
         - ``0``
         - When ``> 0``, request and record per-token top-K candidate log-probabilities from SGLang (used by PEAR score centering).
