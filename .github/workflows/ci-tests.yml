@@ -262,6 +262,8 @@ jobs:
               - 'rlinf/workers/sft/**'
               - 'toolkits/openwam/**'
               - 'toolkits/realworld_check/*tianji*.py'
+              - 'evaluations/realworld/**/realworld_tianji_*.yaml'
+              - 'evaluations/realworld/tianji/**'
               - 'examples/embodiment/config/*tianji*.yaml'
               - 'examples/embodiment/config/env/*tianji*.yaml'
               - 'examples/embodiment/collect_real_data.py'
