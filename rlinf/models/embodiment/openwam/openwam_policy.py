@@ -30,8 +30,7 @@ from rlinf.models.embodiment.openwam.processing import (
     _batch_value,
     _compose_observation_image,
     _infer_batch_size,
-    _observation_proprio,
-    _prompt_template_for_dataset,
+    _libero_state_to_eef10,
     _to_pil,
 )
 
@@ -76,11 +75,6 @@ class OpenWAMPolicy(nn.Module, BasePolicy):
         engine_cfg = getattr(engine, "cfg", None)
         dataloader_cfg = getattr(engine_cfg, "dataloader", None)
         self._multiview = bool(getattr(dataloader_cfg, "multiview", False))
-        # RoboTwin-style readers wrap every instruction in a fixed sentence at
-        # training time; LIBERO does not. Match the checkpoint's reader.
-        self._prompt_template = _prompt_template_for_dataset(
-            getattr(dataloader_cfg, "type", None)
-        )
         # No per-block FSDP wrapping of the DiT / action blocks: OpenWAM's
         # joint denoising driver reads their weights directly
         # (pre_attn_at_layer) outside the blocks' forward, where a wrapped
@@ -200,6 +194,14 @@ class OpenWAMPolicy(nn.Module, BasePolicy):
         model.set_runtime_dtype(runtime_dtype or param_dtype)
         return model
 
+    def _runtime_owners(self) -> list[Any]:
+        """Return OpenWAM modules that cache input dtype and device."""
+        owners = [self.architecture]
+        backbones = getattr(self.architecture, "backbones", None)
+        if backbones is not None:
+            owners.extend(backbones.values())
+        return owners
+
     def set_runtime_dtype(self, dtype: torch.dtype | None) -> None:
         """Set OpenWAM's input/runtime dtype without changing parameter storage.
 
@@ -210,11 +212,7 @@ class OpenWAMPolicy(nn.Module, BasePolicy):
         """
         if dtype is None:
             return
-        owners = [self.architecture]
-        backbones = getattr(self.architecture, "backbones", None)
-        if backbones is not None:
-            owners.extend(backbones.values())
-        for owner in owners:
+        for owner in self._runtime_owners():
             if hasattr(owner, "_dtype"):
                 owner._dtype = dtype
 
@@ -261,9 +259,7 @@ class OpenWAMPolicy(nn.Module, BasePolicy):
         used because it would move the whole model.
         """
         device = torch.device(device)
-        owners = [self.architecture]
-        owners.extend((getattr(self.architecture, "backbones", None) or {}).values())
-        for owner in owners:
+        for owner in self._runtime_owners():
             if hasattr(owner, "_device"):
                 owner._device = device
 
@@ -304,13 +300,6 @@ class OpenWAMPolicy(nn.Module, BasePolicy):
             "loss_action": result.get("loss_action", result["loss"].detach()),
         }
 
-    def _format_prompt(self, prompt: Any) -> str:
-        """Apply the checkpoint reader's instruction template, if it has one."""
-        text = "" if prompt is None else str(prompt)
-        if self._prompt_template is None:
-            return text
-        return self._prompt_template + text
-
     def predict_action_batch(
         self, env_obs: dict[str, Any], mode: str = "eval", **kwargs
     ):
@@ -344,17 +333,18 @@ class OpenWAMPolicy(nn.Module, BasePolicy):
                 height=self.height,
                 width=self.width,
             )
+            prompt = _batch_value(
+                env_obs,
+                ("task_descriptions", "task_description", "language"),
+                index,
+                "",
+            )
             condition = {
-                "prompt": self._format_prompt(
-                    _batch_value(
-                        env_obs,
-                        ("task_descriptions", "task_description", "language"),
-                        index,
-                        "",
-                    )
-                ),
+                "prompt": "" if prompt is None else str(prompt),
                 "first_frame_image": [image],
-                "proprio": _observation_proprio(env_obs, index),
+                "proprio": _libero_state_to_eef10(
+                    _batch_value(env_obs, ("states", "state", "proprio"), index, None)
+                ),
                 "num_frames": self.num_frames,
                 "height": self.height,
                 "width": self.width,

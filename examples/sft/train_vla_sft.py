@@ -19,7 +19,7 @@ import hydra
 import torch.multiprocessing as mp
 from omegaconf.omegaconf import OmegaConf
 
-from rlinf.config import SupportedModel, validate_cfg
+from rlinf.config import validate_cfg
 from rlinf.runners.sft_runner import SFTRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
@@ -42,12 +42,7 @@ def main(cfg) -> None:
     actor_placement = component_placement.get_strategy("actor")
 
     if cfg.actor.training_backend == "fsdp" or cfg.actor.training_backend == "fsdp2":
-        actor_worker_cls = FSDPVlaSftWorker
-        if SupportedModel(cfg.actor.model.model_type) == SupportedModel.OPENWAM:
-            from rlinf.workers.sft.fsdp_openwam_sft_worker import FSDPOpenWAMSftWorker
-
-            actor_worker_cls = FSDPOpenWAMSftWorker
-        actor_group = actor_worker_cls.create_group(cfg).launch(
+        actor_group = FSDPVlaSftWorker.create_group(cfg).launch(
             cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
         )
 

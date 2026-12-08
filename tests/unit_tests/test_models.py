@@ -1106,7 +1106,6 @@ def test_openwam_libero_eval_recipes_validate(
     cfg.runner.task_type = "embodied_eval"
     cfg = validate_cfg(cfg)
     assert cfg.env.eval.task_suite_name == suite
-    assert "openwam_action_representation" not in cfg.env.eval
     # benchmarks/libero/policy_config.yml: 600 steps, 700 for libero_10, 30
     # settling steps after every reset.
     assert cfg.env.eval.max_episode_steps == max_steps
@@ -4655,19 +4654,6 @@ def _make_rlinf_checkpoint(tmp_path: Path, extra: dict | None = None) -> Path:
     return step_dir
 
 
-def test_openwam_prompt_template_follows_dataset_type():
-    from rlinf.models.embodiment.openwam.processing import (
-        ROBOTWIN_PROMPT_PREFIX,
-        _prompt_template_for_dataset,
-    )
-
-    assert _prompt_template_for_dataset("libero") is None
-    assert _prompt_template_for_dataset(None) is None
-    template = _prompt_template_for_dataset("robotwin")
-    assert template == ROBOTWIN_PROMPT_PREFIX
-    assert template.startswith("A video recorded from a robot's point of view")
-
-
 def test_openwam_compose_fills_every_camera_slot():
     """Head on top, left/right wrists below; single-view crops to the canvas."""
     pytest.importorskip("openwam.dataloader.transforms.multiview")
@@ -4964,11 +4950,6 @@ def test_openwam_from_checkpoint_disables_video_decode(tmp_path, monkeypatch):
 def test_openwam_export_rebuilds_native_checkpoint_dir(tmp_path):
     source = _make_source(tmp_path)
     step_dir = _make_rlinf_checkpoint(tmp_path)
-    # The worker persists the stats actually used by this SFT run under actor/;
-    # export must prefer them over the source checkpoint's initialization stats.
-    np.save(
-        step_dir / "actor" / "normalization_stats.npy", np.ones(3, dtype=np.float32)
-    )
     out = tmp_path / "exported"
 
     written = export_checkpoint(step_dir, source, out)
@@ -4981,10 +4962,26 @@ def test_openwam_export_rebuilds_native_checkpoint_dir(tmp_path):
     assert (out / "tokenizer" / "tokenizer.json").is_file()
     assert (out / "normalization_stats.npy").is_file()
     assert np.array_equal(
-        np.load(out / "normalization_stats.npy"), np.ones(3, dtype=np.float32)
+        np.load(out / "normalization_stats.npy"), np.zeros(3, dtype=np.float32)
     )
     assert not list(out.glob("checkpoint_step_30000*"))
     assert not (out / "rlinf_value_head.pt").exists()
+
+    # An explicit --normalization-stats file overrides the source checkpoint's stats.
+    custom_stats = tmp_path / "custom_stats.npy"
+    np.save(custom_stats, np.ones(3, dtype=np.float32))
+    override_out = tmp_path / "exported-override"
+    export_checkpoint(step_dir, source, override_out, normalization_stats=custom_stats)
+    assert np.array_equal(
+        np.load(override_out / "normalization_stats.npy"), np.ones(3, dtype=np.float32)
+    )
+    with pytest.raises(FileNotFoundError, match="Normalization stats file not found"):
+        export_checkpoint(
+            step_dir,
+            source,
+            tmp_path / "missing-stats-out",
+            normalization_stats=tmp_path / "does_not_exist.npy",
+        )
     # Keys outside architecture.* (for example an RL value head) are rejected.
     foreign = _make_rlinf_checkpoint(
         tmp_path / "foreign", {"value_head.0.weight": torch.ones(1, 8)}

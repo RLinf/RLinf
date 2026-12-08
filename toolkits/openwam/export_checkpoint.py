@@ -77,15 +77,6 @@ def infer_step(rlinf_checkpoint: Path) -> int | None:
     return None
 
 
-def find_run_normalization_stats(rlinf_checkpoint: Path) -> Path | None:
-    """Find stats persisted by an OpenWAM SFT actor checkpoint."""
-    candidates = (
-        rlinf_checkpoint / "actor" / "normalization_stats.npy",
-        rlinf_checkpoint / "normalization_stats.npy",
-    )
-    return next((path for path in candidates if path.is_file()), None)
-
-
 def load_policy_state_dict(rlinf_checkpoint: Path) -> dict[str, Any]:
     """Return the full ``OpenWAMPolicy`` state dict saved by the FSDP actor."""
     import torch
@@ -163,6 +154,7 @@ def export_checkpoint(
     output: str | os.PathLike,
     *,
     step: int | None = None,
+    normalization_stats: str | os.PathLike | None = None,
     link_assets: bool = False,
     allow_key_mismatch: bool = False,
 ) -> Path:
@@ -210,8 +202,15 @@ def export_checkpoint(
             "checkpoint this SFT run started from?"
         )
 
+    stats_override: Path | None = None
+    if normalization_stats is not None:
+        stats_override = Path(normalization_stats).expanduser().resolve()
+        if not stats_override.is_file():
+            raise FileNotFoundError(
+                f"Normalization stats file not found: {stats_override}"
+            )
+
     output_dir.mkdir(parents=True, exist_ok=True)
-    run_stats = find_run_normalization_stats(rlinf_checkpoint)
     for entry in source_dir.iterdir():
         if entry.suffix == ".safetensors":
             continue
@@ -225,14 +224,11 @@ def export_checkpoint(
         else:
             shutil.copy2(entry, target)
 
-    if run_stats is not None:
-        # The source checkpoint's stats describe the initialization data.
-        # Prefer the artifact captured by the SFT worker when the run used a
-        # different dataset root or an explicitly shared stats file.
+    if stats_override is not None:
         target = output_dir / "normalization_stats.npy"
         if target.exists() or target.is_symlink():
             target.unlink()
-        shutil.copy2(run_stats, target)
+        shutil.copy2(stats_override, target)
 
     safetensors_path = output_dir / f"checkpoint_step_{step}.safetensors"
     save_file(
@@ -288,6 +284,11 @@ def main() -> None:
     parser.add_argument("--output", required=True, help="Output checkpoint directory")
     parser.add_argument("--step", type=int, default=None, help="Step in the file name")
     parser.add_argument(
+        "--normalization-stats",
+        default=None,
+        help="Optional normalization_stats.npy to override the source checkpoint's stats",
+    )
+    parser.add_argument(
         "--link-assets",
         action="store_true",
         help="Symlink config/tokenizer/vlm_backbone from the source instead of copying",
@@ -310,6 +311,7 @@ def main() -> None:
         args.source_checkpoint,
         args.output,
         step=args.step,
+        normalization_stats=args.normalization_stats,
         link_assets=args.link_assets,
         allow_key_mismatch=args.allow_key_mismatch,
     )

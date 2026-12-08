@@ -91,10 +91,6 @@ The optional ``model_state_dict/full_weights.pt`` export contains model weights;
 resume training from the complete checkpoint directory to restore optimizer,
 scheduler, and RNG state as well.
 
-OpenWAM SFT checkpoints require ``actor/data.pt`` for the data loader state
-and ``actor/rng.pt`` for the per-rank random-number states. Resume fails
-if either file is missing.
-
 Some workers save one file per rank instead. SAC and DAgger select
 ``local_shard`` when ``actor.fsdp_config.use_orig_params`` is true, while IQL
 uses it for its policy, critic, and value models. For example, the SAC actor

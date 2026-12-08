@@ -94,7 +94,7 @@ OpenWAM 监督微调
      --source-checkpoint ./OpenWAM-Alpha-Sim-LIBERO \
      --output ./openwam-libero-step1000
 
-``--source-checkpoint`` 应与训练使用的源模型相同，以保留匹配的配置和分词器。导出还会携带训练保存的归一化统计量。可追加 ``--verify cuda``\，在空闲 GPU 上检查模型是否能加载。
+``--source-checkpoint`` 应与训练使用的源模型相同，以保留匹配的配置、分词器和归一化统计量。如果训练使用了不同的统计文件，可通过 ``--normalization-stats`` 覆盖。可追加 ``--verify cuda``\，在空闲 GPU 上检查模型是否能加载。
 
 用 OpenWAM 的评估配置运行导出模型：
 
@@ -154,13 +154,9 @@ OpenWAM 监督微调
 
    在训练命令后追加 ``runner.max_steps=1000``\、\ ``actor.optim.total_training_steps=1000`` 和 ``actor.optim.lr_warmup_steps=100``\，再导出第 1,000 步模型。使用 :ref:`OpenWAM 完整覆盖配置 <openwam-libero-full-coverage>` 时，Spatial、Object、Goal 设置 ``env.eval.max_steps_per_rollout_epoch=75000``\，Long 设置 ``env.eval.max_steps_per_rollout_epoch=87500``\。
 
-.. dropdown:: 验证与断点恢复
+.. dropdown:: 断点恢复
 
-   将单独留出的演示数据作为验证集，设置 ``data.val_data_paths`` 和 ``runner.val_check_interval``\，并沿用训练的归一化统计量。验证集的划分名为 ``train`` 时，设置 ``data.openwam_val_split=train``\。
-
-   验证指标为 ``eval/loss``\、\ ``eval/loss_video`` 和 ``eval/loss_action``\。
-
-   恢复训练时，将 ``runner.resume_dir`` 设为已保存的 ``global_step_<N>`` 目录的绝对路径，该目录应包含 ``actor/``\。默认配置要求 checkpoint 保存数据流和随机数状态，以准确恢复训练。详见 :doc:`../../guides/resume`\。
+   恢复训练时，将 ``runner.resume_dir`` 设为已保存的 ``global_step_<N>`` 目录的绝对路径，该目录应包含 ``actor/``\。详见 :doc:`../../guides/resume`\。
 
 .. dropdown:: 其他数据源
 

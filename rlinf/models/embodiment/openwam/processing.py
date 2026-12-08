@@ -93,32 +93,11 @@ def _libero_state_to_eef10(value: Any) -> np.ndarray | None:
     ).astype(np.float32)
 
 
-ROBOTWIN_PROMPT_PREFIX = (
-    "A video recorded from a robot's point of view executing the following "
-    "instruction: "
-)
-_TEMPLATED_DATASET_TYPES = ("robotwin", "robodojo", "ebench")
-
-
-def _prompt_template_for_dataset(dataset_type: Any) -> str | None:
-    """Return the training-time instruction prefix of an OpenWAM dataset reader."""
-    if dataset_type is None or str(dataset_type) not in _TEMPLATED_DATASET_TYPES:
-        return None
-    try:
-        from openwam.dataloader.transforms.multiview import (
-            format_prompt_for_inference,
-        )
-
-        return format_prompt_for_inference("")
-    except ImportError:
-        return ROBOTWIN_PROMPT_PREFIX
-
-
 def _wrist_frames(value: Any) -> list[Image.Image]:
     """Split a wrist observation into per-camera PIL frames, in layout order.
 
     RLinf environments hand back either one wrist image (``[H, W, 3]``) or a
-    stack of them (``[n, H, W, 3]``; RoboTwin stacks left then right).
+    stack of them (``[n, H, W, 3]``).
     """
     if value is None:
         return []
@@ -190,10 +169,3 @@ def _resize_for_slot(image: Image.Image, size: tuple[int, int]) -> Image.Image:
     if image.size == size:
         return image
     return image.resize(size, Image.Resampling.LANCZOS)
-
-
-def _observation_proprio(env_obs: dict[str, Any], index: int) -> np.ndarray | None:
-    """Convert LIBERO's achieved pose to OpenWAM physical units."""
-    return _libero_state_to_eef10(
-        _batch_value(env_obs, ("states", "state", "proprio"), index, None)
-    )

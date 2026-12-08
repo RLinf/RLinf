@@ -94,7 +94,7 @@ For example, export the step-1,000 checkpoint into a directory that OpenWAM can 
      --source-checkpoint ./OpenWAM-Alpha-Sim-LIBERO \
      --output ./openwam-libero-step1000
 
-Use the same source checkpoint as training so the export retains the matching configuration and tokenizer. The export also includes the normalization statistics saved during training. Add ``--verify cuda`` to check loading on an available GPU.
+Use the same source checkpoint as training so the export retains the matching configuration, tokenizer, and normalization statistics. Pass ``--normalization-stats`` to override the statistics file if training used a different one. Add ``--verify cuda`` to check loading on an available GPU.
 
 Evaluate the exported model with the OpenWAM protocol:
 
@@ -154,13 +154,9 @@ Training loss decreased, while overall success fell by 1.95 percentage points. T
 
    Append ``runner.max_steps=1000``, ``actor.optim.total_training_steps=1000``, and ``actor.optim.lr_warmup_steps=100`` to the training command, then export step 1,000. Use :ref:`Full OpenWAM Coverage <openwam-libero-full-coverage>` with ``env.eval.max_steps_per_rollout_epoch=75000`` for Spatial/Object/Goal or ``env.eval.max_steps_per_rollout_epoch=87500`` for Long.
 
-.. dropdown:: Validation and Resume
+.. dropdown:: Resume
 
-   Set ``data.val_data_paths`` to held-out demonstrations and choose ``runner.val_check_interval``. Use the same normalization statistics as training. If the validation dataset calls its split ``train``, set ``data.openwam_val_split=train``.
-
-   Validation reports ``eval/loss``, ``eval/loss_video``, and ``eval/loss_action``.
-
-   To resume, set ``runner.resume_dir`` to the absolute path of a saved ``global_step_<N>`` directory containing ``actor/``. The recipe requires saved data-stream and random-number state for exact resume. See :doc:`../../guides/resume`.
+   To resume, set ``runner.resume_dir`` to the absolute path of a saved ``global_step_<N>`` directory containing ``actor/``. See :doc:`../../guides/resume`.
 
 .. dropdown:: Other Data Sources
 
