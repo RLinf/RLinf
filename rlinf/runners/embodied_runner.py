@@ -59,6 +59,8 @@ if TYPE_CHECKING:
 class EmbodiedRunner:
     session_server = None
     session_router = None
+    _session_rollout_offload = False
+    _session_stopped = False
 
     def __init__(
         self,
@@ -265,7 +267,7 @@ class EmbodiedRunner:
                 rollout_channel=self.rollout_channel,
             )
             if self.session_server is None:
-                rollout_handle: Handle = self._rollout_data_worker.evaluate(
+                rollout_handle: Handle = self.rollout.evaluate(
                     input_channel=self.rollout_channel,
                     output_channel=self.env_channel,
                 )

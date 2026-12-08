@@ -40,7 +40,6 @@ from typing import TYPE_CHECKING, Any, Optional
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.config import resolve_session_task_type
-
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     GroupMetadata,

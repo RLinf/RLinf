@@ -1306,7 +1306,7 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
     monkeypatch.setattr(config_module, "Cluster", lambda: None)
     monkeypatch.setattr(
         config_module,
-        "HybridComponentPlacement",
+        "EmbodiedComponentPlacement",
         lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
     )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):

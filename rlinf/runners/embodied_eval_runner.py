@@ -49,9 +49,6 @@ class EmbodiedEvalRunner:
         self.session_server = session_server
         self.session_router = session_router
         self._session_stopped = False
-        self._rollout_data_worker = (
-            self.session_server if self.session_server is not None else self.rollout
-        )
         self.env = env
 
         # Data channels
@@ -122,7 +119,7 @@ class EmbodiedEvalRunner:
                     rollout_channel=self.rollout_channel,
                 )
                 if not env_decoupled_mode:
-                    rollout_handle: Handle = self._rollout_data_worker.evaluate(
+                    rollout_handle: Handle = self.rollout.evaluate(
                         input_channel=self.rollout_channel,
                         output_channel=self.env_channel,
                     )

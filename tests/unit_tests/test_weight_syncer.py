@@ -3041,6 +3041,7 @@ def test_sglang_srt_sync_waits_before_load_and_handles_cache(monkeypatch, pause_
         worker=SimpleNamespace(model_runner=SimpleNamespace(model=model))
     )
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
+    scheduler.model_config = SimpleNamespace(is_multimodal=False)
     scheduler.chunked_req = None
     scheduler.enable_overlap = True
     scheduler.result_queue = []
@@ -4910,7 +4911,12 @@ class TestMegatronSGLangWeightSync:
             header=header,
         )
         embedding_cache = {"image": object()}
-        monkeypatch.setattr(mm_utils, "embedding_cache", embedding_cache)
+        if hasattr(mm_utils, "embedding_cache"):
+            monkeypatch.setattr(mm_utils, "embedding_cache", embedding_cache)
+        else:
+            from sglang.srt.managers import mm_schedule
+
+            monkeypatch.setattr(mm_schedule, "embedding_cache", embedding_cache)
         if pause_mode in ("in_place", "retract"):
             scheduler.waiting_queue.append(object())
         waiting_queue = scheduler.waiting_queue

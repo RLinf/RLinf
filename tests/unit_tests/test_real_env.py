@@ -6800,7 +6800,9 @@ def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperativ
     worker._evaluate = record_thread.__get__(worker, EnvWorker)
     try:
         # Unwrap only the scheduler's timing decorator; execute the actual worker.
-        result = asyncio.run(inspect.unwrap(EnvWorker.evaluate)(worker, None, None))
+        result = asyncio.run(
+            inspect.unwrap(EnvWorker.evaluate)(worker, object(), object())
+        )
         assert result == {}
         assert worker._eval_future is None
         assert (eval_threads[0] is not caller_thread) == cooperative
@@ -7020,7 +7022,7 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
         worker2._eval_future = None
         worker2._evaluate_stoppable = blocked_eval
         task = asyncio.create_task(
-            inspect.unwrap(EnvWorker.evaluate)(worker2, None, None)
+            inspect.unwrap(EnvWorker.evaluate)(worker2, object(), object())
         )
         await asyncio.to_thread(entered.wait, 5)
         task.cancel()
