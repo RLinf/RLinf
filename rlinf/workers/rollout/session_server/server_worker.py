@@ -19,7 +19,7 @@ A single :class:`SessionServerWorker` class mediates between callers
 (a shared :class:`SGLangRouterWorker` or direct server URLs):
 
 - Transport is selectable per workflow: HTTP via lazy FastAPI + uvicorn
-  (``http_app.py``) or zero-pickle RLinf channels (:class:`ChannelSessionProxy`).
+  (``http_server.py``) or zero-pickle RLinf channels (:class:`ChannelSessionProxy`).
 - Model/protocol translation is delegated to pure-Python plugins:
   :class:`ChatCompletions` for agentic tool/chat workflows and
   :class:`EmbodiedEntry` for embodied SGLang models.
@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 from omegaconf import DictConfig, OmegaConf
+
+from rlinf.config import resolve_session_task_type
 
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
@@ -173,8 +175,8 @@ class SessionServerGroup(WorkerGroup):
     """WorkerGroup for :class:`SessionServerWorker` exposing :meth:`get_proxy`."""
 
     def get_proxy(self) -> SessionProxy:
-        """Collect endpoints from every rank and build a serializable SessionProxy."""
-        endpoints = self.get_endpoint().wait()
+        """Collect endpoint specs from every rank and build a serializable SessionProxy."""
+        endpoints = self.get_endpoint_spec().wait()
         return build_session_proxy(endpoints)
 
 
@@ -201,20 +203,16 @@ class SessionServerWorker(Worker):
         super().__init__()
         self._cfg = cfg
         self._server_index = self._rank if server_index is None else int(server_index)
+        self.task_type: str = resolve_session_task_type(cfg)
 
-        task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
-        serving_mode = str(
-            OmegaConf.select(cfg, "rollout.sglang.serving_mode", default="") or ""
-        )
-        self._is_embodied = (
-            task_type in ("embodied", "embodied_eval") or serving_mode == "embodied"
-        )
-        self._only_eval = bool(
-            OmegaConf.select(cfg, "runner.only_eval", default=False)
-            or task_type == "embodied_eval"
-        )
-
-        default_transport = "channel" if self._is_embodied else "http"
+        if self.task_type == "agentic":
+            default_transport = "http"
+        elif self.task_type == "embodied":
+            default_transport = "channel"
+        else:
+            raise ValueError(
+                f"Unsupported session server task_type: {self.task_type!r}"
+            )
         self._transport = str(
             OmegaConf.select(cfg, "session_server.transport", default=default_transport)
             or default_transport
@@ -267,7 +265,7 @@ class SessionServerWorker(Worker):
             "session_server/forward_time_total_s": 0.0,
         }
 
-        if not self._is_embodied:
+        if self.task_type == "agentic":
             from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
             session_server_cfg = cfg.session_server
@@ -299,13 +297,18 @@ class SessionServerWorker(Worker):
                     "session_server/payload_write_failed": 0,
                 }
             )
+        elif self.task_type == "embodied":
+            raw_task_type = str(
+                OmegaConf.select(cfg, "runner.task_type", default="") or ""
+            )
+            self._only_eval = bool(
+                OmegaConf.select(cfg, "runner.only_eval", default=False)
+                or raw_task_type == "embodied_eval"
+            )
         else:
-            self._groups = {}
-            self._sessions = {}
-            self._agent_output_channel = None
-            self._reported_groups = {}
-            self._reported_sessions = {}
-            self._chat_entry = None
+            raise ValueError(
+                f"Unsupported session server task_type: {self.task_type!r}"
+            )
 
     # ------------------------------------------------------------------
     # Backend HTTP endpoint management
@@ -403,8 +406,14 @@ class SessionServerWorker(Worker):
 
     async def get_metrics(self) -> dict[str, int | float]:
         """Drain per-step counters and attach instantaneous gauges."""
-        if not self._is_embodied:
+        if self.task_type == "agentic":
             self._expire_discard_records()
+        elif self.task_type == "embodied":
+            pass
+        else:
+            raise ValueError(
+                f"Unsupported session server task_type: {self.task_type!r}"
+            )
         metrics = dict(self._metrics)
         for key, value in self._metrics.items():
             self._metrics[key] = 0.0 if isinstance(value, float) else 0
@@ -417,9 +426,17 @@ class SessionServerWorker(Worker):
         return metrics
 
     async def init_worker(self) -> None:
-        """Initialize mode-specific plugin state (embodied adapter entry)."""
-        if not self._is_embodied:
+        """Initialize task-specific runtime state before serving."""
+        if self.task_type == "agentic":
             return
+        elif self.task_type == "embodied":
+            self._init_embodied_entry()
+        else:
+            raise ValueError(
+                f"Unsupported session server task_type: {self.task_type!r}"
+            )
+
+    def _init_embodied_entry(self) -> None:
         from rlinf.utils.placement import EmbodiedComponentPlacement
 
         placement = EmbodiedComponentPlacement(self._cfg, Cluster())
@@ -467,10 +484,19 @@ class SessionServerWorker(Worker):
             return []
         return self._embodied_entry.required_router_paths()
 
-    def get_endpoint(self) -> SessionEndpointSpec:
+    def get_endpoint_spec(self) -> SessionEndpointSpec:
         """Return serializable endpoint metadata for :meth:`SessionServerGroup.get_proxy`."""
         node_rank = int(getattr(self, "_node_rank", 0))
-        if self._transport == "channel":
+        if self._transport == "http":
+            return SessionEndpointSpec(
+                rank=self._server_index,
+                node_rank=node_rank,
+                transport="http",
+                http_url=f"http://{self.get_server_address()}",
+                request_timeout_s=self._generate_timeout_s,
+                keepalive_timeout_s=max(1.0, float(self._keep_alive_s) - 1.0),
+            )
+        elif self._transport == "channel":
             req_name = getattr(self._req_channel, "_channel_name", None)
             resp_name = getattr(self._resp_channel, "_channel_name", None)
             return SessionEndpointSpec(
@@ -483,20 +509,16 @@ class SessionServerWorker(Worker):
                 resp_channel_name=resp_name,
                 request_timeout_s=self._generate_timeout_s,
             )
-        return SessionEndpointSpec(
-            rank=self._server_index,
-            node_rank=node_rank,
-            transport="http",
-            http_url=f"http://{self.get_server_address()}",
-            request_timeout_s=self._generate_timeout_s,
-            keepalive_timeout_s=max(1.0, float(self._keep_alive_s) - 1.0),
-        )
+        else:
+            raise ValueError(
+                f"Unsupported session_server.transport: {self._transport!r}"
+            )
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     def _setup_http_routes(self) -> None:
-        from rlinf.workers.rollout.session_server.http_app import build_http_server
+        from rlinf.workers.rollout.session_server.http_server import build_http_server
 
         self._http_server = build_http_server(
             self,
@@ -552,7 +574,7 @@ class SessionServerWorker(Worker):
         resp_channel: Optional[Channel] = None,
         actor_channel: Optional[Channel] = None,
     ) -> None:
-        """Start serving agentic HTTP requests or embodied channel/HTTP requests.
+        """Start serving requests according to ``self.task_type``.
 
         Agentic callers pass ``(router_url, agent_output_channel, payload_channels)``
         and hold the returned handle while uvicorn runs until :meth:`stop`.
@@ -560,14 +582,30 @@ class SessionServerWorker(Worker):
         this starts the resident listener (channel task or HTTP server) and returns
         once ready to accept requests.
         """
-        if self._is_embodied and agent_output_channel is None:
+        if self.task_type == "agentic":
+            await self._serve_agentic(
+                router_url=router_url,
+                agent_output_channel=agent_output_channel,
+                payload_channels=payload_channels,
+            )
+        elif self.task_type == "embodied":
             await self._start_embodied_serving(
                 req_channel=req_channel,
                 resp_channel=resp_channel,
                 actor_channel=actor_channel,
             )
-            return
+        else:
+            raise ValueError(
+                f"Unsupported session server task_type: {self.task_type!r}"
+            )
 
+    async def _serve_agentic(
+        self,
+        *,
+        router_url: Optional[str] = None,
+        agent_output_channel: Optional[Channel] = None,
+        payload_channels: Optional[list[Channel]] = None,
+    ) -> None:
         assert self._http_server_task is None, "serve is already running."
         assert payload_channels, "serve needs at least one payload channel."
         try:
@@ -634,9 +672,7 @@ class SessionServerWorker(Worker):
             self._resp_channel = resp_channel
             self._stopping = False
             self._channel_server_task = asyncio.create_task(self._run_channel_loop())
-            return
-
-        if self._transport == "http":
+        elif self._transport == "http":
             if self._http_server_task is not None:
                 raise RuntimeError("HTTP server is already running")
             self._stopping = False
@@ -646,9 +682,10 @@ class SessionServerWorker(Worker):
                 self._setup_http_routes()
             self._http_server_task = asyncio.create_task(self._run_http_server())
             await self.wait_until_serving()
-            return
-
-        raise ValueError(f"Unsupported session_server.transport: {self._transport!r}")
+        else:
+            raise ValueError(
+                f"Unsupported session_server.transport: {self._transport!r}"
+            )
 
     async def _note_embodied_write_failure(self, write_key: Any) -> None:
         self._fail_serving(
@@ -1914,7 +1951,7 @@ class SessionServerWorker(Worker):
 
     @staticmethod
     def _json_response(content: Any, *, status_code: int = 200) -> JSONResponse:
-        from rlinf.workers.rollout.session_server.http_app import json_response
+        from rlinf.workers.rollout.session_server.http_server import json_response
 
         return json_response(content, status_code=status_code)
 
@@ -1926,7 +1963,7 @@ class SessionServerWorker(Worker):
         media_type: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
     ) -> Response:
-        from rlinf.workers.rollout.session_server.http_app import raw_response
+        from rlinf.workers.rollout.session_server.http_server import raw_response
 
         return raw_response(
             content,

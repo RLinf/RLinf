@@ -19,7 +19,7 @@ import math
 import os
 from dataclasses import asdict
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
@@ -3111,213 +3111,105 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
-def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
-    """Fill the session_server defaults and check the enabled path.
+AGENTIC_SESSION_TASK_TYPES = ("reasoning", "agent", "agentic")
+EMBODIED_SESSION_TASK_TYPES = ("embodied", "embodied_eval")
 
-    Configs without a ``session_server`` block return unchanged: every
-    default below and every check is conditioned on the block (the
-    enabled path additionally on ``enable``), so existing yamls never see
-    new keys or new failures.
+_SESSION_SERVER_TASK_DEFAULTS: dict[str, dict[str, Any]] = {
+    "agentic": {"transport": "http", "num_servers": 1},
+    "embodied": {"transport": "channel", "num_servers": None},
+}
+
+
+def resolve_session_task_type(cfg: DictConfig) -> str:
+    """Resolve the session server task family from ``cfg``.
+
+    Raises:
+        ValueError: If ``runner.task_type`` and ``rollout.sglang.serving_mode``
+            do not match a supported session server task family.
     """
-    if cfg.get("session_server", None) is None:
-        return cfg
-
-    task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
-    is_embodied = task_type in ("embodied", "embodied_eval")
-    only_eval = bool(
-        OmegaConf.select(cfg, "runner.only_eval", default=False)
-        or task_type == "embodied_eval"
+    raw_task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
+    serving_mode = str(
+        OmegaConf.select(cfg, "rollout.sglang.serving_mode", default="") or ""
     )
-    default_transport = "channel" if is_embodied else "http"
+    if raw_task_type in AGENTIC_SESSION_TASK_TYPES:
+        return "agentic"
+    elif raw_task_type in EMBODIED_SESSION_TASK_TYPES or serving_mode == "embodied":
+        return "embodied"
+    else:
+        raise ValueError(
+            "Unsupported session server task_type: "
+            f"runner.task_type={raw_task_type!r}, "
+            f"rollout.sglang.serving_mode={serving_mode!r}. "
+            f"Expected runner.task_type in "
+            f"{AGENTIC_SESSION_TASK_TYPES + EMBODIED_SESSION_TASK_TYPES}."
+        )
 
+
+def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
+    if not only_eval and cfg.session_server.http_max_retries != 0:
+        raise ValueError(
+            "Embodied SGLang training requires session_server.http_max_retries=0, "
+            f"found {cfg.session_server.http_max_retries!r}."
+        )
     with open_dict(cfg):
-        session_cfg = cfg.session_server
-        session_cfg.enable = bool(session_cfg.get("enable", False))
-        session_cfg.transport = str(
-            session_cfg.get("transport", default_transport) or default_transport
-        )
-        if session_cfg.get("group_name", None) is None:
-            session_cfg.group_name = "SessionServer"
-        session_cfg.node_group = session_cfg.get("node_group", None)
-        session_cfg.host = session_cfg.get("host", "0.0.0.0")
-        session_cfg.port = int(session_cfg.get("port", 8030))
-        raw_num_servers = session_cfg.get("num_servers", None)
-        if raw_num_servers is None:
-            session_cfg.num_servers = None if is_embodied else 1
-        else:
-            session_cfg.num_servers = int(raw_num_servers)
-        session_cfg.payload_shards = int(session_cfg.get("payload_shards", 1))
-        session_cfg.payload_put_timeout_s = float(
-            session_cfg.get("payload_put_timeout_s", 300.0)
-        )
-        session_cfg.max_pending_payload_bytes = int(
-            session_cfg.get("max_pending_payload_bytes", 512 * 1024 * 1024)
-        )
-        session_cfg.generate_timeout_s = float(
-            session_cfg.get("generate_timeout_s", 600.0)
-        )
-        raw_max_concurrent = session_cfg.get("max_concurrent_requests", None)
-        session_cfg.max_concurrent_requests = (
-            None if raw_max_concurrent is None else int(raw_max_concurrent)
-        )
-        session_cfg.http_max_retries = int(
-            session_cfg.get("http_max_retries", 5 if only_eval else 0)
-        )
-        session_cfg.http_retry_backoff_s = float(
-            session_cfg.get("http_retry_backoff_s", 1.0)
-        )
-        # Whole seconds: uvicorn's timeout_keep_alive and sglang's EnvInt
-        # SGLANG_TIMEOUT_KEEP_ALIVE both take ints, and str() of a float
-        # fails EnvInt's parse (it warns and falls back to its default).
-        # Integer-valued floats normalize here; the enabled-path check
-        # below rejects fractional values.
-        for name, default in (("keep_alive_s", 5), ("engine_keep_alive_s", 120)):
-            value = session_cfg.get(name, default)
-            if isinstance(value, float) and value.is_integer():
-                value = int(value)
-            session_cfg[name] = value
-        if session_cfg.get("per_task", None) is None:
-            session_cfg.per_task = {}
-        for task_settings in session_cfg.per_task.values():
-            # A per-task entry without its own timeout falls back to the
-            # default one, so the worker can read it unconditionally.
-            if task_settings.get("generate_timeout_s", None) is None:
-                task_settings.generate_timeout_s = session_cfg.generate_timeout_s
-        session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
-        # Checked before the conversion: dict() of anything else raises a
-        # TypeError naming the call, not the config key.
-        chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
-        if chat_template_kwargs is not None and not isinstance(
-            chat_template_kwargs, (dict, DictConfig)
+        if cfg.rollout.get("router", None) is None:
+            cfg.rollout.router = {}
+        router_cfg = cfg.rollout.router
+        router_cfg.enable = bool(router_cfg.get("enable", False))
+        if router_cfg.enable:
+            router_cfg.type = router_cfg.get("type", "sglang")
+            router_cfg.group_name = router_cfg.get("group_name", "SGLangRouterGroup")
+            router_cfg.node_group = router_cfg.get("node_group", None)
+            router_cfg.policy = router_cfg.get("policy", "round_robin")
+            router_cfg.disable_retries = bool(router_cfg.get("disable_retries", True))
+            router_cfg.disable_health_check = bool(
+                router_cfg.get("disable_health_check", True)
+            )
+            router_cfg.request_timeout_secs = int(
+                router_cfg.get(
+                    "request_timeout_secs",
+                    max(600, math.ceil(cfg.session_server.generate_timeout_s)),
+                )
+            )
+            router_cfg.log_level = router_cfg.get("log_level", "warn")
+
+    if cfg.rollout.router.enable:
+        allowed_policies = ("round_robin", "random", "manual", "cache_aware")
+        if cfg.rollout.router.policy not in allowed_policies:
+            raise ValueError(
+                f"rollout.router.policy must be one of {allowed_policies} "
+                f"when rollout.router.enable is true (the peer-address "
+                f"whitelist blocks /v1/loads), found {cfg.rollout.router.policy!r}."
+            )
+        if not cfg.rollout.router.disable_health_check:
+            raise ValueError(
+                "rollout.router.disable_health_check must be true when "
+                "rollout.router.enable is true so periodic /health probes "
+                f"do not hit offloaded engines, found "
+                f"{cfg.rollout.router.disable_health_check!r}."
+            )
+        if float(cfg.rollout.router.request_timeout_secs) < float(
+            cfg.session_server.generate_timeout_s
         ):
             raise ValueError(
-                f"session_server.chat_template_kwargs must be a mapping of chat "
-                f"template arguments, found {chat_template_kwargs!r}."
+                f"rollout.router.request_timeout_secs "
+                f"({cfg.rollout.router.request_timeout_secs}) must be >= "
+                f"session_server.generate_timeout_s "
+                f"({cfg.session_server.generate_timeout_s})."
             )
-        session_cfg.chat_template_kwargs = dict(chat_template_kwargs or {})
-    if not cfg.session_server.enable:
-        return cfg
-
-    if cfg.session_server.transport not in ("channel", "http"):
-        raise ValueError(
-            "session_server.transport must be 'channel' or 'http', "
-            f"found {cfg.session_server.transport!r}."
-        )
-    if (
-        cfg.session_server.num_servers is not None
-        and cfg.session_server.num_servers < 1
-    ):
-        raise ValueError(
-            "session_server.num_servers must be >= 1 or None, "
-            f"found {cfg.session_server.num_servers!r}."
-        )
-    if (
-        cfg.session_server.max_concurrent_requests is not None
-        and cfg.session_server.max_concurrent_requests < 1
-    ):
-        raise ValueError(
-            "session_server.max_concurrent_requests must be >= 1 or None, "
-            f"found {cfg.session_server.max_concurrent_requests!r}."
-        )
-    for name in ("keep_alive_s", "engine_keep_alive_s"):
-        if (
-            not isinstance(cfg.session_server[name], int)
-            or isinstance(cfg.session_server[name], bool)
-            or cfg.session_server[name] <= 0
-        ):
+        router_pool_idle = float(cfg.rollout.router.get("pool_idle_timeout_secs", 50))
+        if cfg.session_server.engine_keep_alive_s <= router_pool_idle:
             raise ValueError(
-                f"session_server.{name} must be a positive whole number of seconds "
-                f"(uvicorn's timeout_keep_alive and sglang's "
-                f"SGLANG_TIMEOUT_KEEP_ALIVE both take ints), found "
-                f"{cfg.session_server[name]!r}."
+                f"session_server.engine_keep_alive_s "
+                f"({cfg.session_server.engine_keep_alive_s}) must be greater "
+                f"than rollout.router.pool_idle_timeout_secs "
+                f"({router_pool_idle}) to avoid ECONNRESET on pooled idle "
+                "connections."
             )
-    if cfg.session_server.transport == "http" and cfg.session_server.keep_alive_s <= 1:
-        raise ValueError(
-            f"session_server.keep_alive_s must be > 1, found "
-            f"{cfg.session_server.keep_alive_s}: the session server's HTTP "
-            "clients hold idle connections one second shorter than this, "
-            "and a value of 1 or less leaves them no keepalive window."
-        )
 
-    backend_type = OmegaConf.select(
-        cfg, "rollout.sglang.backend_type", default="engine"
-    )
-    if backend_type != "server":
-        raise ValueError(
-            f"session_server.enable requires rollout.sglang.backend_type "
-            f"'server', found {backend_type!r}: the session servers forward "
-            "generates to the engines' HTTP frontends."
-        )
 
-    if is_embodied:
-        if not only_eval and cfg.session_server.http_max_retries != 0:
-            raise ValueError(
-                "Embodied SGLang training requires session_server.http_max_retries=0, "
-                f"found {cfg.session_server.http_max_retries!r}."
-            )
-        with open_dict(cfg):
-            if cfg.rollout.get("router", None) is None:
-                cfg.rollout.router = {}
-            router_cfg = cfg.rollout.router
-            router_cfg.enable = bool(router_cfg.get("enable", False))
-            if router_cfg.enable:
-                router_cfg.type = router_cfg.get("type", "sglang")
-                router_cfg.group_name = router_cfg.get(
-                    "group_name", "SGLangRouterGroup"
-                )
-                router_cfg.node_group = router_cfg.get("node_group", None)
-                router_cfg.policy = router_cfg.get("policy", "round_robin")
-                router_cfg.disable_retries = bool(
-                    router_cfg.get("disable_retries", True)
-                )
-                router_cfg.disable_health_check = bool(
-                    router_cfg.get("disable_health_check", True)
-                )
-                router_cfg.request_timeout_secs = int(
-                    router_cfg.get(
-                        "request_timeout_secs",
-                        max(600, math.ceil(cfg.session_server.generate_timeout_s)),
-                    )
-                )
-                router_cfg.log_level = router_cfg.get("log_level", "warn")
-
-        if cfg.rollout.router.enable:
-            allowed_policies = ("round_robin", "random", "manual", "cache_aware")
-            if cfg.rollout.router.policy not in allowed_policies:
-                raise ValueError(
-                    f"rollout.router.policy must be one of {allowed_policies} "
-                    f"when rollout.router.enable is true (the peer-address "
-                    f"whitelist blocks /v1/loads), found {cfg.rollout.router.policy!r}."
-                )
-            if not cfg.rollout.router.disable_health_check:
-                raise ValueError(
-                    "rollout.router.disable_health_check must be true when "
-                    "rollout.router.enable is true so periodic /health probes "
-                    f"do not hit offloaded engines, found "
-                    f"{cfg.rollout.router.disable_health_check!r}."
-                )
-            if float(cfg.rollout.router.request_timeout_secs) < float(
-                cfg.session_server.generate_timeout_s
-            ):
-                raise ValueError(
-                    f"rollout.router.request_timeout_secs "
-                    f"({cfg.rollout.router.request_timeout_secs}) must be >= "
-                    f"session_server.generate_timeout_s "
-                    f"({cfg.session_server.generate_timeout_s})."
-                )
-            router_pool_idle = float(
-                cfg.rollout.router.get("pool_idle_timeout_secs", 50)
-            )
-            if cfg.session_server.engine_keep_alive_s <= router_pool_idle:
-                raise ValueError(
-                    f"session_server.engine_keep_alive_s "
-                    f"({cfg.session_server.engine_keep_alive_s}) must be greater "
-                    f"than rollout.router.pool_idle_timeout_secs "
-                    f"({router_pool_idle}) to avoid ECONNRESET on pooled idle "
-                    "connections."
-                )
-        return cfg
-
+def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
+    del only_eval
     _validate_agentic_tokenizer_cfg(cfg)
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
@@ -3443,6 +3335,168 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "session_server.enable with a single rollout instance: the "
             "router adds a forwarding hop but no routing; it stays "
             "supported so single-node runs need no separate config."
+        )
+
+
+def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
+    """Fill the session_server defaults and check the enabled path.
+
+    Configs without a ``session_server`` block return unchanged: every
+    default below and every check is conditioned on the block (the
+    enabled path additionally on ``enable``), so existing yamls never see
+    new keys or new failures.
+    """
+    if cfg.get("session_server", None) is None:
+        return cfg
+
+    raw_task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
+    serving_mode = str(
+        OmegaConf.select(cfg, "rollout.sglang.serving_mode", default="") or ""
+    )
+    if raw_task_type in AGENTIC_SESSION_TASK_TYPES:
+        default_task_type = "agentic"
+    elif raw_task_type in EMBODIED_SESSION_TASK_TYPES or serving_mode == "embodied":
+        default_task_type = "embodied"
+    else:
+        default_task_type = raw_task_type
+    task_defaults = _SESSION_SERVER_TASK_DEFAULTS.get(
+        default_task_type,
+        {"transport": "http", "num_servers": 1},
+    )
+    only_eval = bool(
+        OmegaConf.select(cfg, "runner.only_eval", default=False)
+        or raw_task_type == "embodied_eval"
+    )
+    default_transport = task_defaults["transport"]
+
+    with open_dict(cfg):
+        session_cfg = cfg.session_server
+        session_cfg.enable = bool(session_cfg.get("enable", False))
+        session_cfg.transport = str(
+            session_cfg.get("transport", default_transport) or default_transport
+        )
+        if session_cfg.get("group_name", None) is None:
+            session_cfg.group_name = "SessionServer"
+        session_cfg.node_group = session_cfg.get("node_group", None)
+        session_cfg.host = session_cfg.get("host", "0.0.0.0")
+        session_cfg.port = int(session_cfg.get("port", 8030))
+        raw_num_servers = session_cfg.get("num_servers", None)
+        if raw_num_servers is None:
+            session_cfg.num_servers = task_defaults["num_servers"]
+        else:
+            session_cfg.num_servers = int(raw_num_servers)
+        session_cfg.payload_shards = int(session_cfg.get("payload_shards", 1))
+        session_cfg.payload_put_timeout_s = float(
+            session_cfg.get("payload_put_timeout_s", 300.0)
+        )
+        session_cfg.max_pending_payload_bytes = int(
+            session_cfg.get("max_pending_payload_bytes", 512 * 1024 * 1024)
+        )
+        session_cfg.generate_timeout_s = float(
+            session_cfg.get("generate_timeout_s", 600.0)
+        )
+        raw_max_concurrent = session_cfg.get("max_concurrent_requests", None)
+        session_cfg.max_concurrent_requests = (
+            None if raw_max_concurrent is None else int(raw_max_concurrent)
+        )
+        session_cfg.http_max_retries = int(
+            session_cfg.get("http_max_retries", 5 if only_eval else 0)
+        )
+        session_cfg.http_retry_backoff_s = float(
+            session_cfg.get("http_retry_backoff_s", 1.0)
+        )
+        # Whole seconds: uvicorn's timeout_keep_alive and sglang's EnvInt
+        # SGLANG_TIMEOUT_KEEP_ALIVE both take ints, and str() of a float
+        # fails EnvInt's parse (it warns and falls back to its default).
+        # Integer-valued floats normalize here; the enabled-path check
+        # below rejects fractional values.
+        for name, default in (("keep_alive_s", 5), ("engine_keep_alive_s", 120)):
+            value = session_cfg.get(name, default)
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            session_cfg[name] = value
+        if session_cfg.get("per_task", None) is None:
+            session_cfg.per_task = {}
+        for task_settings in session_cfg.per_task.values():
+            # A per-task entry without its own timeout falls back to the
+            # default one, so the worker can read it unconditionally.
+            if task_settings.get("generate_timeout_s", None) is None:
+                task_settings.generate_timeout_s = session_cfg.generate_timeout_s
+        session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        # Checked before the conversion: dict() of anything else raises a
+        # TypeError naming the call, not the config key.
+        chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
+        if chat_template_kwargs is not None and not isinstance(
+            chat_template_kwargs, (dict, DictConfig)
+        ):
+            raise ValueError(
+                f"session_server.chat_template_kwargs must be a mapping of chat "
+                f"template arguments, found {chat_template_kwargs!r}."
+            )
+        session_cfg.chat_template_kwargs = dict(chat_template_kwargs or {})
+    if not cfg.session_server.enable:
+        return cfg
+
+    if cfg.session_server.transport not in ("channel", "http"):
+        raise ValueError(
+            "session_server.transport must be 'channel' or 'http', "
+            f"found {cfg.session_server.transport!r}."
+        )
+    if (
+        cfg.session_server.num_servers is not None
+        and cfg.session_server.num_servers < 1
+    ):
+        raise ValueError(
+            "session_server.num_servers must be >= 1 or None, "
+            f"found {cfg.session_server.num_servers!r}."
+        )
+    if (
+        cfg.session_server.max_concurrent_requests is not None
+        and cfg.session_server.max_concurrent_requests < 1
+    ):
+        raise ValueError(
+            "session_server.max_concurrent_requests must be >= 1 or None, "
+            f"found {cfg.session_server.max_concurrent_requests!r}."
+        )
+    for name in ("keep_alive_s", "engine_keep_alive_s"):
+        if (
+            not isinstance(cfg.session_server[name], int)
+            or isinstance(cfg.session_server[name], bool)
+            or cfg.session_server[name] <= 0
+        ):
+            raise ValueError(
+                f"session_server.{name} must be a positive whole number of seconds "
+                f"(uvicorn's timeout_keep_alive and sglang's "
+                f"SGLANG_TIMEOUT_KEEP_ALIVE both take ints), found "
+                f"{cfg.session_server[name]!r}."
+            )
+    if cfg.session_server.transport == "http" and cfg.session_server.keep_alive_s <= 1:
+        raise ValueError(
+            f"session_server.keep_alive_s must be > 1, found "
+            f"{cfg.session_server.keep_alive_s}: the session server's HTTP "
+            "clients hold idle connections one second shorter than this, "
+            "and a value of 1 or less leaves them no keepalive window."
+        )
+
+    backend_type = OmegaConf.select(
+        cfg, "rollout.sglang.backend_type", default="engine"
+    )
+    if backend_type != "server":
+        raise ValueError(
+            f"session_server.enable requires rollout.sglang.backend_type "
+            f"'server', found {backend_type!r}: the session servers forward "
+            "generates to the engines' HTTP frontends."
+        )
+
+    session_task_type = resolve_session_task_type(cfg)
+    if session_task_type == "agentic":
+        _validate_agentic_session_server_cfg(cfg, only_eval=only_eval)
+    elif session_task_type == "embodied":
+        _validate_embodied_session_server_cfg(cfg, only_eval=only_eval)
+    else:
+        raise ValueError(
+            f"session_server.enable is not supported for runner.task_type "
+            f"{raw_task_type or session_task_type!r}."
         )
     return cfg
 

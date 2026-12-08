@@ -366,7 +366,7 @@ def _resolve_channel_endpoints(
 ) -> list[SessionEndpointSpec]:
     """Connect any name-referenced channels in the current (driver) process.
 
-    ``SessionServerWorker.get_endpoint()`` returns channel names instead of
+    ``SessionServerWorker.get_endpoint_spec()`` returns channel names instead of
     live ``Channel`` instances because a worker-bound ``Channel`` holds a
     reference to its actor and cannot be pickled back to the driver.
     """
@@ -406,8 +406,9 @@ def build_session_proxy(endpoints: Sequence[SessionEndpointSpec]) -> SessionProx
             f"All session server endpoints must share one transport, got {sorted(transports)}."
         )
     transport = next(iter(transports))
-    if transport == "channel":
-        return ChannelSessionProxy(_resolve_channel_endpoints(endpoints))
     if transport == "http":
         return HttpSessionProxy(endpoints)
-    raise ValueError(f"Unsupported session server transport: {transport!r}")
+    elif transport == "channel":
+        return ChannelSessionProxy(_resolve_channel_endpoints(endpoints))
+    else:
+        raise ValueError(f"Unsupported session server transport: {transport!r}")

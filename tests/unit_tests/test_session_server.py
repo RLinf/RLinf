@@ -256,7 +256,7 @@ def _build_env(
         {
             # The chat entry caps a turn at runner.seq_length; a small value
             # keeps both the cap and the rejection reachable.
-            "runner": {"seq_length": SEQ_LENGTH},
+            "runner": {"task_type": "reasoning", "seq_length": SEQ_LENGTH},
             "algorithm": {
                 "group_size": GROUP_SIZE,
                 "sampling_params": {"do_sample": False, "max_new_tokens": 8},
@@ -670,7 +670,7 @@ class TestSessionServerConfig:
         )
         cfg_dict = {
             "cluster": {},
-            "runner": {"async_mode": True},
+            "runner": {"task_type": "reasoning", "async_mode": True},
             "actor": {"training_backend": training_backend},
             "rollout": {
                 "sglang": {"backend_type": "server"},
@@ -688,7 +688,7 @@ class TestSessionServerConfig:
         """An unsupported actor.training_backend is still rejected."""
         cfg = OmegaConf.create(
             {
-                "runner": {"async_mode": True},
+                "runner": {"task_type": "reasoning", "async_mode": True},
                 "actor": {"training_backend": "unknown_backend"},
                 "rollout": {
                     "sglang": {"backend_type": "server"},
@@ -717,7 +717,7 @@ class TestSessionServerConfig:
         )
         base_cfg = {
             "cluster": {},
-            "runner": {"async_mode": True},
+            "runner": {"task_type": "reasoning", "async_mode": True},
             "actor": {"training_backend": "fsdp"},
             "reward": {"reward_type": "custom_agent"},
             "agentloop": {"agentic_tokenizer": "glm47"},
@@ -2465,7 +2465,7 @@ def _minimal_server_cfg(agentic_tokenizer: str):
     """A session server config, with the given agentic tokenizer family."""
     cfg = OmegaConf.create(
         {
-            "runner": {"seq_length": SEQ_LENGTH},
+            "runner": {"task_type": "reasoning", "seq_length": SEQ_LENGTH},
             "algorithm": {
                 "group_size": GROUP_SIZE,
                 "sampling_params": {"do_sample": False, "max_new_tokens": 8},
@@ -2515,6 +2515,7 @@ class TestStartupFailure:
         server = SessionServerWorker.__new__(SessionServerWorker)
         server._cfg = _minimal_server_cfg("no_such_family")
         server._server_index = 0
+        server.task_type = "agentic"
         server._host = "127.0.0.1"
         server._port = find_available_port()
         server._chat_template_kwargs = {}
@@ -3243,13 +3244,13 @@ def test_session_server_group_get_proxy_collects_endpoints():
         ),
     ]
     group = SessionServerGroup.__new__(SessionServerGroup)
-    group.get_endpoint = lambda: SimpleNamespace(wait=lambda: specs)
+    group.get_endpoint_spec = lambda: SimpleNamespace(wait=lambda: specs)
     proxy = group.get_proxy()
     assert isinstance(proxy, ChannelSessionProxy)
     assert [spec.rank for spec in proxy.endpoints] == [0, 1]
 
 
-def test_session_server_get_endpoint_returns_channel_names_and_proxy_reconnects(
+def test_session_server_get_endpoint_spec_returns_channel_names_and_proxy_reconnects(
     monkeypatch,
 ):
     from rlinf.workers.rollout.session_server import proxy as proxy_mod
@@ -3264,7 +3265,7 @@ def test_session_server_get_endpoint_returns_channel_names_and_proxy_reconnects(
     worker._resp_channel = resp_stub
     worker._generate_timeout_s = 120.0
 
-    spec = worker.get_endpoint()
+    spec = worker.get_endpoint_spec()
     assert spec.req_channel is None
     assert spec.resp_channel is None
     assert spec.req_channel_name == "SessionReq"
@@ -3480,7 +3481,7 @@ def test_channel_session_proxy_concurrent_rpc_and_error_propagation():
         worker._cfg = cfg
         worker._server_index = 0
         worker._node_rank = 0
-        worker._is_embodied = True
+        worker.task_type = "embodied"
         worker._only_eval = True
         worker._transport = "channel"
         worker._generate_timeout_s = 10.0
@@ -3516,7 +3517,7 @@ def test_channel_session_proxy_concurrent_rpc_and_error_propagation():
         )
 
         await worker.serve(req_channel=req_ch, resp_channel=resp_ch)
-        proxy = build_session_proxy([worker.get_endpoint()])
+        proxy = build_session_proxy([worker.get_endpoint_spec()])
         proxy.bind_caller(rank=0, node_rank=0)
 
         try:
@@ -3947,7 +3948,7 @@ def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_se
         worker._cfg = cfg
         worker._server_index = 0
         worker._node_rank = 0
-        worker._is_embodied = True
+        worker.task_type = "embodied"
         worker._only_eval = True
         worker._transport = "channel"
         worker._generate_timeout_s = 10.0
@@ -3983,7 +3984,7 @@ def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_se
         )
 
         await worker.serve(req_channel=req_ch, resp_channel=resp_ch)
-        endpoint = worker.get_endpoint()
+        endpoint = worker.get_endpoint_spec()
         proxy0 = build_session_proxy([endpoint])
         proxy1 = build_session_proxy([endpoint])
         proxy0.bind_caller(rank=0, node_rank=0)

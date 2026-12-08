@@ -3396,7 +3396,7 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
         worker = SessionServerWorker.__new__(SessionServerWorker)
         worker._cfg = cfg
         worker._server_index = 0
-        worker._is_embodied = True
+        worker.task_type = "embodied"
         worker._only_eval = False
         worker._loaded_versions = []
         worker._router_client = None
@@ -3714,7 +3714,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         worker = SessionServerWorker.__new__(SessionServerWorker)
         worker._cfg = cfg
         worker._server_index = 0
-        worker._is_embodied = True
+        worker.task_type = "embodied"
         worker._only_eval = True
         worker._loaded_versions = []
         worker._router_client = None
@@ -3929,7 +3929,7 @@ def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
                 worker = SessionServerWorker.__new__(SessionServerWorker)
                 worker._cfg = cfg
                 worker._server_index = rank
-                worker._is_embodied = True
+                worker.task_type = "embodied"
                 worker._only_eval = True
                 worker._loaded_versions = []
                 worker._router_client = None
