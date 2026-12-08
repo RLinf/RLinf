@@ -7053,18 +7053,10 @@ def test_ur_servo_failures_surface_until_reconnect(ur_arm, failure):
     target = arm.get_observation()["tcp_pose"]
     arm.send_action({"tcp_pose": target})
     assert control.servo_called.wait(2)
-    control.servo_called.clear()
-    deadline = time.monotonic() + 2
-    while True:
-        try:
-            arm.get_state()
-        except RuntimeError:
-            break
-        assert time.monotonic() < deadline, (
-            "the failed servo loop still reports healthy"
-        )
-        control.servo_called.wait(0.001)
-    with pytest.raises(RuntimeError):
+    assert _wait_until(lambda: not arm.is_robot_up())
+    with pytest.raises(RuntimeError, match="servo failed"):
+        arm.get_state()
+    with pytest.raises(RuntimeError, match="servo failed"):
         arm.send_action({"tcp_pose": target})
     arm.disconnect()
     arm.disconnect()
@@ -7072,6 +7064,102 @@ def test_ur_servo_failures_surface_until_reconnect(ur_arm, failure):
     arm.connect()
     assert arm.is_robot_up()
     assert control_cls.instances[-1].commands == []
+
+
+@pytest.mark.parametrize(
+    "operation,failed_read",
+    [
+        (lambda arm, action: arm.hold_if_servoing(), "getActualTCPPose"),
+        (lambda arm, action: arm.get_state(), "getActualQd"),
+        (lambda arm, action: arm.send_action(action), "isConnected"),
+    ],
+    ids=["hold", "observation", "command"],
+)
+def test_ur_feedback_failure_stops_the_servo(ur_arm, operation, failed_read):
+    arm, made = ur_arm
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    target = arm.get_state().tcp_pose
+    target[0] += 0.02
+    action = {"tcp_pose": target}
+    arm.send_action(action)
+    assert control.servo_called.wait(2)
+
+    with (
+        mock.patch.object(
+            receive, failed_read, side_effect=OSError("RTDE feedback lost")
+        ),
+        pytest.raises(OSError, match="RTDE feedback lost"),
+    ):
+        operation(arm, action)
+    assert _wait_until(lambda: control.commands[-1][0] == "servoStop")
+    with pytest.raises(RuntimeError, match="servo failed"):
+        arm.send_action(action)
+    arm.disconnect()
+    stops = [name for name, _ in control.commands]
+    assert stops[stops.index("servoStop") :] == ["servoStop", "stopScript"]
+
+
+@pytest.mark.parametrize("native_started", [False, True])
+def test_ur_interrupted_worker_start_can_retry(ur_arm, monkeypatch, native_started):
+    arm, made = ur_arm
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    target = arm.get_state().tcp_pose
+    start = threading.Thread.start
+    launched = []
+
+    def interrupt(thread):
+        if native_started:
+            start(thread)
+            launched.append(thread)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            arm.send_action({"tcp_pose": target})
+    for worker in launched:
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+    assert not control.commands
+    arm.send_action({"tcp_pose": target})
+    assert control.servo_called.wait(2)
+    arm.disconnect()
+    assert control.commands[-2:] == [("servoStop", ()), ("stopScript", ())]
+
+
+@pytest.mark.parametrize("lost_connection", [True, False])
+def test_ur_stopped_controller_skips_unavailable_stop_commands(ur_arm, lost_connection):
+    arm, made = ur_arm
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    arm.send_action({"tcp_pose": arm.get_state().tcp_pose})
+    assert control.servo_called.wait(2)
+    control.connected = not lost_connection
+    control.program_running = False
+    assert arm._stop.wait(2)
+    arm.disconnect()
+    stops = [name for name, _ in control.commands if name != "servoL"]
+    assert stops == ([] if lost_connection else ["stopScript"])
+    assert not control.connected and not receive.connected
+
+
+def test_ur_connection_query_error_still_closes_both_clients(ur_arm, monkeypatch):
+    arm, made = ur_arm
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+
+    def query():
+        if control.connected:
+            raise OSError("connection status unknown")
+        return False
+
+    monkeypatch.setattr(control, "isConnected", query)
+    assert not arm.is_robot_up()
+    with pytest.raises(RuntimeError, match="connection status unknown"):
+        arm.disconnect()
+    assert control.commands == []
+    assert not control.connected and not receive.connected
 
 
 @pytest.mark.parametrize("failed_interface", ["rtde_control", "rtde_receive"])

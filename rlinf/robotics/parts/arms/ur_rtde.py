@@ -16,7 +16,8 @@
 
 import ipaddress
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, ClassVar, Optional
 
@@ -117,7 +118,7 @@ class URRTDEArm(BaseArm):
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._target: Optional[np.ndarray] = None
-        self._error: Optional[Exception] = None
+        self._error: Optional[BaseException] = None
         self._servo_active = False
 
     @classmethod
@@ -202,18 +203,27 @@ class URRTDEArm(BaseArm):
                     "UR position servo failed; disconnect and reconnect before continuing."
                 ) from self._error
 
-    def _require_receive(self) -> Any:
+    @contextmanager
+    def _feedback(self) -> Iterator[Any]:
+        """Stop an outstanding target if its session can no longer supply feedback."""
         self._check_error()
-        if (
-            self._receive is None
-            or not self.is_connected
-            or self._stop.is_set()
-            or not self._receive.isConnected()
-        ):
-            raise RuntimeError(
-                "UR arm is disconnected; connect it before reading or commanding it."
-            )
-        return self._receive
+        receive = self._receive
+        try:
+            if (
+                receive is None
+                or not self.is_connected
+                or self._stop.is_set()
+                or not receive.isConnected()
+            ):
+                raise RuntimeError(
+                    "UR arm is disconnected; connect it before reading or commanding it."
+                )
+            yield receive
+        except BaseException as error:
+            with self._condition:
+                if receive is self._receive and self._target is not None:
+                    self._latch_servo_fault(error)
+            raise
 
     @staticmethod
     def _vector(value: Any, length: int, name: str) -> np.ndarray:
@@ -226,39 +236,39 @@ class URRTDEArm(BaseArm):
 
     def get_state(self) -> URRobotState:
         """Read measured state and convert UR rotation vectors to quaternions."""
-        receive = self._require_receive()
-        pose = self._vector(receive.getActualTCPPose(), 6, "TCP pose")
+        with self._feedback() as receive:
+            pose = self._vector(receive.getActualTCPPose(), 6, "TCP pose")
+            speed = self._vector(receive.getActualTCPSpeed(), 6, "TCP speed")
+            joints = self._vector(receive.getActualQ(), 6, "joint position")
+            velocity = self._vector(receive.getActualQd(), 6, "joint velocity")
         return URRobotState(
             tcp_pose=np.concatenate(
                 [pose[:3], R.from_rotvec(pose[3:]).as_quat()]
             ).astype(np.float32),
-            tcp_vel=self._vector(receive.getActualTCPSpeed(), 6, "TCP speed").astype(
-                np.float32
-            ),
-            arm_joint_position=self._vector(
-                receive.getActualQ(), 6, "joint position"
-            ).astype(np.float32),
-            arm_joint_velocity=self._vector(
-                receive.getActualQd(), 6, "joint velocity"
-            ).astype(np.float32),
+            tcp_vel=speed.astype(np.float32),
+            arm_joint_position=joints.astype(np.float32),
+            arm_joint_velocity=velocity.astype(np.float32),
         )
 
     def is_robot_up(self) -> bool:
         """Report a running control program with normal or reduced safety mode."""
-        self._check_error()
         if self._stop.is_set():
             return False
         with self._control_lock:
-            return bool(
-                self._control is not None
-                and self._receive is not None
-                and self._control.isConnected()
-                and self._receive.isConnected()
-                and self._control.isProgramRunning()
-                and self._receive.getRobotMode() == self.ROBOT_MODE_RUNNING
-                and self._receive.getSafetyMode()
-                in (self.SAFETY_MODE_NORMAL, self.SAFETY_MODE_REDUCED)
-            )
+            try:
+                return bool(
+                    not self._stop.is_set()
+                    and self._control is not None
+                    and self._receive is not None
+                    and self._control.isConnected()
+                    and self._receive.isConnected()
+                    and self._control.isProgramRunning()
+                    and self._receive.getRobotMode() == self.ROBOT_MODE_RUNNING
+                    and self._receive.getSafetyMode()
+                    in (self.SAFETY_MODE_NORMAL, self.SAFETY_MODE_REDUCED)
+                )
+            except Exception:
+                return False
 
     def send_action(self, action: Action) -> Observation:
         """Hold one absolute TCP target using a local position-servo loop."""
@@ -271,17 +281,39 @@ class URRTDEArm(BaseArm):
         pose[3:] /= norm
         accepted = pose.astype(np.float32)
         target = np.concatenate([accepted[:3], R.from_quat(accepted[3:]).as_rotvec()])
-        with self._condition:
-            self._require_receive()
-            self._target = target
+        with self._condition, self._feedback():
             if self._thread is None:
                 thread = threading.Thread(target=self._servo_loop, daemon=True)
                 thread.start()
                 self._thread = thread
+            self._target = target
             self._condition.notify_all()
         return {"tcp_pose": accepted}
 
+    def hold_if_servoing(self) -> None:
+        """Replace an accepted target with the measured TCP, without starting a servo."""
+        with self._condition:
+            if self._target is None or self._stop.is_set():
+                return
+            with self._feedback() as receive:
+                self._target = self._vector(
+                    receive.getActualTCPPose(), 6, "TCP pose"
+                ).copy()
+
+    def _latch_servo_fault(self, error: BaseException) -> None:
+        """Invalidate the target and wake the servo worker to stop the controller."""
+        with self._condition:
+            if self._error is None:
+                self._error = error
+            self._target = None
+            self._stop.set()
+            self._condition.notify_all()
+
     def _servo_loop(self) -> None:
+        with self._condition:
+            # start() may have been interrupted before the caller registered us.
+            if self._thread is not threading.current_thread():
+                return
         while not self._stop.is_set():
             with self._condition:
                 self._condition.wait_for(
@@ -290,7 +322,7 @@ class URRTDEArm(BaseArm):
             with self._control_lock:
                 with self._condition:
                     if self._stop.is_set():
-                        return
+                        break
                     target = self._target
                 if target is None:
                     continue
@@ -317,22 +349,27 @@ class URRTDEArm(BaseArm):
                         )
                     self._control.waitPeriod(start)
                 except Exception as error:
-                    with self._condition:
-                        self._error = error
-                        self._target = None
-                        self._stop.set()
-                    if self._servo_active:
-                        try:
-                            if not self._control.servoStop():
-                                raise RuntimeError(
-                                    "UR controller rejected the servo stop."
-                                )
-                            self._servo_active = False
-                        except Exception:
-                            self._logger.exception(
-                                "Could not stop the failed UR servo."
-                            )
-                    return
+                    self._latch_servo_fault(error)
+                    break
+
+        if self._error is not None:
+            with self._control_lock:
+                try:
+                    if self._control.isConnected():
+                        self._stop_running_servo()
+                    else:
+                        self._servo_active = False
+                except Exception:
+                    self._logger.exception("Could not stop the failed UR servo.")
+
+    def _stop_running_servo(self) -> None:
+        """Stop an active servo while its control program can receive the command."""
+        if not self._servo_active:
+            return
+        if self._control.isProgramRunning():
+            if not self._control.servoStop():
+                raise RuntimeError("UR controller rejected servoStop.")
+        self._servo_active = False
 
     def reconfigure_compliance_params(self, params: Mapping[str, float]) -> None:
         """Reject Cartesian impedance settings for the position-servo backend."""
@@ -358,16 +395,23 @@ class URRTDEArm(BaseArm):
         errors: list[tuple[str, Exception]] = []
         with self._control_lock:
             if self._control is not None:
-                operations = []
-                if self._servo_active:
-                    operations.append(("servoStop", self._control.servoStop))
-                operations.append(("stopScript", self._control.stopScript))
-                for name, operation in operations:
-                    try:
-                        if operation() is False:
-                            raise RuntimeError(f"UR controller rejected {name}.")
-                    except Exception as error:
-                        errors.append((name, error))
+                try:
+                    connected = self._control.isConnected()
+                except Exception as error:
+                    errors.append(("control connection check", error))
+                else:
+                    if connected:
+                        try:
+                            self._stop_running_servo()
+                        except Exception as error:
+                            errors.append(("servoStop", error))
+                        try:
+                            if self._control.stopScript() is False:
+                                raise RuntimeError("UR controller rejected stopScript.")
+                        except Exception as error:
+                            errors.append(("stopScript", error))
+                    else:
+                        self._servo_active = False
             for name in ("control", "receive"):
                 client = getattr(self, f"_{name}")
                 if client is None:
