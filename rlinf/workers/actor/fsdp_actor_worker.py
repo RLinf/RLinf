@@ -23,7 +23,7 @@ from torch.distributed.tensor import DTensor
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
-    apply_importance_sampling_correction,
+    build_policy_loss_kwargs,
     kl_penalty,
 )
 from rlinf.config import torch_dtype_from_precision
@@ -102,6 +102,13 @@ def compute_rollout_train_kl(
 
 
 class FSDPActor(FSDPModelManager, Worker):
+    """FSDP-backed actor worker for reasoning and agentic RL training.
+
+    Owns the sharded policy model, optimizer, and optional CPU reference copy.
+    Receives rollout batches over channels, computes logprobs, advantages, and
+    policy updates, and syncs updated weights to rollout workers.
+    """
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -140,9 +147,13 @@ class FSDPActor(FSDPModelManager, Worker):
 
         self._rollout_group_name = cfg.rollout.group_name
         self._component_placement = placement
-        self.is_pipeline = self._component_placement.is_disaggregated
+        self.is_disaggregated = self._component_placement.is_disaggregated
+        self.is_pipeline = self._use_streaming_pipeline()
         self.ref_policy_state_dict = None
-        if self.is_pipeline:
+        if (
+            self.is_disaggregated
+            and self._component_placement.has_dedicated_actor_inference
+        ):
             self._inference_group_name = cfg.inference.group_name
             self._inference_world_size = self._component_placement.get_world_size(
                 "inference"
@@ -152,8 +163,12 @@ class FSDPActor(FSDPModelManager, Worker):
             self._inference_group_name = None
             self._inference_world_size = 0
             self._inference_dst_map = None
-        self.loss_agg_func = get_loss_agg_func(cfg.algorithm.loss_agg_func)
-        self.enable_offload = not self.is_pipeline and cfg.actor.get(
+        self.loss_agg_func = get_loss_agg_func(
+            cfg.algorithm.loss_agg_func,
+            algorithm_cfg=cfg.algorithm,
+            default_norm_constant=self.response_len,
+        )
+        self.enable_offload = not self.is_disaggregated and cfg.actor.get(
             "enable_offload", False
         )
         self.micro_batch_size = cfg.actor.micro_batch_size
@@ -177,6 +192,10 @@ class FSDPActor(FSDPModelManager, Worker):
             "variable_seq_lengths", False
         )
 
+    def _use_streaming_pipeline(self) -> bool:
+        """Whether this actor streams rollout chunks through the base pipeline path."""
+        return self.is_disaggregated
+
     def init_worker(self) -> None:
         """
         Initialize the actor worker. build the model and use corresponding training backend
@@ -194,7 +213,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 is_fsdp=True,
             )
 
-        if self.enable_offload and not self.is_pipeline:
+        if self.enable_offload and not self.is_disaggregated:
             self.offload_param_and_grad()
             self.offload_optimizer()
         self._setup_rollout_weight_dst_ranks()
@@ -673,47 +692,33 @@ class FSDPActor(FSDPModelManager, Worker):
 
         loss_mask = self.get_response_loss_mask(m_batch)
 
-        clip_ratio = self.cfg.algorithm.ratio_clip_eps
-        clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
-        clip_ratio_high = self.cfg.algorithm.get("clip_ratio_high", None)
-        clip_ratio_low = clip_ratio_low if clip_ratio_low is not None else clip_ratio
-        clip_ratio_high = clip_ratio_high if clip_ratio_high is not None else clip_ratio
-        clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             if (
-                "rollout_logprobs" not in m_batch
-                or "recomputed_logprobs" not in m_batch
+                m_batch.get("rollout_logprobs") is None
+                or m_batch.get("recomputed_logprobs") is None
             ):
                 raise ValueError(
                     "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                 )
-            advantages, _, _ = apply_importance_sampling_correction(
-                advantages,
-                m_batch["recomputed_logprobs"],
-                m_batch["rollout_logprobs"],
-                self.cfg.algorithm.importance_sampling_clip,
-            )
 
         loss, mbs_metrics_data = policy_loss(
-            task_type=self.task_type,
-            loss_type=self.cfg.algorithm.loss_type,
-            loss_agg_func=self.loss_agg_func,
-            logprobs=logprobs,
-            old_logprobs=old_logprobs,
-            advantages=advantages,
-            clip_ratio_c=clip_ratio_c,
-            clip_ratio_low=clip_ratio_low,
-            clip_ratio_high=clip_ratio_high,
-            loss_mask=loss_mask,
-            clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
-            clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
+            **build_policy_loss_kwargs(
+                task_type=self.task_type,
+                algorithm_cfg=self.cfg.algorithm,
+                loss_agg_func=self.loss_agg_func,
+                logprobs=logprobs,
+                old_logprobs=old_logprobs,
+                advantages=advantages,
+                loss_mask=loss_mask,
+                clip_ratio_c=self.cfg.algorithm.get("clip_ratio_c", 3.0),
+                ref_logprobs=ref_logprobs,
+                rollout_logprobs=m_batch.get("rollout_logprobs"),
+            )
         )
 
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = self.loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
@@ -967,6 +972,7 @@ class FSDPActor(FSDPModelManager, Worker):
                     use_reinpp_baseline=self.cfg.algorithm.get(
                         "use_reinpp_baseline", False
                     ),
+                    algorithm_cfg=self.cfg.algorithm,
                 )
                 batch["advantages"] = advantages
         return batch

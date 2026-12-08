@@ -329,7 +329,7 @@ Cosmos3-Edge Diffusion-NFT（SGLang）
 
 .. code-block:: bash
 
-   tensorboard --logdir ./logs --port 6006
+   tensorboard --logdir ./logs
 
 Cosmos3-Edge Diffusion-NFT 训练重点关注以下指标：
 
@@ -420,7 +420,7 @@ Diffusion-NFT 训练与 SGLang rollout 常用配置项：
      - 要求 ``tp_size: 1`` 且推理权重常驻显存（``dit_cpu_offload: false``）；使用 ``tp_size > 1`` 时，从 ``defaults`` 中去掉这一项，改用全量同步。
    * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
      - 单实例并行度（RLinf 按四者乘积自动推导每个 server 的 GPU 数）。RL 训练要求 ``cfg_parallel_degree: 1``，且单个 server 实例不跨节点。
-   * - ``rollout.sglang.http_max_retries``
+   * - ``session_server.http_max_retries``
      - RL 训练阶段须保持为 ``0``，避免请求重试时重新采样动作。
 
 常见问题与注意事项
@@ -455,4 +455,4 @@ Cosmos3 SFT 与 Diffusion-NFT 训练常见报错与处理方式：
 - :doc:`Worker Placement 策略 </rst_source/concepts/placement>`：调整 actor、env 与 rollout worker 的 GPU 分配方式。
 - :doc:`多节点训练 </rst_source/guides/multi_node>`：将 Cosmos3 训练扩展到多机多卡。
 - :doc:`断点续训 </rst_source/guides/resume>`：配置保存频率与断点恢复流程。
-- :doc:`为 SGLang 适配具身模型 </rst_source/extending/sglang_embodied_model>`：了解如何接入更多 SGLang 具身 policy。
+- :doc:`具身 Rollout 模型（SGLang） </rst_source/extending/sglang_embodied_model>`：了解如何接入更多 SGLang 具身 policy。

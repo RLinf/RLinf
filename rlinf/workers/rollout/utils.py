@@ -355,7 +355,9 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
         )
 
     if task_type in EMBODIED_ROLLOUT_TASK_TYPES:
-        only_eval = cfg.runner.get("only_eval", False) or task_type == "embodied_eval"
+        only_eval = bool(
+            cfg.runner.get("only_eval", False) or task_type == "embodied_eval"
+        )
         rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
 
         if cfg.runner.get("rtc", {}).get("enabled", False):
@@ -371,15 +373,45 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
             return RTCMultiStepRolloutWorker
 
         if rollout_backend == "huggingface":
+            loss_type = cfg.get("algorithm", {}).get("loss_type", None)
+            if loss_type == "supermimic":
+                from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
+                    SuperMimicRolloutWorker,
+                )
+
+                return SuperMimicRolloutWorker
+            if (
+                not only_eval
+                and loss_type == "embodied_art"
+                and cfg.actor.model.model_type == "openpi"
+            ):
+                from rlinf.workers.rollout.hf.art_huggingface_worker import (
+                    ARTMultiStepRolloutWorker,
+                )
+
+                return ARTMultiStepRolloutWorker
             from rlinf.workers.rollout.hf.huggingface_worker import (
                 MultiStepRolloutWorker,
             )
 
             return MultiStepRolloutWorker
         if rollout_backend == "phyai":
-            from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
+            serving_mode = cfg.rollout.get("phyai", {}).get("serving_mode", "engine")
+            if serving_mode == "engine":
+                from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
 
-            return PhyAIRolloutWorker
+                return PhyAIRolloutWorker
+            if serving_mode == "gateway":
+                if not only_eval:
+                    raise ValueError("PhyAI Gateway rollout supports evaluation only")
+                from rlinf.workers.rollout.phyai.phyai_embodied_worker import (
+                    PhyAIGatewayRolloutWorker,
+                )
+
+                return PhyAIGatewayRolloutWorker
+            raise ValueError(
+                f"Unsupported phyai serving_mode {serving_mode!r}; expected 'engine' or 'gateway'."
+            )
         if rollout_backend == "sglang":
             serving_mode = cfg.rollout.sglang.get("serving_mode")
             if serving_mode not in (None, "embodied"):

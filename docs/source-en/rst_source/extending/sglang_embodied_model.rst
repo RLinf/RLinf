@@ -1,7 +1,7 @@
-Adapting an Embodied Model for SGLang
-=====================================
+Embodied Rollout Model (SGLang)
+===============================
 
-Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangWorker`` launches one GPU server subprocess per assigned GPU group, while ``EmbodiedSessionServerWorker`` runs your adapter on CPU to send batched observations over HTTP and return environment-ready action chunks without loading model weights inside the session server.
+Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangWorker`` launches one GPU server subprocess per assigned GPU group, while ``SessionServerWorker`` runs your adapter on CPU to send batched observations over HTTP and return environment-ready action chunks without loading model weights inside the session server.
 
 .. note::
 
@@ -24,16 +24,16 @@ Summary of files and extension points for SGLang embodied rollout:
      - Let config validation accept ``rollout.model.model_type``.
    * - Implement adapter
      - ``rlinf/models/embodiment/<model>/sglang_adapter.py``
-     - Subclass ``SGLangEmbodiedAdapter`` to build payloads and parse actions.
+     - Subclass ``SGLangEmbodiedAdapter`` to encode requests and decode actions.
    * - Register adapter
      - ``rlinf/models/embodiment/sglang_adapter.py`` or ``RLINF_EXT_MODULE``
      - Register a lazy builder with ``register_sglang_adapter``.
    * - Add configs
      - ``examples/embodiment/config/model/`` and ``evaluations/<benchmark>/``
-     - Define model dimensions, server args, and rollout settings.
+     - Define model dimensions, server args, router, and session-server settings.
    * - Verify locally
      - Standalone CPU script
-     - Check registration, request encoding, and response parsing on CPU.
+     - Check registration, request encoding, and response decoding on CPU.
 
 Architecture
 ------------
@@ -50,8 +50,8 @@ The SGLang embodied rollout stack splits orchestration from model-specific trans
      - Groups rollout GPUs into one worker process per server instance, deriving GPUs per server from ``dp_size * tp_size * sp_degree * cfg_parallel_degree``.
    * - ``SGLangWorker``
      - Hosts one embodied server subprocess per GPU group and handles weight synchronization and offload/reload control.
-   * - ``EmbodiedSessionServerWorker``
-     - Runs on CPU, loads the adapter plugin, exchanges observations and actions with ``EnvWorker``, forwards HTTP requests to ``SGLangRouterWorker`` or the server pool, and writes training trajectory parts to ``actor_channel``.
+   * - ``SessionServerWorker``
+     - Runs on CPU, loads the adapter plugin through ``EmbodiedEntry``, exchanges observations and actions with ``EnvWorker`` via ``SessionProxy``, forwards HTTP requests to ``SGLangRouterWorker`` or the server pool, and writes training trajectory parts to ``actor_channel``.
    * - ``SGLangEmbodiedAdapter`` subclass
      - Implements model-specific observation encoding, payload assembly, response decoding, and optional RL weight-sync hooks.
 
@@ -60,10 +60,10 @@ Parameters under ``rollout.sglang.server`` pass directly to the SGLang server, a
 .. code-block:: text
 
    rollout.model.model_type: "<your_model>"
-     -> EmbodiedSessionServerWorker -> YourSGLangAdapter(cfg, rank)
-        1. build_request(env_obs, mode)       -> (payload, state)
-        2. POST action_path (or rollout_path) -> Router / SGLangWorker pool
-        3. parse_response(resp, state)        -> (actions [N, H, D], info)
+     -> SessionServerWorker (EmbodiedEntry) -> YourSGLangAdapter(cfg, rank)
+        1. encode_request(env_obs, mode, context) -> (payload, state)
+        2. POST endpoint_spec(mode).path          -> Router / SGLangWorker pool
+        3. decode_response(resp, state, mode)     -> (actions [N, H, D], info)
 
 Prerequisites
 -------------
@@ -101,16 +101,24 @@ Create ``rlinf/models/embodiment/<your_model>/sglang_adapter.py`` beside your mo
 
 .. code-block:: python
 
-   from typing import Any
+   from typing import Any, Literal, Optional
 
    import torch
    from omegaconf import DictConfig
 
-   from rlinf.models.embodiment.sglang_adapter import SGLangEmbodiedAdapter
+   from rlinf.models.embodiment.sglang_adapter import (
+       EndpointSpec,
+       RequestContext,
+       SGLangEmbodiedAdapter,
+   )
 
 
    class YourSGLangAdapter(SGLangEmbodiedAdapter):
-       action_path = "/v1/actions/generations"
+       eval_endpoint = EndpointSpec(
+           path="/v1/actions/generations",
+           request_msgpack=True,
+           response_msgpack=False,
+       )
        supports_router = True
        supports_training = False
 
@@ -120,11 +128,14 @@ Create ``rlinf/models/embodiment/<your_model>/sglang_adapter.py`` beside your mo
            self.rank = rank
            # Build lightweight transforms only; never load model weights here.
 
-       def build_request(
-           self, env_obs: dict[str, Any], mode: str = "eval"
+       def encode_request(
+           self,
+           env_obs: dict[str, Any],
+           mode: Literal["train", "eval"] = "eval",
+           context: Optional[RequestContext] = None,
        ) -> tuple[dict[str, Any], Any]:
-           # Encode images into the wire format expected by action_path
-           # (action_request_msgpack defaults to True, so PNG/JPEG bytes or numpy arrays work directly).
+           # Encode images into the wire format expected by eval_endpoint.path
+           # (request_msgpack defaults to True, so PNG/JPEG bytes or numpy arrays work directly).
            payload = {
                "model": self.model_cfg.model_path,
                "input": {
@@ -135,14 +146,17 @@ Create ``rlinf/models/embodiment/<your_model>/sglang_adapter.py`` beside your mo
            state = {"batch_size": len(env_obs["task_descriptions"])}
            return payload, state
 
-       def parse_response(
-           self, response: Any, state: Any
+       def decode_response(
+           self,
+           response: Any,
+           state: Any,
+           mode: Literal["train", "eval"] = "eval",
        ) -> tuple[torch.Tensor, dict[str, Any]]:
            raw_actions = response["data"][0]["action"]["values"]
            actions = torch.as_tensor(raw_actions, dtype=torch.float32)
            return actions, {}
 
-``EmbodiedSessionServerWorker`` handles HTTP transport over its router or backend clients. Your ``SGLangEmbodiedAdapter`` subclass stays a pure data transform implementing the hooks below:
+``SessionServerWorker`` handles HTTP transport over its router or backend clients. Your ``SGLangEmbodiedAdapter`` subclass stays a pure data transform implementing the hooks below:
 
 .. list-table::
    :header-rows: 1
@@ -152,22 +166,20 @@ Create ``rlinf/models/embodiment/<your_model>/sglang_adapter.py`` beside your mo
      - Contract
    * - ``__init__(cfg, rank)``
      - Initialize lightweight data transforms and stats only. Keep weights inside the ``sglang serve`` subprocess.
-   * - ``action_path`` / ``rollout_path``
-     - HTTP paths for evaluation (default ``/v1/actions/generations``) and RL rollout (default ``/rollout/generate``).
-   * - ``action_request_msgpack`` / ``action_response_msgpack`` / ``rollout_request_msgpack`` / ``rollout_response_msgpack``
-     - Control msgpack vs. JSON serialization per route (defaults: action request ``True``, action response ``False``, rollout request ``False``, rollout response ``True``) so image and tensor arrays avoid JSON list expansion.
+   * - ``eval_endpoint`` / ``train_endpoint`` (``EndpointSpec``)
+     - Route path and msgpack framing per mode (defaults: eval ``/v1/actions/generations`` with ``request_msgpack=True, response_msgpack=False``; train ``/rollout/generate`` with ``request_msgpack=False, response_msgpack=True``).
    * - ``supports_router``
      - Set ``False`` when the adapter relies on per-server session caches (such as ``DreamZeroSGLangAdapter``).
    * - ``request_groups(env_obs)``
      - Optional method returning index groups when a server batches only envs that share a prompt or batch-size limit.
-   * - ``build_request(env_obs, mode)``
-     - Convert ``env_obs`` into ``(payload, state)``. ``state`` passes unchanged to ``parse_response``.
-   * - ``parse_response(response, state)``
+   * - ``prepare_request_context(env_obs, context)``
+     - Optional hook run on the event loop to attach deterministic per-group state to ``RequestContext`` before off-thread encoding.
+   * - ``encode_request(env_obs, mode, context)``
+     - Convert ``env_obs`` into ``(payload, state)``. ``state`` passes unchanged to ``decode_response``.
+   * - ``decode_response(response, state, mode)``
      - Return ``(actions, info)`` where ``actions`` has shape ``[N, num_action_chunks, action_dim]``.
-   * - ``prepare_request_context`` / ``build_request_with_context``
-     - Optional split for async batching: draw deterministic per-group state on the event loop, then encode payloads off-thread.
-   * - ``supports_training`` / ``parse_rollout_response``
-     - Set ``True``, handle ``mode="train"`` in ``build_request``, and implement ``validate_training`` alongside response parsing (see ``Cosmos3SGLangAdapter``).
+   * - ``supports_training`` / ``validate_training``
+     - Set ``supports_training = True``, handle ``mode="train"`` in ``encode_request`` / ``decode_response``, and override ``validate_training`` when needed (see ``Cosmos3SGLangAdapter``).
    * - ``map_weight_name`` / ``create_weight_target``
      - Map actor keys and return an ``SGLangWeightTarget`` for server-side RL weight sync or ``runner.ckpt_path`` loading.
 
@@ -238,14 +250,17 @@ Keep fixed model parameters under ``examples/embodiment/config/model/<your_model
    rollout:
      rollout_backend: sglang
      pipeline_stage_num: 1
+     router:
+       enable: false
+       group_name: SGLangRouterGroup
+       policy: round_robin
+       request_timeout_secs: 600
+       disable_retries: true
+       disable_health_check: true
      sglang:
        serving_mode: embodied
        backend_type: server
        launch_server: true
-       launch_router: false
-       http_timeout_s: 600
-       http_max_retries: 5
-       http_retry_backoff_s: 1.0
        seed: 1140
        server:
          model_path: ${rollout.model.model_path}
@@ -264,6 +279,13 @@ Keep fixed model parameters under ``examples/embodiment/config/model/<your_model
        num_action_chunks: 16
        action_dim: 7
 
+   session_server:
+     enable: true
+     transport: channel
+     generate_timeout_s: 600
+     http_max_retries: 5        # must be 0 during RL training
+     http_retry_backoff_s: 1.0
+
 Configuration rules:
 
 .. list-table::
@@ -280,9 +302,9 @@ Configuration rules:
      - Do not set them in YAML. ``SGLangServerBackend`` allocates free ports under the worker's port lock to avoid collisions across ranks.
    * - ``env.eval.max_steps_per_rollout_epoch``
      - Must be divisible by ``rollout.model.num_action_chunks``.
-   * - ``rollout.sglang.launch_router``
-     - Keep ``false`` unless the adapter supports routing and the router forwards ``action_path`` (and ``rollout_path`` for RL).
-   * - ``rollout.sglang.http_max_retries``
+   * - ``rollout.router.enable``
+     - Keep ``false`` unless the adapter supports routing (``supports_router = True``) and the router forwards the configured endpoint paths.
+   * - ``session_server.http_max_retries``
      - Must be ``0`` during RL training so rollouts never silently resample on retry.
    * - Server and RL constraints
      - Each server instance stays on one node (``nnodes = 1``). RL training requires ``cfg_parallel_degree: 1``, ``rollout.enable_cuda_graph: false``, and ``runner.enable_decoupled_mode: false``.
@@ -311,7 +333,7 @@ RLinf ships two complete embodied SGLang adapters you can inspect as templates:
 Verify Locally on CPU
 ---------------------
 
-Before launching a GPU server, verify registration, request encoding, and response parsing on CPU with a stub HTTP client:
+Before launching a GPU server, verify registration, request encoding, and response decoding on CPU with a stub response:
 
 .. code-block:: python
 
@@ -330,11 +352,13 @@ Before launching a GPU server, verify registration, request encoding, and respon
        def __init__(self, cfg, rank):
            self.model_cfg = cfg.rollout.model
 
-       def build_request(self, env_obs, mode="eval"):
+       def encode_request(self, env_obs, mode="eval", context=None):
            return {"input": {"prompt": list(env_obs["task_descriptions"])}}, None
 
-       def parse_response(self, response, state):
-           actions = torch.as_tensor(response["data"][0]["action"]["values"], dtype=torch.float32)
+       def decode_response(self, response, state, mode="eval"):
+           actions = torch.as_tensor(
+               response["data"][0]["action"]["values"], dtype=torch.float32
+           )
            return actions, {}
 
 
@@ -343,10 +367,12 @@ Before launching a GPU server, verify registration, request encoding, and respon
        OmegaConf.create({"rollout": {"model": {"model_type": "demo_embodied"}}}), rank=0
    )
    obs = {"task_descriptions": ["pick up cup", "place cup"]}
-   payload, state = adapter.build_request(obs, mode="eval")
+   payload, state = adapter.encode_request(obs, mode="eval")
    batch = len(payload["input"]["prompt"])
-   stub_response = {"data": [{"action": {"values": np.zeros((batch, 16, 7), dtype=np.float32)}}]}
-   actions, info = adapter.parse_response(stub_response, state)
+   stub_response = {
+       "data": [{"action": {"values": np.zeros((batch, 16, 7), dtype=np.float32)}}]
+   }
+   actions, info = adapter.decode_response(stub_response, state, mode="eval")
    assert actions.shape == (2, 16, 7)
 
 Then run a small GPU evaluation check by reducing ``env.eval.total_num_envs``:

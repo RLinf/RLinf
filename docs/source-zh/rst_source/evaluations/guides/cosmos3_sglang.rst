@@ -10,6 +10,8 @@ Cosmos3 SGLang 评测
 - **环境**：按 :doc:`Cosmos3 监督微调与 NFT 训练 </rst_source/examples/embodied/sft_cosmos3>` 中的 :ref:`SGLang 训练与评测环境 <cosmos3-sglang-install>` 创建 ``.venv-sglang``，安装 LIBERO、Cosmos3 SGLang Diffusion 运行时及 ``cosmos-framework``\ （内含 ``libero_native_frame_wise_relative_rot6d.json``）。
 - **权重**：按 :ref:`导出为 Diffusers 格式 <cosmos3-checkpoint-conversion>` 将 RLinf SFT 或 Diffusion-NFT checkpoint 导出为 ``model_diffusers``。导出后 tokenizer 与 processor 文件已包含在内，评测可直接离线运行。
 
+中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+
 .. note::
 
    **精简纯评测模式**：如果只做 SGLang 评测、不需要 Cosmos3 训练依赖，可省略 ``--model cosmos3``，执行 ``bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang``\ （国内镜像可添加 ``--use-mirror``）。这种模式不会安装 ``cosmos-framework``，需要将 ``action_stats_path`` 指向已有 SFT 环境中的 ``.venv/cosmos-framework/...``，或手动克隆仓库获取归一化统计文件：
@@ -64,7 +66,12 @@ Cosmos3-Nano（LIBERO-Spatial）
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang
+   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang \
+     rollout.model.model_path=./model_diffusers \
+     rollout.model.action_stats_path=./libero_native_frame_wise_relative_rot6d.json \
+     env.eval.total_num_envs=128
+
+默认配置为 ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml``\ （每张 GPU 启动一个 SGLang server），按 GPU 数量与显存调整 ``env.eval.total_num_envs``\ （例如 8 卡设 ``128``）。转换 checkpoint 时已将 tokenizer 复制到 ``model_diffusers/text_tokenizer/``，评测阶段离线运行，无需访问 Hugging Face。
 
 .. note::
 
@@ -109,7 +116,7 @@ Cosmos3-Nano（LIBERO-Spatial）
      - 推理注意力后端（示例默认为 ``FA``；机器未装 FlashAttention 时改为 ``TORCH_SDPA``）。
    * - ``rollout.sglang.server.batching_max_size``
      - 单次批量推理中，最多将多少个相同任务指令的并行环境合并为一个请求（示例默认为 8）。
-   * - ``rollout.sglang.http_timeout_s``
+   * - ``session_server.generate_timeout_s``
      - 单次 HTTP 请求超时秒数，建议设为 ``600``。
    * - ``env.eval.total_num_envs``
      - 全部 worker 上的并行 LIBERO 环境总数。
@@ -130,13 +137,13 @@ Cosmos3 SGLang 评测常见报错与处理方式：
    * - 动作异常或成功率接近 0
      - 核对 ``action_normalization``、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否与训练一致。
    * - 首批请求 HTTP 超时
-     - 调大 ``rollout.sglang.http_timeout_s`` 与 ``rollout.sglang.http_max_retries``。
+     - 调大 ``session_server.generate_timeout_s`` 与 ``session_server.http_max_retries``。
    * - 本地请求被代理拦截
      - 启动前导出 ``NO_PROXY=127.0.0.1,localhost``。
    * - LIBERO 渲染报错
      - ``run_eval.sh`` 默认使用 EGL；无 EGL 的机器请导出 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
    * - 异常退出后 GPU 未释放
-     - 运行 ``ray stop --force``，确认 ``nvidia-smi`` 中无残留 rollout worker 或 server 进程。
+     - 用 ``nvidia-smi`` 检查是否仍有残留 rollout worker 或 SGLang server 进程；独占机器上可执行 ``ray stop`` 清理 Ray 会话（共享机器上先用 ``ray status`` 确认无他人任务，因为 ``ray stop`` 会影响整机）。
 
 相关文档
 ~~~~~~~~

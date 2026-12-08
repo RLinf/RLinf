@@ -1,12 +1,38 @@
 DreamZero SGLang Evaluation
 ===========================
 
+Overview
+--------
+
 Evaluate DreamZero on LIBERO through the RLinf SGLang embodied backend using an SGLang-native DreamZero Diffusers checkpoint.
 
 Compared with the native evaluation path in :doc:`../../examples/embodied/sft_dreamzero`, this backend runs the DreamZero network in separate SGLang Diffusion server processes. RLinf launches one server per rollout GPU group (derived automatically from ``dp_size * tp_size * sp_degree * cfg_parallel_degree``), runs DreamZero observation transforms on CPU, sends requests over ``/v1/actions/generations``, and denormalizes the returned action chunks before stepping LIBERO.
 
-Install the Test Environment
-----------------------------
+.. grid:: 2 4 4 4
+   :gutter: 2
+
+   .. grid-item-card:: Benchmark
+      :text-align: center
+
+      LIBERO-Spatial (``libero``)
+
+   .. grid-item-card:: Models
+      :text-align: center
+
+      DreamZero WAN2.2-5B (SGLang backend)
+
+   .. grid-item-card:: Config Dir
+      :text-align: center
+
+      ``evaluations/libero/``
+
+   .. grid-item-card:: Related Training
+      :text-align: center
+
+      :doc:`DreamZero SFT <../../examples/embodied/sft_dreamzero>`
+
+Setup and Run
+-------------
 
 DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× 80 GB NVIDIA GPUs (at least one 80 GB GPU; scale GPUs per server with TP, SP, or CFG parallelism).
 
@@ -72,9 +98,6 @@ DreamZero serving support is tracked in `sgl-project/sglang#30679 <https://githu
          git -C ../sglang-dreamzero checkout pr-30679
          uv pip install -e "../sglang-dreamzero/python[diffusion]"
 
-Prepare the Checkpoint
-----------------------
-
 Download the LIBERO SFT Diffusers checkpoint from `RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_ and point ``rollout.model.model_path`` at the downloaded directory:
 
 .. tab-set::
@@ -103,9 +126,6 @@ The checkpoint should contain ``experiment_cfg/metadata.json``. If metadata is m
      --dataset-root ./data/libero \
      --output-metadata ./assets/metadata.json
 
-Run LIBERO-Spatial
-------------------
-
 Set ``rollout.model.model_path`` in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` (or pass it on the command line) and launch evaluation:
 
 .. code-block:: bash
@@ -115,12 +135,12 @@ Set ``rollout.model.model_path`` in ``evaluations/libero/libero_spatial_dreamzer
 
 For a custom metadata file, append ``rollout.model.metadata_json_path=./assets/metadata.json``.
 
-Important Config Fields
------------------------
+Configuration Parameters
+------------------------
 
 .. list-table::
    :header-rows: 1
-   :widths: 36 64
+   :widths: 38 62
 
    * - Field
      - Purpose
@@ -158,16 +178,20 @@ For example, use two GPUs per server for SP with TP and CFG parallelism set to `
      rollout.sglang.server.sp_degree=2 \
      rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
-Validation
-----------
+Results and Troubleshooting
+---------------------------
 
-Evaluation logs are written under ``logs/<timestamp>-<config>/``. Check ``eval_embodiment.log`` for server startup, readiness, per-episode outcomes, and the final ``eval/success_once`` metric.
+Logs go to ``logs/<timestamp>-<config>/eval_embodiment.log``, reporting server startup, endpoint readiness, per-episode outcomes, and ``eval/success_once`` (see :doc:`../reference/results`). The config uses ``auto_reset: True`` and ordered reset states to cover the full suite with fewer parallel environments; see :ref:`LIBERO evaluation configuration <libero-eval-config>` for trajectory counting.
 
-The LIBERO-Spatial SGLang config uses ``auto_reset: True`` and ordered reset states to cover the full suite with fewer parallel environments. See :ref:`libero-eval-config` for LIBERO trajectory accounting rules.
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
 
-Troubleshooting
----------------
-
-- If SGLang cannot find model components, confirm that ``rollout.model.model_path`` points to the downloaded Diffusers checkpoint directory.
-- If metadata loading fails, set ``rollout.model.metadata_json_path`` to an existing ``metadata.json`` generated for ``libero_sim``.
-- If local HTTP requests unexpectedly use a proxy, export ``NO_PROXY=127.0.0.1,localhost`` before launching evaluation.
+   * - Symptom
+     - Fix
+   * - SGLang cannot find model components
+     - Confirm ``rollout.model.model_path`` points to the downloaded Diffusers checkpoint directory.
+   * - Metadata loading fails
+     - Set ``rollout.model.metadata_json_path`` to a ``metadata.json`` generated for ``libero_sim``.
+   * - Local HTTP requests hit a proxy
+     - Export ``NO_PROXY=127.0.0.1,localhost`` before launching evaluation.

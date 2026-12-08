@@ -329,7 +329,7 @@ Launch TensorBoard to monitor training curves:
 
 .. code-block:: bash
 
-   tensorboard --logdir ./logs --port 6006
+   tensorboard --logdir ./logs
 
 Key metrics during Cosmos3-Edge Diffusion-NFT runs:
 
@@ -420,7 +420,7 @@ Common fields for Diffusion-NFT training and SGLang rollout:
      - Requires ``tp_size: 1`` and resident weights (``dit_cpu_offload: false``); remove from ``defaults`` to switch to full sync when ``tp_size > 1``.
    * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
      - Per-server parallelism (RLinf derives GPUs per server from their product). RL training requires ``cfg_parallel_degree: 1`` and single-node server instances.
-   * - ``rollout.sglang.http_max_retries``
+   * - ``session_server.http_max_retries``
      - Must remain ``0`` during RL training so rollouts do not resample on retry.
 
 Troubleshooting and Notes
@@ -455,4 +455,4 @@ Related Docs
 - :doc:`Worker Placement Strategy </rst_source/concepts/placement>` — configure GPU placement across actor, env, and rollout workers.
 - :doc:`Multi-Node Training </rst_source/guides/multi_node>` — scale Cosmos3 training across multiple nodes.
 - :doc:`Resume Training </rst_source/guides/resume>` — configure checkpoint intervals and resume from saved steps.
-- :doc:`Adapting an Embodied Model for SGLang </rst_source/extending/sglang_embodied_model>` — integrate additional embodied policies with SGLang rollout.
+- :doc:`Embodied Rollout Model (SGLang) </rst_source/extending/sglang_embodied_model>` — integrate additional embodied policies with SGLang rollout.

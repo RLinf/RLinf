@@ -21,6 +21,7 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.config import validate_cfg
 from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
 from rlinf.scheduler import Cluster
+from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.rollout.utils import (
@@ -46,6 +47,8 @@ def main(cfg) -> None:
 
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
+    rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
+    phyai_serving_mode = cfg.rollout.get("phyai", {}).get("serving_mode", "engine")
     rollout_worker_cls = get_rollout_backend_worker(cfg)
     rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
         cluster, name=cfg.rollout.group_name, placement_strategy=rollout_placement
@@ -66,16 +69,80 @@ def main(cfg) -> None:
         cluster, name=cfg.env.group_name, placement_strategy=env_placement
     )
 
-    runner = EmbodiedEvalRunner(
-        cfg=cfg,
-        rollout=rollout_group,
-        env=env_group,
-        session_server=session_server,
-        session_router=session_router,
-    )
+    service_group = None
+    try:
+        if rollout_backend == "phyai" and phyai_serving_mode == "gateway":
+            gateway_url = cfg.rollout.phyai.get("gateway_url")
+            if isinstance(gateway_url, str) and gateway_url.strip():
+                gateway_urls = [gateway_url.strip().rstrip("/")]
+                get_logger().info(
+                    f"[eval] using external PhyAI Gateway: {gateway_urls[0]}"
+                )
+            else:
+                from rlinf.workers.rollout.phyai.launcher import (
+                    launch_phyai_gateway_and_server,
+                )
 
-    runner.init_workers()
-    runner.run()
+                if "phyai_server" in component_placement.components:
+                    server_placement = component_placement.get_strategy("phyai_server")
+                else:
+                    # Synchronous evaluation needs a single Gateway/model-server
+                    # pair; rollout workers round-robin their HTTP requests onto
+                    # it. Launch one single-GPU service worker on the first
+                    # accelerator the rollout placement already uses, so the
+                    # service follows the configured placement instead of
+                    # hard-coding GPU 0.
+                    from collections.abc import Mapping
+
+                    from rlinf.scheduler.placement import PackedPlacementStrategy
+
+                    rollout_ranks = sorted(
+                        int(rank)
+                        for rank in component_placement.get_hardware_ranks("rollout")
+                    )
+                    server_rank = rollout_ranks[0] if rollout_ranks else 0
+                    rollout_node_group = None
+                    for names, spec in cfg.cluster.component_placement.items():
+                        if "rollout" in [c.strip() for c in str(names).split(",")]:
+                            if isinstance(spec, Mapping) and "node_group" in spec:
+                                ng = spec["node_group"]
+                                rollout_node_group = (
+                                    [s.strip() for s in ng.split(",")]
+                                    if isinstance(ng, str) and "," in ng
+                                    else ng
+                                )
+                            break
+                    server_placement = PackedPlacementStrategy(
+                        start_hardware_rank=server_rank,
+                        end_hardware_rank=server_rank,
+                        node_group=rollout_node_group,
+                    )
+                gateway_urls, service_group = launch_phyai_gateway_and_server(
+                    cfg,
+                    cluster,
+                    placement_strategy=server_placement,
+                    phyai_cfg=cfg.rollout.phyai,
+                )
+                get_logger().info(f"[eval] launched PhyAI Gateways: {gateway_urls}")
+
+            rollout_group.set_phyai_server_urls(gateway_urls).wait()
+        runner = EmbodiedEvalRunner(
+            cfg=cfg,
+            rollout=rollout_group,
+            env=env_group,
+            session_server=session_server,
+            session_router=session_router,
+        )
+        runner.init_workers()
+        runner.run()
+    finally:
+        if service_group is not None:
+            try:
+                service_group.stop().wait()
+            except Exception as error:
+                get_logger().warning(
+                    f"[eval] failed to stop PhyAI service group cleanly: {error}"
+                )
 
 
 if __name__ == "__main__":

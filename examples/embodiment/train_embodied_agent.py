@@ -104,6 +104,16 @@ def main(cfg) -> None:
         from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
 
         actor_worker_cls = EmbodiedNFTFSDPPolicy
+    elif cfg.algorithm.loss_type == "supermimic":
+        if use_training_pipeline:
+            raise ValueError(
+                "runner.use_training_pipeline=True is not supported for supermimic."
+            )
+        from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
+            EmbodiedSuperMimicFSDPPolicy,
+        )
+
+        actor_worker_cls = EmbodiedSuperMimicFSDPPolicy
     elif cfg.algorithm.loss_type == "embodied_refl":
         if use_training_pipeline:
             raise ValueError(
@@ -143,6 +153,10 @@ def main(cfg) -> None:
         from rlinf.runners.refl_runner import ReFLRunner
 
         runner_cls = ReFLRunner
+    elif cfg.algorithm.loss_type == "supermimic":
+        from rlinf.runners.supermimic_runner import SuperMimicRunner
+
+        runner_cls = SuperMimicRunner
 
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
@@ -158,7 +172,12 @@ def main(cfg) -> None:
 
     # Create env worker group
     env_placement = component_placement.get_strategy("env")
-    env_group = EnvWorker.create_group(cfg).launch(
+    env_worker_cls = EnvWorker
+    if cfg.algorithm.loss_type == "supermimic":
+        from rlinf.workers.env.supermimic_env_worker import SuperMimicEnvWorker
+
+        env_worker_cls = SuperMimicEnvWorker
+    env_group = env_worker_cls.create_group(cfg).launch(
         cluster, name=cfg.env.group_name, placement_strategy=env_placement
     )
 
@@ -204,15 +223,17 @@ def main(cfg) -> None:
             placement_strategy=reward_placement,
         )
 
-    runner = runner_cls(
-        cfg=cfg,
-        actor=actor_group,
-        rollout=rollout_group,
-        env=env_group,
-        reward=reward_group,
-        session_server=session_server,
-        session_router=session_router,
-    )
+    runner_kwargs = {
+        "cfg": cfg,
+        "actor": actor_group,
+        "rollout": rollout_group,
+        "env": env_group,
+        "reward": reward_group,
+    }
+    if session_server is not None or session_router is not None:
+        runner_kwargs["session_server"] = session_server
+        runner_kwargs["session_router"] = session_router
+    runner = runner_cls(**runner_kwargs)
 
     runner.init_workers()
     runner.run()
