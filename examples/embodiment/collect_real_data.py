@@ -63,11 +63,18 @@ from rlinf.utils.logging import get_logger
 class DataCollector(Worker):
     """Step a real robot and write the enabled demonstration stores."""
 
+    collection_target = "successful"
+
     def __init__(self, cfg):
         super().__init__()
 
         self.cfg = cfg
         self.num_data_episodes = cfg.runner.num_data_episodes
+        self.collection_target = cfg.runner.get("collection_target", "successful")
+        if self.collection_target not in {"successful", "completed"}:
+            raise ValueError(
+                "runner.collection_target must be 'successful' or 'completed'."
+            )
         self.total_cnt = 0
         self._stop_requested = threading.Event()
         self._run_future = None
@@ -78,24 +85,27 @@ class DataCollector(Worker):
         self.manual_episode_control_only = bool(
             override_cfg.get("manual_episode_control_only", False)
         )
-        self.env = self._build_env(cfg)
-        # Read from the wrapped action space so GripperCloseEnv / dual-arm all just work.
-        self.action_dim = int(self.env.action_space.shape[-1])
-        self.replay_buffer = self._build_replay_buffer(cfg)
-
-        dc_cfg = cfg.env.eval.get("data_collection")
-        fps = dc_cfg.get("fps") if dc_cfg else None
-        self._target_step_period = 1.0 / float(fps) if fps else None
-
-    def _build_env(self, cfg):
-        """Create the real env and attach episode export when configured."""
-        env = RealWorldEnv(
+        self.env = RealWorldEnv(
             cfg.env.eval,
             num_envs=1,
             seed_offset=0,
             total_num_processes=1,
             worker_info=self.worker_info,
         )
+        # The real environment can already be holding the arms at this point.
+        try:
+            self._configure_episode_export(cfg)
+            self.action_dim = int(self.env.action_space.shape[-1])
+            self.replay_buffer = self._build_replay_buffer(cfg)
+            dc_cfg = cfg.env.eval.get("data_collection")
+            fps = dc_cfg.get("fps") if dc_cfg else None
+            self._target_step_period = 1.0 / float(fps) if fps else None
+        except BaseException:
+            self._close_resources()
+            raise
+
+    def _configure_episode_export(self, cfg):
+        """Wrap the owned environment when episode export is configured."""
         dc_cfg = cfg.env.eval.get("data_collection")
         episode_format = self._episode_export_format()
         if (
@@ -104,12 +114,12 @@ class DataCollector(Worker):
             or episode_format is None
         ):
             self._preexisting_success = 0
-            return env
+            return
 
         from rlinf.envs.wrappers import CollectEpisode
 
-        env = CollectEpisode(
-            env,
+        self.env = CollectEpisode(
+            self.env,
             save_dir=self._save_root(cfg),
             export_format=episode_format,
             robot_type=dc_cfg.get("robot_type", "panda"),
@@ -118,23 +128,25 @@ class DataCollector(Worker):
             finalize_interval=dc_cfg.get("finalize_interval", 100),
             resume=bool(dc_cfg.get("resume", False)),
             streaming=bool(dc_cfg.get("streaming", False)),
+            pickle_action_key=dc_cfg.get("pickle_action_key"),
         )
-        preexisting_episodes = int(getattr(env, "preexisting_episode_count", 0))
+        preexisting_episodes = int(getattr(self.env, "preexisting_episode_count", 0))
         # A resumed LeRobot shard may include failed episodes. Count old
         # episodes toward the success target only when the earlier run
         # saved successes exclusively; streaming saves every outcome.
         only_success = bool(dc_cfg.get("only_success", False))
         streaming = bool(dc_cfg.get("streaming", False))
         self._preexisting_success = (
-            preexisting_episodes if only_success and not streaming else 0
+            preexisting_episodes
+            if self.collection_target == "completed" or (only_success and not streaming)
+            else 0
         )
         if preexisting_episodes:
             self.log_info(
                 f"[resume] {preexisting_episodes} pre-existing episodes; "
                 f"{self._preexisting_success} count toward the "
-                f"{self.num_data_episodes}-success target"
+                f"{self.num_data_episodes}-{self.collection_target} target"
             )
-        return env
 
     def _data_collection_cfg(self, cfg):
         eval_cfg = getattr(cfg.env, "eval", None)
@@ -302,7 +314,11 @@ class DataCollector(Worker):
         r_val = self._reward_value(reward)
         manual_done = self._manual_done(info)
         self.total_cnt += 1
-        if self.manual_episode_control_only:
+        if self.collection_target == "completed":
+            save_episode = not bool(
+                np.asarray(info.get("fault_truncated", False)).any()
+            )
+        elif self.manual_episode_control_only:
             save_episode = bool(manual_done)
         else:
             save_episode = bool(r_val >= 0.5 or manual_done)
@@ -377,12 +393,17 @@ class DataCollector(Worker):
         )
         replay_rollout, replay_obs = self._start_replay_rollout(obs)
 
+        hold_actions = get_env_attr(self.env, "get_hold_actions")
         while (
             success_cnt < self.num_data_episodes and not self._stop_requested.is_set()
         ):
             iter_start = time.perf_counter()
-            # Teleop wrapper overrides this via info["intervene_action"].
-            action = np.zeros((1, self.action_dim))
+            # Absolute environments supply a measured hold; delta environments idle at zero.
+            action = (
+                hold_actions()
+                if hold_actions is not None
+                else np.zeros((1, self.action_dim))
+            )
             next_obs, reward, terminated, truncated, info = self.env.step(action)
             kb_event, kb_phase, record_reset, pre_record = self._recording_signals(info)
             if kb_event:
@@ -416,7 +437,7 @@ class DataCollector(Worker):
                 if save_episode:
                     success_cnt += 1
                     self.log_info(
-                        f"Success (reward={r_val}, manual_done={manual_done}). "
+                        f"Episode accepted (reward={r_val}, manual_done={manual_done}). "
                         f"Total: {success_cnt}/{self.num_data_episodes}"
                     )
                     self._commit_replay_episode(replay_rollout)
@@ -424,7 +445,7 @@ class DataCollector(Worker):
                 else:
                     self.log_info(
                         f"Episode ended (reward={r_val:.2f}). "
-                        f"Discarded. Total success: {success_cnt}/{self.num_data_episodes}"
+                        f"Discarded. Total accepted: {success_cnt}/{self.num_data_episodes}"
                     )
 
                 if self._stop_requested.is_set():
@@ -478,6 +499,9 @@ class DataCollector(Worker):
     version_base="1.1", config_path="config", config_name="realworld_collect_data"
 )
 def main(cfg):
+    preflight = cfg.runner.get("local_startup_check")
+    if preflight:
+        hydra.utils.get_method(preflight)(cfg)
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ComponentPlacement(cfg, cluster)
     env_placement = component_placement.get_strategy("env")

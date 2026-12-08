@@ -35,6 +35,7 @@ class PicoEpisodeControlWrapper(gym.Wrapper):
     collected demonstrations.
     """
 
+    TOGGLE_RECORDING = False
     IDLE_POLL_S = 0.05
     WAIT_HEARTBEAT_S = 10.0
 
@@ -44,13 +45,17 @@ class PicoEpisodeControlWrapper(gym.Wrapper):
         *,
         start_button: str = "B",
         success_button: str = "X",
-        failure_button: str = "A",
+        failure_button: str | None = "A",
     ) -> None:
         super().__init__(env)
         self.start_button = str(start_button)
         self.success_button = str(success_button)
-        self.failure_button = str(failure_button)
-        buttons = (self.start_button, self.success_button, self.failure_button)
+        self.failure_button = None if failure_button is None else str(failure_button)
+        buttons = [self.start_button]
+        if not self.TOGGLE_RECORDING or self.start_button != self.success_button:
+            buttons.append(self.success_button)
+        if self.failure_button is not None:
+            buttons.append(self.failure_button)
         if any(not button for button in buttons) or len(set(buttons)) != len(buttons):
             raise ValueError(
                 "Pico episode-control buttons must be distinct and nonempty."
@@ -151,11 +156,13 @@ class PicoEpisodeControlWrapper(gym.Wrapper):
                 self.close()
                 raise
 
-    def _start_if_pressed(self) -> bool:
+    def _start_if_pressed(self, presses: list[str] | None = None) -> bool:
         """Start a fresh episode when its one-shot button event arrives."""
         if self._running:
             return True
-        for button in self._drain_presses():
+        if presses is None:
+            presses = self._drain_presses()
+        for button in presses:
             if button == self.start_button:
                 self._recording = True
                 self._running = True

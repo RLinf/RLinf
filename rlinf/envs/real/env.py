@@ -16,7 +16,7 @@ import copy
 import os
 import pathlib
 import time
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Mapping, Optional, OrderedDict, Union
 
 import gymnasium as gym
@@ -62,6 +62,9 @@ class RealWorldEnv(gym.Env):
         assert num_envs == 1, (
             f"Currently, only 1 realworld env can be started per worker, but {num_envs=} is received."
         )
+
+        if cfg.get("requires_ros_setup", True):
+            self.realworld_setup()
 
         self.cfg = cfg
         self.override_cfg = OmegaConf.to_container(
@@ -115,6 +118,7 @@ class RealWorldEnv(gym.Env):
         return env
 
     @staticmethod
+    @lru_cache(maxsize=1)
     def realworld_setup() -> None:
         """Run node-level setup before creating real-world environments.
 
@@ -384,6 +388,13 @@ class RealWorldEnv(gym.Env):
         if self.ignore_terminations:
             infos["episode"]["success_at_end"] = to_tensor(terminations)
             terminations[:] = False
+
+        # A manual recording starts at the post-marker observation. The next
+        # transition is step one, regardless of how long the preview ran.
+        if self.manual_episode_control_only and "record_reset" in infos:
+            recording_starts = np.flatnonzero(infos["record_reset"])
+            if recording_starts.size:
+                self._reset_metrics(recording_starts)
 
         intervene_action = np.zeros_like(actions)
         if "intervene_action" in infos:

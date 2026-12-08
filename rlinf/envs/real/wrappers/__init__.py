@@ -106,7 +106,13 @@ class WrapperStack:
             supported=getattr(self.inner, "TELEOP", ()),
             default=getattr(self.inner, "TELEOP_DEFAULT", NO_DEVICE),
         )
-        if not devices or getattr(self.inner.config, "is_dummy", False):
+        if not devices:
+            return
+        wrap_teleop = getattr(self.inner, "wrap_teleop", None)
+        if wrap_teleop is not None:
+            self.env = wrap_teleop(self.env, self.cfg, devices)
+            return
+        if getattr(self.inner.config, "is_dummy", False):
             return
         self.env = TeleopIntervention(
             self.env,
@@ -139,4 +145,10 @@ class WrapperStack:
 
 def build_stack(env: gym.Env, cfg: Mapping[str, Any]) -> gym.Env:
     """Apply the wrappers declared by the environment and configuration."""
-    return WrapperStack(env, cfg).build()
+    stack = WrapperStack(env, cfg)
+    try:
+        return stack.build()
+    except BaseException:
+        # A failed input connection must release an already-open robot station.
+        stack.env.close()
+        raise

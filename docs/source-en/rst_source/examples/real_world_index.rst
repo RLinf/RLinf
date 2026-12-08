@@ -58,6 +58,13 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - —
      - :doc:`ARX X5 Guide <embodied/arx5>`
+   * - Tianji CCS-680
+     - ✓
+     - —
+     - ✓
+     - —
+     - —
+     - :doc:`Tianji CCS-680 <embodied/tianji>`
    * - Dexmal DOS-W1
      - ✓
      - ✓
@@ -183,6 +190,12 @@ Integrated bimanual and wheeled humanoid systems for whole-body teleoperation an
 
 .. grid:: 1 2 3 3
    :gutter: 3
+
+   .. grid-item-card:: Tianji CCS-680
+      :link: embodied/tianji
+      :link-type: doc
+
+      Hold both arms at their current TCP poses and record both wrist cameras.
 
    .. grid-item-card:: Dexmal DOS-W1
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dos-w1.png

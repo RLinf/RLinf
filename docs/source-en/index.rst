@@ -120,6 +120,7 @@ Why RLinf
   AgileX Piper <rst_source/examples/embodied/piper>
   ARX X5 <rst_source/examples/embodied/arx5>
   Dexmal DOS-W1 <rst_source/examples/embodied/dosw1>
+  Tianji CCS-680 <rst_source/examples/embodied/tianji>
   Franka (Dual-Arm) <rst_source/examples/embodied/dual_franka_index>
   Franka (Single-Arm) <rst_source/examples/embodied/franka_index>
   GimArm <rst_source/examples/embodied/gim_arm>
