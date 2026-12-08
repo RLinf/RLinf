@@ -319,7 +319,7 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv /workspace/results/realworld_ur5e_collect_data_mock ../results
 
   embodied-realworld-dual-yam-collect-data-mock-test:
     runs-on: embodied

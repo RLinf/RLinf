@@ -63,10 +63,10 @@ class UR5eRobot(Robot):
         )
         parts: dict[str, Any] = {"arm": arm}
         if gripper_type is not None:
+            settings = {"port": gripper_connection, **(end_effector_config or {})}
             parts["end_effector"] = EndEffector.backend(gripper_type).declare(
                 robot_ip=robot_ip,
-                port=gripper_connection,
-                **(end_effector_config or {}),
+                **settings,
                 node_rank=controller_node,
                 worker_name=f"{cls.ROBOT_TYPE}EndEffector-{worker_rank}-{env_idx}",
             )

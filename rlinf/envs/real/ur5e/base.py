@@ -14,6 +14,7 @@
 
 """UR5e Cartesian-delta environment for collection and policy execution."""
 
+import copy
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -27,10 +28,11 @@ from rlinf.envs.real.utils.config import get_hardware_config
 from rlinf.envs.real.utils.pose import clip_euler_to_target_window, quat_slerp
 from rlinf.envs.real.utils.seeding import seed_sampled_spaces
 from rlinf.envs.real.utils.video import VideoPlayer
-from rlinf.robotics import Camera, RobotInfo, UR5eConfig, UR5eRobot
+from rlinf.robotics import RobotInfo, UR5eConfig, UR5eRobot
 from rlinf.robotics.actions import ActionKind, ActionPart
 from rlinf.robotics.parts.arms.base import BaseArm
-from rlinf.robotics.parts.cameras import BaseCamera, CameraInfo
+from rlinf.robotics.parts.arms.ur_rtde import URRTDEArm
+from rlinf.robotics.parts.cameras import CameraInfo
 from rlinf.robotics.parts.end_effectors import EndEffector
 from rlinf.scheduler import WorkerInfo
 from rlinf.utils.logging import get_logger
@@ -171,7 +173,7 @@ class URCollectionEnv(gym.Env):
         self._num_steps = 0
         self._arm_was_driving = False
         self.robot: Optional[UR5eRobot] = None
-        self._cameras: dict[str, BaseCamera] = {}
+        self.camera_player: Optional[VideoPlayer] = None
         self._end_effector: Optional[EndEffector] = None
         self._with_gripper = bool(self.hardware.gripper_type)
         if self._with_gripper:
@@ -184,13 +186,18 @@ class URCollectionEnv(gym.Env):
                 )
         self._camera_infos = self._build_camera_infos()
         self._init_spaces()
-        self.camera_player = VideoPlayer(self.config.enable_camera_player)
         if self.config.is_dummy:
             return
         try:
+            self.camera_player = VideoPlayer(self.config.enable_camera_player)
             self._setup_hardware()
         except BaseException:
-            self.close()
+            try:
+                self.close()
+            except BaseException:
+                self._logger.exception(
+                    "Could not fully close the UR environment after setup failed."
+                )
             raise
 
     @property
@@ -206,7 +213,7 @@ class URCollectionEnv(gym.Env):
     def get_tcp_pose(self) -> np.ndarray:
         """Read the current base-frame pose without waiting for camera frames."""
         if self.config.is_dummy:
-            return self.observation_space["state"]["tcp_pose"].sample()
+            return self._base_observation_space["state"]["tcp_pose"].sample()
         return np.asarray(self._arm.get_state().tcp_pose, dtype=np.float32).copy()
 
     def get_action_scale(self) -> np.ndarray:
@@ -239,10 +246,6 @@ class URCollectionEnv(gym.Env):
         self._arm = self.robot.child("arm", BaseArm)
         if self._with_gripper:
             self._end_effector = self.robot.child("end_effector", EndEffector)
-        self._cameras = {
-            path.rsplit(".", 1)[-1]: camera
-            for path, camera in self.robot.parts_of_type(Camera).items()
-        }
 
     def _init_spaces(self) -> None:
         width = 7 if self._with_gripper else 6
@@ -266,6 +269,7 @@ class URCollectionEnv(gym.Env):
                 }
             )
         self.observation_space = gym.spaces.Dict(spaces)
+        self._base_observation_space = copy.deepcopy(self.observation_space)
 
     def action_parts(self) -> tuple[ActionPart, ...]:
         """Describe Cartesian arm increments and the optional gripper signal."""
@@ -274,11 +278,12 @@ class URCollectionEnv(gym.Env):
             parts += (ActionPart("end_effector", 1, ActionKind.GRIPPER),)
         return parts
 
-    def get_hold_action(
-        self, fallback_action: Optional[np.ndarray] = None
-    ) -> np.ndarray:
-        """Return a zero delta that holds the measured pose after motion."""
-        return np.zeros(self.action_space.shape, dtype=np.float32)
+    def hold_measured_pose(self) -> None:
+        """Replace an outstanding motion target with the current TCP pose."""
+        if self._arm_was_driving:
+            pose = self.get_tcp_pose()
+            self.robot.send_action({"arm": {"tcp_pose": pose}})
+            self._arm_was_driving = False
 
     def _clip_position_to_safety_box(
         self, pose: np.ndarray, current: np.ndarray, rotation_step: float
@@ -325,28 +330,28 @@ class URCollectionEnv(gym.Env):
         if not self.config.is_dummy:
             if self._with_gripper:
                 self._gripper_action(float(action[6]) * self.config.action_scale[2])
-            moving = bool(np.any(action[:6]))
-            if moving or self._arm_was_driving:
-                pose = self.get_tcp_pose().astype(np.float64)
-                if moving:
-                    current = pose.copy()
-                    pose[:3] += action[:3] * self.config.action_scale[0]
-                    rotation = R.from_euler(
-                        "xyz", action[3:6] * self.config.action_scale[1]
-                    )
-                    pose[3:] = (rotation * R.from_quat(pose[3:])).as_quat()
-                    pose = self._clip_position_to_safety_box(
-                        pose,
-                        current,
-                        max(self.config.action_scale[1], rotation.magnitude()),
-                    )
+            if np.any(action[:6]):
+                current = self.get_tcp_pose().astype(np.float64)
+                pose = current.copy()
+                pose[:3] += action[:3] * self.config.action_scale[0]
+                rotation = R.from_euler(
+                    "xyz", action[3:6] * self.config.action_scale[1]
+                )
+                pose[3:] = (rotation * R.from_quat(current[3:])).as_quat()
+                pose = self._clip_position_to_safety_box(
+                    pose,
+                    current,
+                    max(self.config.action_scale[1], rotation.magnitude()),
+                )
                 self.robot.send_action({"arm": {"tcp_pose": pose.astype(np.float32)}})
-            self._arm_was_driving = moving
+                self._arm_was_driving = True
+            else:
+                self.hold_measured_pose()
         self._num_steps += 1
         time.sleep(
             max(0.0, 1.0 / self.config.step_frequency - (time.monotonic() - started))
         )
-        observation = self._get_observation()
+        observation = self.observe()
         return observation, 0.0, False, False, {}
 
     def _gripper_action(self, signal: float) -> None:
@@ -367,11 +372,11 @@ class URCollectionEnv(gym.Env):
         options: Optional[dict[str, Any]] = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Return to the configured TCP pose and begin episode bookkeeping."""
-        seed_sampled_spaces(seed, self.observation_space)
+        seed_sampled_spaces(seed, self._base_observation_space)
         self._num_steps = 0
         if not self.config.is_dummy:
             self.go_to_rest()
-        return self._get_observation(), {}
+        return self.observe(), {}
 
     def go_to_rest(self) -> None:
         """Interpolate to the reset pose, then wait for measured arrival."""
@@ -438,14 +443,18 @@ class URCollectionEnv(gym.Env):
                     target, self.get_tcp_pose(), self.config.action_scale[1]
                 )
                 self.robot.send_action({"arm": {"tcp_pose": pose.astype(np.float32)}})
+                self._arm_was_driving = True
                 if not reached():
                     time.sleep(1.0 / self.config.step_frequency)
             self._arm_was_driving = False
         except BaseException:
             try:
-                pose = self._arm.get_state().tcp_pose.copy()
-                self.robot.send_action({"arm": {"tcp_pose": pose}})
-                self._arm_was_driving = False
+                # A remote target may be accepted before send_action returns here.
+                if isinstance(self._arm, URRTDEArm):
+                    self._arm.hold_if_servoing()
+                    self._arm_was_driving = False
+                else:
+                    self.hold_measured_pose()
             except Exception:
                 self._logger.exception(
                     "Could not hold the UR TCP after a failed reset."
@@ -491,9 +500,10 @@ class URCollectionEnv(gym.Env):
             )
         return infos
 
-    def _get_observation(self) -> dict[str, Any]:
+    def observe(self) -> dict[str, Any]:
+        """Read the current state and images without stepping or moving the robot."""
         if self.config.is_dummy:
-            return self.observation_space.sample()
+            return self._base_observation_space.sample()
         reading = self.robot.get_observation()
         observation = {
             "state": {
@@ -504,13 +514,14 @@ class URCollectionEnv(gym.Env):
             observation["state"]["gripper_position"] = np.asarray(
                 reading["end_effector"]["state"], dtype=np.float32
             )
-        if self._cameras:
+        if self._camera_infos:
             frames = {}
             display = {}
-            for name, camera in self._cameras.items():
+            for info in self._camera_infos:
+                name = info.name
                 frame = np.asarray(reading[name]["frame"])
                 height, width = frame.shape[:2]
-                crop = camera.camera_info.crop_region
+                crop = info.crop_region
                 if crop is not None:
                     top, left, bottom, right = crop
                     frame = frame[
@@ -532,8 +543,20 @@ class URCollectionEnv(gym.Env):
 
     def close(self) -> None:
         """Release the preview and every connection owned by the robot."""
-        self.camera_player.stop()
-        self._cameras = {}
+        first_error = None
+        if self.camera_player is not None:
+            try:
+                self.camera_player.stop()
+                self.camera_player = None
+            except BaseException as error:
+                first_error = error
         if self.robot is not None:
-            self.robot.disconnect()
-            self.robot = None
+            try:
+                self.robot.disconnect()
+                self.robot = None
+            except BaseException:
+                if first_error is None:
+                    raise
+                self._logger.exception("Could not disconnect the UR robot.")
+        if first_error is not None:
+            raise first_error

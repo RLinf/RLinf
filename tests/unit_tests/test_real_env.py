@@ -32,6 +32,7 @@ import time
 import types
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -7348,51 +7349,122 @@ def test_ur_collection_rejects_invalid_actions_without_commanding(
     assert control.commands == []
 
 
-def test_ur_collection_zero_after_motion_holds_measured_pose(ur_collection_env):
-    env, made = ur_collection_env
-    control = made["rtde_control"].RTDEControlInterface.instances[-1]
-    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
-    env.step(np.array([0.5, 0, 0, 0, 0, 0]))
-    assert control.servo_called.wait(1.0)
+def test_ur_dummy_realworld_env_preserves_raw_pose_and_skips_preview(monkeypatch):
+    from rlinf.envs.real.env import RealWorldEnv
+    from rlinf.envs.real.ur5e import base
+    from rlinf.robotics import UR5eConfig
 
-    np.testing.assert_array_equal(env.get_hold_action(np.ones(6)), np.zeros(6))
-    env.step(env.get_hold_action())
-    expected = np.asarray(receive.pose)
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        commands = [args[0] for name, args in control.commands if name == "servoL"]
-        if np.allclose(commands[-1], expected, atol=1e-7):
-            break
-        time.sleep(0.001)
-    np.testing.assert_allclose(commands[-1], expected, atol=1e-7)
+    monkeypatch.setattr(
+        base, "VideoPlayer", Mock(side_effect=AssertionError("dummy preview"))
+    )
+    cfg = OmegaConf.load(
+        _ROOT / "examples/embodiment/config/env/realworld_ur5e_collect.yaml"
+    )
+    cfg.no_gripper = True
+    cfg.override_cfg.update(
+        {
+            "is_dummy": True,
+            "enable_camera_player": True,
+            "camera_names": {"CAM": "main"},
+        }
+    )
+    hardware = UR5eConfig(node_rank=0, camera_serials=["CAM"], gripper_type="robotiq")
+    worker = SimpleNamespace(
+        cluster_node_rank=0, rank=0, hardware_infos=[_robot_info(hardware)]
+    )
+    with closing(RealWorldEnv(cfg, 1, 0, 1, worker)) as env:
+        obs, _ = env.reset(seed=123)
+        assert obs["states"].shape == (1, 7)
+        holds = env.get_hold_actions()
+        np.testing.assert_array_equal(holds, np.zeros((1, 6)))
+        assert env.step(holds)[0]["states"].shape == (1, 7)
 
 
-def test_ur_collection_reset_replaces_previous_target_without_repeating_idle_hold(
-    ur_collection_env,
+@pytest.mark.parametrize("moving", [False, True])
+def test_ur_gripper_reset_failure_only_holds_outstanding_target(monkeypatch, moving):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import UR5eConfig
+
+    with mocked_sdks() as made:
+        hardware = UR5eConfig(
+            node_rank=0,
+            robot_ip="192.0.2.40",
+            gripper_type="robotiq",
+            end_effector_config={"port": "/dev/mock-gripper"},
+        )
+        with closing(_ur_collection_env(hardware, open_gripper_on_reset=True)) as env:
+            env.step(np.array([0.5 if moving else 0, 0, 0, 0, 0, 0, -1]))
+            monkeypatch.setattr(
+                env._end_effector,
+                "open",
+                Mock(side_effect=RuntimeError("gripper fault")),
+            )
+            control = made["rtde_control"].RTDEControlInterface.instances[-1]
+            receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+            with pytest.raises(RuntimeError, match="gripper fault"):
+                env.reset()
+            if moving:
+                assert _wait_until(
+                    lambda: control.commands
+                    and np.allclose(control.commands[-1][1][0], receive.pose)
+                )
+            else:
+                assert control.commands == []
+
+
+def test_ur_interrupted_first_reset_target_holds_measured_pose(
+    ur_collection_env, monkeypatch
 ):
     env, made = ur_collection_env
     control = made["rtde_control"].RTDEControlInterface.instances[-1]
     receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
+    env.config.reset_ee_pose[0] += 0.05
+    send = env.robot.send_action
+
+    def interrupt_after_accept(action):
+        send(action)
+        assert control.servo_called.wait(1.0)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(env.robot, "send_action", interrupt_after_accept)
+    with pytest.raises(KeyboardInterrupt):
+        env.reset()
+    assert not np.allclose(control.commands[0][1][0], receive.pose)
+    assert _wait_until(lambda: np.allclose(control.commands[-1][1][0], receive.pose))
+
+
+def test_ur_preview_interrupt_still_disconnects(ur_collection_env, monkeypatch):
+    env, made = ur_collection_env
+    with monkeypatch.context() as patch:
+        patch.setattr(env.camera_player, "stop", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            env.close()
+    assert not made["rtde_control"].RTDEControlInterface.instances[-1].connected
+    assert not made["rtde_receive"].RTDEReceiveInterface.instances[-1].connected
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["zero-action", "reset"])
+def test_ur_collection_holds_measured_pose_once_after_motion(ur_collection_env, reset):
+    env, made = ur_collection_env
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
     env.step(np.array([0.5, 0, 0, 0, 0, 0]))
     assert control.servo_called.wait(1.0)
     expected = np.asarray(receive.pose)
 
-    observation, _ = env.reset()
-    assert env.num_steps == 0
-    np.testing.assert_allclose(observation["state"]["tcp_pose"][:3], expected[:3])
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        commands = [args[0] for name, args in control.commands if name == "servoL"]
-        if np.allclose(commands[-1], expected, atol=1e-7):
-            break
-        time.sleep(0.001)
-    np.testing.assert_allclose(commands[-1], expected, atol=1e-7)
+    if reset:
+        env.reset()
+    else:
+        env.step(np.zeros(6))
+    assert _wait_until(lambda: np.allclose(control.commands[-1][1][0], expected))
 
     # A later idle step must not publish a second measured-pose hold.
     receive.pose[0] -= 0.001
     env.step(np.zeros(6))
-    commands = [args[0] for name, args in control.commands if name == "servoL"]
-    np.testing.assert_allclose(commands[-1], expected, atol=1e-7)
+    control.servo_called.clear()
+    assert control.servo_called.wait(1.0)
+    np.testing.assert_allclose(control.commands[-1][1][0], expected, atol=1e-7)
 
 
 @pytest.mark.parametrize(
@@ -7433,18 +7505,13 @@ def test_ur_reset_waits_for_the_configured_tcp_pose(
             else:
                 with pytest.raises(TimeoutError):
                     env.reset()
-                deadline = time.monotonic() + 1.0
                 expected = receive_cls.instances[-1].pose
-                while time.monotonic() < deadline:
-                    targets = [
-                        args[0]
-                        for name, args in control_cls.instances[-1].commands
-                        if name == "servoL"
-                    ]
-                    if np.allclose(targets[-1], expected, atol=1e-7):
-                        break
-                    time.sleep(0.001)
-                np.testing.assert_allclose(targets[-1], expected, atol=1e-7)
+                commands = control_cls.instances[-1].commands
+                assert _wait_until(
+                    lambda: commands
+                    and np.allclose(commands[-1][1][0], expected, atol=1e-7),
+                    timeout=1.0,
+                )
             control = control_cls.instances[-1]
             assert control.servo_called.is_set()
         finally:
@@ -7518,13 +7585,17 @@ def test_ur_collection_camera_frames_are_named_cropped_resized_rgb(monkeypatch):
             env.close()
 
 
-def test_ur_collection_camera_open_failure_closes_the_arm():
+def test_ur_collection_camera_open_failure_closes_the_arm(monkeypatch):
     from robot_mocks import mocked_sdks
 
     from rlinf.robotics import UR5eConfig
 
     with mocked_sdks() as made:
         made["pyorbbecsdk"].fail_start = True
+        monkeypatch.setattr(
+            "rlinf.envs.real.ur5e.base.VideoPlayer.stop",
+            Mock(side_effect=RuntimeError("preview cleanup failed")),
+        )
         hardware = UR5eConfig(
             node_rank=0,
             robot_ip="192.0.2.40",
