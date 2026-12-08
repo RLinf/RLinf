@@ -38,6 +38,7 @@ cluster:
         arm_type: 0
         camera_type: v4l2
         camera_fps: 30
+        camera_rotations: {}
         base_camera_serials:
         - /dev/v4l/by-path/BASE_CAMERA
         left_camera_serials:
@@ -97,6 +98,7 @@ env:
       hand: dual
       hold_current_when_inactive: false
       control_trigger: grip
+      gripper_trigger: trigger
       position_scale: 1.0
       rotation_scale: 1.0
       max_stale_s: 0.2

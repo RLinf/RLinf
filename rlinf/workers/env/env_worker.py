@@ -258,6 +258,10 @@ class EnvWorker(Worker):
         self._trajectory_step = global_step
 
     def init_worker(self):
+        self._setup_envs()
+        self._init_env()
+
+    def _setup_envs(self):
         # This is a barrier to ensure all envs' initial setup upon import is done
         # Essential for RealWorld env to ensure initial ROS node setup is done
         self.broadcast(
@@ -300,8 +304,6 @@ class EnvWorker(Worker):
                     for _ in range(self.stage_num)
                 ]
                 self.history_lengths = [{} for _ in range(self.stage_num)]
-
-        self._init_env()
 
     def update_env_cfg(self):
         for assignment in (self.train_assignment, self.eval_assignment):
@@ -1278,9 +1280,10 @@ class EnvWorker(Worker):
                 env_outputs = self._prefetched_train_bootstrap
                 self._prefetched_train_bootstrap = None
             else:
-                env_outputs = await self._call_train_env(
-                    self._bootstrap_and_send_train,
+                env_outputs = await self._call_train_env(self.bootstrap_step)
+                self._send_train_bootstrap(
                     rollout_channel,
+                    env_outputs,
                     self._trajectory_step,
                     epoch,
                 )
@@ -1578,8 +1581,14 @@ class EnvWorker(Worker):
     async def close_eval_envs(self) -> None:
         self.should_stop = True
         self.log_info("Closing evaluation environments.")
+        await self._close_envs(self.eval_env_list, (self._eval_future,))
+        self.log_info("Evaluation environments closed.")
+
+    async def _close_envs(
+        self, env_list, pending, *, cancel_task=None, raise_pending_errors=False
+    ):
         first_error: BaseException | None = None
-        for env in self.eval_env_list:
+        for env in env_list:
             request_stop = get_env_attr(env, "request_stop")
             if request_stop is not None:
                 try:
@@ -1587,11 +1596,20 @@ class EnvWorker(Worker):
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
+        if cancel_task is not None and not cancel_task.done():
+            cancel_task.cancel()
+        pending = [task for task in pending if task is not None]
         try:
-            if self._eval_future is not None:
-                await asyncio.wait([self._eval_future])
+            if pending:
+                await asyncio.wait(pending)
+            if raise_pending_errors:
+                for task in pending:
+                    if not task.cancelled():
+                        error = task.exception()
+                        if first_error is None:
+                            first_error = error
         finally:
-            for env in self.eval_env_list:
+            for env in env_list:
                 close = getattr(env, "close", None)
                 if close is not None:
                     try:
@@ -1601,4 +1619,3 @@ class EnvWorker(Worker):
                             first_error = exc
         if first_error is not None:
             raise first_error
-        self.log_info("Evaluation environments closed.")

@@ -6371,6 +6371,40 @@ def test_arx5_close_releases_sessions_and_executors(monkeypatch, state):
             executor.submit(lambda: None)
 
 
+def test_arx5_close_opens_both_grippers_before_parking(monkeypatch):
+    from robot_mocks.sdks import arx5
+
+    from rlinf.envs.real.arx5 import DualARX5Env
+    from rlinf.robotics import DualARX5Config
+
+    sdk = arx5()["bimanual"]
+    monkeypatch.setitem(sys.modules, "bimanual", sdk)
+    env = DualARX5Env(
+        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+    )
+    expected = [arm.gripper_open for arm in env._arms]
+    parked_with = []
+    command = sdk.SingleArm.set_joint_positions
+
+    def park(device, positions, duration):
+        parked_with.append([arm.gripper for arm in sdk.SingleArm.instances])
+        return command(device, positions, duration)
+
+    monkeypatch.setattr(sdk.SingleArm, "set_joint_positions", park)
+    for device in sdk.SingleArm.instances:
+        device.gripper = 0.0
+        device.joints[:] = 0.02
+    env.close()
+    env.close()
+
+    assert parked_with
+    np.testing.assert_allclose(parked_with, np.tile(expected, (len(parked_with), 1)))
+    assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
+    assert all(
+        np.max(np.abs(device.joints)) < 0.01 for device in sdk.SingleArm.instances
+    )
+
+
 @pytest.mark.parametrize("failed_component", ["right_arm", "camera"])
 def test_arx5_failed_startup_rolls_back_open_sessions(monkeypatch, failed_component):
     import cv2

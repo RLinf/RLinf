@@ -26,6 +26,7 @@ class AsyncEnvWorker(EnvWorker):
         super().__init__(cfg)
         self._interact_task: asyncio.Task = None
         self._env_future: asyncio.Future | None = None
+        self._train_stop_task: asyncio.Task | None = None
         assert not (self.train_enable_offload or self.eval_enable_offload), (
             "Offload not supported in AsyncEnvWorker"
         )
@@ -40,35 +41,31 @@ class AsyncEnvWorker(EnvWorker):
         try:
             return func(*args)
         except KeyboardInterrupt:
-            if not self.should_stop:
+            if self._train_stop_task is None:
                 raise
 
     async def _wait_env_call(self):
         try:
             result = await asyncio.shield(self._env_future)
-            if self.should_stop:
+            if self._train_stop_task is not None:
                 raise asyncio.CancelledError
             return result
         finally:
             if self._env_future is not None and self._env_future.done():
                 self._env_future = None
 
-    def _init_env(self):
-        if not self._can_stop_train():
-            return super()._init_env()
-        self._env_future = asyncio.get_running_loop().run_in_executor(
-            None, self._call_stoppable, super()._init_env
-        )
-
     async def init_worker(self):
-        super().init_worker()
-        if self._env_future is not None:
-            await self._wait_env_call()
+        self._setup_envs()
+        try:
+            await self._call_train_env(self._init_env)
+        except asyncio.CancelledError:
+            if self._train_stop_task is None:
+                raise
 
     async def _call_train_env(self, func, *args):
         if not self._can_stop_train():
             return func(*args)
-        if self.should_stop:
+        if self._train_stop_task is not None:
             raise asyncio.CancelledError
         self._env_future = asyncio.get_running_loop().run_in_executor(
             None, self._call_stoppable, func, *args
@@ -129,25 +126,22 @@ class AsyncEnvWorker(EnvWorker):
     async def close_train_envs(self) -> bool:
         if not self._can_stop_train():
             return False
-        if not self.should_stop:
-            await self.stop()
+        await self.stop()
         return True
 
     async def stop(self):
-        cooperative = self._can_stop_train()
-        if cooperative:
-            self.should_stop = True
-            for env in self.env_list:
-                get_env_attr(env, "request_stop")()
-        if self._interact_task is not None and not self._interact_task.done():
+        if self._can_stop_train():
+            if self._train_stop_task is None:
+                self._train_stop_task = asyncio.create_task(self._stop_train())
+            await asyncio.shield(self._train_stop_task)
+        elif self._interact_task is not None and not self._interact_task.done():
             self._interact_task.cancel()
-        if cooperative:
-            try:
-                if self._env_future is not None:
-                    await asyncio.wait([self._env_future])
-                if self._interact_task is not None:
-                    await asyncio.wait([self._interact_task])
-            finally:
-                for env in self.env_list:
-                    env.close()
-            self.log_info("Training environments closed.")
+
+    async def _stop_train(self):
+        await self._close_envs(
+            self.env_list,
+            (self._env_future, self._interact_task),
+            cancel_task=self._interact_task,
+            raise_pending_errors=True,
+        )
+        self.log_info("Training environments closed.")

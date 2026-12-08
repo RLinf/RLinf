@@ -8,12 +8,12 @@ ARX X5
 
    ARX X5 robot arms. Image: ARX.
 
-Collect dual-arm ARX X5 demonstrations with two PICO controllers and three V4L2 RGB cameras, merge the LeRobot dataset, fine-tune OpenPI π₀.₅ on a GPU host, and evaluate checkpoints on the arms.
+Collect dual-arm ARX X5 demonstrations with two PICO controllers and three V4L2 RGB cameras, merge the LeRobot dataset, fine-tune OpenPI π₀.₅ on a GPU host, evaluate checkpoints on the arms, and train online with PICO corrections through DAgger.
 
 Overview
 --------
 
-This guide runs dual-arm ARX X5 data collection on an Ubuntu 24.04 robot host and runs OpenPI π₀.₅ supervised fine-tuning and real-world evaluation using a GPU host (single workstation or two-node Ray cluster).
+This guide runs dual-arm ARX X5 data collection on an Ubuntu 24.04 robot host and uses a GPU host for OpenPI π₀.₅ SFT, evaluation, and online DAgger. DAgger uses a two-node Ray cluster.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -31,12 +31,12 @@ This guide runs dual-arm ARX X5 data collection on an Ubuntu 24.04 robot host an
    .. grid-item-card:: Workflow
       :text-align: center
 
-      PICO Collect → OpenPI π₀.₅ SFT → Real-World Eval
+      PICO Collect → OpenPI π₀.₅ SFT → Eval / DAgger
 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      Ubuntu 24.04 robot host · 2× CAN adapters · GPU host for SFT & eval
+      Ubuntu 24.04 robot host · 2× CAN adapters · GPU host for SFT, eval & DAgger
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -52,9 +52,9 @@ Observation and Action
    * - Action
      - 20-D absolute target in ``[left_xyz, left_rot6d, left_gripper, right_xyz, right_rot6d, right_gripper]`` order.
    * - Reward
-     - PICO ``X`` ends an episode with reward ``1`` (saves in collection, scores success in evaluation); PICO ``A`` ends with reward ``0`` (discards in collection, scores failure in evaluation).
+     - PICO ``X`` ends an episode with reward ``1`` (saves in collection, scores success in evaluation and DAgger); PICO ``A`` ends with reward ``0`` (discards in collection, scores failure in evaluation and DAgger).
    * - Prompt
-     - ``env.eval.override_cfg.task_description`` (recorded in LeRobot metadata during collection and passed to the policy during evaluation).
+     - ``env.eval.override_cfg.task_description`` for collection and evaluation; ``env.train.override_cfg.task_description`` for DAgger training. Use the SFT task description.
 
 Hardware and Safety
 -------------------
@@ -234,49 +234,84 @@ Setup and Run
 
    .. tab-item:: 5. Online DAgger
 
-      Start from a verified SFT checkpoint, let the model run the task, and use PICO to correct its actions. Successful episodes supply human intervention windows for training. The example uses two hosts: a GPU host for training and inference, and a robot host for the arms, cameras, and PICO.
+      Start from a verified SFT checkpoint and use PICO to correct the model during task execution. Successful episodes supply human intervention windows for training.
 
-      Use the same RLinf revision on both hosts. Install the robot-host environment from tab 1 and the GPU-host environment from tab 3, then start Ray using the commands in tab 4’s “Two-node Ray evaluation” dropdown. The DAgger YAML already assigns both nodes; no placement changes are needed. Set the CAN ports, camera paths, and rotations in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. For a model trained with state input, also set ``actor.model.openpi.discrete_state_input=true``.
+      **1. Start the two-node Ray cluster**
 
-      Set the three ``ARX5_`` environment variables used for evaluation above, then launch on the GPU host:
+      Use the same RLinf revision on both hosts, with the robot environment from Tab 1 and the GPU environment from Tab 3. The default placement uses one GPU for training and inference; 80 GB of GPU memory is recommended. The robot host connects the arms, cameras, and PICO and needs no GPU.
+
+      .. dropdown:: Start Ray on both hosts
+
+         Replace the example IP addresses and SDK path with your own. On the GPU host:
+
+         .. code-block:: bash
+
+            export RLINF_NODE_RANK=0
+            ray start --head --port=6379 --node-ip-address=192.168.1.10
+
+         On the robot host:
+
+         .. code-block:: bash
+
+            export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+            export RLINF_NODE_RANK=1
+            ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+
+      **2. Configure and launch DAgger**
+
+      Set the CAN ports, camera paths, and ``camera_rotations`` in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. For state-conditioned π₀.₅, set ``actor.model.openpi.discrete_state_input=true``.
+
+      On the GPU host, replace the example paths and prompt with those of your SFT run:
 
       .. code-block:: bash
 
+         export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
+         export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
+         export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash examples/embodiment/run_realworld_async.sh realworld_dual_arx5_dagger_openpi
 
-      After the arms reset and PICO calibration finishes, press **B** to start. Hold either controller's grip button to take over its arm and release it to return control to the model. Press **X** for success or **A** for failure. The arms reset after each episode and wait for the next **B** press.
+      **3. Correct actions and stop**
 
-      This example enables smooth intervention by default (``env.train.smooth_intervene: true``), which requires ``runner.enable_decoupled_mode: false``. Holding intervention through the end of a chunk skips the next model inference and continues responding to the controllers. When switching hands, briefly overlap the grip buttons to avoid returning control to the model. Taking over after releasing both grips can wait for the current model request to finish. Data delivery at collection-round boundaries can also pause control.
+      After reset and PICO calibration, press **B** to start. Hold a controller's grip button to take over its arm; while holding it, squeeze the trigger to close the gripper or release the trigger to open it. Release the grip button to return control to the model.
 
-      The defaults retain successful episodes and train only on action windows whose non-padding frames are all marked as human intervention. Completed episodes are delivered after each round of 1,000 action steps, so pressing **X** does not immediately add data to training. Waiting for the next **B** press can also delay delivery.
+      Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Press Ctrl+C to stop; wait for the robot to park and the program to exit.
 
-      Adjust these settings for the task length and available GPU memory:
+      .. dropdown:: Intervention and data delivery
 
-      .. list-table::
-         :header-rows: 1
-         :widths: 55 45
+         Smooth intervention is enabled by default with ``env.train.smooth_intervene: true`` and requires ``runner.enable_decoupled_mode: false``. Holding intervention across action chunks skips the next model inference. Briefly overlap the grip buttons when switching hands; taking over after releasing both can wait for a policy response.
 
-         * - Setting
-           - Default and meaning
-         * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
-           - 8 / 256
-         * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
-           - 5e-5 / 80; constant learning rate after warmup
-         * - ``algorithm.dagger.online_lerobot.min_frames``
-           - Start training at 2,000 eligible samples
-         * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
-           - Keep the latest 30,000 training samples
-         * - ``runner.weight_sync_interval`` / ``runner.save_interval``
-           - Sync weights and save a checkpoint every 20 training steps
+         Only successful episodes are retained. Training samples require human intervention on every non-padding frame of the action window. Completed episodes are delivered after each round of 1,000 action steps; pressing **X** or waiting for **B** does not immediately deliver them. Delivery can pause control. Before exiting, confirm that the episodes you need have reached ``online_lerobot``; undelivered episodes may be lost.
 
-      Check ``train/dagger/actor_loss`` and ``train/lerobot_dataset/logical_samples`` in TensorBoard to confirm that training receives data. Received episodes are archived under ``online_lerobot`` in the run's log directory, and checkpoints under ``checkpoints`` in the experiment directory. Use a separate log directory for each run.
+      .. dropdown:: Training settings
 
-      Press Ctrl+C to request a stop. The program requests cooperative shutdown of the training environments and waits for the active environment call to finish before closing the robot. Check that completed data has been saved before exiting; undelivered episodes are not guaranteed to reach disk.
+         .. list-table::
+            :header-rows: 1
+            :widths: 55 45
+
+            * - Setting
+              - Default and meaning
+            * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
+              - 8 samples per GPU micro-batch / 256 samples per optimizer update, accumulated across micro-batches and GPUs
+            * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
+              - 5e-5 / 80; constant learning rate after warmup
+            * - ``algorithm.dagger.online_lerobot.min_frames``
+              - Start training at 2,000 eligible samples
+            * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
+              - Keep the latest 30,000 training samples
+            * - ``runner.weight_sync_interval`` / ``runner.save_interval``
+              - Sync weights and save a checkpoint every 20 training steps
+
+      The launcher creates ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` as ``<log_dir>``. If you override it with ``RLINF_LOG_DIR``, choose a separate directory for each run. On the GPU host, find:
+
+      - Received episodes: ``<log_dir>/online_lerobot/``.
+      - Checkpoints: ``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt``.
 
 Results and Troubleshooting
 ---------------------------
 
-Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality. Monitor SFT progress with ``tensorboard --logdir ./logs/arx5_sft --port 6006``, and see :doc:`../../reference/metrics` and :doc:`../../evaluations/guides/realworld` for metric definitions and standalone evaluation options.
+Merged datasets write to ``$RUN/lerobot_merged`` and per-frame images, metadata, and MP4 previews write to ``$RUN/formatted_samples``. Inspect the exported MP4 videos before training to verify camera orientation and task quality. Monitor SFT and DAgger with ``tensorboard --logdir ./logs --port 6006``, and see :doc:`../../reference/metrics` and :doc:`../../evaluations/guides/realworld` for metric definitions and standalone evaluation options.
+
+For DAgger, check ``train/dagger/actor_loss`` and ``train/lerobot_dataset/logical_samples`` to track training and eligible samples.
 
 .. list-table::
    :header-rows: 1

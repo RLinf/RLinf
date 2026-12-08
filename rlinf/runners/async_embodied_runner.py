@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import signal
 import time
 from typing import TYPE_CHECKING, Union
 
@@ -126,18 +127,49 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         eval_metrics = compute_evaluate_metrics(eval_metrics_list)
         return eval_metrics
 
+    def _close_train_envs_safely(self, *, stop_workers: bool = False) -> bool:
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            try:
+                cooperative = any(self.env.close_train_envs().wait())
+            except Exception:
+                self.logger.exception("Failed to close training environments.")
+                return False
+            if cooperative:
+                if stop_workers:
+                    for worker in (self.rollout, self.actor, self.reward):
+                        if worker is not None:
+                            try:
+                                worker.stop().wait()
+                            except Exception:
+                                self.logger.exception("Failed to stop training worker.")
+                                cooperative = False
+                try:
+                    self.metric_logger.finish()
+                except Exception:
+                    self.logger.exception("Failed to finish training metrics.")
+                    cooperative = False
+            return cooperative
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
     def init_workers(self):
         try:
             super().init_workers()
-        except BaseException:
-            self.env.close_train_envs().wait()
+        except (KeyboardInterrupt, Exception) as exc:
+            cooperative = self._close_train_envs_safely()
+            if cooperative and isinstance(exc, KeyboardInterrupt):
+                self.logger.info(
+                    "Initialization interrupted; training environments closed."
+                )
+                raise SystemExit(0) from None
             raise
 
     def run(self):
         try:
             self._run()
-        except BaseException as exc:
-            cooperative = any(self.env.close_train_envs().wait())
+        except (KeyboardInterrupt, Exception) as exc:
+            cooperative = self._close_train_envs_safely(stop_workers=True)
             if not cooperative or not isinstance(exc, KeyboardInterrupt):
                 raise
             self.logger.info("Training interrupted; training environments closed.")

@@ -56,7 +56,7 @@
      - ✓
      - ✓
      - ✓
-     - —
+     - DAgger
      - :doc:`ARX X5 指南 <embodied/arx5>`
    * - Dexmal DOS-W1
      - ✓
@@ -144,7 +144,7 @@
       :link: embodied/arx5
       :link-type: doc
 
-      用 PICO 双手柄采集双臂示教数据，微调 OpenPI π₀.₅ 并在双臂上完成真机评估。
+      用 PICO 双手柄采集双臂示教数据，微调 OpenPI π₀.₅、完成真机评估，并通过 DAgger 在线训练。
 
    .. grid-item-card:: Franka（双臂）
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dual-franka.jpg

@@ -8,12 +8,12 @@ ARX X5
 
    ARX X5 机械臂。
 
-用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，合并 LeRobot 数据集后在 GPU 主机上微调 OpenPI π₀.₅，再在双臂上完成真机评估。
+用两只 PICO 手柄和三路 V4L2 RGB 相机采集双臂 ARX X5 示教数据，合并 LeRobot 数据集后在 GPU 主机上微调 OpenPI π₀.₅，再在双臂上评估，或通过 DAgger 用人工纠正的动作继续训练。
 
 概览
 ----
 
-本示例在 Ubuntu 24.04 控制主机上完成双臂 ARX X5 数据采集，在 GPU 主机上完成 OpenPI π₀.₅ 监督微调与真机评估（支持单工作站或双节点 Ray 集群）。
+本示例在 Ubuntu 24.04 控制主机上完成双臂 ARX X5 数据采集，在 GPU 主机上完成 OpenPI π₀.₅ SFT、评估和在线 DAgger。DAgger 使用双节点 Ray 集群。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -31,12 +31,12 @@ ARX X5
    .. grid-item-card:: 工作流
       :text-align: center
 
-      PICO 数据采集 → OpenPI π₀.₅ SFT → 真机评估
+      PICO 数据采集 → OpenPI π₀.₅ SFT → 评估 / DAgger
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      Ubuntu 24.04 控制主机 · 2 个 CAN 适配器 · GPU 主机（SFT 与评估）
+      Ubuntu 24.04 控制主机 · 2 个 CAN 适配器 · GPU 主机（SFT、评估与 DAgger）
 
 观测与动作
 ~~~~~~~~~~
@@ -52,9 +52,9 @@ ARX X5
    * - 动作
      - 20 维绝对目标，顺序为 ``[left_xyz, left_rot6d, left_gripper, right_xyz, right_rot6d, right_gripper]``。
    * - 奖励
-     - 按 PICO ``X`` 以 reward ``1`` 结束回合（采集时保存，评估时记为成功）；按 PICO ``A`` 以 reward ``0`` 结束回合（采集时丢弃，评估时记为失败）。
+     - 按 PICO ``X`` 以 reward ``1`` 结束回合（采集时保存，评估与 DAgger 中记为成功）；按 PICO ``A`` 以 reward ``0`` 结束回合（采集时丢弃，评估与 DAgger 中记为失败）。
    * - 提示词
-     - ``env.eval.override_cfg.task_description``\ （采集时写入 LeRobot 元数据，评估时作为策略提示词）。
+     - 采集与评估使用 ``env.eval.override_cfg.task_description``\ ，DAgger 训练使用 ``env.train.override_cfg.task_description``\ ，均需与 SFT 的任务描述一致。
 
 硬件与安全准备
 --------------
@@ -234,49 +234,84 @@ ARX X5
 
    .. tab-item:: 5. 在线 DAgger
 
-      从已验证的 SFT checkpoint 开始，让模型执行任务，用 PICO 接管并纠正动作，再用成功轨迹中的人工接管片段更新模型。示例使用 2 个节点：GPU 主机负责训练和推理，控制主机连接双臂、相机与 PICO。
+      从已验证的 SFT checkpoint 开始，让模型执行任务，用 PICO 接管并纠正动作，再用成功回合中的人工接管片段训练模型。
 
-      两台主机使用相同版本的 RLinf；运行环境见标签页 1（控制主机）和 3（GPU 主机），Ray 启动命令见标签页 4 的“双节点 Ray 评估”折叠栏。DAgger YAML 已配置为双节点，无需再修改节点分配。在 ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml`` 中填写控制主机的 CAN 接口、相机路径和旋转角度。确认 checkpoint、归一化统计和任务描述与 SFT 一致；带 state 的模型还需设置 ``actor.model.openpi.discrete_state_input=true``。
+      **1. 启动双节点 Ray 集群**
 
-      在 GPU 主机设置前面评估使用的三个 ``ARX5_`` 环境变量后启动：
+      两台主机使用相同版本的 RLinf，分别按标签页 1 和 3 安装控制主机与 GPU 主机的环境。默认用一张 GPU 同时训练和推理，推荐 80 GB 显存；控制主机连接双臂、相机与 PICO，不需要 GPU。
+
+      .. dropdown:: 两台主机的 Ray 启动命令
+
+         将示例 IP 和 SDK 路径替换为实际值。在 GPU 主机执行：
+
+         .. code-block:: bash
+
+            export RLINF_NODE_RANK=0
+            ray start --head --port=6379 --node-ip-address=192.168.1.10
+
+         在控制主机执行：
+
+         .. code-block:: bash
+
+            export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+            export RLINF_NODE_RANK=1
+            ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+
+      **2. 配置并启动 DAgger**
+
+      在 ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml`` 中填写 CAN 接口、相机路径和 ``camera_rotations``\ 。checkpoint、归一化统计和任务描述需与 SFT 一致。使用离散状态输入 π₀.₅ 时，设置 ``actor.model.openpi.discrete_state_input=true``\ 。
+
+      在 GPU 主机执行，将示例路径和任务描述替换为对应的 SFT 配置：
 
       .. code-block:: bash
 
+         export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
+         export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
+         export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
          bash examples/embodiment/run_realworld_async.sh realworld_dual_arx5_dagger_openpi
 
-      双臂复位并完成 PICO 校准后，按 **B** 开始；按住对应手柄的握持键接管，松开后交回模型；按 **X** 标记成功，按 **A** 标记失败。每条轨迹结束后，双臂复位并等待下一次 **B**。
+      **3. 接管纠正与退出**
 
-      本示例默认开启丝滑接管（``env.train.smooth_intervene: true``），需保持 ``runner.enable_decoupled_mode: false``。持续接管到 chunk 末尾时会跳过下一次模型推理，继续响应手柄。左右手切换时，让两个握持键短暂重叠，避免中途交回模型。两手都松开后再次接管，可能需要等待当前模型请求返回；轮次边界的数据交付也可能造成停顿。
+      双臂复位并完成 PICO 校准后，按 **B** 开始。按住手柄的握持键接管对应机械臂；接管期间，按下扳机键闭合夹爪，松开扳机键打开夹爪。松开握持键后交回模型控制。
 
-      默认保留成功轨迹，训练只采样非 padding 帧全部带人工接管标记的动作窗口。采集满一轮 1,000 动作步后交付已完成轨迹，因此按 **X** 后数据不一定立即入库；等待下一次 **B** 也可能延后交付。
+      按 **X** 标记成功，按 **A** 标记失败。每个回合结束后，双臂复位并等待再次按 **B**\ 。按 Ctrl+C 停止，等待双臂回位、程序退出。
 
-      关键设置如下，可按任务长度和显存调整：
+      .. dropdown:: 持续接管与数据交付
 
-      .. list-table::
-         :header-rows: 1
-         :widths: 55 45
+         默认开启持续接管（``env.train.smooth_intervene: true``\ ），需保持 ``runner.enable_decoupled_mode: false``\ 。接管持续到动作块末尾时，会跳过下一次模型推理。左右手切换时，让两个握持键短暂重叠；两手都松开后再次接管，可能需要等待模型返回动作。
 
-         * - 配置项
-           - 默认值与含义
-         * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
-           - 8 / 256
-         * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
-           - 5e-5 / 80；预热后学习率恒定
-         * - ``algorithm.dagger.online_lerobot.min_frames``
-           - 2,000 个有效训练样本后开训
-         * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
-           - 保留最近 30,000 个训练样本
-         * - ``runner.weight_sync_interval`` / ``runner.save_interval``
-           - 每 20 个训练步同步权重并保存 checkpoint
+         默认只保留成功回合，训练只使用非 padding 帧全部由人工接管的动作窗口。每采集 1,000 动作步交付一轮已完成回合；按 **X** 或等待再次按 **B** 时，数据不一定立即交付。交付可能造成控制停顿。退出前确认需要的回合已保存到 ``online_lerobot``\ ，尚未交付的回合可能丢失。
 
-      在 TensorBoard 中查看 ``train/dagger/actor_loss`` 和 ``train/lerobot_dataset/logical_samples``，确认数据已进入训练。收到的轨迹保存在本次日志目录的 ``online_lerobot`` 下，checkpoint 位于实验目录的 ``checkpoints`` 下。每次启动使用独立日志目录。
+      .. dropdown:: 训练参数
 
-      按 Ctrl+C 请求停止，程序会请求训练环境停止，并等待当前环境调用结束后关闭机械臂。退出前确认已完成的数据已保存；尚未交付的轨迹不保证落盘。
+         .. list-table::
+            :header-rows: 1
+            :widths: 55 45
+
+            * - 配置项
+              - 默认值与含义
+            * - ``actor.micro_batch_size`` / ``actor.global_batch_size``
+              - 8 / 256；每张 GPU 每个 micro-batch 处理 8 个样本，通过梯度累积和多卡汇总，每次优化器更新共用 256 个样本
+            * - ``actor.optim.lr`` / ``actor.optim.lr_warmup_steps``
+              - 5e-5 / 80；预热后学习率恒定
+            * - ``algorithm.dagger.online_lerobot.min_frames``
+              - 达到 2,000 个有效训练样本后开始训练
+            * - ``algorithm.dagger.online_lerobot.rolling_lerobot_window_size``
+              - 保留最近 30,000 个训练样本
+            * - ``runner.weight_sync_interval`` / ``runner.save_interval``
+              - 每 20 个训练步同步权重并保存 checkpoint
+
+      启动脚本自动创建 ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` 作为 ``<log_dir>``\ 。若用 ``RLINF_LOG_DIR`` 指定目录，每轮实验需使用不同目录。在 GPU 主机查看：
+
+      - 已收到的回合：``<log_dir>/online_lerobot/``\ 。
+      - checkpoint：``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt``\ 。
 
 结果与常见问题
 --------------
 
-合并后的数据集保存在 ``$RUN/lerobot_merged``，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。SFT 训练可用 ``tensorboard --logdir ./logs/arx5_sft --port 6006`` 查看曲线，指标说明与独立评估选项见 :doc:`../../reference/metrics` 和 :doc:`../../evaluations/guides/realworld`。
+合并后的数据集保存在 ``$RUN/lerobot_merged``\ ，逐帧图像、元数据与 MP4 预览保存在 ``$RUN/formatted_samples``\ 。训练前先抽查导出的 MP4 视频，确认相机朝向与示教质量。SFT 与 DAgger 可用 ``tensorboard --logdir ./logs --port 6006`` 查看曲线，指标说明与独立评估选项见 :doc:`../../reference/metrics` 和 :doc:`../../evaluations/guides/realworld`。
+
+DAgger 可查看 ``train/dagger/actor_loss`` 和 ``train/lerobot_dataset/logical_samples``\ ，确认训练进度和有效样本数。
 
 .. list-table::
    :header-rows: 1
