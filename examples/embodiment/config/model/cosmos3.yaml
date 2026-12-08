@@ -1,5 +1,6 @@
 # Native Cosmos3 LIBERO policy; model_path accepts the converted base DCP.
 model_type: cosmos3
+task: dagger
 precision: bf16
 is_lora: false
 add_value_head: false

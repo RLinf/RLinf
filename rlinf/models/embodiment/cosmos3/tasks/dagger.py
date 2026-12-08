@@ -12,32 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FSDP DAgger training for a Cosmos3 student."""
+"""Cosmos3 DAgger policy and training components."""
 
 from __future__ import annotations
 
 import asyncio
 import bisect
+import json
+import math
 import queue
+import random
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+from omegaconf import open_dict
 
 from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
 from rlinf.models import get_model
 from rlinf.models.embodiment.cosmos3 import load_inference_checkpoint
+from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
+from rlinf.models.embodiment.cosmos3.transforms import (
+    CONCAT_VIEW_DESCRIPTION,
+    as_uint8_bhwc,
+    resize_camera_frames,
+)
+from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
 from rlinf.scheduler import Worker
 from rlinf.utils import drq
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.utils.nested_dict_process import put_tensor_device, split_dict_to_chunk
+from rlinf.utils.utils import collect_param_names_need_sync
 from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
     AsyncEmbodiedDAGGERFSDPPolicy,
 )
@@ -48,30 +61,246 @@ logger = get_logger()
 
 def _weight_sync_param_names(module: torch.nn.Module) -> list[str]:
     """Resolve Cosmos checkpoint-wrapper names in the outermost model state dict."""
-    # Checkpoint wrappers rewrite parameter names. Resolve their serialized keys
-    # by tensor identity, including every alias of a tied weight or buffer.
-    state = module.state_dict(keep_vars=True)
-    names_by_id: dict[int, list[str]] = {}
-    for name, tensor in state.items():
-        names_by_id.setdefault(id(tensor), []).append(name)
+    named_tensors = dict(module.named_parameters(remove_duplicate=False))
+    named_tensors.update(module.named_buffers(remove_duplicate=False))
+    serialized_names: dict[int, list[str]] = {}
+    for name, tensor in module.state_dict(keep_vars=True).items():
+        serialized_names.setdefault(id(tensor), []).append(name)
 
-    trainable_names = set()
-    for param in module.parameters():
-        if param.requires_grad:
-            trainable_names.update(names_by_id[id(param)])
+    # Activation checkpoint wrappers can rename tensors in the state dict.
+    # Include every serialized alias of the weights selected by the FSDP syncer.
+    return list(
+        dict.fromkeys(
+            alias
+            for name in collect_param_names_need_sync(module)
+            for alias in serialized_names[id(named_tensors[name])]
+        )
+    )
 
-    buffer_names = set()
-    for submodule in module.modules():
-        for name, buffer in submodule.named_buffers(
-            recurse=False, remove_duplicate=False
-        ):
-            if name not in submodule._non_persistent_buffers_set:
-                buffer_names.update(names_by_id[id(buffer)])
 
-    buffer_names.difference_update(trainable_names)
-    return [name for name in state if name in trainable_names] + [
-        name for name in state if name in buffer_names
-    ]
+class Cosmos3DAgger(Cosmos3Policy):
+    """Train the native Cosmos3 policy on expert-labeled LeRobot windows."""
+
+    def prepare_lerobot_sft_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Pack LeRobot expert actions and cameras for native Cosmos3 supervision."""
+        raw7 = torch.as_tensor(batch["actions"]).detach().to(dtype=torch.float32)
+        pad = torch.as_tensor(batch["actions_is_pad"])
+        pad_cpu = pad.cpu()
+        pad = pad.to(device=raw7.device)
+        # Episode padding can contain repeated actions or NaNs; neither is a label.
+        raw7 = raw7.masked_fill(pad.unsqueeze(-1), 0)
+
+        from cosmos_framework.data.generator.action.utils.action_processing import (
+            pad_action_to_max_dim,
+        )
+        from cosmos_framework.data.generator.action.utils.pose_utils import (
+            convert_rotation,
+        )
+
+        raw10 = torch.cat(
+            [
+                raw7[..., :3],
+                convert_rotation(raw7[..., 3:6], "axisangle", "rot6d"),
+                raw7[..., 6:7],
+            ],
+            dim=-1,
+        )
+        normalizer = self._get_action_normalizer()
+        normalized = normalizer.normalize_action(raw10).detach().to(dtype=torch.float32)
+        actions = pad_action_to_max_dim(
+            normalized, int(self.omni.config.max_action_dim)
+        )
+        actions = actions.masked_fill(pad.unsqueeze(-1), 0)
+
+        data = self._prepare_sft_observation_batch(batch, raw10, pad_cpu)
+        data["action"] = [[sample.contiguous()] for sample in actions]
+        data["sequence_plan"] = [
+            replace(
+                plan, condition_frame_indexes_action=torch.where(sample_pad)[0].tolist()
+            )
+            for plan, sample_pad in zip(data["sequence_plan"], pad_cpu, strict=True)
+        ]
+        return data
+
+    def _prepare_sft_observation_batch(
+        self,
+        batch: Mapping[str, Any],
+        raw_actions: torch.Tensor,
+        action_padding: torch.Tensor,
+    ) -> dict[str, Any]:
+        """Build only the native training inputs, batching image transforms by mode."""
+        from cosmos_framework.data.generator.action.utils.action_spec import (
+            Gripper,
+            Pos,
+            Rot,
+            build_action_spec,
+        )
+        from cosmos_framework.data.generator.action.utils.domain_utils import (
+            get_domain_id,
+        )
+        from cosmos_framework.data.generator.action.utils.json_formatter import (
+            ActionPromptJsonFormatter,
+        )
+        from cosmos_framework.data.generator.action.utils.pose_utils import (
+            compute_idle_frames,
+        )
+        from cosmos_framework.data.generator.action.utils.transforms import (
+            build_sequence_plan_from_mode,
+            find_closest_target_size,
+            reflection_pad_to_target,
+        )
+        from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+            _MAX_NUM_TOKENS,
+        )
+        from cosmos_framework.utils.generator.data_utils import (
+            get_vision_data_resolution,
+        )
+
+        cfg = self._rollout_config
+        device = self.device
+        horizon = int(cfg.get("num_frames", 17)) - 1
+        image_size = int(cfg.get("image_size", 256))
+        fps = int(cfg.get("fps", 20))
+
+        joint = cfg.get("sft_objective") == "joint"
+        cameras = [(batch["image"], batch["vision_images"] if joint else None)]
+        if batch.get("wrist_image") is not None:
+            cameras.append(
+                (
+                    batch["wrist_image"],
+                    batch.get("vision_wrist_images") if joint else None,
+                )
+            )
+        batch_size = len(cameras[0][0])
+        tasks = batch["task"]
+        if isinstance(tasks, str):
+            tasks = [tasks] * batch_size
+
+        valid = (
+            torch.as_tensor(batch["vision_valid"], device="cpu").tolist()
+            if joint
+            else [False] * batch_size
+        )
+        modes = ["wam" if has_clip else "policy" for has_clip in valid]
+        viewpoint = "concat_view" if len(cameras) == 2 else "third_person_view"
+        formatter = ActionPromptJsonFormatter()
+        fps_tensor = torch.tensor(fps, dtype=torch.long)
+        domain_id = torch.tensor(get_domain_id("libero"), dtype=torch.long)
+        spec = build_action_spec(Pos(), Rot("rot6d"), Gripper())
+        idle_frames = [
+            compute_idle_frames(
+                action[~sample_pad],
+                spec,
+                eps_t=5e-3 / fps,
+                eps_r=math.radians(1.5) / fps,
+                eps_g=1e-2,
+                joint_threshold=5e-3 / fps,
+                min_streak=3,
+            )
+            for action, sample_pad in zip(
+                raw_actions.detach().cpu(), action_padding, strict=True
+            )
+        ]
+        dropout_rate = float(cfg.get("sft_cfg_dropout_rate", 0.1))
+        prepared = {}
+        for mode in ("wam", "policy"):
+            indices = [
+                index for index, item_mode in enumerate(modes) if item_mode == mode
+            ]
+            if not indices:
+                continue
+            frame_count = horizon + 1 if mode == "wam" else 1
+            views = []
+            for current, clip in cameras:
+                if mode == "wam":
+                    frames = torch.as_tensor(clip).to(device, non_blocking=True)
+                    if len(indices) != batch_size:
+                        frames = frames[indices]
+                    frames = frames.flatten(0, 1)
+                    # Cached camera frames already have the target uint8 NCHW layout.
+                    if (
+                        frames.dtype == torch.uint8
+                        and frames.shape[1:] == (3, image_size, image_size)
+                        and frames.shape[-1] != 3
+                        and frames.is_contiguous()
+                    ):
+                        views.append(frames)
+                        continue
+                    frames = as_uint8_bhwc(frames, device=device)
+                else:
+                    frames = as_uint8_bhwc(current, device=device)[indices]
+                views.append(resize_camera_frames(frames, image_size))
+
+            video = torch.cat(views, dim=-1) if len(views) > 1 else views[0]
+            del views, frames
+            height, width = video.shape[-2:]
+            resolution = cfg.get("resolution")
+            if resolution is None:
+                resolution = get_vision_data_resolution((height, width))
+            target_w, target_h = find_closest_target_size(height, width, resolution)
+            resized = reflection_pad_to_target(
+                {"video": video}, ["video"], True, target_w, target_h
+            )
+            video = (
+                resized["video"]
+                .unflatten(0, (len(indices), frame_count))
+                .transpose(1, 2)
+                .contiguous()
+            )
+            for index, sample in zip(indices, video, strict=True):
+                caption_data = {
+                    "ai_caption": random.choice(
+                        [
+                            part.strip()
+                            for part in tasks[index].split(" | ")
+                            if part.strip()
+                        ]
+                        or [tasks[index]]
+                    ),
+                    "viewpoint": viewpoint,
+                    "video": sample,
+                    "video_num_frames": horizon + 1,
+                    "image_size": resized["image_size"],
+                    "conditioning_fps": fps_tensor,
+                    "idle_frames": idle_frames[index],
+                    "idle_frames_total": horizon,
+                    "mode": mode,
+                }
+                if len(cameras) == 2:
+                    caption_data["additional_view_description"] = (
+                        CONCAT_VIEW_DESCRIPTION
+                    )
+                caption = json.dumps(formatter(caption_data)["ai_caption"])
+                if dropout_rate > 0 and random.random() < dropout_rate:
+                    caption = ""
+                plan = build_sequence_plan_from_mode(
+                    mode=mode, video_length=frame_count, action_length=horizon
+                )
+                prepared[index] = (sample, resized["image_size"], plan, caption)
+
+        videos, sizes, plans, captions = zip(
+            *(prepared[i] for i in range(batch_size)), strict=True
+        )
+        tokens = self.omni.tokenize_text(
+            list(captions),
+            pad_token_id=-1,
+            device="cpu",
+            is_video=False,
+            use_system_prompt=False,
+        )
+        tokens = tokens[:, :_MAX_NUM_TOKENS]
+        return {
+            self.omni.input_video_key: [[video] for video in videos],
+            "text_token_ids": [
+                [row[row != -1].to(dtype=torch.long).contiguous()] for row in tokens
+            ],
+            "image_size": torch.stack(sizes),
+            "sequence_plan": list(plans),
+            "mode": modes,
+            "raw_action_dim": [torch.tensor(10, dtype=torch.long)] * batch_size,
+            "conditioning_fps": [fps_tensor] * batch_size,
+            "domain_id": [domain_id] * batch_size,
+        }
 
 
 class Cosmos3InMemoryArrowStore(InMemoryArrowStore):
@@ -302,12 +531,16 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
     """Train on expert actions and optional future video with the native Cosmos loss."""
 
     def model_provider_func(self) -> torch.nn.Module:
+        model_cfg = self.cfg.actor.model
+        # Older DAgger configurations predate the model task field.
+        if "task" not in model_cfg:
+            model_cfg = model_cfg.copy()
+            with open_dict(model_cfg):
+                model_cfg.task = "dagger"
+        model = get_model(model_cfg)
         checkpoint = self.cfg.runner.get("ckpt_path")
         if checkpoint:
-            model = get_model(self.cfg.actor.model)
             load_inference_checkpoint(model, checkpoint)
-        else:
-            model = super().model_provider_func()
         # Checkpoint wrappers serialize different names from named_parameters().
         self._cosmos_sync_names = _weight_sync_param_names(model)
         return model
@@ -476,8 +709,7 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
         successful = bool(torch.isfinite(torch.as_tensor(grad_norm)).all())
         if successful:
             self.lr_scheduler.step()
-            self.update_step += 1
-            self.model.set_global_step(self.update_step)
+            self.model.set_global_step(self.lr_scheduler.last_epoch)
         self.optimizer.zero_grad(set_to_none=True)
         # Defer host reads until the optimizer has finished with the gradients.
         actor_losses = []
@@ -503,49 +735,6 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
             }
         )
         return result
-
-    @Worker.timer("run_training")
-    def run_training(self):
-        """Run DAgger updates with replay-buffer samples."""
-        if self.cfg.actor.get("enable_offload", False):
-            self.load_param_and_grad(self.device)
-            self.load_optimizer(self.device)
-        if not self.enable_online_lerobot:
-            min_buffer_size = self.cfg.algorithm.replay_buffer.get(
-                "min_buffer_size", 100
-            )
-            if not self.replay_buffer.is_ready(min_buffer_size):
-                self.log_on_first_rank(
-                    f"Replay buffer size {len(self.replay_buffer)} < {min_buffer_size}, skipping training"
-                )
-                return {}
-        elif self._skip_lerobot_training():
-            return {}
-        self._begin_sft_updates()
-        metrics = {}
-        for _ in range(self.cfg.algorithm.get("update_epoch", 1)):
-            append_to_dict(metrics, self.update_one_epoch())
-        return self._finish_sft_updates(metrics)
-
-    def _begin_sft_updates(self):
-        assert (
-            self.cfg.actor.global_batch_size
-            % (self.cfg.actor.micro_batch_size * self._world_size)
-            == 0
-        )
-        self.gradient_accumulation = (
-            self.cfg.actor.global_batch_size
-            // self.cfg.actor.micro_batch_size
-            // self._world_size
-        )
-
-        self.model.train()
-
-    def _finish_sft_updates(self, metrics):
-        self.torch_platform.synchronize()
-        torch.distributed.barrier()
-        self.torch_platform.empty_cache()
-        return self.process_train_metrics(metrics)
 
     def load_checkpoint(self, load_base_path):
         super().load_checkpoint(load_base_path)
@@ -614,29 +803,20 @@ class Cosmos3AsyncDAggerActor(AsyncEmbodiedDAGGERFSDPPolicy, Cosmos3DAggerActor)
                 max_trajectories=self.cfg.actor.get("recv_drain_max_trajectories", 1024)
             )
             if await self.replay_buffer.is_ready_async(min_buffer_size):
-                return
+                break
             await asyncio.sleep(1)
+        if self.should_stop:
+            raise asyncio.CancelledError
 
-    @Worker.timer("run_training")
     async def run_training(self):
-        if self.cfg.actor.get("enable_offload", False):
-            self.load_param_and_grad(self.device)
-            self.load_optimizer(self.device)
-        if not self.enable_online_lerobot:
-            await self._wait_for_replay_buffer_ready(
-                self.cfg.algorithm.replay_buffer.get("min_buffer_size", 100)
-            )
-        elif self._skip_lerobot_training():
-            return {}
         if self.should_stop:
             return {}
-
-        self._begin_sft_updates()
-        metrics = {}
-        for _ in range(self.cfg.algorithm.get("update_epoch", 1)):
-            await asyncio.sleep(0)
-            append_to_dict(metrics, self.update_one_epoch())
-        return self._finish_sft_updates(metrics)
+        try:
+            return await super().run_training()
+        except asyncio.CancelledError:
+            if self.should_stop:
+                return {}
+            raise
 
     async def stop(self):
         self.should_stop = True
@@ -644,3 +824,15 @@ class Cosmos3AsyncDAggerActor(AsyncEmbodiedDAGGERFSDPPolicy, Cosmos3DAggerActor)
             await self._receiver_future
         elif self.enable_online_lerobot:
             await asyncio.to_thread(self._archive_pending_lerobot_episodes)
+
+
+class Cosmos3AsyncDAggerRunner(AsyncEmbodiedRunner):
+    """Publish Cosmos3 actor versions with each rollout weight sync."""
+
+    def update_rollout_weights(self, no_wait: bool = False) -> None:
+        self.actor.set_global_step(self.global_step).wait()
+        super().update_rollout_weights(no_wait=no_wait)
+
+    def run(self) -> None:
+        super().run()
+        self._finish_run()
