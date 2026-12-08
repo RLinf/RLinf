@@ -121,3 +121,46 @@ Release both Grip controls and the Y and B buttons first. Each Grip controls its
 Tap Y to toggle the left gripper or B to toggle the right. Real PICO collection starts with both gripper targets at 100 mm. The first tap commands 0 mm and the next commands 100 mm. Holding a button counts once. Both buttons work with Grip released. A stream gap over 0.25 seconds clears the anchors. Return the controls to neutral before clutching again.
 
 Move into position during preview. Press X on the left controller to record and press X again to save. The real collector returns to preview after each save. Tap A on the right controller to return both arms to the front preset. On arrival, both grippers receive the 100 mm open target. When the arms settle, press X for the next take, or skip A and start the next take directly. The program exits after saving the twentieth take. Each stored action is the target the native driver accepted. If the headset reboots and its source clock resets, restart the publisher and collector. See the `standalone pose mapping <https://github.com/BAWANGLONGB/teleop/blob/8373d727c99fd5b8a6530e5e716ecd5a7531a1c9/src/xr_marvin_teleop/control/mapping.py>`_ for the controller math.
+
+Evaluate Pi0 across Two Hosts
+-----------------------------
+
+Use one GPU host for inference and one Tianji control host for the environment. Check out the same RLinf revision on both hosts. Activate the OpenPI environment on the GPU host and the Tianji environment on the control host.
+
+Start a dedicated Ray cluster. Use the GPU host as rank 0 and the control host as rank 1. Run each command on its respective host.
+
+.. code-block:: bash
+
+   RLINF_NODE_RANK=0 ray start --head --port=6389
+
+.. code-block:: bash
+
+   export RAY_ADDRESS="<gpu-ip>:6389"
+   RLINF_NODE_RANK=1 ray start --address="$RAY_ADDRESS"
+
+On the GPU host, point RLinf at the control host's Python and source checkout. Set the model path and normalization statistics from the same fine-tuning run.
+
+.. code-block:: bash
+
+   export RAY_ADDRESS="<gpu-ip>:6389"
+   export TIANJI_NUC_PYTHON="<control-host-venv>/bin/python"
+   export TIANJI_NUC_REPO="<control-host-rlinf-checkout>"
+   export TIANJI_PI0_MODEL_PATH="<model-directory>"
+   export TIANJI_PI0_NORM_STATS="<norm-stats-json>"
+   bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval \
+     env.eval.max_episode_steps=4 env.eval.max_steps_per_rollout_epoch=4
+
+This evaluation uses dummy observations on the control host and executes one chunk of four 14-value actions. To check the same model against a recorded camera frame, pass an episode Parquet file to the replay tool on the GPU host.
+
+.. code-block:: bash
+
+   python toolkits/realworld_check/replay_tianji_pi0.py "<episode-parquet>" --frame 0
+
+For a physical run, set `TIANJI_SDK_ROOT` and `TIANJI_FRONT_MODEL` on the GPU host to the runtime and station-model paths on the control host. Set `TIANJI_PROFILE` to a controller profile on the control host if required. Check that the collection reference in `realworld_tianji_pi0_eval_real_4step.yaml` matches your checkpoint and fixture. The physical configuration returns to the collection preset, prepares the right wrist view, and waits three seconds before inference. After checking the work area, emergency stop, gripper clearance, and arm mapping, enable the hardware with the configuration overrides shown below.
+
+.. code-block:: bash
+
+   station=cluster.node_groups.1.hardware.configs.0
+   bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval_real_4step \
+     "$station.enable_hardware=true" "$station.confirmed_estop=true" \
+     "$station.confirmed_joint_mapping=true" "$station.confirmed_robot_model=CCS-680"

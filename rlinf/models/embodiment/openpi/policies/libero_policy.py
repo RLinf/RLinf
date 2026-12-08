@@ -52,6 +52,7 @@ class LiberoInputs(transforms.DataTransformFn):
     # Determines which model will be used.
     # Do not change this for your own dataset.
     model_type: _model.ModelType
+    wrist_from_extra_view: bool = False
 
     def __call__(self, data: dict) -> dict:
         # Possibly need to parse images to uint8 (H,W,C) since LeRobot automatically
@@ -66,7 +67,14 @@ class LiberoInputs(transforms.DataTransformFn):
         # replace it with zeros like we do for the
         # right wrist image below.
         base_image = _parse_image(data["observation/image"])
-        wrist_image = _parse_image(data["observation/wrist_image"])
+        if self.wrist_from_extra_view and "observation/extra_view_image" in data:
+            # RealEnv stacks non-primary views along the first per-sample axis.
+            views = np.asarray(data["observation/extra_view_image"])
+            if views.ndim != 4 or views.shape[0] != 1:
+                raise ValueError(f"Expected one secondary camera, got {views.shape}")
+            wrist_image = _parse_image(views[0])
+        else:
+            wrist_image = _parse_image(data["observation/wrist_image"])
 
         # Create inputs dict. Do not change the keys in the dict below.
         inputs = {
@@ -110,9 +118,12 @@ class LiberoOutputs(transforms.DataTransformFn):
     For your own dataset, you can copy this class and modify the action dimension based on the comments below.
     """
 
+    action_dim: int = 7
+
     def __call__(self, data: dict) -> dict:
-        # Only return the first N actions -- since we padded actions above to fit the model action
-        # dimension, we need to now parse out the correct number of actions in the return dict.
-        # For Libero, we only return the first 7 actions (since the rest is padding).
-        # For your own dataset, replace `7` with the action dimension of your dataset.
-        return {"actions": np.asarray(data["actions"][:, :7])}
+        actions = np.asarray(data["actions"])
+        if not 0 < self.action_dim <= actions.shape[-1]:
+            raise ValueError(
+                f"Cannot decode {self.action_dim} of {actions.shape[-1]} actions"
+            )
+        return {"actions": actions[:, : self.action_dim]}

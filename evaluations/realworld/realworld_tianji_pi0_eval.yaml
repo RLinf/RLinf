@@ -1,0 +1,26 @@
+defaults:
+  - env/realworld_tianji_tcp@env.eval
+  - model/pi0@rollout.model
+  - tianji/pi0_dual_node
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  node_groups:
+    - label: gpu
+      node_ranks: 0
+    - label: tianji
+      node_ranks: 1
+      env_configs: ${tianji_node_env.nuc}
+      hardware:
+        type: Tianji
+        configs:
+          - node_rank: 1
+            enable_hardware: false
