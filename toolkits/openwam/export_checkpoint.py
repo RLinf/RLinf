@@ -81,16 +81,17 @@ def load_policy_state_dict(rlinf_checkpoint: Path) -> dict[str, Any]:
     """Return the full ``OpenWAMPolicy`` state dict saved by the FSDP actor."""
     import torch
 
+    # torch_npu's torch.load(..., mmap=True) requires a str filename, not Path.
     if rlinf_checkpoint.is_file():
         return torch.load(
-            rlinf_checkpoint, map_location="cpu", mmap=True, weights_only=False
+            str(rlinf_checkpoint), map_location="cpu", mmap=True, weights_only=False
         )
     full_weights = rlinf_checkpoint / "actor" / "model_state_dict" / "full_weights.pt"
     if not full_weights.is_file():
         full_weights = rlinf_checkpoint / "model_state_dict" / "full_weights.pt"
     if full_weights.is_file():
         return torch.load(
-            full_weights, map_location="cpu", mmap=True, weights_only=False
+            str(full_weights), map_location="cpu", mmap=True, weights_only=False
         )
 
     dcp_dir = rlinf_checkpoint / "actor" / "dcp_checkpoint"
