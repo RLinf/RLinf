@@ -2008,11 +2008,13 @@ def test_training_step_mtp_metric_requires_opt_in(
     import rlinf.workers.megatron_worker as worker_module
     from rlinf.scheduler import Worker
     from rlinf.utils.logging import get_logger
+    from rlinf.utils.utils import masked_mean
 
     actor = mtp_configured_actor
     actor.role = "actor"
     actor.cfg = OmegaConf.create({"algorithm": {"n_minibatches": 1}})
     actor.enable_dynamic_batch_size = False
+    actor.loss_agg_func = masked_mean
     actor.use_profiler = False
     actor.total_batch_size_per_dp = 1
     actor._logger = get_logger()
@@ -3043,3 +3045,1824 @@ def test_chunked_lm_head_accumulates_low_precision_main_grad_in_fp32(
             torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
         else:
             assert weight.grad is None
+
+
+def _fake_fwd_bwd(
+    forward_step_func,
+    data_iterator,
+    model,
+    num_microbatches,
+    forward_only,
+    seq_length,
+    micro_batch_size,
+    collect_non_loss_data,
+):
+    outputs = []
+    for _ in range(num_microbatches):
+        out, loss_fn = forward_step_func(data_iterator, model[0])
+        loss, metrics = loss_fn(out)
+        (loss / num_microbatches).backward()
+        outputs.append(metrics)
+    return outputs
+
+
+class _ValueStage(torch.nn.Module):
+    pre_process = post_process = True
+
+    def __init__(self, init_w: torch.Tensor):
+        super().__init__()
+        self.weight = torch.nn.Parameter(init_w.clone())
+
+    def forward(self, input_ids, attention_mask, position_ids, packed_seq_params):
+        hidden = torch.nn.functional.one_hot(input_ids, 3).float()
+        return hidden @ self.weight
+
+
+def _build_single_turn_megatron_tokens(
+    attn_lens: list[int],
+    resp_lens: list[int],
+):
+    n = len(attn_lens)
+    input_ids = torch.zeros((n, 10), dtype=torch.long)
+    attention_mask = torch.zeros((n, 10), dtype=torch.bool)
+    response_mask = torch.zeros((n, 10), dtype=torch.bool)
+    for i, (alen, rlen) in enumerate(zip(attn_lens, resp_lens)):
+        start = 5 - (alen - rlen)
+        input_ids[i, start : 5 + rlen] = (torch.arange(alen) + i) % 3
+        attention_mask[i, start : 5 + rlen] = True
+        response_mask[i, 5 : 5 + rlen] = True
+    position_ids = torch.cumsum(attention_mask.long(), dim=-1) - 1
+    position_ids.masked_fill_(~attention_mask, 0)
+    return {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "position_ids": position_ids,
+        "response_mask": response_mask,
+    }
+
+
+def _build_single_turn_megatron_batch(
+    base_weight: torch.Tensor,
+    attn_lens: list[int],
+    resp_lens: list[int],
+    adv_vals: list[float],
+    row_shifts: list[float],
+    ref_shifts: list[float] | None = None,
+):
+    batch = _build_single_turn_megatron_tokens(attn_lens, resp_lens)
+    input_ids = batch["input_ids"]
+    response_mask = batch["response_mask"]
+    advantages = response_mask[:, -5:].float() * torch.tensor(adv_vals)[:, None]
+    with torch.no_grad():
+        logits = base_weight.T[input_ids[:, -6:-1]] / 0.8
+        base_lp = (
+            logits.log_softmax(-1)
+            .gather(-1, input_ids[:, -5:].unsqueeze(-1))
+            .squeeze(-1)
+        )
+        old_lp = torch.where(
+            response_mask[:, -5:],
+            base_lp + torch.tensor(row_shifts)[:, None],
+            0.0,
+        )
+    batch.update(
+        {
+            "advantages": advantages,
+            "recomputed_logprobs": old_lp,
+            "rollout_logprobs": old_lp,
+        }
+    )
+    if ref_shifts is not None:
+        batch["ref_logprobs"] = torch.where(
+            response_mask[:, -5:],
+            base_lp - torch.tensor(ref_shifts)[:, None],
+            0.0,
+        )
+    return batch
+
+
+def _seed_ragged_logprobs(
+    batch: dict,
+    logits_fn,
+    temperature: float,
+    row_shifts,
+    ref_shifts=None,
+):
+    batch["rollout_logprobs"] = []
+    if ref_shifts is not None:
+        batch["ref_logprobs"] = []
+    ref_iter = ref_shifts if ref_shifts is not None else [None] * len(row_shifts)
+    with torch.no_grad():
+        for row, mask, r_shift, ref_shift in zip(
+            batch["input_ids"], batch["response_mask"], row_shifts, ref_iter
+        ):
+            lp = torch.zeros(len(row), dtype=torch.float)
+            if len(row) > 1:
+                logits = logits_fn(row[:-1]) / temperature
+                lp[1:] = (
+                    logits.log_softmax(-1).gather(-1, row[1:].unsqueeze(-1)).squeeze(-1)
+                )
+            batch["rollout_logprobs"].append(
+                torch.where(mask, lp + r_shift, torch.zeros_like(lp))
+            )
+            if ref_shift is not None:
+                batch["ref_logprobs"].append(
+                    torch.where(mask, lp - ref_shift, torch.zeros_like(lp))
+                )
+
+
+def _build_folded_ma_megatron_batch(base_weight: torch.Tensor, temperature: float):
+    folded = DynamicRolloutResult(
+        num_sequence=3,
+        group_size=2,
+        idx_to_traj=[0, 0, 1],
+        input_ids=[
+            [0, 1, 2, 1],
+            [0, 1, 2, 1, 0, 2, 1, 2, 0, 1, 2, 0],
+            [1, 2, 0, 1],
+        ],
+        prompt_lengths=[2, 6, 2],
+        response_lengths=[2, 6, 2],
+        is_end=[False, True, True],
+        rewards=[1.0, 1.0, 0.0],
+    ).to_actor_batch()
+    folded["advantages"] = [
+        m.float() * v for m, v in zip(folded["response_mask"], [1.0, 1.0, -0.8])
+    ]
+    folded["loss_scales"] = [m.float() for m in folded["response_mask"]]
+    _seed_ragged_logprobs(
+        folded, lambda ids: base_weight.T[ids], temperature, (-0.35, 0.05, 0.08)
+    )
+    return folded
+
+
+def _make_ma_megatron_actor(
+    *,
+    dynamic: bool,
+    encoder_seq_length: int = 24,
+    max_tokens_per_mbs: int = 12,
+    use_valid_token_scale: bool = False,
+    loss_scales: list[str] | None = None,
+    pack_traj: bool = True,
+    calculate_entropy: bool = True,
+    kl_beta: float = 0.1,
+    model=None,
+    torch_platform=None,
+):
+    from rlinf.algorithms.registry import get_loss_scales
+    from rlinf.utils.utils import masked_mean
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+    actor = MAMegatronActor.__new__(MAMegatronActor)
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning"},
+            "actor": {
+                "pack_traj": pack_traj,
+                "model": {"encoder_seq_length": encoder_seq_length},
+            },
+            "algorithm": {
+                "sampling_params": {"temperature": 0.8},
+                "loss_type": "actor",
+                "entropy_bonus": 0.03 if calculate_entropy else 0.0,
+                "use_valid_token_scale": use_valid_token_scale,
+                "early_stop_imp_ratio": None,
+                "loss_scales": list(loss_scales or ()),
+            },
+        }
+    )
+    actor.pack_traj = pack_traj
+    actor.loss_scale_fns = get_loss_scales(list(loss_scales or ()))
+    actor.transformer_config = SimpleNamespace(
+        sequence_parallel=False, microbatch_group_size_per_vp_stage=1
+    )
+    actor.trains_mtp = False
+    actor.tokenizer = SimpleNamespace(eos_token_id=0)
+    actor.clip_ratio_c = 3.0
+    actor.clip_ratio_low = actor.clip_ratio_high = 0.2
+    actor.lm_head_chunk_size = 0
+    actor.calculate_entropy = actor.calculate_entropy_loss = calculate_entropy
+    actor.kl_beta = kl_beta
+    actor.kl_penalty_type = "low_var_kl"
+    actor.loss_agg_func = masked_mean
+    actor.torch_platform = torch_platform
+    actor.use_profiler = False
+    actor.max_tokens_per_mbs = max_tokens_per_mbs
+    actor.enable_dynamic_batch_size = dynamic
+    actor.log_debug = lambda *args, **kwargs: None
+    actor._get_num_microbatches = lambda b, fo: len(b["input_ids"])
+    actor.make_data_iterator_list = lambda it: it
+    if model is not None:
+        actor.model = [model]
+    return actor
+
+
+def _make_megatron_critic(
+    init_vw: torch.Tensor,
+    *,
+    multi_agent: bool = False,
+    agg_name: str = "token-mean",
+    dynamic: bool = False,
+    mbs: int = 1,
+    use_valid_token_scale: bool = False,
+    max_tokens_per_mbs: int = 18,
+    encoder_seq_length: int = 10,
+    num_microbatches_fn=None,
+):
+    from rlinf.utils.utils import get_loss_agg_func
+    from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
+    from rlinf.workers.critic.megatron_critic_worker import MegatronCritic
+
+    cls = MAMegatronCritic if multi_agent else MegatronCritic
+    critic = cls.__new__(cls)
+    critic_cfg = (
+        {"model": {"encoder_seq_length": encoder_seq_length}}
+        if multi_agent
+        else {"micro_batch_size": mbs}
+    )
+    critic.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning"},
+            "critic": critic_cfg,
+            "algorithm": {
+                "loss_agg_func": agg_name,
+                "use_valid_token_scale": use_valid_token_scale,
+                "value_cliprange": 0.2,
+            },
+        }
+    )
+    critic.role_cfg = critic.cfg.critic
+    if not multi_agent:
+        critic.response_len = 5
+    else:
+        critic.torch_device_type = "cpu"
+    critic.value_clip = 0.2
+    critic.transformer_config = SimpleNamespace(
+        sequence_parallel=False, microbatch_group_size_per_vp_stage=1
+    )
+    critic.loss_agg_func = get_loss_agg_func(agg_name)
+    critic.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+    critic.use_profiler = False
+    critic.max_tokens_per_mbs = max_tokens_per_mbs
+    critic.enable_dynamic_batch_size = dynamic
+    critic.log_debug = lambda *args, **kwargs: None
+    critic._get_num_microbatches = num_microbatches_fn or (
+        (lambda b, fo: len(b["input_ids"]))
+        if multi_agent
+        else (lambda b, fo: len(b["input_ids"]) // mbs)
+    )
+    critic.make_data_iterator_list = lambda it: it
+    model = _ValueStage(init_vw)
+    critic.model = [model]
+    return critic, model
+
+
+def _make_single_turn_megatron_actor(
+    base_weight: torch.Tensor,
+    agg_name: str,
+    dynamic: bool,
+    mbs: int,
+    *,
+    use_valid_token_scale: bool = False,
+    max_tokens_per_mbs: int = 18,
+    calculate_entropy: bool = False,
+    kl_beta: float = 0.0,
+    log_logprob_diagnostics: bool = False,
+):
+    from omegaconf import OmegaConf
+
+    from rlinf.utils.utils import get_loss_agg_func
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+
+    actor = MegatronActor.__new__(MegatronActor)
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning"},
+            "actor": {"micro_batch_size": mbs},
+            "algorithm": {
+                "sampling_params": {"temperature": 0.8},
+                "loss_type": "actor",
+                "loss_agg_func": agg_name,
+                "entropy_bonus": 0.03 if calculate_entropy else 0.0,
+                "use_valid_token_scale": use_valid_token_scale,
+                "early_stop_imp_ratio": None,
+                "log_logprob_diagnostics": log_logprob_diagnostics,
+            },
+        }
+    )
+    actor.role_cfg = actor.cfg.actor
+    actor.response_len = 5
+    actor.average_response_len = 5
+    actor.encoder_seq_length = 10
+    actor.variable_seq_lengths = True
+    actor.transformer_config = SimpleNamespace(
+        sequence_parallel=False, microbatch_group_size_per_vp_stage=1
+    )
+    actor.trains_mtp = False
+    actor.clip_ratio_c = 3.0
+    actor.clip_ratio_low = actor.clip_ratio_high = 0.2
+    actor.lm_head_chunk_size = 0
+    actor.calculate_entropy = actor.calculate_entropy_loss = calculate_entropy
+    actor.kl_beta = kl_beta
+    actor.kl_penalty_type = "low_var_kl"
+    actor.loss_agg_func = get_loss_agg_func(agg_name)
+    actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+    actor.use_profiler = False
+    actor.max_tokens_per_mbs = max_tokens_per_mbs
+    actor.enable_dynamic_batch_size = dynamic
+    actor.log_debug = lambda *args, **kwargs: None
+    actor._get_num_microbatches = lambda b, fo: len(b["input_ids"]) // mbs
+    actor.make_data_iterator_list = lambda it: it
+    model = _DecoderStage(chunked=False)
+    with torch.no_grad():
+        model.output_layer.weight.copy_(base_weight)
+    actor.model = [model]
+    return actor, model
+
+
+def _setup_local_ma_megatron_actor(actor, monkeypatch, *, max_tokens_per_mbs: int):
+    from rlinf.algorithms.registry import get_loss_scales
+    from rlinf.workers import megatron_worker as mg_worker
+
+    actor.pack_traj = actor.cfg.actor.get("pack_traj", True)
+    actor.loss_scale_fns = get_loss_scales(actor.cfg.algorithm.get("loss_scales", []))
+    actor.transformer_config = SimpleNamespace(
+        sequence_parallel=False, microbatch_group_size_per_vp_stage=1
+    )
+    actor.use_profiler = False
+    actor.max_tokens_per_mbs = max_tokens_per_mbs
+    actor.log_debug = lambda *args, **kwargs: None
+    monkeypatch.setattr(mg_worker, "clear_memory", lambda: None)
+    monkeypatch.setattr(mg_worker, "get_forward_backward_func", lambda: _fake_fwd_bwd)
+    monkeypatch.setattr(
+        mg_worker, "average_losses_across_data_parallel_group", lambda vals: vals[0]
+    )
+    monkeypatch.setattr(
+        actor,
+        "_get_num_microbatches",
+        lambda batch, forward_only: len(batch["input_ids"]),
+    )
+    monkeypatch.setattr(actor, "make_data_iterator_list", lambda it: it)
+
+
+@pytest.mark.parametrize(
+    "aggregation",
+    [
+        "token-mean",
+        "seq-mean-token-mean",
+        "seq-mean-token-sum",
+        "seq-mean-token-sum-norm",
+    ],
+)
+def test_ma_megatron_dynamic_batch_loss_matches_mbs1(
+    scoring_actor, monkeypatch, aggregation
+):
+    from rlinf.algorithms.loss_scales import agent_scale, group_scale, turn_scale
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+    from rlinf.utils.utils import get_loss_agg_func
+
+    actor, _ = scoring_actor
+    actor.cfg.actor.model.encoder_seq_length = 12
+    actor.cfg.algorithm.update(
+        {
+            "entropy_bonus": 0.03,
+            "loss_agg_func": aggregation,
+            "use_valid_token_scale": False,
+            "loss_scales": ["group_level", "agent_level", "turn_level"],
+        }
+    )
+    actor.calculate_entropy = actor.calculate_entropy_loss = True
+    actor.kl_beta = 0.1
+    actor.kl_penalty_type = "low_var_kl"
+    actor.loss_agg_func = get_loss_agg_func(
+        aggregation,
+        algorithm_cfg={"loss_agg_norm_constant": 12.0},
+    )
+    actor.role_cfg = SimpleNamespace(micro_batch_size=1)
+    _setup_local_ma_megatron_actor(actor, monkeypatch, max_tokens_per_mbs=14)
+
+    # 4 rows: 1 zero-mask dummy + 3 real rows of different lengths.
+    # max_tokens_per_mbs=14 packs them into 2 uneven microbatches ([10], [1, 4, 7]).
+    raw = DynamicRolloutResult(
+        num_sequence=4,
+        group_size=2,
+        idx_to_traj=[0, 0, 1, 1],
+        input_ids=[
+            [0],
+            [0, 1, 2, 1],
+            [0, 1, 2, 1, 0, 2, 1],
+            [0, 2, 1, 0, 1, 2, 0, 1, 2, 1],
+        ],
+        prompt_lengths=[1, 2, 2, 2],
+        response_lengths=[0, 2, 5, 8],
+        is_end=[False, False, True, True],
+        rewards=[1.0, 1.0, 0.0, 0.0],
+    ).to_actor_batch()
+    raw["extra:idx_to_sub_traj"] = torch.tensor([0, 0, 0, 1])
+    raw["advantages"] = [
+        m.float() * val for m, val in zip(raw["response_mask"], [0.0, 0.9, -0.6, -0.6])
+    ]
+    raw["loss_scales"] = [m.float() for m in raw["response_mask"]]
+    ctx = {
+        "folding_scale": [],
+        "enable_scale_of_group": False,
+        "actor_global_batch_size": 2,
+        "data_parallel_world_size": 1,
+    }
+    for fn in (group_scale, agent_scale, turn_scale):
+        raw = fn(ctx, raw)
+    for k in list(raw.keys()):
+        if k == "idx_to_traj" or k.startswith("extra:"):
+            raw.pop(k)
+
+    # Seed rollout/ref logprobs with per-row shifts so row 1 (2 tokens, adv>0)
+    # clips while rows 2 and 3 stay unclipped with distinct ratios and KLs.
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    _seed_ragged_logprobs(
+        raw,
+        lambda ids: base_weight.T[ids],
+        actor.cfg.algorithm.sampling_params.temperature,
+        [0.0, -0.35, 0.04, -0.12],
+        ref_shifts=[0.0, 0.12, 0.06, 0.15],
+    )
+
+    def _run(dynamic: bool):
+        model = _DecoderStage(chunked=False)
+        with torch.no_grad():
+            model.output_layer.weight.copy_(base_weight)
+        actor.model = [model]
+        actor.enable_dynamic_batch_size = dynamic
+        batch_copy = {
+            k: ([t.clone() for t in v] if isinstance(v, list) else v.clone())
+            for k, v in raw.items()
+        }
+        metrics = actor.run_forward_backward(batch_copy, forward_only=False)
+        grad = model.output_layer.weight.grad.detach().clone()
+        return metrics, grad, actor.num_microbatches
+
+    ref_metrics, ref_grad, ref_mbs = _run(False)
+    dyn_metrics, dyn_grad, dyn_mbs = _run(True)
+
+    assert ref_mbs == 4
+    assert dyn_mbs == 2
+    assert dyn_metrics["actor/clip_fraction"] == pytest.approx(2.0 / 15.0, abs=1e-5)
+    for key in (
+        "actor/final_loss",
+        "actor/policy_loss",
+        "actor/policy_loss_abs",
+        "actor/kl_loss",
+        "actor/entropy_loss",
+        "actor/ratio",
+        "actor/ratio_abs",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+    ):
+        torch.testing.assert_close(
+            dyn_metrics[key], ref_metrics[key], atol=1e-5, rtol=1e-5
+        )
+    torch.testing.assert_close(dyn_grad, ref_grad, atol=1e-5, rtol=1e-5)
+
+
+def test_ma_megatron_use_valid_token_scale_bypasses_packed_row_sum(
+    scoring_actor, monkeypatch
+):
+    actor, _ = scoring_actor
+    actor.cfg.actor.model.encoder_seq_length = 6
+    actor.cfg.actor.pack_traj = True
+    actor.cfg.algorithm.update(
+        {
+            "entropy_bonus": 0.0,
+            "use_valid_token_scale": True,
+            "loss_scales": [],
+        }
+    )
+    actor.calculate_entropy = actor.calculate_entropy_loss = False
+    actor.kl_beta = 0.0
+    _setup_local_ma_megatron_actor(actor, monkeypatch, max_tokens_per_mbs=12)
+
+    # Two rows with 1 vs 3 active response tokens and opposite advantages so
+    # token-weighted aggregation differs sharply from row-weighted aggregation.
+    two_row_batch = {
+        "input_ids": [torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2, 1, 2])],
+        "response_mask": [
+            torch.tensor([False, True, False]),
+            torch.tensor([False, True, True, True, False]),
+        ],
+        "advantages": [torch.ones(3), -torch.ones(5)],
+        "loss_scales": [torch.ones(3), torch.ones(5)],
+        "prompt_lengths": torch.tensor([1, 1]),
+        "response_lengths": torch.tensor([2, 4]),
+    }
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    _seed_ragged_logprobs(
+        two_row_batch,
+        lambda ids: base_weight.T[ids],
+        actor.cfg.algorithm.sampling_params.temperature,
+        (-0.35, 0.05),
+    )
+
+    seen_modes = []
+    orig_get_fwd = actor.get_forward_step_func
+
+    def _capture_get_fwd(loss_ctx=None):
+        seen_modes.append(loss_ctx.mode if loss_ctx is not None else None)
+        return orig_get_fwd(loss_ctx)
+
+    monkeypatch.setattr(actor, "get_forward_step_func", _capture_get_fwd)
+
+    def _run(dynamic: bool, use_valid_token_scale: bool):
+        model = _DecoderStage(chunked=False)
+        with torch.no_grad():
+            model.output_layer.weight.copy_(base_weight)
+        actor.model = [model]
+        actor.enable_dynamic_batch_size = dynamic
+        actor.cfg.algorithm.use_valid_token_scale = use_valid_token_scale
+        batch_copy = {
+            k: ([t.clone() for t in v] if isinstance(v, list) else v.clone())
+            for k, v in two_row_batch.items()
+        }
+        metrics = actor.run_forward_backward(batch_copy, forward_only=False)
+        grad = model.output_layer.weight.grad.detach().clone()
+        return metrics, grad
+
+    ref_metrics, ref_grad = _run(dynamic=False, use_valid_token_scale=True)
+    seen_modes.clear()
+    dyn_metrics, dyn_grad = _run(dynamic=True, use_valid_token_scale=True)
+    row_metrics, _ = _run(dynamic=True, use_valid_token_scale=False)
+
+    assert seen_modes == ["token_mean", "packed_row_sum"]
+    assert dyn_metrics["actor/clip_fraction"] == pytest.approx(0.25, abs=1e-5)
+    for key in (
+        "actor/final_loss",
+        "actor/policy_loss",
+        "actor/policy_loss_abs",
+        "actor/ratio",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+    ):
+        torch.testing.assert_close(
+            dyn_metrics[key], ref_metrics[key], atol=1e-5, rtol=1e-5
+        )
+    torch.testing.assert_close(dyn_grad, ref_grad, atol=1e-5, rtol=1e-5)
+    assert abs(dyn_metrics["actor/final_loss"] - row_metrics["actor/final_loss"]) > 1e-2
+
+    # use_valid_token_scale=True with non-empty loss_scales fails fast at runtime.
+    actor.cfg.algorithm.loss_scales = ["group_level"]
+    with pytest.raises(ValueError, match="loss_scales"):
+        _run(dynamic=True, use_valid_token_scale=True)
+
+
+def _check_cp2_dynamic_batch_parity(rank: int, init_file: str):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from megatron.core import ModelParallelConfig, parallel_state
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+
+    from rlinf.algorithms.loss_scales import agent_scale, group_scale, turn_scale
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+    from rlinf.workers import megatron_worker as mg_worker
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        parallel_state.initialize_model_parallel(
+            tensor_model_parallel_size=1, context_parallel_size=2
+        )
+        torch.manual_seed(17)
+        base_embed = torch.randn(8, 4)
+        base_head = torch.randn(8, 4)
+
+        class _CPStage(torch.nn.Module):
+            pre_process = post_process = True
+
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Parameter(base_embed.clone())
+                self.output_layer = ColumnParallelLinear(
+                    4,
+                    8,
+                    config=ModelParallelConfig(
+                        use_cpu_initialization=True,
+                        tensor_model_parallel_size=1,
+                        context_parallel_size=2,
+                    ),
+                    init_method=torch.nn.init.zeros_,
+                    bias=False,
+                    gather_output=False,
+                )
+                with torch.no_grad():
+                    self.output_layer.weight.copy_(base_head)
+
+            def forward(
+                self, input_ids, attention_mask, position_ids, packed_seq_params
+            ):
+                hidden = self.embed[input_ids.T]
+                out, _ = self.output_layer(hidden)
+                return out.transpose(0, 1).contiguous()
+
+        raw = DynamicRolloutResult(
+            num_sequence=4,
+            group_size=2,
+            idx_to_traj=[0, 0, 1, 1],
+            input_ids=[(torch.arange(n) % 7 + 1).tolist() for n in (4, 8, 12, 20)],
+            prompt_lengths=[2, 4, 4, 6],
+            response_lengths=[2, 4, 8, 14],
+            is_end=[False, True, False, True],
+            rewards=[1.0, 1.0, 0.0, 0.0],
+        ).to_actor_batch()
+        raw["extra:idx_to_sub_traj"] = torch.tensor([0, 0, 0, 1])
+        raw["advantages"] = [
+            m.float() * val
+            for m, val in zip(raw["response_mask"], [0.9, 0.9, -0.6, -0.6])
+        ]
+        raw["loss_scales"] = [m.float() for m in raw["response_mask"]]
+        ctx = {
+            "folding_scale": [],
+            "enable_scale_of_group": False,
+            "actor_global_batch_size": 2,
+            "data_parallel_world_size": 1,
+        }
+        for fn in (group_scale, agent_scale, turn_scale):
+            raw = fn(ctx, raw)
+        for k in list(raw.keys()):
+            if k == "idx_to_traj" or k.startswith("extra:"):
+                raw.pop(k)
+
+        _seed_ragged_logprobs(
+            raw,
+            lambda ids: base_embed[ids] @ base_head.T,
+            0.8,
+            (-0.35, 0.05, 0.04, -0.12),
+            ref_shifts=(0.12, 0.08, 0.06, 0.15),
+        )
+
+        with pytest.MonkeyPatch.context() as mp_ctx:
+            mp_ctx.setattr(torch.cuda, "current_device", lambda: "cpu")
+            mp_ctx.setattr(mg_worker, "clear_memory", lambda: None)
+            mp_ctx.setattr(
+                mg_worker, "get_forward_backward_func", lambda: _fake_fwd_bwd
+            )
+            mp_ctx.setattr(
+                mg_worker,
+                "average_losses_across_data_parallel_group",
+                lambda vals: vals[0],
+            )
+            mp_ctx.setattr(mg_worker, "get_last_rank", lambda: 0)
+
+            def _run(dynamic: bool):
+                model = _CPStage()
+                actor = _make_ma_megatron_actor(
+                    dynamic=dynamic,
+                    encoder_seq_length=24,
+                    max_tokens_per_mbs=12,
+                    use_valid_token_scale=False,
+                    loss_scales=["group_level", "agent_level", "turn_level"],
+                    calculate_entropy=True,
+                    kl_beta=0.1,
+                    model=model,
+                    torch_platform=SimpleNamespace(current_device=lambda: "cpu"),
+                )
+                batch_copy = {
+                    k: ([t.clone() for t in v] if isinstance(v, list) else v.clone())
+                    for k, v in raw.items()
+                }
+                metrics = actor.run_forward_backward(batch_copy, forward_only=False)
+                # Megatron DDP reduces gradients across the CP+DP group.
+                embed_grad = model.embed.grad.detach().clone()
+                head_grad = model.output_layer.weight.grad.detach().clone()
+                cp_group = parallel_state.get_context_parallel_group()
+                cp_world_size = dist.get_world_size(cp_group)
+                dist.all_reduce(embed_grad, op=dist.ReduceOp.SUM, group=cp_group)
+                dist.all_reduce(head_grad, op=dist.ReduceOp.SUM, group=cp_group)
+                embed_grad /= cp_world_size
+                head_grad /= cp_world_size
+                return metrics, embed_grad, head_grad, actor.num_microbatches
+
+            ref_m, ref_eg, ref_hg, ref_mbs = _run(False)
+            dyn_m, dyn_eg, dyn_hg, dyn_mbs = _run(True)
+            assert ref_mbs == 4
+            assert dyn_mbs == 2
+            assert dyn_m["actor/clip_fraction"] == pytest.approx(2.0 / 28.0, abs=1e-5)
+            for key in (
+                "actor/final_loss",
+                "actor/policy_loss",
+                "actor/kl_loss",
+                "actor/entropy_loss",
+                "actor/ratio",
+                "actor/approx_kl",
+                "actor/clip_fraction",
+            ):
+                torch.testing.assert_close(dyn_m[key], ref_m[key], atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(dyn_eg, ref_eg, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(dyn_hg, ref_hg, atol=1e-5, rtol=1e-5)
+    finally:
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+def test_ma_megatron_dynamic_batch_matches_mbs1_under_cp2(tmp_path):
+    pytest.importorskip("megatron.training")
+    mp.spawn(
+        _check_cp2_dynamic_batch_parity,
+        args=(str(tmp_path / "cp2_dynbs"),),
+        nprocs=2,
+        join=True,
+    )
+
+
+@contextmanager
+def _megatron_single_rank_env(tmp_path, name: str):
+    import torch.distributed as dist
+    from megatron.core import parallel_state
+
+    from rlinf.workers import megatron_worker as mg_worker
+
+    with pytest.MonkeyPatch.context() as env_mp:
+        env_mp.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+        env_mp.setattr(torch.cuda, "current_device", lambda: "cpu")
+        dist.init_process_group(
+            "gloo", init_method=(tmp_path / name).as_uri(), rank=0, world_size=1
+        )
+        try:
+            for group_attr in (
+                "_TENSOR_MODEL_PARALLEL_GROUP",
+                "_DATA_PARALLEL_GROUP",
+                "_CONTEXT_PARALLEL_GROUP",
+            ):
+                env_mp.setattr(parallel_state, group_attr, dist.group.WORLD)
+            env_mp.setattr(mg_worker, "clear_memory", lambda: None)
+            env_mp.setattr(
+                mg_worker, "get_forward_backward_func", lambda: _fake_fwd_bwd
+            )
+            env_mp.setattr(
+                mg_worker,
+                "average_losses_across_data_parallel_group",
+                lambda vals: vals[0],
+            )
+            env_mp.setattr(mg_worker, "get_last_rank", lambda: 0)
+            yield env_mp
+        finally:
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("agg_name", "dyn_mbs", "use_valid_token_scale"),
+    [
+        ("seq-mean-token-mean", 1, False),
+        ("token-mean", 1, False),
+        ("token-mean", 2, False),
+        ("token-mean", 1, True),
+    ],
+)
+def test_megatron_single_turn_actor_dynamic_batch(
+    tmp_path, agg_name, dyn_mbs, use_valid_token_scale
+):
+    pytest.importorskip("megatron.training")
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    st_batch = _build_single_turn_megatron_batch(
+        base_weight,
+        attn_lens=[4, 6, 7, 10],
+        resp_lens=[1, 1, 2, 5],
+        adv_vals=[1.0, -0.8, 0.5, -1.0],
+        row_shifts=[-0.35, 0.35, 0.05, -0.10],
+        ref_shifts=[0.12, 0.06, 0.10, 0.08],
+    )
+    with _megatron_single_rank_env(tmp_path, "st_actor_pg"):
+        # Reference: mbs=1 for seq-mean-*; full batch (mbs=4) for token-mean
+        # regardless of dyn_mbs (no micro_batch_size==1 objective cliff).
+        ref_mbs = 1 if agg_name != "token-mean" else 4
+        ref_actor, ref_model = _make_single_turn_megatron_actor(
+            base_weight,
+            agg_name,
+            dynamic=False,
+            mbs=ref_mbs,
+            use_valid_token_scale=use_valid_token_scale,
+            calculate_entropy=True,
+            kl_beta=0.1,
+        )
+        dyn_actor, dyn_model = _make_single_turn_megatron_actor(
+            base_weight,
+            agg_name,
+            dynamic=True,
+            mbs=dyn_mbs,
+            use_valid_token_scale=use_valid_token_scale,
+            calculate_entropy=True,
+            kl_beta=0.1,
+        )
+        ref_m = ref_actor.run_forward_backward(
+            {k: v.clone() for k, v in st_batch.items()}, forward_only=False
+        )
+        dyn_m = dyn_actor.run_forward_backward(
+            {k: v.clone() for k, v in st_batch.items()}, forward_only=False
+        )
+        assert dyn_actor.num_microbatches == 2
+        assert dyn_m["actor/clip_fraction"] == pytest.approx(2.0 / 9.0, abs=1e-5)
+        for key in (
+            "actor/final_loss",
+            "actor/policy_loss",
+            "actor/policy_loss_abs",
+            "actor/kl_loss",
+            "actor/entropy_loss",
+            "actor/ratio",
+            "actor/approx_kl",
+            "actor/clip_fraction",
+        ):
+            torch.testing.assert_close(dyn_m[key], ref_m[key], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            dyn_model.output_layer.weight.grad,
+            ref_model.output_layer.weight.grad,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+@pytest.mark.parametrize(
+    ("agg_name", "dyn_mbs", "use_valid_token_scale"),
+    [
+        ("seq-mean-token-mean", 1, False),
+        ("token-mean", 1, False),
+        ("token-mean", 2, False),
+        ("token-mean", 1, True),
+    ],
+)
+def test_megatron_single_turn_critic_dynamic_batch(
+    tmp_path, agg_name, dyn_mbs, use_valid_token_scale
+):
+    pytest.importorskip("megatron.training")
+    init_vw = torch.tensor([[0.3], [-0.5], [0.8]])
+    st_critic_batch = _build_single_turn_megatron_tokens([4, 6, 7, 10], [1, 1, 2, 5])
+    pred_vals = init_vw[st_critic_batch["input_ids"][:, -6:-1], 0]
+    st_critic_batch["values"] = pred_vals - torch.tensor(
+        [[0.35], [0.35], [0.05], [-0.05]]
+    )
+    st_critic_batch["returns"] = pred_vals + torch.tensor(
+        [[0.8], [-0.6], [0.4], [-0.9]]
+    )
+
+    def _run_st_critic(dynamic: bool, mbs: int):
+        critic, model = _make_megatron_critic(
+            init_vw,
+            multi_agent=False,
+            agg_name=agg_name,
+            dynamic=dynamic,
+            mbs=mbs,
+            use_valid_token_scale=use_valid_token_scale,
+            max_tokens_per_mbs=18,
+        )
+        metrics = critic.run_forward_backward(
+            {k: v.clone() for k, v in st_critic_batch.items()}, forward_only=False
+        )
+        return metrics, model.weight.grad.detach().clone(), critic.num_microbatches
+
+    with _megatron_single_rank_env(tmp_path, "st_critic_pg"):
+        ref_mbs = 1 if agg_name != "token-mean" else 4
+        ref_m, ref_g, _ = _run_st_critic(False, ref_mbs)
+        dyn_m, dyn_g, dyn_mb_cnt = _run_st_critic(True, dyn_mbs)
+        assert dyn_mb_cnt == 2
+        assert dyn_m["critic/value_clip_ratio"] == pytest.approx(2.0 / 9.0, abs=1e-5)
+        for key in (
+            "critic/final_value_loss",
+            "critic/value_loss",
+            "critic/value_clip_ratio",
+            "critic/explained_variance",
+        ):
+            torch.testing.assert_close(dyn_m[key], ref_m[key], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(dyn_g, ref_g, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("agg_name", "use_valid_token_scale"),
+    [
+        ("seq-mean-token-mean", False),
+        ("token-mean", False),
+        ("token-mean", True),
+    ],
+)
+def test_ma_megatron_critic_dynamic_batch(tmp_path, agg_name, use_valid_token_scale):
+    pytest.importorskip("megatron.training")
+    init_vw = torch.tensor([[0.3], [-0.5], [0.8]])
+    critic_batch = {
+        "input_ids": [
+            torch.tensor([0, 1, 2]),
+            torch.tensor([1, 2, 0, 1]),
+            torch.tensor([2, 0, 1, 2, 0, 1]),
+            torch.tensor([0, 2, 1, 0, 2, 1, 0, 2]),
+        ],
+        "response_mask": [
+            torch.tensor([False, True, False]),
+            torch.tensor([False, True, True, False]),
+            torch.tensor([False, False, True, True, True, True]),
+            torch.tensor([False, False, True, True, True, True, True, True]),
+        ],
+        "values": [
+            torch.zeros(3),
+            torch.full((4,), 0.1),
+            torch.full((6,), -0.2),
+            torch.full((8,), 0.2),
+        ],
+        "returns": [
+            torch.full((3,), 1.0),
+            torch.full((4,), -0.5),
+            torch.full((6,), 0.4),
+            torch.full((8,), -0.8),
+        ],
+        "prompt_lengths": torch.tensor([1, 1, 2, 2]),
+        "response_lengths": torch.tensor([2, 3, 4, 6]),
+    }
+
+    def _run_ma_critic(dynamic: bool, ref_full_batch: bool = False):
+        critic, model = _make_megatron_critic(
+            init_vw,
+            multi_agent=True,
+            agg_name=agg_name,
+            dynamic=dynamic,
+            use_valid_token_scale=use_valid_token_scale,
+            max_tokens_per_mbs=13,
+            encoder_seq_length=8,
+            num_microbatches_fn=(lambda b, fo: 1) if ref_full_batch else None,
+        )
+        batch_copy = {
+            k: ([t.clone() for t in v] if isinstance(v, list) else v.clone())
+            for k, v in critic_batch.items()
+        }
+        metrics = critic.run_forward_backward(batch_copy, forward_only=False)
+        return metrics, model.weight.grad.detach().clone(), critic.num_microbatches
+
+    with _megatron_single_rank_env(tmp_path, "ma_critic_pg"):
+        # MAMegatronCritic has no loss_scales, so token-mean matches full-batch
+        # token-mean (aligning with MegatronCritic) while seq-mean-* matches mbs=1.
+        ref_m, ref_g, _ = _run_ma_critic(
+            dynamic=False, ref_full_batch=(agg_name == "token-mean")
+        )
+        dyn_m, dyn_g, dyn_mbs = _run_ma_critic(dynamic=True)
+        assert dyn_mbs == 2
+        assert 0.0 < dyn_m["critic/value_clip_ratio"] < 1.0
+        for key in (
+            "critic/final_value_loss",
+            "critic/value_loss",
+            "critic/value_clip_ratio",
+            "critic/explained_variance",
+        ):
+            torch.testing.assert_close(dyn_m[key], ref_m[key], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(dyn_g, ref_g, atol=1e-5, rtol=1e-5)
+
+
+class _FakePipeIterator:
+    def __init__(self, batches):
+        self._batches = batches
+        self._idx = 0
+
+    def prefetch_one_batch(self):
+        return self._batches[0]
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        item = self._batches[self._idx]
+        self._idx += 1
+        return item
+
+
+def test_ma_megatron_pack_traj_empty_loss_scales_preserves_mbs1(
+    scoring_actor, monkeypatch
+):
+    from rlinf.algorithms.registry import get_loss_scales
+
+    actor, _ = scoring_actor
+    actor.cfg.actor.model.encoder_seq_length = 14
+    actor.cfg.actor.pack_traj = True
+    actor.cfg.algorithm.update(
+        {
+            "entropy_bonus": 0.0,
+            "use_valid_token_scale": False,
+            "loss_scales": [],
+        }
+    )
+    actor.calculate_entropy = actor.calculate_entropy_loss = False
+    actor.kl_beta = 0.0
+    _setup_local_ma_megatron_actor(actor, monkeypatch, max_tokens_per_mbs=20)
+
+    # Default pack_traj=True without critic keeps per-row normalization so
+    # pack_traj_batch's masked_count_all / masked_counts[i] factor cancels.
+    assert actor._preserve_row_mean_under_dynamic_batch() is True
+    actor.cfg.critic = OmegaConf.create({"use_critic_model": True})
+    assert actor._preserve_row_mean_under_dynamic_batch() is False
+    # Non-empty loss_scale_fns always preserves per-row normalization even when
+    # use_critic_model=True (matching run_training, which also rejects the combo).
+    actor.loss_scale_fns = get_loss_scales(["group_level"])
+    assert actor._preserve_row_mean_under_dynamic_batch() is True
+    actor.loss_scale_fns = []
+    # critic: null must not raise AttributeError and respects self.pack_traj.
+    orig_cfg = actor.cfg
+    actor.cfg = OmegaConf.create({"critic": None, "algorithm": {}, "actor": {}})
+    assert actor._preserve_row_mean_under_dynamic_batch() is True
+    actor.pack_traj = False
+    assert actor._preserve_row_mean_under_dynamic_batch() is False
+    actor.cfg = orig_cfg
+    actor.pack_traj = True
+    actor.cfg.critic.use_critic_model = False
+
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    folded = _build_folded_ma_megatron_batch(
+        base_weight, actor.cfg.algorithm.sampling_params.temperature
+    )
+    packed = DynamicRolloutResult.pack_traj_batch(
+        {"folding_scale": [], "enable_scale_of_group": False}, folded
+    )
+    for k in list(packed.keys()):
+        if k == "idx_to_traj" or k.startswith("extra:"):
+            packed.pop(k)
+    assert len(packed["input_ids"]) == 2
+
+    def _run(dynamic: bool):
+        model = _DecoderStage(chunked=False)
+        with torch.no_grad():
+            model.output_layer.weight.copy_(base_weight)
+        actor.model = [model]
+        actor.enable_dynamic_batch_size = dynamic
+        metrics = actor.run_forward_backward(
+            {
+                k: ([t.clone() for t in v] if isinstance(v, list) else v.clone())
+                for k, v in packed.items()
+            },
+            forward_only=False,
+        )
+        return metrics, model.output_layer.weight.grad.detach().clone()
+
+    ref_m, ref_g = _run(False)
+    dyn_m, dyn_g = _run(True)
+    assert actor.num_microbatches == 1
+    torch.testing.assert_close(
+        dyn_m["actor/final_loss"], ref_m["actor/final_loss"], atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(dyn_g, ref_g, atol=1e-5, rtol=1e-5)
+
+
+def test_ma_megatron_run_training_pack_traj_valid_token_scale_reset(
+    scoring_actor, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import get_loss_scales
+    from rlinf.workers.actor import ma_megatron_actor_worker as ma_mg_mod
+
+    actor, _ = scoring_actor
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    folded = _build_folded_ma_megatron_batch(
+        base_weight, actor.cfg.algorithm.sampling_params.temperature
+    )
+    folded.pop("loss_scales")
+
+    _setup_local_ma_megatron_actor(actor, monkeypatch, max_tokens_per_mbs=20)
+    monkeypatch.setattr(ma_mg_mod, "configure_batch_sizes", lambda **kwargs: None)
+
+    def _run(
+        pack_traj: bool,
+        loss_scales: list[str],
+        *,
+        use_valid_token_scale: bool = True,
+        critic_cfg: dict | None = None,
+    ):
+        actor.cfg.data = OmegaConf.create({"rollout_batch_size": 1})
+        actor.cfg.critic = None if critic_cfg is None else OmegaConf.create(critic_cfg)
+        actor.cfg.actor.update(
+            {
+                "micro_batch_size": 1,
+                "seed": 0,
+                "pack_traj": pack_traj,
+                "model": {"encoder_seq_length": 14},
+            }
+        )
+        actor.cfg.algorithm.update(
+            {
+                "group_size": 2,
+                "n_minibatches": 1,
+                "normalize_advantages": False,
+                "shuffle_rollout": False,
+                "entropy_bonus": 0.0,
+                "use_valid_token_scale": use_valid_token_scale,
+                "loss_scales": loss_scales,
+            }
+        )
+        actor.role_cfg = actor.cfg.actor
+        actor.pack_traj = pack_traj
+        actor.loss_scale_fns = get_loss_scales(loss_scales)
+        actor.num_train_steps = 1
+        actor.calculate_entropy = actor.calculate_entropy_loss = False
+        actor.kl_beta = 0.0
+        actor.enable_dynamic_batch_size = True
+        actor.worker_timer = lambda *args, **kwargs: nullcontext()
+        actor._load_weight_and_optimizer = lambda: None
+        actor._training_setup = lambda: None
+        actor._gather_weights_among_dp = lambda: None
+        actor._pad_ragged_rows = lambda b: b
+        actor.get_rollout_metrics_group = lambda b: None
+        actor._compute_rollout_metrics = lambda b, g: None
+        actor.get_step_batch = lambda ch: (copy.deepcopy(folded), [])
+
+        model = _DecoderStage(chunked=False)
+        with torch.no_grad():
+            model.output_layer.weight.copy_(base_weight)
+        actor.model = [model]
+
+        seen_scales = []
+        monkeypatch.setattr(
+            ma_mg_mod,
+            "get_num_microbatches",
+            lambda: 2 if pack_traj else 3,
+        )
+
+        def _train_step(mb):
+            seen_scales.extend(row.clone() for row in mb["loss_scales"])
+            return actor.run_forward_backward(mb, forward_only=False)
+
+        actor.training_step = _train_step
+        _, metrics_list = actor.run_training(input_channel=None)
+        return (
+            metrics_list[0],
+            model.output_layer.weight.grad.detach().clone(),
+            seen_scales,
+        )
+
+    # critic: null works cleanly without AttributeError.
+    unpacked_m, unpacked_g, _ = _run(pack_traj=False, loss_scales=[], critic_cfg=None)
+    packed_m, packed_g, packed_scales = _run(
+        pack_traj=True, loss_scales=[], critic_cfg={"use_critic_model": False}
+    )
+
+    assert len(packed_scales) == 2
+    torch.testing.assert_close(
+        packed_m["actor/final_loss"],
+        unpacked_m["actor/final_loss"],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    torch.testing.assert_close(packed_g, unpacked_g, atol=1e-5, rtol=1e-5)
+    with pytest.raises(ValueError, match="loss_scales"):
+        _run(
+            pack_traj=True,
+            loss_scales=["group_level"],
+            critic_cfg={"use_critic_model": False},
+        )
+    with pytest.raises(ValueError, match="use_critic_model"):
+        _run(
+            pack_traj=False,
+            loss_scales=["group_level"],
+            use_valid_token_scale=False,
+            critic_cfg={"use_critic_model": True},
+        )
+
+
+def test_megatron_pipeline_iterator_uses_loss_ctx(tmp_path):
+    pytest.importorskip("megatron.training")
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    st_batch = _build_single_turn_megatron_batch(
+        base_weight,
+        attn_lens=[4, 6, 7, 10],
+        resp_lens=[1, 1, 2, 5],
+        adv_vals=[1.0, -0.8, 0.5, -1.0],
+        row_shifts=[-0.35, 0.35, 0.05, -0.10],
+        ref_shifts=[0.12, 0.06, 0.10, 0.08],
+    )
+
+    with _megatron_single_rank_env(tmp_path, "mg_pipe_pg"):
+        # 1) use_valid_token_scale=False: matches static mbs=1 loss, grads, and metrics.
+        ref_actor, ref_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=1,
+            use_valid_token_scale=False,
+            calculate_entropy=True,
+            kl_beta=0.1,
+        )
+        pipe_actor, pipe_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=1,
+            use_valid_token_scale=False,
+            calculate_entropy=True,
+            kl_beta=0.1,
+        )
+        pipe_actor._get_num_microbatches = lambda b, fo: 4
+        micros = [
+            {k: v[i : i + 1].clone() for k, v in st_batch.items()} for i in range(4)
+        ]
+        ref_m = ref_actor.run_forward_backward(
+            {k: v.clone() for k, v in st_batch.items()}, forward_only=False
+        )
+        pipe_m = pipe_actor.run_forward_backward_iterator(
+            _FakePipeIterator(micros), forward_only=False
+        )
+        assert pipe_m["actor/clip_fraction"] == pytest.approx(2.0 / 9.0, abs=1e-5)
+        for key in (
+            "actor/final_loss",
+            "actor/policy_loss",
+            "actor/kl_loss",
+            "actor/entropy_loss",
+            "actor/ratio",
+            "actor/approx_kl",
+            "actor/clip_fraction",
+        ):
+            torch.testing.assert_close(pipe_m[key], ref_m[key], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            pipe_model.output_layer.weight.grad,
+            ref_model.output_layer.weight.grad,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+        # 2) use_valid_token_scale=True: pipeline scales by mask.sum() / (avg_resp_len * mbs),
+        #    matching full-batch token-mean * (total_tokens / (4 * avg_resp_len)).
+        full_actor, full_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=4,
+            use_valid_token_scale=False,
+            calculate_entropy=True,
+            kl_beta=0.1,
+        )
+        vts_pipe, vts_pipe_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=1,
+            use_valid_token_scale=True,
+            calculate_entropy=True,
+            kl_beta=0.1,
+        )
+        vts_pipe._get_num_microbatches = lambda b, fo: 4
+        full_m = full_actor.run_forward_backward(
+            {k: v.clone() for k, v in st_batch.items()}, forward_only=False
+        )
+        vts_micros = [
+            {k: v[i : i + 1].clone() for k, v in st_batch.items()} for i in range(4)
+        ]
+        vts_pipe_m = vts_pipe.run_forward_backward_iterator(
+            _FakePipeIterator(vts_micros),
+            forward_only=False,
+        )
+        budget_ratio = 9.0 / (4.0 * vts_pipe.average_response_len)
+        for key in (
+            "actor/final_loss",
+            "actor/policy_loss",
+            "actor/kl_loss",
+            "actor/entropy_loss",
+        ):
+            torch.testing.assert_close(
+                vts_pipe_m[key], full_m[key] * budget_ratio, atol=1e-5, rtol=1e-5
+            )
+        torch.testing.assert_close(
+            vts_pipe_m["actor/clip_fraction"],
+            full_m["actor/clip_fraction"],
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            vts_pipe_model.output_layer.weight.grad,
+            full_model.output_layer.weight.grad * budget_ratio,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+def _check_megatron_cross_dp_dynamic_batch_parity(
+    rank: int, init_file: str, ref_path: str
+):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from megatron.core import parallel_state
+
+    from rlinf.workers import megatron_worker as mg_worker
+
+    payload = torch.load(ref_path, weights_only=False)
+    base_weight = payload["base_weight"]
+    full_batch = payload["full_batch"]
+    ref_metrics = payload["ref_metrics"]
+    ref_grad = payload["ref_grad"]
+    shard = slice(0, 4) if rank == 0 else slice(4, 8)
+    local_batch = {k: v[shard].clone() for k, v in full_batch.items()}
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        parallel_state.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        with pytest.MonkeyPatch.context() as mp_ctx:
+            mp_ctx.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+            mp_ctx.setattr(torch.cuda, "current_device", lambda: "cpu")
+            mp_ctx.setattr(mg_worker, "clear_memory", lambda: None)
+            mp_ctx.setattr(
+                mg_worker, "get_forward_backward_func", lambda: _fake_fwd_bwd
+            )
+            dp_group = parallel_state.get_data_parallel_group()
+
+            # 1) MegatronActor DP=2 with uneven local microbatch counts (rank 0 needs
+            #    3 MBs, rank 1 needs 2 -> synced to 3) under both VTS=False and True.
+            for use_vts in (False, True):
+                actor, model = _make_single_turn_megatron_actor(
+                    base_weight,
+                    "token-mean",
+                    dynamic=True,
+                    mbs=2,
+                    use_valid_token_scale=use_vts,
+                    max_tokens_per_mbs=14,
+                )
+                metrics = actor.run_forward_backward(
+                    {k: v.clone() for k, v in local_batch.items()}, forward_only=False
+                )
+                assert actor.num_microbatches == 3
+                grad = model.output_layer.weight.grad.detach().clone()
+                dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=dp_group)
+                grad /= dist.get_world_size(dp_group)
+                assert metrics["actor/clip_fraction"] == pytest.approx(
+                    3.0 / 15.0, abs=1e-5
+                )
+                for key in (
+                    "actor/final_loss",
+                    "actor/policy_loss",
+                    "actor/ratio",
+                    "actor/approx_kl",
+                    "actor/clip_fraction",
+                ):
+                    torch.testing.assert_close(
+                        metrics[key], ref_metrics[key], atol=1e-5, rtol=1e-5
+                    )
+                torch.testing.assert_close(grad, ref_grad, atol=1e-5, rtol=1e-5)
+
+            # 2) Stateless MAMegatronActor token reduction across DP=2 on CPU under
+            #    Gloo without querying torch_platform.
+            ma_actor = _make_ma_megatron_actor(
+                dynamic=True,
+                use_valid_token_scale=True,
+                loss_scales=[],
+                pack_traj=False,
+                torch_platform=None,
+            )
+            ragged_masks = [row[-5:] for row in local_batch["response_mask"]]
+            ma_ctx = ma_actor._build_microbatch_loss_context(
+                {"input_ids": ragged_masks, "response_mask": ragged_masks},
+                num_microbatches=3,
+                forward_only=False,
+            )
+            assert ma_ctx.mode == "token_mean"
+            assert ma_ctx.global_valid_tokens.device.type == "cpu"
+            assert ma_ctx.global_valid_tokens.item() == pytest.approx(15.0)
+
+            # 3) Megatron pipeline mode at DP=2 includes dp_world_size in the
+            #    token budget so loss, loss metrics, and grads stay DP-invariant.
+            pipe_actor, pipe_model = _make_single_turn_megatron_actor(
+                base_weight,
+                "token-mean",
+                dynamic=False,
+                mbs=1,
+                use_valid_token_scale=True,
+            )
+            pipe_actor._get_num_microbatches = lambda b, fo: 4
+            pipe_ctx = pipe_actor._build_microbatch_loss_context(
+                None, num_microbatches=4, forward_only=False
+            )
+            assert pipe_ctx.global_valid_tokens == pytest.approx(40.0)
+            micros = [
+                {k: v[i : i + 1].clone() for k, v in local_batch.items()}
+                for i in range(4)
+            ]
+            pipe_m = pipe_actor.run_forward_backward_iterator(
+                _FakePipeIterator(micros), forward_only=False
+            )
+            pipe_grad = pipe_model.output_layer.weight.grad.detach().clone()
+            dist.all_reduce(pipe_grad, op=dist.ReduceOp.SUM, group=dp_group)
+            pipe_grad /= dist.get_world_size(dp_group)
+            budget_ratio = 15.0 / (2.0 * 4.0 * 1.0 * pipe_actor.average_response_len)
+            for key in ("actor/final_loss", "actor/policy_loss"):
+                torch.testing.assert_close(
+                    pipe_m[key], ref_metrics[key] * budget_ratio, atol=1e-5, rtol=1e-5
+                )
+            torch.testing.assert_close(
+                pipe_m["actor/clip_fraction"],
+                ref_metrics["actor/clip_fraction"],
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            torch.testing.assert_close(
+                pipe_grad, ref_grad * budget_ratio, atol=1e-5, rtol=1e-5
+            )
+
+            # 4) MegatronCritic & MAMegatronCritic DP=2 parity: simultaneous
+            #    CRITIC_EXPLAINED_VARIANCE_STAT_KEYS + TOKEN_WEIGHTED_METRIC_KEYS
+            #    DP sum reduction under uneven local microbatches (3 vs 2 -> 3).
+            init_vw = payload["init_vw"]
+            st_critic_local = {
+                k: v[shard].clone() for k, v in payload["st_critic_full"].items()
+            }
+            st_critic, st_cmodel = _make_megatron_critic(
+                init_vw,
+                multi_agent=False,
+                dynamic=True,
+                mbs=2,
+                use_valid_token_scale=False,
+                max_tokens_per_mbs=14,
+            )
+            st_cm = st_critic.run_forward_backward(st_critic_local, forward_only=False)
+            assert st_critic.num_microbatches == 3
+            st_cg = st_cmodel.weight.grad.detach().clone()
+            dist.all_reduce(st_cg, op=dist.ReduceOp.SUM, group=dp_group)
+            st_cg /= dist.get_world_size(dp_group)
+            for key in (
+                "critic/final_value_loss",
+                "critic/value_loss",
+                "critic/value_clip_ratio",
+                "critic/explained_variance",
+            ):
+                torch.testing.assert_close(
+                    st_cm[key], payload["st_critic_ref_m"][key], atol=1e-5, rtol=1e-5
+                )
+            torch.testing.assert_close(
+                st_cg, payload["st_critic_ref_g"], atol=1e-5, rtol=1e-5
+            )
+
+            ma_critic_local = {
+                k: (
+                    [t.clone() for t in v[shard]]
+                    if isinstance(v, list)
+                    else v[shard].clone()
+                )
+                for k, v in payload["ma_critic_full"].items()
+            }
+            ma_critic, ma_cmodel = _make_megatron_critic(
+                init_vw,
+                multi_agent=True,
+                dynamic=True,
+                use_valid_token_scale=True,
+                max_tokens_per_mbs=14,
+                encoder_seq_length=10,
+            )
+            ma_cm = ma_critic.run_forward_backward(ma_critic_local, forward_only=False)
+            assert ma_critic.num_microbatches == 3
+            ma_cg = ma_cmodel.weight.grad.detach().clone()
+            dist.all_reduce(ma_cg, op=dist.ReduceOp.SUM, group=dp_group)
+            ma_cg /= dist.get_world_size(dp_group)
+            for key in (
+                "critic/final_value_loss",
+                "critic/value_loss",
+                "critic/value_clip_ratio",
+                "critic/explained_variance",
+            ):
+                torch.testing.assert_close(
+                    ma_cm[key], payload["ma_critic_ref_m"][key], atol=1e-5, rtol=1e-5
+                )
+            torch.testing.assert_close(
+                ma_cg, payload["ma_critic_ref_g"], atol=1e-5, rtol=1e-5
+            )
+
+            # _apply_early_stop_imp_ratio weights actor/ratio by valid tokens across
+            # DP ranks so an all-masked rank cannot dilute ratio below threshold.
+            es_actor, _ = _make_single_turn_megatron_actor(
+                base_weight, "token-mean", dynamic=False, mbs=1
+            )
+            es_actor.cfg.algorithm.early_stop_imp_ratio = 2.0
+            es_actor.log_warning = lambda *args, **kwargs: None
+            es_mask = (
+                torch.ones(2, 5, dtype=torch.bool)
+                if rank == 0
+                else torch.zeros(2, 5, dtype=torch.bool)
+            )
+            es_ratio = torch.tensor(3.0 if rank == 0 else 0.0)
+            out_loss = es_actor._apply_early_stop_imp_ratio(
+                torch.tensor(1.5), {"actor/ratio": es_ratio}, es_mask
+            )
+            assert out_loss.item() == 0.0
+            # Both ranks all-masked with NaN ratio must stay finite and un-zeroed.
+            nan_loss = es_actor._apply_early_stop_imp_ratio(
+                torch.tensor(1.5),
+                {"actor/ratio": torch.tensor(float("nan"))},
+                torch.zeros(2, 5, dtype=torch.bool),
+            )
+            assert nan_loss.item() == pytest.approx(1.5)
+    finally:
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+def test_megatron_dynamic_batch_cross_dp_rank_parity(tmp_path):
+    pytest.importorskip("megatron.training")
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    init_vw = torch.tensor([[0.3], [-0.5], [0.8]])
+    attn_lens = [4, 7, 8, 10, 3, 4, 5, 6]
+    resp_lens = [1, 2, 3, 5, 1, 1, 1, 1]
+    # Rank 0 (rows 0..3): 11 valid tokens (3 clipped), locally 3 MBs at cap=14.
+    # Rank 1 (rows 4..7): 4 valid tokens (0 clipped), locally 2 MBs -> synced to 3.
+    full_batch = _build_single_turn_megatron_batch(
+        base_weight,
+        attn_lens=attn_lens,
+        resp_lens=resp_lens,
+        adv_vals=[1.0, -0.8, 0.5, -1.0, -0.6, 0.5, -0.4, 0.7],
+        row_shifts=[-0.35, 0.35, 0.05, -0.10, 0.05, -0.05, 0.08, -0.08],
+    )
+    pred_vals = init_vw[full_batch["input_ids"][:, -6:-1], 0]
+    val_offsets = torch.tensor(
+        [[0.35], [0.35], [0.05], [-0.05], [0.02], [-0.04], [0.03], [-0.02]]
+    )
+    ret_offsets = torch.tensor(
+        [[0.8], [-0.6], [0.4], [-0.9], [0.5], [-0.4], [0.6], [-0.3]]
+    )
+    st_critic_full = {
+        "input_ids": full_batch["input_ids"],
+        "attention_mask": full_batch["attention_mask"],
+        "position_ids": full_batch["position_ids"],
+        "response_mask": full_batch["response_mask"],
+        "values": pred_vals - val_offsets,
+        "returns": pred_vals + ret_offsets,
+    }
+    ma_critic_full = {
+        "input_ids": [(torch.arange(a) + i) % 3 for i, a in enumerate(attn_lens)],
+        "response_mask": [
+            torch.cat(
+                [torch.zeros(a - r, dtype=torch.bool), torch.ones(r, dtype=torch.bool)]
+            )
+            for a, r in zip(attn_lens, resp_lens)
+        ],
+        "prompt_lengths": torch.tensor([a - r for a, r in zip(attn_lens, resp_lens)]),
+        "response_lengths": torch.tensor(resp_lens),
+    }
+    ma_critic_full["values"] = [
+        torch.zeros(a) + (0.35 if i < 2 else 0.05) for i, a in enumerate(attn_lens)
+    ]
+    ma_critic_full["returns"] = [
+        torch.full((a,), 0.8 if i % 2 == 0 else -0.6) for i, a in enumerate(attn_lens)
+    ]
+
+    with _megatron_single_rank_env(tmp_path, "mg_dp_ref_pg"):
+        ref_actor, ref_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=8,
+            max_tokens_per_mbs=100,
+        )
+        ref_metrics = ref_actor.run_forward_backward(
+            {k: v.clone() for k, v in full_batch.items()}, forward_only=False
+        )
+        ref_grad = ref_model.output_layer.weight.grad.detach().clone()
+
+        st_critic, st_cmodel = _make_megatron_critic(
+            init_vw,
+            multi_agent=False,
+            dynamic=False,
+            mbs=8,
+            max_tokens_per_mbs=100,
+            num_microbatches_fn=lambda b, fo: 1,
+        )
+        st_critic_ref_m = st_critic.run_forward_backward(
+            {k: v.clone() for k, v in st_critic_full.items()}, forward_only=False
+        )
+        st_critic_ref_g = st_cmodel.weight.grad.detach().clone()
+
+        ma_critic, ma_cmodel = _make_megatron_critic(
+            init_vw,
+            multi_agent=True,
+            dynamic=False,
+            max_tokens_per_mbs=100,
+            encoder_seq_length=10,
+            num_microbatches_fn=lambda b, fo: 1,
+        )
+        ma_critic_ref_m = ma_critic.run_forward_backward(
+            {
+                k: ([t.clone() for t in v] if isinstance(v, list) else v.clone())
+                for k, v in ma_critic_full.items()
+            },
+            forward_only=False,
+        )
+        ma_critic_ref_g = ma_cmodel.weight.grad.detach().clone()
+
+    ref_path = str(tmp_path / "mg_dp_ref.pt")
+    torch.save(
+        {
+            "base_weight": base_weight,
+            "init_vw": init_vw,
+            "full_batch": full_batch,
+            "ref_metrics": ref_metrics,
+            "ref_grad": ref_grad,
+            "st_critic_full": st_critic_full,
+            "st_critic_ref_m": st_critic_ref_m,
+            "st_critic_ref_g": st_critic_ref_g,
+            "ma_critic_full": ma_critic_full,
+            "ma_critic_ref_m": ma_critic_ref_m,
+            "ma_critic_ref_g": ma_critic_ref_g,
+        },
+        ref_path,
+    )
+    mp.spawn(
+        _check_megatron_cross_dp_dynamic_batch_parity,
+        args=(str(tmp_path / "mg_dp2"), ref_path),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_megatron_all_masked_microbatch_and_minibatch(tmp_path):
+    pytest.importorskip("megatron.training")
+    import math
+
+    base_weight = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    st_batch = _build_single_turn_megatron_batch(
+        base_weight,
+        attn_lens=[4, 6, 5, 6],
+        resp_lens=[1, 2, 1, 1],
+        adv_vals=[1.0, -0.8, 0.5, -0.5],
+        row_shifts=[-0.35, 0.05, 0.0, 0.0],
+        ref_shifts=[0.12, 0.06, 0.10, 0.08],
+    )
+    isolated_batch = {k: v.clone() for k, v in st_batch.items()}
+    isolated_batch["response_mask"][2:] = False
+    valid_only_batch = {k: v[:2].clone() for k, v in st_batch.items()}
+    all_masked_batch = {k: v.clone() for k, v in st_batch.items()}
+    all_masked_batch["response_mask"][:] = False
+
+    with _megatron_single_rank_env(tmp_path, "mg_empty_pg"):
+        # 1) Isolated all-masked MB1 matches valid-only MB0 with VTS + diagnostics.
+        iso_actor, iso_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=2,
+            use_valid_token_scale=True,
+            kl_beta=0.1,
+            log_logprob_diagnostics=True,
+        )
+        ref_actor, ref_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=2,
+            use_valid_token_scale=True,
+            kl_beta=0.1,
+            log_logprob_diagnostics=True,
+        )
+        iso_m = iso_actor.run_forward_backward(isolated_batch, forward_only=False)
+        ref_m = ref_actor.run_forward_backward(valid_only_batch, forward_only=False)
+        assert iso_m["actor/logprob_finite_fraction"] == pytest.approx(1.0)
+        for key in (
+            "actor/final_loss",
+            "actor/policy_loss",
+            "actor/kl_loss",
+            "actor/clip_fraction",
+            "actor/approx_kl",
+            "actor/logprob_delta_mean",
+            "actor/logprob_delta_abs",
+            "actor/logprob_new_mean",
+            "actor/logprob_old_mean",
+        ):
+            torch.testing.assert_close(iso_m[key], ref_m[key], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            iso_model.output_layer.weight.grad,
+            ref_model.output_layer.weight.grad,
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+        # 2) All-zero-token minibatch preserves actor/logprob_finite_fraction == 1.0.
+        empty_actor, empty_model = _make_single_turn_megatron_actor(
+            base_weight,
+            "token-mean",
+            dynamic=False,
+            mbs=2,
+            use_valid_token_scale=True,
+            kl_beta=0.1,
+            log_logprob_diagnostics=True,
+        )
+        empty_m = empty_actor.run_forward_backward(all_masked_batch, forward_only=False)
+        assert empty_m["actor/logprob_finite_fraction"] == pytest.approx(1.0)
+        assert empty_m["actor/final_loss"] == pytest.approx(0.0)
+        assert torch.isfinite(empty_model.output_layer.weight.grad).all()
+        assert empty_model.output_layer.weight.grad.abs().max().item() == 0.0
+
+        # 3) All-zero-token minibatch on MegatronCritic returns finite 0 loss & NaN EV.
+        init_vw = torch.tensor([[0.3], [-0.5], [0.8]])
+        empty_critic_batch = {
+            "input_ids": all_masked_batch["input_ids"],
+            "attention_mask": all_masked_batch["attention_mask"],
+            "position_ids": all_masked_batch["position_ids"],
+            "response_mask": all_masked_batch["response_mask"],
+            "values": torch.zeros(4, 5),
+            "returns": torch.ones(4, 5),
+        }
+        critic, cmodel = _make_megatron_critic(
+            init_vw,
+            multi_agent=False,
+            dynamic=False,
+            mbs=2,
+            use_valid_token_scale=True,
+            max_tokens_per_mbs=20,
+        )
+        cm = critic.run_forward_backward(empty_critic_batch, forward_only=False)
+        assert cm["critic/final_value_loss"] == pytest.approx(0.0)
+        assert math.isnan(cm["critic/explained_variance"])
+        assert torch.isfinite(cmodel.weight.grad).all()
+        assert cmodel.weight.grad.abs().max().item() == 0.0
+
+
+def _check_pp2_process_fwd_bwd_outputs(rank: int, init_file: str):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from megatron.core import parallel_state
+
+    from rlinf.utils.metric_utils import (
+        TOKEN_METRIC_WEIGHT_KEY,
+        attach_token_weighted_metrics,
+        compute_critic_explained_variance_stats,
+    )
+    from rlinf.workers.megatron_worker import MegatronWorker
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        parallel_state.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=2
+        )
+        worker = MegatronWorker.__new__(MegatronWorker)
+        if parallel_state.is_pipeline_last_stage():
+            # Last PP stage holds microbatches with uneven valid tokens [2, 7, 0]
+            # plus a NaN metric on the all-masked MB2.
+            mb0 = {
+                "actor/final_loss": torch.tensor(0.9),
+                "actor/clip_fraction": torch.tensor(1.0),
+                "actor/behav_approx_kl": torch.tensor(0.5),
+                **compute_critic_explained_variance_stats(
+                    torch.tensor([1.0, 3.0]), torch.tensor([1.0, 2.0])
+                ),
+            }
+            mb1 = {
+                "actor/final_loss": torch.tensor(0.3),
+                "actor/clip_fraction": torch.tensor(0.0),
+                "actor/behav_approx_kl": torch.tensor(0.1),
+                **compute_critic_explained_variance_stats(
+                    torch.tensor([5.0, 7.0]), torch.tensor([5.0, 7.0])
+                ),
+            }
+            mb2 = {
+                "actor/final_loss": torch.tensor(0.0),
+                "actor/clip_fraction": torch.tensor(0.0),
+                "actor/behav_approx_kl": torch.tensor(float("nan")),
+                **compute_critic_explained_variance_stats(
+                    torch.tensor([0.0]),
+                    torch.tensor([0.0]),
+                    loss_mask=torch.tensor([False]),
+                ),
+            }
+            attach_token_weighted_metrics(mb0, torch.ones(2, dtype=torch.bool))
+            attach_token_weighted_metrics(mb1, torch.ones(7, dtype=torch.bool))
+            attach_token_weighted_metrics(mb2, torch.zeros(3, dtype=torch.bool))
+            forward_outputs = [mb0, mb1, mb2]
+        else:
+            # Non-last PP stage receives empty forward_outputs and must get the
+            # finalized token-weighted metrics via broadcast_object_list.
+            forward_outputs = []
+
+        outputs = worker._process_fwd_bwd_outputs(forward_outputs, forward_only=False)
+        assert TOKEN_METRIC_WEIGHT_KEY not in outputs
+        assert outputs["actor/final_loss"] == pytest.approx(0.4, abs=1e-5)
+        assert outputs["actor/clip_fraction"] == pytest.approx(2.0 / 9.0, abs=1e-5)
+        assert outputs["actor/behav_approx_kl"] == pytest.approx(
+            (2.0 * 0.5 + 7.0 * 0.1) / 9.0, abs=1e-5
+        )
+        assert outputs["critic/explained_variance"] == pytest.approx(
+            1.0 - 0.75 / 20.0, abs=1e-5
+        )
+    finally:
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
+def test_megatron_pp2_process_fwd_bwd_outputs_broadcasts_token_weighted_metrics(
+    tmp_path,
+):
+    pytest.importorskip("megatron.training")
+    mp.spawn(
+        _check_pp2_process_fwd_bwd_outputs,
+        args=(str(tmp_path / "mg_pp2"),),
+        nprocs=2,
+        join=True,
+    )

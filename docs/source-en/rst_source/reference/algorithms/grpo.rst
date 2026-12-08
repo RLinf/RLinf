@@ -93,7 +93,7 @@ An example configuration for LLM math reasoning is shown below:
     normalize_advantages: True
     early_stop_imp_ratio: 5.0   # Drop minibatches with extreme importance ratios for stability
     use_valid_token_scale: False # Standard GRPO implementation.
-                                 # If True, advantages are divided by valid token count (DAPO trick).
+                                 # If True, rescales micro-batch losses by global valid token count (Megatron/FSDP; requires loss_agg_func="token-mean" and empty loss_scales).
 
 
 4. Notes

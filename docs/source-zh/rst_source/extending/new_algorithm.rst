@@ -265,7 +265,7 @@ LLM 与 agent actor 会向 ``policy_loss()`` 传入稠密的 ``[batch, seq_len]`
 Loss 聚合函数
 ~~~~~~~~~~~~~
 
-LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm`` 四种内置聚合方式（具身任务和同步 SearchR1 PPO 仅支持 ``token-mean``）。
+LLM actor、Agent actor 与 Megatron critic 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm`` 四种内置聚合方式（具身任务和同步 SearchR1 PPO 仅支持 ``token-mean``）。
 
 ``seq-mean-token-sum-norm`` 用固定常数归一化每条序列的有效 token 之和（默认取 actor 的 response 长度，独立调用时回退为 ``values.shape[-1]``）。可用 ``algorithm.loss_agg_norm_constant`` 覆盖：
 
@@ -299,6 +299,8 @@ LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-m
            return masked_mean(values, mask) * scale
 
        return _agg
+
+开启 ``runner.enable_dynamic_batch_size: True`` 后，4 种内置聚合器会自动适配变长微批的归一化；用 ``@register_loss_agg`` 注册的自定义聚合器按原样调用，不做自动重缩放。自定义聚合器若要配合动态批使用，需自行保证不同微批划分下的缩放一致性；``algorithm.use_valid_token_scale: True`` 仅适用于内置 ``token-mean``。
 
 在本地 CPU 上直接验证 Loss 与聚合函数（无需启动 Ray）：
 

@@ -265,7 +265,7 @@ LLM and agent actors pass dense ``[batch, seq_len]`` tensors to ``policy_loss()`
 Loss Aggregation
 ~~~~~~~~~~~~~~~~
 
-LLM and agent actors support built-in aggregators ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-token-mean``, and ``seq-mean-token-sum-norm`` (embodied tasks and synchronous SearchR1 PPO require ``token-mean``).
+LLM actors, agent actors, and Megatron critics support built-in aggregators ``token-mean``, ``seq-mean-token-sum``, ``seq-mean-token-mean``, and ``seq-mean-token-sum-norm`` (embodied tasks and synchronous SearchR1 PPO require ``token-mean``).
 
 ``seq-mean-token-sum-norm`` divides each sequence's masked token sum by a fixed constant (the actor's response length by default, or ``values.shape[-1]`` in standalone calls). Override it with ``algorithm.loss_agg_norm_constant``:
 
@@ -299,6 +299,8 @@ Register a custom aggregator ``(values, mask) -> torch.Tensor`` with ``@register
            return masked_mean(values, mask) * scale
 
        return _agg
+
+With ``runner.enable_dynamic_batch_size: True``, RLinf automatically adjusts micro-batch normalization for the four built-in aggregators, while custom aggregators registered with ``@register_loss_agg`` run as-is without automatic rescaling. Make custom aggregators invariant to micro-batch packing if you use them with dynamic batching; ``algorithm.use_valid_token_scale: True`` requires built-in ``token-mean``.
 
 Verify a loss and aggregator locally on CPU without launching Ray:
 

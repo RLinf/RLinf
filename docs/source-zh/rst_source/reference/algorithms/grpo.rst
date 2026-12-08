@@ -94,7 +94,7 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
     normalize_advantages: True
     early_stop_imp_ratio: 5.0   # 丢弃重要性比率极端的 minibatch，提升稳定性
     use_valid_token_scale: False # 标准 GRPO 实现。
-                                 # 若为 True，则优势会除以有效 token 数（DAPO 技巧）。
+                                 # 若为 True，按全局有效 token 数归一化微批 Loss（Megatron/FSDP；需配 loss_agg_func="token-mean" 且 loss_scales 为空）。
 
 
 4. 注意事项

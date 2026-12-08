@@ -195,7 +195,7 @@ algorithm
    * - ``algorithm.early_stop_imp_ratio``
      - 当重要性比超出阈值时提前终止本次更新。
    * - ``algorithm.use_valid_token_scale``
-     - 是否按有效 token 掩码缩放损失/优势。
+     - 按全局有效 token 数归一化微批 Loss（推理与 Agent 任务的 Megatron 与 FSDP 均支持；``runner.task_type: "embodied"`` 不支持）。启用时需配合 ``algorithm.loss_agg_func: "token-mean"`` 且 ``algorithm.loss_scales`` 为空；``critic.use_critic_model: true`` 也不能与非空 ``algorithm.loss_scales`` 同时使用。
    * - ``algorithm.sampling_params.do_sample``
      - False 时使用贪心解码。
    * - ``algorithm.sampling_params.temperature``

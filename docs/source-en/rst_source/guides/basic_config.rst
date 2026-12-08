@@ -200,7 +200,7 @@ algorithm
    * - ``algorithm.early_stop_imp_ratio``
      - Stop an update early if ratios exceed this threshold.
    * - ``algorithm.use_valid_token_scale``
-     - Scale losses/advantages by valid-token masks.
+     - Normalize each micro-batch loss by the global valid token count across micro-batches and DP ranks (supported by Megatron and FSDP for reasoning/agentic tasks; rejected for ``runner.task_type: "embodied"``). Requires ``algorithm.loss_agg_func: "token-mean"`` and an empty ``algorithm.loss_scales``; ``critic.use_critic_model: true`` also cannot be combined with a non-empty ``algorithm.loss_scales``.
    * - ``algorithm.sampling_params.do_sample``
      - Deterministic decoding if False.
    * - ``algorithm.sampling_params.temperature``
