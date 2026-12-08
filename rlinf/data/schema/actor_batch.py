@@ -83,7 +83,10 @@ def pad_actor_batch_rows(
             value.extend([0] * missing)
         elif key == "multi_modal_inputs":
             value.extend(
-                [None if image_row is None else dict(value[image_row])] * missing
+                [
+                    None if image_row is None else dict(value[image_row])
+                    for _ in range(missing)
+                ]
             )
         elif isinstance(value, list):
             for _ in range(missing):
@@ -96,6 +99,11 @@ def pad_actor_batch_rows(
                 else:
                     row = torch.zeros_like(value[image_row])
                 value.append(row)
+        elif key == "prompt_lengths" and image_row is not None:
+            row_len = len(batch["input_ids"][image_row])
+            batch[key] = torch.cat(
+                (value, value.new_full((missing, *value.shape[1:]), row_len))
+            )
         else:
             batch[key] = torch.cat(
                 (value, value.new_zeros((missing, *value.shape[1:])))

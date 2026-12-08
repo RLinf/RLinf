@@ -27,17 +27,14 @@ import pytest
 import torch
 
 
-def test_multimodal_processor_env_and_server_backend(monkeypatch):
-    pytest.importorskip("sglang")
+def test_multimodal_processor_env_and_lazy_import(monkeypatch):
     import subprocess
-
-    from omegaconf import OmegaConf
 
     from rlinf.hybrid_engines.sglang.multimodal import (
         EXTERNAL_MM_PROCESSOR_PACKAGE,
         ensure_multimodal_processor_env,
+        validate_multimodal_sglang_version,
     )
-    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
 
     subprocess.check_call(
         [
@@ -52,6 +49,12 @@ def test_multimodal_processor_env_and_server_backend(monkeypatch):
 
     monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
     for ver in ("0.5.12.post1", "0.5.22"):
+        validate_multimodal_sglang_version(ver)
+    assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in os.environ
+    with pytest.raises(ValueError, match="0.5.12.post1"):
+        validate_multimodal_sglang_version("0.5.4")
+
+    for ver in ("0.5.12.post1", "0.5.22"):
         ensure_multimodal_processor_env(ver)
     assert (
         os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"]
@@ -62,6 +65,14 @@ def test_multimodal_processor_env_and_server_backend(monkeypatch):
     monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "other.external.pkg")
     with pytest.raises(ValueError, match="SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"):
         ensure_multimodal_processor_env("0.5.12.post1")
+
+
+def test_multimodal_server_backend_and_worker_env(monkeypatch):
+    pytest.importorskip("sglang")
+    from omegaconf import OmegaConf
+
+    from rlinf.hybrid_engines.sglang.multimodal import EXTERNAL_MM_PROCESSOR_PACKAGE
+    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
 
     cfg = OmegaConf.create(
         {
@@ -83,6 +94,85 @@ def test_multimodal_processor_env_and_server_backend(monkeypatch):
         "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
         "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE": EXTERNAL_MM_PROCESSOR_PACKAGE,
     }
+
+    # Explicit worker-resolved flag takes precedence over cfg.rollout (e.g., solid_rollouts).
+    off_backend = SGLangServerBackend(
+        server_args={"model_path": "/model"},
+        rlinf_ctx=SimpleNamespace(cfg=cfg),
+        acquire_free_port=lambda: 12345,
+        log_info=lambda msg: None,
+        log_error=lambda msg: None,
+        align_multimodal_inputs=False,
+    )
+    assert off_backend._build_server_extra_env(session_server_enabled=False) == {}
+
+    cfg_off = OmegaConf.create(
+        {
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"align_multimodal_inputs": False},
+            }
+        }
+    )
+    on_backend = SGLangServerBackend(
+        server_args={"model_path": "/model"},
+        rlinf_ctx=SimpleNamespace(cfg=cfg_off),
+        acquire_free_port=lambda: 12345,
+        log_info=lambda msg: None,
+        log_error=lambda msg: None,
+        align_multimodal_inputs=True,
+    )
+    assert on_backend._build_server_extra_env(session_server_enabled=False) == {
+        "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE": EXTERNAL_MM_PROCESSOR_PACKAGE,
+    }
+
+    from rlinf.workers.rollout.sglang import sglang_worker as sw_mod
+
+    monkeypatch.setattr(sw_mod, "sglang_version", "0.5.12.post1")
+    monkeypatch.setattr(sw_mod, "ServerArgs", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(sw_mod.dataclasses, "asdict", lambda obj: vars(obj))
+
+    def _make_worker(backend_type: str):
+        worker = sw_mod.SGLangWorker.__new__(sw_mod.SGLangWorker)
+        worker.weight_reload = None
+        worker._cfg = OmegaConf.create({"runner": {"resume_dir": None}})
+        worker._cfg_rollout = OmegaConf.create(
+            {
+                "enforce_eager": True,
+                "cuda_graph_max_bs": 8,
+                "max_running_requests": 8,
+                "tensor_parallel_size": 1,
+                "gpu_memory_utilization": 0.5,
+                "detokenize": False,
+                "model": {
+                    "model_path": "/model",
+                    "precision": "bf16",
+                    "trust_remote_code": False,
+                },
+                "sglang": {
+                    "backend_type": backend_type,
+                    "use_torch_compile": False,
+                    "torch_compile_max_bs": 8,
+                    "decode_log_interval": 100,
+                    "attention_backend": "triton",
+                    "align_multimodal_inputs": True,
+                },
+            }
+        )
+        worker.acquire_free_port = lambda: 12345
+        worker.log_warning = lambda msg: None
+        worker.log_on_first_rank = lambda msg: None
+        return worker
+
+    monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
+    _make_worker("server")._build_server_args()
+    assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in os.environ
+
+    _make_worker("engine")._build_server_args()
+    assert (
+        os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"]
+        == EXTERNAL_MM_PROCESSOR_PACKAGE
+    )
 
 
 def test_pin_bundled_cudart_handles_namespace_package(tmp_path, monkeypatch):
@@ -205,7 +295,7 @@ def qwen_image_processor(tmp_path, monkeypatch):
 def test_process_single_image_cache_precision_and_cpu_device():
     from PIL import Image
 
-    from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+    from rlinf.utils.multimodal import process_single_image
 
     class FakeImageProc:
         patch_size, merge_size = 14, 2
@@ -249,7 +339,7 @@ def test_aligned_qwen_processor_parity_and_span_isolation(
     from sglang.srt.multimodal.processors import base_processor
 
     from rlinf.hybrid_engines.sglang.multimodal import IMAGE_SPANS_PARAM
-    from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+    from rlinf.utils.multimodal import process_single_image
 
     processor, hf, config = qwen_image_processor
     assert processor.gpu_image_decode is False
@@ -538,7 +628,7 @@ def test_process_single_image_threadsafe_lru_eviction():
 
     from PIL import Image
 
-    from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+    from rlinf.utils.multimodal import process_single_image
 
     class FakeImageProc:
         patch_size, merge_size = 14, 2
@@ -599,7 +689,7 @@ def test_aligned_qwen_processor_per_image_lru_cache(qwen_image_processor, monkey
     from PIL import Image
 
     from rlinf.hybrid_engines.sglang.multimodal import IMAGE_SPANS_PARAM
-    from rlinf.hybrid_engines.sglang.multimodal.qwen_vl import process_single_image
+    from rlinf.utils.multimodal import process_single_image
 
     processor, hf, config = qwen_image_processor
     start, pad, end = (

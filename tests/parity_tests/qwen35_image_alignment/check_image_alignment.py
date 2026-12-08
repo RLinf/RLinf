@@ -17,6 +17,7 @@
 import argparse
 import asyncio
 import io
+import math
 from pathlib import Path
 
 import torch
@@ -28,7 +29,7 @@ from rlinf.hybrid_engines.sglang.multimodal import (
     ensure_multimodal_processor_env,
 )
 from rlinf.scheduler import Cluster
-from rlinf.utils.http_client import InferenceHTTPClient
+from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
 from rlinf.utils.logging import get_logger
 from rlinf.utils.multimodal import materialize_multimodal_inputs
 from rlinf.workers.agent.agent_loop import MultiModalTurnState
@@ -58,6 +59,33 @@ def _gradient_png(size: tuple[int, int], base: tuple[int, int, int]) -> bytes:
     return buf.getvalue()
 
 
+async def _probe_aligned_processor_active(
+    client: InferenceHTTPClient,
+    prompt_ids: list[int],
+    image_data: list[bytes],
+) -> None:
+    """Confirm AlignedQwenVLProcessor is registered by rejecting an invalid span."""
+    try:
+        await client.async_generate(
+            input_ids=prompt_ids,
+            image_data=image_data,
+            sampling_params={
+                "temperature": 0,
+                "max_new_tokens": 1,
+                "custom_params": {IMAGE_SPANS_PARAM: [[0, 1]]},
+            },
+            return_logprob=False,
+        )
+    except HTTPStatusError as exc:
+        assert exc.status >= 400
+        logger.info("Negative span probe rejected as expected (HTTP %d).", exc.status)
+        return
+    raise AssertionError(
+        "Expected AlignedQwenVLProcessor to reject invalid rlinf_image_spans, "
+        "but SGLang accepted the request; verify SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE."
+    )
+
+
 async def check_turns(url: str, model: str, *, panel: int = 0) -> list[dict]:
     """Run two span-aligned image turns on SGLang and collect training rows."""
     processor = AutoProcessor.from_pretrained(model, trust_remote_code=True)
@@ -75,6 +103,10 @@ async def check_turns(url: str, model: str, *, panel: int = 0) -> list[dict]:
             state.append_image(png)
             prompt_ids = list(state.prompt_ids)
             kwargs = state.generate_kwargs()
+            if panel == 0 and turn == 1:
+                await _probe_aligned_processor_active(
+                    client, prompt_ids, kwargs["image_data"]
+                )
             result = await client.async_generate(
                 input_ids=prompt_ids,
                 image_data=kwargs["image_data"],
@@ -93,6 +125,12 @@ async def check_turns(url: str, model: str, *, panel: int = 0) -> list[dict]:
                     ],
                 }
             )
+            assert len(turn_out.response_ids) == 1, (
+                f"Expected 1 generated token, got {len(turn_out.response_ids)}."
+            )
+            assert len(turn_out.response_logprobs) == 1 and all(
+                math.isfinite(lp) for lp in turn_out.response_logprobs
+            ), f"Expected finite logprobs, got {turn_out.response_logprobs!r}."
             seq = torch.tensor([turn_out.prompt_ids + turn_out.response_ids])
             materialized = materialize_multimodal_inputs(
                 [turn_out.multi_modal_inputs],

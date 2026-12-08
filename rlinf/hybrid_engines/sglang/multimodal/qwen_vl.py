@@ -17,24 +17,14 @@
 import os
 from collections.abc import Sequence
 
-from rlinf.utils.multimodal import (
-    _DEFAULT_IMAGE_CACHE_MAX_ITEMS,
-    _IMAGE_CACHE_LOCK,
-    process_single_image,
-    qwen_image_processor_policy,
-)
-
 __all__ = [
     "EXTERNAL_MM_PROCESSOR_PACKAGE",
     "IMAGE_SPANS_PARAM",
     "MIN_MULTIMODAL_SGLANG_VERSION",
     "SUPPORTED_ALIGNED_QWEN_ARCHITECTURES",
-    "_DEFAULT_IMAGE_CACHE_MAX_ITEMS",
-    "_IMAGE_CACHE_LOCK",
     "ensure_multimodal_processor_env",
-    "process_single_image",
-    "qwen_image_processor_policy",
     "validate_image_spans",
+    "validate_multimodal_sglang_version",
 ]
 
 IMAGE_SPANS_PARAM = "rlinf_image_spans"
@@ -42,16 +32,13 @@ EXTERNAL_MM_PROCESSOR_PACKAGE = "rlinf.hybrid_engines.sglang.multimodal.processo
 MIN_MULTIMODAL_SGLANG_VERSION = "0.5.12.post1"
 SUPPORTED_ALIGNED_QWEN_ARCHITECTURES = frozenset(
     {
-        "Qwen3VLForConditionalGeneration",
-        "Qwen3VLMoeForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5MoeForConditionalGeneration",
     }
 )
 
 
-def ensure_multimodal_processor_env(sglang_version: object) -> None:
-    """Validate SGLang version and register the RLinf multimodal processor."""
+def validate_multimodal_sglang_version(sglang_version: object) -> None:
+    """Validate that the installed SGLang version supports external MM processors."""
     from packaging.version import parse
 
     if parse(str(sglang_version)) < parse(MIN_MULTIMODAL_SGLANG_VERSION):
@@ -59,6 +46,11 @@ def ensure_multimodal_processor_env(sglang_version: object) -> None:
             f"Aligned multimodal rollouts require SGLang >= {MIN_MULTIMODAL_SGLANG_VERSION}, "
             f"got {sglang_version}."
         )
+
+
+def ensure_multimodal_processor_env(sglang_version: object) -> None:
+    """Validate SGLang version and register the RLinf multimodal processor in-process."""
+    validate_multimodal_sglang_version(sglang_version)
     current = os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE")
     if not current:
         os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = (

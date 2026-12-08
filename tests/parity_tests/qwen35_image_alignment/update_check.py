@@ -112,12 +112,6 @@ def update(worker, rows_file: str, critic: bool) -> dict:
 
 
 class AlignedActor(MAMegatronActor):
-    def init_worker_customize(self):
-        # Skip rollout weight-reshard setup; this alignment check only runs
-        # forward/backward/optimizer updates on saved rows (works for both
-        # Qwen3-VL and Qwen3.5 checkpoints).
-        self.rollout_weights_reshard = None
-
     def update_images(self, rows_file: str) -> dict:
         return update(self, rows_file, False)
 
@@ -165,9 +159,9 @@ if __name__ == "__main__":
     model_path = Path(str(cfg.rollout.model.model_path)).expanduser()
     if model_path.exists():
         cfg.rollout.model.model_path = str(model_path.resolve())
-    cfg = validate_cfg(cfg)
-    cluster = Cluster(cluster_cfg=cfg.cluster)
     try:
+        cfg = validate_cfg(cfg)
+        cluster = Cluster(cluster_cfg=cfg.cluster)
         placement = ModelParallelComponentPlacement(cfg, cluster)
         strategy = placement.get_strategy(args.role)
         slots = strategy.get_placement(cluster)

@@ -3982,7 +3982,14 @@ def test_pad_actor_batch_rows_multimodal_preserves_vision_inputs_with_zero_loss(
     assert len(padded["input_ids"]) == 4
     # Input columns untouched on caller's original batch.
     assert len(mm_batch["input_ids"]) == 1
+    assert padded["prompt_lengths"].tolist() == [2, 4, 4, 4]
+    assert padded["response_lengths"].tolist() == [2, 0, 0, 0]
+    assert padded["multi_modal_inputs"][1] is not padded["multi_modal_inputs"][2]
+    assert padded["multi_modal_inputs"][1] is not mm_batch["multi_modal_inputs"][0]
     for idx in range(1, 4):
+        assert len(padded["input_ids"][idx]) == int(
+            padded["prompt_lengths"][idx] + padded["response_lengths"][idx]
+        )
         assert torch.equal(padded["input_ids"][idx], mm_batch["input_ids"][0])
         assert torch.equal(padded["attention_mask"][idx], mm_batch["attention_mask"][0])
         assert torch.equal(padded["position_ids"][idx], mm_batch["position_ids"][0])

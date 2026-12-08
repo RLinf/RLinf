@@ -251,12 +251,17 @@ class SGLangWorker(Worker):
                     f"the configured value {value!r} is ignored"
                 )
 
+        backend_type = self._cfg_rollout.sglang.get("backend_type", "engine")
         if align_multimodal_inputs_enabled(self._cfg_rollout.sglang):
             from rlinf.hybrid_engines.sglang.multimodal import (
                 ensure_multimodal_processor_env,
+                validate_multimodal_sglang_version,
             )
 
-            ensure_multimodal_processor_env(sglang_version)
+            if backend_type == "server":
+                validate_multimodal_sglang_version(sglang_version)
+            else:
+                ensure_multimodal_processor_env(sglang_version)
 
         server_args = ServerArgs(
             model_path=self._cfg_rollout.model.model_path,
@@ -449,6 +454,9 @@ class SGLangWorker(Worker):
             acquire_free_port=self.acquire_free_port,
             log_info=self.log_info,
             log_error=self.log_error,
+            align_multimodal_inputs=align_multimodal_inputs_enabled(
+                self._cfg_rollout.sglang
+            ),
             **server_multi_node_kwargs,
         )
         if multi_node_server:

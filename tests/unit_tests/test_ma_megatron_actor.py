@@ -63,14 +63,20 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
     actor = MAMegatronActor.__new__(MAMegatronActor)
     actor.role, actor.enable_dynamic_batch_size = "actor", False
     actor.logprob_forward_micro_batch_size, actor.use_profiler = 2, False
+    actor.torch_device_type, actor.return_loss, actor.trains_mtp = "cpu", False, False
+    actor.calculate_entropy, actor.calculate_entropy_loss = False, False
+    actor.lm_head_chunk_size = None
+    actor.transformer_config = SimpleNamespace(sequence_parallel=False)
     identity_model = torch.nn.Identity()
+    identity_model.post_process = False
     actor.model = [identity_model]
     actor.cfg = OmegaConf.create(
         {
             "rollout": {
                 "rollout_backend": "sglang",
                 "sglang": {"align_multimodal_inputs": True},
-            }
+            },
+            "algorithm": {"sampling_params": {"temperature": 1.0}},
         }
     )
     actor._get_num_microbatches = lambda b, fo: 1
@@ -80,17 +86,11 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
 
     observed = []
 
-    def fake_forward_step(data_iterator, model):
-        microbatch = next(data_iterator)
-        consumed = None
-        if "multi_modal_inputs" in microbatch:
-            consumed = actor.ragged_model_inputs(
-                microbatch, model, microbatch["input_ids"]
-            )
-        observed.append(consumed)
-        return 1
+    def capture_custom_forward(model, **kwargs):
+        observed.append(dict(kwargs))
+        return {"log_probs": torch.zeros((1, 4))}
 
-    actor.get_forward_step_func = lambda: fake_forward_step
+    actor.custom_forward = capture_custom_forward
     monkeypatch.setattr(
         mw_mod,
         "get_forward_backward_func",
@@ -104,11 +104,13 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
 
     actor.run_forward_backward(
         {"input_ids": [torch.tensor([1, 2])], "attention_mask": [torch.ones(2)]},
-        forward_only=False,
+        forward_only=True,
     )
-    assert observed == [None]
+    assert "pixel_values" not in observed[0]
+    assert observed[0]["position_ids"] is not None
 
     pixels = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    grid = torch.tensor([[1, 2, 2]])
     actor.run_forward_backward(
         {
             "input_ids": [torch.tensor([10, 11, 12, 13])],
@@ -116,16 +118,31 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
             "multi_modal_inputs": [
                 {
                     "pixel_values": pixels,
-                    "image_grid_thw": torch.tensor([[1, 2, 2]]),
+                    "image_grid_thw": grid,
                     "mm_token_type_ids": torch.tensor([0, 1, 0, 0], dtype=torch.uint8),
                 }
             ],
         },
-        forward_only=False,
+        forward_only=True,
     )
     assert observed[1]["position_ids"] is None
     assert torch.equal(observed[1]["pixel_values"], pixels)
     assert observed[1]["mm_token_type_ids"].tolist() == [[0, 1, 0, 0]]
+
+    # Non-aligned multimodal batches (without mm_token_type_ids) stay supported when alignment is off.
+    actor.cfg.rollout.sglang.align_multimodal_inputs = False
+    actor.run_forward_backward(
+        {
+            "input_ids": [torch.tensor([10, 11, 12, 13])],
+            "attention_mask": [torch.ones(4)],
+            "multi_modal_inputs": [{"pixel_values": pixels, "image_grid_thw": grid}],
+        },
+        forward_only=True,
+    )
+    assert observed[2]["position_ids"] is None
+    assert torch.equal(observed[2]["pixel_values"], pixels)
+    assert torch.equal(observed[2]["image_grid_thw"], grid)
+    assert "mm_token_type_ids" not in observed[2]
 
 
 @pytest.mark.parametrize("packs_inputs", [True, False])

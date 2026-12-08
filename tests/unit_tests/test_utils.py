@@ -3041,7 +3041,7 @@ class TestMegatronModelConfig:
 
         cfg_dir = (
             Path(__file__).resolve().parents[2]
-            / "tests/e2e_tests/agent/qwen35_image_alignment"
+            / "tests/parity_tests/qwen35_image_alignment"
         )
         with initialize_config_dir(version_base=None, config_dir=str(cfg_dir)):
             cfg = compose(
@@ -4434,13 +4434,14 @@ def test_materialize_multimodal_inputs_and_dense_token_inputs():
         build_mm_token_type_ids(4, [[0, 2]])
 
 
-def test_validate_multimodal_learner_cfg():
+def test_validate_multimodal_learner_cfg(tmp_path):
     from types import SimpleNamespace
 
     from rlinf.config import (
         rollout_aligns_multimodal_inputs,
         validate_multimodal_learner_cfg,
         validate_multimodal_model_arch,
+        validate_reasoning_eval_cfg,
         validate_rollout_cfg,
     )
 
@@ -4474,6 +4475,8 @@ def test_validate_multimodal_learner_cfg():
     for updates, error in [
         ({"rollout.sglang.align_multimodal_inputs": False}, None),
         (critic_ok, None),
+        ({"runner.task_type": "reasoning_eval", "actor": None}, None),
+        ({"runner.only_eval": True, "actor": None}, None),
         ({"rollout.rollout_backend": "vllm"}, "rollout_backend='sglang'"),
         (
             {"runner.task_type": "embodied", "actor.training_backend": "fsdp"},
@@ -4505,20 +4508,23 @@ def test_validate_multimodal_learner_cfg():
         else:
             validate_multimodal_learner_cfg(cfg)
 
-    for arch in (
+    validate_multimodal_learner_cfg(
+        base,
+        actor_hf_config=SimpleNamespace(
+            architectures=["Qwen3_5ForConditionalGeneration"]
+        ),
+    )
+    for bad_arch in (
         "Qwen3VLForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen2_5_VLForConditionalGeneration",
     ):
-        validate_multimodal_learner_cfg(
-            base, actor_hf_config=SimpleNamespace(architectures=[arch])
-        )
-    with pytest.raises(ValueError, match="only supports architectures"):
-        validate_multimodal_learner_cfg(
-            base,
-            actor_hf_config=SimpleNamespace(
-                architectures=["Qwen2_5_VLForConditionalGeneration"]
-            ),
-        )
+        with pytest.raises(ValueError, match="only supports architectures"):
+            validate_multimodal_learner_cfg(
+                base,
+                actor_hf_config=SimpleNamespace(architectures=[bad_arch]),
+            )
     disabled_cfg = base.copy()
     OmegaConf.update(
         disabled_cfg, "rollout.sglang.align_multimodal_inputs", False, force_add=True
@@ -4527,6 +4533,53 @@ def test_validate_multimodal_learner_cfg():
         disabled_cfg,
         SimpleNamespace(architectures=["Qwen2_5_VLForConditionalGeneration"]),
     )
+
+    # reasoning_eval without actor resolves Qwen3.5 model_type and rejects unsupported arch.
+    import json
+
+    q35_dir = tmp_path / "qwen35-eval"
+    q35_dir.mkdir()
+    (q35_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen2",
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+            }
+        )
+    )
+    eval_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning_eval", "seq_length": 512},
+            "data": {"max_prompt_length": 256},
+            "algorithm": {"recompute_logprobs": False},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "return_logprobs": False,
+                "model": {"model_type": None, "model_path": str(q35_dir)},
+                "sglang": {"align_multimodal_inputs": True},
+            },
+        }
+    )
+    validate_multimodal_learner_cfg(eval_cfg)
+    validated_eval = validate_reasoning_eval_cfg(eval_cfg)
+    assert validated_eval.rollout.model.model_type == "qwen3_5"
+
+    bad_dir = tmp_path / "qwen2-eval"
+    bad_dir.mkdir()
+    (bad_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen2",
+                "architectures": ["Qwen2ForCausalLM"],
+            }
+        )
+    )
+    bad_eval_cfg = eval_cfg.copy()
+    OmegaConf.update(bad_eval_cfg, "rollout.model.model_path", str(bad_dir))
+    OmegaConf.update(bad_eval_cfg, "rollout.model.model_type", None)
+    with pytest.raises(ValueError, match="only supports architectures"):
+        validate_reasoning_eval_cfg(bad_eval_cfg)
 
     rollout_cfg = OmegaConf.create(
         {
@@ -4547,15 +4600,23 @@ def test_http_client_generate_body_encodes_bytes_and_nested_lists():
 
     from rlinf.utils.http_client import InferenceHTTPClient
 
-    raw_a, raw_b = b"\x89PNG-a", bytearray(b"\xff\xd8-b")
+    raw_a, raw_b, raw_c = (
+        b"\x89PNG-a",
+        bytearray(b"\xff\xd8-b"),
+        memoryview(b"\x89PNG-c"),
+    )
     body = InferenceHTTPClient._generate_body(
         prompt=None,
         input_ids=[1, 2],
         sampling_params={"temperature": 0},
         return_logprob=True,
-        image_data=(raw_a, (raw_b, "already-encoded")),
+        image_data=(raw_a, (raw_b, raw_c, "already-encoded")),
     )
     assert body["image_data"] == [
         base64.b64encode(raw_a).decode("ascii"),
-        [base64.b64encode(raw_b).decode("ascii"), "already-encoded"],
+        [
+            base64.b64encode(raw_b).decode("ascii"),
+            base64.b64encode(bytes(raw_c)).decode("ascii"),
+            "already-encoded",
+        ],
     ]

@@ -78,7 +78,7 @@ rollout:
   group_name: "RolloutGroup"
   gpu_memory_utilization: 0.45
   model:
-    model_path: /workspace/dataset/Qwen3-VL-2B-Instruct
+    model_path: null  # Pass rollout.model.model_path=/path/to/Qwen3.5-4B
     model_type: null
     precision: ${actor.model.precision}
   enforce_eager: true

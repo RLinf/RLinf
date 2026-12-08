@@ -174,6 +174,7 @@ class SGLangServerBackend(RolloutBackend):
         nnodes: int = 1,
         node_rank: int = 0,
         dist_init_addr: Optional[str] = None,
+        align_multimodal_inputs: Optional[bool] = None,
     ):
         super().__init__(server_args, rlinf_ctx)
         self._acquire_free_port = acquire_free_port
@@ -182,6 +183,7 @@ class SGLangServerBackend(RolloutBackend):
         self._nnodes = nnodes
         self._node_rank = node_rank
         self._dist_init_addr = dist_init_addr
+        self._align_multimodal_inputs = align_multimodal_inputs
         self._process: Optional[SGLangServerProcess] = None
         self._client: Optional[InferenceHTTPClient] = None
 
@@ -242,9 +244,13 @@ class SGLangServerBackend(RolloutBackend):
             extra_env["SGLANG_TIMEOUT_KEEP_ALIVE"] = str(
                 self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
             )
-        from rlinf.config import rollout_aligns_multimodal_inputs
+        if self._align_multimodal_inputs is None:
+            from rlinf.config import rollout_aligns_multimodal_inputs
 
-        if rollout_aligns_multimodal_inputs(self._rlinf_ctx.cfg):
+            align_mm = rollout_aligns_multimodal_inputs(self._rlinf_ctx.cfg)
+        else:
+            align_mm = self._align_multimodal_inputs
+        if align_mm:
             from rlinf.hybrid_engines.sglang.multimodal import (
                 EXTERNAL_MM_PROCESSOR_PACKAGE,
             )
@@ -433,6 +439,7 @@ def make_backend(
     nnodes: int = 1,
     node_rank: int = 0,
     dist_init_addr: Optional[str] = None,
+    align_multimodal_inputs: Optional[bool] = None,
 ) -> RolloutBackend:
     """Select a rollout backend implementation by config value.
 
@@ -473,5 +480,6 @@ def make_backend(
             nnodes=nnodes,
             node_rank=node_rank,
             dist_init_addr=dist_init_addr,
+            align_multimodal_inputs=align_multimodal_inputs,
         )
     raise ValueError(f"Unsupported rollout.sglang.backend_type: {backend_type!r}")

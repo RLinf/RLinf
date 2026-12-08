@@ -312,7 +312,7 @@ Call Flow
 Image Inputs (Optional)
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-In multi-turn visual agent RL, preprocessing images with mismatched pipelines during SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training can introduce pixel or image-placeholder token drift and destabilize updates. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront and shares the same CPU preprocessing policy and per-image caching as the aligned SGLang processor, keeping rollout and training consistent while avoiding redundant re-encoding across turns (requires SGLang rollout with Megatron-Bridge; not supported with FSDP or Session Server).
+In multi-turn visual agent RL, mismatched image preprocessing between SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training causes pixel or placeholder-token drift. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront and shares the same CPU image preprocessing and per-image cache as SGLang rollout. This aligns rollout and training inputs without re-encoding earlier images on each turn (supports Qwen3.5 with SGLang rollout and Megatron-Bridge; not supported with FSDP or Session Server).
 
 .. dropdown:: Enable multimodal alignment in MultiAgentLoopWorker
 
@@ -327,33 +327,52 @@ In multi-turn visual agent RL, preprocessing images with mismatched pipelines du
 
 
       class VisionAgentLoopWorker(MultiAgentLoopWorker):
+          async def step_env(self, turn: int, rows: list, **kwargs):
+              # Return (png_or_jpeg_bytes | None, obs_text, done, reward).
+              raise NotImplementedError
+
           async def run_one_query(
               self, prompt_ids: list[int], **kwargs
           ) -> MultiAgentLoopOutput:
               state = self.create_multimodal_turn_state(prompt_ids)
               rows = []
-              await state.append_image_async(image_bytes)  # inserts image-placeholder tokens and caches pixels
-              state.append_text(user_text)                 # or state.append_tokens(token_ids)
-              result = await self.generate(
-                  state.prompt_ids,
-                  sampling_params=sampling_params,
-                  **state.generate_kwargs(),
-              )
-              rows.append(
-                  state.record_turn(result, reward_score=reward, is_end=True)
-              )  # appends response tokens to state.prompt_ids
+              max_turns = int(self.cfg.agentloop.get("max_turns", 3))
+              sampling_params = {"max_new_tokens": 256}
+
+              for turn in range(max_turns):
+                  image_bytes, obs_text, done, reward = await self.step_env(
+                      turn, rows, **kwargs
+                  )
+                  if image_bytes is not None:
+                      await state.append_image_async(image_bytes)
+                  if obs_text:
+                      state.append_text(obs_text)  # or state.append_tokens(token_ids)
+                  result = await self.generate(
+                      state.prompt_ids,
+                      sampling_params=sampling_params,
+                      **state.generate_kwargs(),
+                  )
+                  is_last = done or turn == max_turns - 1
+                  rows.append(
+                      state.record_turn(result, reward_score=reward, is_end=is_last)
+                  )
+                  if is_last:
+                      break
               return MultiAgentLoopOutput(single_turn_outputs=rows)
 
    .. warning::
 
       Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]``.
 
-   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint (uses 2 GPUs for rollout plus Actor/Critic updates, or 1 GPU for rollout-only checks; exits ``0`` and prints actor/critic update summaries on success):
+   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``). Set ``CUDA_VISIBLE_DEVICES`` to select the check mode:
+
+   - **2 GPUs** (``CUDA_VISIBLE_DEVICES=0,1``): runs SGLang rollout checks plus Megatron-Bridge Actor and Critic updates, prints Actor/Critic update summaries, and exits ``0``.
+   - **1 GPU** (``CUDA_VISIBLE_DEVICES=0``): runs SGLang rollout checks only, skips Actor/Critic updates with a notice, and exits ``0``.
 
    .. code-block:: bash
 
-      bash tests/e2e_tests/agent/qwen35_image_alignment/run.sh \
-          rollout.model.model_path=/path/to/Qwen3.5-4B
+      CUDA_VISIBLE_DEVICES=0,1 bash tests/parity_tests/qwen35_image_alignment/run.sh \
+          rollout.model.model_path=./Qwen3.5-4B
 
 4. Configure and Launch
 -----------------------

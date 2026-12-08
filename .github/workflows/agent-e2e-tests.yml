@@ -673,7 +673,7 @@ jobs:
           RLINF_CPU_TEST_XML_DIR="$(mktemp -d)"
           export RLINF_CPU_TEST_XML_DIR
           trap 'rm -rf "$RLINF_CPU_TEST_XML_DIR"' EXIT
-          for suite in test_ma_megatron_actor test_ckpt_convertor; do
+          for suite in test_ma_megatron_actor test_ckpt_convertor test_sglang test_agent_loop; do
             python -m pytest "tests/unit_tests/${suite}.py" -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/${suite}.xml"
           done
           python -m pytest \
@@ -681,6 +681,11 @@ jobs:
             tests/unit_tests/test_utils.py::test_valid_token_scaling_preserves_unsplit_gradient \
             tests/unit_tests/test_utils.py::test_critic_packing_preserves_values_loss_and_optimizer_update \
             tests/unit_tests/test_utils.py::test_critic_targets_are_fixed_real_length_rows \
+            tests/unit_tests/test_utils.py::test_materialize_multimodal_inputs_and_dense_token_inputs \
+            tests/unit_tests/test_utils.py::test_validate_multimodal_learner_cfg \
+            tests/unit_tests/test_utils.py::test_http_client_generate_body_encodes_bytes_and_nested_lists \
+            tests/unit_tests/test_fsdp.py::test_fsdp_forward_batch_filters_none_and_empty_multimodal_inputs \
+            tests/unit_tests/test_fsdp.py::test_pad_actor_batch_rows_multimodal_preserves_vision_inputs_with_zero_loss \
             -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml"
           python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml"
           python - <<'PYTHON'
@@ -688,7 +693,7 @@ jobs:
           from pathlib import Path
           import xml.etree.ElementTree as ET
           report_dir = Path(os.environ["RLINF_CPU_TEST_XML_DIR"])
-          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_model_config", "test_sglang_sync"):
+          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_sglang", "test_agent_loop", "test_model_config", "test_sglang_sync"):
               root = ET.parse(report_dir / f"{name}.xml").getroot()
               skipped = sum(int(suite.get("skipped", 0)) for suite in root.iter("testsuite"))
               assert skipped == 0, f"{name}: expected no skipped tests, got {skipped}"
@@ -720,17 +725,6 @@ jobs:
           export CUDA_DEVICE_MAX_CONNECTIONS=1
           bash tests/e2e_tests/reasoning/run.sh glm47-flash-grpo-mbridge-sgl
           rm -rf /workspace/results/glm47-flash-megatron-mbridge/
-
-      - name: Check Qwen3-VL multimodal image alignment with SGLang and Megatron-Bridge
-        timeout-minutes: 20
-        run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agent/qwen35_image_alignment/run.sh image_alignment \
-            rollout.model.model_type=qwen3_vl \
-            actor.model.model_type=qwen3_vl \
-            critic.model.model_type=qwen3_vl \
-            cluster.component_placement.actor=0-1
 
       - name: Clean up
         if: always()

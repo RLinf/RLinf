@@ -299,8 +299,8 @@ class InferenceHTTPClient:
         if image_data is not None:
 
             def encode_image(value):
-                if isinstance(value, (bytes, bytearray)):
-                    return base64.b64encode(value).decode("ascii")
+                if isinstance(value, (bytes, bytearray, memoryview)):
+                    return base64.b64encode(bytes(value)).decode("ascii")
                 if isinstance(value, Sequence) and not isinstance(value, str):
                     return [encode_image(item) for item in value]
                 return value

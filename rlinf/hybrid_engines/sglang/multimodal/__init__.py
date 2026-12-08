@@ -24,9 +24,8 @@ from .qwen_vl import (
     MIN_MULTIMODAL_SGLANG_VERSION,
     SUPPORTED_ALIGNED_QWEN_ARCHITECTURES,
     ensure_multimodal_processor_env,
-    process_single_image,
-    qwen_image_processor_policy,
     validate_image_spans,
+    validate_multimodal_sglang_version,
 )
 
 __all__ = [
@@ -35,7 +34,6 @@ __all__ = [
     "MIN_MULTIMODAL_SGLANG_VERSION",
     "SUPPORTED_ALIGNED_QWEN_ARCHITECTURES",
     "ensure_multimodal_processor_env",
-    "process_single_image",
-    "qwen_image_processor_policy",
     "validate_image_spans",
+    "validate_multimodal_sglang_version",
 ]

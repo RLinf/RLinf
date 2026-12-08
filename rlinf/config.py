@@ -3421,6 +3421,20 @@ def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:
             f"runner.seq_length ({cfg.runner.seq_length}) must be greater than data.max_prompt_length ({cfg.data.max_prompt_length})"
         )
         _inherit_rollout_model_path(cfg.rollout, cfg.get("actor", None))
+        if rollout_aligns_multimodal_inputs(cfg):
+            rollout_model_path = OmegaConf.select(cfg, "rollout.model.model_path")
+            if not rollout_model_path:
+                raise ValueError(
+                    "rollout.model.model_path must be specified when "
+                    "rollout.sglang.align_multimodal_inputs=True."
+                )
+            from transformers import AutoConfig
+
+            rollout_hf_config = AutoConfig.from_pretrained(
+                rollout_model_path, trust_remote_code=True
+            )
+            _resolve_megatron_model_type(cfg.rollout.model, rollout_hf_config)
+            validate_multimodal_model_arch(cfg, rollout_hf_config)
         cfg.rollout = validate_rollout_cfg(cfg.rollout, cfg.algorithm)
     return cfg
 
@@ -3653,35 +3667,43 @@ def validate_multimodal_learner_cfg(
             "rollout.sglang.align_multimodal_inputs=True requires "
             f"rollout.rollout_backend='sglang', got {rollout_backend!r}."
         )
-    active_roles = ["actor"]
-    critic_cfg = cfg.get("critic") or {}
-    if critic_cfg.get("use_critic_model", False):
-        active_roles.append("critic")
-
-    for role in active_roles:
-        learner = cfg.get(role) or {}
-        megatron = learner.get("megatron") or {}
-        if learner.get("training_backend") != "megatron" or not megatron.get(
-            "mbridge", False
-        ):
-            raise ValueError(
-                f"rollout.sglang.align_multimodal_inputs=True requires "
-                f"{role} to use Megatron with megatron.mbridge=True."
-            )
-
-    placement = OmegaConf.select(cfg, "cluster.component_placement", default=None) or {}
-    placed_components = {
-        part.strip() for key in placement.keys() for part in str(key).split(",")
-    }
-    dedicated_inference = sorted(
-        placed_components & {"inference", "actor_inference", "critic_inference"}
+    is_eval_only = OmegaConf.select(
+        cfg, "runner.task_type", default=None
+    ) == "reasoning_eval" or bool(
+        OmegaConf.select(cfg, "runner.only_eval", default=False)
     )
-    if dedicated_inference:
-        raise ValueError(
-            "rollout.sglang.align_multimodal_inputs=True does not support "
-            f"dedicated inference placement ({', '.join(dedicated_inference)}); "
-            "recompute logprobs/values in-place on actor/critic."
+    if not is_eval_only:
+        active_roles = ["actor"]
+        critic_cfg = cfg.get("critic") or {}
+        if critic_cfg.get("use_critic_model", False):
+            active_roles.append("critic")
+
+        for role in active_roles:
+            learner = cfg.get(role) or {}
+            megatron = learner.get("megatron") or {}
+            if learner.get("training_backend") != "megatron" or not megatron.get(
+                "mbridge", False
+            ):
+                raise ValueError(
+                    f"rollout.sglang.align_multimodal_inputs=True requires "
+                    f"{role} to use Megatron with megatron.mbridge=True."
+                )
+
+        placement = (
+            OmegaConf.select(cfg, "cluster.component_placement", default=None) or {}
         )
+        placed_components = {
+            part.strip() for key in placement.keys() for part in str(key).split(",")
+        }
+        dedicated_inference = sorted(
+            placed_components & {"inference", "actor_inference", "critic_inference"}
+        )
+        if dedicated_inference:
+            raise ValueError(
+                "rollout.sglang.align_multimodal_inputs=True does not support "
+                f"dedicated inference placement ({', '.join(dedicated_inference)}); "
+                "recompute logprobs/values in-place on actor/critic."
+            )
     if not OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False):
         raise ValueError(
             "Aligned multimodal rollouts require agentloop.is_dynamic_rollout_batch=True."

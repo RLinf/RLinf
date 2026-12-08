@@ -1445,11 +1445,17 @@ class DynamicMegatronBatchMixin:
     ) -> dict:
         """Prepare ragged forward inputs for text-only or multimodal microbatches."""
         if "multi_modal_inputs" in batch:
+            from rlinf.config import rollout_aligns_multimodal_inputs
             from rlinf.hybrid_engines.megatron.multimodal_inputs import (
                 ragged_multimodal_inputs,
             )
 
-            return ragged_multimodal_inputs(batch, model, rows, aligned_mode=True)
+            return ragged_multimodal_inputs(
+                batch,
+                model,
+                rows,
+                aligned_mode=rollout_aligns_multimodal_inputs(self.cfg),
+            )
         input_ids, attention_mask, position_ids, packed_params = (
             prepare_ragged_model_inputs(rows, model)
         )

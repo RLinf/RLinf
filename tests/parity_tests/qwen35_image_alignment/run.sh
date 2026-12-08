@@ -18,7 +18,7 @@ set -euo pipefail
 if [ $# -eq 0 ] || [[ "$1" == *=* ]] || [[ "$1" == +* ]] || [[ "$1" == ~* ]] || [[ "$1" == -* ]]; then
     CONFIG_NAME="image_alignment"
 else
-    CONFIG_NAME=$1
+    CONFIG_NAME=${1%.yaml}
     shift
 fi
 
@@ -40,18 +40,18 @@ for arg in "$@"; do
     esac
 done
 test_dir=$(cd "$(dirname "$0")" && pwd)
-repo_dir=$(cd "$test_dir/../../../.." && pwd)
+repo_dir=$(cd "$test_dir/../../.." && pwd)
 export PYTHONPATH="$repo_dir${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ -z "$model_raw" ]]; then
     model_raw=$(python -c 'import sys, yaml; cfg = yaml.safe_load(open(sys.argv[1])); print((cfg.get("rollout") or {}).get("model", {}).get("model_path") or "")' "$test_dir/${CONFIG_NAME}.yaml")
 fi
 if [[ -z "$model_raw" ]]; then
-    echo "usage: bash tests/e2e_tests/agent/qwen35_image_alignment/run.sh [CONFIG_NAME] rollout.model.model_path=/path/to/Qwen3.5-4B [hydra overrides...]" >&2
+    echo "usage: bash tests/parity_tests/qwen35_image_alignment/run.sh [CONFIG_NAME] rollout.model.model_path=/path/to/Qwen3.5-4B [hydra overrides...]" >&2
     exit 2
 fi
 
-model=$(python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve())' "$model_raw")
+model=$(python -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]).expanduser(); print(p.resolve() if p.exists() else sys.argv[1])' "$model_raw")
 run_dir=$(mktemp -d)
 trap 'rm -rf -- "$run_dir"' EXIT
 export RAY_TMPDIR="$run_dir"
@@ -64,6 +64,7 @@ if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
     first_gpu="${gpus[0]}"
     if [[ ${#gpus[@]} -eq 1 ]]; then
         CUDA_VISIBLE_DEVICES="$first_gpu" python "$test_dir/check_image_alignment.py" --model "$model"
+        echo "1 GPU visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES): rollout-only alignment check passed; skipping 2-GPU actor/critic updates."
         exit 0
     fi
     if [[ $has_actor_override -eq 0 && ${#gpus[@]} -ne 2 && ${#gpus[@]} -ne 8 ]]; then
