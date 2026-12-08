@@ -44,7 +44,7 @@ Observation and Action
    * - Observation
      - The ``main`` RGB image and a seven-value state: gripper width, XYZ position, and xyz Euler angles relative to the TCP pose measured at reset. Width and position are in metres and angles are in radians.
    * - Action
-     - Seven normalized values: XYZ and roll/pitch/yaw increments in the current tool frame, followed by the gripper command. A negative gripper value closes the jaws and a positive value opens them.
+     - Seven normalized values: XYZ and roll/pitch/yaw increments in the current tool frame, followed by the gripper command. By default, values at or below −0.5 close the gripper and values at or above +0.5 open it.
    * - Reward
      - The operator labels the episode outcome. SFT learns from successful demonstrations.
    * - Prompt
@@ -149,8 +149,12 @@ Setup and Run
 
          Collection leaves the gripper as-is on reset by default.
          Enable ``open_gripper_on_reset`` to release it before TCP return.
-         Confirm the reset path and clear the space around the fingers before
-         connecting the gripper, which can move during activation.
+
+      .. warning::
+
+         The Robotiq gripper can move during activation, and collection moves
+         the arm to its reset pose at startup. Clear the workspace, check the
+         return path, and keep the emergency stop within reach.
 
       Launch collection from the repository root:
 
@@ -164,15 +168,15 @@ Setup and Run
       and **c** to save a successful episode. Press **a** again to discard
       the active recording.
 
-      The TCP returns to the configured pose at startup and after each saved
+      The TCP returns to the configured pose after each saved
       episode. Restore the task objects before starting another recording.
-      The run writes ``lerobot_dataset/`` under its timestamped log directory.
+      The single-environment dataset is under ``lerobot_dataset/rank_0/id_0/`` in the run log directory.
       Inspect one episode before recording the full dataset.
 
    .. tab-item:: 3. SFT and Evaluation
 
-      **Prepare data and weights.** On the training host, copy the recorded
-      LeRobot directory to ``./data/ur5e_dataset`` and compute normalization
+      **Prepare data and weights.** Copy the dataset to ``./data/ur5e_dataset`` on the training host.
+      Check that it contains ``data/`` and ``meta/info.json``, then compute normalization
       statistics from the repository root:
 
       .. code-block:: bash
@@ -184,11 +188,13 @@ Setup and Run
       ``./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json``. Use the actual
       path printed by the tool if you changed the dataset location.
 
-      Follow **Download and Convert** in the **BEHAVIOR-1K** tab of
-      :doc:`OpenPI SFT <sft_openpi>` to download and convert the π₀.₅ base
-      weights. Pass the UR5e statistics to ``--input-norm-stats`` and set
-      ``--action-horizon 20``. Keep action dimension ``32``,
-      max token length ``200``, and output directory ``./pi05_base_openpi``.
+      Use the ``gsutil`` download command in **3. Convert official JAX weights to FP32**
+      in the **LIBERO (π₀.₅ / π₀)** tab of :doc:`OpenPI SFT <sft_openpi>`.
+
+      Before running the conversion command, pass the statistics computed above to ``--input-norm-stats`` and set
+      ``--output-norm-stats ./pi05_base_openpi/data/ur5e_dataset/norm_stats.json``.
+      Use ``--action-horizon 20`` and keep the example's action dimension (32),
+      token limit (200), and output model directory (``./pi05_base_openpi``).
 
       **Train.** Set the batch size and GPU placement for your training
       host in ``examples/sft/config/realworld_ur5e_sft_openpi_pi05.yaml``.

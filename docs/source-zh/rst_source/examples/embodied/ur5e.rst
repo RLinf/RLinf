@@ -43,7 +43,7 @@ UR5e 配置与控制
    * - 观测
      - ``main`` 视角的 RGB 图像和 7 维状态。状态依次为夹爪开度、XYZ 位置和 xyz Euler 角。位置和姿态以复位完成时测得的 TCP 位姿为参考，开度和位置用米表示，角度用弧度表示。
    * - 动作
-     - 7 个归一化值。在当前工具坐标系下，前 6 个值分别表示 XYZ 位移和 roll/pitch/yaw 增量，最后一个值控制夹爪，负值闭合，正值张开。
+     - 7 个归一化值。在当前工具坐标系下，前 6 个值分别表示 XYZ 位移和 roll/pitch/yaw 增量，最后一个值控制夹爪。默认输入 ≤ −0.5 时闭合，≥ +0.5 时张开。
    * - 奖励
      - 操作者标记每条 episode 的结果。SFT 使用成功的演示。
    * - 提示词
@@ -116,7 +116,11 @@ UR5e 配置与控制
 
          运行采集程序的 Linux 用户需要能访问 SpaceMouse、相机、串口适配器和键盘。采集程序通过 Linux evdev 读取实体设备。自动识别选错键盘时，用 ``env.eval.keyboard_device`` 指定设备。
 
-         采集时复位默认保持夹爪开合状态。开启 ``open_gripper_on_reset`` 可以在 TCP 回位前松开夹爪。夹爪可能在连接激活时移动。连接前清空夹爪周围空间，并确认机械臂的回位路径。
+         采集时复位默认保持夹爪开合状态。开启 ``open_gripper_on_reset`` 可以在 TCP 回位前松开夹爪。
+
+      .. warning::
+
+         Robotiq 夹爪激活时可能开合，启动采集时机械臂会回到复位位姿。请先清空工作空间，确认回位路径畅通，并确保急停按钮触手可及。
 
       在仓库根目录启动采集：
 
@@ -126,11 +130,11 @@ UR5e 配置与控制
 
       推拉或转动 SpaceMouse 控制末端平移或旋转，左键闭合夹爪，右键张开。在键盘上按 **a** 开始记录，按 **b** 标记分段，按 **c** 保存成功的 episode。记录中再次按 **a** 会丢弃这一条。
 
-      启动时和保存成功 episode 后，TCP 会回到配置的复位位姿。开始下一条前先把操作对象放回起始位置。数据集保存在本次运行的日志目录下，目录名为 ``lerobot_dataset/``。正式采集前，先检查一条演示。
+      每次保存成功的 episode 后，机械臂会回到复位位姿。开始下一条前先把操作对象放回起始位置。单环境采集的数据集保存在本次运行日志目录下的 ``lerobot_dataset/rank_0/id_0/``。正式采集前，先检查一条演示。
 
    .. tab-item:: 3. 微调与评估
 
-      **准备数据与权重。** 在训练主机上将记录的 LeRobot 目录复制到 ``./data/ur5e_dataset``，然后在仓库根目录计算归一化统计：
+      **准备数据与权重。** 将上一步的数据集复制到训练主机的 ``./data/ur5e_dataset``。确认该目录下有 ``data/`` 和 ``meta/info.json``，然后在仓库根目录计算归一化统计：
 
       .. code-block:: bash
 
@@ -139,7 +143,9 @@ UR5e 配置与控制
 
       本例将统计文件写到 ``./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json``。如果换了数据目录，以命令打印的路径为准。
 
-      在 :doc:`OpenPI SFT <sft_openpi>` 的 **BEHAVIOR-1K** 标签页找到“下载并转换基座权重”。用 ``--input-norm-stats`` 传入刚计算的 UR5e 归一化统计，将动作预测长度设为 ``--action-horizon 20``。动作维度用 ``32``，最大 token 长度用 ``200``，输出目录用 ``./pi05_base_openpi``。
+      在 :doc:`OpenPI SFT <sft_openpi>` 的 **LIBERO (π₀.₅ / π₀)** 标签页找到第 3 步“将官方 JAX 基座权重转为 FP32”，执行其中的 ``gsutil`` 命令下载 π₀.₅ 基座权重。
+
+      运行转换命令前，用 ``--input-norm-stats`` 指定上一步算出的 UR5e 统计文件，用 ``--output-norm-stats`` 指定输出路径 ``./pi05_base_openpi/data/ur5e_dataset/norm_stats.json``。将 ``--action-horizon`` 设为 20，动作维度（32）、最大 token 数（200）和权重输出目录（``./pi05_base_openpi``）沿用示例值。
 
       **训练。** 在 ``examples/sft/config/realworld_ur5e_sft_openpi_pi05.yaml`` 中按训练主机调整 batch size 和 GPU 分配。启动时在命令行传入三个本地路径：
 
