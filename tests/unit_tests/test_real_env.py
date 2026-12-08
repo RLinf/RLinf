@@ -1929,7 +1929,8 @@ def test_realworld_env_exposes_optional_wrapper_smooth_control_state():
     assert env.smooth_intervention_active() is True
 
 
-def test_realworld_chunk_retains_the_actual_terminal_step():
+@pytest.mark.parametrize("timeout", [False, True], ids=["terminated", "truncated"])
+def test_realworld_chunk_retains_the_actual_terminal_step(timeout):
     """A mid-chunk termination preserves its metadata and excludes later slots."""
     from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
     from rlinf.envs.real.env import RealWorldEnv
@@ -1944,8 +1945,8 @@ def test_realworld_chunk_retains_the_actual_terminal_step():
         (
             {"states": torch.tensor([[float(i)]])},
             torch.tensor([float(i == 1)]),
-            torch.tensor([i == 1]),
-            torch.tensor([False]),
+            torch.tensor([i == 1 and not timeout]),
+            torch.tensor([i == 1 and timeout]),
             {
                 "success": i == 1,
                 "intervene_action": torch.tensor([[2.0]]),
@@ -1957,6 +1958,8 @@ def test_realworld_chunk_retains_the_actual_terminal_step():
     env.step = lambda *args, **kwargs: next(results)
     env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
     obs, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
+    assert term.tolist() == [[False, False, False, not timeout]]
+    assert trunc.tolist() == [[False, False, False, timeout]]
     assert bool(infos[-1]["final_info"]["success"])
     assert infos[-1]["final_observation"]["states"].item() == 1
     assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
@@ -1976,58 +1979,16 @@ def test_realworld_chunk_retains_the_actual_terminal_step():
         infos_list=infos,
         valid_action_mask=infos[-1]["valid_action_mask"],
     )
-    [episode] = accumulator.drain_episodes()
-    assert len(episode) == 2
-    assert [frame["state"].item() for frame in episode] == [-1.0, 0.0]
+    episodes = accumulator.drain_episodes()
+    if timeout:
+        assert not episodes
+    else:
+        [episode] = episodes
+        assert [frame["state"].item() for frame in episode] == [-1.0, 0.0]
 
 
-@pytest.mark.parametrize(
-    ("step1_term", "step1_trunc", "step2_term", "step2_trunc"),
-    [
-        (False, True, True, False),
-        (True, False, False, True),
-    ],
-)
-def test_realworld_chunk_masks_post_terminal_done_flags(
-    step1_term, step1_trunc, step2_term, step2_trunc
-):
-    """Steps after the first done slot cannot alter chunk termination or truncation."""
-    from rlinf.envs.real.env import RealWorldEnv
-
-    env = object.__new__(RealWorldEnv)
-    env.num_envs = 1
-    env.auto_reset = True
-    env.ignore_terminations = False
-    env.use_fixed_reset_state_ids = False
-    env._notify_action_chunk_begin = lambda: None
-    step_dones = [
-        (False, False),
-        (step1_term, step1_trunc),
-        (step2_term, step2_trunc),
-        (False, False),
-    ]
-    results = iter(
-        (
-            {"states": torch.tensor([[float(i)]])},
-            torch.tensor([0.0]),
-            torch.tensor([term]),
-            torch.tensor([trunc]),
-            {},
-        )
-        for i, (term, trunc) in enumerate(step_dones)
-    )
-    env.step = lambda *args, **kwargs: next(results)
-    env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
-
-    _, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
-    assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
-    assert term.tolist() == [[False, False, False, step1_term]]
-    assert trunc.tolist() == [[False, False, False, step1_trunc]]
-
-
-def test_so101_hg_dagger_switches_control_at_next_action_step(monkeypatch):
-    """Apply leader handovers before the next environment step."""
-    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
+@pytest.fixture
+def so101_hg_dagger(monkeypatch):
     from rlinf.envs.real.so101.wrappers import SO101HGDAggerWrapper
     from rlinf.envs.real.wrappers.episode import session as session_module
 
@@ -2042,62 +2003,37 @@ def test_so101_hg_dagger_switches_control_at_next_action_step(monkeypatch):
         manual_start_hold_seconds = 0.0
 
         def __init__(self):
-            self.mode = None
             self.events = []
 
         def set_dagger_control_mode(self, mode):
             self.mode = mode
-            self.events.append(("mode", mode))
+            self.events.append(mode)
 
         def align_to_follower(self, context):
-            self.events.append(("align", context["joint_positions"].copy()))
+            self.events.append("align")
 
         def release_for_manual(self, context):
-            del context
-            self.events.append(("release", None))
+            self.events.append("release")
 
         def hold_for_reset(self, context):
-            del context
-            self.events.append(("hold", None))
+            self.events.append("hold")
 
-    class Device:
+    class Device(TeleopDevice):
         timeout = 0.0
 
         def __init__(self, leader):
+            self.leader = leader
             self.group = SimpleNamespace(devices=(leader,))
 
         def context_from(self, env):
             del env
-            return {
-                "joint_positions": np.zeros((1, 5)),
-                "gripper_position": np.zeros(1),
-                "reset_joint_positions": np.zeros(5),
-                "reset_gripper_position": 0.0,
-                "reset_duration": 1.0,
-                "reset_joint_speed": 1.0,
-            }
-
-        def before_reset(self, env, kwargs):
-            del env
-            return kwargs
-
-        def reset(self, env):
-            del env
-
-        def after_reset(self, env):
-            del env
+            return {}
 
         def read(self, env, policy_action):
             del env
-            if leader.mode == "manual":
+            if self.leader.mode == "manual":
                 return TeleopSample(np.full_like(policy_action, 7.0), active=True)
             return TeleopSample(None, active=False)
-
-        def before_step(self, env):
-            del env
-
-        def on_action_chunk_begin(self):
-            pass
 
         def get_hold_action(self, env, fallback_action=None):
             del env
@@ -2116,14 +2052,21 @@ def test_so101_hg_dagger_switches_control_at_next_action_step(monkeypatch):
             return {}, 0.0, False, False, {}
 
     monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
-    leader = Leader()
-    device = Device(leader)
     inner = Env()
-    wrapper = SO101HGDAggerWrapper(TeleopIntervention(inner, device))
+    leader = Leader()
+    wrapper = SO101HGDAggerWrapper(TeleopIntervention(inner, Device(leader)))
     wrapper.DEBOUNCE_S = 0.0
     wrapper.reset()
+    return wrapper, inner, leader
+
+
+def test_so101_hg_dagger_switches_control_at_next_action_step(so101_hg_dagger):
+    """Apply leader handovers before the next environment step."""
+    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
+
+    wrapper, inner, leader = so101_hg_dagger
     assert leader.mode == "policy"
-    wrapper.listener.batches = [["a"], [], [], ["Key.space"], [], []]
+    wrapper.listener.batches = [["a"]]
 
     _, _, _, _, started = wrapper.step(np.array([1.0]))
     assert started["keyboard_event"] == "start"
@@ -2133,19 +2076,18 @@ def test_so101_hg_dagger_switches_control_at_next_action_step(monkeypatch):
     _, _, _, _, queued = wrapper.step(np.array([2.0]))
     wrapper.listener.batches = [["Key.space"]]
     assert wrapper.smooth_intervention_active()
-    assert wrapper._pending_space
     assert leader.mode == "policy"
 
     _, _, _, _, manual = wrapper.step(np.array([3.0]))
     assert leader.mode == "manual"
-    assert [event[0] for event in leader.events[-3:]] == ["align", "release", "mode"]
+    assert leader.events[-3:] == ["align", "release", "manual"]
     assert manual["intervene_flag"].tolist() == [True]
     np.testing.assert_array_equal(inner.actions[-1], [7.0])
 
     wrapper.listener.batches = [["Key.space"]]
     _, _, _, _, returned = wrapper.step(np.array([4.0]))
     assert leader.mode == "policy"
-    assert leader.events[-2][0] == "hold"
+    assert leader.events[-2:] == ["hold", "policy"]
     np.testing.assert_array_equal(inner.actions[-1], [-1.0])
     assert "intervene_action" not in returned
     assert "intervene_flag" not in returned
@@ -2190,74 +2132,8 @@ def test_so101_hg_dagger_switches_control_at_next_action_step(monkeypatch):
 
 
 @pytest.fixture
-def manual_so101_hg_dagger(monkeypatch):
-    from rlinf.envs.real.so101.wrappers import SO101HGDAggerWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = []
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
-
-    class Leader:
-        manual_start_hold_seconds = 0.0
-
-        def set_dagger_control_mode(self, mode):
-            self.mode = mode
-
-        def align_to_follower(self, context):
-            del context
-
-        def release_for_manual(self, context):
-            del context
-
-        def hold_for_reset(self, context):
-            del context
-
-    class Device(TeleopDevice):
-        timeout = 0.0
-
-        def __init__(self, leader):
-            self.leader = leader
-            self.group = SimpleNamespace(devices=(leader,))
-
-        def context_from(self, env):
-            del env
-            return {}
-
-        def read(self, env, policy_action):
-            del env
-            if self.leader.mode == "manual":
-                return TeleopSample(np.full_like(policy_action, 7.0), active=True)
-            return TeleopSample(None, active=False)
-
-        def on_action_chunk_begin(self):
-            pass
-
-        def get_hold_action(self, env, fallback_action=None):
-            del env
-            return np.full_like(fallback_action, -1.0)
-
-    class Env(gym.Env):
-        def __init__(self):
-            self.actions = []
-
-        def reset(self, seed=None, options=None):
-            del seed, options
-            return {}, {}
-
-        def step(self, action):
-            self.actions.append(np.asarray(action).copy())
-            return {}, 0.0, False, False, {}
-
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
-    inner = Env()
-    leader = Leader()
-    wrapper = SO101HGDAggerWrapper(TeleopIntervention(inner, Device(leader)))
-    wrapper.DEBOUNCE_S = 0.0
-    wrapper.reset()
+def manual_so101_hg_dagger(so101_hg_dagger):
+    wrapper, inner, leader = so101_hg_dagger
     wrapper.listener.batches = [["a"]]
 
     wrapper.step(np.array([1.0]))

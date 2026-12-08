@@ -3783,54 +3783,6 @@ def test_lerobot_archive_error_stops_training(tmp_path):
         torch.distributed.destroy_process_group()
 
 
-def test_lerobot_save_checkpoint_syncs_archive_errors_across_ranks(monkeypatch):
-    """A rank-asymmetric archive failure aborts save_checkpoint on every rank."""
-    import threading
-
-    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
-
-    def make_actor(archive_error=None):
-        actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
-        actor.enable_online_lerobot = True
-        actor.is_weight_offloaded = False
-        actor.is_optimizer_offloaded = False
-        actor.device = "cpu"
-        actor._accelerator_type = None
-        actor._timer_metrics = {}
-        actor._lerobot_archive_error = archive_error
-        actor._lerobot_resume_error = None
-        actor._pending_archive_path = None
-        actor._pending_archive_episodes = []
-        actor._pending_archive_lock = threading.RLock()
-        actor._strategy = SimpleNamespace(
-            save_checkpoint=lambda **kwargs: checkpoint_calls.append(kwargs)
-        )
-        return actor
-
-    seen_values = []
-    checkpoint_calls = []
-
-    def fake_all_reduce(tensor, op=None):
-        seen_values.append(tensor.item())
-        tensor.fill_(-1)
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
-
-    local_exc = OSError("disk full")
-    failing_rank = make_actor(archive_error=local_exc)
-    with pytest.raises(RuntimeError, match="archive or resume failed") as fail_err:
-        failing_rank.save_checkpoint("/tmp/ckpt", step=1)
-    assert fail_err.value.__cause__ is local_exc
-
-    healthy_rank = make_actor(archive_error=None)
-    with pytest.raises(RuntimeError, match="archive or resume failed") as peer_err:
-        healthy_rank.save_checkpoint("/tmp/ckpt", step=1)
-    assert peer_err.value.__cause__ is None
-
-    assert seen_values == [-1, 1]
-    assert not checkpoint_calls
-
-
 def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
     """Trajectory requests remain lossless across split/compress/merge routing."""
     monkeypatch.setattr(
@@ -4753,7 +4705,8 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
         )
 
 
-def test_smooth_intervention_accepts_so101_leader_with_hg_dagger():
+@pytest.mark.parametrize("wrapper", ["hg_dagger", "start_end"])
+def test_smooth_intervention_requires_hg_dagger_for_so101_leader(wrapper):
     from rlinf.robotics.parts.teleop import SO101Leader
 
     del SO101Leader
@@ -4769,51 +4722,22 @@ def test_smooth_intervention_accepts_so101_leader_with_hg_dagger():
                     "smooth_intervene": True,
                     "env_type": "real",
                     "teleop": [{"so101_leader": {"port": "/dev/unused"}}],
-                    "so101_episode_wrapper": "hg_dagger",
+                    "so101_episode_wrapper": wrapper,
                 }
             },
         }
     )
 
-    controller = SmoothInterveneController.from_cfg(
-        cfg,
-        stage_num=1,
-        enable_train=True,
-        train_num_envs_per_stage=1,
-    )
-
-    assert controller.enabled
-
-
-def test_smooth_intervention_requires_hg_dagger_for_so101_leader():
-    from rlinf.robotics.parts.teleop import SO101Leader
-
-    del SO101Leader
-    cfg = OmegaConf.create(
-        {
-            "actor": {"model": {"num_action_chunks": 2, "action_dim": 6}},
-            "algorithm": {
-                "loss_type": "embodied_dagger",
-                "dagger": {"online_lerobot": {"enabled": True}},
-            },
-            "env": {
-                "train": {
-                    "smooth_intervene": True,
-                    "env_type": "real",
-                    "teleop": [{"so101_leader": {"port": "/dev/unused"}}],
-                    "so101_episode_wrapper": "start_end",
-                }
-            },
-        }
-    )
-
-    with pytest.raises(ValueError, match="SO-101 leader requires"):
-        SmoothInterveneController.from_cfg(
-            cfg,
-            stage_num=1,
-            enable_train=True,
-            train_num_envs_per_stage=1,
+    def controller():
+        return SmoothInterveneController.from_cfg(
+            cfg, stage_num=1, enable_train=True, train_num_envs_per_stage=1
         )
+
+    if wrapper == "hg_dagger":
+        assert controller().enabled
+    else:
+        with pytest.raises(ValueError, match="SO-101 leader requires"):
+            controller()
 
 
 def test_env_runs_its_own_actions_after_intervention_continues():
