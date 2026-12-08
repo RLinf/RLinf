@@ -80,6 +80,33 @@ from rlinf.workers.rollout.session_server.assembly import (
 from rlinf.workers.rollout.session_server.payload import fetch_group_payload
 
 
+def _sort_dynamic_batch_by_length(batch: DynamicActorBatch) -> DynamicActorBatch:
+    """Reorder all row-aligned fields of ``batch`` by descending sequence length.
+
+    Sorting local micro-batches in descending length order aligns long, medium,
+    and short trajectories across DP ranks at every FSDP2 collective boundary,
+    eliminating cross-rank straggler stalls without changing the accumulated
+    step gradient.
+    """
+    input_ids = batch.get("input_ids")
+    if not input_ids or len(input_ids) <= 1:
+        return batch
+    n = len(input_ids)
+    order = sorted(range(n), key=lambda i: len(input_ids[i]), reverse=True)
+    if order == list(range(n)):
+        return batch
+    order_tensor = torch.tensor(order, dtype=torch.long)
+    reordered: DynamicActorBatch = {}
+    for key, value in batch.items():
+        if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == n:
+            reordered[key] = value[order_tensor.to(value.device)]
+        elif isinstance(value, list) and len(value) == n:
+            reordered[key] = [value[i] for i in order]
+        else:
+            reordered[key] = value
+    return reordered
+
+
 class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent and multimodal VLM dynamic rollouts.
 
@@ -114,6 +141,9 @@ class MAFSDPActor(FSDPActor):
         loss_scales = self.cfg.algorithm.get("loss_scales", [])
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
+        self._sort_micro_batches_by_length = bool(
+            self.cfg.actor.get("sort_micro_batches_by_length", False)
+        )
         # Set by run_training for the duration of a training step and read by
         # _assemble_delivery when SessionServer is enabled.
         self._payload_channels: Optional[list[Channel]] = None
@@ -827,6 +857,11 @@ class MAFSDPActor(FSDPActor):
             for mini_batch in mini_batches:
                 if not mini_batch["input_ids"]:
                     continue
+                if (
+                    self._sort_micro_batches_by_length
+                    and not self.enable_dynamic_batch_size
+                ):
+                    mini_batch = _sort_dynamic_batch_by_length(mini_batch)
                 if self._global_token_mean:
                     self._current_global_valid_tokens = (
                         self._compute_global_valid_tokens(mini_batch)

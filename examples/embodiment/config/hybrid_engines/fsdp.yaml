@@ -7,6 +7,7 @@ strategy: "fsdp"            # FSDP strategy: ["fsdp", "fsdp2"]
 sharding_strategy: "full_shard"
 
 gradient_checkpointing: False # if True, gradient checkpointing will be used for FSDP/FSDP2 training, which will save memory but increase computation time.
+gradient_checkpointing_ratio: 1.0 # fraction of checkpointable layers in (0.0, 1.0] to keep checkpointed (1.0 = full checkpointing; <1.0 trades spare VRAM for less recomputation).
 activation_cpu_offload: False # if True, offload large saved activations (e.g. checkpointed layer inputs) to host RAM during forward.
 activation_cpu_offload_pin_memory: True # pin host buffers used for activation CPU offload via a bounded reusable slab pool.
 activation_cpu_offload_gpu_limit_gb: 0.0 # keep activations on GPU until allocated VRAM exceeds this limit (0 = offload all large activations).
