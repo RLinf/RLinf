@@ -92,7 +92,6 @@ class NativeArm:
                     profile["world_from_arm_base"][s] for s in _SIDES
                 ),
                 tools_mm_deg=self._config.tools_mm_deg,
-                use_kinematics_batch=profile.get("use_kinematics_batch", True),
             )
         )
         self._sdk: MarvinArmSdk | None = None
@@ -187,8 +186,8 @@ class NativeArm:
             for i, joints in enumerate(feedback.q_rad.reshape(2, 7))
         ]
         return {
-            "q": feedback.q_rad.copy(),
-            "dq": feedback.dq_rad_s.copy(),
+            "q": feedback.q_rad,
+            "dq": feedback.dq_rad_s,
             "pose": np.concatenate(poses),
             "frames": feedback.frame_serial,
             "states": feedback.arm_state,
@@ -200,69 +199,32 @@ class NativeArm:
     def prepare_collection_idle(self, confirm_release: Callable[[], bool]) -> bool:
         """Check a passive session and release a verified stationary hold once."""
         sdk = self._connected_sdk()
-        config = self._config
-        if self._owns_mode or not (
-            config.enable_hardware is True
-            and config.confirmed_estop is True
-            and config.confirmed_joint_mapping is True
-            and config.confirmed_robot_model == "CCS-680"
-        ):
+        if self._owns_mode or not self._config.motion_confirmed:
             raise PermissionError(
                 "Idle preflight requires an exclusive, confirmed CCS-680 session"
             )
 
-        def check(feedback: ArmFeedback, physical: tuple, expected: tuple) -> bool:
+        def check_hold(feedback: ArmFeedback, physical: tuple[bool, bool]) -> None:
             max_speed = float(np.rad2deg(np.max(np.abs(feedback.dq_rad_s))))
             still = all(feedback.low_speed) and max_speed <= 1.0
             if (
-                feedback.arm_state != expected
+                feedback.arm_state != (3, 3)
                 or any(feedback.error_code)
                 or not all(physical)
-                or not np.all(np.isfinite(feedback.q_rad))
-                or not np.isfinite(max_speed)
-                or (expected == (3, 3) and not still)
+                or not still
             ):
                 raise RuntimeError(
                     f"Tianji preflight stopped: states={feedback.arm_state}, "
                     f"errors={feedback.error_code}, physical={physical}, "
                     f"low_speed={feedback.low_speed}, max_speed={max_speed:.2f} deg/s"
                 )
-            return still
-
-        def wait_for_idle_rest(feedback: ArmFeedback, physical: tuple) -> None:
-            deadline = time.monotonic() + min(3.0, self._timeout)
-            quiet_since = None
-            frames = (-1, -1)
-            while True:
-                now = time.monotonic()
-                if not check(feedback, physical, (0, 0)):
-                    quiet_since = None
-                elif all(
-                    a != b for a, b in zip(feedback.frame_serial, frames, strict=True)
-                ):
-                    if quiet_since is None:
-                        quiet_since = now
-                        start_q = feedback.q_rad.copy()
-                    elif np.max(np.abs(feedback.q_rad - start_q)) > np.deg2rad(0.25):
-                        quiet_since = now
-                        start_q = feedback.q_rad.copy()
-                    elif now - quiet_since >= 0.25:
-                        return
-                    frames = feedback.frame_serial
-                if now >= deadline:
-                    speed = np.rad2deg(np.max(np.abs(feedback.dq_rad_s)))
-                    raise TimeoutError(
-                        f"Tianji idle feedback did not settle; max_speed={speed:.2f} deg/s"
-                    )
-                time.sleep(0.02)
-                feedback, physical = self._sample()
 
         feedback, physical = self._wait_advancing()
         if feedback.arm_state == (0, 0):
-            wait_for_idle_rest(feedback, physical)
+            sdk.wait_for_stationary_idle(min(3.0, self._timeout))
             return False
 
-        check(feedback, physical, (3, 3))
+        check_hold(feedback, physical)
         sdk.wait_for_startup_feedback(min(self._timeout, 1.0))
         if not confirm_release():
             raise RuntimeError("Tianji hold release cancelled; collection stopped")
@@ -272,7 +234,7 @@ class NativeArm:
         started = time.monotonic()
         while True:
             feedback, physical = self._sample()
-            check(feedback, physical, (3, 3))
+            check_hold(feedback, physical)
             if np.max(np.abs(feedback.q_rad - reference)) > np.deg2rad(0.25):
                 raise RuntimeError(
                     "Tianji joints moved during the hold check; release cancelled"
@@ -288,12 +250,11 @@ class NativeArm:
             time.sleep(0.02)
         sdk.wait_for_startup_feedback(min(self._timeout, 1.0))
         feedback, physical = self._sample()
-        check(feedback, physical, (3, 3))
+        check_hold(feedback, physical)
         if np.max(np.abs(feedback.q_rad - reference)) > np.deg2rad(0.25):
             raise RuntimeError("Tianji joints moved before release; collection stopped")
         sdk.set_idle()
-        feedback, physical = self._wait_advancing()
-        wait_for_idle_rest(feedback, physical)
+        sdk.wait_for_stationary_idle(min(3.0, self._timeout))
         return True
 
     def stationary_idle_joints(self) -> np.ndarray:
@@ -312,13 +273,7 @@ class NativeArm:
         if self._enabled:
             self._sample()
             return
-        config = self._config
-        if not (
-            config.enable_hardware is True
-            and config.confirmed_estop is True
-            and config.confirmed_joint_mapping is True
-            and config.confirmed_robot_model == "CCS-680"
-        ):
+        if not self._config.motion_confirmed:
             raise PermissionError(
                 "Tianji enabling requires the confirmed CCS-680, e-stop and joint mapping"
             )
@@ -538,19 +493,13 @@ class NativeArm:
                     reference,
                     self._step[joints],
                     self._dt,
-                    self.kinematics.elbow_world,
                     self._search,
                     previous_nsp_step_deg=float(self._offset[i]),
                     previous_limit_multiplier=float(self._multiplier[i]),
                     previous_nsp_acceleration_deg_s2=float(self._acceleration[i]),
                     ordinary_result=ordinary,
                 )
-                if choice.selected_index is None:
-                    failures[_SIDES[i]] = "NSP no feasible candidate: " + "; ".join(
-                        sorted({c.rejection for c in choice.candidates if c.rejection})
-                    )
-                    continue
-                candidate = choice.q_rad
+                candidate, reason = choice.q_rad, choice.failure_reason
                 offsets[i] = choice.applied_offset_deg
                 accelerations[i] = choice.applied_acceleration_deg_s2
                 multipliers[i] = choice.limit_multiplier

@@ -27,7 +27,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from types import ModuleType
 from typing import Any, ParamSpec, TypeVar
 
 import numpy as np
@@ -66,57 +65,10 @@ def _seven_joints(values: ArrayLike, name: str) -> np.ndarray:
 class MarvinKinematicsConfig:
     """All deployment-specific values needed by the kinematics SDK."""
 
-    sdk_root: str | Path
-    configuration_path: str | Path
-    world_from_arm_base: tuple[np.ndarray, np.ndarray]
+    sdk_root: Path
+    configuration_path: Path
+    world_from_arm_base: tuple[ArrayLike, ArrayLike]
     tools_mm_deg: tuple[tuple[float, ...], tuple[float, ...]]
-    expected_robot_type: int = MARVIN_ROBOT_TYPE
-    use_kinematics_batch: bool = (
-        True  # explicit offline comparison switch; ABI checks always run
-    )
-
-    def __post_init__(self) -> None:
-        bases = tuple(self.world_from_arm_base)
-        if len(bases) != 2:
-            raise ValueError("world_from_arm_base must contain two transforms")
-        bases = tuple(
-            validate_transform(base, f"world_from_arm_base[{index}]")
-            for index, base in enumerate(bases)
-        )
-        tools = tuple(self.tools_mm_deg)
-        if len(tools) != 2:
-            raise ValueError("tools_mm_deg must contain two tool vectors")
-        normalized_tools = []
-        for index, tool in enumerate(tools):
-            vector = np.asarray(tool, dtype=float).reshape(-1)
-            if vector.shape != (6,) or not np.all(np.isfinite(vector)):
-                raise ValueError(
-                    f"tools_mm_deg[{index}] must contain six finite XYZABC values"
-                )
-            normalized_tools.append(tuple(float(value) for value in vector))
-        object.__setattr__(self, "sdk_root", Path(self.sdk_root).expanduser())
-        object.__setattr__(
-            self, "configuration_path", Path(self.configuration_path).expanduser()
-        )
-        object.__setattr__(self, "world_from_arm_base", bases)
-        object.__setattr__(self, "tools_mm_deg", tuple(normalized_tools))
-        if not isinstance(self.use_kinematics_batch, bool):
-            raise TypeError("use_kinematics_batch must be a boolean")
-
-
-def _load_vendor_module(config: MarvinKinematicsConfig) -> ModuleType:
-    sdk_root = config.sdk_root.resolve()
-    python_file = sdk_root / "SDK_PYTHON" / "fx_kine.py"
-    library_file = sdk_root / "SDK_PYTHON" / "libKine.so"
-    configuration_file = config.configuration_path.resolve()
-    for description, path in (
-        ("Marvin kinematics Python module", python_file),
-        ("Marvin kinematics shared library", library_file),
-        ("Marvin kinematics configuration", configuration_file),
-    ):
-        if not path.is_file():
-            raise FileNotFoundError(f"{description} not found: {path}")
-    return vendor_module(sdk_root, "fx_kine")
 
 
 class MarvinKinematics:
@@ -124,19 +76,19 @@ class MarvinKinematics:
 
     @_serialized_sdk
     def __init__(self, config: MarvinKinematicsConfig) -> None:
-        if not isinstance(config, MarvinKinematicsConfig):
-            raise TypeError("config must be MarvinKinematicsConfig")
-        self.config = config
-        self._sdk_module = _load_vendor_module(config)
         from ._batch import SdkKinematicsBatch
 
-        self._sdk_batch = None
+        self._bases = tuple(
+            validate_transform(base, f"world_from_arm_base[{arm}]")
+            for arm, base in enumerate(config.world_from_arm_base)
+        )
+        if not config.configuration_path.is_file():
+            raise FileNotFoundError(config.configuration_path)
+        self._sdk_module = vendor_module(config.sdk_root, "fx_kine")
         self._arms = []
         for arm_index in range(2):
             arm = self._sdk_module.Marvin_Kine()
-            if self._sdk_batch is None:
-                # Strict even when batch execution is disabled for comparisons:
-                # old/partial SDK exports must fail before model/tool setup.
+            if arm_index == 0:
                 self._sdk_batch = SdkKinematicsBatch(
                     arm.kine, self._sdk_module.FX_InvKineSolvePara
                 )
@@ -151,10 +103,10 @@ class MarvinKinematics:
                     f"failed to load Marvin kinematics for arm {arm_index}"
                 )
             robot_type = int(arm_config["TYPE"][arm_index])
-            if robot_type != config.expected_robot_type:
+            if robot_type != MARVIN_ROBOT_TYPE:
                 raise RuntimeError(
                     f"arm {arm_index} robot type {robot_type} does not match "
-                    f"expected {config.expected_robot_type}"
+                    f"expected {MARVIN_ROBOT_TYPE}"
                 )
             if not arm.initial_kine(
                 robot_type=robot_type,
@@ -165,89 +117,39 @@ class MarvinKinematics:
                 raise RuntimeError(
                     f"failed to initialize Marvin kinematics for arm {arm_index}"
                 )
+            transform = arm.xyzabc_to_mat4x4(list(config.tools_mm_deg[arm_index]))
+            if transform is False or transform is None:
+                raise RuntimeError(f"Marvin tool conversion failed for arm {arm_index}")
+            if not arm.set_tool_kine(transform):
+                raise RuntimeError(f"Marvin tool setup failed for arm {arm_index}")
             self._arms.append(arm)
-            self.set_tool(arm_index, config.tools_mm_deg[arm_index])
-
-    @staticmethod
-    def _arm_index(arm: int) -> int:
-        if arm not in (0, 1):
-            raise ValueError("arm must be 0 (left) or 1 (right)")
-        return arm
-
-    @_serialized_sdk
-    def set_tool(self, arm: int, tool_mm_deg: ArrayLike) -> None:
-        arm = self._arm_index(arm)
-        tool = np.asarray(tool_mm_deg, dtype=float).reshape(-1)
-        if tool.shape != (6,) or not np.all(np.isfinite(tool)):
-            raise ValueError("tool must contain six finite XYZABC values")
-        transform = self._arms[arm].xyzabc_to_mat4x4(tool.tolist())
-        if transform is False or transform is None:
-            raise RuntimeError(f"Marvin tool conversion failed for arm {arm}")
-        if not self._arms[arm].set_tool_kine(transform):
-            raise RuntimeError(f"Marvin tool setup failed for arm {arm}")
 
     @_serialized_sdk
     def fk_world(self, arm: int, q_rad: ArrayLike) -> np.ndarray:
-        arm = self._arm_index(arm)
         q_rad = _seven_joints(q_rad, "q_rad")
         arm_from_tcp_mm = self._arms[arm].fk(np.rad2deg(q_rad).tolist())
         if arm_from_tcp_mm is False or arm_from_tcp_mm is None:
             raise RuntimeError(f"Marvin FK failed for arm {arm}")
         arm_from_tcp = validate_transform(arm_from_tcp_mm, "Marvin FK result")
         arm_from_tcp[:3, 3] *= 1e-3
-        return self.config.world_from_arm_base[arm] @ arm_from_tcp
-
-    @property
-    def fk_batch_enabled(self) -> bool:
-        return self.config.use_kinematics_batch
+        return self._bases[arm] @ arm_from_tcp
 
     @_serialized_sdk
     def fk_world_list(self, arm: int, q_rad: ArrayLike) -> np.ndarray:
-        """Ordered Nx7 FK with identical units/rigid checks, no result caching."""
-        arm = self._arm_index(arm)
-        joints = np.asarray(q_rad, dtype=float)
-        if joints.ndim != 2 or joints.shape[1] != 7 or not np.all(np.isfinite(joints)):
-            raise ValueError("q_rad must be a finite Nx7 joint array")
-        if self.fk_batch_enabled:
-            return self._sdk_batch.fk_world_list(
-                self._arms[arm], joints, self.config.world_from_arm_base[arm]
-            )
-        return np.asarray([self.fk_world(arm, row) for row in joints]).reshape(-1, 4, 4)
-
-    @property
-    def joint_fk_batch_enabled(self) -> bool:
-        return self.config.use_kinematics_batch
+        """Return the world TCP transform for each joint vector."""
+        return self._sdk_batch.fk_world_list(self._arms[arm], q_rad, self._bases[arm])
 
     @_serialized_sdk
     def fk_world_with_joints_list(
         self, arm: int, q_rad: ArrayLike
     ) -> tuple[np.ndarray, np.ndarray]:
-        """One native FK/row: TCP Nx4x4 and Joint1..7 Nx7x3 in world metres.
-
-        Points lie on the physical joint axes, not link mesh centres. Joint4
-        (index 3) is the elbow used by NSP. Tool offsets affect only the TCP.
-        """
-        arm = self._arm_index(arm)
-        joints = np.asarray(q_rad, dtype=float)
-        if joints.ndim != 2 or joints.shape[1] != 7 or not np.all(np.isfinite(joints)):
-            raise ValueError("q_rad must be a finite Nx7 joint array")
+        """Return TCP poses and the seven joint-axis points in world metres."""
         return self._sdk_batch.fk_world_with_joints_list(
-            self._arms[arm], joints, self.config.world_from_arm_base[arm]
+            self._arms[arm], q_rad, self._bases[arm]
         )
-
-    def joint_positions_world(self, arm: int, q_rad: ArrayLike) -> np.ndarray:
-        """Return seven ordered axis points (7x3, world metres)."""
-        _, points = self.fk_world_with_joints_list(
-            arm, _seven_joints(q_rad, "q_rad")[None, :]
-        )
-        return points[0]
-
-    def elbow_world(self, arm: int, q_rad: ArrayLike) -> np.ndarray:
-        return self.joint_positions_world(arm, q_rad)[3]
 
     @_serialized_sdk
     def nsp_basis(self, arm: int, q_rad: ArrayLike) -> np.ndarray:
-        arm = self._arm_index(arm)
         result = self._arms[arm].fk_nsp(
             np.rad2deg(_seven_joints(q_rad, "q_rad")).tolist()
         )
@@ -258,56 +160,6 @@ class MarvinKinematics:
             raise ValueError("invalid Marvin NSP basis")
         return basis
 
-    def _nsp_parameters(
-        self,
-        arm: int,
-        world_from_tcp: np.ndarray,
-        q_ref_rad: ArrayLike,
-        plane_direction: ArrayLike,
-    ) -> Any:
-        target = validate_transform(world_from_tcp, "world_from_tcp")
-        local = np.linalg.inv(self.config.world_from_arm_base[arm]) @ target
-        local[:3, 3] *= 1e3
-        p = self._sdk_module.FX_InvKineSolvePara()
-        p.set_input_ik_target_tcp(local.reshape(-1).tolist())
-        p.set_input_ik_ref_joint(
-            np.rad2deg(_seven_joints(q_ref_rad, "q_ref_rad")).tolist()
-        )
-        direction = np.asarray(plane_direction, dtype=float)
-        if (
-            direction.shape != (3,)
-            or not np.all(np.isfinite(direction))
-            or not np.any(direction)
-        ):
-            raise ValueError("invalid nullspace plane")
-        p.set_input_ik_zsp_type(1)
-        p.set_input_ik_zsp_para([*direction, 0.0, 0.0, 0.0])
-        return p
-
-    @_serialized_sdk
-    def ik_nsp_world(
-        self,
-        arm: int,
-        world_from_tcp: np.ndarray,
-        q_ref_rad: ArrayLike,
-        plane_direction: ArrayLike,
-        angle_deg: float,
-    ) -> IkResult:
-        arm = self._arm_index(arm)
-        if not np.isfinite(angle_deg):
-            raise ValueError("invalid nullspace angle")
-        p = self._nsp_parameters(arm, world_from_tcp, q_ref_rad, plane_direction)
-        raw = self._arms[arm].ik(p)
-        if raw is False or raw is None:
-            return IkResult(False, None, "nullspace ordinary IK initialization failed")
-        p.set_input_zsp_angle(float(angle_deg))
-        raw = self._arms[arm].ik_nsp(p)
-        return self._normalize_ik_result(p, raw)
-
-    @property
-    def nsp_batch_enabled(self) -> bool:
-        return self.config.use_kinematics_batch
-
     @_serialized_sdk
     def ik_nsp_list_world(
         self,
@@ -317,39 +169,33 @@ class MarvinKinematics:
         plane_direction: ArrayLike,
         angles_deg: ArrayLike,
     ) -> list[IkResult]:
-        """Solve an ordered NSP angle list at ONE TCP and ONE reference plane.
-
-        Inputs use world metres/radians except angles_deg. Returns one IkResult
-        per input angle, in the same order, including failures (q_rad=None).
-        Angles are offsets from a common zero plane, not cumulative trajectory
-        increments. No scoring, interpolation or collision check is done here.
-        The SDK's integrated batch export performs one type=1 initialization.
-        use_kinematics_batch=False explicitly selects per-angle offline comparison;
-        missing/invalid SDK batch exports still fail at construction, never fall back.
-        """
-        arm = self._arm_index(arm)
-        angles = np.asarray(angles_deg, dtype=float)
-        if angles.ndim != 1 or not np.all(np.isfinite(angles)):
-            raise ValueError("angles_deg must be a finite 1-D list")
-        parameters = self._nsp_parameters(
-            arm, world_from_tcp, q_ref_rad, plane_direction
-        )
-        if len(angles) == 0:
+        """Solve the angle offsets at one target and reference plane in order."""
+        if len(angles_deg) == 0:
             return []
-        if not self.config.use_kinematics_batch:
-            return [
-                self.ik_nsp_world(
-                    arm, world_from_tcp, q_ref_rad, plane_direction, angle
-                )
-                for angle in angles
-            ]
+        target = validate_transform(world_from_tcp, "world_from_tcp")
+        local = np.linalg.inv(self._bases[arm]) @ target
+        local[:3, 3] *= 1e3
+        parameters = self._sdk_module.FX_InvKineSolvePara()
+        parameters.set_input_ik_target_tcp(local.reshape(-1).tolist())
+        parameters.set_input_ik_ref_joint(
+            np.rad2deg(_seven_joints(q_ref_rad, "q_ref_rad")).tolist()
+        )
+        direction = np.asarray(plane_direction, dtype=float)
+        if (
+            direction.shape != (3,)
+            or not np.all(np.isfinite(direction))
+            or not np.any(direction)
+        ):
+            raise ValueError("invalid nullspace plane")
+        parameters.set_input_ik_zsp_type(1)
+        parameters.set_input_ik_zsp_para([*direction, 0.0, 0.0, 0.0])
         initialized, outputs, successes = self._sdk_batch.solve(
-            self._arms[arm], parameters, angles
+            self._arms[arm], parameters, angles_deg
         )
         if not initialized:
             return [
                 IkResult(False, None, "nullspace ordinary IK initialization failed")
-                for _ in angles
+                for _ in angles_deg
             ]
         return [
             self._normalize_ik_result(p, bool(ok))
@@ -384,7 +230,6 @@ class MarvinKinematics:
     def ik_world(
         self, arm: int, world_from_tcp: np.ndarray, q_ref_rad: ArrayLike
     ) -> IkResult:
-        arm = self._arm_index(arm)
         world_from_tcp = validate_transform(world_from_tcp, "world_from_tcp")
         q_ref_rad = _seven_joints(q_ref_rad, "q_ref_rad")
         if np.all(q_ref_rad == 0.0):
@@ -394,9 +239,7 @@ class MarvinKinematics:
                 False, None, "reference joint 4 is at the singular boundary"
             )
 
-        arm_from_tcp_mm = (
-            np.linalg.inv(self.config.world_from_arm_base[arm]) @ world_from_tcp
-        )
+        arm_from_tcp_mm = np.linalg.inv(self._bases[arm]) @ world_from_tcp
         arm_from_tcp_mm[:3, 3] *= 1e3
         parameters = self._sdk_module.FX_InvKineSolvePara()
         parameters.set_input_ik_target_tcp(arm_from_tcp_mm.reshape(-1).tolist())

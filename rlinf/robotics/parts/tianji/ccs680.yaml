@@ -5,7 +5,6 @@ arm_control_mode: joint_impedance
 control_hz: 50.0
 ready_timeout: 10.0
 das_stale_timeout: 0.5
-use_kinematics_batch: true
 nsp_mode: enabled
 nsp_search:
   extra_candidates: 4

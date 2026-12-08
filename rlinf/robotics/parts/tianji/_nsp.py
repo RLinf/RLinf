@@ -14,15 +14,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from the team's robot-bridge-main nsp_selection.py. See ARM_SOURCE.md.
 
-"""Local NSP search, scored by elbow distance to a vertical line.
-
-The distance score is a posture preference, not a whole-arm collision test.
-The caller decides whether to execute or only inspect the selected command.
-"""
+"""Choose a null-space IK target by elbow clearance and joint continuity."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -137,7 +132,6 @@ class NspSearchConfig:
             or self.nsp_acceleration_smoothing_s <= 0
         ):
             raise ValueError("NSP smoothing times must be finite and positive")
-        # Initialize once; keep derived arrays out of dataclass/asdict manifests.
         object.__setattr__(
             self, "_distance_score_lookup", self._build_distance_score_lookup()
         )
@@ -176,11 +170,7 @@ class NspSearchConfig:
 
     def distance_score(self, distance_m: float) -> float:
         distances, scores = self._distance_score_lookup
-        return float(
-            np.interp(
-                np.clip(distance_m, distances[0], distances[-1]), distances, scores
-            )
-        )
+        return float(np.interp(distance_m, distances, scores))
 
 
 @dataclass
@@ -195,12 +185,11 @@ class NspCandidate:
 
 @dataclass
 class NspSelection:
-    q_rad: np.ndarray
-    selected_index: int | None
-    candidates: list[NspCandidate]
+    q_rad: np.ndarray | None
     applied_offset_deg: float = 0.0
     limit_multiplier: float = 1.0
     applied_acceleration_deg_s2: float = 0.0
+    failure_reason: str | None = None
 
 
 def _transition(
@@ -316,13 +305,11 @@ def _tcp_errors(
     joint_points = {}
     if indices:
         joints = np.asarray([results[index].q_rad for index in indices])
-        if with_joints and getattr(kinematics, "joint_fk_batch_enabled", False):
+        if with_joints:
             poses, points = kinematics.fk_world_with_joints_list(arm, joints)
             joint_points = dict(zip(indices, points, strict=True))
-        elif getattr(kinematics, "fk_batch_enabled", False):
-            poses = kinematics.fk_world_list(arm, joints)
         else:
-            poses = np.asarray([kinematics.fk_world(arm, q) for q in joints])
+            poses = kinematics.fk_world_list(arm, joints)
         positions = np.linalg.norm(poses[:, :3, 3] - target[:3, 3], axis=1)
         rotations = rotation_errors_rad(target[:3, :3], poses[:, :3, :3])
         errors = {
@@ -348,13 +335,12 @@ def select_nsp_candidate(
     previous_q_rad: ArrayLike,
     previous_step_rad: ArrayLike,
     dt_s: float,
-    elbow_fk: Callable[[int, np.ndarray], np.ndarray],
     config: NspSearchConfig,
     *,
+    ordinary_result: IkResult,
     previous_nsp_step_deg: float = 0.0,
     previous_limit_multiplier: float = 1.0,
     previous_nsp_acceleration_deg_s2: float = 0.0,
-    ordinary_result: IkResult | None = None,
 ) -> NspSelection:
     """Search around the ordinary IK solution nearest the previous command.
 
@@ -365,10 +351,8 @@ def select_nsp_candidate(
     Applied angular increments are limited in rate and acceleration, including
     braking toward the zero-offset goal. Every applied pose is re-solved by IK.
     Ties and gains smaller than switch_margin_m preserve the zero-offset goal.
-    If no candidate is valid, hold the previous joints and report no selection.
+    When all candidates fail, return their rejection reasons so the arm holds.
     """
-    if arm not in (0, 1):
-        raise ValueError("arm must be 0 or 1")
     previous = _joints(previous_q_rad, "previous_q_rad")
     previous_step = _joints(previous_step_rad, "previous_step_rad")
     if not np.isfinite(dt_s) or dt_s <= 0:
@@ -391,18 +375,8 @@ def select_nsp_candidate(
             > config.max_nsp_acceleration_deg_s2 * maximum_scale + 1e-10
         ):
             raise ValueError("previous NSP state exceeds the global tier envelope")
-    target = np.asarray(world_from_tcp, dtype=float)
-    if target.shape != (4, 4) or not np.all(np.isfinite(target)):
-        raise ValueError("world_from_tcp must be a finite 4x4 transform")
-
-    # Reuse the worker's ordinary solve for an apples-to-apples comparison.
-    ordinary = (
-        ordinary_result
-        if ordinary_result is not None
-        else kinematics.ik_world(arm, target, previous)
-    )
     candidates = [NspCandidate(float(offset)) for offset in config.offsets_deg()]
-    reference = ordinary.q_rad if ordinary.success else previous
+    reference = ordinary_result.q_rad if ordinary_result.success else previous
     plane = kinematics.nsp_basis(arm, reference)[:, 0]
     for index, candidate in enumerate(candidates):
         _transition(
@@ -414,63 +388,32 @@ def select_nsp_candidate(
             previous_limit_multiplier,
             previous_nsp_acceleration_deg_s2,
         )
-    command_cache = {}
-    goal_results = None
-    if getattr(kinematics, "nsp_batch_enabled", False):
-        # All goals and unique nonzero transition angles use the same target,
-        # reference and plane. Initialize the SDK once inside one native call.
-        offsets = config.offsets_deg()
-        # An invalid ordinary result cannot supply the zero-angle target or
-        # command. Solve zero through NSP as well in the recovery branch.
-        search_offsets = offsets[1:] if ordinary.success else offsets
-        requested = search_offsets.tolist()
-        applied_offsets = np.asarray(
-            [candidate.applied_offset_deg for candidate in candidates]
-        )
-        for applied in applied_offsets:
-            if (not ordinary.success or abs(applied) >= 1e-12) and float(
-                applied
-            ) not in requested:
-                requested.append(float(applied))
-        results = kinematics.ik_nsp_list_world(arm, target, reference, plane, requested)
-        if len(results) != len(requested):
-            raise RuntimeError("NSP list solver returned an incorrect result count")
-        by_angle = dict(zip(requested, results, strict=True))
-        goal_results = (
-            [ordinary, *(by_angle[float(angle)] for angle in offsets[1:])]
-            if ordinary.success
-            else [by_angle[float(angle)] for angle in offsets]
-        )
-        command_cache = {
-            float(applied): ordinary
-            if ordinary.success and abs(applied) < 1e-12
-            else by_angle[float(applied)]
-            for applied in applied_offsets
-        }
-
-    if goal_results is None:
-        search_candidates = candidates[1:] if ordinary.success else candidates
-        searched = [
-            kinematics.ik_nsp_world(arm, target, reference, plane, candidate.offset_deg)
-            for candidate in search_candidates
-        ]
-        goal_results = [ordinary, *searched] if ordinary.success else searched
-    goal_errors, goal_points = _tcp_errors(
-        kinematics, arm, target, goal_results, with_joints=True
+    offsets = [candidate.offset_deg for candidate in candidates]
+    # A valid ordinary solve already supplies the zero-offset goal and command.
+    # When it fails, solve zero along with the other offsets in the new plane.
+    applied = [
+        0.0
+        if ordinary_result.success and abs(c.applied_offset_deg) < 1e-12
+        else c.applied_offset_deg
+        for c in candidates
+    ]
+    requested = list(dict.fromkeys(offsets + applied))
+    if ordinary_result.success:
+        requested.remove(0.0)
+    results = kinematics.ik_nsp_list_world(
+        arm, world_from_tcp, reference, plane, requested
     )
-    command_results = []
-    for candidate in candidates:
-        applied = candidate.applied_offset_deg
-        if applied not in command_cache:
-            command_cache[applied] = (
-                ordinary
-                if ordinary.success and abs(applied) < 1e-12
-                else kinematics.ik_nsp_world(arm, target, reference, plane, applied)
-            )
-        command_results.append(command_cache[applied])
+    by_angle = dict(zip(requested, results, strict=True))
+    if ordinary_result.success:
+        by_angle[0.0] = ordinary_result
+    goal_results = [by_angle[angle] for angle in offsets]
+    command_results = [by_angle[angle] for angle in applied]
+    goal_errors, goal_points = _tcp_errors(
+        kinematics, arm, world_from_tcp, goal_results, with_joints=True
+    )
     # IK may reuse truly identical angles. Each candidate still receives its
     # own FK/error and motion checks, regardless of shared direction or tier.
-    command_errors, _ = _tcp_errors(kinematics, arm, target, command_results)
+    command_errors, _ = _tcp_errors(kinematics, arm, world_from_tcp, command_results)
 
     for index, candidate in enumerate(candidates):
         result = goal_results[index]
@@ -511,15 +454,10 @@ def select_nsp_candidate(
         ):
             candidate.rejection = "TCP error tolerance"
             continue
-        elbow = np.asarray(
-            goal_points[index][3]
-            if index in goal_points
-            else elbow_fk(arm, result.q_rad),
-            dtype=float,
-        )
-        if elbow.shape != (3,) or not np.all(np.isfinite(elbow)):
-            raise ValueError("elbow_fk must return three finite world coordinates")
-        distance_m = float(np.linalg.norm(elbow[:2] - np.asarray(config.axis_xy_m)))
+        elbow = goal_points[index][3]
+        if not np.isfinite(elbow).all():
+            raise ValueError("Marvin FK returned a nonfinite elbow position")
+        distance_m = float(np.linalg.norm(elbow[:2] - config.axis_xy_m))
         distance_score_m = config.distance_score(distance_m)
         goal_angle_penalty_m = config.goal_angle_weight * candidate.offset_deg**2
         speed_penalty_m = config.speed_weight * speed_rms_rad_s**2
@@ -537,7 +475,10 @@ def select_nsp_candidate(
         if candidate.rejection is None
     ]
     if not valid:
-        return NspSelection(previous.copy(), None, candidates)
+        reasons = sorted({c.rejection for c in candidates if c.rejection})
+        return NspSelection(
+            None, failure_reason="NSP no feasible candidate: " + "; ".join(reasons)
+        )
     best = max(valid, key=lambda index: candidates[index].score)
     if (
         0 in valid
@@ -546,9 +487,7 @@ def select_nsp_candidate(
         best = 0
     selected = candidates[best]
     return NspSelection(
-        command_results[best].q_rad.copy(),
-        best,
-        candidates,
+        command_results[best].q_rad,
         selected.applied_offset_deg,
         selected.limit_multiplier,
         selected.applied_acceleration_deg_s2,

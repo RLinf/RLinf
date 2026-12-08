@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import re
 import struct
 import sys
 import threading
@@ -64,7 +63,7 @@ class NativeFingers:
 
     Calling open() starts the actual drivers. Each driver uses the configured
     startup_distance_m on its first encoder poll; construct without opening for
-    offline configuration work. All feedback timestamps are Unix seconds.
+    offline configuration work. Feedback ages use the host monotonic clock.
     """
 
     def __init__(self, sdk_root: str, profile: dict) -> None:
@@ -80,15 +79,8 @@ class NativeFingers:
             initial = float(cfg["startup_distance_m"])
             if not (0 <= low < high <= 0.2 and low <= initial <= high):
                 raise ValueError("Invalid DAS calibrated range or startup distance")
-            if not re.fullmatch(r"[1-9]\d*x[1-9]\d*", cfg["camera_resolution"]):
-                raise ValueError("DAS camera resolution must be WIDTHxHEIGHT")
-            if type(cfg["camera_fps"]) is not int or cfg["camera_fps"] < 1:
-                raise ValueError("DAS camera_fps must be a positive integer")
             for key in ("serial_port", "camera_device"):
-                path = Path(cfg[key])
-                if not path.is_absolute():
-                    raise ValueError(f"Expected an absolute DAS {key}, got {path}")
-                paths.append(path.resolve())
+                paths.append(Path(cfg[key]).resolve())
         if len(set(paths)) != len(paths):
             raise ValueError(
                 "DAS needs a distinct serial port and camera for each finger"
@@ -99,8 +91,8 @@ class NativeFingers:
         )
         self._grips = np.full(2, np.nan)
         self._images = [None, None]
-        self._encoder_times = np.zeros(2)
-        self._image_times = np.zeros(2)
+        self._encoder_times = np.full(2, -np.inf)
+        self._image_times = np.full(2, -np.inf)
         self._error = None
         self._ready = False
         self._active = False
@@ -128,29 +120,7 @@ class NativeFingers:
                 if not np.isfinite(value) or not 0 <= value <= 0.2:
                     raise ValueError(f"Invalid {SIDES[index]} DAS encoder: {value:g} m")
                 self._grips[index] = value
-                self._encoder_times[index] = time.time()
-                self._condition.notify_all()
-        except Exception as exc:
-            self._fail(exc)
-
-    def _image(self, index: int, frame: np.ndarray, timestamp_ns: int) -> None:
-        try:
-            bgr = np.asarray(frame)
-            if (
-                bgr.ndim != 3
-                or bgr.shape[2] < 3
-                or not bgr.size
-                or bgr.dtype != np.uint8
-            ):
-                raise ValueError(f"Invalid {SIDES[index]} DAS camera frame")
-            timestamp = int(timestamp_ns) / 1e9
-            if not 0 < timestamp <= time.time():
-                raise ValueError(f"Invalid {SIDES[index]} DAS capture timestamp")
-            rgb = np.ascontiguousarray(bgr[:, :, 2::-1])
-            with self._condition:
-                if timestamp > self._image_times[index]:
-                    self._image_times[index] = timestamp
-                    self._images[index] = rgb
+                self._encoder_times[index] = time.monotonic()
                 self._condition.notify_all()
         except Exception as exc:
             self._fail(exc)
@@ -181,11 +151,22 @@ class NativeFingers:
         try:
             while not self._stop.is_set():
                 ok, frame = cap.read()
-                captured_ns = time.time_ns()
-                if ok:
-                    self._image(index, frame, captured_ns)
-                else:
+                if not ok:
                     self._stop.wait(0.01)
+                    continue
+                captured = time.monotonic()
+                if (
+                    frame.ndim != 3
+                    or frame.shape[2] < 3
+                    or not frame.size
+                    or frame.dtype != np.uint8
+                ):
+                    raise ValueError(f"Invalid {SIDES[index]} DAS camera frame")
+                rgb = np.ascontiguousarray(frame[:, :, 2::-1])
+                with self._condition:
+                    self._images[index] = rgb
+                    self._image_times[index] = captured
+                    self._condition.notify_all()
         except Exception as exc:
             if not self._stop.is_set():
                 self._fail(exc)
@@ -193,14 +174,14 @@ class NativeFingers:
             cap.release()
 
     def _stale(self) -> list[str]:
-        now = time.time()
+        now = time.monotonic()
         stale = []
         for name, timestamps in (
             ("encoder", self._encoder_times),
             ("camera", self._image_times),
         ):
             for side, ts in zip(SIDES, timestamps):
-                if not 0 <= now - ts <= self._stale_s:
+                if now - ts > self._stale_s:
                     stale.append(f"{side} {name}")
         return stale
 
@@ -258,10 +239,7 @@ class NativeFingers:
         try:
             while not self._stop.wait(0.02):
                 with self._condition:
-                    self._health()
-                    stale = self._stale()
-                    if stale:
-                        raise TimeoutError(f"Stale DAS feedback for {', '.join(stale)}")
+                    self._check_ready()
                     targets = self._targets.copy()
                 for bus, target in zip(self._buses, targets):
                     bus.set_target_distance(float(target))

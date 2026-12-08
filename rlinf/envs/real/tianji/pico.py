@@ -142,16 +142,7 @@ class TianjiPico(Pico):
 
     def poll_episode_buttons(self) -> tuple[int | None, list[str]]:
         """Read edges from one tracked stream, dropping taps that span a reconnect."""
-        before = self._device.get_packet()
-        events = self._device.pop_button_presses()
-        after = self._device.get_packet()
-        if (
-            before is None
-            or after is None
-            or before["stream_epoch"] != after["stream_epoch"]
-        ):
-            return None, []
-        return after["stream_epoch"], events
+        return self._device.pop_episode_buttons()
 
     def on_reset(self, context: Mapping[str, Any]) -> None:
         self._last_step = time.monotonic()

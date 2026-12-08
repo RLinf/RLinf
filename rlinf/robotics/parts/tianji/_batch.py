@@ -39,28 +39,13 @@ class SdkKinematicsBatch:
     def __init__(
         self, library: ctypes.CDLL, parameter_type: type[ctypes.Structure]
     ) -> None:
-        # Do not load a second shared library or silently fall back to old SDKs.
-        required = (
-            "FX_Robot_Kine_Batch_ApiVersion",
-            "FX_Robot_Kine_Batch_Layout",
-            "FX_Robot_Kine_IK_NSP_List",
-            "FX_Robot_Kine_FK_World_List",
-            "FX_Robot_Kine_FK_World_Joints_List",
-        )
-        missing = [name for name in required if not hasattr(library, name)]
-        if missing:
-            raise RuntimeError(
-                "libKine.so lacks required batch exports; rebuild/install the SDK: "
-                + ", ".join(missing)
-            )
-        self.library = library
         self.parameter_type = parameter_type
-        version = self.library.FX_Robot_Kine_Batch_ApiVersion
+        version = library.FX_Robot_Kine_Batch_ApiVersion
         version.argtypes = []
         version.restype = ctypes.c_uint32
         if version() != 2:
             raise RuntimeError("unsupported Marvin NSP batch API version")
-        layout = self.library.FX_Robot_Kine_Batch_Layout
+        layout = library.FX_Robot_Kine_Batch_Layout
         layout.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
         layout.restype = ctypes.c_size_t
         fields = parameter_type._fields_
@@ -71,7 +56,7 @@ class SdkKinematicsBatch:
             raise RuntimeError(
                 "C++/Python FX_InvKineSolvePara ABI mismatch; rebuild with matching SDK headers"
             )
-        self._solve = self.library.FX_Robot_Kine_IK_NSP_List
+        self._solve = library.FX_Robot_Kine_IK_NSP_List
         self._solve.argtypes = [
             ctypes.c_int32,
             ctypes.POINTER(parameter_type),
@@ -81,7 +66,7 @@ class SdkKinematicsBatch:
             ctypes.POINTER(ctypes.c_uint8),
         ]
         self._solve.restype = ctypes.c_int
-        self._fk = self.library.FX_Robot_Kine_FK_World_List
+        self._fk = library.FX_Robot_Kine_FK_World_List
         double_p = ctypes.POINTER(ctypes.c_double)
         self._fk.argtypes = [
             ctypes.c_int32,
@@ -92,7 +77,7 @@ class SdkKinematicsBatch:
             ctypes.POINTER(ctypes.c_uint8),
         ]
         self._fk.restype = ctypes.c_int
-        self._fk_joints = self.library.FX_Robot_Kine_FK_World_Joints_List
+        self._fk_joints = library.FX_Robot_Kine_FK_World_Joints_List
         self._fk_joints.argtypes = [
             ctypes.c_int32,
             double_p,
@@ -124,10 +109,6 @@ class SdkKinematicsBatch:
         *,
         with_joints: bool,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-        if self._fk is None:
-            raise RuntimeError(
-                "required SDK batch FK export is unavailable; rebuild/install libKine.so"
-            )
         joints = np.ascontiguousarray(joints_rad, dtype=np.float64)
         base = np.ascontiguousarray(world_from_base, dtype=np.float64)
         if joints.ndim != 2 or joints.shape[1] != 7 or not np.all(np.isfinite(joints)):

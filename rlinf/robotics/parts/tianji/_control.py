@@ -110,6 +110,16 @@ class MarvinArmConfig:
         (0.0,) * 10,
     )
 
+    @property
+    def motion_confirmed(self) -> bool:
+        """Whether this session may change the control mode on physical arms."""
+        return (
+            self.enable_hardware is True
+            and self.confirmed_estop is True
+            and self.confirmed_joint_mapping is True
+            and self.confirmed_robot_model == "CCS-680"
+        )
+
     def __post_init__(self) -> None:
         if not str(self.robot_ip).strip():
             raise ValueError("robot_ip must not be empty")
@@ -142,18 +152,8 @@ class MarvinArmConfig:
         )
 
 
-def validate_vendor_driver_dependency(sdk_root: str | Path) -> Path:
-    """Validate files plus vendor safety settings before importing the SDK."""
-    root = Path(sdk_root).expanduser().resolve()
-    required = (
-        ("Marvin control SDK", root / "SDK_PYTHON" / "fx_robot.py"),
-        ("Marvin control library", root / "SDK_PYTHON" / "libMarvinSDK.so"),
-        ("Marvin robot configuration", root / "robot.ini"),
-    )
-    for description, path in required:
-        if not path.is_file():
-            raise FileNotFoundError(f"{description} not found: {path}")
-
+def _load_vendor_sdk(root: Path) -> tuple[Any, Any]:
+    """Load the control binding for a station configured for e-stop and joint PD."""
     parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str
     with (root / "robot.ini").open(encoding="utf-8") as stream:
@@ -168,11 +168,6 @@ def validate_vendor_driver_dependency(sdk_root: str | Path) -> Path:
     )
     if pid_types != (1, 1):
         raise RuntimeError("robot.ini must select joint PD control for both arms")
-    return root
-
-
-def _load_vendor_sdk(sdk_root: Path) -> tuple[Any, Any]:
-    root = validate_vendor_driver_dependency(sdk_root)
     module = vendor_module(root, "fx_robot")
     return module.Marvin_Robot(), module.DCSS()
 
@@ -193,8 +188,6 @@ class MarvinArmSdk:
     """Own one vendor connection and commit dual-arm commands atomically."""
 
     def __init__(self, config: MarvinArmConfig) -> None:
-        if not isinstance(config, MarvinArmConfig):
-            raise TypeError("config must be MarvinArmConfig")
         self.config = config
         self._robot, self._dcss = _load_vendor_sdk(config.sdk_root)
         self._connected = False
@@ -221,10 +214,8 @@ class MarvinArmSdk:
     def _arm_values(
         feedback: dict[str, Any], group: str, field: str
     ) -> tuple[Any, Any]:
-        items = feedback.get(group)
-        if not isinstance(items, list) or len(items) < 2:
-            raise ValueError(f"feedback group {group!r} must contain both arms")
-        return tuple(items[index][field] for index in range(2))
+        items = feedback[group]
+        return items[0][field], items[1][field]
 
     @classmethod
     def _joint_values(
@@ -250,8 +241,6 @@ class MarvinArmSdk:
         return self._decode_state(feedback)
 
     def _decode_state(self, feedback: dict[str, Any]) -> ArmFeedback:
-        if not isinstance(feedback, dict):
-            raise TypeError("Marvin subscribe() returned invalid feedback")
         return ArmFeedback(
             q_rad=np.deg2rad(self._joint_values(feedback, "outputs", "fb_joint_pos")),
             dq_rad_s=np.deg2rad(
@@ -303,10 +292,7 @@ class MarvinArmSdk:
         ready_after = started + (0.5 if require_configuration else 0.0)
         previous_frames = paired_frames = None
         last_pair_at = quiet_since = None
-        peak_speed = 0.0
-        peak_joint = 0
-        diagnostic = "no feedback"
-        while time.monotonic() < deadline:
+        while True:
             raw = self._robot.subscribe(self._dcss)
             feedback = self._decode_state(raw)
             physical = self._physical_axes(raw, feedback)
@@ -333,21 +319,16 @@ class MarvinArmSdk:
                 )
             previous_frames = frames
 
-            mismatches = []
-            for field, target in expected.items():
-                actual = self._arm_values(raw, "inputs", field)
-                for side, value, wanted in zip(
-                    ("left", "right"), actual, target, strict=True
-                ):
-                    if np.shape(value) != np.shape(wanted) or not np.allclose(
-                        value, wanted, rtol=0, atol=1e-4
-                    ):
-                        mismatches.append(f"{side}.{field}")
+            settings_match = all(
+                np.shape(value) == np.shape(wanted)
+                and np.allclose(value, wanted, rtol=0, atol=1e-4)
+                for field, targets in expected.items()
+                for value, wanted in zip(
+                    self._arm_values(raw, "inputs", field), targets, strict=True
+                )
+            )
 
             speed = np.rad2deg(np.abs(feedback.dq_rad_s))
-            fastest = int(np.argmax(speed))
-            if speed[fastest] > peak_speed:
-                peak_speed, peak_joint = float(speed[fastest]), fastest
             # Cached frames do not prove elapsed stillness. Allow short polls with
             # no update but never bridge a gap of 100 ms between bilateral updates.
             fresh = paired_frames is not None and all(
@@ -361,9 +342,9 @@ class MarvinArmSdk:
                 last_pair_at = now
 
             if (
-                mismatches
+                not settings_match
                 or not all(feedback.low_speed)
-                or speed[fastest] > 1.0
+                or speed.max() > 1.0
                 or now < ready_after
             ):
                 quiet_since = None
@@ -378,16 +359,15 @@ class MarvinArmSdk:
                     quiet_since = None
                 elif fresh and now - quiet_since >= 0.25 and now < deadline:
                     return feedback
-            diagnostic = (
-                f"frames={frames}, low_speed={feedback.low_speed}, "
-                f"mismatches={mismatches}, fresh_both={fresh}"
-            )
+            if now >= deadline:
+                fastest = int(np.argmax(speed))
+                side = ("left", "right")[fastest // 7]
+                raise TimeoutError(
+                    f"Tianji stationary idle was not confirmed before torque: "
+                    f"low_speed={feedback.low_speed}, settings_match={settings_match}, "
+                    f"speed={speed[fastest]:.2f} deg/s ({side} J{fastest % 7 + 1})"
+                )
             time.sleep(0.01)
-        side = ("left", "right")[peak_joint // 7]
-        raise TimeoutError(
-            f"Tianji stationary idle was not confirmed before torque: {diagnostic}; "
-            f"peak speed={peak_speed:.2f} deg/s ({side} J{peak_joint % 7 + 1})"
-        )
 
     def wait_for_startup_feedback(
         self,
@@ -403,7 +383,6 @@ class MarvinArmSdk:
         self._require_connected()
         deadline = time.monotonic() + float(timeout)
         baseline = None
-        diagnostic = None
         while time.monotonic() < deadline:
             raw = self._robot.subscribe(self._dcss)
             feedback = self._decode_state(raw)
@@ -429,30 +408,10 @@ class MarvinArmSdk:
                     matches &= bool(
                         np.allclose(actual, np.concatenate(expected), rtol=0, atol=1e-4)
                     )
-            diagnostic = {
-                "frames": feedback.frame_serial,
-                "state": feedback.arm_state,
-                "errors": feedback.error_code,
-                "q_deg": np.rad2deg(feedback.q_rad).tolist(),
-                "inputs": [
-                    {
-                        key: entry.get(key)
-                        for key in ("imp_type", "joint_k", "joint_d", "joint_cmd_pos")
-                    }
-                    for entry in raw.get("inputs", [])[:2]
-                ],
-            }
             if fresh and matches:
-                logger.info(
-                    "Marvin joint impedance feedback (configuration=%s): %s",
-                    require_configuration,
-                    diagnostic,
-                )
                 return feedback
             time.sleep(0.01)
-        raise TimeoutError(
-            f"Marvin startup feedback/settings did not become ready: {diagnostic}"
-        )
+        raise TimeoutError("Marvin startup feedback/settings did not become ready")
 
     def _wait_for_command_buffer(self) -> None:
         deadline = time.monotonic() + 0.02
@@ -460,24 +419,6 @@ class MarvinArmSdk:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Marvin command buffer remained busy for 20 ms")
             time.sleep(0.001)
-
-    def _command_diagnostic(self) -> dict[str, Any]:
-        """Best-effort feedback snapshot; never replace the command failure."""
-        try:
-            raw = self._robot.subscribe(self._dcss)
-            feedback = self._decode_state(raw)
-            return {
-                "frames": feedback.frame_serial,
-                "state": feedback.arm_state,
-                "errors": feedback.error_code,
-                "low_speed": feedback.low_speed,
-                "imp_type": tuple(
-                    entry.get("imp_type") for entry in raw.get("inputs", [])[:2]
-                ),
-                "q_deg": np.rad2deg(feedback.q_rad).tolist(),
-            }
-        except Exception as error:  # noqa: BLE001 - diagnostics must preserve the original SDK error
-            return {"feedback_error": str(error)}
 
     def servo_fault_detail(self, errors: tuple[int, int]) -> str:
         """Explain arm error 2 using the faulted arm's per-joint SDK readout."""
@@ -496,7 +437,6 @@ class MarvinArmSdk:
         return "; " + "; ".join(details) if details else ""
 
     def _wait_for_mode(self, state: int, deadline: float, name: str) -> None:
-        diagnostic = None
         while True:
             raw = self._robot.subscribe(self._dcss)
             feedback = self._decode_state(raw)
@@ -557,7 +497,6 @@ class MarvinArmSdk:
         self,
         setters: Iterable[tuple[str, Callable[[], bool]]],
         *,
-        wait: bool,
         name: str,
         expected_state: int | None = None,
         joint_echo: tuple[np.ndarray, tuple[int, int]] | None = None,
@@ -567,16 +506,11 @@ class MarvinArmSdk:
         for description, setter in setters:
             if not setter():
                 raise RuntimeError(f"Marvin setter failed: {description}")
-        if wait:
+        if expected_state is not None or joint_echo is not None:
             deadline = time.monotonic() + 3.0
             response = self._robot.send_cmd_wait_response(100)
-            if response is None or (
-                response == 0 and expected_state is None and joint_echo is None
-            ):
-                raise TimeoutError(
-                    f"Marvin {name} response timed out after 100 ms; "
-                    f"response={response!r}, feedback={self._command_diagnostic()}"
-                )
+            if response is None:
+                raise TimeoutError(f"Marvin {name} response timed out after 100 ms")
             if response < 0:
                 raise RuntimeError(f"Marvin {name} returned an error")
             if expected_state is not None:
@@ -632,7 +566,7 @@ class MarvinArmSdk:
                     ),
                 )
             )
-        self._transaction(setters, wait=False, name="control configuration")
+        self._transaction(setters, name="control configuration")
 
     def enter_joint_impedance(self) -> None:
         setters = []
@@ -651,9 +585,7 @@ class MarvinArmSdk:
                     ),
                 ]
             )
-        self._transaction(
-            setters, wait=True, name="joint impedance switch", expected_state=3
-        )
+        self._transaction(setters, name="joint impedance switch", expected_state=3)
 
     def send_joint_command(self, q_rad: ArrayLike, wait_response: bool = False) -> None:
         q_deg = np.rad2deg(_joint_vector(q_rad, "q_rad"))
@@ -673,7 +605,6 @@ class MarvinArmSdk:
                     ),
                 ),
             ),
-            wait=bool(wait_response),
             name="joint position command",
             joint_echo=joint_echo,
         )
@@ -690,7 +621,6 @@ class MarvinArmSdk:
                 )
                 for arm_name in arms
             ),
-            wait=wait,
             name="idle mode switch",
             expected_state=0 if wait else None,
         )

@@ -142,6 +142,10 @@ class _Session:
             }
             self.sampled_at = time.monotonic()
 
+    def observation(self) -> Observation:
+        with self.condition:
+            return {k: v.copy() for k, v in self.snapshot.items()}
+
     def _finish_front_reset(
         self,
         arm: NativeArm,
@@ -157,7 +161,7 @@ class _Session:
             if self.stop.is_set():
                 raise InterruptedError("Tianji policy wrist view cancelled")
             arm.move_to_front(home, view_path, self.stop, policy_view=True)
-            view_arrived_at = time.time()
+            view_arrived_at = time.monotonic()
             reading, finger_data = arm.read(), fingers.read()
             self.policy_start.check(reading["pose"])
             arrived_frames = reading["frames"]
@@ -169,14 +173,8 @@ class _Session:
             if self.policy_start is not None:
                 self.policy_start.check(reading["pose"])
         if view_path is not None:
-            images = np.asarray(finger_data["image_times"])
-            if (
-                images.shape != (2,)
-                or not np.all(images > view_arrived_at)
-                or not all(
-                    a != b
-                    for a, b in zip(reading["frames"], arrived_frames, strict=True)
-                )
+            if not np.all(finger_data["image_times"] > view_arrived_at) or not all(
+                a != b for a, b in zip(reading["frames"], arrived_frames, strict=True)
             ):
                 raise RuntimeError(
                     "Tianji policy view requires fresh joint feedback and both post-arrival camera frames"
@@ -268,10 +266,6 @@ class _Session:
                     if active is None:
                         arm.idle()
                     elif active.target is None:
-                        if home is None:
-                            raise RuntimeError(
-                                "Tianji front return requires a configured station model"
-                            )
                         arrived = arm.return_to_front(home, self.stop)
                         aperture = self.profile["front_gripper_aperture_m"]
                         if arrived and aperture is not None and not self.stop.is_set():
@@ -486,35 +480,23 @@ class TianjiDevice(Arm):
         return session
 
     def get_observation(self) -> Observation:
-        session = self._session()
-        with session.condition:
-            return {k: v.copy() for k, v in session.snapshot.items()}
+        return self._session().observation()
 
     def get_collection_start_observation(self) -> Observation:
         """Verify and return the same measured snapshot that the policy will receive."""
-        if self._collection_start is None:
+        session = self._session()
+        if session.policy_start is None:
             raise RuntimeError(
                 "Tianji policy reset requires a collection start reference"
             )
-        snapshot = self.get_observation()
-        state = snapshot["state"].reshape(2, 7)
-        reference = self._collection_start
-        if self.profile.get("policy_view_right_joints_deg") is not None:
-            reference = self._session().policy_start
-        reference.check(state[:, :6])
+        snapshot = session.observation()
+        session.policy_start.check(snapshot["state"].reshape(2, 7)[:, :6])
         target = self.profile["front_gripper_aperture_m"]
         commands = snapshot["gripper_targets"]
         if target is None or not np.allclose(commands, target, rtol=0, atol=1e-6):
             raise RuntimeError(
                 f"Tianji reset gripper targets {commands} do not match configured aperture {target} m"
             )
-        get_logger().info(
-            "Tianji policy start verified: left/right TCP XYZ (mm) %s; "
-            "gripper feedback (mm) %s, targets (mm) %s",
-            (state[:, :3] * 1000).round(1).tolist(),
-            (state[:, 6] * 1000).round(1).tolist(),
-            (commands * 1000).round(1).tolist(),
-        )
         return snapshot
 
     def return_to_front(self) -> None:
