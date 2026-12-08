@@ -461,7 +461,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             openpi:
               batch_invariant_ops: true
 
-     Hugging Face rollout inherits the actor setting unless you override ``rollout.model.openpi.batch_invariant_ops``. Omit the key or set it to ``false`` to use standard PyTorch operators. To verify the effect, match weights, forward precision, and attention implementation (for example, set ``mha_fastpath: false`` below) between rollout and actor, enable ``algorithm.recompute_logprobs: True``, and check ``actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step; also check step time and peak GPU memory at your usual batch sizes because the patch embedding builds a temporary patch matrix.
+     Hugging Face rollout inherits the actor setting unless you override ``rollout.model.openpi.batch_invariant_ops``. Omit the key or set it to ``false`` to use standard PyTorch operators. To verify the effect, match weights, forward precision, and attention implementation (for example, set ``mha_fastpath: false`` below) between rollout and actor, enable ``algorithm.recompute_logprobs: True``, and check ``train/actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step; also check step time and peak GPU memory at your usual batch sizes because the patch embedding builds a temporary patch matrix.
 
    - **SigLIP MHA fast path**: PyTorch's ``nn.MultiheadAttention`` uses an inference-only fast path in ``eval()`` with ``torch.no_grad()`` that differs numerically from the training attention path. Set ``mha_fastpath: false`` to disable it in SigLIP encoder blocks so rollout/eval and actor training run the same PyTorch attention path (has no effect when ``pytorch_numerics: true``):
 

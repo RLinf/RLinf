@@ -1330,10 +1330,26 @@ def test_siglip_mha_fastpath_bypass(monkeypatch):
     torch.testing.assert_close(eval_out_4d, train_out_4d, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(
-    torch.version.cuda is None or not torch.cuda.is_available(),
-    reason="Requires NVIDIA CUDA",
+def _batch_invariant_cuda_skip_reason() -> str | None:
+    if torch.version.cuda is None or not torch.cuda.is_available():
+        return "Requires NVIDIA CUDA"
+    if torch.cuda.get_device_capability()[0] < 8:
+        return "Requires NVIDIA Ampere (SM80+) GPU"
+    if not (
+        hasattr(torch.library, "triton_op") and hasattr(torch.library, "wrap_triton")
+    ):
+        return "Requires PyTorch 2.6+ torch.library Triton ops"
+    return None
+
+
+_BATCH_INVARIANT_CUDA_SKIP_REASON = _batch_invariant_cuda_skip_reason()
+_requires_batch_invariant_cuda = pytest.mark.skipif(
+    _BATCH_INVARIANT_CUDA_SKIP_REASON is not None,
+    reason=_BATCH_INVARIANT_CUDA_SKIP_REASON or "",
 )
+
+
+@_requires_batch_invariant_cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("bias", [True, False])
 def test_batch_invariant_linear(dtype, bias):
@@ -1371,10 +1387,7 @@ def test_batch_invariant_linear(dtype, bias):
         torch.set_float32_matmul_precision(previous_precision)
 
 
-@pytest.mark.skipif(
-    torch.version.cuda is None or not torch.cuda.is_available(),
-    reason="Requires NVIDIA CUDA",
-)
+@_requires_batch_invariant_cuda
 def test_batch_invariant_patch_embedding():
     pytest.importorskip("triton")
     from rlinf.models.ops.batch_invariant.patch_embedding import triton_patch_embedding
@@ -1477,22 +1490,23 @@ def test_openpi_mha_fastpath_wiring_and_state_dict(pi05):
     from rlinf.models.embodiment.openpi.pi0 import Pi0
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
-    fast = Pi0(
-        Pi0Config(
-            paligemma_variant="dummy",
-            action_expert_variant="dummy",
-            pi05=pi05,
-            mha_fastpath=True,
+    with torch.device("meta"):
+        fast = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                mha_fastpath=True,
+            )
         )
-    )
-    aligned = Pi0(
-        Pi0Config(
-            paligemma_variant="dummy",
-            action_expert_variant="dummy",
-            pi05=pi05,
-            mha_fastpath=False,
+        aligned = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                mha_fastpath=False,
+            )
         )
-    )
 
     assert list(aligned.state_dict().keys()) == list(fast.state_dict().keys())
     assert [t.shape for t in aligned.state_dict().values()] == [
@@ -1509,22 +1523,23 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
     from rlinf.models.ops.batch_invariant.linear import TritonLinear
     from rlinf.models.ops.batch_invariant.patch_embedding import triton_patch_embedding
 
-    baseline = Pi0(
-        Pi0Config(
-            paligemma_variant="dummy",
-            action_expert_variant="dummy",
-            pi05=pi05,
-            batch_invariant_ops=False,
+    with torch.device("meta"):
+        baseline = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=False,
+            )
         )
-    )
-    invariant = Pi0(
-        Pi0Config(
-            paligemma_variant="dummy",
-            action_expert_variant="dummy",
-            pi05=pi05,
-            batch_invariant_ops=True,
+        invariant = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=True,
+            )
         )
-    )
 
     assert list(invariant.state_dict().keys()) == list(baseline.state_dict().keys())
     assert invariant.img.stem.patch_embedding is triton_patch_embedding
@@ -1556,21 +1571,22 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
 
     from rlinf.models.embodiment.modules.value_head import ValueHead
 
-    baseline_vh = ValueHead(
-        input_dim=32,
-        hidden_sizes=(16,),
-        output_dim=1,
-        activation="relu",
-        bias_last=True,
-    )
-    invariant_vh = ValueHead(
-        input_dim=32,
-        hidden_sizes=(16,),
-        output_dim=1,
-        activation="relu",
-        bias_last=True,
-        linear=TritonLinear,
-    )
+    with torch.device("meta"):
+        baseline_vh = ValueHead(
+            input_dim=32,
+            hidden_sizes=(16,),
+            output_dim=1,
+            activation="relu",
+            bias_last=True,
+        )
+        invariant_vh = ValueHead(
+            input_dim=32,
+            hidden_sizes=(16,),
+            output_dim=1,
+            activation="relu",
+            bias_last=True,
+            linear=TritonLinear,
+        )
     assert list(invariant_vh.state_dict().keys()) == list(
         baseline_vh.state_dict().keys()
     )
@@ -1581,10 +1597,7 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
     )
 
 
-@pytest.mark.skipif(
-    torch.version.cuda is None or not torch.cuda.is_available(),
-    reason="Requires NVIDIA CUDA",
-)
+@_requires_batch_invariant_cuda
 @pytest.mark.parametrize("pytorch_numerics", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_openpi_action_expert_batch_invariant_ffn_and_adarms(pytorch_numerics, dtype):

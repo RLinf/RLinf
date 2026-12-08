@@ -218,6 +218,9 @@ jobs:
               - 'rlinf/robotics/**'
               - 'rlinf/models/embodiment/openpi/**'
               - 'rlinf/models/ops/**'
+              - 'rlinf/models/embodiment/modules/value_head.py'
+              - 'examples/embodiment/config/model/pi0.yaml'
+              - 'examples/embodiment/config/model/pi0_5.yaml'
               # Unit tests import env modules directly (robot task envs, the
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
