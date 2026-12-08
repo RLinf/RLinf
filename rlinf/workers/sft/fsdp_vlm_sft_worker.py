@@ -22,7 +22,10 @@ import torch
 from omegaconf import DictConfig
 
 from rlinf.config import SupportedModel
-from rlinf.hybrid_engines.fsdp.fp32_head import Fp32HeadLogProbs
+from rlinf.hybrid_engines.fsdp.fp32_head import (
+    forward_chunked_fp32_ce_loss,
+    resolve_chunked_fp32_lm_head,
+)
 from rlinf.hybrid_engines.fsdp.utils import generate_with_kv_cache
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
@@ -76,17 +79,31 @@ class FSDPVlmSftWorker(FSDPSftWorker):
     def _activation_offload_context(self):
         if not (self._activation_cpu_offload and torch.is_grad_enabled()):
             return nullcontext()
-        from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+        offload_ctx = None
+        pool_cls = None
+        try:
+            from rlinf.hybrid_engines.fsdp import activation_offload as offload_mod
 
-        offload_ctx = getattr(fsdp_utils, "activation_cpu_offload_context", None)
+            offload_ctx = getattr(offload_mod, "activation_cpu_offload_context", None)
+            pool_cls = getattr(offload_mod, "PinnedActivationPool", None)
+        except ImportError:
+            pass
+        if offload_ctx is None or pool_cls is None:
+            from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+
+            if offload_ctx is None:
+                offload_ctx = getattr(
+                    fsdp_utils, "activation_cpu_offload_context", None
+                )
+            if pool_cls is None:
+                pool_cls = getattr(fsdp_utils, "PinnedActivationPool", None)
         if offload_ctx is None:
             raise RuntimeError(
                 "actor.fsdp_config.activation_cpu_offload=True requires "
-                "rlinf.hybrid_engines.fsdp.utils.activation_cpu_offload_context."
+                "activation_cpu_offload_context in rlinf.hybrid_engines.fsdp."
             )
         pinned_pool = getattr(self, "_activation_offload_pool", None)
         if self._activation_cpu_offload_pin_memory and pinned_pool is None:
-            pool_cls = getattr(fsdp_utils, "PinnedActivationPool", None)
             if pool_cls is not None:
                 pinned_pool = pool_cls(
                     max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
@@ -96,7 +113,11 @@ class FSDPVlmSftWorker(FSDPSftWorker):
             enabled=True,
             pin_memory=self._activation_cpu_offload_pin_memory,
             gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
-            pinned_pool_max_bytes=self._activation_cpu_offload_pinned_pool_bytes,
+            pinned_pool_max_bytes=(
+                None
+                if pinned_pool is not None
+                else self._activation_cpu_offload_pinned_pool_bytes
+            ),
             pinned_pool=pinned_pool,
         )
 
@@ -310,65 +331,6 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         # eval model return the correct number of answers
         return correct
 
-    def _forward_chunked_fp32_head_loss(
-        self,
-        input_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
-        labels: torch.Tensor,
-        multi_modal_inputs: dict[str, torch.Tensor],
-    ) -> torch.Tensor:
-        """Compute exact FP32 next-token CE loss via chunked LM-head GEMM.
-
-        Avoids materializing full ``[batch, seq_len, vocab_size]`` logits while
-        routing through the root module so FSDP2 unshards ``lm_head.weight``
-        and attaches pre-/post-backward hooks cleanly.
-        """
-        backbone = self.model.model
-        lm_head = self.model.get_output_embeddings()
-
-        shift_labels = labels[:, 1:]
-        valid = shift_labels != -100
-        captured_hidden: list[torch.Tensor] = []
-
-        def _capture_backbone(_module, _args, output):
-            hidden = (
-                output[0]
-                if isinstance(output, (tuple, list))
-                else output.last_hidden_state
-            )
-            captured_hidden.append(hidden)
-
-        def _chunked_ce_hook(_module, _args, _output):
-            hidden = captured_hidden.pop()
-            if not bool(valid.any()):
-                return hidden.sum() * 0.0 + lm_head.weight.sum() * 0.0
-            shift_hidden = hidden[:, :-1, :]
-            lm_weight = lm_head.weight
-            selected_hidden = shift_hidden[valid].to(dtype=lm_weight.dtype)
-            selected_ids = shift_labels[valid].unsqueeze(-1)
-            log_probs, _ = Fp32HeadLogProbs.apply(
-                selected_hidden, lm_weight, selected_ids, 1.0
-            )
-            return -log_probs[:, 0].mean()
-
-        backbone_hook = backbone.register_forward_hook(_capture_backbone)
-        head_hook = lm_head.register_forward_hook(_chunked_ce_hook)
-        try:
-            with self.amp_context, self._activation_offload_context():
-                outputs = self.model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                    return_dict=False,
-                    logits_to_keep=slice(0, 0),
-                    **multi_modal_inputs,
-                )
-        finally:
-            backbone_hook.remove()
-            head_hook.remove()
-
-        return outputs[0] if isinstance(outputs, (tuple, list)) else outputs.logits
-
     def get_train_model_output(
         self, batch: dict[str, Any]
     ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -384,21 +346,20 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         # label_mask masks prompt/non-assistant tokens so loss is computed only on targets
         labels = labels.masked_fill(label_mask, -100)
 
-        can_use_fp32_head = (
-            self._use_fp32_head
-            and hasattr(self.model, "model")
-            and hasattr(self.model, "get_output_embeddings")
-            and self.model.get_output_embeddings() is not None
+        lm_head = (
+            resolve_chunked_fp32_lm_head(self.model) if self._use_fp32_head else None
         )
-        if can_use_fp32_head:
-            loss = self._forward_chunked_fp32_head_loss(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                labels=labels,
-                multi_modal_inputs=multi_modal_inputs,
-            )
-        else:
-            with self.amp_context, self._activation_offload_context():
+        with self.amp_context, self._activation_offload_context():
+            if lm_head is not None:
+                loss = forward_chunked_fp32_ce_loss(
+                    self.model,
+                    labels=labels,
+                    lm_head=lm_head,
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    **multi_modal_inputs,
+                )
+            else:
                 outputs = self.model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
@@ -406,5 +367,5 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                     use_cache=False,
                     **multi_modal_inputs,
                 )
-            loss = outputs.loss
+                loss = outputs.loss
         return loss, {"loss": loss.detach().item()}

@@ -1120,38 +1120,42 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
         _load_model_for_conversion,
     )
 
-    class _RemoteVlmConfig:
-        auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
-
     called: list[str] = []
 
-    class _FakeAutoVLM:
-        _model_mapping = {}
+    def _make_fake_auto(kind: str):
+        class _FakeAuto:
+            _model_mapping = {}
 
-        @classmethod
-        def from_config(cls, config, **kwargs):
-            called.append("vlm")
-            return SimpleNamespace(kind="vlm", config=config, kwargs=kwargs)
+            @classmethod
+            def from_config(cls, config, **kwargs):
+                called.append(kind)
+                return SimpleNamespace(kind=kind, config=config, kwargs=kwargs)
 
-    class _FakeAutoCausalLM:
-        @classmethod
-        def from_config(cls, config, **kwargs):
-            called.append("causal")
-            return SimpleNamespace(kind="causal", config=config, kwargs=kwargs)
+        return _FakeAuto
 
     monkeypatch.setattr(
-        transformers.AutoConfig,
-        "from_pretrained",
-        staticmethod(lambda path, trust_remote_code=True: _RemoteVlmConfig()),
+        transformers,
+        "AutoModelForImageTextToText",
+        _make_fake_auto("image_text"),
+        raising=False,
     )
     monkeypatch.setattr(
-        transformers, "AutoModelForImageTextToText", _FakeAutoVLM, raising=False
+        transformers,
+        "AutoModelForVision2Seq",
+        _make_fake_auto("vision2seq"),
+        raising=False,
     )
     monkeypatch.setattr(
-        transformers, "AutoModelForVision2Seq", _FakeAutoVLM, raising=False
+        transformers,
+        "AutoModelForCausalLM",
+        _make_fake_auto("causal"),
+        raising=False,
     )
     monkeypatch.setattr(
-        transformers, "AutoModelForCausalLM", _FakeAutoCausalLM, raising=False
+        transformers,
+        "AutoModel",
+        _make_fake_auto("auto"),
+        raising=False,
     )
 
     model_cfg = OmegaConf.create(
@@ -1162,6 +1166,37 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
             "trust_remote_code": True,
         }
     )
-    model = _load_model_for_conversion(model_cfg)
-    assert called == ["vlm"]
-    assert model.kind == "vlm"
+
+    cases = [
+        (
+            {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"},
+            "image_text",
+        ),
+        (
+            {"AutoModelForVision2Seq": "modeling_custom.CustomVision2Seq"},
+            "vision2seq",
+        ),
+        (
+            {"AutoModel": "modeling_custom.CustomAuto"},
+            "auto",
+        ),
+        (
+            {},
+            "causal",
+        ),
+    ]
+    for auto_map, expected_kind in cases:
+        called.clear()
+
+        class _RemoteConfig:
+            pass
+
+        _RemoteConfig.auto_map = auto_map
+        monkeypatch.setattr(
+            transformers.AutoConfig,
+            "from_pretrained",
+            staticmethod(lambda path, trust_remote_code=True: _RemoteConfig()),
+        )
+        model = _load_model_for_conversion(model_cfg)
+        assert called == [expected_kind]
+        assert model.kind == expected_kind

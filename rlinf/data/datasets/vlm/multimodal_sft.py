@@ -886,10 +886,29 @@ class MultimodalSFTDataset(VLMBaseDataset):
             template_kwargs["chat_template"] = proc_template
 
         tok_apply = tokenizer.apply_chat_template
+        supports_return_dict = _supports_kwarg(tok_apply, "return_dict")
+
+        def _extract_ids(val: Any) -> list[int]:
+            if isinstance(val, dict) or hasattr(val, "keys"):
+                val = val["input_ids"]
+            return [int(x) for x in torch.as_tensor(val).reshape(-1).tolist()]
+
+        def _tokenize_messages(
+            msgs: list[dict[str, Any]], *, add_generation_prompt: bool
+        ) -> list[int]:
+            kwargs: dict[str, Any] = {
+                "tokenize": True,
+                "add_generation_prompt": add_generation_prompt,
+                **template_kwargs,
+            }
+            if supports_return_dict:
+                kwargs["return_dict"] = False
+            return _extract_ids(tok_apply(msgs, **kwargs))
+
         raw_ids: Optional[list[int]] = None
         raw_asst: Optional[list[bool]] = None
 
-        if _supports_kwarg(tok_apply, "return_dict"):
+        if supports_return_dict:
             call_kwargs: dict[str, Any] = {
                 "tokenize": True,
                 "add_generation_prompt": False,
@@ -903,10 +922,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 if isinstance(tok_out, dict) or hasattr(tok_out, "keys"):
                     ids_val = tok_out.get("input_ids")
                     if ids_val is not None:
-                        raw_ids = [
-                            int(x)
-                            for x in torch.as_tensor(ids_val).reshape(-1).tolist()
-                        ]
+                        raw_ids = _extract_ids(ids_val)
                     mask_val = tok_out.get("assistant_masks")
                     if mask_val is not None:
                         cand = [
@@ -925,15 +941,9 @@ class MultimodalSFTDataset(VLMBaseDataset):
 
         if raw_ids is None:
             try:
-                ids_val = tok_apply(
-                    block_messages,
-                    tokenize=True,
-                    add_generation_prompt=False,
-                    **template_kwargs,
+                raw_ids = _tokenize_messages(
+                    block_messages, add_generation_prompt=False
                 )
-                raw_ids = [
-                    int(x) for x in torch.as_tensor(ids_val).reshape(-1).tolist()
-                ]
             except (TypeError, ValueError, KeyError):
                 return None
 
@@ -948,26 +958,14 @@ class MultimodalSFTDataset(VLMBaseDataset):
             raw_asst = [False] * len(raw_ids)
             for idx in asst_indices:
                 try:
-                    pre_val = tok_apply(
-                        block_messages[:idx],
-                        tokenize=True,
-                        add_generation_prompt=True,
-                        **template_kwargs,
+                    pre_ids = _tokenize_messages(
+                        block_messages[:idx], add_generation_prompt=True
                     )
-                    post_val = tok_apply(
-                        block_messages[: idx + 1],
-                        tokenize=True,
-                        add_generation_prompt=False,
-                        **template_kwargs,
+                    post_ids = _tokenize_messages(
+                        block_messages[: idx + 1], add_generation_prompt=False
                     )
                 except (TypeError, ValueError, KeyError):
                     return None
-                pre_ids = [
-                    int(x) for x in torch.as_tensor(pre_val).reshape(-1).tolist()
-                ]
-                post_ids = [
-                    int(x) for x in torch.as_tensor(post_val).reshape(-1).tolist()
-                ]
                 if (
                     len(post_ids) > len(pre_ids)
                     and raw_ids[: len(pre_ids)] == pre_ids

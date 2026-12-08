@@ -2634,6 +2634,27 @@ def test_fp32_head_logprobs_entropy_mixed_dtype_and_needs_input_grad():
     # 4. Both grad_log_probs and grad_entropy None returns all None without error.
     assert Fp32HeadLogProbs.backward(None, None, None) == (None, None, None, None)
 
+    # 5. Fallback _fp32_mm / _fp32_addmm stay FP32 inside active AMP autocast.
+    from rlinf.hybrid_engines.fsdp.fp32_head import _fp32_addmm, _fp32_mm
+
+    h_ac = torch.randn(num_tokens, hidden_dim, dtype=torch.float32)
+    w_ac = torch.randn(vocab, hidden_dim, dtype=torch.float32)
+    ref_mm = torch.mm(h_ac, w_ac.t())
+    total_ref = torch.zeros_like(w_ac)
+    total_ref.addmm_(ref_mm.t(), h_ac)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_mm = _fp32_mm(h_ac, w_ac.t())
+        total_ac = torch.zeros_like(w_ac)
+        _fp32_addmm(total_ac, out_mm.t(), h_ac)
+        lp_ac, ent_ac = Fp32HeadLogProbs.apply(h_ac, w_ac, ids, 1.0)
+    assert out_mm.dtype == torch.float32
+    assert torch.allclose(out_mm, ref_mm, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(total_ac, total_ref, atol=1e-4, rtol=1e-4)
+    ref_lp_ac, ref_ent_ac = Fp32HeadLogProbs.apply(h_ac, w_ac, ids, 1.0)
+    assert lp_ac.dtype == torch.float32 and ent_ac.dtype == torch.float32
+    assert torch.allclose(lp_ac, ref_lp_ac, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ent_ac, ref_ent_ac, atol=1e-5, rtol=1e-5)
+
 
 def test_chunked_fp32_head_all_masked_microbatch_keeps_lm_head_in_autograd():
     from contextlib import nullcontext
@@ -2702,16 +2723,248 @@ def test_chunked_fp32_head_all_masked_microbatch_keeps_lm_head_in_autograd():
         "multi_modal_inputs": {},
     }
     loss, _ = w.get_train_model_output(batch)
+    assert loss.dtype == torch.float32
     assert float(loss.item()) == 0.0
     loss.backward()
     assert model.lm_head.weight.grad is not None
     assert torch.count_nonzero(model.lm_head.weight.grad) == 0
 
+    # fp16 weight whose full sum overflows (512 * 256 > 65504) must stay finite fp32 0.0.
+    fp16_model = _MiniLM()
+    fp16_model.lm_head = torch.nn.Linear(256, 512, bias=False).to(torch.float16)
+    with torch.no_grad():
+        fp16_model.lm_head.weight.fill_(1.0)
+    fp16_model.emb = torch.nn.Embedding(vocab, 256).to(torch.float16)
+    fp16_model.proj = torch.nn.Linear(256, 256, bias=False).to(torch.float16)
+    fp16_model.model.emb = fp16_model.emb
+    fp16_model.model.proj = fp16_model.proj
+    w.model = fp16_model
+    loss_fp16, _ = w.get_train_model_output(batch)
+    assert loss_fp16.dtype == torch.float32
+    assert torch.isfinite(loss_fp16) and float(loss_fp16.item()) == 0.0
+    loss_fp16.backward()
+    assert fp16_model.lm_head.weight.grad is not None
+    assert torch.isfinite(fp16_model.lm_head.weight.grad).all()
+    assert torch.count_nonzero(fp16_model.lm_head.weight.grad) == 0
+
+
+def test_chunked_fp32_head_handles_peft_model_and_lora_lm_head():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import torch.nn.functional as F
+
+    from rlinf.hybrid_engines.fsdp.fp32_head import resolve_chunked_fp32_lm_head
+    from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
+
+    torch.manual_seed(13)
+    vocab, hidden = 37, 12
+
+    class _MiniBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(vocab, hidden)
+            self.proj = nn.Linear(hidden, hidden)
+
+        def forward(self, input_ids, attention_mask=None, **kwargs):
+            return (self.proj(self.embed(input_ids)),)
+
+    class _MiniLM(nn.Module):
+        def __init__(self, lm_head: nn.Module):
+            super().__init__()
+            self.model = _MiniBackbone()
+            self.lm_head = lm_head
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            labels=None,
+            return_dict=True,
+            use_cache=False,
+            **kwargs,
+        ):
+            hidden_states = self.model(
+                input_ids=input_ids, attention_mask=attention_mask
+            )[0]
+            logits = self.lm_head(hidden_states)
+            loss = None
+            if labels is not None:
+                shift_logits = logits[:, :-1, :].contiguous().float()
+                shift_labels = labels[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, vocab),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                )
+            if not return_dict:
+                return (logits,) if loss is None else (loss, logits)
+            return SimpleNamespace(loss=loss, logits=logits)
+
+    class _AltBackboneLM(nn.Module):
+        """Model with non-'.model' backbone and strict forward signature (no logits_to_keep)."""
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = _MiniBackbone()
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            labels=None,
+            use_cache=False,
+            return_dict=True,
+        ):
+            hidden_states = self.transformer(
+                input_ids=input_ids, attention_mask=attention_mask
+            )[0]
+            logits = self.lm_head(hidden_states)
+            loss = None
+            if labels is not None:
+                shift_logits = logits[:, :-1, :].contiguous().float()
+                shift_labels = labels[:, 1:].contiguous()
+                loss = F.cross_entropy(
+                    shift_logits.view(-1, vocab),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                )
+            if not return_dict:
+                return (logits,) if loss is None else (loss, logits)
+            return SimpleNamespace(loss=loss, logits=logits)
+
+    class _FakeLoraWrapper(nn.Module):
+        """Mimics peft.PeftModel whose .model (LoraModel) wraps the full base LM."""
+
+        def __init__(self, base_lm: nn.Module):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.model = base_lm
+            self._base_lm = base_lm
+
+        def get_base_model(self):
+            return self._base_lm
+
+        def get_output_embeddings(self):
+            return self._base_lm.get_output_embeddings()
+
+        def forward(self, *args, **kwargs):
+            return self._base_lm(*args, **kwargs)
+
+    class _FakeLoraLinear(nn.Module):
+        """Mimics peft.tuners.lora.Linear wrapping lm_head."""
+
+        def __init__(self, base_layer: nn.Linear):
+            super().__init__()
+            self.base_layer = base_layer
+            self.lora_A = nn.Linear(base_layer.in_features, 4, bias=False)
+            self.lora_B = nn.Linear(4, base_layer.out_features, bias=False)
+            nn.init.normal_(self.lora_B.weight, std=0.1)
+
+        def forward(self, x):
+            return self.base_layer(x) + self.lora_B(self.lora_A(x))
+
+    batch = {
+        "prompt": torch.tensor([[1, 4, 7, 10, 15, 2]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1, 1, 1]]),
+        "label_mask": torch.tensor([[True, True, False, False, False, False]]),
+        "multi_modal_inputs": {},
+    }
+
+    def _make_worker(model, use_fp32_head: bool):
+        w = object.__new__(FSDPVlmSftWorker)
+        w.model = model
+        w.device = torch.device("cpu")
+        w.amp_context = nullcontext()
+        w._use_fp32_head = use_fp32_head
+        w._activation_cpu_offload = False
+        w._activation_cpu_offload_pin_memory = False
+        w._activation_cpu_offload_gpu_limit_bytes = 0
+        w._activation_cpu_offload_pinned_pool_bytes = None
+        w._activation_offload_pool = None
+        return w
+
+    # 1. PeftModel with plain bias-free lm_head hooks lm_head directly without backbone introspection.
+    base_ref = _MiniLM(nn.Linear(hidden, vocab, bias=False))
+    base_chunked = _MiniLM(nn.Linear(hidden, vocab, bias=False))
+    base_chunked.load_state_dict(base_ref.state_dict())
+    peft_ref = _FakeLoraWrapper(base_ref)
+    peft_chunked = _FakeLoraWrapper(base_chunked)
+
+    w_ref = _make_worker(peft_ref, use_fp32_head=False)
+    w_chunked = _make_worker(peft_chunked, use_fp32_head=True)
+    assert resolve_chunked_fp32_lm_head(peft_chunked) is base_chunked.lm_head
+    loss_ref, _ = w_ref.get_train_model_output(batch)
+    loss_chunked, _ = w_chunked.get_train_model_output(batch)
+    assert torch.allclose(loss_chunked, loss_ref, atol=1e-5, rtol=1e-5)
+    loss_ref.backward()
+    loss_chunked.backward()
+    assert torch.allclose(
+        base_chunked.model.proj.weight.grad,
+        base_ref.model.proj.weight.grad,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # 2. Non-'.model' backbone without logits_to_keep works and stays inside FSDP2 pre/post hook window.
+    alt_model = _AltBackboneLM()
+    events: list[tuple] = []
+    fsdp_pre = alt_model.lm_head.register_forward_pre_hook(
+        lambda _m, args: events.append(("fsdp_pre", tuple(args[0].shape))),
+        prepend=True,
+    )
+    fsdp_post = alt_model.lm_head.register_forward_hook(
+        lambda _m, args, out: events.append(
+            ("fsdp_post", tuple(args[0].shape), tuple(out.shape))
+        ),
+        prepend=False,
+    )
+    try:
+        w_alt = _make_worker(alt_model, use_fp32_head=True)
+        loss_alt, _ = w_alt.get_train_model_output(batch)
+        loss_alt.backward()
+    finally:
+        fsdp_pre.remove()
+        fsdp_post.remove()
+    assert events == [("fsdp_pre", (1, 6, hidden)), ("fsdp_post", (1, 0, hidden), ())]
+    assert alt_model.lm_head.weight.grad is not None
+
+    # 3. PeftModel whose lm_head itself is LoRA-wrapped falls back cleanly to standard CE.
+    lora_lm_head = _FakeLoraLinear(nn.Linear(hidden, vocab, bias=False))
+    peft_lora_head = _FakeLoraWrapper(_MiniLM(lora_lm_head))
+    w_lora_head = _make_worker(peft_lora_head, use_fp32_head=True)
+    assert resolve_chunked_fp32_lm_head(peft_lora_head) is None
+    loss_lora, _ = w_lora_head.get_train_model_output(batch)
+    loss_lora.backward()
+    assert lora_lm_head.lora_A.weight.grad is not None
+    assert lora_lm_head.lora_B.weight.grad is not None
+
+    # 4. Biased lm_head and logit-softcapped models fall back cleanly to standard CE.
+    biased_lm = _MiniLM(nn.Linear(hidden, vocab, bias=True))
+    w_biased = _make_worker(biased_lm, use_fp32_head=True)
+    assert resolve_chunked_fp32_lm_head(biased_lm) is None
+    loss_biased, _ = w_biased.get_train_model_output(batch)
+    loss_biased.backward()
+    assert biased_lm.lm_head.bias.grad is not None
+
+    softcap_lm = _MiniLM(nn.Linear(hidden, vocab, bias=False))
+    softcap_lm.config = SimpleNamespace(final_logit_softcapping=30.0)
+    assert resolve_chunked_fp32_lm_head(softcap_lm) is None
+
 
 def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkeypatch):
+    import sys
+    import types
     from contextlib import nullcontext
 
-    from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+    import rlinf.hybrid_engines.fsdp as fsdp_pkg
     from rlinf.workers.sft import fsdp_sft_worker
     from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
 
@@ -2745,10 +2998,15 @@ def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkey
         seen_kwargs.append(kwargs)
         return nullcontext()
 
-    monkeypatch.setattr(fsdp_utils, "PinnedActivationPool", _FakePool, raising=False)
-    monkeypatch.setattr(
-        fsdp_utils, "activation_cpu_offload_context", _fake_offload_ctx, raising=False
+    fake_offload_mod = types.ModuleType("rlinf.hybrid_engines.fsdp.activation_offload")
+    fake_offload_mod.PinnedActivationPool = _FakePool
+    fake_offload_mod.activation_cpu_offload_context = _fake_offload_ctx
+    monkeypatch.setitem(
+        sys.modules,
+        "rlinf.hybrid_engines.fsdp.activation_offload",
+        fake_offload_mod,
     )
+    monkeypatch.setattr(fsdp_pkg, "activation_offload", fake_offload_mod, raising=False)
 
     good_cfg = OmegaConf.create(
         {
@@ -2772,7 +3030,9 @@ def test_fsdp_vlm_sft_worker_validates_eval_mode_and_owns_activation_pool(monkey
     assert len(created_pools) == 1
     assert created_pools[0].max_pool_bytes == 2 * (1024**3)
     assert seen_kwargs[0]["pinned_pool"] is created_pools[0]
+    assert seen_kwargs[0]["pinned_pool_max_bytes"] is None
     assert seen_kwargs[1]["pinned_pool"] is created_pools[0]
+    assert seen_kwargs[1]["pinned_pool_max_bytes"] is None
 
 
 def test_qwen3_8_4node_sft_config_composes_cleanly():

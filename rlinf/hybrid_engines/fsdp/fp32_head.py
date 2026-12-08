@@ -22,6 +22,8 @@ The backward recomputes that same chunk from the saved hidden state.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 
 from rlinf.scheduler import Worker
@@ -37,25 +39,38 @@ def _supports_fp32_out_dtype(tensor: torch.Tensor) -> bool:
     )
 
 
+def _disable_autocast(device_type: str):
+    """Disable AMP autocast for ``device_type`` when supported by PyTorch."""
+    is_available = getattr(torch.amp.autocast_mode, "is_autocast_available", None)
+    if callable(is_available) and not is_available(device_type):
+        return nullcontext()
+    try:
+        return torch.amp.autocast(device_type=device_type, enabled=False)
+    except (RuntimeError, ValueError):
+        return nullcontext()
+
+
 def _fp32_mm(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     """``left @ right`` with the products summed in fp32."""
-    if _supports_fp32_out_dtype(left):
-        try:
-            return torch.mm(left, right, out_dtype=torch.float32)
-        except (TypeError, RuntimeError):
-            pass
-    return torch.mm(left.float(), right.float())
+    with _disable_autocast(left.device.type):
+        if _supports_fp32_out_dtype(left):
+            try:
+                return torch.mm(left, right, out_dtype=torch.float32)
+            except (TypeError, RuntimeError):
+                pass
+        return torch.mm(left.float(), right.float())
 
 
 def _fp32_addmm(total: torch.Tensor, left: torch.Tensor, right: torch.Tensor) -> None:
     """Add ``left @ right`` into ``total``, summing the products in fp32."""
-    if _supports_fp32_out_dtype(left):
-        try:
-            torch.addmm(total, left, right, out_dtype=torch.float32, out=total)
-            return
-        except (TypeError, RuntimeError):
-            pass
-    total.addmm_(left.float(), right.float())
+    with _disable_autocast(left.device.type):
+        if _supports_fp32_out_dtype(left):
+            try:
+                torch.addmm(total, left, right, out_dtype=torch.float32, out=total)
+                return
+            except (TypeError, RuntimeError):
+                pass
+        total.addmm_(left.float(), right.float())
 
 
 class Fp32HeadLogProbs(torch.autograd.Function):
@@ -157,3 +172,128 @@ class Fp32HeadLogProbs(torch.autograd.Function):
     def chunks(count: int):
         for start in range(0, count, Fp32HeadLogProbs.CHUNK_ROWS):
             yield slice(start, min(start + Fp32HeadLogProbs.CHUNK_ROWS, count))
+
+
+def resolve_chunked_fp32_lm_head(model: torch.nn.Module) -> torch.nn.Linear | None:
+    """Return ``lm_head`` if ``model`` can safely run chunked FP32 LM-head CE.
+
+    Requires a bias-free ``nn.Linear`` output embedding without PEFT/LoRA
+    adapters wrapped directly on ``lm_head`` and without post-head logit
+    softcapping.
+    """
+    get_base = getattr(model, "get_base_model", None)
+    base_model = get_base() if callable(get_base) else model
+
+    for candidate in (model, base_model):
+        cfg = getattr(candidate, "config", None)
+        if cfg is None:
+            continue
+        text_cfg = getattr(cfg, "text_config", cfg)
+        if getattr(cfg, "final_logit_softcapping", None) or getattr(
+            text_cfg, "final_logit_softcapping", None
+        ):
+            return None
+
+    get_out = getattr(model, "get_output_embeddings", None)
+    if not callable(get_out):
+        get_out = getattr(base_model, "get_output_embeddings", None)
+    lm_head = get_out() if callable(get_out) else None
+    if (
+        lm_head is None
+        or not isinstance(lm_head, torch.nn.Linear)
+        or lm_head.bias is not None
+        or hasattr(lm_head, "base_layer")
+        or hasattr(lm_head, "lora_A")
+        or hasattr(lm_head, "modules_to_save")
+    ):
+        return None
+    return lm_head
+
+
+def forward_chunked_fp32_ce_loss(
+    model: torch.nn.Module,
+    *,
+    labels: torch.Tensor,
+    lm_head: torch.nn.Linear | None = None,
+    **model_kwargs,
+) -> torch.Tensor:
+    """Compute exact FP32 next-token CE loss without materializing full logits.
+
+    Hooks ``lm_head`` directly with a ``forward_pre_hook`` (after FSDP2 unshard)
+    and a ``forward_hook`` (before FSDP2 reshard): the pre-hook captures the
+    hidden states and feeds a zero-token slice to ``lm_head.forward`` so no
+    ``[batch, seq_len, vocab_size]`` logits are allocated, while the post-hook
+    computes exact chunked FP32 cross-entropy through :class:`Fp32HeadLogProbs`
+    using the unsharded ``lm_head.weight`` inside the normal FSDP lifecycle.
+    """
+    if lm_head is None:
+        lm_head = resolve_chunked_fp32_lm_head(model)
+        if lm_head is None:
+            raise RuntimeError(
+                "Chunked FP32 LM-head loss requires a plain, bias-free nn.Linear "
+                "output embedding without post-head logit softcapping."
+            )
+
+    shift_labels = labels[:, 1:]
+    valid = shift_labels != -100
+    captured_hidden: list[torch.Tensor] = []
+    hook_fired = False
+
+    def _capture_and_stub_hidden(_module, args, kwargs):
+        if args:
+            hidden = args[0]
+            captured_hidden.append(hidden)
+            empty_hidden = hidden.narrow(1, 0, 0) if hidden.dim() >= 3 else hidden[:0]
+            return (empty_hidden, *args[1:]), kwargs
+        if "input" in kwargs:
+            hidden = kwargs["input"]
+            captured_hidden.append(hidden)
+            empty_hidden = hidden.narrow(1, 0, 0) if hidden.dim() >= 3 else hidden[:0]
+            new_kwargs = dict(kwargs)
+            new_kwargs["input"] = empty_hidden
+            return args, new_kwargs
+        return args, kwargs
+
+    def _chunked_ce_hook(_module, _args, _output):
+        nonlocal hook_fired
+        hidden = captured_hidden.pop()
+        if hidden.dim() != 3 or hidden.shape[:2] != labels.shape:
+            raise RuntimeError(
+                f"Expected 3D hidden states matching labels shape "
+                f"{tuple(labels.shape)}, got {tuple(hidden.shape)}."
+            )
+        hook_fired = True
+        if not bool(valid.any()):
+            return (
+                hidden.reshape(-1)[:1].float().sum() * 0.0
+                + lm_head.weight.reshape(-1)[:1].float().sum() * 0.0
+            )
+        shift_hidden = hidden[:, :-1, :]
+        lm_weight = lm_head.weight
+        selected_hidden = shift_hidden[valid].to(dtype=lm_weight.dtype)
+        selected_ids = shift_labels[valid].unsqueeze(-1)
+        log_probs, _ = Fp32HeadLogProbs.apply(
+            selected_hidden, lm_weight, selected_ids, 1.0
+        )
+        return -log_probs[:, 0].mean()
+
+    forward_kwargs = dict(model_kwargs)
+    forward_kwargs.pop("labels", None)
+    forward_kwargs.setdefault("use_cache", False)
+    forward_kwargs["return_dict"] = False
+
+    pre_hook = lm_head.register_forward_pre_hook(
+        _capture_and_stub_hidden, prepend=False, with_kwargs=True
+    )
+    post_hook = lm_head.register_forward_hook(_chunked_ce_hook, prepend=True)
+    try:
+        outputs = model(**forward_kwargs)
+    finally:
+        pre_hook.remove()
+        post_hook.remove()
+
+    if not hook_fired:
+        raise RuntimeError(
+            "Chunked FP32 LM-head hook did not run during model forward."
+        )
+    return outputs[0] if isinstance(outputs, (tuple, list)) else outputs.logits

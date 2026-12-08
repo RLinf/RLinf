@@ -7376,3 +7376,125 @@ def test_robo2vlm_sft_eval_modes_and_generation_prompt(tmp_path):
         else:
             # Train and loss-eval mode keep answer tokens unsupervised-prefix < full length.
             assert item.label_mask.reshape(-1).numel() < item.prompt.numel()
+
+
+def test_multimodal_sft_handles_transformers_v5_batch_encoding_return_dict_default(
+    tmp_path,
+):
+    """Regression test for transformers >= 5 where apply_chat_template defaults to return_dict=True."""
+    import json
+    from collections import UserDict
+
+    from PIL import Image
+
+    from rlinf.data.datasets.vlm import MultimodalSFTDataset
+
+    class _EncodingStub:
+        pass
+
+    class _FakeBatchEncoding(UserDict):
+        """Mimics transformers.BatchEncoding whose integer index yields tokenizers.Encoding."""
+
+        def __getitem__(self, key):
+            if isinstance(key, int):
+                return _EncodingStub()
+            return super().__getitem__(key)
+
+    class _V5DefaultReturnDictTokenizer(_FakeVlmSftTokenizer):
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            return_dict: bool = True,
+            return_assistant_tokens_mask: bool = False,
+            **kwargs,
+        ):
+            out = super().apply_chat_template(
+                messages,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                return_dict=return_dict,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                **kwargs,
+            )
+            return _FakeBatchEncoding(out) if isinstance(out, dict) else out
+
+    class _AlwaysMappingTokenizer(_FakeVlmSftTokenizer):
+        """Tokenizer that rejects assistant masks and always returns BatchEncoding."""
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            return_dict: bool = True,
+            return_assistant_tokens_mask: bool = False,
+            **kwargs,
+        ):
+            if return_assistant_tokens_mask:
+                raise ValueError("Template does not define {% generation %} tags.")
+            out = super().apply_chat_template(
+                messages,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+                return_dict=True,
+                return_assistant_tokens_mask=False,
+                **kwargs,
+            )
+            return _FakeBatchEncoding(out)
+
+    img1 = tmp_path / "v5_img1.png"
+    img2 = tmp_path / "v5_img2.png"
+    Image.new("RGB", (16, 16), color=(10, 20, 30)).save(img1)
+    Image.new("RGB", (16, 16), color=(30, 20, 10)).save(img2)
+
+    record = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "v5_img1.png"},
+                    {"type": "text", "text": "Step 1"},
+                ],
+            },
+            {"role": "assistant", "content": "Move left."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "v5_img2.png"},
+                    {"type": "text", "text": "Step 2"},
+                ],
+            },
+            {"role": "assistant", "content": "Grasp."},
+        ]
+    }
+    jsonl_path = tmp_path / "v5.jsonl"
+    jsonl_path.write_text(json.dumps(record) + "\n")
+
+    cfg = _make_vlm_sft_cfg(str(jsonl_path))
+    for tok_cls in (_V5DefaultReturnDictTokenizer, _AlwaysMappingTokenizer):
+        tok = tok_cls(emit_assistant_masks=False, supports_reasoning_content=False)
+        ds = MultimodalSFTDataset(str(jsonl_path), cfg, tok, eval_dataset=False)
+        proc = _FakeVlmSftProcessor(
+            emit_assistant_masks=False, supports_reasoning_content=False
+        )
+        proc.tokenizer = tok
+        ds._processor = proc
+
+        item = ds[0]
+        img_positions = item.prompt == _FakeVlmSftProcessor.image_token_id
+        assert int(img_positions.sum().item()) == 8
+        assert bool(item.label_mask[img_positions].all())
+        sup = (~item.label_mask).tolist()
+        spans = []
+        start = None
+        for i, flag in enumerate(sup):
+            if flag and start is None:
+                start = i
+            elif not flag and start is not None:
+                spans.append((start, i))
+                start = None
+        if start is not None:
+            spans.append((start, len(sup)))
+        assert len(spans) == 2

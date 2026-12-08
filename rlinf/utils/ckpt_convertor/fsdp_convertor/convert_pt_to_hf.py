@@ -344,29 +344,41 @@ def _load_model_for_conversion(model_cfg: DictConfig):
     if model is not None:
         return model
 
+    import transformers
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    try:
-        from transformers import AutoModelForImageTextToText as AutoVLMModel
-    except ImportError:
-        try:
-            from transformers import AutoModelForVision2Seq as AutoVLMModel
-        except ImportError:
-            AutoVLMModel = None
+    auto_image_text = getattr(transformers, "AutoModelForImageTextToText", None)
+    auto_vision2seq = getattr(transformers, "AutoModelForVision2Seq", None)
+    auto_causal_lm = getattr(transformers, "AutoModelForCausalLM", AutoModelForCausalLM)
+    auto_model = getattr(transformers, "AutoModel", None)
 
     trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
     hf_config = AutoConfig.from_pretrained(
         model_cfg.model_path, trust_remote_code=trust_remote_code
     )
     auto_map = getattr(hf_config, "auto_map", None) or {}
-    if AutoVLMModel is not None and (
-        type(hf_config) in AutoVLMModel._model_mapping.keys()
-        or "AutoModelForImageTextToText" in auto_map
-        or "AutoModelForVision2Seq" in auto_map
-    ):
-        auto_model_cls = AutoVLMModel
-    else:
-        auto_model_cls = AutoModelForCausalLM
+    auto_model_cls = None
+    if trust_remote_code and auto_map:
+        for key, candidate in (
+            ("AutoModelForImageTextToText", auto_image_text),
+            ("AutoModelForVision2Seq", auto_vision2seq),
+            ("AutoModelForCausalLM", auto_causal_lm),
+            ("AutoModel", auto_model),
+        ):
+            if candidate is not None and key in auto_map:
+                auto_model_cls = candidate
+                break
+
+    if auto_model_cls is None:
+        for candidate in (auto_image_text, auto_vision2seq):
+            if (
+                candidate is not None
+                and type(hf_config) in candidate._model_mapping.keys()
+            ):
+                auto_model_cls = candidate
+                break
+        else:
+            auto_model_cls = auto_causal_lm
 
     dtype = resolve_save_torch_dtype(model_cfg.get("precision", None))
     return auto_model_cls.from_config(
