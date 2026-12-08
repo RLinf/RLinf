@@ -159,7 +159,7 @@ def load_inference_checkpoint(model: Cosmos3Policy, checkpoint_path: str) -> Non
 
 
 def get_model(cfg: DictConfig, torch_dtype=None):
-    """Build and warm-start a ``Cosmos3Policy`` for RLinf SFT.
+    """Build and warm-start the Cosmos3 policy for the configured task.
 
     ``torch_dtype`` is accepted only for model-builder registry signature parity;
     cosmos sets precision from its own config, so it is unused here.
@@ -173,6 +173,16 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     from cosmos_framework.utils.config_helper import override
     from cosmos_framework.utils.flags import Device as _CosmosDevice
     from cosmos_framework.utils.lazy_config import instantiate
+
+    task = cfg.get("task", "sft")
+    if task == "sft":
+        policy_cls = Cosmos3Policy
+    elif task == "dagger":
+        from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+
+        policy_cls = Cosmos3DAgger
+    else:
+        raise ValueError(f"Expected Cosmos3 task 'sft' or 'dagger', got {task!r}.")
 
     model_path = cfg.get("model_path")
 
@@ -244,7 +254,7 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     # FSDP2 cannot shard 0-d params.
     _promote_scalar_params_to_1d(cosmos3_model)
 
-    return Cosmos3Policy(
+    return policy_cls(
         cosmos3_model,
         lr_multipliers=dict(cfg.get("lr_multipliers", {})),
         ema_enabled=bool(cfg.get("ema_enabled", True)),

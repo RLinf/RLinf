@@ -39,29 +39,6 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
 class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
-    @classmethod
-    def create_group(cls, *args, **kwargs):
-        """Choose the concrete DAgger actor before Ray launches its workers."""
-        cfg = args[0] if args else kwargs.get("cfg")
-        if (
-            isinstance(cfg, DictConfig)
-            and OmegaConf.select(cfg, "actor.model.model_type") == "cosmos3"
-        ):
-            from rlinf.models.embodiment.cosmos3.tasks.dagger import (
-                Cosmos3AsyncDAggerActor,
-                Cosmos3DAggerActor,
-            )
-            from rlinf.scheduler.worker import WorkerGroup
-            from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
-                AsyncEmbodiedDAGGERFSDPPolicy,
-            )
-
-            if cls is EmbodiedDAGGERFSDPPolicy:
-                return WorkerGroup(Cosmos3DAggerActor, args, kwargs)
-            if cls is AsyncEmbodiedDAGGERFSDPPolicy:
-                return WorkerGroup(Cosmos3AsyncDAggerActor, args, kwargs)
-        return super().create_group(*args, **kwargs)
-
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self.replay_buffer = None
