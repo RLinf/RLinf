@@ -47,8 +47,14 @@ class Go2Handset(TeleopDevice):
         self._reset_at = float("inf")
         self._armed = False
         self._active_sticks = False
+        self._subscribed = False
 
     def _open(self) -> ExitStack:
+        # The drive environment initializes the shared DDS factory on reset.
+        self._subscribed = False
+        return ExitStack()
+
+    def _subscribe(self) -> ExitStack:
         from unitree_sdk2py.core.channel import ChannelSubscriber
         from unitree_sdk2py.idl.unitree_go.msg.dds_ import (
             LowState_,
@@ -134,6 +140,9 @@ class Go2Handset(TeleopDevice):
 
     def on_reset(self, context: Mapping[str, Any]) -> None:
         """Require recent, centered sticks before driving a new episode."""
+        if not self._subscribed:
+            self._device.enter_context(self._subscribe())
+            self._subscribed = True
         with self._lock:
             self._reset_at = time.monotonic()
             self._armed = False

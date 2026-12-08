@@ -112,6 +112,8 @@ class FakeGo2SDK:
 
         class Subscriber:
             def __init__(self, topic: str, dtype: type) -> None:
+                if not ChannelFactory._ChannelFactory__initialized:
+                    raise RuntimeError("SDK channel factory is not initialized")
                 self.topic = topic
                 fake.events.append(("subscribe", topic))
 

@@ -10518,6 +10518,7 @@ def test_go2_handset_recording(go2_sdk, monkeypatch, tmp_path, stop_input):
             save_dir=str(tmp_path),
             record_executed_actions=True,
         )
+        assert not any(event[0] in ("dds", "subscribe") for event in go2_sdk.events)
 
         def run_episode():
             nonlocal stop_at_reset, moves_at_reset
@@ -10547,6 +10548,11 @@ def test_go2_handset_recording(go2_sdk, monkeypatch, tmp_path, stop_input):
             else:
                 run_episode()
                 run_episode()
+                events = go2_sdk.events
+                assert events.index(("dds", 0, "test0")) < events.index(
+                    ("subscribe", "rt/wirelesscontroller")
+                )
+                assert events.count(("subscribe", "rt/wirelesscontroller")) == 1
         finally:
             env.close()
     assert ("stop",) in go2_sdk.events
@@ -10579,14 +10585,51 @@ def test_go2_handset_recording(go2_sdk, monkeypatch, tmp_path, stop_input):
             np.testing.assert_array_equal(info["go2_sdk_velocity"], [0, 0, 0])
 
 
-def test_go2_handset_idle_and_resume(monkeypatch):
+@pytest.fixture
+def go2_handset_device(go2_sdk):
+    from rlinf.robotics.go2_dds import go2_dds_session
+    from rlinf.robotics.parts.teleop.go2_handset import Go2Handset
+
+    with go2_dds_session("test0"):
+        device = Go2Handset()
+        device.connect()
+        try:
+            yield device
+        finally:
+            device.disconnect()
+
+
+def test_go2_handset_subscription_failure_closes_and_allows_retry(
+    monkeypatch, go2_sdk, go2_handset_device
+):
+    from unitree_sdk2py.core.channel import ChannelSubscriber
+
+    original_init = ChannelSubscriber.Init
+
+    def fail_lowstate(subscriber, callback, queue_len):
+        if subscriber.topic == "rt/lf/lowstate":
+            raise RuntimeError("lowstate subscription failed")
+        return original_init(subscriber, callback, queue_len)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ChannelSubscriber, "Init", fail_lowstate)
+        with pytest.raises(RuntimeError, match="lowstate subscription failed"):
+            go2_handset_device.on_reset({})
+    assert ("wireless_close",) in go2_sdk.events
+    assert ("handset_state_close",) in go2_sdk.events
+    go2_handset_device.on_reset({})
+    assert go2_sdk.wireless_callback is not None
+    assert go2_sdk.handset_state_callback is not None
+
+
+def test_go2_handset_idle_and_resume(monkeypatch, go2_handset_device):
     from robot_mocks.unitree_go2 import handset_packet
 
     from rlinf.robotics.parts.teleop import go2_handset
 
     now = 0.0
     monkeypatch.setattr(go2_handset, "time", SimpleNamespace(monotonic=lambda: now))
-    device = go2_handset.Go2Handset()
+    device = go2_handset_device
     crc = SimpleNamespace(Crc=lambda _: 42)
     tick = 0
     device.on_reset({})
@@ -10636,7 +10679,7 @@ def test_go2_handset_idle_and_resume(monkeypatch):
 )
 @pytest.mark.parametrize("leading_topic", ["lowstate", "wireless"])
 def test_go2_handset_waits_for_both_directions_on_reversal(
-    monkeypatch, axis, component, scale, leading_topic
+    monkeypatch, go2_handset_device, axis, component, scale, leading_topic
 ):
     from robot_mocks.unitree_go2 import handset_packet
 
@@ -10644,7 +10687,7 @@ def test_go2_handset_waits_for_both_directions_on_reversal(
 
     now = 1.0
     monkeypatch.setattr(go2_handset, "time", SimpleNamespace(monotonic=lambda: now))
-    device = go2_handset.Go2Handset()
+    device = go2_handset_device
     device.on_reset({})
     crc = SimpleNamespace(Crc=lambda _: 42)
 
@@ -10687,14 +10730,16 @@ def test_go2_handset_waits_for_both_directions_on_reversal(
     assert not resumed.info["go2_handset_direction_conflict"]
 
 
-def test_go2_handset_rejects_duplicate_and_corrupt_lowstate(monkeypatch):
+def test_go2_handset_rejects_duplicate_and_corrupt_lowstate(
+    monkeypatch, go2_handset_device
+):
     from robot_mocks.unitree_go2 import handset_packet
 
     from rlinf.robotics.parts.teleop import go2_handset
 
     now = 0.0
     monkeypatch.setattr(go2_handset, "time", SimpleNamespace(monotonic=lambda: now))
-    device = go2_handset.Go2Handset()
+    device = go2_handset_device
     crc = SimpleNamespace(Crc=lambda _: 42)
     device.on_reset({})
     sample = SimpleNamespace(tick=1, crc=42, wireless_remote=handset_packet())
