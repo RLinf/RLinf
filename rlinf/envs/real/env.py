@@ -460,9 +460,6 @@ class RealWorldEnv(gym.Env):
             )
             obs_list.append(extracted_obs)
             infos_list.append(infos)
-            if terminal_info is None and (terminations | truncations).any():
-                terminal_obs = copy.deepcopy(extracted_obs)
-                terminal_info = copy.deepcopy(infos)
             if "intervene_action" in infos:
                 raw_chunk_intervene_actions.append(infos["intervene_action"])
                 raw_chunk_intervene_flag.append(infos["intervene_flag"])
@@ -472,6 +469,27 @@ class RealWorldEnv(gym.Env):
             chunk_rewards.append(step_reward)
             raw_chunk_terminations.append(terminations)
             raw_chunk_truncations.append(truncations)
+
+            if self.auto_reset and (terminations | truncations).any():
+                # One robot per worker: complete the chunk shape without another device step.
+                terminal_obs = extracted_obs
+                terminal_info = copy.deepcopy(infos)
+                remaining = chunk_size - i - 1
+                obs_list.extend(copy.deepcopy(extracted_obs) for _ in range(remaining))
+                infos_list.extend({} for _ in range(remaining))
+                for slots in (
+                    chunk_rewards,
+                    raw_chunk_terminations,
+                    raw_chunk_truncations,
+                    raw_chunk_intervene_actions,
+                    raw_chunk_intervene_flag,
+                    raw_chunk_rlt_switch_flags,
+                ):
+                    if slots:
+                        slots.extend(
+                            torch.zeros_like(slots[-1]) for _ in range(remaining)
+                        )
+                break
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(

@@ -271,7 +271,7 @@ Setup and Run
       Wait for the HG-DAgger ready message after each reset, then use these keys:
 
       * ``a`` starts a policy rollout. During a rollout, it discards the episode.
-      * ``Space`` transfers control to the leader. Press it again to return control to the policy.
+      * Press ``Space`` to take over with the leader. The system ignores further Space presses during alignment and the countdown. After the countdown, press ``Space`` again to return control to the policy.
       * ``c`` marks the episode successful and holds the follower's pose to end the episode safely. The archive ends at the last action before this safety hold.
 
       The environment checks for takeover before each action. With

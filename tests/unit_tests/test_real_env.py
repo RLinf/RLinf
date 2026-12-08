@@ -1946,9 +1946,13 @@ def test_realworld_chunk_retains_the_actual_terminal_step():
             torch.tensor([float(i == 1)]),
             torch.tensor([i == 1]),
             torch.tensor([False]),
-            {"pre_record": i > 1, "success": i == 1},
+            {
+                "success": i == 1,
+                "intervene_action": torch.tensor([[2.0]]),
+                "intervene_flag": torch.tensor([True]),
+            },
         )
-        for i in range(4)
+        for i in range(2)
     )
     env.step = lambda *args, **kwargs: next(results)
     env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
@@ -1956,6 +1960,9 @@ def test_realworld_chunk_retains_the_actual_terminal_step():
     assert bool(infos[-1]["final_info"]["success"])
     assert infos[-1]["final_observation"]["states"].item() == 1
     assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+    assert infos[-1]["final_info"]["intervene_flag"].tolist() == [
+        [True, True, False, False]
+    ]
     accumulator = LeRobotEpisodeAccumulator(
         num_envs=1, num_action_chunks=4, action_dim=1, only_success=True
     )
@@ -2295,6 +2302,126 @@ def test_so101_hg_dagger_handback_at_chunk_boundary(
     wrapper.on_action_chunk_begin()
     wrapper.step(np.array([4.0]))
     np.testing.assert_array_equal(inner.actions[-1], [4.0])
+
+
+def test_so101_hg_dagger_starts_only_after_physical_reset(manual_so101_hg_dagger):
+    wrapper, inner, _ = manual_so101_hg_dagger
+
+    def reset(**kwargs):
+        wrapper.listener.batches.append(["a"])
+        return {}, {}
+
+    inner.reset = reset
+    wrapper.reset()
+    *_, info = wrapper.step(np.array([3.0]))
+    assert info["keyboard_event"] is None
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    wrapper.listener.batches = [["a"]]
+    *_, info = wrapper.step(np.array([3.0]))
+    assert info["keyboard_event"] == "start"
+
+
+def test_so101_hg_dagger_two_presses_cancel_before_handover(manual_so101_hg_dagger):
+    wrapper, inner, leader = manual_so101_hg_dagger
+    wrapper.DEBOUNCE_S = 0.2
+    wrapper.drain()
+    wrapper.listener.batches = [["Key.space", "Key.space"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([99.0]))
+    assert leader.mode == "manual"
+    np.testing.assert_array_equal(inner.actions[-1], [7.0])
+
+
+@pytest.fixture
+def policy_so101_hg_dagger(manual_so101_hg_dagger):
+    wrapper, inner, leader = manual_so101_hg_dagger
+    wrapper.listener.batches = [["Key.space"]]
+    assert not wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    assert leader.mode == "policy"
+    return wrapper, inner, leader
+
+
+def test_so101_hg_dagger_cancels_takeover_after_inference_was_skipped(
+    policy_so101_hg_dagger,
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    wrapper.listener.batches = [["Key.space"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.listener.batches = [["Key.space"]]
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([99.0]))
+    assert leader.mode == "policy"
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    assert not wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([3.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [3.0])
+
+
+@pytest.mark.parametrize("key", ["a", "c", None])
+def test_so101_hg_dagger_discards_only_space_pressed_during_alignment(
+    policy_so101_hg_dagger,
+    key,
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    wrapper.ABORT_LOCKOUT_S = 0
+    pressed = ["Key.space"] if key is None else ["Key.space", key]
+    if key is not None:
+        leader.release_for_manual = lambda ctx: pytest.fail(
+            "released after terminal key"
+        )
+    leader.align_to_follower = lambda context: wrapper.listener.batches.append(pressed)
+    wrapper.listener.batches = [["Key.space"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    _, _, done, _, info = wrapper.step(np.array([99.0]))
+    if key is None:
+        assert not done and leader.mode == "manual"
+        np.testing.assert_array_equal(inner.actions[-1], [7.0])
+    else:
+        assert done and leader.mode == "policy"
+        assert info["keyboard_event"] == {"a": "abort", "c": "end_success"}[key]
+        np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+
+
+@pytest.mark.parametrize("key", ["a", "c"])
+def test_so101_hg_dagger_terminal_key_preempts_physical_alignment(
+    policy_so101_hg_dagger,
+    key,
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    wrapper.ABORT_LOCKOUT_S = 0
+    leader.align_to_follower = lambda ctx: pytest.fail("aligned after terminal key")
+    wrapper.listener.batches = [["Key.space", key]]
+    wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    _, _, done, _, info = wrapper.step(np.array([99.0]))
+    assert done and leader.mode == "policy"
+    assert info["keyboard_event"] == {"a": "abort", "c": "end_success"}[key]
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+
+
+def test_so101_hg_dagger_abort_lockout_allows_takeover(
+    policy_so101_hg_dagger, monkeypatch
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    now = time.monotonic() + 1
+    wrapper.ABORT_LOCKOUT_S = 10
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def align(context):
+        nonlocal now
+        now += wrapper.ABORT_LOCKOUT_S + 1
+
+    leader.align_to_follower = align
+    wrapper.listener.batches = [["Key.space", "a"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    _, _, done, _, _ = wrapper.step(np.array([99.0]))
+    assert not done and leader.mode == "manual"
+    np.testing.assert_array_equal(inner.actions[-1], [7.0])
 
 
 def test_so101_hg_dagger_success_hold_is_not_labeled_as_intervention(

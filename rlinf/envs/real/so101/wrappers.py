@@ -180,25 +180,24 @@ class SO101StartEndWrapper(KeyboardStartEndWrapper):
         except AttributeError:
             return action
 
+    def _abort_allowed(self) -> bool:
+        return time.monotonic() - self._recording_since >= self.ABORT_LOCKOUT_S
+
     def step(
         self, action: ActType
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
         """Handle SO-101 handover before the wrapped environment steps."""
         pressed = list(self.presses())
         started = "a" in pressed and not self._recording
-        aborted = "a" in pressed and self._recording
+        aborted = "a" in pressed and self._recording and self._abort_allowed()
         if started:
             self.before_recording_start()
             self._recording = True
             self._recording_since = time.monotonic()
         elif aborted:
-            now = time.monotonic()
-            if now - self._recording_since < self.ABORT_LOCKOUT_S:
-                aborted = False
-            else:
-                self.before_recording_abort()
-                self._recording = False
-                self._recording_since = -math.inf
+            self.before_recording_abort()
+            self._recording = False
+            self._recording_since = -math.inf
 
         # Abort wins when both keys arrive in one poll; never save an episode
         # after the operator explicitly discarded it.
@@ -321,6 +320,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
     ) -> tuple[Any, dict[str, Any]]:
         """Show the operator controls after the robot reset is complete."""
         result = super().reset(seed=seed, options=options)
+        self.drain()
         self.log(
             "HG-DAgger ready: reset is complete. Press 'a' to start the policy "
             "rollout; press Space to take over; press 'c' to save or 'a' to abort."
@@ -348,14 +348,19 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         pending, self._deferred_keys = self._deferred_keys, []
         yield from pending
 
-    def _poll_control_keys(self) -> None:
-        """Queue Space handovers and preserve episode keys read at chunk end."""
-        for key in super().presses():
+    def _poll_control_keys(self, *, accept_space: bool = True) -> None:
+        """Preserve episode keys and toggle once per Space key-down event."""
+        for key in self.listener.pop_pressed_keys():
             if key == "Key.space":
-                if self._recording:
-                    self._pending_space = True
-            else:
+                if self._recording and accept_space:
+                    self._pending_space = not self._pending_space
+            elif self._accept_press(key):
+                if key == "a" and self._recording and not self._abort_allowed():
+                    continue
                 self._deferred_keys.append(key)
+
+    def _terminal_key_pending(self) -> bool:
+        return "c" in self._deferred_keys or "a" in self._deferred_keys
 
     def smooth_intervention_active(self) -> bool:
         """Decide whether the next chunk can use supplied actions."""
@@ -365,11 +370,13 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         )
         return self._next_chunk_skips_inference
 
-    def _apply_pending_space(self, *, hold_on_handback: bool) -> None:
+    def _apply_pending_space(self) -> None:
         """Apply a queued handover before the next action."""
         if not self._pending_space or not self._recording:
             return
         self._pending_space = False
+        if self._terminal_key_pending():
+            return
         context = self._teleop_context()
         if self._control_mode == "policy":
             align = self._teleop_attr("align_to_follower")
@@ -378,6 +385,10 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
                 raise RuntimeError("SO-101 leader cannot perform manual handover")
             align(context)
             self._countdown_before_manual()
+            self._poll_control_keys(accept_space=False)
+            if self._terminal_key_pending():
+                self._hold_action_chunk = True
+                return
             release(context)
             self._set_control_mode("manual")
             self._hold_action_chunk = False
@@ -388,7 +399,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
             raise RuntimeError("SO-101 leader cannot hold during policy handover")
         hold(context)
         self._set_control_mode("policy")
-        self._hold_action_chunk = hold_on_handback
+        self._hold_action_chunk = True
 
     def _step_with_hold(
         self, action: ActType, *, hold: bool
@@ -396,7 +407,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         """Report handback holds as executed actions until the next policy chunk."""
         if hold:
             return super()._step_with_hold(action, hold=True)
-        self._apply_pending_space(hold_on_handback=True)
+        self._apply_pending_space()
         if not self._hold_action_chunk:
             return self.env.step(action)
 
@@ -416,9 +427,11 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
         if callable(on_begin):
             on_begin()
 
-        self._hold_action_chunk = False
-        # A handback arriving after inference was skipped has no fresh policy actions.
-        self._apply_pending_space(hold_on_handback=self._next_chunk_skips_inference)
+        self._apply_pending_space()
+        # A cancelled takeover or late handback may leave the policy without a fresh chunk.
+        self._hold_action_chunk = (
+            self._next_chunk_skips_inference and self._control_mode == "policy"
+        )
         self._next_chunk_skips_inference = False
 
     def step(
