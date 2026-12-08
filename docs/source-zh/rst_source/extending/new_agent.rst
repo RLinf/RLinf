@@ -312,7 +312,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 图像输入（可选）
 ~~~~~~~~~~~~~~~~
 
-多轮视觉 Agent RL 中，如果 SGLang rollout 和 :doc:`Megatron-Bridge <mbridge>` 训练的图像预处理不一致，像素或图像占位 token 就会出现偏差，导致训练不稳定。``MultiAgentLoopWorker`` 会提前展开图像占位 token，与 SGLang 共用同一套 CPU 图像预处理逻辑，并缓存每张图像的预处理结果。这样既能让 rollout 与训练输入保持一致，又避免后续轮次重复编码历史图像（目前仅支持 Qwen3.5 的 SGLang rollout 与 Megatron-Bridge 后端，不支持 FSDP 和 Session Server）。
+多轮视觉 Agent RL 中，如果 SGLang rollout 和 :doc:`Megatron-Bridge <mbridge>` 训练的图像预处理不一致，像素或图像占位 token 就会出现偏差。``MultiAgentLoopWorker`` 会提前展开图像占位 token，与 SGLang 共用同一套 CPU 图像预处理逻辑，并缓存每张图像的预处理结果。这样既能让 rollout 与训练输入保持一致，又避免后续轮次重复编码历史图像（仅支持 Qwen3.5 的 SGLang rollout 与 Megatron-Bridge 后端，不支持 FSDP 和 Session Server）。
 
 .. dropdown:: 在 MultiAgentLoopWorker 中开启多模态对齐
 
@@ -364,10 +364,10 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
       Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这几个 token，并在 ``sampling_params["logit_bias"]`` 中屏蔽它们，防止模型自行生成。
 
-   正式训练前，可针对本地 Qwen3.5 权重目录（例如 ``./Qwen3.5-4B``）运行 rollout 与训练对齐检查，并通过 ``CUDA_VISIBLE_DEVICES`` 选择模式：
+   正式训练前，可针对本地 Qwen3.5 checkpoint 目录（例如 ``./Qwen3.5-4B``）运行 rollout 与训练对齐检查，并设置 ``CUDA_VISIBLE_DEVICES`` 选择检查模式：
 
-   - **2 张 GPU**\ （``CUDA_VISIBLE_DEVICES=0,1``）：运行 SGLang rollout 检查及 Megatron-Bridge Actor/Critic 更新，成功时输出 Actor/Critic 更新结果并退出 ``0``。
-   - **1 张 GPU**\ （``CUDA_VISIBLE_DEVICES=0``）：仅运行 SGLang rollout 检查，打印跳过 Actor/Critic 更新的提示并退出 ``0``。
+   - **2 张 GPU**\ （``CUDA_VISIBLE_DEVICES=0,1``）：运行 SGLang rollout 检查与 Megatron-Bridge Actor/Critic 更新，打印 Actor/Critic 更新摘要并返回退出码 ``0``。
+   - **1 张 GPU**\ （``CUDA_VISIBLE_DEVICES=0``）：仅运行 SGLang rollout 检查，打印跳过 Actor/Critic 更新的提示并返回退出码 ``0``。
 
    .. code-block:: bash
 

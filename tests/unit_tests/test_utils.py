@@ -4433,12 +4433,159 @@ def test_materialize_multimodal_inputs_and_dense_token_inputs():
     with pytest.raises(ValueError, match="strictly inside sequence length"):
         build_mm_token_type_ids(4, [[0, 2]])
 
+    # Non-aligned collation preserves video-only and mixed image/video keys.
+    vid = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    vid_grid = torch.tensor([[2, 2, 2]])
+    ts = torch.tensor([1.0])
+    vid_only = materialize_multimodal_inputs(
+        [None, {"pixel_values_videos": vid, "video_grid_thw": vid_grid}],
+        "cpu",
+        aligned_mode=False,
+    )
+    assert set(vid_only) == {"pixel_values_videos", "video_grid_thw"}
+    assert torch.equal(vid_only["pixel_values_videos"], vid)
+    assert torch.equal(vid_only["video_grid_thw"], vid_grid)
 
-def test_validate_multimodal_learner_cfg(tmp_path):
+    mixed = materialize_multimodal_inputs(
+        [
+            {"pixel_values": img_a, "image_grid_thw": grid},
+            {
+                "pixel_values": img_b,
+                "image_grid_thw": grid,
+                "pixel_values_videos": vid,
+                "video_grid_thw": vid_grid,
+                "second_per_grid_ts": ts,
+            },
+        ],
+        "cpu",
+        aligned_mode=False,
+    )
+    assert set(mixed) == {
+        "pixel_values",
+        "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
+        "second_per_grid_ts",
+    }
+    assert torch.equal(mixed["pixel_values"], torch.cat([img_a, img_b], dim=0))
+    assert torch.equal(mixed["pixel_values_videos"], vid)
+    assert torch.equal(mixed["second_per_grid_ts"], ts)
+
+
+def test_process_single_image_cache_precision_and_cpu_device():
+    import io
+
+    from PIL import Image
+
+    from rlinf.utils.multimodal import process_single_image
+
+    class FakeImageProc:
+        patch_size, merge_size = 14, 2
+
+        def __init__(self, longest=100000):
+            self.size = {"shortest_edge": 56 * 56, "longest_edge": longest}
+            self.calls = []
+
+        def preprocess(self, images, **kwargs):
+            return self(images, **kwargs)
+
+        def __call__(self, images, **kwargs):
+            self.calls.append((images[0].size, kwargs))
+            return {
+                "pixel_values": (
+                    torch.arange(256, dtype=torch.float32) / 255.0
+                ).reshape(16, 16),
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+            }
+
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 100), "red").save(buf, format="PNG")
+    raw, ip, cache = buf.getvalue(), FakeImageProc(), {}
+
+    px1, grid1, ntok1 = process_single_image(
+        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=2
+    )
+    px2, _, _ = process_single_image(
+        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=2
+    )
+    assert px1.dtype == torch.float16 and px1 is px2 and len(ip.calls) == 1
+    assert ip.calls[0][1]["device"] == "cpu"
+    assert ip.calls[0][1]["size"] == {"shortest_edge": 56 * 56, "longest_edge": 100000}
+    assert ntok1 == 4 and grid1.tolist() == [[1, 4, 4]]
+
+
+def test_process_single_image_threadsafe_lru_eviction():
+    import hashlib
+    import io
+    from collections import OrderedDict
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image
+
+    from rlinf.utils.multimodal import process_single_image
+
+    class FakeImageProc:
+        patch_size, merge_size = 14, 2
+        size = {"shortest_edge": 56 * 56, "longest_edge": 100000}
+
+        def __call__(self, images, **kwargs):
+            return {
+                "pixel_values": torch.ones((4, 8), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            }
+
+    def png_bytes(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    img_a = png_bytes((10, 0, 0))
+    img_b = png_bytes((0, 20, 0))
+    img_c = png_bytes((0, 0, 30))
+    ip = FakeImageProc()
+    for cache_cls in (OrderedDict, dict):
+        cache = cache_cls()
+        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
+        process_single_image(img_b, ip, cache=cache, cache_max_items=2)
+        # Touching A refreshes its recency so inserting C must evict B, not A.
+        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
+        process_single_image(img_c, ip, cache=cache, cache_max_items=2)
+        keys_hex = [k[0] for k in cache]
+        assert hashlib.sha256(img_a).hexdigest() in keys_hex
+        assert hashlib.sha256(img_b).hexdigest() not in keys_hex
+        assert hashlib.sha256(img_c).hexdigest() in keys_hex
+
+    # Multi-threaded stress test: 16 threads contending on eviction must never raise.
+    pool_imgs = [
+        png_bytes((i * 11 % 255, i * 23 % 255, i * 37 % 255)) for i in range(24)
+    ]
+    shared_cache: OrderedDict = OrderedDict()
+
+    def _hammer(tid: int) -> None:
+        for step in range(64):
+            raw = pool_imgs[(tid * 7 + step) % len(pool_imgs)]
+            px, grid, ntok = process_single_image(
+                raw, ip, dtype=torch.bfloat16, cache=shared_cache, cache_max_items=8
+            )
+            assert (
+                px.dtype == torch.bfloat16
+                and ntok == 1
+                and grid.tolist() == [[1, 2, 2]]
+            )
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for fut in [pool.submit(_hammer, tid) for tid in range(16)]:
+            fut.result()
+    assert len(shared_cache) <= 8
+
+
+def test_validate_multimodal_learner_cfg(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
+    from rlinf import config as config_mod
     from rlinf.config import (
         rollout_aligns_multimodal_inputs,
+        validate_cfg,
         validate_multimodal_learner_cfg,
         validate_multimodal_model_arch,
         validate_reasoning_eval_cfg,
@@ -4580,6 +4727,33 @@ def test_validate_multimodal_learner_cfg(tmp_path):
     OmegaConf.update(bad_eval_cfg, "rollout.model.model_type", None)
     with pytest.raises(ValueError, match="only supports architectures"):
         validate_reasoning_eval_cfg(bad_eval_cfg)
+
+    # task_type="reasoning" with only_eval=True and FSDP actor must still check arch.
+    monkeypatch.setattr(config_mod, "Cluster", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(config_mod, "load_user_extension_module", lambda: None)
+    fsdp_eval_cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 1, "component_placement": {"rollout": "0"}},
+            "runner": {
+                "task_type": "reasoning",
+                "only_eval": True,
+                "seq_length": 512,
+                "logger": {"log_path": str(tmp_path), "experiment_name": "exp"},
+            },
+            "data": {"max_prompt_length": 256},
+            "algorithm": {"recompute_logprobs": False},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "actor": {"training_backend": "fsdp"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "return_logprobs": False,
+                "model": {"model_type": None, "model_path": str(bad_dir)},
+                "sglang": {"align_multimodal_inputs": True},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="only supports architectures"):
+        validate_cfg(fsdp_eval_cfg)
 
     rollout_cfg = OmegaConf.create(
         {

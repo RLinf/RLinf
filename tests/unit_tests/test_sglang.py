@@ -33,6 +33,7 @@ def test_multimodal_processor_env_and_lazy_import(monkeypatch):
     from rlinf.hybrid_engines.sglang.multimodal import (
         EXTERNAL_MM_PROCESSOR_PACKAGE,
         ensure_multimodal_processor_env,
+        validate_multimodal_processor_env,
         validate_multimodal_sglang_version,
     )
 
@@ -50,7 +51,11 @@ def test_multimodal_processor_env_and_lazy_import(monkeypatch):
     monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
     for ver in ("0.5.12.post1", "0.5.22"):
         validate_multimodal_sglang_version(ver)
+        validate_multimodal_processor_env(ver)
     assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in os.environ
+    monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "")
+    validate_multimodal_processor_env("0.5.12.post1")
+    assert os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == ""
     with pytest.raises(ValueError, match="0.5.12.post1"):
         validate_multimodal_sglang_version("0.5.4")
 
@@ -63,6 +68,8 @@ def test_multimodal_processor_env_and_lazy_import(monkeypatch):
     with pytest.raises(ValueError, match="0.5.12.post1"):
         ensure_multimodal_processor_env("0.5.4")
     monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "other.external.pkg")
+    with pytest.raises(ValueError, match="SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"):
+        validate_multimodal_processor_env("0.5.12.post1")
     with pytest.raises(ValueError, match="SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"):
         ensure_multimodal_processor_env("0.5.12.post1")
 
@@ -168,6 +175,15 @@ def test_multimodal_server_backend_and_worker_env(monkeypatch):
     _make_worker("server")._build_server_args()
     assert "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE" not in os.environ
 
+    monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "")
+    _make_worker("server")._build_server_args()
+    assert os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] == ""
+
+    monkeypatch.setenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", "other.external.pkg")
+    with pytest.raises(ValueError, match="SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"):
+        _make_worker("server")._build_server_args()
+
+    monkeypatch.delenv("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", raising=False)
     _make_worker("engine")._build_server_args()
     assert (
         os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"]
@@ -290,46 +306,6 @@ def qwen_image_processor(tmp_path, monkeypatch):
     finally:
         processor.io_executor.shutdown()
         processor.cpu_executor.shutdown()
-
-
-def test_process_single_image_cache_precision_and_cpu_device():
-    from PIL import Image
-
-    from rlinf.utils.multimodal import process_single_image
-
-    class FakeImageProc:
-        patch_size, merge_size = 14, 2
-
-        def __init__(self, longest=100000):
-            self.size = {"shortest_edge": 56 * 56, "longest_edge": longest}
-            self.calls = []
-
-        def preprocess(self, images, **kwargs):
-            return self(images, **kwargs)
-
-        def __call__(self, images, **kwargs):
-            self.calls.append((images[0].size, kwargs))
-            return {
-                "pixel_values": (
-                    torch.arange(256, dtype=torch.float32) / 255.0
-                ).reshape(16, 16),
-                "image_grid_thw": torch.tensor([[1, 4, 4]]),
-            }
-
-    buf = io.BytesIO()
-    Image.new("RGB", (200, 100), "red").save(buf, format="PNG")
-    raw, ip, cache = buf.getvalue(), FakeImageProc(), {}
-
-    px1, grid1, ntok1 = process_single_image(
-        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=2
-    )
-    px2, _, _ = process_single_image(
-        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=2
-    )
-    assert px1.dtype == torch.float16 and px1 is px2 and len(ip.calls) == 1
-    assert ip.calls[0][1]["device"] == "cpu"
-    assert ip.calls[0][1]["size"] == {"shortest_edge": 56 * 56, "longest_edge": 100000}
-    assert ntok1 == 4 and grid1.tolist() == [[1, 4, 4]]
 
 
 def test_aligned_qwen_processor_parity_and_span_isolation(
@@ -619,70 +595,6 @@ def test_sglang_worker_generate_and_send_multimodal():
         assert calls[-1][0] == [b"raw"]
 
     asyncio.run(scenario())
-
-
-def test_process_single_image_threadsafe_lru_eviction():
-    import hashlib
-    from collections import OrderedDict
-    from concurrent.futures import ThreadPoolExecutor
-
-    from PIL import Image
-
-    from rlinf.utils.multimodal import process_single_image
-
-    class FakeImageProc:
-        patch_size, merge_size = 14, 2
-        size = {"shortest_edge": 56 * 56, "longest_edge": 100000}
-
-        def __call__(self, images, **kwargs):
-            return {
-                "pixel_values": torch.ones((4, 8), dtype=torch.float32),
-                "image_grid_thw": torch.tensor([[1, 2, 2]]),
-            }
-
-    def png_bytes(color):
-        buf = io.BytesIO()
-        Image.new("RGB", (64, 64), color).save(buf, format="PNG")
-        return buf.getvalue()
-
-    img_a = png_bytes((10, 0, 0))
-    img_b = png_bytes((0, 20, 0))
-    img_c = png_bytes((0, 0, 30))
-    ip = FakeImageProc()
-    for cache_cls in (OrderedDict, dict):
-        cache = cache_cls()
-        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
-        process_single_image(img_b, ip, cache=cache, cache_max_items=2)
-        # Touching A refreshes its recency so inserting C must evict B, not A.
-        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
-        process_single_image(img_c, ip, cache=cache, cache_max_items=2)
-        keys_hex = [k[0] for k in cache]
-        assert hashlib.sha256(img_a).hexdigest() in keys_hex
-        assert hashlib.sha256(img_b).hexdigest() not in keys_hex
-        assert hashlib.sha256(img_c).hexdigest() in keys_hex
-
-    # Multi-threaded stress test: 16 threads contending on eviction must never raise.
-    pool_imgs = [
-        png_bytes((i * 11 % 255, i * 23 % 255, i * 37 % 255)) for i in range(24)
-    ]
-    shared_cache: OrderedDict = OrderedDict()
-
-    def _hammer(tid: int) -> None:
-        for step in range(64):
-            raw = pool_imgs[(tid * 7 + step) % len(pool_imgs)]
-            px, grid, ntok = process_single_image(
-                raw, ip, dtype=torch.bfloat16, cache=shared_cache, cache_max_items=8
-            )
-            assert (
-                px.dtype == torch.bfloat16
-                and ntok == 1
-                and grid.tolist() == [[1, 2, 2]]
-            )
-
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        for fut in [pool.submit(_hammer, tid) for tid in range(16)]:
-            fut.result()
-    assert len(shared_cache) <= 8
 
 
 def test_aligned_qwen_processor_per_image_lru_cache(qwen_image_processor, monkeypatch):

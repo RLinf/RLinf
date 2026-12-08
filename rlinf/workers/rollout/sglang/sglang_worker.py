@@ -255,11 +255,11 @@ class SGLangWorker(Worker):
         if align_multimodal_inputs_enabled(self._cfg_rollout.sglang):
             from rlinf.hybrid_engines.sglang.multimodal import (
                 ensure_multimodal_processor_env,
-                validate_multimodal_sglang_version,
+                validate_multimodal_processor_env,
             )
 
             if backend_type == "server":
-                validate_multimodal_sglang_version(sglang_version)
+                validate_multimodal_processor_env(sglang_version)
             else:
                 ensure_multimodal_processor_env(sglang_version)
 

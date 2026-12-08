@@ -36,7 +36,7 @@ def _validate_no_literal_visual_tokens(
         visual = visual | (input_ids == video_token_id)
     start = input_ids == model.vision_start_token_id
     actual_start = torch.zeros_like(start)
-    actual_start[..., :-1] = token_types[..., 1:] != 0
+    actual_start[..., :-1] = (token_types[..., :-1] == 0) & (token_types[..., 1:] != 0)
     stray = active & ((visual & (token_types == 0)) | (start & ~actual_start))
     if bool(stray.any().item()):
         raise ValueError(

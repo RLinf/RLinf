@@ -123,10 +123,11 @@ def _run_sglang_server(
     watchdog.start()
 
     # Environment overrides for this subprocess only; the spawning worker's
-    # own os.environ stays untouched (setdefault: an explicit export in the
-    # worker's env wins).
+    # own os.environ stays untouched (an explicit non-empty export in the
+    # worker's env wins, while empty-string placeholders are overwritten).
     for key, value in (extra_env or {}).items():
-        os.environ.setdefault(key, value)
+        if not os.environ.get(key):
+            os.environ[key] = value
 
     _ensure_no_proxy_for_localhost()
     os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")

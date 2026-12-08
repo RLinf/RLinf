@@ -3422,19 +3422,7 @@ def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:
         )
         _inherit_rollout_model_path(cfg.rollout, cfg.get("actor", None))
         if rollout_aligns_multimodal_inputs(cfg):
-            rollout_model_path = OmegaConf.select(cfg, "rollout.model.model_path")
-            if not rollout_model_path:
-                raise ValueError(
-                    "rollout.model.model_path must be specified when "
-                    "rollout.sglang.align_multimodal_inputs=True."
-                )
-            from transformers import AutoConfig
-
-            rollout_hf_config = AutoConfig.from_pretrained(
-                rollout_model_path, trust_remote_code=True
-            )
-            _resolve_megatron_model_type(cfg.rollout.model, rollout_hf_config)
-            validate_multimodal_model_arch(cfg, rollout_hf_config)
+            _validate_rollout_multimodal_hf_config(cfg)
         cfg.rollout = validate_rollout_cfg(cfg.rollout, cfg.algorithm)
     return cfg
 
@@ -3632,6 +3620,27 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
         get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
 
 
+def _validate_rollout_multimodal_hf_config(cfg: DictConfig) -> None:
+    """Resolve rollout model_type and verify architecture for aligned multimodal runs."""
+    rollout = cfg.get("rollout")
+    if rollout is not None:
+        _inherit_rollout_model_path(rollout, cfg.get("actor", None))
+    rollout_model_path = OmegaConf.select(cfg, "rollout.model.model_path")
+    if not rollout_model_path:
+        raise ValueError(
+            "rollout.model.model_path must be specified when "
+            "rollout.sglang.align_multimodal_inputs=True."
+        )
+    from transformers import AutoConfig
+
+    rollout_hf_config = AutoConfig.from_pretrained(
+        rollout_model_path, trust_remote_code=True
+    )
+    if OmegaConf.select(cfg, "rollout.model") is not None:
+        _resolve_megatron_model_type(cfg.rollout.model, rollout_hf_config)
+    validate_multimodal_model_arch(cfg, rollout_hf_config)
+
+
 def validate_multimodal_model_arch(cfg: DictConfig, actor_hf_config: object) -> None:
     """Verify aligned multimodal rollout only runs on supported Qwen-VL architectures."""
     if not rollout_aligns_multimodal_inputs(cfg):
@@ -3803,6 +3812,8 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             _resolve_megatron_model_type(cfg.rollout.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
         validate_multimodal_model_arch(cfg, actor_hf_config)
+    elif rollout_aligns_multimodal_inputs(cfg):
+        _validate_rollout_multimodal_hf_config(cfg)
 
     if cfg.runner.task_type == "embodied":
         cfg = validate_embodied_cfg(cfg)

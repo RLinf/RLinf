@@ -28,10 +28,10 @@ _DEFAULT_IMAGE_CACHE_MAX_ITEMS = 1024
 _IMAGE_CACHE_LOCK = threading.Lock()
 
 
-def qwen_image_processor_policy(
+def image_processor_pixel_policy(
     image_processor: Any,
 ) -> tuple[int, int, int]:
-    """Return ``(factor, min_pixels, max_pixels)`` for Qwen-VL image preprocessing."""
+    """Return ``(factor, min_pixels, max_pixels)`` for vision image preprocessing."""
     patch_size = int(getattr(image_processor, "patch_size", 14))
     merge_size = int(getattr(image_processor, "merge_size", 2))
     factor = patch_size * merge_size
@@ -48,7 +48,7 @@ def qwen_image_processor_policy(
     )
     if factor <= 0 or not 0 < min_pixels <= max_pixels:
         raise ValueError(
-            f"Invalid Qwen-VL image policy: factor={factor}, min={min_pixels}, max={max_pixels}."
+            f"Invalid image pixel policy: factor={factor}, min={min_pixels}, max={max_pixels}."
         )
     return factor, min_pixels, max_pixels
 
@@ -82,7 +82,7 @@ def process_single_image(
     from PIL import Image
 
     image_processor = getattr(processor, "image_processor", processor)
-    _factor, min_pixels, max_pixels = qwen_image_processor_policy(image_processor)
+    _factor, min_pixels, max_pixels = image_processor_pixel_policy(image_processor)
     with Image.open(io.BytesIO(image_bytes)) as opened:
         rgb = opened.convert("RGB")
     try:
@@ -154,6 +154,17 @@ def _normalize_tensor_list(
     return list(value)
 
 
+def _collate_multimodal_payloads(
+    non_empty: list[dict],
+    device: str | torch.device,
+) -> dict[str, torch.Tensor]:
+    grouped: dict[str, list[torch.Tensor]] = {}
+    for inputs in non_empty:
+        for key, value in inputs.items():
+            grouped.setdefault(key, []).extend(_normalize_tensor_list(value))
+    return {key: torch.cat(parts, dim=0).to(device) for key, parts in grouped.items()}
+
+
 def collate_fsdp_multimodal_inputs(
     payloads: list[dict | None],
     device: str | torch.device,
@@ -167,13 +178,7 @@ def collate_fsdp_multimodal_inputs(
             "Aligned multi-turn multimodal inputs with mm_token_type_ids require "
             "Megatron-Bridge, not FSDP."
         )
-    collated = {}
-    for key in non_empty[0]:
-        parts: list[torch.Tensor] = []
-        for inputs in non_empty:
-            parts.extend(_normalize_tensor_list(inputs[key]))
-        collated[key] = torch.cat(parts, dim=0).to(device)
-    return collated
+    return _collate_multimodal_payloads(non_empty, device)
 
 
 def materialize_multimodal_inputs(
@@ -184,62 +189,56 @@ def materialize_multimodal_inputs(
     attention_mask: torch.Tensor | None = None,
     aligned_mode: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Build one microbatch's pixels and optional ``mm_token_type_ids`` in row order."""
-    if aligned_mode and (input_ids is None or attention_mask is None):
+    """Build one microbatch's multimodal tensors and optional ``mm_token_type_ids``."""
+    if not aligned_mode:
+        non_empty = [entry for entry in payloads if entry]
+        if any("mm_token_type_ids" in entry for entry in non_empty):
+            raise ValueError(
+                "Aligned multimodal rows with mm_token_type_ids require "
+                "rollout.sglang.align_multimodal_inputs=True."
+            )
+        return _collate_multimodal_payloads(non_empty, device) if non_empty else {}
+    if input_ids is None or attention_mask is None:
         raise ValueError(
             "aligned_mode=True requires both input_ids and attention_mask."
         )
     pixels: list[torch.Tensor] = []
     grids: list[torch.Tensor] = []
-    token_types = (
-        torch.zeros(input_ids.shape, dtype=torch.uint8) if aligned_mode else None
-    )
-    if aligned_mode and not payloads:
+    token_types = torch.zeros(input_ids.shape, dtype=torch.uint8)
+    if not payloads:
         payloads = [None] * input_ids.shape[0]
-    if aligned_mode and len(payloads) != input_ids.shape[0]:
+    if len(payloads) != input_ids.shape[0]:
         raise ValueError(
             "Aligned multi_modal_inputs must align with the training batch: "
             f"expected {input_ids.shape[0]} rows, got {len(payloads)}."
         )
 
     for row, entry in enumerate(payloads):
-        if aligned_mode:
-            if not entry:
-                continue
-            if "mm_token_type_ids" not in entry:
-                raise ValueError(
-                    "Aligned multimodal training rows must include mm_token_type_ids."
-                )
-            row_mask = attention_mask[row].bool().cpu()
-            valid_len = int(row_mask.sum().item())
-            row_types = torch.as_tensor(
-                entry["mm_token_type_ids"], dtype=torch.uint8
-            ).cpu()
-            if row_types.ndim != 1:
-                raise ValueError(
-                    f"Row {row} mm_token_type_ids must be 1D, "
-                    f"got shape {tuple(row_types.shape)}."
-                )
-            if len(row_types) > valid_len:
-                raise ValueError(
-                    f"Row {row} mm_token_type_ids length ({len(row_types)}) exceeds "
-                    f"active sequence length ({valid_len})."
-                )
-            if len(row_types) < valid_len:
-                padded_types = torch.zeros(valid_len, dtype=torch.uint8)
-                padded_types[: len(row_types)] = row_types
-                row_types = padded_types
-            token_types[row, row_mask] = row_types
-        elif entry and "mm_token_type_ids" in entry:
-            raise ValueError(
-                "Aligned multimodal rows with mm_token_type_ids require "
-                "rollout.sglang.align_multimodal_inputs=True."
-            )
         if not entry:
             continue
-        if aligned_mode and (
-            "pixel_values" not in entry or "image_grid_thw" not in entry
-        ):
+        if "mm_token_type_ids" not in entry:
+            raise ValueError(
+                "Aligned multimodal training rows must include mm_token_type_ids."
+            )
+        row_mask = attention_mask[row].bool().cpu()
+        valid_len = int(row_mask.sum().item())
+        row_types = torch.as_tensor(entry["mm_token_type_ids"], dtype=torch.uint8).cpu()
+        if row_types.ndim != 1:
+            raise ValueError(
+                f"Row {row} mm_token_type_ids must be 1D, "
+                f"got shape {tuple(row_types.shape)}."
+            )
+        if len(row_types) > valid_len:
+            raise ValueError(
+                f"Row {row} mm_token_type_ids length ({len(row_types)}) exceeds "
+                f"active sequence length ({valid_len})."
+            )
+        if len(row_types) < valid_len:
+            padded_types = torch.zeros(valid_len, dtype=torch.uint8)
+            padded_types[: len(row_types)] = row_types
+            row_types = padded_types
+        token_types[row, row_mask] = row_types
+        if "pixel_values" not in entry or "image_grid_thw" not in entry:
             raise ValueError(
                 "Aligned multimodal training rows must include pixel_values "
                 "and image_grid_thw."
@@ -247,9 +246,7 @@ def materialize_multimodal_inputs(
         pixels.extend(_normalize_tensor_list(entry["pixel_values"]))
         grids.extend(_normalize_tensor_list(entry["image_grid_thw"]))
 
-    result: dict[str, torch.Tensor] = (
-        {"mm_token_type_ids": token_types.to(device)} if token_types is not None else {}
-    )
+    result: dict[str, torch.Tensor] = {"mm_token_type_ids": token_types.to(device)}
     if not pixels:
         return result
     return {

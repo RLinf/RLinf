@@ -173,8 +173,11 @@ jobs:
               - 'tests/unit_tests/test_ckpt_convertor.py'
               - 'tests/unit_tests/test_session_server.py'
               - 'tests/unit_tests/test_agentic_tokenizer.py'
+              - 'tests/unit_tests/test_agent_loop.py'
+              - 'tests/unit_tests/test_fsdp.py'
               - 'tests/unit_tests/test_sglang.py'
               - 'tests/unit_tests/mock_sglang_server.py'
+              - 'tests/parity_tests/qwen35_image_alignment/image_alignment.yaml'
               - '.github/workflows/agent-e2e-tests.yml'
             sft_filter: &sft
               - *shared
@@ -265,6 +268,8 @@ jobs:
               - 'rlinf/models/embodiment/openwam/**'
               - 'rlinf/workers/sft/**'
               - 'toolkits/openwam/**'
+              # test_utils.py composes this YAML to test Qwen3.5 config resolution.
+              - 'tests/parity_tests/qwen35_image_alignment/image_alignment.yaml'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

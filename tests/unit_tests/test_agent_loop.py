@@ -114,7 +114,7 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
             grid = torch.tensor([[1, 2, 4]] if width <= 16 else [[1, 4, 4]])
             patches = int(grid.prod().item())
             return {
-                "pixel_values": torch.full((patches, 3), float(width)),
+                "pixel_values": torch.full((patches, 512), float(width)),
                 "image_grid_thw": grid,
             }
 
@@ -171,7 +171,11 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
     row2_extra = state.record_turn({"output_ids": [22]})
     shared_px = row2.multi_modal_inputs["pixel_values"][0]
     assert row2_extra.multi_modal_inputs["pixel_values"][0] is shared_px
-    assert len(pickle.dumps([row1.multi_modal_inputs, row2.multi_modal_inputs])) < 4096
+    single_size = len(pickle.dumps([row2.multi_modal_inputs]))
+    pair_bytes = pickle.dumps([row2.multi_modal_inputs, row2_extra.multi_modal_inputs])
+    assert single_size >= 8192 and len(pair_bytes) < int(single_size * 1.5)
+    restored = pickle.loads(pair_bytes)
+    assert restored[0]["pixel_values"][0] is restored[1]["pixel_values"][0]
 
     # Reusing same image in a second trajectory hits cache with zero extra calls.
     state2 = MultiModalTurnState(

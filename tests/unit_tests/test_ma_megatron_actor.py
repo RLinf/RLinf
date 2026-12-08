@@ -54,8 +54,10 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
     from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 
     _parallel_groups(monkeypatch, 1, 1, 0)
+    monkeypatch.setattr(parallel_state, "get_data_parallel_group", lambda: None)
     monkeypatch.setattr(megatron_utils, "model_packs_inputs", lambda model: True)
     monkeypatch.setattr(mw_mod, "clear_memory", lambda: None)
+    monkeypatch.setattr(mw_mod, "pad_actor_batch_rows", lambda batch, *a, **kw: batch)
     monkeypatch.setattr(
         parallel_state, "get_virtual_pipeline_model_parallel_world_size", lambda: None
     )
@@ -64,6 +66,7 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
     actor.role, actor.enable_dynamic_batch_size = "actor", False
     actor.logprob_forward_micro_batch_size, actor.use_profiler = 2, False
     actor.torch_device_type, actor.return_loss, actor.trains_mtp = "cpu", False, False
+    actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
     actor.calculate_entropy, actor.calculate_entropy_loss = False, False
     actor.lm_head_chunk_size = None
     actor.transformer_config = SimpleNamespace(sequence_parallel=False)
@@ -107,7 +110,9 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
         forward_only=True,
     )
     assert "pixel_values" not in observed[0]
-    assert observed[0]["position_ids"] is not None
+    assert "mm_token_type_ids" not in observed[0]
+    assert observed[0]["position_ids"] is None
+    assert torch.equal(observed[0]["input_ids"], torch.tensor([[1, 2]]))
 
     pixels = torch.arange(8, dtype=torch.float32).reshape(4, 2)
     grid = torch.tensor([[1, 2, 2]])
@@ -3398,7 +3403,7 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
         {
             "rollout": {
                 "rollout_backend": "sglang",
-                "sglang": {"align_multimodal_inputs": False},
+                "sglang": {"align_multimodal_inputs": True},
             }
         }
     )
@@ -3422,8 +3427,6 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
         ],
     }
 
-    # Megatron training validates the incoming multimodal batch contract directly,
-    # independent of rollout.sglang.align_multimodal_inputs.
     actor_inputs = actor.ragged_model_inputs(dense, model, [torch.tensor([1, 2, 2, 3])])
     assert torch.equal(actor_inputs["input_ids"], torch.tensor([[1, 2, 2, 3]]))
     assert actor_inputs["mm_token_type_ids"].tolist() == [[0, 1, 1, 0]]
@@ -3449,6 +3452,11 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
                 [torch.tensor([1, 2, 2, 3])],
             )
 
+    # Disabling align_multimodal_inputs rejects mm_token_type_ids.
+    actor.cfg.rollout.sglang.align_multimodal_inputs = False
+    with pytest.raises(ValueError, match="align_multimodal_inputs=True"):
+        actor.ragged_model_inputs(dense, model, [torch.tensor([1, 2, 2, 3])])
+
     inputs = ragged_multimodal_inputs(
         dense, model, [torch.tensor([1, 2, 2, 3])], aligned_mode=True
     )
@@ -3456,7 +3464,11 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
     assert inputs["mm_token_type_ids"].tolist() == [[0, 1, 1, 0]]
     assert inputs["attention_mask"].tolist() == [[True, True, True, True]]
 
-    for stray_tokens in ([1, 2, 2, 3, 2, 9], [1, 2, 2, 3, 1, 9]):
+    for stray_tokens, stray_types in (
+        ([1, 2, 2, 3, 2, 9], [0, 1, 1, 0, 0, 0]),
+        ([1, 2, 2, 3, 1, 9], [0, 1, 1, 0, 0, 0]),
+        ([1, 2, 1, 2, 3, 9], [0, 1, 1, 1, 0, 0]),
+    ):
         stray_batch = {
             "input_ids": torch.tensor([stray_tokens]),
             "attention_mask": torch.ones((1, 6), dtype=torch.bool),
@@ -3464,9 +3476,7 @@ def test_ragged_multimodal_inputs_compacts_left_padded_token_types(monkeypatch):
                 {
                     "pixel_values": torch.ones(8, 4),
                     "image_grid_thw": torch.tensor([[1, 2, 4]]),
-                    "mm_token_type_ids": torch.tensor(
-                        [0, 1, 1, 0, 0, 0], dtype=torch.uint8
-                    ),
+                    "mm_token_type_ids": torch.tensor(stray_types, dtype=torch.uint8),
                 }
             ],
         }

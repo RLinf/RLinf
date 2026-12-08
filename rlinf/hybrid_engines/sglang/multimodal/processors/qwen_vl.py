@@ -102,7 +102,7 @@ def _prepare_cached_mm_item(raw_item):
     offsets = getattr(raw_item, "offsets", None)
     if (
         not isinstance(feat, torch.Tensor)
-        or feat.is_cuda
+        or feat.device.type != "cpu"
         or not offsets
         or len(offsets) != 1
     ):
@@ -163,9 +163,8 @@ def _build_template_output(native):
 try:
     from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 except ImportError:
-    _HAS_QWEN_VL_PROCESSOR = False
+    pass
 else:
-    _HAS_QWEN_VL_PROCESSOR = True
     _SUPPORTED_QWEN_MODEL_NAMES = SUPPORTED_ALIGNED_QWEN_ARCHITECTURES
     _QWEN_MODELS = [
         model
@@ -293,10 +292,6 @@ else:
                         seen_miss.add(key)
                         miss_keys.append(key)
                         miss_images.append(raw_im)
-                if template is None and not miss_keys:
-                    k0 = keys[0]
-                    miss_keys.append(k0)
-                    miss_images.append(image_data[0])
 
             miss_native = None
             if miss_images:

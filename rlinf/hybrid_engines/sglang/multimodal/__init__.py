@@ -25,6 +25,7 @@ from .qwen_vl import (
     SUPPORTED_ALIGNED_QWEN_ARCHITECTURES,
     ensure_multimodal_processor_env,
     validate_image_spans,
+    validate_multimodal_processor_env,
     validate_multimodal_sglang_version,
 )
 
@@ -35,5 +36,6 @@ __all__ = [
     "SUPPORTED_ALIGNED_QWEN_ARCHITECTURES",
     "ensure_multimodal_processor_env",
     "validate_image_spans",
+    "validate_multimodal_processor_env",
     "validate_multimodal_sglang_version",
 ]

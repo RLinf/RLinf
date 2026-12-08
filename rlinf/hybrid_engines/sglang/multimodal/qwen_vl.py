@@ -24,6 +24,7 @@ __all__ = [
     "SUPPORTED_ALIGNED_QWEN_ARCHITECTURES",
     "ensure_multimodal_processor_env",
     "validate_image_spans",
+    "validate_multimodal_processor_env",
     "validate_multimodal_sglang_version",
 ]
 
@@ -48,19 +49,21 @@ def validate_multimodal_sglang_version(sglang_version: object) -> None:
         )
 
 
-def ensure_multimodal_processor_env(sglang_version: object) -> None:
-    """Validate SGLang version and register the RLinf multimodal processor in-process."""
+def validate_multimodal_processor_env(sglang_version: object) -> None:
+    """Validate SGLang version and reject conflicting external MM processor env."""
     validate_multimodal_sglang_version(sglang_version)
     current = os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE")
-    if not current:
-        os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = (
-            EXTERNAL_MM_PROCESSOR_PACKAGE
-        )
-    elif current != EXTERNAL_MM_PROCESSOR_PACKAGE:
+    if current and current != EXTERNAL_MM_PROCESSOR_PACKAGE:
         raise ValueError(
             f"SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE is set to {current!r}, "
             f"but aligned multimodal rollouts require {EXTERNAL_MM_PROCESSOR_PACKAGE!r}."
         )
+
+
+def ensure_multimodal_processor_env(sglang_version: object) -> None:
+    """Validate SGLang version and register the RLinf multimodal processor in-process."""
+    validate_multimodal_processor_env(sglang_version)
+    os.environ["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = EXTERNAL_MM_PROCESSOR_PACKAGE
 
 
 def validate_image_spans(
