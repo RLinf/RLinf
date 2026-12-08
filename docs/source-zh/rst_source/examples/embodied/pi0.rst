@@ -453,14 +453,15 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
-   - **对齐 rollout 与 actor 的 FSDP 混合精度**：当 actor 以 FP32 主权重搭配 ``hybrid_engines/openpi_fsdp`` 训练 OpenPI 时，开启 ``rollout.match_actor_precision: true``。权重下发前，rollout 会按 actor 各 FSDP1 模块的参数、buffer 与输入精度配置未分片的 Hugging Face 模型。该模式要求关闭 AMP 与根模块输入输出类型转换、保持 rollout 与 actor 存储精度一致，并在使用 bucket 权重同步时将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``。
+   - **对齐 rollout 与 actor 的 FSDP 混合精度**：actor 以 FP32 主权重搭配 ``hybrid_engines/openpi_fsdp`` 训练 OpenPI 时，可开启 ``rollout.match_actor_precision: true``。权重同步前，rollout 会按 actor 各 FSDP1 模块的参数、buffer 与输入精度配置未分片的 Hugging Face 模型。
 
-     以下片段是 OpenPI RL 配置的局部覆盖示例。在 defaults 列表中，将 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 放在 ``base/embodied_rl`` 之后（或替换 ``hybrid_engines/fsdp@actor.fsdp_config``），并位于 ``_self_`` 之前：
+     需保持 ``actor.fsdp_config.amp_autocast.enabled``、``actor.fsdp_config.mixed_precision.cast_forward_inputs`` 和 ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` 为 ``false``\ （``hybrid_engines/openpi_fsdp`` 已默认关闭），保持 rollout 与 actor 的模型存储精度一致；使用 bucket 权重同步时，将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``。
+
+     以下片段是 OpenPI RL 配置的局部覆盖示例。在 ``defaults`` 列表中，将 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 放在 ``base/embodied_rl`` 之后（或替换 ``hybrid_engines/fsdp@actor.fsdp_config``），并位于 ``_self_`` 之前：
 
      .. code-block:: yaml
 
         defaults:
-          # 放在 base/embodied_rl 之后（或替换 hybrid_engines/fsdp@actor.fsdp_config），并位于 _self_ 之前
           - hybrid_engines/openpi_fsdp@actor.fsdp_config
           - _self_
 
@@ -480,14 +481,15 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
               param_dtype: bf16
               reduce_dtype: fp32
               buffer_dtype: fp32
+            # 若两项均移除（如 π₀.₅ GRPO），一并删去空的 wrappers 与 mixed_precision_rules 块
             wrappers:
               state_projection:        # 仅 π₀ 使用；π₀.₅ 需同时移除 wrappers 与 mixed_precision_rules 中的 state_projection
                 module_names: [state_proj]
               value_head:              # 仅 PPO 使用；add_value_head 为 false 时需同时移除 wrappers 与 mixed_precision_rules 中的 value_head
                 module_names: [value_head]
             mixed_precision_rules:
-              state_projection: fp32   # π₀.₅ 需同时移除 wrappers.state_projection 与此项
-              value_head: fp32         # add_value_head 为 false 时需同时移除 wrappers.value_head 与此项
+              state_projection: fp32   # π₀.₅ 需同时移除 wrappers.state_projection 与对应的规则项
+              value_head: fp32         # add_value_head 为 false 时需同时移除 wrappers.value_head 与对应的规则项
 
    **最小测试配置与 OOM 排查**
 

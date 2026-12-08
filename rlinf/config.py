@@ -38,9 +38,6 @@ from rlinf.utils.placement import (
     PlacementMode,
 )
 from rlinf.utils.precision import (
-    resolve_openpi_embed_dtype,
-)
-from rlinf.utils.precision import (
     torch_dtype_from_precision as torch_dtype_from_precision,
 )
 
@@ -1678,15 +1675,10 @@ def _validate_rollout_precision_cfg(
 
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
     strategy = str(fsdp_cfg.get("strategy", "fsdp")).lower()
-    if strategy not in ("fsdp", "fsdp2"):
+    if strategy != "fsdp":
         raise ValueError(
-            "rollout.match_actor_precision=True requires "
-            f"actor.fsdp_config.strategy in ('fsdp', 'fsdp2'), got {strategy!r}."
-        )
-    if model_type == SupportedModel.OPENPI and strategy == "fsdp2":
-        raise ValueError(
-            "rollout.match_actor_precision=True for model_type='openpi' requires "
-            "actor.fsdp_config.strategy='fsdp'; got 'fsdp2'."
+            "rollout.match_actor_precision=True currently only supports "
+            f"actor.fsdp_config.strategy='fsdp', got {strategy!r}."
         )
     if OmegaConf.select(cfg, "actor.fsdp_config.amp_autocast.enabled", default=False):
         raise ValueError(
@@ -1695,30 +1687,15 @@ def _validate_rollout_precision_cfg(
         )
     mp_cfg = fsdp_cfg.get("mixed_precision") or {}
     root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
-    if strategy == "fsdp":
-        if root_param_dtype is not None and (
-            mp_cfg.get("cast_root_forward_inputs", True) is not False
-            or mp_cfg.get("cast_forward_inputs", True) is not False
-        ):
-            raise ValueError(
-                "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
-                "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
-                "and cast_forward_inputs=False."
-            )
-    else:
-        if (
-            root_param_dtype is not None
-            and mp_cfg.get("cast_forward_inputs", True) is not False
-        ):
-            raise ValueError(
-                "rollout.match_actor_precision=True with FSDP2 mixed_precision.param_dtype "
-                "requires actor.fsdp_config.mixed_precision.cast_forward_inputs=False."
-            )
-        if torch_dtype_from_precision(mp_cfg.get("output_dtype", None)) is not None:
-            raise ValueError(
-                "rollout.match_actor_precision=True with FSDP2 requires "
-                "actor.fsdp_config.mixed_precision.output_dtype=null."
-            )
+    if root_param_dtype is not None and (
+        mp_cfg.get("cast_root_forward_inputs", True) is not False
+        or mp_cfg.get("cast_forward_inputs", True) is not False
+    ):
+        raise ValueError(
+            "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
+            "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
+            "and cast_forward_inputs=False."
+        )
 
     weight_syncer_cfg = cfg.get("weight_syncer") or {}
     if weight_syncer_cfg.get("type", "bucket") == "bucket":
@@ -1758,6 +1735,8 @@ def _validate_rollout_precision_cfg(
     if model_type == SupportedModel.OPENPI:
         rollout_openpi_cfg = rollout_model_cfg.get("openpi") or {}
         if "embed_dtype" in rollout_openpi_cfg:
+            from rlinf.models.embodiment.openpi import resolve_openpi_embed_dtype
+
             rollout_embed = rollout_openpi_cfg.get("embed_dtype")
             actor_embed = OmegaConf.select(
                 cfg, "actor.model.openpi.embed_dtype", default=None
@@ -2694,17 +2673,22 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     with open_dict(cfg):
         cfg.runner.only_eval = bool(runner_only_eval)
     _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
-    raw_model_type = OmegaConf.select(
-        cfg,
-        "rollout.model.model_type"
-        if cfg.runner.only_eval
-        else "actor.model.model_type",
-        default=None,
-    )
-    if raw_model_type is None:
-        raw_model_type = OmegaConf.select(cfg, "actor.model.model_type", default=None)
-    model_type = SupportedModel(raw_model_type) if raw_model_type is not None else None
-    _validate_rollout_precision_cfg(cfg, model_type, cfg.runner.only_eval)
+    if _parse_rollout_match_actor_precision(cfg):
+        raw_model_type = OmegaConf.select(
+            cfg,
+            "rollout.model.model_type"
+            if cfg.runner.only_eval
+            else "actor.model.model_type",
+            default=None,
+        )
+        if raw_model_type is None:
+            raw_model_type = OmegaConf.select(
+                cfg, "actor.model.model_type", default=None
+            )
+        model_type = (
+            SupportedModel(raw_model_type) if raw_model_type is not None else None
+        )
+        _validate_rollout_precision_cfg(cfg, model_type, cfg.runner.only_eval)
 
     if cfg.runner.val_check_interval > 0 or cfg.runner.only_eval:
         component_placement = HybridComponentPlacement(cfg, Cluster())

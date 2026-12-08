@@ -479,7 +479,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
 
 @dataclasses.dataclass(frozen=True)
 class FSDP2Plan:
-    """Resolved FSDP2 sharding plan shared by actor wrapping and rollout mirroring."""
+    """Resolved FSDP2 sharding plan."""
 
     submodules: tuple[torch.nn.Module, ...]
     mp_policy: MixedPrecisionPolicy

@@ -32,23 +32,3 @@ def torch_dtype_from_precision(
         raise ValueError(
             f"Could not parse the precision of `{precision}` to a valid torch.dtype"
         )
-
-
-def resolve_openpi_embed_dtype(
-    embed_dtype: Union[torch.dtype, int, str, None],
-    model_precision: Union[torch.dtype, int, str, None],
-) -> torch.dtype:
-    """Resolve OpenPI's effective backbone embed dtype.
-
-    Defaults to ``model_precision`` when ``embed_dtype`` is unset, and falls
-    back to ``torch.bfloat16`` when both resolve to ``None``.
-    """
-    if isinstance(embed_dtype, torch.dtype):
-        resolved: Optional[torch.dtype] = embed_dtype
-    elif embed_dtype is not None:
-        resolved = torch_dtype_from_precision(embed_dtype)
-    elif isinstance(model_precision, torch.dtype):
-        resolved = model_precision
-    else:
-        resolved = torch_dtype_from_precision(model_precision)
-    return torch.bfloat16 if resolved is None else resolved

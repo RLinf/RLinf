@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rlinf.models.embodiment.openpi.checkpoint import (
     FULL_WEIGHTS_CANDIDATES,
@@ -29,12 +29,36 @@ from rlinf.models.embodiment.openpi.modules.utils import (
 )
 from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
 from rlinf.utils.logging import get_logger
-from rlinf.utils.precision import (
-    resolve_openpi_embed_dtype,
-    torch_dtype_from_precision,
-)
+from rlinf.utils.precision import torch_dtype_from_precision
+
+if TYPE_CHECKING:
+    import torch
 
 logger = get_logger()
+
+
+def resolve_openpi_embed_dtype(
+    embed_dtype: torch.dtype | int | str | None,
+    model_precision: torch.dtype | int | str | None,
+) -> torch.dtype:
+    """Resolve OpenPI's effective backbone embed dtype.
+
+    Uses ``embed_dtype`` when explicitly set (falling back to
+    ``torch.bfloat16`` if it resolves to ``None``, e.g., ``"null"``).
+    Otherwise falls back to ``model_precision``, or ``torch.bfloat16`` if that
+    also resolves to ``None``.
+    """
+    import torch
+
+    if isinstance(embed_dtype, torch.dtype):
+        resolved: torch.dtype | None = embed_dtype
+    elif embed_dtype is not None:
+        resolved = torch_dtype_from_precision(embed_dtype)
+    elif isinstance(model_precision, torch.dtype):
+        resolved = model_precision
+    else:
+        resolved = torch_dtype_from_precision(model_precision)
+    return torch.bfloat16 if resolved is None else resolved
 
 
 def get_model(cfg: Any, torch_dtype: Any = None) -> Any:

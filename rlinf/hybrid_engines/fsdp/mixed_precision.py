@@ -25,12 +25,10 @@ from omegaconf import DictConfig
 from torch.distributed.fsdp import MixedPrecision
 from torch.distributed.fsdp.wrap import CustomPolicy
 from torch.distributed.utils import _cast_forward_inputs
-from torch.utils._pytree import tree_map
 
 from rlinf.hybrid_engines.fsdp.utils import (
     _resolve_module_classes_to_wrap,
     get_fsdp_wrap_policy,
-    plan_fsdp2,
 )
 from rlinf.utils.fsdp_config import _parse_wrapper_config, _WrapMode, _WrapperSpec
 from rlinf.utils.fsdp_config import build_mixed_precision as build_mixed_precision
@@ -429,23 +427,6 @@ def _collect_rollout_policies(
     return policies, ignored_modules
 
 
-def _cast_fp_tensor(dtype: torch.dtype, value):
-    if isinstance(value, torch.Tensor) and value.is_floating_point():
-        return value.to(dtype=dtype) if value.dtype != dtype else value
-    return value
-
-
-def _cast_fsdp2_inputs(
-    dtype: torch.dtype, _module: nn.Module, args: tuple, kwargs: dict
-) -> tuple[tuple, dict]:
-    cast_fn = partial(_cast_fp_tensor, dtype)
-    return tree_map(cast_fn, args), tree_map(cast_fn, kwargs)
-
-
-def _cast_fsdp2_outputs(dtype: torch.dtype, _module: nn.Module, _args: tuple, output):
-    return tree_map(partial(_cast_fp_tensor, dtype), output)
-
-
 def _apply_fsdp1_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> None:
     default_mp, auto_wrap = resolve_mixed_precision(model, actor_cfg)
     policies, ignored_modules = _collect_rollout_policies(model, default_mp, auto_wrap)
@@ -455,21 +436,27 @@ def _apply_fsdp1_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> Non
     seen_params: set[int] = set()
     seen_buffers: set[int] = set()
 
-    def collect_owned(module: nn.Module) -> None:
+    def collect_owned_params(module: nn.Module) -> None:
         for child in module.children():
-            collect_owned(child)
+            collect_owned_params(child)
         if module not in policies:
             return
         for param in module.parameters():
             if id(param) not in seen_params:
                 seen_params.add(id(param))
                 owned_params[module].append(param)
+
+    collect_owned_params(model)
+
+    # Match PyTorch FSDP1's reversed pre-order buffer collection so later
+    # wrappers claim shared buffers before earlier sibling wrappers.
+    for module in reversed(list(model.modules())):
+        if module not in policies:
+            continue
         for buf in module.buffers():
             if id(buf) not in seen_buffers:
                 seen_buffers.add(id(buf))
                 owned_buffers[module].append(buf)
-
-    collect_owned(model)
 
     for owner, policy in policies.items():
         if policy.param_dtype is not None:
@@ -497,66 +484,19 @@ def _apply_fsdp1_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> Non
             )
 
 
-def _apply_fsdp2_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> None:
-    plan = plan_fsdp2(model, actor_cfg.fsdp_config)
-    mp_policy = plan.mp_policy
-
-    seen_params: set[int] = set()
-    # Child fully_shard calls do not receive ignored_params; only root does.
-    for submodule in plan.submodules:
-        for param in submodule.parameters():
-            if id(param) in seen_params:
-                continue
-            seen_params.add(id(param))
-            if (
-                mp_policy.param_dtype is not None
-                and param.is_floating_point()
-                and param.dtype != mp_policy.param_dtype
-            ):
-                param.data = param.data.to(dtype=mp_policy.param_dtype)
-
-    for param in model.parameters():
-        if id(param) in seen_params:
-            continue
-        seen_params.add(id(param))
-        if param in plan.ignored_params:
-            continue
-        if (
-            mp_policy.param_dtype is not None
-            and param.is_floating_point()
-            and param.dtype != mp_policy.param_dtype
-        ):
-            param.data = param.data.to(dtype=mp_policy.param_dtype)
-
-    # PyTorch FSDP2 casts inputs/outputs unconditionally on every sharded module.
-    for submodule in plan.submodules:
-        if mp_policy.cast_forward_inputs and mp_policy.param_dtype is not None:
-            submodule.register_forward_pre_hook(
-                partial(_cast_fsdp2_inputs, mp_policy.param_dtype),
-                prepend=True,
-                with_kwargs=True,
-            )
-        if mp_policy.output_dtype is not None:
-            submodule.register_forward_hook(
-                partial(_cast_fsdp2_outputs, mp_policy.output_dtype),
-            )
-
-
 @torch.no_grad()
 def apply_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> None:
-    """Mirror an FSDP1 or FSDP2 actor's mixed-precision policies onto an unsharded model.
+    """Mirror an FSDP1 actor's mixed-precision policies onto an unsharded model.
 
     Build ``model`` with the actor's original parameter dtypes and call this
     before weight synchronization. Rollout policies invoke task methods rather
     than ``model.forward``, so callers requiring exact root parity should keep
-    root input/output casting disabled in ``actor_cfg.fsdp_config.mixed_precision``.
+    root input casting disabled in ``actor_cfg.fsdp_config.mixed_precision``.
     """
     strategy = str(actor_cfg.fsdp_config.get("strategy", "fsdp")).lower()
-    if strategy == "fsdp":
-        _apply_fsdp1_mixed_precision(model, actor_cfg)
-    elif strategy == "fsdp2":
-        _apply_fsdp2_mixed_precision(model, actor_cfg)
-    else:
+    if strategy != "fsdp":
         raise ValueError(
-            f"Unsupported FSDP strategy for apply_mixed_precision: {strategy!r}."
+            "apply_mixed_precision only supports actor.fsdp_config.strategy='fsdp', "
+            f"got {strategy!r}."
         )
+    _apply_fsdp1_mixed_precision(model, actor_cfg)

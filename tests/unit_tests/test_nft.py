@@ -398,7 +398,7 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
         def forward(self, *, forward_type, forward_inputs, nft_inputs, compute_values):
             x = nft_inputs["x_t"].to(self.backbone.weight.dtype)
             h = self.backbone(x)
-            return {"v_theta": self.head(h.to(self.head.weight.dtype))}
+            return {"v_theta": self.head(h)}
 
     monkeypatch.setattr(nft_worker_mod, "clear_memory", lambda sync=True: None)
     seen_requires_grad: list[list[bool]] = []
@@ -457,16 +457,25 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
     v_old = worker._recompute_v_old({}, xcur, t)
 
     assert v_old.shape == (2, 4)
-    assert worker._cached_ref_model is not None
+    assert v_old.dtype == torch.float32
+    cached_ref_model = worker._cached_ref_model
+    assert cached_ref_model is not None
     if match_actor_precision is True:
         assert len(seen_requires_grad) == 1
         assert all(seen_requires_grad[0])
     else:
         assert seen_requires_grad == []
-    assert all(not p.requires_grad for p in worker._cached_ref_model.parameters())
-    assert not worker._cached_ref_model.training
+    assert all(not p.requires_grad for p in cached_ref_model.parameters())
+    assert not cached_ref_model.training
     expected_backbone_dtype = (
         torch.bfloat16 if match_actor_precision is True else torch.float32
     )
-    assert worker._cached_ref_model.backbone.weight.dtype == expected_backbone_dtype
-    assert worker._cached_ref_model.head.weight.dtype == torch.float32
+    assert cached_ref_model.backbone.weight.dtype == expected_backbone_dtype
+    assert cached_ref_model.head.weight.dtype == torch.float32
+
+    # A second call must reuse _cached_ref_model without re-applying hooks.
+    v_old_second = worker._recompute_v_old({}, xcur, t)
+    assert v_old_second.shape == (2, 4)
+    assert v_old_second.dtype == torch.float32
+    assert worker._cached_ref_model is cached_ref_model
+    assert len(seen_requires_grad) == (1 if match_actor_precision is True else 0)
