@@ -366,9 +366,10 @@ actor
        when set, otherwise the official OpenPI ``TrainConfig.model.action_horizon``
        for ``openpi.config_name``. See :doc:`../examples/embodied/pi0`.
    * - ``actor.model.openpi.batch_invariant_ops``
-     - Use batch-invariant Triton kernels for OpenPI's SigLIP patch embedding
-       and selected action-expert projections to reduce log-prob differences
-       across batch sizes. See :doc:`../examples/embodied/pi0`.
+     - Use batch-invariant Triton kernels for OpenPI's SigLIP patch embedding,
+       action-expert projections, feed-forward layers, adaptive RMSNorm
+       modulation, action/state/time MLPs, and value head to reduce log-prob
+       differences across batch sizes. See :doc:`../examples/embodied/pi0`.
    * - ``actor.model.openpi.mha_fastpath``
      - Whether OpenPI's SigLIP ``nn.MultiheadAttention`` blocks may use
        PyTorch's inference-only fast path (default ``true``). Set to ``false``

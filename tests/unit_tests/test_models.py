@@ -1340,28 +1340,35 @@ def test_batch_invariant_linear(dtype, bias):
     pytest.importorskip("triton")
     from rlinf.models.ops.batch_invariant.linear import TritonLinear
 
-    linear = TritonLinear(67, 37, bias=bias, device="cuda", dtype=dtype)
-    if not bias:
-        assert linear.bias is None
-    reference = torch.nn.Linear(67, 37, bias=bias, device="cuda", dtype=dtype)
-    reference.load_state_dict(linear.state_dict())
-    samples = torch.randn(3, 5, 67, device="cuda", dtype=dtype, requires_grad=True)
-    # Take the same sample from a different tile and row offset in a larger batch.
-    neighbors = torch.randn(7, 5, 67, device="cuda", dtype=dtype)
-    larger = torch.cat((neighbors, samples.detach(), neighbors))
+    previous_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        linear = TritonLinear(67, 37, bias=bias, device="cuda", dtype=dtype)
+        if not bias:
+            assert linear.bias is None
+        reference = torch.nn.Linear(67, 37, bias=bias, device="cuda", dtype=dtype)
+        reference.load_state_dict(linear.state_dict())
+        samples = torch.randn(3, 5, 67, device="cuda", dtype=dtype, requires_grad=True)
+        # Take the same sample from a different tile and row offset in a larger batch.
+        neighbors = torch.randn(7, 5, 67, device="cuda", dtype=dtype)
+        larger = torch.cat((neighbors, samples.detach(), neighbors))
 
-    actual = linear(samples)
-    torch.testing.assert_close(actual.detach(), linear(larger)[7:10], rtol=0, atol=0)
-    ref_samples = samples.detach().clone().requires_grad_()
-    expected = reference(ref_samples)
-    torch.testing.assert_close(actual, expected)
-    grad = torch.randn_like(actual)
-    actual.backward(grad)
-    expected.backward(grad)
-    torch.testing.assert_close(samples.grad, ref_samples.grad)
-    torch.testing.assert_close(linear.weight.grad, reference.weight.grad)
-    if bias:
-        torch.testing.assert_close(linear.bias.grad, reference.bias.grad)
+        actual = linear(samples)
+        torch.testing.assert_close(
+            actual.detach(), linear(larger)[7:10], rtol=0, atol=0
+        )
+        ref_samples = samples.detach().clone().requires_grad_()
+        expected = reference(ref_samples)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(samples.grad, ref_samples.grad)
+        torch.testing.assert_close(linear.weight.grad, reference.weight.grad)
+        if bias:
+            torch.testing.assert_close(linear.bias.grad, reference.bias.grad)
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
 
 
 @pytest.mark.skipif(
@@ -1372,27 +1379,35 @@ def test_batch_invariant_patch_embedding():
     pytest.importorskip("triton")
     from rlinf.models.ops.batch_invariant.patch_embedding import triton_patch_embedding
 
-    image = torch.randn(2, 3, 14, 21, device="cuda", requires_grad=True)
-    weight = torch.randn(32, 3, 7, 7, device="cuda", requires_grad=True)
-    bias = torch.randn(32, device="cuda", requires_grad=True)
+    previous_precision = torch.get_float32_matmul_precision()
+    previous_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        image = torch.randn(2, 3, 14, 21, device="cuda", requires_grad=True)
+        weight = torch.randn(32, 3, 7, 7, device="cuda", requires_grad=True)
+        bias = torch.randn(32, device="cuda", requires_grad=True)
 
-    actual = triton_patch_embedding(image, weight, bias)
-    expected = torch.nn.functional.conv2d(image, weight, bias, stride=7)
-    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=5e-5)
-    larger = torch.cat((image.detach().repeat(3, 1, 1, 1), image))
-    torch.testing.assert_close(
-        actual.detach(),
-        triton_patch_embedding(larger, weight, bias)[-2:],
-        rtol=0,
-        atol=0,
-    )
-    grad = torch.randn_like(actual)
-    args = (image, weight, bias)
-    for actual_grad, expected_grad in zip(
-        torch.autograd.grad(actual, args, grad),
-        torch.autograd.grad(expected, args, grad),
-    ):
-        torch.testing.assert_close(actual_grad, expected_grad, atol=2e-5, rtol=5e-5)
+        actual = triton_patch_embedding(image, weight, bias)
+        expected = torch.nn.functional.conv2d(image, weight, bias, stride=7)
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=5e-5)
+        larger = torch.cat((image.detach().repeat(3, 1, 1, 1), image))
+        torch.testing.assert_close(
+            actual.detach(),
+            triton_patch_embedding(larger, weight, bias)[-2:],
+            rtol=0,
+            atol=0,
+        )
+        grad = torch.randn_like(actual)
+        args = (image, weight, bias)
+        for actual_grad, expected_grad in zip(
+            torch.autograd.grad(actual, args, grad),
+            torch.autograd.grad(expected, args, grad),
+        ):
+            torch.testing.assert_close(actual_grad, expected_grad, atol=2e-5, rtol=5e-5)
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+        torch.backends.cudnn.allow_tf32 = previous_cudnn_tf32
 
 
 @pytest.mark.parametrize("invalid_value", ["true", 1, None])
@@ -1514,9 +1529,16 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
     assert list(invariant.state_dict().keys()) == list(baseline.state_dict().keys())
     assert invariant.img.stem.patch_embedding is triton_patch_embedding
     assert baseline.img.stem.patch_embedding is None
+    assert type(invariant.action_in_proj) is TritonLinear
     assert type(invariant.action_out_proj) is TritonLinear
-    if not pi05:
+    if pi05:
+        assert type(invariant.time_mlp_in) is TritonLinear
+        assert type(invariant.time_mlp_out) is TritonLinear
+        assert type(invariant.llm.final_norms[1].ada_modulation) is TritonLinear
+    else:
+        assert type(invariant.state_proj) is TritonLinear
         assert type(invariant.action_time_mlp_in) is TritonLinear
+        assert type(invariant.action_time_mlp_out) is TritonLinear
     for layer in invariant.llm.layers:
         for proj in (
             layer.attn.q_proj,
@@ -1526,6 +1548,107 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
         ):
             assert type(proj[0]) is torch.nn.Linear
             assert type(proj[1]) is TritonLinear
+        assert layer.mlps[0].batch_invariant_ops is False
+        assert layer.mlps[1].batch_invariant_ops is True
+        if pi05:
+            assert type(layer.pre_attention_norms[1].ada_modulation) is TritonLinear
+            assert type(layer.pre_ffw_norms[1].ada_modulation) is TritonLinear
+
+    from rlinf.models.embodiment.modules.value_head import ValueHead
+
+    baseline_vh = ValueHead(
+        input_dim=32,
+        hidden_sizes=(16,),
+        output_dim=1,
+        activation="relu",
+        bias_last=True,
+    )
+    invariant_vh = ValueHead(
+        input_dim=32,
+        hidden_sizes=(16,),
+        output_dim=1,
+        activation="relu",
+        bias_last=True,
+        linear=TritonLinear,
+    )
+    assert list(invariant_vh.state_dict().keys()) == list(
+        baseline_vh.state_dict().keys()
+    )
+    assert all(
+        type(m) is TritonLinear
+        for m in invariant_vh.mlp
+        if isinstance(m, torch.nn.Linear)
+    )
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(),
+    reason="Requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize("pytorch_numerics", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_openpi_action_expert_batch_invariant_ffn_and_adarms(pytorch_numerics, dtype):
+    pytest.importorskip("triton")
+    from rlinf.models.embodiment.openpi.modules.gemma import FeedForward, RMSNorm
+    from rlinf.models.ops.batch_invariant.linear import TritonLinear
+
+    previous_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        torch.manual_seed(0)
+        ffn = FeedForward(
+            64, 128, pytorch_numerics=pytorch_numerics, batch_invariant_ops=True
+        ).to(device="cuda", dtype=dtype)
+        ref_ffn = FeedForward(
+            64, 128, pytorch_numerics=pytorch_numerics, batch_invariant_ops=False
+        ).to(device="cuda", dtype=dtype)
+        ref_ffn.load_state_dict(ffn.state_dict())
+
+        x = torch.randn(16, 10, 64, device="cuda", dtype=dtype)
+        with torch.no_grad():
+            full_out = ffn(x)
+            for micro in (2, 4, 8):
+                split_out = torch.cat([ffn(part) for part in x.split(micro)])
+                torch.testing.assert_close(split_out, full_out, rtol=0, atol=0)
+
+        if dtype == torch.float32:
+            x_act = x[:4].clone().requires_grad_()
+            x_ref = x[:4].clone().requires_grad_()
+            out_act = ffn(x_act)
+            out_ref = ref_ffn(x_ref)
+            torch.testing.assert_close(out_act, out_ref, rtol=5e-5, atol=5e-6)
+            grad = torch.randn_like(out_act)
+            out_act.backward(grad)
+            out_ref.backward(grad)
+            torch.testing.assert_close(x_act.grad, x_ref.grad, rtol=5e-5, atol=5e-6)
+            torch.testing.assert_close(
+                ffn.w_gating.grad, ref_ffn.w_gating.grad, rtol=5e-5, atol=5e-6
+            )
+            torch.testing.assert_close(
+                ffn.w_linear.grad, ref_ffn.w_linear.grad, rtol=5e-5, atol=5e-6
+            )
+
+        norm = RMSNorm(64, adaptive=True, linear=TritonLinear).to(
+            device="cuda", dtype=dtype
+        )
+        with torch.no_grad():
+            norm.ada_modulation.weight.normal_(std=0.02)
+            norm.ada_modulation.bias.normal_(std=0.02)
+            cond = torch.randn(16, 64, device="cuda", dtype=dtype)
+            full_norm, full_gate = norm(x, cond)
+            for micro in (2, 4, 8):
+                pieces = [
+                    norm(x[i : i + micro], cond[i : i + micro])
+                    for i in range(0, 16, micro)
+                ]
+                torch.testing.assert_close(
+                    torch.cat([p[0] for p in pieces]), full_norm, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    torch.cat([p[1] for p in pieces]), full_gate, rtol=0, atol=0
+                )
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
 
 
 def _reference_space_time_attention(attention, tokens, frame_mask):

@@ -133,6 +133,7 @@ class Pi0(model.BaseModel):
             use_gradient_checkpointing=False,
             pytorch_numerics=config.pytorch_numerics,
             expert_linears=(nn.Linear, action_linear),
+            expert_batch_invariant_ffn=(False, config.batch_invariant_ops),
         )
 
         # SigLIP vision encoder
@@ -156,17 +157,17 @@ class Pi0(model.BaseModel):
         action_expert_width = action_expert_config.width
         self.action_dim = config.action_dim
 
-        self.action_in_proj = nn.Linear(config.action_dim, action_expert_width)
+        self.action_in_proj = action_linear(config.action_dim, action_expert_width)
 
         if config.pi05:
-            self.time_mlp_in = nn.Linear(action_expert_width, action_expert_width)
-            self.time_mlp_out = nn.Linear(action_expert_width, action_expert_width)
+            self.time_mlp_in = action_linear(action_expert_width, action_expert_width)
+            self.time_mlp_out = action_linear(action_expert_width, action_expert_width)
         else:
-            self.state_proj = nn.Linear(config.action_dim, action_expert_width)
+            self.state_proj = action_linear(config.action_dim, action_expert_width)
             self.action_time_mlp_in = action_linear(
                 2 * action_expert_width, action_expert_width
             )
-            self.action_time_mlp_out = nn.Linear(
+            self.action_time_mlp_out = action_linear(
                 action_expert_width, action_expert_width
             )
 

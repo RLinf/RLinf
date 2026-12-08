@@ -452,7 +452,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             openpi:
               torch_compile: False
 
-   - **Batch-invariant kernels**: Rollout and actor replay can produce different log-probabilities for the same action when they use different batch sizes. Enable ``batch_invariant_ops`` so the SigLIP image patch embedding and selected action-expert projections keep a fixed forward reduction order across batch sizes (FP32 inputs use TF32x3 with FP32 accumulation). Requires an NVIDIA Ampere or newer GPU, PyTorch 2.6 or later, and Triton:
+   - **Batch-invariant kernels**: Rollout and actor replay can produce different log-probabilities for the same action when they use different batch sizes. Enable ``batch_invariant_ops`` so the SigLIP image patch embedding, action-expert projections, feed-forward layers, adaptive RMSNorm modulation, action/state/time MLPs, and value head keep a fixed forward reduction order across batch sizes (FP32 inputs use TF32x3 with FP32 accumulation). Requires an NVIDIA Ampere or newer GPU, PyTorch 2.6 or later, and Triton:
 
      .. code-block:: yaml
 

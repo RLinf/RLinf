@@ -449,7 +449,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             openpi:
               torch_compile: False
 
-   - **Batch-invariant 算子**：rollout 与 actor 使用不同的 batch size 时，即使权重相同，对同一动作也可能算出不同的 log-prob。启用 ``batch_invariant_ops`` 后，SigLIP 的图像 patch 投影与部分 action expert 投影在不同 batch size 下会保持一致的累加顺序（FP32 输入采用 TF32x3 计算，累加使用 FP32）。需要 NVIDIA Ampere 或更新架构的 GPU、PyTorch 2.6 及以上版本以及 Triton：
+   - **Batch-invariant 算子**：rollout 与 actor 使用不同 batch size 时，同一动作的 log-prob 可能出现偏差。启用 ``batch_invariant_ops`` 后，SigLIP patch 投影与 action expert 的注意力投影、FFN、adaRMS 调制、动作/状态/时间 MLP 及 value head 保持固定前向累加顺序（FP32 用 TF32x3、FP32 累加）。需要 NVIDIA Ampere 及以上 GPU、PyTorch 2.6+ 与 Triton：
 
      .. code-block:: yaml
 
