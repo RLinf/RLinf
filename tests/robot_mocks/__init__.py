@@ -41,6 +41,7 @@ from typing import Any, Iterator
 
 from . import arms, cameras, grippers, sdks, teleop
 from ._fakes import Recorder, module
+from .unitree_go2 import FakeGo2SDK
 
 __all__ = ["Recorder", "mocked_sdks", "module", "sdk_modules"]
 
@@ -144,6 +145,7 @@ def sdk_modules() -> dict[str, types.ModuleType]:
     made.update(grippers.modules())
     made.update(sdks.modules())
     made.update(teleop.modules())
+    made.update(FakeGo2SDK().modules())
     return made
 
 
