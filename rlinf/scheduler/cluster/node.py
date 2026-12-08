@@ -495,6 +495,93 @@ class NodeProbe:
             f"{Cluster.get_full_env_var_name(ClusterEnvVar.NODE_RANK)} should be unique and continuous from 0 to {len(self._nodes) - 1}, but got: {node_ranks}"
         )
 
+    @classmethod
+    def probe_additional_nodes(
+        cls,
+        existing_nodes: list[NodeInfo],
+        cluster_cfg: Optional[ClusterConfig],
+    ) -> list[NodeInfo]:
+        """Probe any alive Ray nodes not yet tracked in ``existing_nodes``.
+
+        Existing nodes keep their ``node_rank`` untouched; newly discovered
+        nodes are assigned sequential ranks starting at ``len(existing_nodes)``
+        (sorted deterministically by ``(accelerator_type, node_ip)``).
+        """
+        from .cluster import Cluster
+
+        assert ray.is_initialized(), (
+            "Ray must be initialized before probing additional nodes."
+        )
+        known_ray_ids = {node.ray_id for node in existing_nodes}
+        alive_nodes = Cluster.get_alive_nodes()
+        new_raw_nodes = [
+            node_info
+            for node_info in alive_nodes
+            if node_info["NodeID"] not in known_ray_ids
+        ]
+        if not new_raw_nodes:
+            return []
+
+        total_nodes = len(existing_nodes) + len(new_raw_nodes)
+        hardware_policy_modules = list(
+            dict.fromkeys(policy.__module__ for policy in Hardware.policy_registry)
+        )
+        probes: list[ray.actor.ActorHandle] = []
+        for idx, node_info in enumerate(new_raw_nodes):
+            node_ray_id = node_info["NodeID"]
+            fallback_rank = len(existing_nodes) + idx
+            probe = _RemoteNodeProbe.options(
+                scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                    node_id=node_ray_id, soft=False
+                ),
+                name=f"NodeProbe_{node_ray_id}",
+            ).remote(
+                node_info,
+                total_nodes,
+                cluster_cfg,
+                sys.executable,
+                hardware_policy_modules,
+                fallback_rank,
+            )
+            probes.append(probe)
+
+        try:
+            probed_nodes: list[NodeInfo] = ray.get(
+                [probe.get_node_info.remote() for probe in probes]
+            )
+        finally:
+            for probe in probes:
+                try:
+                    ray.kill(probe, no_restart=True)
+                except Exception:
+                    pass
+        probed_nodes.sort(key=lambda n: (n.accelerator_type, n.node_ip))
+        next_rank = len(existing_nodes)
+        for node in probed_nodes:
+            node.node_rank = next_rank
+            next_rank += 1
+
+        # Propagate head-node modified env vars to newly joined nodes, matching
+        # _configure_node_envs().
+        current_id = ray.get_runtime_context().get_node_id()
+        head_node = next(
+            (node for node in existing_nodes if node.ray_id == current_id),
+            existing_nodes[0],
+        )
+        head_default_env = head_node.default_env_vars
+        modified_env_vars = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in head_default_env or head_default_env[key] != value
+        }
+        for node in probed_nodes:
+            node.env_vars = Cluster.merge_worker_env_vars(
+                base_env_vars=node.default_env_vars.copy(),
+                incoming_env_vars=modified_env_vars,
+                mode=Cluster.get_path_env_merge_mode(node.default_env_vars),
+            )
+        return probed_nodes
+
 
 @ray.remote
 class _RemoteNodeProbe:
@@ -507,6 +594,7 @@ class _RemoteNodeProbe:
         cluster_cfg: Optional[ClusterConfig],
         head_python_interpreter: str,
         hardware_policy_modules: list[str],
+        fallback_node_rank: Optional[int] = None,
     ):
         from .cluster import Cluster, ClusterEnvVar
 
@@ -519,6 +607,8 @@ class _RemoteNodeProbe:
             )
         if num_nodes == 1:
             node_rank = 0
+        elif node_rank == -1 and fallback_node_rank is not None:
+            node_rank = fallback_node_rank
 
         # Node label
         node_labels = []

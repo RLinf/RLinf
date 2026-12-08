@@ -24,7 +24,8 @@ from torch.utils.data import Dataset
 from tqdm import tqdm
 
 from rlinf.runners.agent_runner import AgentRunner
-from rlinf.scheduler import Channel
+from rlinf.runners.rollout_scaler import RolloutScaler, RolloutScaleRequest
+from rlinf.scheduler import Channel, Cluster
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
@@ -84,6 +85,7 @@ class AsyncAgentRunner(AgentRunner):
         solid_rollouts: dict[str, Union["SGLangWorker", "VLLMWorker"]] = {},
         session_servers: Optional[list["SessionServerWorker"]] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
+        cluster: Optional[Cluster] = None,
     ):
         assert placement.is_disaggregated, (
             "AsyncAgentRunner: rollout and actor must be deployed "
@@ -149,6 +151,94 @@ class AsyncAgentRunner(AgentRunner):
             range(self.component_placement.rollout_num_model_instances),
             self.global_steps,
         )
+        # Dynamic rollout scaling controller (enabled whenever the HTTP router
+        # path is active; watches an optional out-of-band control file when
+        # configured and also exposes direct programmatic scale-out / scale-in).
+        self._rollout_scaler: Optional[RolloutScaler] = None
+        if self._session_router is not None:
+            control_file = cfg.runner.get("rollout_scale_control_file", None)
+            if control_file is None and cfg.runner.get(
+                "enable_dynamic_rollout_scaling", False
+            ):
+                control_file = os.path.join(
+                    cfg.runner.output_dir,
+                    cfg.runner.experiment_name,
+                    "rollout_scale_control.json",
+                )
+            self._rollout_scaler = RolloutScaler(
+                self,
+                cluster=cluster,
+                control_file=control_file,
+            )
+
+    def request_rollout_scale_out(
+        self,
+        hardware_ranks: list[list[int]],
+        *,
+        node_group: Optional[str | list[str]] = None,
+        refresh_nodes: bool = False,
+        max_inflight_groups: Optional[int] = None,
+        max_buffered_groups: Optional[int] = None,
+        request_id: Optional[str] = None,
+    ) -> dict:
+        """Dynamically add new rollout instances without restarting training.
+
+        Spawns the new rollout workers immediately and warms up SGLang in the
+        background; once ready, the new instances are atomically synced to the
+        latest policy weights and registered with :class:`SGLangRouterWorker`
+        during the next weight-sync window.
+        """
+        if self._rollout_scaler is None:
+            raise RuntimeError(
+                "Dynamic rollout scaling requires session_server with SGLangRouterWorker."
+            )
+        req_kwargs: dict = {
+            "action": "scale_out",
+            "hardware_ranks": hardware_ranks,
+            "node_group": node_group,
+            "refresh_nodes": refresh_nodes,
+            "max_inflight_groups": max_inflight_groups,
+            "max_buffered_groups": max_buffered_groups,
+        }
+        if request_id is not None:
+            req_kwargs["request_id"] = request_id
+        return self._rollout_scaler.submit_request(RolloutScaleRequest(**req_kwargs))
+
+    def request_rollout_scale_in(
+        self,
+        instance_ids: list[int],
+        *,
+        max_inflight_groups: Optional[int] = None,
+        max_buffered_groups: Optional[int] = None,
+        drain_timeout_s: float = 30.0,
+        request_id: Optional[str] = None,
+    ) -> dict:
+        """Queue removal of active rollout instances at the next step boundary."""
+        if self._rollout_scaler is None:
+            raise RuntimeError(
+                "Dynamic rollout scaling requires session_server with SGLangRouterWorker."
+            )
+        req_kwargs: dict = {
+            "action": "scale_in",
+            "instance_ids": instance_ids,
+            "drain_timeout_s": drain_timeout_s,
+            "max_inflight_groups": max_inflight_groups,
+            "max_buffered_groups": max_buffered_groups,
+        }
+        if request_id is not None:
+            req_kwargs["request_id"] = request_id
+        return self._rollout_scaler.submit_request(RolloutScaleRequest(**req_kwargs))
+
+    def get_rollout_scaling_status(self) -> dict:
+        """Return the current dynamic rollout scaling status snapshot."""
+        if self._rollout_scaler is None:
+            return {"enabled": False, "active_instances": []}
+        return self._rollout_scaler.get_status()
+
+    def _poll_rollout_scaling(self, *, force: bool = False) -> None:
+        scaler = getattr(self, "_rollout_scaler", None)
+        if scaler is not None:
+            scaler.poll(force=force)
 
     def _rollout_target(self, instance_ids: Optional[set[int]]):
         """The rollout group restricted to `instance_ids` (None = all).
@@ -159,10 +249,10 @@ class AsyncAgentRunner(AgentRunner):
         """
         if instance_ids is None:
             return self.rollout
-        ranks = [
+        ranks = sorted(
             instance_id * self.component_placement.rollout_nnodes_per_model_instance
             for instance_id in instance_ids
-        ]
+        )
         return self.rollout.execute_on(*ranks)
 
     def _sync_weights_for_instances(
@@ -178,6 +268,10 @@ class AsyncAgentRunner(AgentRunner):
         the rollout instances to sync; pause and continue target the same
         ones. `pause_generation=False` skips the pause/continue pair: before
         the rollout serverless loop starts there is no generation to pause.
+
+        When dynamic rollout scaling has pending scale-in requests or warmed-up
+        scale-out instances ready for promotion, they are applied atomically in
+        this sync window without disrupting already-running rollout instances.
         """
         assert instance_ids is None, (
             "Syncing a subset of rollout instances is not supported: the "
@@ -185,22 +279,60 @@ class AsyncAgentRunner(AgentRunner):
             "sync_model_to_rollout call, so a subset sync needs the actor "
             "side to change first."
         )
-        if pause_generation:
+        scaler = getattr(self, "_rollout_scaler", None)
+        ready_scale_outs = []
+        if scaler is not None and pause_generation:
+            scaler.poll(force=True)
+            scaler.apply_pending_scale_ins()
+            ready_scale_outs = scaler.pop_ready_scale_outs()
+
+        active_ids = set(self._rollout_loaded_versions)
+        promoted_ids = {
+            inst_id for item in ready_scale_outs for inst_id in item.instance_ids
+        }
+        use_explicit_targets = scaler is not None and (
+            bool(ready_scale_outs)
+            or scaler.has_pending_scale_outs
+            or active_ids
+            != set(range(self.component_placement.rollout_num_model_instances))
+        )
+
+        pause_target_ids = active_ids if use_explicit_targets else None
+        sync_target_ids = (active_ids | promoted_ids) if use_explicit_targets else None
+
+        if pause_generation and (pause_target_ids is None or pause_target_ids):
             with self.timer("sync/pause"):
-                self._rollout_target(instance_ids).pause_generation(
+                self._rollout_target(pause_target_ids).pause_generation(
                     self.pause_mode
                 ).wait()
-        with self.timer("sync/transfer"):
-            self.actor.sync_model_to_rollout()
-            self._rollout_target(instance_ids).sync_model_from_actor(
-                version=version
-            ).wait()
-            self.actor.del_reshard_state_dict().wait()
-        if pause_generation:
+
+        try:
+            if ready_scale_outs:
+                merged_additions = scaler.merge_actor_additions(ready_scale_outs)
+                self.actor.add_rollout_weight_dst_ranks(merged_additions).wait()
+
+            with self.timer("sync/transfer"):
+                self.actor.sync_model_to_rollout()
+                self._rollout_target(sync_target_ids).sync_model_from_actor(
+                    version=version
+                ).wait()
+                self.actor.del_reshard_state_dict().wait()
+        except BaseException as exc:
+            if ready_scale_outs and scaler is not None:
+                scaler.rollback_promoted_scale_outs(ready_scale_outs, exc)
+            raise
+
+        if pause_generation and (pause_target_ids is None or pause_target_ids):
             with self.timer("sync/continue"):
-                self._rollout_target(instance_ids).continue_generation().wait()
-        for instance_id in self._synced_instances(instance_ids):
+                self._rollout_target(pause_target_ids).continue_generation().wait()
+
+        for instance_id in self._synced_instances(
+            active_ids if use_explicit_targets else instance_ids
+        ):
             self._rollout_loaded_versions[instance_id] = version
+
+        if ready_scale_outs and scaler is not None:
+            scaler.finalize_promoted_scale_outs(ready_scale_outs, version=version)
 
     def _synced_instances(self, instance_ids: Optional[set[int]]) -> set[int]:
         """The instance ids a sync with `instance_ids` covers (None = all)."""
@@ -234,6 +366,8 @@ class AsyncAgentRunner(AgentRunner):
             for url in instance_urls:
                 self._session_router.register_server(url).wait()
             router_url = self._session_router.get_router_url().wait()[0]
+        if getattr(self, "_rollout_scaler", None) is not None:
+            self._rollout_scaler.register_initial_urls(instance_urls)
         use_direct_engines = bool(
             self.cfg.session_server.get(
                 "engine_session",
@@ -291,6 +425,7 @@ class AsyncAgentRunner(AgentRunner):
             for handle in watched_handles:
                 if handle.done():
                     handle.wait()
+            self._poll_rollout_scaling()
             time.sleep(0.1)
         return actor_handle.wait()
 
@@ -576,6 +711,7 @@ class AsyncAgentRunner(AgentRunner):
                 loaded_versions = list(self._rollout_loaded_versions.values())
                 rollout_metrics["rollout/loaded_version_min"] = min(loaded_versions)
                 rollout_metrics["rollout/loaded_version_max"] = max(loaded_versions)
+                rollout_metrics["rollout/active_instances"] = len(loaded_versions)
                 # Queued payload state, summed over every payload channel.
                 # With no leak this is at or slightly above the same
                 # step's rollout/buffer/size (the difference: groups
@@ -683,6 +819,8 @@ class AsyncAgentRunner(AgentRunner):
         ended no request can be in flight through the router. The serve
         handles are awaited so a failing stop surfaces here.
         """
+        if getattr(self, "_rollout_scaler", None) is not None:
+            self._rollout_scaler.abort_pending_scale_outs()
         if self._session_servers is not None:
             for server in self._session_servers:
                 server.stop().wait()

@@ -612,6 +612,74 @@ class Cluster:
         """Get the list of alive nodes in the Ray cluster."""
         return [node for node in ray.nodes() if node["Alive"]]
 
+    def refresh_nodes(self) -> list[NodeInfo]:
+        """Discover newly joined Ray nodes without disrupting existing node ranks.
+
+        Probes any alive Ray nodes not yet present in ``self._nodes``, appends
+        them to the cluster metadata and default/matching node groups, and
+        publishes the updated state to :class:`NodeManager`.
+
+        Returns:
+            list[NodeInfo]: Newly discovered nodes (empty if none joined).
+        """
+        new_nodes = NodeProbe.probe_additional_nodes(self._nodes, self._cluster_cfg)
+        if not new_nodes:
+            return []
+
+        self._nodes.extend(new_nodes)
+        self._num_nodes = len(self._nodes)
+        self._set_scheduler_env_vars()
+
+        for node_group in self._node_groups:
+            if node_group.label in (
+                NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
+            ):
+                existing_ids = {n.ray_id for n in node_group.nodes}
+                for node in new_nodes:
+                    if node.ray_id not in existing_ids:
+                        node_group.nodes.append(node)
+                if node_group.hardware_type is None and not node_group.ignore_hardware:
+                    node_group.__post_init__()
+            elif (
+                self._cluster_cfg is not None
+                and self._cluster_cfg.node_groups is not None
+            ):
+                ng_cfg = next(
+                    (
+                        cfg
+                        for cfg in self._cluster_cfg.node_groups
+                        if cfg.label == node_group.label
+                    ),
+                    None,
+                )
+                if ng_cfg is not None:
+                    existing_ids = {n.ray_id for n in node_group.nodes}
+                    for node in new_nodes:
+                        if (
+                            node.node_rank in ng_cfg.node_ranks
+                            and node.ray_id not in existing_ids
+                        ):
+                            node_group.nodes.append(node)
+
+        if hasattr(self, "_node_manager") and self._node_manager is not None:
+            if hasattr(self._node_manager, "update_nodes"):
+                update_fn = self._node_manager.update_nodes
+                if hasattr(update_fn, "remote"):
+                    ray.get(
+                        update_fn.remote(
+                            self._nodes, self._node_groups, self._cluster_cfg
+                        )
+                    )
+                else:
+                    update_fn(self._nodes, self._node_groups, self._cluster_cfg)
+
+        self._logger.info(
+            f"{Cluster.SYS_NAME} discovered {len(new_nodes)} new node(s); "
+            f"cluster now has {len(self._nodes)} nodes and {self.num_accelerators} accelerators."
+        )
+        return new_nodes
+
     def get_node_group(
         self, label: Optional[str] = NodeGroupInfo.DEFAULT_GROUP_LABEL
     ) -> Optional[NodeGroupInfo]:

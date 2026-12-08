@@ -44,6 +44,7 @@ from omegaconf import DictConfig
 
 from rlinf.scheduler import (
     Cluster,
+    FlexiblePlacementStrategy,
     NodePlacementStrategy,
     PackedPlacementStrategy,
 )
@@ -225,6 +226,106 @@ def launch_sglang_api(
         router_node_rank=router_node_rank,
     )
     return get_sglang_api_url(server_group, router_group), server_group, router_group
+
+
+def scale_out_sglang_servers(
+    server_group,
+    router_group,
+    *,
+    hardware_ranks_list: list[list[int]],
+    node_group: str | Sequence[str] | None = None,
+    refresh_nodes: bool = False,
+) -> tuple[list[int], list[str]]:
+    """Dynamically add new SGLang servers to a running group and attach them to the router.
+
+    Existing servers keep serving requests without interruption. If initializing
+    or registering any new server fails, only the newly spawned servers are
+    unregistered, stopped, and removed from ``server_group``.
+
+    Args:
+        server_group: Running :class:`WorkerGroup` of :class:`SGLangServerWorker`.
+        router_group: Optional running :class:`WorkerGroup` of :class:`SGLangRouterWorker`.
+        hardware_ranks_list: Per-server lists of global hardware ranks (e.g.
+            ``[[2, 3]]`` for one new TP2 server on GPUs 2 and 3).
+        node_group: Optional node-group label(s) for ``FlexiblePlacementStrategy``.
+        refresh_nodes: When True, probe newly joined Ray nodes before placing.
+
+    Returns:
+        ``(new_ranks, new_urls)`` of the newly added and registered servers.
+    """
+    if refresh_nodes and getattr(server_group, "_cluster", None) is not None:
+        server_group._cluster.refresh_nodes()
+
+    placement = FlexiblePlacementStrategy(
+        hardware_ranks_list=hardware_ranks_list,
+        node_group_label=node_group,
+    )
+    new_ranks = server_group.add_workers(placement, wait_ready=True)
+    registered_urls: list[str] = []
+    try:
+        server_group.execute_on(*new_ranks, fail_fast=False).init_server().wait()
+        new_urls = list(
+            server_group.execute_on(*new_ranks, fail_fast=False).get_server_url().wait()
+        )
+        if router_group is not None:
+            for url in new_urls:
+                router_group.register_server(url).wait()
+                registered_urls.append(url)
+    except BaseException:
+        if router_group is not None:
+            for url in registered_urls:
+                try:
+                    router_group.unregister_server(url).wait()
+                except Exception:
+                    pass
+        try:
+            server_group.execute_on(*new_ranks, fail_fast=False).stop().wait()
+        except Exception:
+            pass
+        server_group.remove_workers(new_ranks)
+        raise
+    return new_ranks, new_urls
+
+
+def scale_in_sglang_servers(
+    server_group,
+    router_group,
+    *,
+    ranks: list[int],
+) -> tuple[list[int], list[str]]:
+    """Dynamically unregister, stop, and remove SGLang servers from a running group.
+
+    Args:
+        server_group: Running :class:`WorkerGroup` of :class:`SGLangServerWorker`.
+        router_group: Optional running :class:`WorkerGroup` of :class:`SGLangRouterWorker`.
+        ranks: Worker ranks in ``server_group`` to remove.
+
+    Returns:
+        ``(removed_ranks, removed_urls)``.
+    """
+    ordered_ranks = list(dict.fromkeys(int(r) for r in ranks))
+    if not ordered_ranks:
+        return [], []
+    removed_urls: list[str] = []
+    try:
+        urls = (
+            server_group.execute_on(*ordered_ranks, fail_fast=False)
+            .get_server_url()
+            .wait()
+        )
+        removed_urls = [str(u) for u in urls if u is not None]
+    except Exception:
+        removed_urls = []
+
+    if router_group is not None:
+        for url in removed_urls:
+            router_group.unregister_server(url).wait()
+
+    try:
+        server_group.execute_on(*ordered_ranks, fail_fast=False).stop().wait()
+    finally:
+        removed = server_group.remove_workers(ordered_ranks)
+    return removed, removed_urls
 
 
 def _num_accelerators_per_engine(router_server_args: DictConfig) -> int:

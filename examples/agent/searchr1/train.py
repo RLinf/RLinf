@@ -201,6 +201,7 @@ def main(cfg) -> None:
         # Only AsyncAgentRunner takes the buffer worker that owns the
         # dataloader and the admission budget.
         runner_kwargs["rollout_buffer"] = rollout_buffer
+        runner_kwargs["cluster"] = cluster
     if critic_group is not None:
         # AsyncAgentRunner does not take a critic; async and PPO are kept
         # mutually exclusive by config validation.

@@ -609,6 +609,7 @@ class Scheduler(_Scheduler):
         placement: ModelParallelComponentPlacement = None,
         config: DictConfig = None,
         model_instance_id: int | None = None,
+        actor_weight_rank_map: Optional[dict[int, int]] = None,
     ):
         # WARNNING(wyq): Is world_size == tp_size when we enable EP in MoE?
         tp_size, tp_rank = self._tp_world()
@@ -625,16 +626,23 @@ class Scheduler(_Scheduler):
             self._actor_group_name = self.cfg.actor.group_name
             self.placement_mode = placement.placement_mode
             self.rollout_sync_mode = placement._rollout_sync_mode
-            rollout_rank_map = RankMapper.get_rollout_rank_to_actor_rank_map(placement)
-            # Rollout's transmission coordinates are (model_instance_id,
-            # rank_in_instance), independent of sglang's internal attention
-            # sharding coordinates. Each tp rank receives from its source actor
-            # rank directly.
-            rollout_key = (
-                self.model_instance_id,
-                self._rlinf_worker._rank,
-            )
-            self.actor_weight_rank = rollout_rank_map[rollout_key]
+            if actor_weight_rank_map is not None:
+                self.actor_weight_rank = int(
+                    actor_weight_rank_map[self._rlinf_worker._rank]
+                )
+            else:
+                rollout_rank_map = RankMapper.get_rollout_rank_to_actor_rank_map(
+                    placement
+                )
+                # Rollout's transmission coordinates are (model_instance_id,
+                # rank_in_instance), independent of sglang's internal attention
+                # sharding coordinates. Each tp rank receives from its source actor
+                # rank directly.
+                rollout_key = (
+                    self.model_instance_id,
+                    self._rlinf_worker._rank,
+                )
+                self.actor_weight_rank = rollout_rank_map[rollout_key]
 
             use_presharded_weights = (
                 False if self.cfg.actor.training_backend == "fsdp" else True
@@ -667,9 +675,13 @@ class Scheduler(_Scheduler):
             validate_weight_first_sync = self.cfg.rollout.get(
                 "validate_weight_first_sync", False
             )
-            if self.cfg.runner.resume_dir is not None:
-                # validate_weight_first_sync compare hf weights with megatron weights,
-                # and if resume_dir is enabled, hf weights can't equal to megatron's.
+            if (
+                self.cfg.runner.resume_dir is not None
+                or actor_weight_rank_map is not None
+            ):
+                # validate_weight_first_sync compares initial HF weights with
+                # actor weights, which no longer match after resume or dynamic
+                # mid-training scale-out.
                 validate_weight_first_sync = False
             if validate_weight_first_sync:
                 self.weight_norm_dict = {"target": validate_weight_init(model)}

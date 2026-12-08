@@ -129,6 +129,69 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
    执行 ``ray start`` 与启动 ``train.py`` 的两个 shell 中必须设置相同的 ``NCCL_IB_HCA``，因为 RLinf 会把 ``train.py`` 的环境变量同步到各 Worker。
 
+.. _dynamic-rollout-scaling:
+
+动态扩缩容 Rollout
+------------------
+
+生成成为瓶颈时，你可以在不重启训练、不中断在线采样的情况下，把新的 rollout 实例扩容到空闲 GPU 或新加入的 Ray 节点，也可以在需要回收 GPU 时把实例缩容下线。只要开启了 session server 与共享 SGLang Router，即可使用动态扩缩容。
+
+.. figure:: ../../_static/svg/dynamic_rollout_scaling_zh.svg
+   :align: center
+   :width: 100%
+   :class: no-dark-invert
+   :alt: 不重启训练的动态 Rollout 热扩缩容架构图，展示主节点扩缩容控制与弹性 Worker 组、存量推理池与新实例后台预热、SGLang Router 动态挂接以及 Actor 步骤边界原子同步窗口
+
+   跨控制面、推理服务池与 Actor 权重同步窗口的零中断动态扩缩容流程。
+
+工作机制
+~~~~~~~~
+
+扩容拆分为后台预热与步骤边界原子切换，存量推理不会因为等待新实例加载模型而停顿：
+
+1. **后台异步预热。** 校验目标 GPU 空闲且并发上限合法后，Runner 以单调递增的新 rank 拉起 rollout worker，并在后台启动 SGLang 加载模型；预热期间训练与存量采样照常运行。如果预热出现显存不足或其他异常，系统只回滚新增 worker，不影响训练主进程。
+2. **同步窗口原子接入。** 预热完成后，Runner 在下一个权重同步窗口完成切换：先只暂停存量活跃实例，再按最小负载把新实例分片追加到各 Actor（存量 P2P 映射与通信组保持不变），随后一次性把最新权重推送给存量与新实例，并恢复存量实例生成。
+3. **路由注册与并发放开。** 新实例对齐权重版本后，Runner 把新服务地址注册进共享 SGLang Router，同时按需更新 Rollout Buffer 的在途与缓冲上限，新任务组随即调度到扩容后的 GPU 上。
+
+缩容在下一个步骤边界按对称流程执行：先从 Router 摘除目标实例地址，等待在途请求排空或超时中止，再从 Actor 摘除对应权重同步目标，最后停止并销毁 worker、释放 GPU 供后续复用。系统始终至少保留 1 个活跃 rollout 实例。
+
+开启与触发方式
+~~~~~~~~~~~~~~
+
+在异步 session server 配置中开启控制文件：
+
+.. code-block:: yaml
+
+   runner:
+     enable_dynamic_rollout_scaling: true
+     # 可选：自定义控制文件路径，默认位于 <output_dir>/<experiment_name>/rollout_scale_control.json
+     rollout_scale_control_file: ./logs/my_run/rollout_scale_control.json
+
+训练运行期间，直接对同一个控制文件下发扩容、缩容或状态查询命令：
+
+.. code-block:: bash
+
+   # 在空闲 GPU 2、3 上新增 1 个 TP2 rollout 实例，并调高在途并发上限
+   python -m rlinf.runners.rollout_scaler scale-out \
+     --control-file ./logs/my_run/rollout_scale_control.json \
+     --gpus 2,3 --max-inflight 24
+
+   # 探测新加入 Ray 集群的节点，并在新节点上扩容 2 个 TP2 实例
+   python -m rlinf.runners.rollout_scaler scale-out \
+     --control-file ./logs/my_run/rollout_scale_control.json \
+     --refresh-nodes --gpus 8,9 --gpus 10,11
+
+   # 在下一个步骤边界排空并下线实例 2
+   python -m rlinf.runners.rollout_scaler scale-in \
+     --control-file ./logs/my_run/rollout_scale_control.json \
+     --instances 2 --drain-timeout 30 --max-inflight 16
+
+   # 查看当前活跃实例、预热进度与历史扩缩容记录
+   python -m rlinf.runners.rollout_scaler status \
+     --control-file ./logs/my_run/rollout_scale_control.json
+
+每个 ``--gpus`` 参数对应一个新增 rollout 进程的全局 GPU 编号列表，GPU 数量需与单个 rollout 进程配置一致。如果目标 GPU 位于训练启动后新加入的 Ray 节点，附加 ``--refresh-nodes`` 先刷新集群节点列表。
+
 监控与配置参考
 --------------
 
@@ -157,6 +220,8 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
      - 队列中待拉取的数据。``payload_queued_groups`` 应与 ``rollout/buffer/size`` 基本一致，差值持续扩大说明存在未释放数据。
    * - ``chat_reasoning_responses``、``chat_tool_call_responses``、``chat_tool_call_parse_failed``
      - 解析出推理内容、工具调用及解析失败的 chat completions 响应数。
+   * - ``rollout/active_instances``
+     - 每步处于活跃服务状态的 rollout 实例数（动态扩缩容生效后随之变化）。
 
 装配正确性校验
 ~~~~~~~~~~~~~~

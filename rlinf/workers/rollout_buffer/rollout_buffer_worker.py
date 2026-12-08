@@ -195,6 +195,38 @@ class RolloutBuffer:
         """
         self.loaded_versions = dict(versions)
 
+    def update_capacity(
+        self,
+        *,
+        max_inflight_groups: Optional[int] = None,
+        max_buffered_groups: Optional[int] = None,
+    ) -> tuple[int, int]:
+        """Dynamically adjust rollout admission capacity and wake admission.
+
+        Called after scaling rollout instances out or in so the buffer admits
+        more concurrent groups immediately without restarting training.
+
+        Returns:
+            The updated ``(max_inflight_groups, max_buffered_groups)`` pair.
+        """
+        if max_inflight_groups is not None:
+            new_inflight = int(max_inflight_groups)
+            if new_inflight < 1:
+                raise ValueError(
+                    f"max_inflight_groups must be >= 1, got {new_inflight}."
+                )
+            self.max_inflight_groups = new_inflight
+        if max_buffered_groups is not None:
+            new_buffered = int(max_buffered_groups)
+            if new_buffered < self.rollout_batch_size:
+                raise ValueError(
+                    f"max_buffered_groups ({new_buffered}) must be >= "
+                    f"rollout_batch_size ({self.rollout_batch_size})."
+                )
+            self.max_buffered_groups = new_buffered
+        self._admission_event.set()
+        return self.max_inflight_groups, self.max_buffered_groups
+
     def _min_loaded_version(self) -> int:
         return min(self.loaded_versions.values())
 
@@ -1098,6 +1130,22 @@ class RolloutBufferWorker(Worker):
 
     async def set_loaded_versions(self, versions: dict[int, int]):
         self.buffer.set_loaded_versions(versions)
+
+    async def update_capacity(
+        self,
+        max_inflight_groups: Optional[int] = None,
+        max_buffered_groups: Optional[int] = None,
+    ) -> tuple[int, int]:
+        """Dynamically update admission limits on the running buffer."""
+        updated = self.buffer.update_capacity(
+            max_inflight_groups=max_inflight_groups,
+            max_buffered_groups=max_buffered_groups,
+        )
+        self.log_info(
+            f"RolloutBuffer capacity updated: max_inflight_groups={updated[0]}, "
+            f"max_buffered_groups={updated[1]}"
+        )
+        return updated
 
     async def get_metrics(self) -> dict:
         return self.buffer.get_step_metrics()
