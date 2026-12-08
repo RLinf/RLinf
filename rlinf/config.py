@@ -17,9 +17,10 @@ import importlib.util
 import logging
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import asdict
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
@@ -652,22 +653,36 @@ def validate_muon_config(
     strategy: str,
     use_fp32_master_params: bool = False,
     cpu_offload: bool = False,
+    exclude_patterns: Any = None,
 ) -> None:
     """Validate FSDP settings supported by the hybrid Muon optimizer."""
     strategy = str(strategy).lower()
     if strategy != "fsdp2":
         raise ValueError(
-            "actor.optim.optimizer='muon' requires fsdp_config.strategy='fsdp2', "
+            "optim.optimizer='muon' requires fsdp_config.strategy='fsdp2', "
             f"got {strategy!r}."
         )
     if use_fp32_master_params:
         raise ValueError(
-            "actor.optim.optimizer='muon' does not support use_fp32_master_params=true."
+            "optim.optimizer='muon' does not support use_fp32_master_params=true."
         )
     if cpu_offload:
         raise ValueError(
-            "actor.optim.optimizer='muon' does not support fsdp_config.cpu_offload=true."
+            "optim.optimizer='muon' does not support fsdp_config.cpu_offload=true."
         )
+    if exclude_patterns is not None:
+        if isinstance(exclude_patterns, (str, bytes)) or not isinstance(
+            exclude_patterns, Sequence
+        ):
+            raise ValueError(
+                "optim.muon_exclude_patterns must be a sequence of strings, "
+                f"got {type(exclude_patterns).__name__} {exclude_patterns!r}."
+            )
+        if not all(isinstance(pattern, str) for pattern in exclude_patterns):
+            raise ValueError(
+                "optim.muon_exclude_patterns entries must be strings, "
+                f"got {list(exclude_patterns)!r}."
+            )
 
 
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
@@ -812,20 +827,29 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                     "for its FP32 modules."
                 )
 
-        optim_cfg = cfg.get("optim", {})
-        if optim_cfg.get("use_fp32_master_params", False):
-            validate_fp32_master_adamw_config(
-                strategy=cfg.fsdp_config.strategy,
-                sharding_strategy=cfg.fsdp_config.sharding_strategy,
-            )
+        optim_cfg = cfg.get("optim", None) or {}
         raw_optimizer = optim_cfg.get("optimizer", None)
-        if raw_optimizer is not None and str(raw_optimizer).lower() == "muon":
+        optimizer_name = (
+            "adamw" if raw_optimizer is None else str(raw_optimizer).lower()
+        )
+        if optimizer_name not in ("adam", "adamw", "muon"):
+            raise ValueError(
+                f"Unsupported optim.optimizer {raw_optimizer!r}; "
+                "expected 'adam', 'adamw', or 'muon'."
+            )
+        if optimizer_name == "muon":
             validate_muon_config(
                 strategy=cfg.fsdp_config.strategy,
                 use_fp32_master_params=bool(
                     optim_cfg.get("use_fp32_master_params", False)
                 ),
                 cpu_offload=bool(cfg.fsdp_config.cpu_offload),
+                exclude_patterns=optim_cfg.get("muon_exclude_patterns", None),
+            )
+        elif optim_cfg.get("use_fp32_master_params", False):
+            validate_fp32_master_adamw_config(
+                strategy=cfg.fsdp_config.strategy,
+                sharding_strategy=cfg.fsdp_config.sharding_strategy,
             )
 
     return cfg

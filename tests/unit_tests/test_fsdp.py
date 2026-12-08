@@ -3145,7 +3145,9 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
         LOSS_REGISTRY.pop("test_fsdp_stage2_capture", None)
 
 
-def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip():
+def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkeypatch):
+    from types import SimpleNamespace
+
     from torch.distributed.checkpoint.state_dict import StateDictOptions
 
     from rlinf.hybrid_engines.fsdp.muon import Muon
@@ -3153,6 +3155,17 @@ def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip():
     from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
     from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, get_lr_scheduler
     from rlinf.utils.utils import warmup_optimizer_state
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            is_available=lambda: False,
+            synchronize=lambda: None,
+            ipc_collect=lambda: None,
+            empty_cache=lambda: None,
+        ),
+    )
 
     model = torch.nn.Sequential(
         torch.nn.Linear(4, 4, bias=True),
@@ -3230,6 +3243,14 @@ def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip():
     bad_saved["optimizers"] = saved["optimizers"][:1]
     with pytest.raises(ValueError, match="Expected 2 optimizer state_dicts"):
         ckpt.load_state_dict(bad_saved)
+
+    # A single-optimizer state_dict is a dict of length 2 ("state", "param_groups");
+    # loading it into a 2-optimizer composite must raise ValueError instead of
+    # iterating dict keys.
+    single_dict_saved = dict(saved)
+    single_dict_saved["optimizers"] = adam_opt.state_dict()
+    with pytest.raises(ValueError, match="Expected a sequence of 2 optimizer"):
+        ckpt.load_state_dict(single_dict_saved)
 
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 
@@ -3402,7 +3423,15 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
         )
         opt = mgr.build_optimizer(model)
         assert isinstance(opt, torch.optim.AdamW)
-        assert sorted(g["lr"] for g in opt.param_groups) == [5e-4, 1e-3, 2e-3]
+        assert [g["lr"] for g in opt.param_groups] == [5e-4, 1e-3, 2e-3]
+        assert opt.param_groups[-1]["role"] == "critic"
+        assert mgr.build_optimizer_step_metrics(
+            0.5, [g["lr"] for g in opt.param_groups]
+        ) == {
+            "actor/grad_norm": 0.5,
+            "actor/lr": 5e-4,
+            "critic/lr": 2e-3,
+        }
         assert model.hook_registrations == 1
         assert model.hook_steps == 0
 
@@ -3420,8 +3449,12 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
     )
     critic_opt = mgr.build_optimizer(model, enable_critic_warmup=True)
     assert isinstance(critic_opt, torch.optim.AdamW)
-    # Critic-only warmup must not register actor optimizer hooks.
+    # Critic-only warmup must not register actor optimizer hooks or log critic/lr.
     assert model.hook_registrations == 0
+    assert mgr.build_optimizer_step_metrics(1.0, [0.0]) == {
+        "actor/grad_norm": 1.0,
+        "actor/lr": 0.0,
+    }
 
     full_opt = mgr.build_optimizer(model, enable_critic_warmup=False)
     assert isinstance(full_opt, CompositeOptimizer)
@@ -3438,6 +3471,29 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
         model.value_head.weight,
         model.value_head.bias,
     }
+    assert full_opt.param_groups[-1]["role"] == "critic"
+    full_lrs = [g["lr"] for g in full_opt.param_groups]
+    assert len(full_lrs) == 4
+    assert mgr.build_optimizer_step_metrics(0.5, full_lrs) == {
+        "actor/grad_norm": 0.5,
+        "actor/lr": 1e-3,
+        "critic/lr": 2e-3,
+    }
+
+    # Actor-only Muon has >=2 param groups ([Muon, AdamW]) and must not log critic/lr.
+    actor_only = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=True))
+    actor_only_mgr = make_mgr(
+        {"optimizer": "muon", "lr": 1e-3},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    actor_only_opt = actor_only_mgr.build_optimizer(actor_only)
+    assert isinstance(actor_only_opt, CompositeOptimizer)
+    actor_only_lrs = [g["lr"] for g in actor_only_opt.param_groups]
+    assert len(actor_only_lrs) == 2
+    assert actor_only_mgr.build_optimizer_step_metrics(0.25, actor_only_lrs) == {
+        "actor/grad_norm": 0.25,
+        "actor/lr": 1e-3,
+    }
 
     (
         model.hidden(torch.ones(2, 4))
@@ -3447,15 +3503,31 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
     full_opt.step()
     assert model.hook_steps == 1
 
-    # Config boundary validation rejects FSDP1, use_fp32_master_params, and cpu_offload.
+    # Config boundary validation rejects FSDP1, use_fp32_master_params, cpu_offload,
+    # bare-string/non-string muon_exclude_patterns, and unknown optimizer names.
     for optim_override, fsdp_override, match in (
         ({}, {"strategy": "fsdp"}, "strategy='fsdp2'"),
         (
             {"use_fp32_master_params": True},
             {"strategy": "fsdp2"},
-            "use_fp32_master_params",
+            "does not support use_fp32_master_params",
         ),
         ({}, {"strategy": "fsdp2", "cpu_offload": True}, "cpu_offload"),
+        (
+            {"muon_exclude_patterns": "embed"},
+            {"strategy": "fsdp2"},
+            "muon_exclude_patterns must be a sequence of strings",
+        ),
+        (
+            {"muon_exclude_patterns": [123]},
+            {"strategy": "fsdp2"},
+            "muon_exclude_patterns entries must be strings",
+        ),
+        (
+            {"optimizer": "unknown_opt"},
+            {"strategy": "fsdp2"},
+            "Unsupported optim.optimizer",
+        ),
     ):
         full_cfg = OmegaConf.create(
             {
@@ -3474,25 +3546,45 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
         with pytest.raises(ValueError, match=match):
             validate_fsdp_cfg(full_cfg)
 
+    bad_exclude_mgr = make_mgr(
+        {"optimizer": "muon", "lr": 1e-3, "muon_exclude_patterns": "embed"},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    with pytest.raises(ValueError, match="exclude_patterns must be a sequence"):
+        bad_exclude_mgr.build_optimizer(actor_only)
+
     unknown_mgr = make_mgr(
         {"optimizer": "unknown_opt", "lr": 1e-3, "value_lr": 2e-3},
         {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
     )
-    with pytest.raises(ValueError, match="Unsupported actor.optim.optimizer"):
+    with pytest.raises(ValueError, match="Unsupported optim.optimizer"):
         unknown_mgr.build_optimizer(SmallPolicy())
 
 
 def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
     from datetime import timedelta
+    from types import SimpleNamespace
 
     from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import DTensor
 
-    from rlinf.hybrid_engines.fsdp import MixedPrecisionPolicy, OffloadPolicy
+    from rlinf.hybrid_engines.fsdp import (
+        DTensor,
+        MixedPrecisionPolicy,
+        OffloadPolicy,
+        Replicate,
+    )
     from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
     from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
     from rlinf.utils.utils import warmup_optimizer_state
+
+    assert Replicate is not None
+    Worker.torch_platform = SimpleNamespace(
+        is_available=lambda: False,
+        synchronize=lambda: None,
+        ipc_collect=lambda: None,
+        empty_cache=lambda: None,
+    )
 
     dist.init_process_group(
         backend="gloo",

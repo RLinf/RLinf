@@ -70,7 +70,7 @@ class CompositeOptimizer(Optimizer):
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         """Reject post-init additions that would desynchronize inner optimizers."""
-        if getattr(self, "_initialized", False):
+        if self._initialized:
             raise NotImplementedError(
                 "CompositeOptimizer does not support add_param_group; "
                 "modify a wrapped optimizer and call sync_param_groups()."
@@ -122,11 +122,12 @@ class CompositeOptimizer(Optimizer):
 def unwrap_optimizers(
     optimizers: Optimizer | Iterable[Optimizer],
 ) -> list[Optimizer]:
-    """Flatten composite optimizers exposing ``.optimizers`` into leaf optimizers."""
+    """Flatten ``CompositeOptimizer`` instances into their leaf optimizers."""
+    if isinstance(optimizers, CompositeOptimizer):
+        return [
+            leaf for sub in optimizers.optimizers for leaf in unwrap_optimizers(sub)
+        ]
     if isinstance(optimizers, Optimizer):
-        sub_optimizers = getattr(optimizers, "optimizers", None)
-        if sub_optimizers is not None:
-            return [leaf for sub in sub_optimizers for leaf in unwrap_optimizers(sub)]
         return [optimizers]
     return [leaf for opt in optimizers for leaf in unwrap_optimizers(opt)]
 
@@ -138,10 +139,8 @@ def collect_composite_optimizers(
     raw = (optimizers,) if isinstance(optimizers, Optimizer) else tuple(optimizers)
     found: list[CompositeOptimizer] = []
     for opt in raw:
-        sub_optimizers = getattr(opt, "optimizers", None)
-        if sub_optimizers is not None:
-            found.extend(collect_composite_optimizers(sub_optimizers))
         if isinstance(opt, CompositeOptimizer):
+            found.extend(collect_composite_optimizers(opt.optimizers))
             found.append(opt)
     return found
 

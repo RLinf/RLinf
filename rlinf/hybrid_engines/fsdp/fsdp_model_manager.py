@@ -40,10 +40,7 @@ from rlinf.hybrid_engines.fsdp import (
     FSDPModule,
 )
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
-from rlinf.hybrid_engines.fsdp.muon import (
-    DEFAULT_MUON_EXCLUDE_PATTERNS,
-    build_muon,
-)
+from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
     build_adamw,
     group_params_by_lr,
@@ -75,6 +72,8 @@ class FSDPModelManager:
     """
     FSDP Model Manager for RL training
     """
+
+    _critic_param_group_idx: int | None = None
 
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
@@ -109,6 +108,7 @@ class FSDPModelManager:
         ) and self._cfg.model.get("add_value_head", False):
             self.critic_warmup_steps = self._cfg.optim.critic_warmup_steps
         self.store_requires_grad_param_name = []
+        self._critic_param_group_idx = None
 
         if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
@@ -530,6 +530,19 @@ class FSDPModelManager:
 
         return grad_norm, lr_list
 
+    def build_optimizer_step_metrics(
+        self, grad_norm: float, lr_list: list[float]
+    ) -> dict[str, float]:
+        """Build actor (and optional critic) logging metrics for an optimizer step."""
+        metrics: dict[str, float] = {
+            "actor/grad_norm": grad_norm,
+            "actor/lr": lr_list[0],
+        }
+        critic_idx = self._critic_param_group_idx
+        if critic_idx is not None and critic_idx < len(lr_list):
+            metrics["critic/lr"] = lr_list[critic_idx]
+        return metrics
+
     def build_lr_scheduler(
         self, optimizer: Optimizer, optim_config: DictConfig, last_epoch: int = -1
     ) -> LRScheduler:
@@ -662,6 +675,7 @@ class FSDPModelManager:
                         "params": params_critic,
                         "lr": self._cfg.optim.value_lr,
                         "betas": betas,
+                        "role": "critic",
                     }
                 )
             optimizer = build_adamw(
@@ -672,12 +686,6 @@ class FSDPModelManager:
                 fused=use_fused_adamw,
             )
         elif optimizer_type == "muon":
-            cfg_excludes = self._cfg.optim.get("muon_exclude_patterns", None)
-            exclude_patterns = (
-                tuple(cfg_excludes)
-                if cfg_excludes is not None
-                else DEFAULT_MUON_EXCLUDE_PATTERNS
-            )
             optimizer = build_muon(
                 list(zip(actor_params_names, params_actor)),
                 lr=self._cfg.optim.lr,
@@ -691,7 +699,7 @@ class FSDPModelManager:
                 adjust_lr_fn=str(
                     self._cfg.optim.get("adjust_lr_fn", "match_rms_adamw")
                 ),
-                exclude_patterns=exclude_patterns,
+                exclude_patterns=self._cfg.optim.get("muon_exclude_patterns", None),
                 include_3d_params=bool(
                     self._cfg.optim.get("muon_include_3d_params", False)
                 ),
@@ -703,9 +711,13 @@ class FSDPModelManager:
             )
         else:
             raise ValueError(
-                f"Unsupported actor.optim.optimizer {raw_optimizer!r}; "
+                f"Unsupported optim.optimizer {raw_optimizer!r}; "
                 "expected 'adam', 'adamw', or 'muon'."
             )
+
+        self._critic_param_group_idx = (
+            len(optimizer.param_groups) - 1 if params_actor and params_critic else None
+        )
 
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict

@@ -74,6 +74,11 @@ class Checkpoint(Stateful):
         if isinstance(self.optimizers, Optimizer):
             self.optimizers.load_state_dict(optim_state_dicts)
         else:
+            if not isinstance(optim_state_dicts, (list, tuple)):
+                raise ValueError(
+                    f"Expected a sequence of {len(self.optimizers)} optimizer "
+                    f"state_dicts, got {type(optim_state_dicts).__name__}."
+                )
             if len(self.optimizers) != len(optim_state_dicts):
                 raise ValueError(
                     f"Expected {len(self.optimizers)} optimizer state_dicts, "

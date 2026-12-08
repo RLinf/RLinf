@@ -19,7 +19,7 @@ from typing import Any
 import torch
 from torch.optim import Optimizer
 
-from rlinf.hybrid_engines.fsdp import DTensor
+from rlinf.hybrid_engines.fsdp import DTensor, Replicate
 from rlinf.hybrid_engines.fsdp.optim import (
     CompositeOptimizer,
     build_adamw,
@@ -178,8 +178,6 @@ class Muon(Optimizer):
                 scale = adjust_muon_lr_scale(param.shape, adjust_lr_fn)
 
                 if isinstance(param, DTensor):
-                    from torch.distributed.tensor import Replicate
-
                     full_update = update.full_tensor()
                     ortho = zeropower_via_newtonschulz5(
                         full_update, steps=ns_steps, eps=eps
@@ -221,7 +219,7 @@ def build_muon(
     ns_steps: int = 5,
     muon_eps: float = 1e-7,
     adjust_lr_fn: str = "match_rms_adamw",
-    exclude_patterns: Sequence[str] = DEFAULT_MUON_EXCLUDE_PATTERNS,
+    exclude_patterns: Sequence[str] | None = None,
     include_3d_params: bool = False,
     lr_multipliers: dict[str, float] | None = None,
     critic_params: Sequence[torch.nn.Parameter] = (),
@@ -235,13 +233,30 @@ def build_muon(
     match ``exclude_patterns`` are optimized with :class:`Muon`; all remaining
     actor parameters and critic parameters are optimized with AdamW.
     """
+    if exclude_patterns is None:
+        resolved_excludes = DEFAULT_MUON_EXCLUDE_PATTERNS
+    else:
+        if isinstance(exclude_patterns, (str, bytes)) or not isinstance(
+            exclude_patterns, Sequence
+        ):
+            raise ValueError(
+                "exclude_patterns must be a sequence of strings, "
+                f"got {type(exclude_patterns).__name__} {exclude_patterns!r}."
+            )
+        if not all(isinstance(pattern, str) for pattern in exclude_patterns):
+            raise ValueError(
+                "exclude_patterns entries must be strings, "
+                f"got {list(exclude_patterns)!r}."
+            )
+        resolved_excludes = tuple(exclude_patterns)
+
     allowed_ndims = (2, 3) if include_3d_params else (2,)
     muon_named: list[tuple[str, torch.nn.Parameter]] = []
     adamw_named: list[tuple[str, torch.nn.Parameter]] = []
 
     for name, param in named_actor_params:
         if param.ndim in allowed_ndims and not any(
-            pattern in name for pattern in exclude_patterns
+            pattern in name for pattern in resolved_excludes
         ):
             muon_named.append((name, param))
         else:
@@ -250,7 +265,7 @@ def build_muon(
     if require_muon_params and not muon_named:
         raise ValueError(
             "Muon matched no trainable matrix parameters; ensure FSDP2 is used "
-            "and check actor.optim.muon_exclude_patterns."
+            "and check optim.muon_exclude_patterns."
         )
 
     muon_groups = group_params_by_lr(muon_named, lr, lr_multipliers)
@@ -261,7 +276,12 @@ def build_muon(
         if value_lr is None:
             raise ValueError("value_lr is required when critic_params is non-empty.")
         adamw_groups.append(
-            {"params": list(critic_params), "lr": value_lr, "betas": betas}
+            {
+                "params": list(critic_params),
+                "lr": value_lr,
+                "betas": betas,
+                "role": "critic",
+            }
         )
 
     optimizers: list[Optimizer] = []
