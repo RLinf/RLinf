@@ -37,6 +37,7 @@ from rlinf.agents.embodied.protocol import (
 )
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
 from rlinf.data.multimodal_episode import render_incremental_user_delta
+from rlinf.envs.sim.libero.milestone_verifier import compute_milestone_episode_reward
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
     GroupDiscarded,
@@ -100,8 +101,28 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             if raw_max_turns is not None and int(raw_max_turns) > 0
             else None
         )
+        raw_max_turn_tokens = agentloop_cfg.get("max_turn_new_tokens", None)
+        self._max_turn_new_tokens: Optional[int] = (
+            int(raw_max_turn_tokens)
+            if raw_max_turn_tokens is not None and int(raw_max_turn_tokens) > 0
+            else None
+        )
         self._tokens_per_image_estimate = int(
             agentloop_cfg.get("tokens_per_image_estimate", 256)
+        )
+        embodied_cfg = (
+            cfg.get("tools", {}).get("embodied_env", {})
+            if cfg.get("tools", None) is not None
+            else {}
+        )
+        self._enable_milestone_verifier = bool(
+            embodied_cfg.get("enable_milestone_verifier", False)
+        )
+        self._grasp_reward = float(embodied_cfg.get("grasp_reward", 0.2))
+        self._lift_reward = float(embodied_cfg.get("lift_reward", 0.4))
+        self._efficiency_alpha = float(embodied_cfg.get("efficiency_alpha", 0.05))
+        self._efficiency_budget_turns = int(
+            embodied_cfg.get("efficiency_budget_turns", 64)
         )
         self._processor: Any = None
 
@@ -204,6 +225,10 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         kept_lens: dict[int, int] = {}
         is_end: dict[int, bool] = {}
         reward = 0.0
+        episode_success = False
+        episode_grasped = False
+        episode_lifted = False
+        stagnated = False
 
         try:
             start_resp = await self._call_env_tool(
@@ -242,6 +267,11 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 if remaining_budget <= 0:
                     break
 
+                turn_max_new_tokens = (
+                    min(remaining_budget, self._max_turn_new_tokens)
+                    if self._max_turn_new_tokens is not None
+                    else remaining_budget
+                )
                 try:
                     gen_resp = await self.session_server_client.generate_multimodal(
                         binding.group_id,
@@ -249,7 +279,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         text=delta_text,
                         image_data=image_data,
                         sampling_params={
-                            "max_new_tokens": remaining_budget,
+                            "max_new_tokens": turn_max_new_tokens,
                             "skip_special_tokens": False,
                         },
                     )
@@ -294,6 +324,16 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
 
                 step_result = step_resp.result
                 done = bool(step_result["done"])
+                episode_success = bool(
+                    step_result.get("success", float(step_result["reward"]) > 0.0)
+                )
+                episode_grasped = episode_grasped or bool(
+                    step_result.get("grasped", episode_success)
+                )
+                episode_lifted = episode_lifted or bool(
+                    step_result.get("lifted", episode_success)
+                )
+                stagnated = bool(step_result.get("stagnated", False))
                 reward = float(step_result["reward"])
                 is_end[turn_index] = done
                 turn_index += 1
@@ -321,4 +361,26 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         if not kept_lens:
             raise GroupDiscarded("embodied_episode_zero_turns")
 
-        return None, {"kept_lens": kept_lens, "is_end": is_end}, float(reward)
+        close_fields: dict[str, Any] = {"kept_lens": kept_lens, "is_end": is_end}
+        if self._enable_milestone_verifier:
+            num_turns = len(kept_lens)
+            reward = compute_milestone_episode_reward(
+                success=episode_success,
+                grasped=episode_grasped,
+                lifted=episode_lifted,
+                num_turns=num_turns,
+                grasp_reward=self._grasp_reward,
+                lift_reward=self._lift_reward,
+                efficiency_alpha=self._efficiency_alpha,
+                efficiency_budget_turns=self._efficiency_budget_turns,
+            )
+            # SessionServer validates one value per trained turn at /close and
+            # assembly takes values[-1] when merging a multimodal trajectory.
+            close_fields["extra_fields_train"] = {
+                "episode_success": [1.0 if episode_success else 0.0] * num_turns,
+                "milestone_grasped": [1.0 if episode_grasped else 0.0] * num_turns,
+                "milestone_lifted": [1.0 if episode_lifted else 0.0] * num_turns,
+                "stagnated": [1.0 if stagnated else 0.0] * num_turns,
+            }
+
+        return None, close_fields, float(reward)

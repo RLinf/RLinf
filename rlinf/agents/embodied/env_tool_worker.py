@@ -64,6 +64,9 @@ class LiberoEpisodeBackend:
         reset_gripper_open: bool = True,
         num_steps_wait: Optional[int] = None,
         seed: int = 7,
+        enable_milestone_verifier: bool = False,
+        stagnation_max_turns: Optional[int] = None,
+        stagnation_dist_delta_m: float = 0.02,
     ) -> None:
         self._spec = dict(spec)
         self._camera_height = int(camera_height)
@@ -71,7 +74,15 @@ class LiberoEpisodeBackend:
         self._reset_gripper_open = bool(reset_gripper_open)
         self._num_steps_wait = num_steps_wait
         self._seed = int(seed)
+        self._enable_milestone_verifier = bool(enable_milestone_verifier)
+        self._stagnation_max_turns = (
+            int(stagnation_max_turns)
+            if stagnation_max_turns is not None and int(stagnation_max_turns) > 0
+            else None
+        )
+        self._stagnation_dist_delta_m = float(stagnation_dist_delta_m)
         self._env: Any = None
+        self._milestone_verifier: Any = None
         self._remaining_native_budget = 0
         self._done = False
         self._instruction = ""
@@ -169,6 +180,12 @@ class LiberoEpisodeBackend:
             self._spec.get("instruction") or mirror_instruction(str(task.language))
         )
         self._done = False
+        if self._enable_milestone_verifier or self._stagnation_max_turns is not None:
+            from rlinf.envs.sim.libero.milestone_verifier import LiberoMilestoneVerifier
+
+            self._milestone_verifier = LiberoMilestoneVerifier(self._env)
+        else:
+            self._milestone_verifier = None
         return {
             "state": observe_state(self._env),
             "image_data": [
@@ -179,6 +196,9 @@ class LiberoEpisodeBackend:
             "native_budget": self._remaining_native_budget,
             "done": False,
             "reward": 0.0,
+            "grasped": False,
+            "lifted": False,
+            "stagnated": False,
         }
 
     def step(self, action: Optional[dict[str, dict[str, float]]]) -> dict[str, Any]:
@@ -210,7 +230,27 @@ class LiberoEpisodeBackend:
         self._remaining_native_budget = max(
             self._remaining_native_budget - int(result["native_steps"]), 0
         )
-        done = bool(result["done"]) or self._remaining_native_budget <= 0
+        success = bool(result["success"])
+        outcome = str(result["outcome"])
+        grasped = success
+        lifted = success
+        stagnated = False
+        if self._milestone_verifier is not None:
+            snap = self._milestone_verifier.step_update(
+                success=success,
+                stagnation_dist_delta_m=self._stagnation_dist_delta_m,
+            )
+            grasped = bool(snap.grasped)
+            lifted = bool(snap.lifted)
+            if (
+                not success
+                and self._stagnation_max_turns is not None
+                and self._milestone_verifier.supported
+                and snap.stagnant_turns >= self._stagnation_max_turns
+            ):
+                stagnated = True
+                outcome = "stagnated"
+        done = bool(result["done"]) or self._remaining_native_budget <= 0 or stagnated
         self._done = done
         image_data = None
         if not done:
@@ -224,16 +264,20 @@ class LiberoEpisodeBackend:
             "image_data": image_data,
             "done": done,
             "reward": float(result["reward"]),
-            "success": bool(result["success"]),
-            "outcome": str(result["outcome"]),
+            "success": success,
+            "outcome": outcome,
             "native_steps": int(result["native_steps"]),
             "remaining_native_budget": self._remaining_native_budget,
+            "grasped": grasped,
+            "lifted": lifted,
+            "stagnated": stagnated,
         }
 
     def close(self) -> None:
         """Release the underlying simulator instance (idempotent)."""
         env = self._env
         self._env = None
+        self._milestone_verifier = None
         self._done = True
         self._render_cache.clear()
         if env is not None:
@@ -436,6 +480,16 @@ class EmbodiedEnvToolWorker(ToolWorker):
         self._num_steps_wait = embodied_cfg.get("num_steps_wait", None)
         self._seed = int(embodied_cfg.get("seed", cfg.get("seed", 7)))
         self._max_concurrent_envs = int(embodied_cfg.get("max_concurrent_envs", 32))
+        self._enable_milestone_verifier = bool(
+            embodied_cfg.get("enable_milestone_verifier", False)
+        )
+        raw_stag = embodied_cfg.get("stagnation_max_turns", None)
+        self._stagnation_max_turns: Optional[int] = (
+            int(raw_stag) if raw_stag is not None and int(raw_stag) > 0 else None
+        )
+        self._stagnation_dist_delta_m = float(
+            embodied_cfg.get("stagnation_dist_delta_m", 0.02)
+        )
         self._egl_device_ids: list[int] = (
             _parse_egl_device_ids(embodied_cfg.get("egl_device_ids", None))
             if os.environ.get("MUJOCO_GL", "egl").lower() == "egl"
@@ -477,6 +531,9 @@ class EmbodiedEnvToolWorker(ToolWorker):
                 "reset_gripper_open": self._reset_gripper_open,
                 "num_steps_wait": self._num_steps_wait,
                 "seed": self._seed,
+                "enable_milestone_verifier": self._enable_milestone_verifier,
+                "stagnation_max_turns": self._stagnation_max_turns,
+                "stagnation_dist_delta_m": self._stagnation_dist_delta_m,
                 "egl_device_id": egl_device_id,
             }
         )

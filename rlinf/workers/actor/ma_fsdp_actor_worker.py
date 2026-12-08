@@ -631,6 +631,29 @@ class MAFSDPActor(FSDPActor):
             )
         )
         rollout_metrics = cpu_dict(rollout_metrics)
+        for extra_key, metric_key in (
+            ("extra:episode_success", "episode_success"),
+            ("extra:milestone_grasped", "milestone_grasped"),
+            ("extra:milestone_lifted", "milestone_lifted"),
+            ("extra:stagnated", "stagnated_rate"),
+        ):
+            if extra_key in batch:
+                vals = batch[extra_key].to(
+                    device=self.torch_platform.current_device(), dtype=torch.float64
+                )
+                stat = torch.tensor(
+                    [float(vals.sum().item()), float(vals.numel())],
+                    dtype=torch.float64,
+                    device=self.torch_platform.current_device(),
+                )
+                if torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(
+                        stat,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=rollout_metrics_compute_data_group,
+                    )
+                if stat[1].item() > 0:
+                    rollout_metrics[metric_key] = float(stat[0].item() / stat[1].item())
 
         if self.cfg.actor.get("calculate_flops", False):
             rollout_tflops = self.flops_calculator.flops_generate(
