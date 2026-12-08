@@ -3596,7 +3596,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
     try:
         mesh = init_device_mesh("cpu", (world_size,))
 
-        def build_model_and_opt():
+        def make_base_model():
             torch.manual_seed(7)
             base = torch.nn.Sequential(
                 torch.nn.Linear(8, 8, bias=True),
@@ -3604,8 +3604,11 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
                 torch.nn.Linear(8, 4, bias=False),
             )
             base._no_split_modules = ["Linear"]
+            return base
+
+        def build_model_and_opt():
             model = apply_fsdp2_to_model(
-                base,
+                make_base_model(),
                 {},
                 mesh,
                 MixedPrecisionPolicy(),
@@ -3616,6 +3619,30 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             warmup_optimizer_state(opt)
             sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 0.5**step)
             return model, opt, sched
+
+        def step_with_sharded_grads(target_model, target_opt, target_sched, step_idx):
+            # Populate sharded DTensor gradients directly instead of running CPU
+            # FSDP2 forward/backward: PyTorch 2.6's CPU Stream lacks record_event
+            # (Ascend CI), and vendor FSDP2 patches (e.g. torch_musa) assume
+            # accelerator streams during forward/backward hooks.
+            target_opt.zero_grad()
+            gen = torch.Generator().manual_seed(100 + step_idx)
+            for param in target_model.parameters():
+                full_grad = torch.randn(param.shape, dtype=param.dtype, generator=gen)
+                if isinstance(param, DTensor):
+                    param.grad = DTensor.from_local(
+                        full_grad,
+                        device_mesh=param.device_mesh,
+                        placements=(Replicate(),) * param.device_mesh.ndim,
+                        run_check=False,
+                    ).redistribute(
+                        device_mesh=param.device_mesh,
+                        placements=param.placements,
+                    )
+                else:
+                    param.grad = full_grad
+            target_opt.step()
+            target_sched.step()
 
         cfg = OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}})
         strategy = FSDP2Strategy(cfg=cfg, world_size=world_size)
@@ -3631,14 +3658,8 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
                 assert isinstance(buf, DTensor)
                 assert buf.placements == p.placements
 
-            torch.manual_seed(100)
-            batches = [torch.randn(4, 8) for _ in range(4)]
             for step in range(2):
-                x = batches[step][rank * 2 : (rank + 1) * 2]
-                opt.zero_grad()
-                model(x).pow(2).mean().backward()
-                opt.step()
-                sched.step()
+                step_with_sharded_grads(model, opt, sched, step)
 
             # Exercise composite optimizer onload/offload on real FSDP2 states.
             strategy.offload_optimizer(opt)
@@ -3654,16 +3675,8 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             )
 
             for step in range(2, 4):
-                x = batches[step][rank * 2 : (rank + 1) * 2]
-                opt.zero_grad()
-                model(x).pow(2).mean().backward()
-                opt.step()
-                sched.step()
-
-                resumed_opt.zero_grad()
-                resumed_model(x).pow(2).mean().backward()
-                resumed_opt.step()
-                resumed_sched.step()
+                step_with_sharded_grads(model, opt, sched, step)
+                step_with_sharded_grads(resumed_model, resumed_opt, resumed_sched, step)
 
             sd_live = strategy.get_model_state_dict(
                 model, cpu_offload=True, full_state_dict=True
@@ -3672,9 +3685,23 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
                 resumed_model, cpu_offload=True, full_state_dict=True
             )
             if rank == 0:
+                ref_model = make_base_model()
+                ref_opt = build_muon(
+                    list(ref_model.named_parameters()), lr=1e-2, weight_decay=0.01
+                )
+                warmup_optimizer_state(ref_opt)
+                ref_sched = torch.optim.lr_scheduler.LambdaLR(
+                    ref_opt, lambda step: 0.5**step
+                )
+                for step in range(4):
+                    step_with_sharded_grads(ref_model, ref_opt, ref_sched, step)
+                sd_ref = ref_model.state_dict()
                 for key in sd_live:
                     torch.testing.assert_close(
                         sd_resumed[key], sd_live[key], atol=0.0, rtol=0.0
+                    )
+                    torch.testing.assert_close(
+                        sd_live[key], sd_ref[key], atol=1e-6, rtol=1e-6
                     )
                 assert resumed_opt.param_groups[0]["lr"] == pytest.approx(
                     opt.param_groups[0]["lr"]
