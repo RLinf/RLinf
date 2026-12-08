@@ -3229,6 +3229,22 @@ def test_lerobot_frame_owns_observation_and_image_conversion():
     assert output["segment_id"].item() == 3
 
 
+@pytest.mark.parametrize(
+    ("executed", "expected"),
+    [(None, [1.0, 2.0]), (np.array([[3.0, 4.0, 5.0]]), [3.0, 4.0])],
+)
+def test_lerobot_frame_records_executed_action(executed, expected):
+    frame = LeRobotFrame.from_step(
+        observation={"state": np.zeros(2)},
+        action=np.array([1.0, 2.0]),
+        info={"executed_action": executed},
+        segment_id=0,
+        action_dim=2,
+    )
+    np.testing.assert_array_equal(frame.action, expected)
+    assert not frame.intervene_flag
+
+
 def test_offline_lerobot_export_reuses_canonical_frame_conversion():
     collector = object.__new__(CollectEpisode)
     collector.num_envs = 1
@@ -3551,6 +3567,30 @@ def test_streaming_keeps_aborted_and_unfinished_takes_but_not_discards(tmp_path)
     assert takes == [(2, False), (2, True), (2, False)]
 
 
+def test_lerobot_v2_resumes_with_null_episode_length(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (meta / "info.json").write_text("{}")
+    (meta / "episodes.jsonl").write_text(
+        json.dumps({"episode_index": 0, "length": None})
+    )
+    data = tmp_path / "data" / "chunk-000"
+    data.mkdir(parents=True)
+    pq.write_table(pa.table({"state": [[1.0]]}), data / "episode_000000.parquet")
+
+    assert RollingLeRobotDataset.archived_shard_info(tmp_path) == {
+        "num_episodes": 1,
+        "num_frames": 1,
+    }
+    _, [episode] = RollingLeRobotDataset._load_archived_shard_episodes(tmp_path)
+    assert [frame["state"].item() for frame in episode] == [1.0]
+
+
 def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
     """Resume packed episodes by their data file and keep task instructions."""
     import pandas as pd
@@ -3575,17 +3615,14 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
     pd.DataFrame({"task_index": [0, 1]}, index=["pick", "place"]).to_parquet(
         shard / "meta" / "tasks.parquet"
     )
-    pq.write_table(
-        pa.table(
-            {
-                "episode_index": [0, 1],
-                "length": [2, 1],
-                "data/chunk_index": [1, 1],
-                "data/file_index": [3, 3],
-            }
-        ),
-        meta_dir / "file-000.parquet",
-    )
+    metadata = {
+        "episode_index": [0, 1],
+        "length": [2, 1],
+        "data/chunk_index": [1, 1],
+        "data/file_index": [3, 3],
+    }
+    meta_file = meta_dir / "file-000.parquet"
+    pq.write_table(pa.table(metadata), meta_file)
     file = data_dir / "file-003.parquet"
     rows = pa.table(
         {
@@ -3609,6 +3646,8 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
         [3.0],
     ]
     pq.write_table(rows.slice(0, 2), file)
+    assert RollingLeRobotDataset.archived_shard_info(shard) is None
+    pq.write_table(pa.table({**metadata, "length": [0, 2]}), meta_file)
     assert RollingLeRobotDataset.archived_shard_info(shard) is None
 
 

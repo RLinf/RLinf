@@ -1667,8 +1667,9 @@ class LeRobotFrame:
         """Resolve the executed action and whether it came from an expert."""
         if not isinstance(info, dict):
             return action, False
-        if "executed_action" in info:
-            action = LeRobotChunk._to_numpy(info["executed_action"]).reshape(-1)
+        executed_action = LeRobotChunk._to_numpy(info.get("executed_action"))
+        if executed_action is not None:
+            action = executed_action.reshape(-1)[:action_dim]
         if not {"intervene_action", "intervene_flag"}.issubset(info):
             return action, False
 

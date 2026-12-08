@@ -412,16 +412,20 @@ class RollingLeRobotDataset(Dataset):
             return None
 
         try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError:
+            return None
+
+        try:
             with info_path.open() as f:
                 info = json.load(f)
             episodes = _read_lerobot_episodes(path)
-        except (OSError, ValueError, ImportError):
+        except (OSError, ValueError, pa.ArrowException):
             return None
 
         if not episodes:
             return None
-
-        import pyarrow.parquet as pq
 
         frames_by_file: dict[Path, int] = {}
         for episode in episodes:
@@ -432,19 +436,22 @@ class RollingLeRobotDataset(Dataset):
                 length = episode.get("length")
                 if length is None and "data/file_index" not in episode:
                     length = pq.read_metadata(parquet_path).num_rows
-                frames_by_file[parquet_path] = frames_by_file.get(
-                    parquet_path, 0
-                ) + int(length)
+                episode_frames = int(length)
+                if episode_frames <= 0:
+                    return None
+                frames_by_file[parquet_path] = (
+                    frames_by_file.get(parquet_path, 0) + episode_frames
+                )
             except Exception:  # noqa: BLE001
                 return None
 
         try:
             if any(
-                count <= 0 or pq.read_metadata(file).num_rows != count
+                pq.read_metadata(file).num_rows != count
                 for file, count in frames_by_file.items()
             ):
                 return None
-        except (OSError, ValueError):
+        except (OSError, ValueError, pa.ArrowException):
             return None
 
         num_frames = sum(frames_by_file.values())
@@ -605,9 +612,10 @@ class RollingLeRobotDataset(Dataset):
                 if "data/file_index" in episode
                 else None,
             )
-            if "length" in episode and len(ep_frames) != int(episode["length"]):
+            length = episode.get("length")
+            if length is not None and len(ep_frames) != int(length):
                 raise ValueError(
-                    f"Expected {episode['length']} frames for episode {episode['episode_index']} "
+                    f"Expected {length} frames for episode {episode['episode_index']} "
                     f"in {parquet_path}, found {len(ep_frames)}"
                 )
             shard_episodes.append(ep_frames)
