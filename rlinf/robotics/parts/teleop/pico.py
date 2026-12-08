@@ -52,17 +52,11 @@ def _rotvec_to_euler(action: np.ndarray, action_scale: Sequence[float]) -> np.nd
 
 @TeleopDevice.register("pico")
 class Pico(TeleopDevice):
-    """A PICO controller driving one arm, in whichever terms that arm takes.
+    """Map PICO controllers to the action parts declared by the environment.
 
-    One handheld controller, three ways to say what it means: an arm that
-    takes a delta gets :class:`PicoDelta`, one that takes an absolute pose gets
-    :class:`PicoTcp`, and one that takes joint positions gets
-    :class:`PicoJoint`. All are this class, so ``isinstance(device, Pico)``
-    holds whichever the env asked for, and everything that does not depend on
-    that choice -- the transport, the reading, the grip anchor -- lives here.
-
-    :meth:`from_config` picks between them. It is abstract, so the config name
-    resolves to the family rather than to any one variant.
+    Single-arm variants produce Cartesian deltas, absolute poses or joint
+    targets. The Tianji variant reads both controllers from one packet to
+    produce synchronized left and right TCP and gripper targets.
 
     Args:
         gripper: Whether this arm's action carries a gripper channel.
@@ -139,6 +133,14 @@ class Pico(TeleopDevice):
         from .group import TeleopEntry
 
         drives = options.get("drives")
+        if all(
+            facts.kinds.get(f"{side}.arm") is ActionKind.CARTESIAN_POSE_RPY
+            for side in ("left", "right")
+        ):
+            from rlinf.envs.real.tianji.pico import TianjiPico
+
+            return TianjiPico.from_config(cfg, options, facts)
+
         pico_cfg = dict(cfg.get("pico", {}))
         hold = bool(
             options.get(

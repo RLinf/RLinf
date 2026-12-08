@@ -17,8 +17,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -30,7 +29,6 @@ from gymnasium import spaces
 from rlinf.envs.real.utils.config import get_hardware_config
 from rlinf.robotics.actions import ActionKind, ActionPart
 from rlinf.robotics.discovery import RobotInfo
-from rlinf.robotics.parts.teleop import TeleopDevice
 from rlinf.robotics.parts.tianji.das import GRIPPER_MAX_M
 from rlinf.robotics.robots.tianji import TianjiConfig, TianjiRobot
 
@@ -73,6 +71,7 @@ class TianjiTCPEnv(gym.Env):
     """Actions are world XYZ (m), XYZ Euler (rad), and jaw aperture (m), left then right."""
 
     TELEOP = ("pico",)
+    TELEOP_STEP_KEYS = ("arm_tracking",)
     TELEOP_IN_DUMMY = True
 
     def action_parts(self) -> tuple[ActionPart, ...]:
@@ -87,13 +86,6 @@ class TianjiTCPEnv(gym.Env):
             ("left", "right"),
         )
 
-    @property
-    def teleop_device_types(self) -> dict[str, type[TeleopDevice]]:
-        """Select one synchronized two-hand receiver for this station."""
-        from .pico import TianjiPico
-
-        return {"pico": TianjiPico}
-
     def __init__(
         self,
         override_cfg: dict[str, Any],
@@ -103,7 +95,6 @@ class TianjiTCPEnv(gym.Env):
     ):
         super().__init__()
         self.config = TianjiTCPEnvConfig(**override_cfg)
-        self._tracking: tuple[bool, bool] | None = None
         if (
             not np.isfinite(self.config.step_frequency)
             or self.config.step_frequency <= 0
@@ -231,26 +222,18 @@ class TianjiTCPEnv(gym.Env):
             )
         return target
 
-    def get_teleop_context(self) -> dict[str, Any]:
-        """Supply one coherent measured hold to the bimanual PICO mapper."""
-        return {"hold_action": self.get_hold_action(), "step_period_s": self._period}
+    def get_bimanual_hold(self) -> tuple[np.ndarray, float]:
+        """Return one measured hold for both arms and the nominal step period (s)."""
+        return self.get_hold_action(), self._period
 
-    @contextmanager
-    def teleop_step_context(self, info: Mapping[str, Any]) -> Iterator[None]:
-        """Select which physical arms follow Cartesian targets during this PICO step."""
-        previous = self._tracking
-        self._tracking = info["arm_tracking"]
-        try:
-            yield
-        finally:
-            self._tracking = previous
-
-    def step(self, action: np.ndarray) -> tuple[dict, float, bool, bool, dict]:
+    def step(
+        self, action: np.ndarray, *, arm_tracking: tuple[bool, bool] | None = None
+    ) -> tuple[dict, float, bool, bool, dict]:
         """Apply one absolute target and return feedback sampled after that control interval."""
         target = prepare_tianji_action(
             action,
             allow_gripper_overshoot=self.config.allow_gripper_overshoot
-            and self._tracking is None,
+            and arm_tracking is None,
         )
         info = {}
         if self.station is None:
@@ -259,8 +242,8 @@ class TianjiTCPEnv(gym.Env):
         else:
             deadline = time.monotonic() + self._period
             command = {"arms": target}
-            if self._tracking is not None:
-                command["tracking"] = self._tracking
+            if arm_tracking is not None:
+                command["tracking"] = arm_tracking
             self._acted_since_reset = True
             reply = self.station.send_action(command)
             accepted = reply["arms"]
@@ -268,7 +251,7 @@ class TianjiTCPEnv(gym.Env):
                 info["ik_rejections"] = reply["ik_rejections"]
             time.sleep(max(0.0, deadline - time.monotonic()))
         info["accepted_action"] = accepted
-        if self._tracking is not None:
+        if arm_tracking is not None:
             info["intervene_action"] = accepted.copy()
         return self._observation(), 0.0, False, False, info
 

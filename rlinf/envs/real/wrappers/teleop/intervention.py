@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -148,10 +147,11 @@ class TeleopIntervention(gym.Wrapper):
         else:
             applied, overridden = action, False
 
-        # Some stations need per-arm clutch state for this command only.
-        scope = getattr(self.env.unwrapped, "teleop_step_context", None)
-        with scope(sample.info) if scope is not None else nullcontext():
-            obs, reward, terminated, truncated, info = self.env.step(applied)
+        step_kwargs = {
+            key: sample.info[key]
+            for key in getattr(self.env.unwrapped, "TELEOP_STEP_KEYS", ())
+        }
+        obs, reward, terminated, truncated, info = self.env.step(applied, **step_kwargs)
 
         if overridden:
             info.setdefault("intervene_action", applied)

@@ -27,8 +27,8 @@ from scipy.spatial.transform import Rotation
 from rlinf.envs.real.wrappers.teleop.facts import EnvFacts
 from rlinf.robotics.actions import ActionKind
 from rlinf.robotics.parts.base import Features, Observation
-from rlinf.robotics.parts.teleop import TeleopAction, TeleopDevice, TeleopEntry
-from rlinf.robotics.parts.transports.pico import R_PICO_TO_WORLD_ROT, PicoExpert
+from rlinf.robotics.parts.teleop import Pico, TeleopAction, TeleopEntry
+from rlinf.robotics.parts.transports.pico import R_PICO_TO_WORLD_ROT
 
 
 @dataclass(frozen=True)
@@ -98,7 +98,7 @@ def _bounded(delta: np.ndarray, limit: float) -> np.ndarray:
     return delta if length <= limit else delta * (limit / length)
 
 
-class TianjiPico(TeleopDevice):
+class TianjiPico(Pico):
     """One PICO reader produces synchronized absolute arm and gripper targets."""
 
     PRODUCES = {
@@ -107,11 +107,16 @@ class TianjiPico(TeleopDevice):
         "right.arm": ActionKind.CARTESIAN_POSE_RPY,
         "right.end_effector": ActionKind.GRIPPER,
     }
-    NEEDS = ("hold_action", "step_period_s")
+    NEEDS = ("bimanual_hold",)
     APPLIES_WHILE_IDLE = True
-    HOLD_WINDOW = 0.0
 
     def __init__(self, config: TianjiPicoConfig, layout: Mapping[str, slice]) -> None:
+        super().__init__(
+            zmq_addr=config.zmq_addr,
+            max_stale_s=config.max_stale_s,
+            require_timestamp=True,
+            control_threshold=config.grip_threshold,
+        )
         self.config = config
         self._layout = layout
         self.on_reset({})
@@ -126,20 +131,6 @@ class TianjiPico(TeleopDevice):
         if tuple(buttons or ()) != ("Y", "B"):
             raise ValueError("Tianji uses Y for the left gripper and B for the right.")
         return TeleopEntry(cls(TianjiPicoConfig(**settings), facts.layout))
-
-    def _open(self) -> PicoExpert:
-        cfg = self.config
-        return PicoExpert(
-            zmq_addr=cfg.zmq_addr,
-            max_stale_s=cfg.max_stale_s,
-            require_timestamp=True,
-            control_threshold=cfg.grip_threshold,
-        )
-
-    @property
-    def ready(self) -> bool:
-        """A connected reader can return a measured hold before the first packet."""
-        return self.is_connected
 
     @property
     def observation_features(self) -> Features:
@@ -227,14 +218,16 @@ class TianjiPico(TeleopDevice):
         return {key: target[self._layout[key]] for key in self.PRODUCES}
 
     def hold(self, context: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        return self._parts(context["hold_action"])
+        target, _ = context["bimanual_hold"]
+        return self._parts(target)
 
     def action(
         self, reading: Mapping[str, Any], context: Mapping[str, Any]
     ) -> TeleopAction:
         """Apply both hands from one validated packet to the measured station hold."""
+        hold, period = context["bimanual_hold"]
         now = time.monotonic()
-        dt = min(now - self._last_step, 2 * context["step_period_s"])
+        dt = min(now - self._last_step, 2 * period)
         self._last_step = now
         packet = reading["packet"]
         epoch = None if packet is None else packet["stream_epoch"]
@@ -242,9 +235,7 @@ class TianjiPico(TeleopDevice):
             self._reset_hands()
             self._epoch = epoch
 
-        target = np.array(context["hold_action"], dtype=np.float64, copy=True).reshape(
-            2, 7
-        )
+        target = np.array(hold, dtype=np.float64, copy=True).reshape(2, 7)
         active = False
         tracking = [False, False]
         if packet is not None:

@@ -81,15 +81,12 @@ class ComposedTeleop(TeleopDevice):
         ("joint_positions", "get_joint_positions"),
         ("gripper_open", "get_gripper_open"),
         ("hand_reset_pose", "get_hand_reset_pose"),
+        ("bimanual_hold", "get_bimanual_hold"),
     )
 
     @classmethod
     def context_from(cls, env: gym.Env) -> dict[str, Any]:
         """Collect the context an environment exposes to its devices."""
-        # Coupled stations can supply all device context from one feedback sample.
-        snapshot = getattr(env.unwrapped, "get_teleop_context", None)
-        if snapshot is not None:
-            return snapshot()
         context: dict[str, Any] = {}
         for key, getter in cls.CONTEXT_GETTERS:
             try:

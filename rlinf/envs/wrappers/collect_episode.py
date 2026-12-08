@@ -577,12 +577,10 @@ class CollectEpisode(gym.Wrapper):
             else:
                 buf = self._buffers[env_idx]
                 buf["observations"].append(env_obs)
-                recorded_action = (
-                    self._copy(env_info[self.pickle_action_key])
-                    if self.pickle_action_key is not None
-                    else self._slice_copy(action, env_idx)
-                )
-                buf["actions"].append(recorded_action)
+                if self.pickle_action_key is None:
+                    buf["actions"].append(self._slice_copy(action, env_idx))
+                else:
+                    buf["actions"].append(env_info[self.pickle_action_key])
                 buf["rewards"].append(self._slice_copy(reward, env_idx))
                 buf["terminated"].append(self._slice_copy(terminated, env_idx))
                 buf["truncated"].append(self._slice_copy(truncated, env_idx))

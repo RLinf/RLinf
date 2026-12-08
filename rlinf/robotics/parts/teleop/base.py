@@ -67,6 +67,7 @@ CONTEXT_KEYS = (
     "joint_positions",
     "gripper_open",
     "hand_reset_pose",
+    "bimanual_hold",
 )
 
 
