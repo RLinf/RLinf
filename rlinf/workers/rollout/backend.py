@@ -53,6 +53,10 @@ class RlinfContext:
     placement: ModelParallelComponentPlacement
     cfg: DictConfig
     model_instance_id: int
+    # Optional explicit ``tp_rank -> actor_rank`` override used when scaling out
+    # new rollout instances dynamically without disturbing existing RankMapper
+    # assignments. ``None`` keeps the static RankMapper path unchanged.
+    actor_weight_rank_map: Optional[dict[int, int]] = None
 
 
 class RolloutBackend(ABC):

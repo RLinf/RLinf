@@ -1562,3 +1562,38 @@ def test_real_length_groups_keep_versions_through_buffer_release():
         assert actual.task_name == "searchr1"
         assert actual.group_metadata().earliest_version == actual.version_start[0]
         assert list(map(len, actual.to_actor_batch()["advantages"])) == [3, 6]
+
+
+def test_update_capacity_updates_limits_and_wakes_admission():
+    buffer = RolloutBuffer(
+        _cfg(rollout_batch_size=2, max_inflight_groups=4, max_buffered_groups=4),
+        _ToyDataset(8),
+    )
+    buffer._admission_event.clear()
+    updated = buffer.update_capacity(max_inflight_groups=12, max_buffered_groups=10)
+    assert updated == (12, 10)
+    assert buffer.max_inflight_groups == 12
+    assert buffer.max_buffered_groups == 10
+    assert buffer._admission_event.is_set()
+
+    # Partial update preserves untouched limit
+    updated_partial = buffer.update_capacity(max_inflight_groups=8)
+    assert updated_partial == (8, 10)
+
+    with pytest.raises(ValueError, match="max_inflight_groups"):
+        buffer.update_capacity(max_inflight_groups=0)
+    with pytest.raises(ValueError, match="max_buffered_groups"):
+        buffer.update_capacity(max_buffered_groups=1)
+
+
+def test_rollout_buffer_worker_update_capacity():
+    cfg = _cfg(rollout_batch_size=2, max_inflight_groups=3, max_buffered_groups=4)
+    with mock.patch.object(Worker, "__init__", return_value=None):
+        worker = RolloutBufferWorker(cfg, _ToyDataset(num_samples=8))
+    worker.log_info = lambda *_args, **_kwargs: None
+    result = asyncio.run(
+        worker.update_capacity(max_inflight_groups=9, max_buffered_groups=6)
+    )
+    assert result == (9, 6)
+    assert worker.buffer.max_inflight_groups == 9
+    assert worker.buffer.max_buffered_groups == 6
