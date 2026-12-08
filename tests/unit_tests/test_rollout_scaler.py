@@ -453,7 +453,7 @@ class TestActorDynamicRolloutTargets:
 
         actor = object.__new__(FSDPActor)
         actor._rank = 0
-        actor.is_disaggregated = True
+        actor._component_placement = SimpleNamespace(is_disaggregated=True)
         actor._weight_dst_rank_in_rollout = [(0, 0), (1, 0)]
         actor.log_info = lambda *_args, **_kwargs: None
 
