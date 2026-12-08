@@ -15,19 +15,19 @@
 import asyncio
 import os
 import threading
+import zipfile
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 from rlinf.config import SupportedModel
-from rlinf.data.datasets.dagger import (
-    RollingLeRobotDataset,
-    build_dataloader_from_dataset,
-)
+from rlinf.data.datasets.dagger import build_dataloader_from_dataset
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import TrajectoryReplayBuffer
+from rlinf.models import get_model
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils import drq
@@ -57,11 +57,29 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         self._next_lerobot_archive_id = 0
         self._pending_archive_path: str | None = None
         self._pending_archive_episodes: list[list[dict]] = []
-        self._pending_archive_lock = threading.Lock()
+        self._pending_archive_lock = threading.RLock()
         self._lerobot_loader_lock = threading.Lock()
         self._lerobot_resume_done = True
         self._lerobot_resume_thread: threading.Thread | None = None
         self._lerobot_resume_error: Exception | None = None
+
+    def model_provider_func(self) -> torch.nn.Module:
+        model_cfg = self.cfg.actor.model.copy()
+        with open_dict(model_cfg):
+            model_cfg.setdefault("task", "dagger")
+        model = get_model(model_cfg)
+        if model is None:
+            return super().model_provider_func()
+        checkpoint = self.cfg.runner.get("ckpt_path")
+        if checkpoint:
+            state_dict = torch.load(
+                checkpoint,
+                map_location="cpu",
+                weights_only=True,
+                mmap=zipfile.is_zipfile(checkpoint),
+            )
+            model.load_state_dict(state_dict)
+        return model
 
     def _online_lerobot_cfg(self) -> DictConfig:
         return OmegaConf.select(
@@ -76,9 +94,11 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             raise ValueError(
                 "algorithm.dagger.online_lerobot.lerobot_num_workers must be non-negative."
             )
-        self.dataset = RollingLeRobotDataset(
+        self.dataset = self.model.build_dagger_dataset(
             root_dir=self.cfg.algorithm.dagger.online_lerobot.data_path,
-            chunk_size=self.cfg.actor.model.num_action_chunks,
+            chunk_size=online_lerobot_cfg.get(
+                "training_action_horizon", self.cfg.actor.model.num_action_chunks
+            ),
             min_frames=online_lerobot_cfg.get("min_frames", 1),
             wait_interval_s=online_lerobot_cfg.get("wait_interval_s", 10.0),
             require_all_intervene=self.cfg.algorithm.dagger.get(
@@ -112,6 +132,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 shard_id = int(child.name.removeprefix("id_"))
             except ValueError:
                 continue
+            # Incomplete archives also reserve their directory's ID.
+            self._next_lerobot_archive_id = max(
+                self._next_lerobot_archive_id, shard_id + 1
+            )
             shard_info = self.dataset.archived_shard_info(child)
             if shard_info is None:
                 self.log_info(f"Skipping invalid LeRobot resume shard: {child}")
@@ -380,11 +404,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """
         if not ep_frames:
             return
-        with self._pending_archive_lock:
-            archive_path = self._current_archive_path()
-        self.dataset.append_episode_to_memory(archive_path, ep_frames)
         should_archive = False
         with self._pending_archive_lock:
+            archive_path = self._current_archive_path()
+            self.dataset.append_episode_to_memory(archive_path, ep_frames)
             self._pending_archive_episodes.append(ep_frames)
             self._next_lerobot_archive_id += 1
             finalize_interval = OmegaConf.select(
@@ -407,37 +430,38 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self._pending_archive_path = None
             self._pending_archive_episodes = []
 
-        from rlinf.data.storage.lerobot import LeRobotDatasetWriter
+            from rlinf.data.storage.lerobot import LeRobotDatasetWriter
 
-        writer = LeRobotDatasetWriter()
-        first = pending_episodes[0][0]
-        wrist_image_keys = self._collect_lerobot_image_keys(first, "wrist_image")
-        extra_view_image_keys = self._collect_lerobot_image_keys(
-            first, "extra_view_image"
-        )
-        writer.create(
-            repo_id=archive_path,
-            robot_type=OmegaConf.select(
-                self.cfg, "algorithm.dagger.online_lerobot.robot_type", default="panda"
-            ),
-            fps=int(
-                OmegaConf.select(
-                    self.cfg, "algorithm.dagger.online_lerobot.fps", default=10
-                )
-            ),
-            image_shape=first["image"].shape if "image" in first else None,
-            state_dim=int(first["state"].shape[-1]),
-            action_dim=int(first["actions"].shape[-1]),
-            has_image="image" in first,
-            wrist_image_keys=wrist_image_keys,
-            extra_view_image_keys=extra_view_image_keys,
-            has_intervene_flag="intervene_flag" in first,
-            has_segment_id="segment_id" in first,
-        )
-        for ep_frames in pending_episodes:
-            writer.add_episode(ep_frames)
-        writer.finalize()
+            writer = LeRobotDatasetWriter()
+            first = pending_episodes[0][0]
+            wrist_image_keys = self._collect_lerobot_image_keys(first, "wrist_image")
+            extra_view_image_keys = self._collect_lerobot_image_keys(
+                first, "extra_view_image"
+            )
+            writer.create(
+                repo_id=archive_path,
+                robot_type=OmegaConf.select(
+                    self.cfg, "algorithm.dagger.online_lerobot.robot_type", default="panda"
+                ),
+                fps=int(
+                    OmegaConf.select(
+                        self.cfg, "algorithm.dagger.online_lerobot.fps", default=10
+                    )
+                ),
+                image_shape=first["image"].shape if "image" in first else None,
+                state_dim=int(first["state"].shape[-1]),
+                action_dim=int(first["actions"].shape[-1]),
+                has_image="image" in first,
+                wrist_image_keys=wrist_image_keys,
+                extra_view_image_keys=extra_view_image_keys,
+                has_intervene_flag="intervene_flag" in first,
+                has_segment_id="segment_id" in first,
+            )
+            for ep_frames in pending_episodes:
+                writer.add_episode(ep_frames)
+            writer.finalize()
 
+    @Worker.timer("prepare_sft_inputs")
     def _prepare_sft_batch(self, batch):
         """Prepare model-specific DAgger training inputs."""
         if not self.enable_online_lerobot:
@@ -487,31 +511,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 drq.apply_drq(batch["next_obs"], pad=4)
             train_micro_batch_list[idx] = batch
 
-        self.optimizer.zero_grad()
-        gbs_actor_loss = []
-        for mb_idx, batch in enumerate(train_micro_batch_list):
-            backward_ctx = self.before_micro_batch(
-                self.model,
-                is_last_micro_batch=(mb_idx + 1) == self.gradient_accumulation,
-            )
-            with self.amp_context:
-                actor_loss = self.forward_actor(batch["forward_inputs"])
-            actor_loss = actor_loss / self.gradient_accumulation
-            with backward_ctx:
-                self.grad_scaler.scale(actor_loss).backward()
-            gbs_actor_loss.append(actor_loss.item() * self.gradient_accumulation)
-
-        actor_grad_norm = self.model.clip_grad_norm_(
-            max_norm=self.cfg.actor.optim.clip_grad
+        return self._update_sft_batches(
+            (batch["forward_inputs"] for batch in train_micro_batch_list),
+            self.gradient_accumulation,
         )
-        self.optimizer.step()
-        self.lr_scheduler.step()
-
-        return {
-            "dagger/actor_loss": np.mean(gbs_actor_loss),
-            "actor/lr": self.optimizer.param_groups[0]["lr"],
-            "actor/grad_norm": actor_grad_norm,
-        }
 
     def update_lerobot_one_epoch(self):
         """Run one LeRobot update epoch."""
@@ -523,45 +526,82 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     next(self._lerobot_iter) for _ in range(num_batches)
                 ]
             for idx, batch in enumerate(train_micro_batch_list):
-                batch = put_tensor_device(batch, device=self.device)
                 if self.enable_drq:
+                    batch = put_tensor_device(batch, device=self.device)
                     drq.apply_drq(batch["curr_obs"], pad=4)
+                else:
+                    batch = self.model.stage_lerobot_sft_batch(batch, self.device)
                 train_micro_batch_list[idx] = batch
 
-        self.optimizer.zero_grad()
-        gbs_actor_loss = []
-
-        for idx, batch in enumerate(train_micro_batch_list):
-            # set the gradient accumulation backward_ctx
-            backward_ctx = self.before_micro_batch(
-                self.model,
-                is_last_micro_batch=(idx + 1) == num_batches,
-            )
-
-            with self.amp_context:
-                actor_loss = self.forward_actor(batch)
-
-            actor_loss = actor_loss / num_batches
-            with backward_ctx:
-                self.grad_scaler.scale(actor_loss).backward()
-            gbs_actor_loss.append(actor_loss.item() * num_batches)
-
-        actor_grad_norm = self.model.clip_grad_norm_(
-            max_norm=self.cfg.actor.optim.clip_grad
-        )
-        self.optimizer.step()
-        self.lr_scheduler.step()
-
+        result = self._update_sft_batches(train_micro_batch_list, num_batches)
         with self._lerobot_loader_lock:
             self._data_epoch += 1
             if hasattr(self._lerobot_loader.sampler, "set_epoch"):
                 self._lerobot_loader.sampler.set_epoch(self._data_epoch)
             self._lerobot_iter = iter(self._lerobot_loader)
-        return {
-            "dagger/actor_loss": np.mean(gbs_actor_loss),
-            "actor/lr": self.optimizer.param_groups[0]["lr"],
-            "actor/grad_norm": actor_grad_norm,
+        return result
+
+    @staticmethod
+    def _loss_and_metrics(
+        output: torch.Tensor | dict,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Keep the native loss graph and snapshot metrics for later reporting."""
+        if not isinstance(output, dict):
+            return output, {}
+        metrics = {
+            f"dagger/{key}": value.detach().to(torch.float32, copy=True).reshape(())
+            for key, value in output.items()
+            if key != "loss" and torch.is_tensor(value) and value.numel() == 1
         }
+        return output["loss"], metrics
+
+    def _update_sft_batches(self, batches: Iterable[dict], num_batches: int) -> dict:
+        self.optimizer.zero_grad()
+        logged_batches = []
+        for idx, batch in enumerate(batches):
+            backward_ctx = self.before_micro_batch(
+                self.model, is_last_micro_batch=(idx + 1) == num_batches
+            )
+            with backward_ctx:
+                with self.amp_context:
+                    loss, step_metrics = self._loss_and_metrics(
+                        self.forward_actor(batch)
+                    )
+                loss = loss / num_batches
+                self.grad_scaler.scale(loss).backward()
+            logged_batches.append((loss.detach().reshape(()), step_metrics))
+
+        grad_norm, _ = self.optimizer_step()
+        successful = bool(torch.isfinite(torch.as_tensor(grad_norm)).all())
+        if successful:
+            self.lr_scheduler.step()
+            self.update_step = self.lr_scheduler.last_epoch
+            self.model.on_dagger_optimizer_step(self.update_step)
+        self.optimizer.zero_grad(set_to_none=True)
+        # Defer host reads until the optimizer has finished with the gradients.
+        actor_losses = []
+        metrics = {}
+        for scaled_loss, step_metrics in logged_batches:
+            scalars = [scaled_loss, *step_metrics.values()]
+            if all(
+                type(value) is torch.Tensor and value.device == scaled_loss.device
+                for value in scalars
+            ):
+                loss_value, *metric_values = torch.stack(scalars).tolist()
+            else:
+                loss_value, *metric_values = [value.item() for value in scalars]
+            actor_losses.append(loss_value * num_batches)
+            append_to_dict(metrics, dict(zip(step_metrics, metric_values, strict=True)))
+        result = {key: float(np.mean(values)) for key, values in metrics.items()}
+        result.update(
+            {
+                "dagger/update_skipped": float(not successful),
+                "dagger/actor_loss": np.mean(actor_losses),
+                "actor/lr": self.optimizer.param_groups[0]["lr"],
+                "actor/grad_norm": grad_norm,
+            }
+        )
+        return result
 
     def process_train_metrics(self, metrics):
         """Aggregate DAgger training and replay-buffer metrics."""
@@ -661,11 +701,10 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         for _ in range(update_epoch):
             metrics_data = self.update_one_epoch()
             append_to_dict(metrics, metrics_data)
-            self.update_step += 1
 
-        torch.cuda.synchronize()
+        self.torch_platform.synchronize()
         torch.distributed.barrier()
-        torch.cuda.empty_cache()
+        self.torch_platform.empty_cache()
         return self.process_train_metrics(metrics)
 
     @Worker.timer("actor/compute_adv")
@@ -715,3 +754,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 load_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
             )
             self.replay_buffer.load_checkpoint(buffer_load_path)
+
+        self.update_step = max(0, int(self.lr_scheduler.last_epoch))
+        self.optimizer_steps = self.update_step
+        self.model.on_dagger_optimizer_step(self.update_step, restored=True)

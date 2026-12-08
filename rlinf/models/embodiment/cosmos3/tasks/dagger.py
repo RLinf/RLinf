@@ -16,70 +16,78 @@
 
 from __future__ import annotations
 
-import asyncio
 import bisect
 import json
 import math
-import queue
 import random
-import threading
-import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from omegaconf import open_dict
 
 from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
-from rlinf.models import get_model
-from rlinf.models.embodiment.cosmos3 import load_inference_checkpoint
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
 from rlinf.models.embodiment.cosmos3.transforms import (
     CONCAT_VIEW_DESCRIPTION,
     as_uint8_bhwc,
     resize_camera_frames,
 )
-from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
-from rlinf.scheduler import Worker
-from rlinf.utils import drq
 from rlinf.utils.logging import get_logger
-from rlinf.utils.metric_utils import append_to_dict
-from rlinf.utils.nested_dict_process import put_tensor_device, split_dict_to_chunk
-from rlinf.utils.utils import collect_param_names_need_sync
-from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
-    AsyncEmbodiedDAGGERFSDPPolicy,
-)
-from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+from rlinf.utils.nested_dict_process import put_tensor_device
 
 logger = get_logger()
 
 
-def _weight_sync_param_names(module: torch.nn.Module) -> list[str]:
-    """Resolve Cosmos checkpoint-wrapper names in the outermost model state dict."""
-    named_tensors = dict(module.named_parameters(remove_duplicate=False))
-    named_tensors.update(module.named_buffers(remove_duplicate=False))
-    serialized_names: dict[int, list[str]] = {}
-    for name, tensor in module.state_dict(keep_vars=True).items():
-        serialized_names.setdefault(id(tensor), []).append(name)
-
-    # Activation checkpoint wrappers can rename tensors in the state dict.
-    # Include every serialized alias of the weights selected by the FSDP syncer.
-    return list(
-        dict.fromkeys(
-            alias
-            for name in collect_param_names_need_sync(module)
-            for alias in serialized_names[id(named_tensors[name])]
-        )
-    )
-
-
 class Cosmos3DAgger(Cosmos3Policy):
     """Train the native Cosmos3 policy on expert-labeled LeRobot windows."""
+
+    def build_dagger_dataset(self, **kwargs: Any) -> Cosmos3RollingLeRobotDataset:
+        """Sample full action and video windows for the joint objective."""
+        joint = self._rollout_config.get("sft_objective") == "joint"
+        window_size = kwargs.get("window_size")
+        return Cosmos3RollingLeRobotDataset(
+            **kwargs,
+            vision_horizon=kwargs["chunk_size"] if joint else 0,
+            require_full_window=joint,
+            keep_uint8_images=(
+                joint
+                and not kwargs.get("require_all_intervene", False)
+                and window_size is not None
+                and int(window_size) > 0
+            ),
+        )
+
+    def stage_lerobot_sft_batch(
+        self, batch: dict[str, Any], device: torch.device | str | int
+    ) -> dict[str, Any]:
+        """Stage actions now and transfer camera frames when packing each video."""
+        prepared = {
+            key: batch[key]
+            for key in (
+                "task",
+                "image",
+                "wrist_image",
+                "vision_images",
+                "vision_wrist_images",
+                "vision_valid",
+                "actions_is_pad",
+            )
+            if key in batch
+        }
+        if "actions" in batch:
+            prepared["actions"] = put_tensor_device(batch["actions"], device=device)
+        return prepared
+
+    def set_global_step(self, step: int, *, update_ema: bool = True) -> None:
+        """The DAgger optimizer owns the model step independently of rollout versions."""
+
+    def on_dagger_optimizer_step(self, step: int, *, restored: bool = False) -> None:
+        """Restore the optimizer clock or update EMA after a successful step."""
+        super().set_global_step(step, update_ema=not restored)
 
     def prepare_lerobot_sft_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Pack LeRobot expert actions and cameras for native Cosmos3 supervision."""
@@ -525,314 +533,3 @@ class Cosmos3RollingLeRobotDataset(RollingLeRobotDataset):
 
     def get_stats(self) -> dict[str, Any]:
         return {**super().get_stats(), "require_full_window": self.require_full_window}
-
-
-class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
-    """Train on expert actions and optional future video with the native Cosmos loss."""
-
-    def model_provider_func(self) -> torch.nn.Module:
-        model_cfg = self.cfg.actor.model
-        # Older DAgger configurations predate the model task field.
-        if "task" not in model_cfg:
-            model_cfg = model_cfg.copy()
-            with open_dict(model_cfg):
-                model_cfg.task = "dagger"
-        model = get_model(model_cfg)
-        checkpoint = self.cfg.runner.get("ckpt_path")
-        if checkpoint:
-            load_inference_checkpoint(model, checkpoint)
-        # Checkpoint wrappers serialize different names from named_parameters().
-        self._cosmos_sync_names = _weight_sync_param_names(model)
-        return model
-
-    def init_worker(self):
-        super().init_worker()
-        self.param_names_need_sync = self._cosmos_sync_names
-        del self._cosmos_sync_names
-
-    def _build_lerobot_dataset(self):
-        cfg = self._online_lerobot_cfg()
-        self._lerobot_resume_num_workers = int(cfg.get("lerobot_num_workers", 0))
-        if self._lerobot_resume_num_workers < 0:
-            raise ValueError(
-                "algorithm.dagger.online_lerobot.lerobot_num_workers must be non-negative."
-            )
-        only_expert = self.cfg.algorithm.dagger.get("only_save_expert", False)
-        model_cfg = self.cfg.actor.model
-        horizon = cfg.get("training_action_horizon", model_cfg.num_action_chunks)
-        joint = model_cfg.get("sft_objective") == "joint"
-        window_size = cfg.get("rolling_lerobot_window_size")
-        self.dataset = Cosmos3RollingLeRobotDataset(
-            root_dir=cfg.data_path,
-            min_frames=cfg.get("min_frames", 1),
-            wait_interval_s=cfg.get("wait_interval_s", 10.0),
-            require_all_intervene=only_expert,
-            window_size=window_size,
-            in_memory_mode=True,
-            fps=int(cfg.get("fps", 10)),
-            chunk_size=horizon,
-            vision_horizon=horizon if joint else 0,
-            require_full_window=joint,
-            keep_uint8_images=(
-                joint
-                and not only_expert
-                and window_size is not None
-                and int(window_size) > 0
-            ),
-        )
-
-    def _discover_lerobot_resume_shards(self) -> list[dict]:
-        # Incomplete shard directories also occupy IDs, even though they cannot be read.
-        rank_dir = Path(self._online_lerobot_cfg().data_path) / f"rank_{self._rank}"
-        for child in rank_dir.glob("id_*"):
-            if not child.is_dir():
-                continue
-            try:
-                shard_id = int(child.name.removeprefix("id_"))
-            except ValueError:
-                continue
-            self._next_lerobot_archive_id = max(
-                self._next_lerobot_archive_id, shard_id + 1
-            )
-        return super()._discover_lerobot_resume_shards()
-
-    @Worker.timer("prepare_sft_inputs")
-    def _prepare_sft_batch(self, batch):
-        return super()._prepare_sft_batch(batch)
-
-    def set_global_step(self, global_step: int) -> None:
-        """Publish the rollout version. The optimizer owns the model step."""
-        self.version = global_step
-
-    def update_buffer_one_epoch(self):
-        """Run one replay-buffer update epoch for DAgger."""
-        global_batch_size_per_rank = (
-            self.cfg.actor.global_batch_size // self._world_size
-        )
-        with self.worker_timer("sample"):
-            global_batch = self.replay_buffer.sample(
-                num_chunks=global_batch_size_per_rank
-            )
-
-        train_micro_batch_list = split_dict_to_chunk(
-            global_batch,
-            global_batch_size_per_rank // self.cfg.actor.micro_batch_size,
-        )
-        for idx, batch in enumerate(train_micro_batch_list):
-            batch = put_tensor_device(batch, device=self.device)
-            if self.enable_drq:
-                drq.apply_drq(batch["curr_obs"], pad=4)
-                drq.apply_drq(batch["next_obs"], pad=4)
-            train_micro_batch_list[idx] = batch
-
-        return self._update_sft_batches(
-            (batch["forward_inputs"] for batch in train_micro_batch_list),
-            self.gradient_accumulation,
-        )
-
-    def update_lerobot_one_epoch(self):
-        """Run one LeRobot update epoch."""
-
-        with self.worker_timer("prepare_micro_batches"):
-            with self._lerobot_loader_lock:
-                num_batches = len(self._lerobot_loader)
-                train_micro_batch_list = [
-                    next(self._lerobot_iter) for _ in range(num_batches)
-                ]
-            for idx, batch in enumerate(train_micro_batch_list):
-                train_micro_batch_list[idx] = self._stage_lerobot_batch(batch)
-
-        result = self._update_sft_batches(train_micro_batch_list, num_batches)
-        with self._lerobot_loader_lock:
-            self._data_epoch += 1
-            if hasattr(self._lerobot_loader.sampler, "set_epoch"):
-                self._lerobot_loader.sampler.set_epoch(self._data_epoch)
-            self._lerobot_iter = iter(self._lerobot_loader)
-        return result
-
-    def _stage_lerobot_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
-        if self.enable_drq:
-            batch = put_tensor_device(batch, device=self.device)
-            drq.apply_drq(batch["curr_obs"], pad=4)
-            return batch
-        # Video packing moves pixels. Sequence plans read the padding mask on the CPU.
-        prepared = {
-            key: batch[key]
-            for key in (
-                "task",
-                "image",
-                "wrist_image",
-                "vision_images",
-                "vision_wrist_images",
-                "vision_valid",
-                "actions_is_pad",
-            )
-            if key in batch
-        }
-        if "actions" in batch:
-            prepared["actions"] = put_tensor_device(
-                batch["actions"], device=self.device
-            )
-        return prepared
-
-    @staticmethod
-    def _loss_and_metrics(
-        output: torch.Tensor | dict,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Keep the native loss graph and snapshot metrics for later reporting."""
-        if not isinstance(output, dict):
-            return output, {}
-        metrics = {
-            f"dagger/{key}": value.detach().to(torch.float32, copy=True).reshape(())
-            for key, value in output.items()
-            if key != "loss" and torch.is_tensor(value) and value.numel() == 1
-        }
-        return output["loss"], metrics
-
-    def _update_sft_batches(self, batches: Iterable[dict], num_batches: int) -> dict:
-        self.optimizer.zero_grad()
-        logged_batches = []
-        for idx, batch in enumerate(batches):
-            backward_ctx = self.before_micro_batch(
-                self.model, is_last_micro_batch=(idx + 1) == num_batches
-            )
-            with backward_ctx:
-                with self.amp_context:
-                    loss, step_metrics = self._loss_and_metrics(
-                        self.forward_actor(batch)
-                    )
-                loss = loss / num_batches
-                self.grad_scaler.scale(loss).backward()
-            logged_batches.append((loss.detach().reshape(()), step_metrics))
-
-        grad_norm, _ = self.optimizer_step()
-        successful = bool(torch.isfinite(torch.as_tensor(grad_norm)).all())
-        if successful:
-            self.lr_scheduler.step()
-            self.model.set_global_step(self.lr_scheduler.last_epoch)
-        self.optimizer.zero_grad(set_to_none=True)
-        # Defer host reads until the optimizer has finished with the gradients.
-        actor_losses = []
-        metrics = {}
-        for scaled_loss, step_metrics in logged_batches:
-            scalars = [scaled_loss, *step_metrics.values()]
-            if all(
-                type(value) is torch.Tensor and value.device == scaled_loss.device
-                for value in scalars
-            ):
-                loss_value, *metric_values = torch.stack(scalars).tolist()
-            else:
-                loss_value, *metric_values = [value.item() for value in scalars]
-            actor_losses.append(loss_value * num_batches)
-            append_to_dict(metrics, dict(zip(step_metrics, metric_values, strict=True)))
-        result = {key: float(np.mean(values)) for key, values in metrics.items()}
-        result.update(
-            {
-                "dagger/update_skipped": float(not successful),
-                "dagger/actor_loss": np.mean(actor_losses),
-                "actor/lr": self.optimizer.param_groups[0]["lr"],
-                "actor/grad_norm": grad_norm,
-            }
-        )
-        return result
-
-    def load_checkpoint(self, load_base_path):
-        super().load_checkpoint(load_base_path)
-        # The scheduler advances only when the native optimizer update succeeds.
-        self.update_step = max(0, int(self.lr_scheduler.last_epoch))
-        self.optimizer_steps = self.update_step
-        self.model.set_global_step(self.update_step, update_ema=False)
-
-
-class Cosmos3AsyncDAggerActor(AsyncEmbodiedDAGGERFSDPPolicy, Cosmos3DAggerActor):
-    """Collect online episodes while the Cosmos student trains."""
-
-    def __init__(self, cfg):
-        super().__init__(cfg)
-        self._lerobot_ingest_lock = threading.RLock()
-        self._receiver_future = None
-
-    async def recv_rollout_trajectories(self, input_channel):
-        if self.should_stop or input_channel is None:
-            return
-        if self._receiver_future is None:
-            receive = self._recv_lerobot_thread_main
-            if not self.enable_online_lerobot:
-                self._recv_queue = queue.Queue()
-                receive = self._recv_rollout_thread_main
-            # Keep the receive RPC alive so the runner can join the final archive write.
-            self._receiver_future = asyncio.get_running_loop().run_in_executor(
-                None, receive, input_channel
-            )
-        await self._receiver_future
-
-    def _recv_lerobot_thread_main(self, input_channel):
-        try:
-            super()._recv_lerobot_thread_main(input_channel)
-        finally:
-            self._archive_pending_lerobot_episodes()
-
-    def _append_lerobot_episode(self, ep_frames):
-        # Checkpointing must not rotate the shard while an episode is being appended.
-        with self._lerobot_ingest_lock:
-            return super()._append_lerobot_episode(ep_frames)
-
-    def _archive_pending_lerobot_episodes(self):
-        with self._lerobot_ingest_lock:
-            return super()._archive_pending_lerobot_episodes()
-
-    def _recv_rollout_thread_main(self, input_channel):
-        split_num = self._rollout_geometry.shards_per_actor()
-        while not self.should_stop:
-            received_any = False
-            for _ in range(split_num):
-                if self.should_stop:
-                    break
-                try:
-                    trajectory = input_channel.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                self._recv_queue.put(trajectory)
-                received_any = True
-            if not received_any:
-                time.sleep(0.1)
-
-    async def _wait_for_replay_buffer_ready(self, min_buffer_size: int):
-        while not self.should_stop:
-            self._drain_received_trajectories(
-                max_trajectories=self.cfg.actor.get("recv_drain_max_trajectories", 1024)
-            )
-            if await self.replay_buffer.is_ready_async(min_buffer_size):
-                break
-            await asyncio.sleep(1)
-        if self.should_stop:
-            raise asyncio.CancelledError
-
-    async def run_training(self):
-        if self.should_stop:
-            return {}
-        try:
-            return await super().run_training()
-        except asyncio.CancelledError:
-            if self.should_stop:
-                return {}
-            raise
-
-    async def stop(self):
-        self.should_stop = True
-        if self._receiver_future is not None:
-            await self._receiver_future
-        elif self.enable_online_lerobot:
-            await asyncio.to_thread(self._archive_pending_lerobot_episodes)
-
-
-class Cosmos3AsyncDAggerRunner(AsyncEmbodiedRunner):
-    """Publish Cosmos3 actor versions with each rollout weight sync."""
-
-    def update_rollout_weights(self, no_wait: bool = False) -> None:
-        self.actor.set_global_step(self.global_step).wait()
-        super().update_rollout_weights(no_wait=no_wait)
-
-    def run(self) -> None:
-        super().run()
-        self._finish_run()
