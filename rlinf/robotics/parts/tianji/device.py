@@ -482,6 +482,19 @@ class TianjiDevice(Arm):
     def get_observation(self) -> Observation:
         return self._session().observation()
 
+    def get_hold_action(self) -> np.ndarray:
+        """Read both measured TCP poses and commanded apertures from one snapshot."""
+        session = self._session()
+        with session.condition:
+            snapshot = session.snapshot
+            target = snapshot["state"].copy()
+            target[6::7] = snapshot["gripper_targets"]
+        if not np.isfinite(target).all():
+            raise ValueError(
+                "Tianji hold requires finite TCP feedback and gripper targets."
+            )
+        return target
+
     def get_collection_start_observation(self) -> Observation:
         """Verify and return the same measured snapshot that the policy will receive."""
         session = self._session()

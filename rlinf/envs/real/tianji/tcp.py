@@ -213,14 +213,7 @@ class TianjiTCPEnv(gym.Env):
         """Hold measured TCPs while preserving each gripper's current command."""
         if self.station is None:
             return self._dummy_state.copy()
-        snapshot = self.station.get_observation()
-        target = snapshot["state"].copy()
-        target[_GRIPPERS] = snapshot["gripper_targets"]
-        if not np.isfinite(target).all():
-            raise ValueError(
-                "Tianji hold requires finite TCP feedback and gripper targets."
-            )
-        return target
+        return self.station.get_hold_action()
 
     def get_bimanual_hold(self) -> tuple[np.ndarray, float]:
         """Return one measured hold for both arms and the nominal step period (s)."""
