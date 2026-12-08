@@ -1645,6 +1645,8 @@ def validate_embodied_cfg(cfg):
         _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
     model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
     algorithm_cfg = cfg.get("algorithm", {}) or {}
+    if not only_eval and cfg.get("algorithm", None) is not None:
+        _validate_ppo_clip_cfg(cfg.algorithm)
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)
@@ -3481,6 +3483,13 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
         get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
 
 
+def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
+    """Validate PPO dual-clip and log-ratio clipping options."""
+    from rlinf.algorithms.utils import validate_ppo_clip_cfg
+
+    validate_ppo_clip_cfg(algorithm_cfg)
+
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
@@ -3592,6 +3601,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             )
         if cfg.runner.task_type != "offline" and cfg.get("algorithm", None) is not None:
             _validate_loss_agg_cfg(cfg.algorithm)
+            _validate_ppo_clip_cfg(cfg.algorithm)
 
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."

@@ -17,7 +17,11 @@ from typing import Callable, Optional
 import torch
 
 from rlinf.algorithms.registry import register_policy_loss
-from rlinf.algorithms.utils import apply_importance_sampling_correction, huber_loss
+from rlinf.algorithms.utils import (
+    apply_importance_sampling_correction,
+    huber_loss,
+    resolve_clip_ratio_c,
+)
 from rlinf.utils.metric_utils import (
     compute_critic_explained_variance_stats,
 )
@@ -104,8 +108,8 @@ def compute_decoupled_ppo_actor_loss(
     pg_loss2 = -advantages * clipped_proximal_ratio
     pg_loss = torch.max(pg_loss1, pg_loss2)
 
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     if clip_ratio_c is not None:
-        assert clip_ratio_c > 1.0, clip_ratio_c
         pg_loss3 = torch.sign(advantages) * clip_ratio_c * advantages
         dual_clip_mask = pg_loss3.detach() < pg_loss.detach()
         pg_loss = torch.min(pg_loss, pg_loss3)
@@ -247,6 +251,7 @@ def compute_ppo_actor_loss(
             "actor/dual_cliped_ratio": torch.tensor(0.0, device=logprobs.device),
             "actor/approx_kl": torch.tensor(0.0, device=logprobs.device),
             "actor/clip_fraction": torch.tensor(0.0, device=logprobs.device),
+            "actor/dual_clip_fraction": torch.tensor(0.0, device=logprobs.device),
         }
 
     if loss_mask is None:
@@ -343,8 +348,8 @@ def compute_ppo_actor_loss(
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
 
     policy_loss = torch.max(policy_loss1, policy_loss2)
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
     if clip_ratio_c is not None:
-        assert clip_ratio_c > 1.0, "clip_ratio_c must be greater than 1.0"
         policy_loss3 = torch.sign(advantages) * clip_ratio_c * advantages
         dual_clip_mask = policy_loss3.detach() < policy_loss.detach()
         policy_loss = torch.min(policy_loss, policy_loss3)
@@ -398,6 +403,9 @@ def compute_ppo_actor_loss(
         ),
         "actor/approx_kl": approx_kl.detach(),
         "actor/clip_fraction": clip_fraction.detach(),
+        "actor/dual_clip_fraction": masked_mean(
+            dual_clip_mask.float(), loss_mask_for_metrics
+        ),
     }
     if log_logprob_diagnostics:
         with torch.no_grad():
