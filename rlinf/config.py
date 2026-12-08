@@ -2332,13 +2332,11 @@ def validate_embodied_cfg(cfg):
         )
         if cfg.runner.get("use_training_pipeline", False):
             rollout_epoch = cfg.env.train.get("rollout_epoch") or 1
-            pipeline_stage_num = cfg.rollout.get("pipeline_stage_num") or 1
-            if rollout_epoch < 2 or pipeline_stage_num < 2:
+            if rollout_epoch < 2:
                 logging.warning(
                     f"runner.use_training_pipeline=True with env.train.rollout_epoch={rollout_epoch!r} "
-                    f"and rollout.pipeline_stage_num={pipeline_stage_num!r} cannot overlap "
-                    "multi-stage rollout with actor updates and may increase step latency; "
-                    "set both >= 2 for pipelined training."
+                    "cannot overlap rollout epochs with actor updates and may increase step latency; "
+                    "set env.train.rollout_epoch >= 2 for pipelined training."
                 )
     for rank in range(env_world_size):
         resolve_env_worker_interpreter(cfg, rank, env_world_size)

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import os
 from contextlib import nullcontext
 from typing import ContextManager, Union
@@ -22,6 +23,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     StateDictType,
 )
+from torch.distributed.fsdp.wrap import _module_wrap_policy
 from torch.optim import Optimizer
 
 from rlinf.hybrid_engines.fsdp import FSDP, CPUOffload, ShardingStrategy
@@ -160,16 +162,12 @@ class FSDPStrategy(FSDPStrategyBase):
 
     @torch.no_grad()
     def _sync_groups(
-        self, device_mesh: DeviceMesh | None = None
-    ) -> list[torch.distributed.ProcessGroup | None]:
+        self, device_mesh: DeviceMesh
+    ) -> list[torch.distributed.ProcessGroup]:
         """Return the process group(s) over which module states must match."""
         if not torch.distributed.is_initialized() or self.world_size <= 1:
             return []
-        groups = (
-            [device_mesh.get_group(dim) for dim in range(device_mesh.ndim)]
-            if device_mesh is not None
-            else [self._dp_group]
-        )
+        groups = [device_mesh.get_group(dim) for dim in range(device_mesh.ndim)]
         return [
             group for group in groups if torch.distributed.get_world_size(group) > 1
         ]
@@ -179,7 +177,7 @@ class FSDPStrategy(FSDPStrategyBase):
     def _broadcast_tensor(
         tensor: torch.Tensor,
         src: int,
-        group: torch.distributed.ProcessGroup | None,
+        group: torch.distributed.ProcessGroup,
     ) -> None:
         if tensor.is_contiguous():
             torch.distributed.broadcast(tensor, src=src, group=group)
@@ -188,49 +186,12 @@ class FSDPStrategy(FSDPStrategyBase):
         torch.distributed.broadcast(contiguous, src=src, group=group)
         tensor.copy_(contiguous)
 
-    def _sync_cpu_module_states(
-        self,
-        model: nn.Module,
-        ignored_states: list[nn.Parameter] | None,
-        device_mesh: DeviceMesh | None = None,
-    ) -> None:
-        """Materialize meta tensors and broadcast non-ignored CPU states across ranks."""
-        memo: dict[torch.Tensor, torch.Tensor] = {}
-        for submodule in model.modules():
-            for name, param in list(submodule._parameters.items()):
-                if param is not None and param.is_meta:
-                    if param not in memo:
-                        memo[param] = nn.Parameter(
-                            torch.empty_like(param, device="cpu"),
-                            requires_grad=param.requires_grad,
-                        )
-                    submodule._parameters[name] = memo[param]
-            for name, buf in list(submodule._buffers.items()):
-                if buf is not None and buf.is_meta:
-                    if buf not in memo:
-                        memo[buf] = torch.empty_like(buf, device="cpu")
-                    submodule._buffers[name] = memo[buf]
-        sync_groups = self._sync_groups(device_mesh)
-        if not sync_groups:
-            return
-        ignored_set = set(ignored_states or ())
-        for group in sync_groups:
-            src_rank = (
-                torch.distributed.get_global_rank(group, 0) if group is not None else 0
-            )
-            for param in model.parameters():
-                if param not in ignored_set:
-                    self._broadcast_tensor(param.data, src=src_rank, group=group)
-            for buf in model.buffers():
-                if buf not in ignored_set:
-                    self._broadcast_tensor(buf.data, src=src_rank, group=group)
-
     def _prepare_no_shard_states(
         self,
         model: nn.Module,
         mixed_precision,
         local_rank: int,
-        device_mesh: DeviceMesh | None = None,
+        device_mesh: DeviceMesh,
     ) -> tuple[list[nn.Parameter] | None, bool]:
         """Exclude frozen parameters and check whether a single root NO_SHARD unit is valid."""
         # Parameter casting (or child cast_forward_inputs under fp32 param_dtype)
@@ -287,11 +248,7 @@ class FSDPStrategy(FSDPStrategyBase):
                     for param in ignored_states:
                         param.data = self._move_tensor(param.data, target_device)
                 for group in sync_groups:
-                    src_rank = (
-                        torch.distributed.get_global_rank(group, 0)
-                        if group is not None
-                        else 0
-                    )
+                    src_rank = torch.distributed.get_global_rank(group, 0)
                     for param in ignored_states:
                         self._broadcast_tensor(param.data, src=src_rank, group=group)
 
@@ -369,6 +326,22 @@ class FSDPStrategy(FSDPStrategyBase):
             auto_wrap_policy = get_mixed_precision_wrap_policy(
                 model, self.cfg.fsdp_config, auto_wrap_policy, mixed_precision
             )
+            if (
+                auto_wrap_policy is None
+                and not self.cfg.fsdp_config.get("disable", False)
+                and (
+                    mixed_precision.param_dtype is not None
+                    or mixed_precision.buffer_dtype is not None
+                )
+            ):
+                ignored_classes = tuple(mixed_precision._module_classes_to_ignore)
+                if ignored_classes and any(
+                    isinstance(module, ignored_classes) for module in model.modules()
+                ):
+                    # FSDP1 runs _override_module_mixed_precision only when auto_wrap_policy is set.
+                    auto_wrap_policy = functools.partial(
+                        _module_wrap_policy, module_classes=set(ignored_classes)
+                    )
 
         backward_prefetch = get_backward_prefetch_strategy(
             self.cfg.fsdp_config.backward_prefetch
@@ -376,13 +349,9 @@ class FSDPStrategy(FSDPStrategyBase):
 
         cpu_offload = CPUOffload(offload_params=self.cfg.fsdp_config.cpu_offload)
         device_id = local_rank if has_accelerator else torch.device("cpu")
-        if not has_accelerator:
-            # PyTorch FSDP rejects sync_module_states=True for CPU modules.
-            self._sync_cpu_module_states(model, ignored_states, device_mesh)
 
         fsdp_model = FSDP(
             module=model,
-            process_group=self._dp_group if device_mesh is None else None,
             param_init_fn=init_fn,
             auto_wrap_policy=auto_wrap_policy,
             device_id=device_id,

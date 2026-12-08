@@ -8614,3 +8614,122 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+def test_resnet_reward_model_preprocess_images_validates_range():
+    from rlinf.models.embodiment.reward.resnet_reward_model import ResNetRewardModel
+
+    model = ResNetRewardModel(
+        OmegaConf.create(
+            {
+                "arch": "resnet18",
+                "pretrained": False,
+                "image_size": [3, 16, 16],
+                "normalize": False,
+                "precision": "fp32",
+            }
+        )
+    )
+
+    uint8_nhwc = torch.full((2, 8, 8, 3), 255, dtype=torch.uint8)
+    out_u8 = model.preprocess_images(uint8_nhwc)
+    assert out_u8.shape == (2, 3, 16, 16)
+    torch.testing.assert_close(out_u8, torch.ones(2, 3, 16, 16))
+
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        valid = torch.linspace(0.0, 1.0, steps=2 * 8 * 8 * 3, dtype=dtype).reshape(
+            2, 8, 8, 3
+        )
+        out = model.preprocess_images(valid)
+        assert out.shape == (2, 3, 16, 16)
+        assert out.dtype == dtype
+
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        model.preprocess_images(torch.tensor([[[[-0.01]]]]).expand(1, 3, 8, 8))
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        model.preprocess_images(torch.tensor([[[[1.01]]]]).expand(1, 3, 8, 8))
+    with pytest.raises(TypeError, match="uint8 or floating point"):
+        model.preprocess_images(torch.zeros((1, 3, 8, 8), dtype=torch.int32))
+
+
+def test_openpi_cfg_forward_batches_metric_reductions():
+    from types import SimpleNamespace
+
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
+        OpenPi0ForCFGActionPrediction,
+    )
+
+    model = object.__new__(OpenPi0ForCFGActionPrediction)
+    model.config = SimpleNamespace(
+        positive_only_conditional=False,
+        unconditional_prob=0.0,
+    )
+
+    dummy_tokens = torch.ones((4, 3), dtype=torch.long)
+    dummy_masks = torch.ones((4, 3), dtype=torch.bool)
+    model._preprocess_observation = lambda _obs, train=True: (
+        [],
+        [],
+        dummy_tokens,
+        dummy_masks,
+        dummy_tokens * 2,
+        dummy_masks,
+        dummy_tokens * 3,
+        dummy_masks,
+        torch.zeros((4, 2)),
+    )
+    per_sample = torch.tensor([1.5, 2.5, 4.0, 8.0], dtype=torch.bfloat16)
+    model._compute_flow_losses = lambda **_kw: (per_sample.float().mean(), per_sample)
+
+    batch = {
+        "observation": object(),
+        "actions": torch.zeros((4, 2, 2)),
+        "advantage": torch.tensor([True, True, False, False]),
+    }
+    loss, metrics = model.forward(
+        batch,
+        time=torch.full((4,), 0.5),
+        noise=torch.zeros((4, 2, 2)),
+    )
+    assert loss.item() == pytest.approx(4.0)
+    assert metrics["conditional_count"] == 4
+    assert metrics["unconditional_count"] == 0
+    assert metrics["positive_label_count"] == 2
+    assert metrics["negative_label_count"] == 2
+    assert metrics["positive_conditional_count"] == 2
+    assert metrics["positive_unconditional_count"] == 0
+    assert metrics["negative_conditional_count"] == 2
+    assert metrics["negative_unconditional_count"] == 0
+    assert metrics["conditional_loss_sum"] == pytest.approx(16.0)
+    assert metrics["unconditional_loss_sum"] == pytest.approx(0.0)
+    assert metrics["positive_conditional_loss_sum"] == pytest.approx(4.0)
+    assert metrics["positive_unconditional_loss_sum"] == pytest.approx(0.0)
+    assert metrics["negative_conditional_loss_sum"] == pytest.approx(12.0)
+    assert metrics["negative_unconditional_loss_sum"] == pytest.approx(0.0)
+    assert all(isinstance(metrics[k], int) for k in metrics if k.endswith("_count"))
+    assert all(
+        isinstance(metrics[k], float) for k in metrics if k.endswith("_loss_sum")
+    )
+
+    # Masked-out NaN entries must not pollute zero-count loss sums.
+    model.config.unconditional_prob = 1.0
+    per_sample_nan = torch.tensor([1.0, float("nan"), 3.0, 5.0], dtype=torch.float32)
+    model._compute_flow_losses = lambda **_kw: (
+        torch.tensor(0.0),
+        per_sample_nan,
+    )
+    _, uncond_metrics = model.forward(
+        {
+            "observation": object(),
+            "actions": torch.zeros((4, 2, 2)),
+            "advantage": torch.tensor([False, False, False, False]),
+        },
+        time=torch.full((4,), 0.5),
+        noise=torch.zeros((4, 2, 2)),
+    )
+    assert uncond_metrics["conditional_count"] == 0
+    assert uncond_metrics["conditional_loss_sum"] == 0.0
+    assert uncond_metrics["positive_unconditional_count"] == 0
+    assert uncond_metrics["positive_unconditional_loss_sum"] == 0.0
+    assert uncond_metrics["negative_unconditional_count"] == 4
