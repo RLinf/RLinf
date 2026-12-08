@@ -12,119 +12,81 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PICO demonstration boundaries for the native Tianji receiver."""
+"""PICO recording controls for a Tianji station in live preview."""
 
 from typing import Any, SupportsFloat
 
 import gymnasium as gym
 
-from rlinf.envs.real.wrappers.episode import PicoEpisodeControlWrapper
 
+class TianjiPicoEpisode(gym.Wrapper):
+    """X starts or saves a take. A returns to the preset between saved takes."""
 
-class TianjiPicoEpisode(PicoEpisodeControlWrapper):
-    """Track recording separately from live control using the station's PICO reader."""
-
-    TOGGLE_RECORDING = True
-
-    def __init__(
-        self,
-        env: gym.Env,
-        *,
-        max_record_steps: int | None,
-        start_button: str = "X",
-        success_button: str = "X",
-        failure_button: str | None = None,
-        return_button: str | None = None,
-    ) -> None:
-        super().__init__(
-            env,
-            start_button=start_button,
-            success_button=success_button,
-            failure_button=failure_button,
-        )
-        if max_record_steps is not None and max_record_steps < 1:
-            raise ValueError("max_episode_steps must be positive or null.")
-        if return_button is not None and return_button in (
-            start_button,
-            success_button,
-            failure_button,
-        ):
-            raise ValueError(
-                "The Tianji front-return button must be distinct from the recording buttons"
-            )
-        self.return_button = return_button
+    def __init__(self, env: gym.Env, *, max_record_steps: int | None) -> None:
+        super().__init__(env)
+        (self._pico,) = env.get_wrapper_attr("device").group.devices
+        self._max_record_steps = max_record_steps
+        self._record_steps: int | None = None
         self._between_takes = False
         self._pending_return_epoch: int | None = None
-        self.max_record_steps = max_record_steps
-        self._record_steps = 0
-
-    def _drain_presses(self) -> list[str]:
-        (device,) = self.env.get_wrapper_attr("device").group.devices
-        epoch, presses = device.poll_episode_buttons()
-        if self._pending_return_epoch != epoch:
-            self._pending_return_epoch = None
-        if self._between_takes and self.return_button in presses:
-            # reset() also drains the queue just after saving. Retain an A tap
-            # in that interval; actual motion is only allowed on a preview step.
-            self._pending_return_epoch = epoch
-        return presses
 
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
     ) -> tuple[Any, dict[str, Any]]:
-        """Begin a live preview with a new clutch anchor and no recording."""
-        self._record_steps = 0
-        return super().reset(
-            seed=seed, options={**(options or {}), "skip_wait_for_start": True}
+        self._record_steps = None
+        epoch, presses = self._pico.poll_episode_buttons()
+        # Keep an A tap made after saving, while the collector was resetting.
+        self._pending_return_epoch = (
+            epoch if self._between_takes and "A" in presses else None
         )
+        return self.env.reset(seed=seed, options=options)
+
+    def _preview_buttons(self) -> list[str]:
+        epoch, presses = self._pico.poll_episode_buttons()
+        if (
+            self._between_takes
+            and epoch is not None
+            and ("A" in presses or epoch == self._pending_return_epoch)
+        ):
+            self.env.get_wrapper_attr("return_to_front")()
+            self.env.reset()
+            # Discard button edges accumulated during the return motion.
+            self._pico.poll_episode_buttons()
+            presses = []
+        self._pending_return_epoch = None
+        return presses
 
     def step(
         self, action: Any
     ) -> tuple[Any, SupportsFloat, bool, bool, dict[str, Any]]:
-        """Apply live targets throughout preview; save only a completed marked take."""
-        if not self._running:
-            presses = self._drain_presses()
-            if self._pending_return_epoch is not None:
-                self.env.get_wrapper_attr("return_to_front")()
-                # Discard in-motion presses and rebuild the teleop anchors.
-                self.env.reset()
-                self._drain_presses()
-                self._pending_return_epoch = None
-                presses = []
-            obs, reward, terminated, truncated, info = self.env.step(action)
-            self._last_obs = obs
-            started = self._start_if_pressed(presses)
-            if started:
+        preview = self._record_steps is None
+        if preview:
+            presses = self._preview_buttons()
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        if not preview:
+            # Include a save press received during the last action of the take.
+            _, presses = self._pico.poll_episode_buttons()
+        info["pre_record"] = preview
+        if "X" in presses:
+            if preview:
+                self._record_steps = 0
                 self._between_takes = False
-            event = "start" if started else None
-            info.update(
-                pre_record=True,
-                record_reset=started,
-                keyboard_phase="rec" if started else "pre",
-                keyboard_event=event,
-                pico_episode_event=event,
-            )
-            return obs, reward, terminated, truncated, info
+                info.update(record_reset=True, keyboard_event="start")
+            else:
+                self._record_steps = None
+                self._between_takes = True
+                reward, terminated = 1.0, True
+                info.update(
+                    success=True, manual_done=True, keyboard_event="end_success"
+                )
+        elif self._record_steps is not None:
+            self._record_steps += 1
+            if (
+                self._max_record_steps is not None
+                and self._record_steps >= self._max_record_steps
+            ):
+                self._record_steps = None
+                truncated = True
+                info.update(episode_discarded=True, keyboard_event="timeout")
 
-        obs, reward, terminated, truncated, info = super().step(action)
-        self._record_steps += 1
-        info["keyboard_phase"] = "rec"
-        event = info["pico_episode_event"]
-        if event == "end_success":
-            self._between_takes = True
-            info["success"] = True
-            info["manual_done"] = True
-        elif event == "end_failure":
-            info["episode_discarded"] = True
-        elif (
-            self.max_record_steps is not None
-            and self._record_steps >= self.max_record_steps
-        ):
-            self._running = False
-            truncated = True
-            info.update(
-                episode_discarded=True,
-                keyboard_event="timeout",
-                pico_episode_event="timeout",
-            )
         return obs, reward, terminated, truncated, info

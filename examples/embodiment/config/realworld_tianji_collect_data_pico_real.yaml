@@ -27,8 +27,6 @@ cluster:
 
 env:
   eval:
-    tianji_episode:
-      return_button: A
     override_cfg:
       is_dummy: false
     data_collection:

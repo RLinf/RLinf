@@ -20,16 +20,12 @@ env:
       max_stale_s: 0.25
       position_scale: 1.2
       grip_threshold: 0.9
-      gripper_toggle_buttons: [Y, B]  # Left and right rising edges.
       gripper_closed_m: 0.0
       gripper_open_m: 0.10
       max_position_step_m: 0.02
       max_rotation_step_rad: 0.15
     tianji_episode:
       enabled: true
-      start_button: X
-      success_button: X
-      failure_button: null
     override_cfg:
       # An operator can try the same handheld against the dummy arms first.
       is_dummy: true

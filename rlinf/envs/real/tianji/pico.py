@@ -44,7 +44,6 @@ class TianjiPicoConfig:
     gripper_closed_m: float = 0.0
     gripper_open_m: float = 0.10
     gripper_rate: float = 2.0
-    gripper_toggle_buttons: tuple[str | None, str | None] = ("Y", "B")
 
     def __post_init__(self) -> None:
         limits = (
@@ -56,227 +55,47 @@ class TianjiPicoConfig:
         )
         if not np.isfinite(limits).all() or min(limits) <= 0:
             raise ValueError(
-                "Tianji PICO scale, timeout and motion limits must be positive and finite."
+                "PICO gains, timeout and per-step limits must be positive and finite."
             )
-        if not 0 < self.grip_threshold < 1:
-            raise ValueError("Expected a Grip threshold between 0 and 1.")
-        if not 0 <= self.gripper_closed_m < self.gripper_open_m <= 0.150:
-            raise ValueError("Tianji PICO expects 0 <= closed < open <= 0.150 m.")
-        buttons = self.gripper_toggle_buttons
         if (
-            buttons is None
-            or len(buttons) != 2
-            or any(b not in (None, "A", "B", "X", "Y") for b in buttons)
-            or (buttons[0] is not None and buttons[0] == buttons[1])
+            not 0 < self.grip_threshold < 1
+            or not 0 <= self.gripper_closed_m < self.gripper_open_m <= 0.150
         ):
-            raise ValueError(
-                "Expected distinct left and right PICO face buttons or null."
-            )
+            raise ValueError("Invalid PICO clutch threshold or gripper aperture range.")
 
 
 @dataclass
 class _Anchor:
-    controller_position: np.ndarray
-    controller_rotation: Rotation
+    position: np.ndarray
+    rotation: Rotation
     tcp_position: np.ndarray
     tcp_rotation: Rotation
 
 
 @dataclass
 class _Hand:
-    arm_armed: bool = False
-    tracking: bool = False
+    armed: bool = False
     anchor: _Anchor | None = None
+    release_seq: int | None = None
+    press_count: int | None = None
     jaw_goal: float | None = None
-    last_toggle_count: int | None = None
 
 
-def _vector(value: Any, size: int) -> np.ndarray:
-    result = np.asarray(value, dtype=np.float64)
-    if result.shape != (size,) or not np.isfinite(result).all():
-        raise ValueError(f"Expected a finite vector of length {size}")
-    return result
-
-
-def _rotation(quaternion: np.ndarray) -> Rotation:
-    norm = np.linalg.norm(quaternion)
-    if not 0.5 <= norm <= 1.5:
-        raise ValueError("Invalid tracked quaternion")
-    return Rotation.from_quat(quaternion)
-
-
-def _head_yaw(head_pose: Any) -> Rotation:
-    orientation = _rotation(_vector(head_pose, 7)[3:])
+def _control_frame(headset_pose: list[float]) -> Rotation:
+    """Map OpenXR axes into CCS-680 world axes with the operator's heading at clutch."""
+    orientation = Rotation.from_quat(headset_pose[3:])
     forward = orientation.apply([0, 0, -1])
     if np.hypot(forward[0], forward[2]) < 1e-6:
         right = orientation.apply([1, 0, 0])
         yaw = np.arctan2(-right[2], right[0])
     else:
         yaw = np.arctan2(-forward[0], -forward[2])
-    return Rotation.from_rotvec([0.0, yaw, 0.0])
-
-
-def _controller(
-    packet: Mapping[str, Any], side: str
-) -> tuple[np.ndarray, Rotation, float]:
-    ctrl = packet[f"{side}_controller"]
-    pose = _vector(ctrl["position"], 3)
-    rotation = _rotation(_vector(ctrl["orientation"], 4))
-    grip = float(ctrl["grip"])
-    if not 0 <= grip <= 1:
-        raise ValueError("Invalid Grip reading")
-    return pose, rotation, grip
+    return R_PICO_TO_WORLD_ROT * Rotation.from_rotvec([0, -yaw, 0])
 
 
 def _bounded(delta: np.ndarray, limit: float) -> np.ndarray:
     length = np.linalg.norm(delta)
-    return delta if length <= limit else (limit / length) * delta
-
-
-class TianjiPicoMapper:
-    """Latch a world-frame hand/TCP pair separately at each Grip rising edge."""
-
-    def __init__(self, config: TianjiPicoConfig) -> None:
-        self.config = config
-        self.reset()
-
-    def reset(self) -> None:
-        """Require release and neutral controls again on both hands."""
-        self._basis: Rotation | None = None
-        self._epoch: int | None = None
-        self._last_releases: tuple[int, int] | None = None
-        self._last_both_released: int | None = None
-        self._hands = [_Hand(), _Hand()]
-
-    @property
-    def tracking(self) -> tuple[bool, bool]:
-        """Identify hands driving arm IK on this step, independently of jaw motion."""
-        return self._hands[0].tracking, self._hands[1].tracking
-
-    def _move_arm(
-        self,
-        hand: _Hand,
-        pose: np.ndarray,
-        rotation: Rotation,
-        yaw: Rotation,
-        grip: float,
-        target: np.ndarray,
-    ) -> bool:
-        hand.tracking = False
-        if grip <= self.config.grip_threshold:
-            hand.anchor = None
-            hand.arm_armed = True
-            return False
-        if not hand.arm_armed:
-            return False
-        if self._basis is None:
-            # OpenXR right/up/back map to CCS-680 -Y/+Z/-X. Both arms keep the
-            # heading of the first Grip until both release.
-            self._basis = R_PICO_TO_WORLD_ROT * yaw.inv()
-        current_rotation = Rotation.from_euler("xyz", target[3:6])
-        if hand.anchor is None:
-            hand.anchor = _Anchor(
-                pose,
-                rotation,
-                target[:3].copy(),
-                current_rotation,
-            )
-            return True
-        hand.tracking = True
-        a = hand.anchor
-        goal = a.tcp_position + self.config.position_scale * self._basis.apply(
-            pose - a.controller_position
-        )
-        target[:3] += _bounded(goal - target[:3], self.config.max_position_step_m)
-        delta = self._basis * rotation * a.controller_rotation.inv() * self._basis.inv()
-        error = (delta * a.tcp_rotation * current_rotation.inv()).as_rotvec()
-        if np.linalg.norm(error) > 1e-12:
-            step = Rotation.from_rotvec(
-                _bounded(error, self.config.max_rotation_step_rad)
-            )
-            target[3:6] = (step * current_rotation).as_euler("xyz")
-        return True
-
-    def _move_jaw(
-        self,
-        hand: _Hand,
-        dt: float,
-        target: np.ndarray,
-        press_count: int,
-    ) -> bool:
-        cfg = self.config
-        previous = hand.last_toggle_count
-        hand.last_toggle_count = press_count
-        if previous is not None and press_count > previous:
-            # Reverse the latched goal even when the jaw is still moving.
-            goal = target[6] if hand.jaw_goal is None else hand.jaw_goal
-            midpoint = (cfg.gripper_open_m + cfg.gripper_closed_m) / 2
-            open_goal = goal >= midpoint
-            if (press_count - previous) % 2:
-                open_goal = not open_goal
-            hand.jaw_goal = cfg.gripper_open_m if open_goal else cfg.gripper_closed_m
-        if hand.jaw_goal is None:
-            return False
-        step = dt * cfg.gripper_rate * (cfg.gripper_open_m - cfg.gripper_closed_m)
-        delta = np.clip(hand.jaw_goal - target[6], -step, step)
-        target[6] += delta
-        return abs(delta) > 1e-7
-
-    def map(
-        self, packet: Mapping[str, Any] | None, hold: np.ndarray, dt: float
-    ) -> tuple[np.ndarray, bool]:
-        """Return a manual target from one fresh packet and the latest measured hold."""
-        target = _vector(hold, 14).copy().reshape(2, 7)
-        if not np.isfinite(dt) or dt < 0:
-            raise ValueError("Expected nonnegative finite elapsed time")
-        if packet is None or packet.get("stream_epoch") != self._epoch:
-            self.reset()
-        if packet is None:
-            return target.astype(np.float32).ravel(), False
-        self._epoch = packet["stream_epoch"]
-        try:
-            yaw = _head_yaw(packet["headset_pose"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            self.reset()
-            return target.astype(np.float32).ravel(), False
-        # The headset can release and re-grip between environment steps. The
-        # subscriber counts these edges while ingesting the faster XR stream.
-        both_released = packet.get("both_released_seq")
-        if (
-            self._last_both_released is not None
-            and both_released != self._last_both_released
-        ):
-            self._basis = None
-            for hand in self._hands:
-                hand.anchor = None
-                hand.arm_armed = True
-        self._last_both_released = both_released
-        releases = packet.get("release_seq")
-        if releases is not None and self._last_releases is not None:
-            for hand, previous, latest in zip(
-                self._hands, self._last_releases, releases, strict=True
-            ):
-                if latest != previous:
-                    hand.anchor = None
-                    hand.arm_armed = True
-        self._last_releases = releases
-        active = False
-        for index, side in enumerate(("left", "right")):
-            try:
-                pose, rotation, grip = _controller(packet, side)
-            except (KeyError, TypeError, ValueError, OverflowError):
-                self._hands[index] = _Hand()
-                continue
-            hand = self._hands[index]
-            driving = self._move_arm(hand, pose, rotation, yaw, grip, target[index])
-            button = self.config.gripper_toggle_buttons[index]
-            if button is not None:
-                count = packet["button_press_counts"].get(button, 0)
-                active |= self._move_jaw(hand, dt, target[index], count)
-            active |= driving
-        if all(hand.anchor is None for hand in self._hands):
-            self._basis = None
-        return target.astype(np.float32).ravel(), bool(active)
+    return delta if length <= limit else delta * (limit / length)
 
 
 class TianjiPico(TeleopDevice):
@@ -293,36 +112,23 @@ class TianjiPico(TeleopDevice):
     HOLD_WINDOW = 0.0
 
     def __init__(self, config: TianjiPicoConfig, layout: Mapping[str, slice]) -> None:
-        self.mapper = TianjiPicoMapper(config)
+        self.config = config
         self._layout = layout
-        self._last_step = time.monotonic()
+        self.on_reset({})
 
     @classmethod
     def from_config(
         cls, cfg: Mapping[str, Any], options: Mapping[str, Any], facts: EnvFacts
     ) -> TeleopEntry:
-        """Bind one input stream to both arms; reserve the recording buttons."""
-        if "drives" in options:
-            raise ValueError("Tianji PICO drives both arms from the same frame.")
         settings = {**cfg.get("pico", {}), **options}
-        buttons = settings.get(
-            "gripper_toggle_buttons", TianjiPicoConfig.gripper_toggle_buttons
-        )
-        episode = cfg.get("tianji_episode", {})
-        if buttons is not None and episode.get("enabled"):
-            reserved = {
-                episode.get("start_button", "X"),
-                episode.get("success_button", "X"),
-                episode.get("failure_button"),
-                episode.get("return_button"),
-            }
-            settings["gripper_toggle_buttons"] = tuple(
-                None if button in reserved else button for button in buttons
-            )
+        # Deployed collection profiles explicitly name the standard Y/B bindings.
+        buttons = settings.pop("gripper_toggle_buttons", ("Y", "B"))
+        if tuple(buttons or ()) != ("Y", "B"):
+            raise ValueError("Tianji uses Y for the left gripper and B for the right.")
         return TeleopEntry(cls(TianjiPicoConfig(**settings), facts.layout))
 
     def _open(self) -> PicoExpert:
-        cfg = self.mapper.config
+        cfg = self.config
         return PicoExpert(
             zmq_addr=cfg.zmq_addr,
             max_stale_s=cfg.max_stale_s,
@@ -357,8 +163,65 @@ class TianjiPico(TeleopDevice):
         return after["stream_epoch"], events
 
     def on_reset(self, context: Mapping[str, Any]) -> None:
-        self.mapper.reset()
         self._last_step = time.monotonic()
+        self._epoch: int | None = None
+        self._reset_hands()
+
+    def _reset_hands(self) -> None:
+        self._hands = (_Hand(), _Hand())
+        self._basis: Rotation | None = None
+        self._both_released: int | None = None
+
+    def _move_arm(
+        self,
+        hand: _Hand,
+        ctrl: Mapping[str, Any],
+        head: list[float],
+        target: np.ndarray,
+    ) -> bool:
+        """Anchor the first held reading; later readings move the arm from that anchor."""
+        if ctrl["grip"] <= self.config.grip_threshold or not hand.armed:
+            return False
+        if self._basis is None:
+            self._basis = _control_frame(head)
+        position = np.asarray(ctrl["position"])
+        rotation = Rotation.from_quat(ctrl["orientation"])
+        tcp_rotation = Rotation.from_euler("xyz", target[3:6])
+        anchor = hand.anchor
+        if anchor is None:
+            hand.anchor = _Anchor(position, rotation, target[:3].copy(), tcp_rotation)
+            return False
+        goal = anchor.tcp_position + self.config.position_scale * self._basis.apply(
+            position - anchor.position
+        )
+        target[:3] += _bounded(goal - target[:3], self.config.max_position_step_m)
+        delta = self._basis * rotation * anchor.rotation.inv() * self._basis.inv()
+        error = (delta * anchor.tcp_rotation * tcp_rotation.inv()).as_rotvec()
+        if np.linalg.norm(error) > 1e-12:
+            step = Rotation.from_rotvec(
+                _bounded(error, self.config.max_rotation_step_rad)
+            )
+            target[3:6] = (step * tcp_rotation).as_euler("xyz")
+        return True
+
+    def _move_gripper(
+        self, hand: _Hand, presses: int, dt: float, target: np.ndarray
+    ) -> bool:
+        cfg = self.config
+        if hand.press_count is not None and presses > hand.press_count:
+            # Several rising edges may arrive between environment steps.
+            previous = target[6] if hand.jaw_goal is None else hand.jaw_goal
+            is_open = previous >= (cfg.gripper_closed_m + cfg.gripper_open_m) / 2
+            if (presses - hand.press_count) % 2:
+                is_open = not is_open
+            hand.jaw_goal = cfg.gripper_open_m if is_open else cfg.gripper_closed_m
+        hand.press_count = presses
+        if hand.jaw_goal is None:
+            return False
+        step = dt * cfg.gripper_rate * (cfg.gripper_open_m - cfg.gripper_closed_m)
+        delta = np.clip(hand.jaw_goal - target[6], -step, step)
+        target[6] += delta
+        return abs(delta) > 1e-7
 
     def _parts(self, target: np.ndarray) -> dict[str, np.ndarray]:
         return {key: target[self._layout[key]] for key in self.PRODUCES}
@@ -369,12 +232,52 @@ class TianjiPico(TeleopDevice):
     def action(
         self, reading: Mapping[str, Any], context: Mapping[str, Any]
     ) -> TeleopAction:
+        """Apply both hands from one validated packet to the measured station hold."""
         now = time.monotonic()
         dt = min(now - self._last_step, 2 * context["step_period_s"])
         self._last_step = now
-        target, active = self.mapper.map(reading["packet"], context["hold_action"], dt)
+        packet = reading["packet"]
+        epoch = None if packet is None else packet["stream_epoch"]
+        if epoch != self._epoch:
+            self._reset_hands()
+            self._epoch = epoch
+
+        target = np.array(context["hold_action"], dtype=np.float64, copy=True).reshape(
+            2, 7
+        )
+        active = False
+        tracking = [False, False]
+        if packet is not None:
+            released = packet["both_released_seq"]
+            both_released = (
+                self._both_released is not None and released != self._both_released
+            )
+            self._both_released = released
+            if both_released:
+                self._basis = None
+            for index, (side, button) in enumerate((("left", "Y"), ("right", "B"))):
+                hand = self._hands[index]
+                ctrl = packet[f"{side}_controller"]
+                seq = packet["release_seq"][index]
+                # A release and re-grip can both occur between two environment steps.
+                if (
+                    both_released
+                    or ctrl["grip"] <= self.config.grip_threshold
+                    or (hand.release_seq is not None and seq != hand.release_seq)
+                ):
+                    hand.anchor = None
+                    hand.armed = True
+                hand.release_seq = seq
+                tracking[index] = self._move_arm(
+                    hand, ctrl, packet["headset_pose"], target[index]
+                )
+                presses = packet["button_press_counts"].get(button, 0)
+                moving_jaw = self._move_gripper(hand, presses, dt, target[index])
+                active |= hand.anchor is not None or moving_jaw
+            if all(hand.anchor is None for hand in self._hands):
+                self._basis = None
         return TeleopAction(
-            parts=self._parts(target),
-            driving=active,
-            info={"pico_active": active, "arm_tracking": self.mapper.tracking},
+            parts=self._parts(target.astype(np.float32).ravel()),
+            driving=bool(active),
+            info={"pico_active": bool(active), "arm_tracking": tuple(tracking)},
         )

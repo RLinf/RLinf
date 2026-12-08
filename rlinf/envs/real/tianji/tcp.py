@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -26,45 +25,35 @@ from typing import Any
 
 import gymnasium as gym
 import numpy as np
+from gymnasium import spaces
 
 from rlinf.envs.real.utils.config import get_hardware_config
 from rlinf.robotics.actions import ActionKind, ActionPart
 from rlinf.robotics.discovery import RobotInfo
 from rlinf.robotics.parts.teleop import TeleopDevice
+from rlinf.robotics.parts.tianji.das import GRIPPER_MAX_M
 from rlinf.robotics.robots.tianji import TianjiConfig, TianjiRobot
 
 _WRISTS = ("left_wrist_view", "right_wrist_view")
 _IMAGE_SHAPE = (240, 320, 3)
-_GRIPPERS = [6, 13]
-_MAX_APERTURE_M = 0.150
-_POLICY_GRIPPER_MARGIN_M = 0.005
-_LOG = logging.getLogger(__name__)
+_GRIPPERS = slice(6, 14, 7)
+_DUMMY_FRONT = [[0.25, 0.20, 0.30, 0, 0, 0], [0.25, -0.20, 0.30, 0, 0, 0]]
 
 
 def prepare_tianji_action(
     action: np.ndarray, *, allow_gripper_overshoot: bool = False
 ) -> np.ndarray:
     """Validate one physical target and bound small policy overshoot at the jaw stops."""
-    target = np.asarray(action, dtype=np.float32)
-    if target.shape != (14,):
-        raise ValueError(f"Tianji action requires shape (14,), got {target.shape}.")
-    invalid = np.flatnonzero(~np.isfinite(target))
-    if invalid.size:
-        raise ValueError(
-            f"Tianji action has non-finite values at indices {invalid.tolist()}: "
-            f"{target[invalid].tolist()}."
-        )
+    target = np.array(action, dtype=np.float32, copy=True)
+    if target.shape != (14,) or not np.isfinite(target).all():
+        raise ValueError("Tianji requires 14 finite TCP and gripper targets.")
     apertures = target[_GRIPPERS]
-    margin = _POLICY_GRIPPER_MARGIN_M if allow_gripper_overshoot else 0.0
-    if np.any(apertures < -margin) or np.any(apertures > _MAX_APERTURE_M + margin):
+    margin = 0.005 if allow_gripper_overshoot else 0.0
+    if np.any(apertures < -margin) or np.any(apertures > GRIPPER_MAX_M + margin):
         raise ValueError(
-            f"Tianji gripper aperture outside [0, {_MAX_APERTURE_M:.3f}] m "
-            f"(allowed overshoot {margin:.3f} m): left={apertures[0]:.8g} m, "
-            f"right={apertures[1]:.8g} m."
+            f"Tianji gripper targets exceed the allowed range: {apertures} m"
         )
-    if np.any(apertures < 0.0) or np.any(apertures > _MAX_APERTURE_M):
-        target = target.copy()
-        target[_GRIPPERS] = np.clip(apertures, 0.0, _MAX_APERTURE_M)
+    np.clip(apertures, 0.0, GRIPPER_MAX_M, out=apertures)
     return target
 
 
@@ -84,7 +73,6 @@ class TianjiTCPEnv(gym.Env):
     """Actions are world XYZ (m), XYZ Euler (rad), and jaw aperture (m), left then right."""
 
     TELEOP = ("pico",)
-    TELEOP_DEFAULT = "none"
     TELEOP_IN_DUMMY = True
 
     def action_parts(self) -> tuple[ActionPart, ...]:
@@ -115,7 +103,6 @@ class TianjiTCPEnv(gym.Env):
     ):
         super().__init__()
         self.config = TianjiTCPEnvConfig(**override_cfg)
-        self._logged_gripper_clip = False
         self._tracking: tuple[bool, bool] | None = None
         if (
             not np.isfinite(self.config.step_frequency)
@@ -123,10 +110,11 @@ class TianjiTCPEnv(gym.Env):
         ):
             raise ValueError("step_frequency must be finite and positive.")
         self.task_description = self.config.task_description
+        self._period = 1.0 / self.config.step_frequency
         low = np.full(14, -np.inf, dtype=np.float32)
         high = np.full(14, np.inf, dtype=np.float32)
-        low[_GRIPPERS], high[_GRIPPERS] = 0.0, _MAX_APERTURE_M
-        self.action_space = gym.spaces.Box(low, high, dtype=np.float32)
+        low[_GRIPPERS], high[_GRIPPERS] = 0.0, GRIPPER_MAX_M
+        self.action_space = spaces.Box(low, high, dtype=np.float32)
         hardware = get_hardware_config(
             TianjiConfig, robot_info, is_dummy=self.config.is_dummy
         )
@@ -135,10 +123,8 @@ class TianjiTCPEnv(gym.Env):
         )
         self._acted_since_reset = False
         if self._verify_policy_reset and (
-            not hardware.startup_front_model
-            or hardware.collection_start_tcp is None
+            hardware.collection_start_tcp is None
             or hardware.front_gripper_aperture_m is None
-            or not np.isfinite(hardware.post_front_reset_delay_s)
             or hardware.post_front_reset_delay_s < 3.0
         ):
             raise ValueError(
@@ -148,108 +134,85 @@ class TianjiTCPEnv(gym.Env):
         self.robot = None
         self.station = None
         if self.config.is_dummy:
-            self._dummy_state = np.array(
-                [0.25, 0.20, 0.30, 0, 0, 0, 0.06, 0.25, -0.20, 0.30, 0, 0, 0, 0.06],
-                dtype=np.float32,
-            )
+            self._dummy_state = np.full(14, 0.06, dtype=np.float32)
             # The policy's physical homing settings do not move the dummy station.
             self._dummy_front_aperture = (
                 None
                 if self.config.require_collection_start
                 else hardware.front_gripper_aperture_m
             )
-            if self._dummy_front_aperture is not None:
-                self._dummy_state[_GRIPPERS] = self._dummy_front_aperture
-            self._dummy_front_pose = self._dummy_state.reshape(2, 7)[:, :6].copy()
+            self.return_to_front()
+            frame_shapes = dict.fromkeys(_WRISTS, _IMAGE_SHAPE)
         else:
             from rlinf.robotics.parts.tianji.device import TianjiDevice
 
             self.robot = TianjiRobot.build(hardware)
             self.station = self.robot.child("station", TianjiDevice)
-        frame_shapes = (
-            dict.fromkeys(_WRISTS, _IMAGE_SHAPE)
-            if self.station is None
-            else {
-                name: self.station.observation_features[name]["shape"]
-                for name in _WRISTS
-            }
-        )
-        self.observation_space = gym.spaces.Dict(
-            {
-                "state": gym.spaces.Dict(
-                    {
-                        "tcp_gripper_pose": gym.spaces.Box(
-                            -np.inf, np.inf, (14,), np.float32
-                        )
-                    }
-                ),
-                "frames": gym.spaces.Dict(
-                    {
-                        name: gym.spaces.Box(0, 255, frame_shapes[name], np.uint8)
-                        for name in _WRISTS
-                    }
-                ),
-            }
+            features = self.station.observation_features
+            frame_shapes = {name: features[name]["shape"] for name in _WRISTS}
+        self.observation_space = spaces.Dict(
+            state=spaces.Dict(
+                tcp_gripper_pose=spaces.Box(-np.inf, np.inf, (14,), np.float32)
+            ),
+            frames=spaces.Dict(
+                {
+                    name: spaces.Box(0, 255, shape, np.uint8)
+                    for name, shape in frame_shapes.items()
+                }
+            ),
         )
         if self.robot is not None:
             self.robot.connect()
 
     def episode_wrappers(self, cfg: Mapping[str, Any]) -> tuple[Callable, ...]:
         """Optionally let the handheld buttons delimit demonstrations."""
-        options = dict(cfg.get("tianji_episode", {}))
-        if not options.pop("enabled", False):
+        options = cfg.get("tianji_episode", {})
+        if not options.get("enabled"):
             return ()
-        from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
-
-        if not resolve_teleop_devices(cfg, supported=self.TELEOP):
-            raise ValueError("Tianji PICO episode control requires teleop: pico.")
         from .pico_episode import TianjiPicoEpisode
 
+        # Older site profiles spell out the standard button mapping.
+        for key, button in (
+            ("start_button", "X"),
+            ("success_button", "X"),
+            ("failure_button", None),
+            ("return_button", "A"),
+        ):
+            if key in options and options[key] != button:
+                raise ValueError(f"Tianji uses a fixed PICO mapping: {key}={button!r}")
         return (
-            partial(
-                TianjiPicoEpisode,
-                max_record_steps=cfg.get("max_episode_steps"),
-                **options,
-            ),
+            partial(TianjiPicoEpisode, max_record_steps=cfg.get("max_episode_steps")),
         )
 
-    def _snapshot(self) -> dict:
-        if self.station is not None:
-            return self.station.get_observation()
-        return {
-            "state": self._dummy_state.copy(),
-            "joint_state": np.zeros(14, dtype=np.float32),
-            "gripper_targets": self._dummy_state[_GRIPPERS],
-            **{name: np.zeros(_IMAGE_SHAPE, dtype=np.uint8) for name in _WRISTS},
-        }
-
-    @staticmethod
-    def _unpack(snapshot: dict) -> tuple[dict, dict]:
-        obs = {
-            "state": {"tcp_gripper_pose": snapshot["state"]},
-            "frames": {name: snapshot[name] for name in _WRISTS},
-        }
-        info = {key: snapshot[key] for key in ("joint_state", "gripper_targets")}
-        return obs, info
+    def _observation(self, *, collection_start: bool = False) -> dict:
+        if self.station is None:
+            state = self._dummy_state.copy()
+            frames = {name: np.zeros(_IMAGE_SHAPE, dtype=np.uint8) for name in _WRISTS}
+        else:
+            snapshot = (
+                self.station.get_collection_start_observation()
+                if collection_start
+                else self.station.get_observation()
+            )
+            state = snapshot["state"]
+            frames = {name: snapshot[name] for name in _WRISTS}
+        return {"state": {"tcp_gripper_pose": state}, "frames": frames}
 
     def reset(
         self, *, seed: int | None = None, options: dict | None = None
     ) -> tuple[dict, dict]:
         """Start verified policy episodes at the collection pose, or sample a preview."""
         super().reset(seed=seed)
-        self._logged_gripper_clip = False
-        if self._verify_policy_reset:
-            if self._acted_since_reset:
-                self.station.return_to_front()
-            snapshot = self.station.get_collection_start_observation()
-            self._acted_since_reset = False
-            return self._unpack(snapshot)
-        return self._unpack(self._snapshot())
+        if self._verify_policy_reset and self._acted_since_reset:
+            self.station.return_to_front()
+        obs = self._observation(collection_start=self._verify_policy_reset)
+        self._acted_since_reset = False
+        return obs, {}
 
     def return_to_front(self) -> None:
         """Move both arms to the front preset and apply its configured jaw aperture."""
         if self.station is None:
-            self._dummy_state.reshape(2, 7)[:, :6] = self._dummy_front_pose
+            self._dummy_state.reshape(2, 7)[:, :6] = _DUMMY_FRONT
             if self._dummy_front_aperture is not None:
                 self._dummy_state[_GRIPPERS] = self._dummy_front_aperture
         else:
@@ -257,8 +220,10 @@ class TianjiTCPEnv(gym.Env):
 
     def get_hold_action(self, fallback_action: Any = None) -> np.ndarray:
         """Hold measured TCPs while preserving each gripper's current command."""
-        snapshot = self._snapshot()
-        target = np.array(snapshot["state"], dtype=np.float32, copy=True)
+        if self.station is None:
+            return self._dummy_state.copy()
+        snapshot = self.station.get_observation()
+        target = snapshot["state"].copy()
         target[_GRIPPERS] = snapshot["gripper_targets"]
         if not np.isfinite(target).all():
             raise ValueError(
@@ -268,10 +233,7 @@ class TianjiTCPEnv(gym.Env):
 
     def get_teleop_context(self) -> dict[str, Any]:
         """Supply one coherent measured hold to the bimanual PICO mapper."""
-        return {
-            "hold_action": self.get_hold_action(),
-            "step_period_s": 1.0 / self.config.step_frequency,
-        }
+        return {"hold_action": self.get_hold_action(), "step_period_s": self._period}
 
     @contextmanager
     def teleop_step_context(self, info: Mapping[str, Any]) -> Iterator[None]:
@@ -285,48 +247,30 @@ class TianjiTCPEnv(gym.Env):
 
     def step(self, action: np.ndarray) -> tuple[dict, float, bool, bool, dict]:
         """Apply one absolute target and return feedback sampled after that control interval."""
-        requested = np.asarray(action, dtype=np.float32)
         target = prepare_tianji_action(
-            requested,
-            allow_gripper_overshoot=(
-                self.config.allow_gripper_overshoot and self._tracking is None
-            ),
+            action,
+            allow_gripper_overshoot=self.config.allow_gripper_overshoot
+            and self._tracking is None,
         )
-        requested_grippers = requested[_GRIPPERS]
-        clipped = np.any(target[_GRIPPERS] != requested_grippers)
-        if clipped and not self._logged_gripper_clip:
-            _LOG.info(
-                "Tianji bounded policy gripper targets (left/right, mm): %s -> %s",
-                requested_grippers * 1000,
-                target[_GRIPPERS] * 1000,
-            )
-            self._logged_gripper_clip = True
-        start = time.monotonic()
-        rejects = {}
+        info = {}
         if self.station is None:
-            accepted = target.copy()
-            self._dummy_state = accepted.copy()
+            self._dummy_state = target.copy()
+            accepted = target
         else:
-            command: dict[str, Any] = {"arms": target}
+            deadline = time.monotonic() + self._period
+            command = {"arms": target}
             if self._tracking is not None:
                 command["tracking"] = self._tracking
-            if self._verify_policy_reset:
-                self._acted_since_reset = True
+            self._acted_since_reset = True
             reply = self.station.send_action(command)
             accepted = reply["arms"]
-            rejects = reply.get("ik_rejections", {})
-            time.sleep(
-                max(0.0, 1.0 / self.config.step_frequency - (time.monotonic() - start))
-            )
-        obs, info = self._unpack(self._snapshot())
+            if reply.get("ik_rejections"):
+                info["ik_rejections"] = reply["ik_rejections"]
+            time.sleep(max(0.0, deadline - time.monotonic()))
         info["accepted_action"] = accepted
         if self._tracking is not None:
             info["intervene_action"] = accepted.copy()
-        if clipped:
-            info["requested_gripper_apertures"] = requested_grippers
-        if rejects:
-            info["ik_rejections"] = rejects
-        return obs, 0.0, False, False, info
+        return self._observation(), 0.0, False, False, info
 
     def close(self) -> None:
         """Release the native station owned by this environment."""

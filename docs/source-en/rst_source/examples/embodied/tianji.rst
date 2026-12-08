@@ -78,7 +78,7 @@ Actions and Observations
 
 Each ``TianjiTCPEnv-v1`` action contains 14 absolute targets, with the left arm first. Each arm takes world XYZ in metres, roll, pitch and yaw in radians, and an aperture from 0 to 0.150 m. A reset reads the current state. The hold action uses measured TCP poses and the last commanded apertures.
 
-Observations contain 14 measured TCP and aperture values and two 240 × 320 × 3 RGB images. The info dictionary includes 14 measured joint angles in radians and two commanded apertures in metres. The example steps at 10 Hz and the native arm loop is scheduled at 50 Hz. A policy can send absolute targets with the same environment's ``step(action)``.
+Observations contain 14 measured TCP and aperture values and two 240 × 320 × 3 RGB images. The example steps at 10 Hz and the native arm loop is scheduled at 50 Hz. A policy can send absolute targets with the same environment's ``step(action)``.
 
 PICO Teleoperation
 ------------------
