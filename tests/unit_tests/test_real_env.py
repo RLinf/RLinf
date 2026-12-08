@@ -1928,34 +1928,34 @@ def test_so101_random_reset_restores_config_after_context_failure(monkeypatch):
     assert inner.config.enable_random_reset is True
 
 
-def test_eval_control_c_sets_success_so_collect_episode_can_flush(monkeypatch):
+def test_eval_control_keeps_the_outcome_pressed_after_start(monkeypatch):
     from rlinf.envs.real.wrappers.episode import session as session_module
     from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
 
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [["c"]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
-
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    batches = [["b", "a", "c"]]
+    listener = SimpleNamespace(
+        pop_pressed_keys=lambda **kwargs: batches.pop(0) if batches else []
+    )
+    monkeypatch.setattr(session_module, "KeyboardListener", lambda device: listener)
 
     class Env(gym.Env):
         def reset(self, seed=None, options=None):
             return {}, {}
 
         def step(self, action):
-            return {}, 0.0, False, False, {}
+            pytest.fail("an already queued outcome must cancel the policy action")
 
     env = KeyboardEvalControlWrapper(Env())
-    env._running = True
-    env._last_obs = {}
+    env.reset()
     _, reward, terminated, _, info = env.step(None)
     assert info["eval_result"] == "success"
     assert info["success"] is True
     assert reward == 1.0
     assert terminated is True
+    batches.append(["a", "b"])
+    assert env.step(None)[-1]["eval_event"] == "start"
+    _, reward, terminated, _, info = env.step(None)
+    assert terminated and reward == 0.0 and info["eval_result"] == "failure"
 
 
 def test_eval_control_idle_wait_steps_so_pico_can_move(monkeypatch):
@@ -1967,10 +1967,9 @@ def test_eval_control_idle_wait_steps_so_pico_can_move(monkeypatch):
 
     class FakeListener:
         def __init__(self, device=None):
-            # drain() consumes the first batch; the wait loop then sees 'a'.
-            self.batches = [[], ["a"]]
+            self.batches = [["a"]]
 
-        def pop_pressed_keys(self):
+        def pop_pressed_keys(self, *, since):
             return self.batches.pop(0) if self.batches else []
 
     monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
@@ -2006,38 +2005,45 @@ def test_eval_control_idle_wait_steps_so_pico_can_move(monkeypatch):
 def test_eval_control_idle_wait_does_not_step_zeros_without_a_hold(
     monkeypatch,
 ):
-    import numpy as np
-    from gymnasium import spaces
+    from robot_mocks.teleop import keyboard
 
-    from rlinf.envs.real.wrappers.episode import session as session_module
-    from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
+    from rlinf.envs.real.wrappers.episode import eval_control
 
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[], ["a"]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
-
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    sdk = keyboard()
+    monkeypatch.setitem(sys.modules, "evdev", sdk)
 
     class Env(gym.Env):
-        def __init__(self):
-            self.action_space = spaces.Box(-1, 1, shape=(4,), dtype=np.float32)
-            self.steps = 0
-
         def reset(self, seed=None, options=None):
             return {"pose": 0}, {}
 
         def step(self, action):
-            self.steps += 1
-            return {"pose": self.steps}, 0.0, False, False, {}
+            pytest.fail("a delta-action env must stay idle until a fresh start press")
 
-    env = KeyboardEvalControlWrapper(Env())
+    # Deliver one event per poll, including a pre-home press delayed by the reader.
+    timestamps = [9.0, 11.0]
+
+    def deliver(_duration):
+        stamp = timestamps.pop(0)
+        env.listener._handle_event(
+            SimpleNamespace(
+                type=sdk.ecodes.EV_KEY,
+                code=sdk.ecodes.KEY_A,
+                value=1,
+                timestamp=lambda: stamp,
+            )
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", lambda thread: None)
+        env = eval_control.KeyboardEvalControlWrapper(Env())
+    monkeypatch.setattr(
+        eval_control,
+        "time",
+        SimpleNamespace(time=lambda: 10.0, monotonic=time.monotonic, sleep=deliver),
+    )
     obs, _ = env.reset()
-    assert env.env.steps == 0
-    assert obs["pose"] == 0
-    assert env._running is True
+    assert not timestamps
+    assert obs == {"pose": 0}
 
 
 def test_eval_control_idle_wait_sleeps_when_hold_raises(monkeypatch):
@@ -2049,9 +2055,9 @@ def test_eval_control_idle_wait_sleeps_when_hold_raises(monkeypatch):
 
     class FakeListener:
         def __init__(self, device=None):
-            self.batches = [[], ["a"]]
+            self.batches = [["a"]]
 
-        def pop_pressed_keys(self):
+        def pop_pressed_keys(self, *, since):
             return self.batches.pop(0) if self.batches else []
 
     monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
@@ -7349,6 +7355,55 @@ def test_ur_collection_rejects_invalid_actions_without_commanding(
     assert control.commands == []
 
 
+def _ur_keyboard_eval(env, monkeypatch, keys, *, auto_reset=False):
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.envs.real.wrappers.episode import session
+
+    events = iter(keys)
+    listener = SimpleNamespace(pop_pressed_keys=lambda **kwargs: next(events))
+    monkeypatch.setattr(session, "KeyboardListener", lambda device: listener)
+    return build_stack(
+        env,
+        {
+            "teleop": "none",
+            "keyboard_reward_wrapper": "eval_control",
+            "auto_reset": auto_reset,
+        },
+    )
+
+
+@pytest.mark.parametrize("key,during_step", [("b", False), ("c", True)])
+def test_ur_eval_holds_once_at_episode_end(
+    ur_collection_env, monkeypatch, key, during_step
+):
+    raw, _ = ur_collection_env
+    keys = [["a"], [], []]  # Start, then one uninterrupted policy action.
+    if during_step:
+        keys.append([])
+    keys.extend([[key], ["a"], [], []])
+    env = _ur_keyboard_eval(raw, monkeypatch, keys, auto_reset=True)
+    send = Mock(wraps=raw.robot.send_action)
+    monkeypatch.setattr(raw.robot, "send_action", send)
+    step = Mock(wraps=raw.step)
+    monkeypatch.setattr(raw, "step", step)
+    env.reset()
+    step.assert_not_called()
+    action = np.array([0.5, 0, 0, 0, 0, 0], dtype=np.float32)
+    assert not env.step(action)[2]
+    _, _, terminated, _, info = env.step(action)
+    assert terminated
+    assert info["success"] == (key == "c")
+    np.testing.assert_allclose(
+        send.call_args.args[0]["arm"]["tcp_pose"], raw.get_tcp_pose()
+    )
+    # An early A cannot re-arm the remaining actions in this chunk.
+    assert env.step(action)[-1]["eval_event"] is None
+    assert step.call_count == (2 if during_step else 1)
+    assert send.call_count == step.call_count + 1
+    env.reset()
+    assert env.step(action)[-1]["eval_phase"] == "rec"
+
+
 def test_ur_dummy_realworld_env_preserves_raw_pose_and_skips_preview(monkeypatch):
     from rlinf.envs.real.env import RealWorldEnv
     from rlinf.envs.real.ur5e import base
@@ -7541,20 +7596,19 @@ def test_ur_collection_validates_limits_before_opening_hardware(overrides, match
         assert made["rtde_receive"].RTDEReceiveInterface.instances == []
 
 
-def test_ur_collection_camera_frames_are_named_cropped_resized_rgb(monkeypatch):
+def test_ur_eval_starts_with_current_cropped_rgb_frame(monkeypatch):
     from robot_mocks import mocked_sdks
 
     from rlinf.robotics import UR5eConfig
 
     with mocked_sdks() as made:
         frame = np.full((48, 64, 3), [5, 17, 31], dtype=np.uint8)
-        frame[12:36, 16:48] = [32, 96, 192]
         sdk = made["pyorbbecsdk"]
         read_frames = sdk.Pipeline.wait_for_frames
 
         def frames_with_crop(pipeline, timeout_ms):
             frames = read_frames(pipeline, timeout_ms)
-            frames.get_color_frame().data = frame
+            frames.get_color_frame().data = frame.copy()
             return frames
 
         monkeypatch.setattr(sdk.Pipeline, "wait_for_frames", frames_with_crop)
@@ -7571,18 +7625,23 @@ def test_ur_collection_camera_frames_are_named_cropped_resized_rgb(monkeypatch):
             camera_crop_regions={"MOCK0001": [0.25, 0.25, 0.75, 0.75]},
             image_size=[16, 20],
         )
-        try:
-            observation, _ = env.reset()
+
+        def presses():
+            yield []  # The scene changes while the operator waits to start.
+            frame[12:36, 16:48] = [32, 96, 192]
+            assert _wait_until(lambda: env.observe()["frames"]["main"][0, 0, 0] == 192)
+            yield ["a"]
+
+        with closing(_ur_keyboard_eval(env, monkeypatch, presses())) as wrapped:
+            observation, _ = wrapped.reset()
             frames = observation["frames"]
             assert set(frames) == {"main"}
             assert frames["main"].shape == (16, 20, 3)
             np.testing.assert_array_equal(
                 frames["main"], np.broadcast_to([192, 96, 32], (16, 20, 3))
             )
-            assert env.observation_space.contains(observation)
+            assert wrapped.observation_space.contains(observation)
             assert set(observation) == {"state", "frames"}
-        finally:
-            env.close()
 
 
 def test_ur_collection_camera_open_failure_closes_the_arm(monkeypatch):

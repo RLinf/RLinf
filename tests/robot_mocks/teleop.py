@@ -318,7 +318,13 @@ def keyboard() -> types.ModuleType:
             dwell = float(os.environ.get("RLINF_FAKE_KEY_DWELL", "0.3"))
             while not self.closed:
                 for code in keys:
-                    yield types.SimpleNamespace(type=codes.EV_KEY, code=code, value=1)
+                    pressed_at = time.time()
+                    yield types.SimpleNamespace(
+                        type=codes.EV_KEY,
+                        code=code,
+                        value=1,
+                        timestamp=lambda at=pressed_at: at,
+                    )
                     time.sleep(dwell)
                     yield types.SimpleNamespace(type=codes.EV_KEY, code=code, value=0)
                     time.sleep(0.02)
