@@ -74,7 +74,11 @@ from rlinf.robotics import (
 )
 from rlinf.robotics.discovery import RobotDiscovery
 from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
-from rlinf.scheduler.hardware.accelerators.amd_gpu import DRI_PRIME_ENV, AMDGPUManager
+from rlinf.scheduler.hardware.accelerators.amd_gpu import (
+    DRI_PRIME_ENV,
+    IPC_MODE_LEGACY_ENV,
+    AMDGPUManager,
+)
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
     EGL_DEVICE_ID_ENV_VARS,
     NvidiaGPUManager,
@@ -5132,6 +5136,67 @@ def test_cdna_gpus_get_no_egl_device(kfd_topology):
     kfd_topology.egl_lists([128, 129])
 
     assert AMDGPUManager.get_egl_device_id(0) is None
+
+
+# ---------------------------------------------------------------------------
+# Memory shared between AMD workers (ROCr IPC mode)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def rocm_node(tmp_path, monkeypatch):
+    """Fake the HIP release PyTorch runs on and the amdgpu driver that is loaded."""
+    driver_version = tmp_path / "amdgpu_version"
+    monkeypatch.setattr(amd_gpu, "_AMDGPU_DKMS_VERSION_FILE", str(driver_version))
+
+    def make(hip_version, out_of_tree_driver=True):
+        monkeypatch.setattr(torch.version, "hip", hip_version)
+        if out_of_tree_driver:
+            driver_version.write_text("6.16.13\n")
+
+    return make
+
+
+def test_workers_start_in_the_legacy_ipc_mode_on_hip_that_keeps_shared_memory(
+    rocm_node,
+):
+    rocm_node("7.2.26015")
+
+    assert AMDGPUManager.get_node_env_var() == {IPC_MODE_LEGACY_ENV: "1"}
+
+
+@pytest.mark.parametrize("hip_version", [None, "7.1.52802", "7.17.26434"])
+def test_the_ipc_mode_is_untouched_on_hip_that_frees_shared_memory(
+    rocm_node, hip_version
+):
+    rocm_node(hip_version)
+
+    assert AMDGPUManager.get_node_env_var() == {}
+
+
+def test_the_ipc_mode_is_untouched_on_the_in_kernel_driver(rocm_node):
+    # The legacy mode fails there: the in-kernel driver lacks the interface.
+    rocm_node("7.2.26015", out_of_tree_driver=False)
+
+    assert AMDGPUManager.get_node_env_var() == {}
+
+
+def test_the_driver_leaves_the_ipc_mode_to_the_worker_node(rocm_node):
+    # The driver may run on a node with another driver or ROCm release, so the
+    # env vars it builds for a worker do not carry the mode.
+    rocm_node("7.2.26015")
+
+    assert IPC_MODE_LEGACY_ENV not in AMDGPUManager.get_accelerator_env_var(["0"])
+
+
+def test_only_amd_nodes_choose_an_ipc_mode(rocm_node):
+    rocm_node("7.2.26015")
+
+    amd = AcceleratorUtil.get_node_env_var(AcceleratorType.AMD_GPU)
+    nvidia = AcceleratorUtil.get_node_env_var(AcceleratorType.NV_GPU)
+
+    assert amd == {IPC_MODE_LEGACY_ENV: "1"}
+    assert nvidia == {}
 
 
 class _FakeCudaTensor:

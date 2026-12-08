@@ -140,7 +140,14 @@ RLinf 将所有厂商相关的加速卡逻辑收敛在 ``rlinf/scheduler/hardwar
 - ``get_torch_platform()`` 返回绑定到 ``self.torch_platform`` 的 PyTorch 平台模块。
 - ``get_device_type()`` 返回 PyTorch 在该硬件上实际报告的 ``tensor.device.type`` 字符串（权重同步与工具函数会据此比对设备类型）。
 
-如果平台还有额外需求，再按需覆写 ``AcceleratorManager`` 的可选钩子：在 worker 本地解析节点相关环境变量（如 ``intel_gpu.py`` 中的 EGL 或 oneCCL 拓扑）可覆写 ``get_worker_local_env_var()``；需要安装进程级 PyTorch 补丁可覆写 ``setup_worker_torch()``；接入性能分析工具则覆写 ``modify_profiling_context()``、``start_profiling()``、``stop_profiling()``、``profiling_range()`` 与 ``get_profiling_env_vars()``。简洁的内置实现可参考 ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` 和 ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``。
+如果平台还有额外需求，再按需覆写 ``AcceleratorManager`` 的可选钩子：
+
+- ``get_worker_local_env_var()``：在 worker 本地解析节点相关的环境变量，如 ``intel_gpu.py`` 中的 EGL 或 oneCCL 拓扑。
+- ``get_node_env_var()``：解析 worker 导入任何模块之前就要生效的节点相关环境变量，如 ``amd_gpu.py`` 中的 ROCr IPC 模式。
+- ``setup_worker_torch()``：安装进程级 PyTorch 补丁。
+- ``modify_profiling_context()``、``start_profiling()``、``stop_profiling()``、``profiling_range()`` 与 ``get_profiling_env_vars()``：接入性能分析工具。
+
+简洁的内置实现可参考 ``rlinf/scheduler/hardware/accelerators/biren_supa.py`` 和 ``rlinf/scheduler/hardware/accelerators/musa_gpu.py``。
 
 2. 注册硬件类型与设备发现
 -------------------------

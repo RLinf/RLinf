@@ -161,6 +161,17 @@ Out of Memory (OOM) During Training
 
 Keep ``actor.global_batch_size`` divisible by ``actor.micro_batch_size`` times the number of actor workers, and keep ``env.train.total_num_envs`` divisible by the number of env workers times ``rollout.pipeline_stage_num``.
 
+GPU Memory Leak on AMD ROCm 7.2
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Symptom:** Two workers share one AMD GPU, for example an actor and a rollout worker. The GPU's used memory grows after every weight sync until a worker fails with ``torch.OutOfMemoryError``, and the error message shows PyTorch holding only a small part of the GPU's memory.
+
+**Cause:** Workers on the same GPU pass tensors to each other as shared GPU memory. After both workers drop a tensor and PyTorch frees its memory, ROCm 7.2 keeps that memory allocated on the GPU until the sending process exits. ROCm 10 reclaims it.
+
+**Fix:** On a node that runs ROCm 7.2 with the ``amdgpu-dkms`` driver, RLinf starts every worker with ``HSA_ENABLE_IPC_MODE_LEGACY=1``. In this mode ROCm reclaims shared memory that PyTorch has freed. The kernel's built-in ``amdgpu`` driver does not support this mode. On that driver, upgrade to ROCm 10 or use ``cluster.component_placement`` to place the two workers on different GPUs.
+
+To choose the mode yourself, set ``HSA_ENABLE_IPC_MODE_LEGACY`` in the environment you launch the run from, or under ``cluster.node_groups[].env_configs[].env_vars`` in your config. RLinf keeps the value you set. Give every worker on a GPU the same value: a transfer between workers in different modes fails with ``CUDA error: invalid device pointer``.
+
 NCCL "cuda invalid argument" During Task Transfer
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

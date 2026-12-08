@@ -27,6 +27,7 @@ import yaml
 from ..hardware import (
     Accelerator,
     AcceleratorType,
+    AcceleratorUtil,
     Hardware,
     HardwareInfo,
     HardwareResource,
@@ -67,6 +68,9 @@ class NodeInfo:
 
     profiler_backends: list[str] = field(default_factory=list)
     """Profiling backends whose required tools are available on this node (e.g. ``["nsight"]``)."""
+
+    accelerator_env_vars: dict[str, str] = field(default_factory=dict)
+    """Environment variables the node's accelerator needs in every worker, resolved on the node. They are the lowest layer of ``env_vars``."""
 
     @property
     def num_accelerators(self) -> int:
@@ -399,9 +403,10 @@ class NodeProbe:
         """Configure each node's environments based on the cluster configuration.
 
         The environment variables follow the following precedence, with the later ones overriding the previous ones if set:
-        1. Default environment variables on the node (set before ray start).
-        2. Environment variables set between ray start and RLinf initialization on the head node (usually via bash scripts). These env vars are likely set by users intended to configure all nodes in the cluster.
-        3. The env_vars field in the ClusterConfig, which are set in yaml config files to configure each node in the cluster. This is set in Cluster.allocate.
+        1. Environment variables the node's accelerator needs in every worker (``NodeInfo.accelerator_env_vars``).
+        2. Default environment variables on the node (set before ray start).
+        3. Environment variables set between ray start and RLinf initialization on the head node (usually via bash scripts). These env vars are likely set by users intended to configure all nodes in the cluster.
+        4. The env_vars field in the ClusterConfig, which are set in yaml config files to configure each node in the cluster. This is set in Cluster.allocate.
         """
         from .cluster import Cluster
 
@@ -420,8 +425,8 @@ class NodeProbe:
                 modified_env_vars[key] = value
 
         for node in self._nodes:
-            # Start with default env vars on the node
-            node.env_vars = node.default_env_vars.copy()
+            # Start with what the node's accelerator needs, then the default env vars on the node
+            node.env_vars = {**node.accelerator_env_vars, **node.default_env_vars}
 
             # Update with modified env vars on the head node
             node.env_vars = Cluster.merge_worker_env_vars(
@@ -578,6 +583,10 @@ class _RemoteNodeProbe:
             env_vars=os.environ.copy(),
             hardware_resources=hardware_resources,
             profiler_backends=profiler_backends,
+        )
+        # Resolved here because it depends on this node's driver and runtime.
+        self._node_info.accelerator_env_vars = AcceleratorUtil.get_node_env_var(
+            self._node_info.accelerator_type
         )
 
     def get_node_info(self):

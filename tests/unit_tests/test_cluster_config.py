@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import ray
@@ -36,6 +37,7 @@ from rlinf.scheduler import (
 )
 from rlinf.scheduler.cluster.cluster import ClusterEnvVar, PathEnvMergeMode
 from rlinf.scheduler.cluster.config import ClusterConfig
+from rlinf.scheduler.cluster.node import NodeInfo, NodeProbe
 from rlinf.scheduler.hardware.accelerators.amd_gpu import RocprofSysConfig
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NsightConfig
 
@@ -1180,6 +1182,135 @@ def test_cluster_env_configs_path_override_mode_in_worker_launch(monkeypatch):
         _reset_cluster_singleton()
 
     assert worker_path == custom_path
+
+
+def _configure_node_envs(monkeypatch, nodes: list[NodeInfo]) -> None:
+    """Resolve the launch environment of hand-built nodes; ``nodes[0]`` is the head."""
+    probe = NodeProbe.__new__(NodeProbe)
+    probe._nodes = nodes
+    monkeypatch.setattr(
+        ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: nodes[0].ray_id),
+    )
+    probe._configure_node_envs()
+
+
+def _node_with_accelerator_env(node_rank: int, default_env_vars: dict) -> NodeInfo:
+    return NodeInfo(
+        node_labels=[],
+        node_rank=node_rank,
+        ray_id=f"ray-node-{node_rank}",
+        node_ip=f"10.0.0.{node_rank + 1}",
+        num_cpus=8,
+        python_interpreter_path=sys.executable,
+        default_env_vars=default_env_vars,
+        env_vars={},
+        accelerator_env_vars={"RLINF_TEST_ACCELERATOR_ENV": "accelerator"},
+    )
+
+
+def test_node_env_vars_include_what_the_accelerator_needs(monkeypatch):
+    env_key = "RLINF_TEST_ACCELERATOR_ENV"
+    monkeypatch.delenv(env_key, raising=False)
+    head = _node_with_accelerator_env(0, dict(os.environ))
+    node = _node_with_accelerator_env(1, {})
+    node_that_sets_it = _node_with_accelerator_env(2, {env_key: "node"})
+
+    _configure_node_envs(monkeypatch, [head, node, node_that_sets_it])
+
+    assert head.env_vars[env_key] == "accelerator"
+    assert node.env_vars[env_key] == "accelerator"
+    assert node_that_sets_it.env_vars[env_key] == "node"
+
+
+def test_node_env_vars_set_at_launch_override_what_the_accelerator_needs(
+    monkeypatch,
+):
+    env_key = "RLINF_TEST_ACCELERATOR_ENV"
+    monkeypatch.delenv(env_key, raising=False)
+    head = _node_with_accelerator_env(0, dict(os.environ))
+    node = _node_with_accelerator_env(1, {})
+    monkeypatch.setenv(env_key, "launch")
+
+    _configure_node_envs(monkeypatch, [head, node])
+
+    assert head.env_vars[env_key] == "launch"
+    assert node.env_vars[env_key] == "launch"
+
+
+def _env_var_the_accelerator_needs() -> tuple[str, str]:
+    """Return one environment variable this node's accelerator needs in every worker."""
+    env_vars = AcceleratorUtil.get_node_env_var(Worker.accelerator_type)
+    if not env_vars:
+        pytest.skip("The accelerator of this node needs no environment variable.")
+    return next(iter(env_vars.items()))
+
+
+def _launched_worker_env(cluster: Cluster, placement, env_key: str) -> list:
+    worker_group = EnvConfigCheckWorker.create_group().launch(
+        cluster=cluster,
+        placement_strategy=placement,
+        name="accelerator_env_launch",
+    )
+    try:
+        return worker_group.get_env_marker(env_key).wait()
+    finally:
+        worker_group._close()
+        _reset_cluster_singleton()
+
+
+def test_workers_launch_with_what_the_accelerator_needs(monkeypatch):
+    env_key, env_value = _env_var_the_accelerator_needs()
+    monkeypatch.delenv(env_key, raising=False)
+    _reset_cluster_singleton()
+
+    env_values = _launched_worker_env(
+        Cluster(num_nodes=1), NodePlacementStrategy([0]), env_key
+    )
+
+    assert env_values == [env_value]
+
+
+def test_workers_keep_an_accelerator_env_var_set_at_launch(monkeypatch):
+    env_key, _ = _env_var_the_accelerator_needs()
+    monkeypatch.setenv(env_key, "set-at-launch")
+    _reset_cluster_singleton()
+
+    env_values = _launched_worker_env(
+        Cluster(num_nodes=1), NodePlacementStrategy([0]), env_key
+    )
+
+    assert env_values == ["set-at-launch"]
+
+
+def test_workers_keep_an_accelerator_env_var_set_for_their_node_group(monkeypatch):
+    env_key, _ = _env_var_the_accelerator_needs()
+    monkeypatch.delenv(env_key, raising=False)
+    _reset_cluster_singleton()
+    cluster_cfg = OmegaConf.create(
+        {
+            "num_nodes": 1,
+            "component_placement": {},
+            "node_groups": [
+                {
+                    "label": "train",
+                    "node_ranks": "0",
+                    "env_configs": [
+                        {"node_ranks": "0", "env_vars": [{env_key: "set-for-group"}]}
+                    ],
+                }
+            ],
+        }
+    )
+
+    env_values = _launched_worker_env(
+        Cluster(cluster_cfg=cluster_cfg),
+        NodePlacementStrategy([0], node_group_label="train"),
+        env_key,
+    )
+
+    assert env_values == ["set-for-group"]
 
 
 def test_cluster_env_configs_multi_node_group_and_hetero_placement():
