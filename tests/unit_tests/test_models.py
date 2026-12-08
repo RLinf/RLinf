@@ -1011,8 +1011,12 @@ def test_openpi_dagger_expert_only_freezes_vlm(train_expert_only):
     from rlinf.utils.utils import collect_param_names_need_sync
 
     with torch.device("meta"):
-        model = Pi0DAgger(Pi0Config(pi05=True))
-    _freeze_after_load(model, "dagger", train_expert_only=train_expert_only)
+        model = Pi0DAgger(Pi0Config(pi05=True), train_expert_only=train_expert_only)
+    _freeze_after_load(model, "dagger")
+    model.eval()
+    model.train()
+    assert model.img.training == (not train_expert_only)
+    assert model.llm.layers[0].mlps[1].training
 
     block = model.llm.layers[0]
     vlm_modules = [model.img, model.llm.embedder, block.mlps[0], block.attn.q_proj[0]]

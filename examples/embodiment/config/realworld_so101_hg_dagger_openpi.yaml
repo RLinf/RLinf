@@ -130,6 +130,7 @@ env:
     ignore_terminations: false
     no_gripper: false
     teleop: none
+    keyboard_reward_wrapper: eval_control
     max_steps_per_rollout_epoch: 1000
     max_episode_steps: 1000
     override_cfg:
@@ -154,7 +155,7 @@ rollout:
   collect_prev_infos: false
   model:
     model_path: ${actor.model.model_path}
-    precision: ${actor.model.precision}
+    precision: null
     openpi_data:
       norm_stats_path: ${actor.model.openpi_data.norm_stats_path}
 
@@ -164,15 +165,24 @@ actor:
   micro_batch_size: 8
   global_batch_size: 32
   fsdp_config:
+    sharding_strategy: no_shard
+    use_orig_params: true
     gradient_checkpointing: true
+    gradient_checkpointing_use_reentrant: false
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
   seed: 0
   enable_offload: false
   model:
     model_path: /path/to/checkpoint
+    precision: fp32
     num_action_chunks: 20
     action_dim: 6
     openpi:
       task: dagger
+      embed_dtype: bf16
       config_name: pi05_so101_joint
       discrete_state_input: true
       train_expert_only: true
