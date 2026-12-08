@@ -2572,13 +2572,14 @@ def test_so101_random_reset_restores_config_after_context_failure(monkeypatch):
     assert inner.config.enable_random_reset is True
 
 
-def test_eval_control_c_sets_success_so_collect_episode_can_flush(monkeypatch):
+@pytest.mark.parametrize(("key", "success"), [("b", False), ("c", True)])
+def test_eval_control_scores_only_the_operator_outcome(monkeypatch, key, success):
     from rlinf.envs.real.wrappers.episode import session as session_module
     from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
 
     class FakeListener:
         def __init__(self, device=None):
-            self.batches = [["c"]]
+            self.batches = [[], [key]]
 
         def pop_pressed_keys(self):
             return self.batches.pop(0) if self.batches else []
@@ -2590,16 +2591,16 @@ def test_eval_control_c_sets_success_so_collect_episode_can_flush(monkeypatch):
             return {}, {}
 
         def step(self, action):
-            return {}, 0.0, False, False, {}
+            return {}, 1.0, True, False, {"success": True}
 
     env = KeyboardEvalControlWrapper(Env())
     env._running = True
     env._last_obs = {}
     _, reward, terminated, _, info = env.step(None)
-    assert info["eval_result"] == "success"
-    assert info["success"] is True
-    assert reward == 1.0
-    assert terminated is True
+    assert (reward, terminated, info["success"]) == (0.0, False, False)
+    _, reward, terminated, _, info = env.step(None)
+    assert info["eval_result"] == ("success" if success else "failure")
+    assert (reward, terminated, info["success"]) == (float(success), True, success)
 
 
 def test_eval_control_idle_wait_steps_so_pico_can_move(monkeypatch):
