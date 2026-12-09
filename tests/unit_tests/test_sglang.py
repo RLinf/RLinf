@@ -96,20 +96,20 @@ def test_multimodal_server_backend_and_worker_env(monkeypatch):
         acquire_free_port=lambda: 12345,
         log_info=lambda msg: None,
         log_error=lambda msg: None,
+        align_multimodal_inputs=True,
     )
     assert backend._build_server_extra_env(session_server_enabled=True) == {
         "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
         "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE": EXTERNAL_MM_PROCESSOR_PACKAGE,
     }
 
-    # Explicit worker-resolved flag takes precedence over cfg.rollout (e.g., solid_rollouts).
+    # Default False omits the external multimodal processor even if cfg.rollout enables it.
     off_backend = SGLangServerBackend(
         server_args={"model_path": "/model"},
         rlinf_ctx=SimpleNamespace(cfg=cfg),
         acquire_free_port=lambda: 12345,
         log_info=lambda msg: None,
         log_error=lambda msg: None,
-        align_multimodal_inputs=False,
     )
     assert off_backend._build_server_extra_env(session_server_enabled=False) == {}
 

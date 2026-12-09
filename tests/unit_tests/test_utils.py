@@ -4659,6 +4659,29 @@ def test_validate_multimodal_learner_cfg(tmp_path, monkeypatch):
         ({"session_server.enable": True}, "session_server.enable=True"),
         ({"critic.use_critic_model": True}, "requires critic to use Megatron"),
         (
+            {"actor.optim.overlap_grad_reduce": True},
+            "actor.optim.overlap_grad_reduce=True",
+        ),
+        (
+            {
+                "actor.optim.overlap_grad_reduce": True,
+                "actor.model.freeze_vision_model": True,
+            },
+            "actor.optim.overlap_grad_reduce=True",
+        ),
+        (
+            {
+                "actor.optim.overlap_grad_reduce": True,
+                "actor.model.freeze_vision_model": True,
+                "actor.model.freeze_vision_projection": True,
+            },
+            None,
+        ),
+        (
+            {**critic_ok, "critic.optim.overlap_grad_reduce": True},
+            "critic.optim.overlap_grad_reduce=True",
+        ),
+        (
             {
                 "cluster.component_placement": {
                     "actor,rollout": "0-1",
@@ -4677,11 +4700,9 @@ def test_validate_multimodal_learner_cfg(tmp_path, monkeypatch):
         else:
             validate_multimodal_learner_cfg(cfg)
 
-    validate_multimodal_learner_cfg(
+    validate_multimodal_model_arch(
         base,
-        actor_hf_config=SimpleNamespace(
-            architectures=["Qwen3_5ForConditionalGeneration"]
-        ),
+        SimpleNamespace(architectures=["Qwen3_5ForConditionalGeneration"]),
     )
     for bad_arch in (
         "Qwen3VLForConditionalGeneration",
@@ -4690,9 +4711,9 @@ def test_validate_multimodal_learner_cfg(tmp_path, monkeypatch):
         "Qwen2_5_VLForConditionalGeneration",
     ):
         with pytest.raises(ValueError, match="only supports architectures"):
-            validate_multimodal_learner_cfg(
+            validate_multimodal_model_arch(
                 base,
-                actor_hf_config=SimpleNamespace(architectures=[bad_arch]),
+                SimpleNamespace(architectures=[bad_arch]),
             )
     disabled_cfg = base.copy()
     OmegaConf.update(

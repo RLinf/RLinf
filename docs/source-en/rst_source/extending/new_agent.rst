@@ -367,7 +367,7 @@ In multi-turn visual agent RL, mismatched image preprocessing between SGLang rol
 
    .. warning::
 
-      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]`` (for example ``{str(tid): -100}``).
+      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]`` (mapping each disallowed token ID string to a negative bias, for example ``{str(token_id): -100}``).
 
    Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``):
 

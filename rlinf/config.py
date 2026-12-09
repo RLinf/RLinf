@@ -3658,9 +3658,7 @@ def validate_multimodal_model_arch(cfg: DictConfig, actor_hf_config: object) -> 
         )
 
 
-def validate_multimodal_learner_cfg(
-    cfg: DictConfig, actor_hf_config: object | None = None
-) -> None:
+def validate_multimodal_learner_cfg(cfg: DictConfig) -> None:
     """Validate aligned multimodal rollout and Megatron-Bridge learner constraints."""
     rollout = cfg.get("rollout")
     align_enabled = (
@@ -3697,6 +3695,19 @@ def validate_multimodal_learner_cfg(
                     f"rollout.sglang.align_multimodal_inputs=True requires "
                     f"{role} to use Megatron with megatron.mbridge=True."
                 )
+            optim = learner.get("optim") or {}
+            model = learner.get("model") or {}
+            if optim.get("overlap_grad_reduce", False) and not (
+                model.get("freeze_vision_model", False)
+                and model.get("freeze_vision_projection", False)
+            ):
+                raise ValueError(
+                    f"rollout.sglang.align_multimodal_inputs=True does not support "
+                    f"{role}.optim.overlap_grad_reduce=True while vision weights are "
+                    f"trainable; set {role}.optim.overlap_grad_reduce=False or freeze "
+                    f"both {role}.model.freeze_vision_model and "
+                    f"{role}.model.freeze_vision_projection."
+                )
 
         placement = (
             OmegaConf.select(cfg, "cluster.component_placement", default=None) or {}
@@ -3721,8 +3732,6 @@ def validate_multimodal_learner_cfg(
         raise ValueError(
             "Aligned multimodal rollouts are not supported with session_server.enable=True."
         )
-    if actor_hf_config is not None:
-        validate_multimodal_model_arch(cfg, actor_hf_config)
 
 
 def validate_cfg(cfg: DictConfig) -> DictConfig:

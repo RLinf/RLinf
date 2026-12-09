@@ -367,7 +367,7 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
    .. warning::
 
-      Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这几个 token，并在 ``sampling_params["logit_bias"]`` 中屏蔽它们（键为禁用 token ID 字符串、值为负偏置，例如 ``{str(tid): -100}``），防止模型自行生成。
+      Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这几个 token，并在 ``sampling_params["logit_bias"]`` 中屏蔽它们（键为禁用 token ID 字符串、值为负偏置，例如 ``{str(token_id): -100}``），防止模型自行生成。
 
    正式训练前，用本地 Qwen3.5 checkpoint 目录（例如 ``./Qwen3.5-4B``）验证 rollout 与训练的图像对齐：
 
