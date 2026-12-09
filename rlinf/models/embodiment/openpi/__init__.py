@@ -216,6 +216,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 OmegaConf.select(model_cfg, "train_expert_only", default=False)
             ),
             is_nft=bool(OmegaConf.select(model_cfg, "is_nft", default=False)),
+            rl_mode=str(OmegaConf.select(model_cfg, "rl_mode", default="default")),
             config_name=config_name,
         )
         model = Pi0RL(
@@ -297,6 +298,8 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     _freeze_after_load(model, task)
     _apply_openpi_param_dtypes(model, target_dtype)
+
+    _install_env_ios(model, cfg)
 
     n_params = sum(param.numel() for param in model.parameters())
     source = full_weights_path if full_weights_path is not None else safetensors_path
@@ -445,13 +448,134 @@ def _resolve_data_kwargs(cfg):
     return data_kwargs
 
 
-def _install_transforms(model, cfg, config_name: str):
+_OPENPI_ENV_FIELDS = frozenset(
+    {
+        "config_name",
+        "action_dim",
+        "norm_stats_path",
+        "adapt_to_pi",
+        "extra_delta_transform",
+    }
+)
+
+
+def validate_env_cfg(model_cfg: Any, env_name: str, env_model_cfg: Any) -> None:
+    """Validate one ``model.envs.<env_name>`` entry for OpenPI."""
+    from omegaconf import OmegaConf
+
+    raw_task = OmegaConf.select(model_cfg, "openpi.task", default="sft")
+    task = str(raw_task).lower() if raw_task is not None else "sft"
+    assert task in ("rl", "eval"), (
+        f"model.envs is only supported for OpenPI task 'rl' or 'eval', got {task!r}."
+    )
+    assert not bool(
+        OmegaConf.select(model_cfg, "openpi.short_memory", default=False)
+    ), "model.envs is not supported with openpi.short_memory=True."
+    unknown = {str(k) for k in env_model_cfg.keys()} - _OPENPI_ENV_FIELDS
+    assert not unknown, (
+        f"model.envs.{env_name} may set {sorted(_OPENPI_ENV_FIELDS)}, "
+        f"got {sorted(unknown)}."
+    )
+    config_name = env_model_cfg.get("config_name")
+    assert isinstance(config_name, str) and config_name.strip(), (
+        f"model.envs.{env_name}.config_name must be a non-empty string, "
+        f"got {config_name!r}."
+    )
+    action_dim = env_model_cfg.get("action_dim")
+    assert (
+        isinstance(action_dim, int)
+        and not isinstance(action_dim, bool)
+        and action_dim > 0
+    ), f"model.envs.{env_name}.action_dim must be a positive int, got {action_dim!r}."
+    model_action_dim = int(
+        OmegaConf.select(model_cfg, "openpi.model_action_dim", default=32)
+    )
+    assert action_dim <= model_action_dim, (
+        f"model.envs.{env_name}.action_dim ({action_dim}) exceeds "
+        f"openpi.model_action_dim ({model_action_dim})."
+    )
+
+
+def _shared_openpi_model_overrides(model, cfg) -> dict[str, Any]:
+    """Model overrides aligning each per-env pipeline with the shared network."""
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        extract_openpi_model_overrides,
+    )
+
+    model_cfg = model._config
+    overrides: dict[str, Any] = {
+        "pi05": bool(model.pi05),
+        "action_dim": int(model.action_dim),
+        "action_horizon": int(model.action_horizon),
+        "paligemma_variant": model_cfg.paligemma_variant,
+        "action_expert_variant": model_cfg.action_expert_variant,
+    }
+    overrides.update(extract_openpi_model_overrides(getattr(cfg, "openpi", None)))
+    return overrides
+
+
+def _install_env_ios(model, cfg) -> None:
+    """Install one transform pipeline per ``model.envs`` entry.
+
+    The network stays the one built above. Each entry only changes how that
+    env's observations and actions are packed, normalized, and sliced.
+    """
+    from omegaconf import OmegaConf
+
     from rlinf.models.embodiment.openpi.transforms.pipeline import (
         build_openpi_transforms,
     )
 
+    envs = OmegaConf.select(cfg, "envs", default=None)
+    if not envs:
+        return
+    for name, spec in envs.items():
+        validate_env_cfg(cfg, str(name), spec)
+    shared_overrides = _shared_openpi_model_overrides(model, cfg)
+    data_fields = ("adapt_to_pi", "extra_delta_transform")
+    for name, spec in envs.items():
+        env_name = str(name)
+        config_name = str(spec["config_name"])
+        action_env_dim = int(spec["action_dim"])
+        data_kwargs = {}
+        norm_stats_path = spec.get("norm_stats_path")
+        if norm_stats_path:
+            data_kwargs["norm_stats_path"] = str(norm_stats_path)
+        for field in data_fields:
+            if field in spec and spec.get(field) is not None:
+                data_kwargs[field] = bool(spec.get(field))
+        input_transforms, output_transforms = build_openpi_transforms(
+            str(cfg.get("model_path") or ""),
+            config_name,
+            data_kwargs=data_kwargs or None,
+            model_overrides=shared_overrides,
+            use_model_path_assets=False,
+        )
+        model.register_env_io(
+            env_name,
+            config_name=config_name,
+            action_env_dim=action_env_dim,
+            transforms=input_transforms,
+            output_transforms=output_transforms,
+        )
+    logger.info(
+        "openpi: installed per-env I/O %s on one network (action_horizon=%s)",
+        list(envs),
+        int(model.action_horizon),
+    )
+
+
+def _install_transforms(model, cfg, config_name: str):
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        build_openpi_transforms,
+        extract_openpi_model_overrides,
+    )
+
     input_transforms, output_transforms = build_openpi_transforms(
-        cfg.model_path, config_name, data_kwargs=_resolve_data_kwargs(cfg)
+        cfg.model_path,
+        config_name,
+        data_kwargs=_resolve_data_kwargs(cfg),
+        model_overrides=extract_openpi_model_overrides(getattr(cfg, "openpi", None)),
     )
     model.setup_transforms(input_transforms, output_transforms)
     return model

@@ -14,7 +14,7 @@
 
 import os
 import warnings
-from typing import ContextManager, Union
+from typing import ContextManager, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -39,8 +39,11 @@ from rlinf.hybrid_engines.fsdp import (
     FSDP,
     FSDPModule,
 )
+from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
     build_adamw,
+    group_params_by_lr,
     validate_adam_mixed_precision,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
@@ -69,6 +72,8 @@ class FSDPModelManager:
     """
     FSDP Model Manager for RL training
     """
+
+    _critic_param_group_idx: int | None = None
 
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
@@ -103,11 +108,23 @@ class FSDPModelManager:
         ) and self._cfg.model.get("add_value_head", False):
             self.critic_warmup_steps = self._cfg.optim.critic_warmup_steps
         self.store_requires_grad_param_name = []
+        self._critic_param_group_idx = None
 
         if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
 
-        self._device_mesh = create_device_mesh(world_size)
+        fsdp_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
+        mesh_sharding = (
+            str(self._cfg.fsdp_config.get("sharding_strategy", "full_shard"))
+            .strip()
+            .lower()
+            .replace("-", "_")
+            if fsdp_strategy == "fsdp2"
+            else "full_shard"
+        )
+        self._device_mesh = create_device_mesh(
+            world_size, sharding_strategy=mesh_sharding
+        )
         self._dp_group = gradient_reduction_group(self._device_mesh)
 
         self._strategy = FSDPStrategyBase.create(
@@ -125,6 +142,7 @@ class FSDPModelManager:
         self.bucket_capacity = cfg.get("sync_bucket_capacity", 128 * 1024 * 1024)
 
         self.param_names_need_sync: list[str] = None
+        self.ema: Optional[FSDPEMA] = None
 
     def _create_amp_context(self) -> ContextManager:
         """
@@ -313,9 +331,12 @@ class FSDPModelManager:
         # persist buffers' names are also recorded, which will be used for weight syncing.
         self.param_names_need_sync = collect_param_names_need_sync(module)
 
-        # build model, optimizer, lr_scheduler, grad_scaler
+        # build model, ema, optimizer, lr_scheduler, grad_scaler
         self.model = self._strategy.wrap_model(
             model=module, device_mesh=self._device_mesh
+        )
+        self.ema = FSDPEMA.from_config(
+            self.model, self._cfg.get("optim"), logger=self._logger
         )
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
@@ -386,6 +407,8 @@ class FSDPModelManager:
         self._strategy.load_checkpoint(
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
+        if self.ema is not None:
+            self.ema.load_checkpoint(self.model, load_path)
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         """
@@ -403,20 +426,29 @@ class FSDPModelManager:
         if restore_optimizer_offload:
             self.load_optimizer(self.device)
 
-        self._strategy.save_checkpoint(
-            self.model,
-            self.optimizer,
-            self.lr_scheduler,
-            save_path,
-            save_full_model_weights=self._cfg.fsdp_config.get(
+        try:
+            save_full_model_weights = self._cfg.fsdp_config.get(
                 "save_full_model_weights", True
-            ),
-        )
-
-        if restore_weight_offload:
-            self.offload_param_and_grad()
-        if restore_optimizer_offload:
-            self.offload_optimizer()
+            )
+            self._strategy.save_checkpoint(
+                self.model,
+                self.optimizer,
+                self.lr_scheduler,
+                save_path,
+                save_full_model_weights=save_full_model_weights,
+            )
+            if self.ema is not None:
+                self.ema.save_checkpoint(
+                    self.model,
+                    self._strategy,
+                    save_path,
+                    save_full_model_weights=save_full_model_weights,
+                )
+        finally:
+            if restore_weight_offload:
+                self.offload_param_and_grad()
+            if restore_optimizer_offload:
+                self.offload_optimizer()
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """
@@ -426,6 +458,8 @@ class FSDPModelManager:
             offload_grad: whether to offload gradients.
         """
         self._strategy.offload_param_and_grad(self.model, offload_grad)
+        if self.ema is not None:
+            self.ema.offload()
         self.is_weight_offloaded = True
 
     def load_param_and_grad(self, device_id: int, load_grad: bool = False) -> None:
@@ -437,6 +471,8 @@ class FSDPModelManager:
             load_grad: whether to load gradients.
         """
         self._strategy.onload_param_and_grad(self.model, device_id, load_grad)
+        if self.ema is not None:
+            self.ema.onload(self.model)
         self.is_weight_offloaded = False
 
     def offload_optimizer(self) -> None:
@@ -475,6 +511,8 @@ class FSDPModelManager:
             )
         else:
             self.grad_scaler.step(optimizer=self.optimizer)
+            if self.ema is not None:
+                self.ema.update(self.model)
 
         self.grad_scaler.update()
 
@@ -491,6 +529,19 @@ class FSDPModelManager:
             lr_list = [group["lr"] for group in self.optimizer.param_groups]
 
         return grad_norm, lr_list
+
+    def build_optimizer_step_metrics(
+        self, grad_norm: float, lr_list: list[float]
+    ) -> dict[str, float]:
+        """Build actor (and optional critic) logging metrics for an optimizer step."""
+        metrics: dict[str, float] = {
+            "actor/grad_norm": grad_norm,
+            "actor/lr": lr_list[0],
+        }
+        critic_idx = self._critic_param_group_idx
+        if critic_idx is not None and critic_idx < len(lr_list):
+            metrics["critic/lr"] = lr_list[critic_idx]
+        return metrics
 
     def build_lr_scheduler(
         self, optimizer: Optimizer, optim_config: DictConfig, last_epoch: int = -1
@@ -509,7 +560,14 @@ class FSDPModelManager:
         """
         total_steps = optim_config.get("total_training_steps", 0)
         num_warmup_steps = int(optim_config.get("lr_warmup_steps", -1))
-        lr_scheduler = optim_config.get("lr_scheduler", "constant")
+        lr_scheduler = optim_config.get("lr_scheduler", None)
+        if lr_scheduler is None:
+            if optim_config.get("warmup_style", None) is not None:
+                self._logger.warning(
+                    "[FSDP] `actor.optim.warmup_style` is ignored; set "
+                    "`actor.optim.lr_scheduler` explicitly. Keeping default 'constant'."
+                )
+            lr_scheduler = "constant"
         num_cycles = optim_config.get("num_cycles", 0.5)
         min_lr = optim_config.get("min_lr", 0.0)
         min_lr_rate = optim_config.get("min_lr_rate", None)
@@ -533,8 +591,7 @@ class FSDPModelManager:
         model: Union[nn.Module, FSDPModule, FSDP],
         enable_critic_warmup: bool = False,
     ) -> Optimizer:
-        """
-        Build the optimizer based on the configuration, currently only support Adam optimizer.
+        """Build the configured optimizer (``adam``/``adamw`` or ``muon``) and attach model hooks.
 
         Args:
             model: The model to optimize, can be nn.Module, FSDPModule (used in FSDP2) or FSDP.
@@ -543,7 +600,14 @@ class FSDPModelManager:
         Returns:
             Optimizer: The constructed optimizer.
         """
-        betas = (self._cfg.optim.adam_beta1, self._cfg.optim.adam_beta2)
+        raw_optimizer = self._cfg.optim.get("optimizer", None)
+        optimizer_type = (
+            "adamw" if raw_optimizer is None else str(raw_optimizer).lower()
+        )
+        betas = (
+            self._cfg.optim.get("adam_beta1", 0.9),
+            self._cfg.optim.get("adam_beta2", 0.999),
+        )
         adam_eps = self._cfg.optim.get("adam_eps", 1e-8)
         weight_decay = self._cfg.optim.get("weight_decay", 1e-2)
 
@@ -573,50 +637,13 @@ class FSDPModelManager:
                         actor_params_names.append(name)
 
         lr_multipliers = getattr(model, "lr_multipliers", None)
-
-        param_groups = []
-        if lr_multipliers:
-            base_lr = self._cfg.optim.lr
-            grouped: dict[float, list] = {}
-            for name, param in zip(actor_params_names, params_actor):
-                mult = 1.0
-                for pattern, value in lr_multipliers.items():
-                    if pattern in name:
-                        mult = float(value)
-                        break
-                grouped.setdefault(base_lr * mult, []).append(param)
-            for lr_value, params in sorted(grouped.items()):
-                param_groups.append({"params": params, "lr": lr_value, "betas": betas})
-            self._logger.info(
-                f"[FSDP] Applied lr_multipliers={dict(lr_multipliers)} -> "
-                f"{len(param_groups)} actor param group(s): "
-                f"{sorted(grouped.keys())}"
-            )
-        elif len(params_actor) > 0:
-            param_groups.append(
-                {
-                    "params": params_actor,
-                    "lr": self._cfg.optim.lr,
-                    "betas": betas,
-                }
-            )
-        if len(params_critic) > 0:
-            param_groups.append(
-                {
-                    "params": params_critic,
-                    "lr": self._cfg.optim.value_lr,
-                    "betas": betas,
-                }
-            )
-
-        use_fp32_master_params = self._cfg.optim.get("use_fp32_master_params", False)
-        validate_adam_mixed_precision(
-            model, use_fp32_master_params=use_fp32_master_params
+        use_fp32_master_params = bool(
+            self._cfg.optim.get("use_fp32_master_params", False)
         )
 
         # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
         # for NO_SHARD models. Sharded scalar parameters cannot use this path.
-        all_params = [p for group in param_groups for p in group["params"]]
+        all_params = [*params_actor, *params_critic]
         use_fused_adamw = (
             not use_fp32_master_params
             and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
@@ -625,19 +652,116 @@ class FSDPModelManager:
             and Worker.torch_platform.is_available()
             and not any(p.dim() == 0 for p in all_params)
         )
-        optimizer = build_adamw(
-            param_groups,
-            eps=adam_eps,
-            weight_decay=weight_decay,
-            use_fp32_master_params=use_fp32_master_params,
-            fused=use_fused_adamw,
+
+        if optimizer_type in ("adam", "adamw"):
+            validate_adam_mixed_precision(
+                model, use_fp32_master_params=use_fp32_master_params
+            )
+            param_groups = group_params_by_lr(
+                list(zip(actor_params_names, params_actor)),
+                self._cfg.optim.lr,
+                dict(lr_multipliers) if lr_multipliers else None,
+                extra_group_kwargs={"betas": betas},
+            )
+            if lr_multipliers and param_groups:
+                self._logger.info(
+                    f"[FSDP] Applied lr_multipliers={dict(lr_multipliers)} -> "
+                    f"{len(param_groups)} actor param group(s): "
+                    f"{[g['lr'] for g in param_groups]}"
+                )
+            if len(params_critic) > 0:
+                param_groups.append(
+                    {
+                        "params": params_critic,
+                        "lr": self._cfg.optim.value_lr,
+                        "betas": betas,
+                        "role": "critic",
+                    }
+                )
+            optimizer = build_adamw(
+                param_groups,
+                eps=adam_eps,
+                weight_decay=weight_decay,
+                use_fp32_master_params=use_fp32_master_params,
+                fused=use_fused_adamw,
+            )
+        elif optimizer_type == "muon":
+            optimizer = build_muon(
+                list(zip(actor_params_names, params_actor)),
+                lr=self._cfg.optim.lr,
+                weight_decay=weight_decay,
+                betas=betas,
+                adam_eps=adam_eps,
+                momentum=self._cfg.optim.get("momentum", 0.95),
+                nesterov=self._cfg.optim.get("nesterov", True),
+                ns_steps=int(self._cfg.optim.get("ns_steps", 5)),
+                muon_eps=float(self._cfg.optim.get("muon_eps", 1e-7)),
+                adjust_lr_fn=str(
+                    self._cfg.optim.get("adjust_lr_fn", "match_rms_adamw")
+                ),
+                exclude_patterns=self._cfg.optim.get("muon_exclude_patterns", None),
+                include_3d_params=bool(
+                    self._cfg.optim.get("muon_include_3d_params", False)
+                ),
+                lr_multipliers=dict(lr_multipliers) if lr_multipliers else None,
+                critic_params=params_critic,
+                value_lr=self._cfg.optim.value_lr if params_critic else None,
+                fused_adamw=use_fused_adamw,
+                require_muon_params=bool(params_actor),
+            )
+        else:
+            raise ValueError(
+                f"Unsupported optim.optimizer {raw_optimizer!r}; "
+                "expected 'adam', 'adamw', or 'muon'."
+            )
+
+        self._critic_param_group_idx = (
+            len(optimizer.param_groups) - 1 if params_actor and params_critic else None
         )
 
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict
         # in save/load_checkpoint calls
         warmup_optimizer_state(optimizer)
+        # Register model hooks after warmup and only on the full optimizer so
+        # empty or critic-only warmup steps never trigger them.
+        if not enable_critic_warmup and hasattr(model, "register_optimizer_hooks"):
+            model.register_optimizer_hooks(optimizer)
         return optimizer
+
+    @staticmethod
+    def _build_single_optimizer(
+        params: list[torch.nn.Parameter], config: DictConfig
+    ) -> torch.optim.Optimizer:
+        if config.get("optimizer", "adam") == "muon":
+            return torch.optim.Muon(
+                params,
+                lr=config.lr,
+                weight_decay=config.get("weight_decay", 0.1),
+                momentum=config.get("momentum", 0.95),
+                nesterov=config.get("nesterov", True),
+                adjust_lr_fn=config.get("adjust_lr_fn", None),
+            )
+        fused = config.get("fused", None)
+        if fused is True and not (
+            Worker.torch_device_type == "cuda" and Worker.torch_platform.is_available()
+        ):
+            fused = None
+        return torch.optim.Adam(
+            [
+                {
+                    "params": params,
+                    "lr": config.lr,
+                    "betas": (
+                        config.get("adam_beta1", 0.9),
+                        config.get("adam_beta2", 0.999),
+                    ),
+                    "eps": config.get("adam_eps", 1e-8),
+                },
+            ],
+            fused=fused,
+            capturable=bool(config.get("capturable", False)),
+        )
 
     def build_optimizers(
         self,
@@ -646,30 +770,18 @@ class FSDPModelManager:
         param_filters: dict[str, list[str]],
         filtered_optim_config: dict[str, DictConfig],
     ):
-        validate_adam_mixed_precision(model, optimizer_name="Adam")
-        main_betas = (
-            main_optim_config.get("adam_beta1", 0.9),
-            main_optim_config.get("adam_beta2", 0.999),
-        )
-        main_adam_eps = main_optim_config.get("adam_eps", 1e-8)
-        main_lr = main_optim_config.lr
+        """Build the main optimizer and one optimizer per entry of ``param_filters``.
 
-        filtered_optim_batas_map = {}
-        filtered_optim_adam_eps_map = {}
-        filtered_optim_lr_map = {}
-        for key, config in filtered_optim_config.items():
-            filtered_optim_batas_map[key] = (
-                config.get("adam_beta1", 0.9),
-                config.get("adam_beta2", 0.999),
-            )
-            filtered_optim_adam_eps_map[key] = config.get("adam_eps", 1e-8)
-            filtered_optim_lr_map[key] = config.lr
+        A config with ``optimizer: muon`` builds ``torch.optim.Muon`` for its
+        parameters, which must all be matrices; any other config builds Adam.
+        An Adam config may set ``fused`` on CUDA devices; ``capturable: True``
+        keeps Adam's step count on the device, so a CUDA graph can record the
+        step.
+        """
+        validate_adam_mixed_precision(model, optimizer_name="Adam")
 
         main_optim_params = []
-
-        filtered_params_dict = {}
-        for key in param_filters.keys():
-            filtered_params_dict[key] = []
+        filtered_params_dict = {key: [] for key in param_filters.keys()}
 
         # ISSUE: currently the net weight still bind with the actor.
         for name, param in model.named_parameters():
@@ -692,17 +804,9 @@ class FSDPModelManager:
             main_optim_params.append(param)
 
         assert len(main_optim_params) > 0
-        main_optimizer = torch.optim.Adam(
-            [
-                {
-                    "params": main_optim_params,
-                    "lr": main_lr,
-                    "betas": main_betas,
-                    "eps": main_adam_eps,
-                },
-            ]
-        )
-        optimizers = [main_optimizer]
+        optimizers = [
+            self._build_single_optimizer(main_optim_params, main_optim_config)
+        ]
 
         for key, params in filtered_params_dict.items():
             assert len(params) > 0, (
@@ -710,16 +814,7 @@ class FSDPModelManager:
             )
         for key, params in filtered_params_dict.items():
             optimizers.append(
-                torch.optim.Adam(
-                    [
-                        {
-                            "params": params,
-                            "lr": filtered_optim_lr_map[key],
-                            "betas": filtered_optim_batas_map[key],
-                            "eps": filtered_optim_adam_eps_map[key],
-                        },
-                    ]
-                )
+                self._build_single_optimizer(params, filtered_optim_config[key])
             )
         return optimizers
 
