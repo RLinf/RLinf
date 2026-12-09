@@ -229,8 +229,8 @@ class FakeWorkerGroup:
 
         return call
 
-    def _close(self) -> None:
-        self.calls.append(("_close", None))
+    def shutdown(self) -> None:
+        self.calls.append(("shutdown", None))
 
 
 def test_robot_composes_and_namespaces_parts():
@@ -323,7 +323,7 @@ def test_letting_a_placed_connection_go_closes_it_before_killing_it():
     group = FakeWorkerGroup()
     shutdown(group)
 
-    assert [name for name, _ in group.calls] == ["disconnect", "_close"]
+    assert [name for name, _ in group.calls] == ["disconnect", "shutdown"]
 
 
 def test_a_placed_connection_forwards_off_interface_driver_methods():

@@ -19,16 +19,18 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, is_dataclass, replace
+from datetime import timedelta
 from functools import partial
 from pickle import Pickler, Unpickler
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 import torch.distributed as dist
 from ray.cloudpickle import Pickler as CloudPickler
 from torch.multiprocessing.reductions import reduce_tensor
 
+from ..cluster import Cluster
 from ..cluster.utils import (
     pack_dataclass_tensors,
     unpack_dataclass_tensors,
@@ -40,12 +42,18 @@ from ..manager import (
     WorkerInfo,
 )
 from ..worker import Worker, WorkerAddress
-from .async_work import AsyncFuncWork, AsyncWork, PeerCommunicationError
+from .async_work import (
+    AsyncFuncWork,
+    AsyncWork,
+    AsyncWorkRetryInterrupted,
+    PeerCommunicationError,
+)
 from .tensor_buffer_pool import BufferLease
 from .tensor_compression import TensorCompressionWireMetadata
 
 if TYPE_CHECKING:
     from .collective import Collective
+    from .multi_channel_pg import MultiChannelProcessGroup
 
 
 @dataclass
@@ -126,23 +134,36 @@ class CollectiveWorkQueue:
     SEND = 0
     RECV = 1
     BROADCAST = 2
+    _SHUTDOWN_SENTINEL = object()
+    WorkQueueItem = tuple[AsyncFuncWork, int, Optional[torch.Event]]
 
-    def __init__(self, comm_type: int, logger: logging.Logger):
+    def __init__(
+        self,
+        comm_type: int,
+        logger: logging.Logger,
+        worker: Optional[Worker] = None,
+    ):
         """Initialize the CollectiveWorkQueue.
 
         Args:
             comm_type (int): The type of the communication (SEND or RECV or BROADCAST).
             logger (logging.Logger): The logger to use for logging messages.
+            worker (Optional[Worker]): The owning worker for accelerator context.
 
         """
         self._accel_stream = None
         self._stream_ctx = nullcontext()
-        self._worker = Worker.current_worker
-        self._work_queue: Queue[AsyncFuncWork] = Queue()
+        self._worker = worker or Worker.current_worker
+        self._work_queue: Queue[tuple[Any, int, Optional[torch.Event]]] = Queue()
         self._work_done = True
         self._type = comm_type
         self._logger = logger
         self._lock = threading.Lock()
+        self._shutting_down = False
+        self._requeue_items: list[CollectiveWorkQueue.WorkQueueItem] = []
+        self._late_replay_sink: Optional[
+            Callable[[list["CollectiveWorkQueue.WorkQueueItem"]], None]
+        ] = None
         self._thread = threading.Thread(target=self._run_queue, daemon=True)
         self._thread.start()
 
@@ -150,6 +171,12 @@ class CollectiveWorkQueue:
     def done(self):
         """Check if the work queue is done."""
         return self._work_done
+
+    @property
+    def shutting_down(self):
+        """Check if the work queue is shutting down."""
+        with self._lock:
+            return self._shutting_down
 
     def enqueue(
         self,
@@ -159,49 +186,147 @@ class CollectiveWorkQueue:
     ):
         """Enqueue a work to the queue."""
         with self._lock:
+            if self._shutting_down:
+                self._logger.warning(
+                    f"Work queue is shutting down, dropping work with comm_id {comm_id}"
+                )
+                return
             self._work_done = False
+            work._should_abort_retry = lambda: self.shutting_down
             self._work_queue.put((work, comm_id, event))
 
+    def discard_and_shutdown(
+        self,
+        timeout: float = 5.0,
+        on_late_replay: Optional[
+            Callable[[list["CollectiveWorkQueue.WorkQueueItem"]], None]
+        ] = None,
+    ) -> tuple[bool, list[WorkQueueItem]]:
+        """Stop the worker thread and return work that should be replayed.
+
+        Pending queued work is removed from the queue immediately. Retryable
+        work that is currently running will stop retrying once shutdown is
+        observed and will also be handed back for replay. A thread sitting in a
+        collective that has not failed yet cannot hand its work back within
+        ``timeout``; that work goes to ``on_late_replay`` when the thread
+        finally exits, since dropping it strands whoever waits on it.
+
+        Args:
+            timeout: Maximum seconds to wait for thread shutdown.
+            on_late_replay: Receives the work of a thread that exits after
+                ``timeout``, in queue order. Without it that work is dropped.
+
+        Returns:
+            A tuple of ``(shutdown_complete, replay_items)``.
+        """
+        with self._lock:
+            if self._shutting_down:
+                thread = self._thread
+            else:
+                self._shutting_down = True
+                self._requeue_items = []
+                while True:
+                    try:
+                        item = self._work_queue.get_nowait()
+                        if item[0] is not CollectiveWorkQueue._SHUTDOWN_SENTINEL:
+                            self._requeue_items.append(item)
+                    except Empty:
+                        break
+                if self._requeue_items:
+                    self._logger.warning(
+                        "Collected %d pending work items for replay during shutdown",
+                        len(self._requeue_items),
+                    )
+                thread = self._thread
+                self._work_queue.put((CollectiveWorkQueue._SHUTDOWN_SENTINEL, -1, None))
+
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            with self._lock:
+                self._late_replay_sink = on_late_replay
+            return False, []
+
+        with self._lock:
+            replay_items = sorted(self._requeue_items, key=lambda item: item[1])
+            self._requeue_items = []
+        return True, replay_items
+
     def _run_queue(self):
-        while True:
-            self._lock.acquire()
-            lock_has_released = False
-            try:
-                work, comm_id, event = self._work_queue.get(block=False)
-            except Empty:
+        try:
+            while True:
+                self._lock.acquire()
+                lock_has_released = False
+                work: AsyncFuncWork
+                comm_id: int
+                event: Optional[torch.Event]
+                try:
+                    work, comm_id, event = self._work_queue.get(block=False)
+                except Empty:
+                    self._work_done = True
+                    lock_has_released = True
+                    self._lock.release()  # The blocking get should not hold the lock
+                    work, comm_id, event = self._work_queue.get()
+                if not lock_has_released:
+                    self._lock.release()
+
+                if work is CollectiveWorkQueue._SHUTDOWN_SENTINEL:
+                    return
+
+                # Create CUDA stream if CUDA is initialized and not created yet
+                if (
+                    self._worker is not None
+                    and self._worker.has_accelerator
+                    and Worker.torch_platform.is_initialized()
+                    and self._accel_stream is None
+                ):
+                    self._accel_stream = Worker.torch_platform.Stream()
+                if self._accel_stream is not None and isinstance(
+                    self._stream_ctx, nullcontext
+                ):
+                    self._stream_ctx = Worker.torch_platform.stream(self._accel_stream)
+
+                with self._stream_ctx:
+                    if event is not None:
+                        event.wait(self._accel_stream)
+                    self._logger.debug(
+                        f"Async {'send' if self._type == CollectiveWorkQueue.SEND else 'recv'} ID {comm_id} begins"
+                    )
+                    try:
+                        work(None)
+                    except AsyncWorkRetryInterrupted:
+                        with self._lock:
+                            self._requeue_items.append((work, comm_id, event))
+                        self._logger.debug(
+                            "Async %s ID %s interrupted for replay",
+                            (
+                                "send"
+                                if self._type == CollectiveWorkQueue.SEND
+                                else "recv"
+                            ),
+                            comm_id,
+                        )
+                    work = None  # The reference to work is released here to avoid potential memory leak
+
+                    self._logger.debug(
+                        f"Async {'send' if self._type == CollectiveWorkQueue.SEND else 'recv'} ID {comm_id} done"
+                    )
+        finally:
+            with self._lock:
                 self._work_done = True
-                lock_has_released = True
-                self._lock.release()  # The blocking get should not hold the lock
-                work, comm_id, event = self._work_queue.get()
-            if not lock_has_released:
-                self._lock.release()
-
-            # Create CUDA stream if CUDA is initialized and not created yet
-            if (
-                self._worker.has_accelerator
-                and Worker.torch_platform.is_initialized()
-                and self._accel_stream is None
-            ):
-                self._accel_stream = Worker.torch_platform.Stream()
-            if self._accel_stream is not None and isinstance(
-                self._stream_ctx, nullcontext
-            ):
-                self._stream_ctx = Worker.torch_platform.stream(self._accel_stream)
-
-            with self._stream_ctx:
-                if event is not None:
-                    event.wait(self._accel_stream)
-                self._logger.debug(
-                    f"Async {'send' if self._type == CollectiveWorkQueue.SEND else 'recv'} ID {comm_id} begins"
+                self._accel_stream = None
+                self._stream_ctx = nullcontext()
+                sink = self._late_replay_sink
+                self._late_replay_sink = None
+                late_items = (
+                    sorted(self._requeue_items, key=lambda item: item[1])
+                    if sink is not None
+                    else []
                 )
-
-                work(None)
-                work = None  # The reference to work is released here to avoid potential memory leak
-
-                self._logger.debug(
-                    f"Async {'send' if self._type == CollectiveWorkQueue.SEND else 'recv'} ID {comm_id} done"
-                )
-                self._logger.debug(f"Done comm work {work}")
+                if sink is not None:
+                    self._requeue_items = []
+            # Outside the lock: the sink enqueues onto the replacement queue.
+            if late_items:
+                sink(late_items)
 
 
 class CollectiveGroup:
@@ -269,23 +394,28 @@ class CollectiveGroup:
         self._send_comm_id_iter = itertools.count()
         self._recv_comm_id_iter = itertools.count()
         self._broadcast_comm_id_iter = itertools.count()
+        self._reset_work_queues()
 
+    def _reset_work_queues(self) -> None:
+        """Create fresh work queues after a failure reset."""
         self._send_work_queues = [
-            CollectiveWorkQueue(CollectiveWorkQueue.SEND, self._logger)
+            CollectiveWorkQueue(CollectiveWorkQueue.SEND, self._logger, self._worker)
             for _ in range(CollectiveGroup.POOL_SIZE)
         ]
         self._recv_work_queues = [
-            CollectiveWorkQueue(CollectiveWorkQueue.RECV, self._logger)
+            CollectiveWorkQueue(CollectiveWorkQueue.RECV, self._logger, self._worker)
             for _ in range(CollectiveGroup.POOL_SIZE)
         ]
         self.collective_work_queues = [
-            CollectiveWorkQueue(CollectiveWorkQueue.BROADCAST, self._logger)
+            CollectiveWorkQueue(
+                CollectiveWorkQueue.BROADCAST, self._logger, self._worker
+            )
             for _ in range(CollectiveGroup.POOL_SIZE)
         ]
 
         # The first exception of each direction, shared by every pool queue of
         # that direction: a send or recv that failed lost its place in the
-        # stream, so later operations of that direction cannot run.
+        # stream, so later operations of that direction cannot run until reset.
         self._direction_failures: dict[str, Optional[Exception]] = {
             "send": None,
             "recv": None,
@@ -328,6 +458,8 @@ class CollectiveGroup:
         """
 
         def _record(future) -> None:
+            from .multi_channel_pg import MCProcessGroupError
+
             try:
                 future.wait()
             except Exception as exc:
@@ -336,6 +468,10 @@ class CollectiveGroup:
                         f"collective broadcast {comm_id} failed in group "
                         f"{self._group_name}: {exc!r}"
                     )
+                    return
+                if isinstance(exc, MCProcessGroupError):
+                    # Recoverable transport errors are retried by the caller or
+                    # work queue until group reset; do not poison the direction.
                     return
                 if isinstance(exc, PeerCommunicationError):
                     # This work was refused because the direction had already
@@ -353,6 +489,62 @@ class CollectiveGroup:
                     self._direction_failures[direction] = exc
 
         work.add_done_callback(_record)
+
+    def _late_replay_handler(
+        self, queue_attr: str, index: int
+    ) -> Callable[[list[CollectiveWorkQueue.WorkQueueItem]], None]:
+        """Build the sink that replays one queue's late work after a reset.
+
+        The queue is replaced while its thread is still inside a collective, so
+        the queue to replay onto is resolved when the work comes back, not now.
+        """
+
+        def replay(items: list[CollectiveWorkQueue.WorkQueueItem]) -> None:
+            work_queue = getattr(self, queue_attr)[index]
+            for work, comm_id, event in items:
+                work_queue.enqueue(work, comm_id, event)
+            self._logger.warning(
+                f"Replayed {len(items)} work item(s) onto {queue_attr}[{index}] of "
+                f"group {self._group_name} after its thread left a stale collective"
+            )
+
+        return replay
+
+    @staticmethod
+    def _requeue_saved_work(
+        work_queues: list[CollectiveWorkQueue],
+        replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]],
+    ) -> None:
+        """Replay saved work items onto freshly created work queues."""
+        for work_queue, replay_items in zip(work_queues, replay_batches, strict=True):
+            for work, comm_id, event in replay_items:
+                work_queue.enqueue(work, comm_id, event)
+
+    def _async_retry_kwargs(self, action: str, async_op: bool) -> dict[str, Any]:
+        """Build retry settings for queue-backed async collective work."""
+        from .multi_channel_pg import MCProcessGroupError
+
+        if not async_op:
+            return {}
+        worker = self._worker
+        group_name = self._group_name
+
+        def _self_dispatch_on_retry(_error: Exception, _retry_count: int) -> None:
+            if worker is None:
+                return
+            self_dispatch = getattr(worker, "_self_dispatch_dead_peer_check", None)
+            if self_dispatch is None:
+                return
+            self_dispatch(group_name)
+
+        return {
+            "should_retry": True,
+            "retry_msg": (f"Collective {action} failed in group {self._group_name}"),
+            "retry_exception": MCProcessGroupError,
+            "retry_time": 0.01,
+            "retry_warn_interval": Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S,
+            "on_retry": _self_dispatch_on_retry,
+        }
 
     def _get_global_accelerator_id(self, device: torch.device | int) -> str:
         """Return the worker placement's global accelerator id for UUID-less platforms."""
@@ -406,6 +598,7 @@ class CollectiveGroup:
             options=options,
             piggyback_payload=piggyback_payload,
             pass_self=True,
+            **self._async_retry_kwargs("send", async_op),
         )
         self._watch_work(send_work, "send", send_comm_id)
 
@@ -542,6 +735,7 @@ class CollectiveGroup:
             current_device=current_device,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("recv", async_op),
         )
         self._watch_work(recv_work, "recv", recv_comm_id)
 
@@ -631,6 +825,7 @@ class CollectiveGroup:
             tensor_data=tensor_data,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("send_tensor", async_op),
         )
         self._watch_work(send_work, "send", send_comm_id)
 
@@ -709,6 +904,7 @@ class CollectiveGroup:
             comm_id=recv_comm_id,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("recv_tensor", async_op),
         )
         self._watch_work(recv_work, "recv", recv_comm_id)
 
@@ -760,6 +956,7 @@ class CollectiveGroup:
             current_device=current_device,
             options=options,
             pass_self=True,
+            **self._async_retry_kwargs("broadcast", async_op),
         )
         self._watch_work(broadcast_work, None, broadcast_comm_id)
 
@@ -1385,10 +1582,174 @@ class CollectiveGroup:
                 logger=self._logger,
             )
 
+    def reset_on_failure(self, drain_timeout: float = 5.0, peer_dead: bool = False):
+        """Cleanup local process-group state so this group can be recreated.
+
+        This method discards queued async work, shuts down the per-queue worker
+        threads so no stale collective work can run on the failed group, shuts
+        down the underlying process group, and resets internal state including
+        comm_id iterators so the group can be safely reinitialized.
+
+        Args:
+            drain_timeout: Maximum seconds to wait for each work queue thread to
+                exit. If a queue doesn't exit in time, a warning is logged but
+                reset continues.
+            peer_dead: When True the peer process is known to be unreachable.
+                ``dist.destroy_process_group`` is a collective operation that
+                requires all ranks to participate; calling it when the peer is
+                dead hangs indefinitely.  Setting this flag skips the clean
+                shutdown and just abandons the local state.
+        """
+        self._logger.debug(f"Resetting collective group {self._group_name} on failure")
+
+        send_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
+        recv_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
+        broadcast_replay_batches: list[list[CollectiveWorkQueue.WorkQueueItem]] = []
+
+        for i, wq in enumerate(self._send_work_queues):
+            shutdown_complete, replay_items = wq.discard_and_shutdown(
+                timeout=drain_timeout,
+                on_late_replay=self._late_replay_handler("_send_work_queues", i),
+            )
+            if not shutdown_complete:
+                self._logger.warning(
+                    f"Send work queue {i} did not exit within {drain_timeout}s"
+                )
+            send_replay_batches.append(replay_items)
+
+        for i, wq in enumerate(self._recv_work_queues):
+            shutdown_complete, replay_items = wq.discard_and_shutdown(
+                timeout=drain_timeout,
+                on_late_replay=self._late_replay_handler("_recv_work_queues", i),
+            )
+            if not shutdown_complete:
+                self._logger.warning(
+                    f"Recv work queue {i} did not exit within {drain_timeout}s"
+                )
+            recv_replay_batches.append(replay_items)
+
+        for i, wq in enumerate(self.collective_work_queues):
+            shutdown_complete, replay_items = wq.discard_and_shutdown(
+                timeout=drain_timeout,
+                on_late_replay=self._late_replay_handler("collective_work_queues", i),
+            )
+            if not shutdown_complete:
+                self._logger.warning(
+                    f"Collective work queue {i} did not exit within {drain_timeout}s"
+                )
+            broadcast_replay_batches.append(replay_items)
+
+        with self._lock:
+            if self._mc_group is not None and self._mc_group.is_initialized:
+                self._mc_group.shutdown(peer_dead=peer_dead)
+            self._mc_group = None
+            self._group_info = None
+            self._reset_work_queues()
+            self._requeue_saved_work(self._send_work_queues, send_replay_batches)
+            self._requeue_saved_work(self._recv_work_queues, recv_replay_batches)
+            self._requeue_saved_work(
+                self.collective_work_queues, broadcast_replay_batches
+            )
+
+        self._logger.debug(f"Collective group {self._group_name} reset complete")
+
+    # How often (in iterations of the 1ms-sleep rendezvous loops) to check
+    # for external reasons to abort — peer death and epoch advance.  Each
+    # check costs one Ray call per peer plus one for the epoch, so throttling
+    # keeps steady-state overhead low while still bounding the stall to
+    # ~RENDEZVOUS_ABORT_CHECK_INTERVAL * 1ms after a peer dies.
+    RENDEZVOUS_ABORT_CHECK_INTERVAL: int = 100
+
+    def _reset_group_for_rendezvous_retry(
+        self,
+        mc_group: "MultiChannelProcessGroup",
+        group_name: str,
+        peer_dead: bool = True,
+    ) -> None:
+        """Force a clean re-synchronization after a failed process-group init."""
+        try:
+            self._coll_manager.advance_collective_group_epoch(group_name)
+        except Exception:
+            pass
+        try:
+            mc_group.shutdown(peer_dead=peer_dead)
+        except Exception:
+            pass
+        with self._lock:
+            if self._mc_group is mc_group:
+                self._mc_group = None
+                self._group_info = None
+
+    def _raise_if_rendezvous_should_abort(self, barrier_epoch: int) -> None:
+        """Escape hatch for ``_init_process_group``'s rendezvous loops.
+
+        Both the master-port wait and the reconnect-barrier wait run under
+        ``Worker._comm_lock``.  The in-process death handler
+        (``on_concerned_worker_death``) takes the same lock, so while we're
+        spinning it cannot run — which is precisely the handler that would
+        call ``unregister_collective_group`` and advance the group epoch to
+        release us.  A 2-peer group in which the peer crashes during
+        rendezvous therefore deadlocks: the watcher sits in the barrier
+        forever, the dispatcher sits behind our lock forever.
+
+        This method checks three signals: epoch advance, peer alive going false,
+        and peer unique_id mismatch (fast restart with a stale rendezvous port).
+        For the third case it also clears local group state before raising so the
+        next retry fetches fresh group info without waiting for on_concerned_worker_death.
+        """
+        from .multi_channel_pg import MCProcessGroupError
+
+        current_epoch = self._coll_manager.get_collective_group_epoch(
+            self._group_info.group_name
+        )
+        if current_epoch != barrier_epoch:
+            raise MCProcessGroupError(
+                f"Collective group {self._group_info.group_name} was reset "
+                f"during rendezvous (epoch {barrier_epoch} -> {current_epoch})"
+            )
+
+        for address in self._worker_addresses:
+            if address == self._cur_worker_address:
+                continue
+            info = self._collective._worker_manager.get_worker_info(address)
+            if info is None or not info.alive:
+                raise MCProcessGroupError(
+                    f"Peer {address.get_name()} became unreachable during "
+                    f"rendezvous of collective group {self._group_info.group_name}"
+                )
+            # New incarnation: stale port causes an infinite spin without this check.
+            recorded = next(
+                (w for w in self._group_info.workers if w.address == address),
+                None,
+            )
+            if (
+                recorded is not None
+                and recorded.unique_id
+                and info.unique_id
+                and info.unique_id != recorded.unique_id
+            ):
+                stale_group_name = self._group_info.group_name
+                stale_unique_id = recorded.unique_id
+                self._group_info = None
+                self._mc_group = None
+                # Unblock peers waiting on the old group's epoch barrier.
+                self._coll_manager.unregister_collective_group_if_stale(
+                    stale_group_name, address, stale_unique_id
+                )
+                raise MCProcessGroupError(
+                    f"Peer {address.get_name()} was replaced by a new incarnation "
+                    f"during rendezvous of collective group {stale_group_name} "
+                    f"(recorded unique_id={stale_unique_id!r}, "
+                    f"current unique_id={info.unique_id!r}); "
+                    f"local group state reset for retry"
+                )
+
     def _init_process_group(
         self, options: Optional[CollectiveGroupOptions] = None
     ) -> dist.ProcessGroup:
         """Initialize the process group for collective operations."""
+        from .multi_channel_pg import MCProcessGroupError
+
         with self._lock:
             self._init_group()
             if self._mc_group.is_initialized:
@@ -1396,69 +1757,161 @@ class CollectiveGroup:
 
             from ..cluster import Cluster
 
-            timeout = Cluster.get_collective_timeout()
-            if self._rank == 0:
-                # Bind port=0 on the TCPStore server before publishing the port
-                # so no other socket can claim it between discovery and bind.
-                store = dist.TCPStore(
-                    host_name=self._group_info.master_addr,
-                    port=0,
-                    world_size=self._group_info.world_size,
-                    is_master=True,
-                    timeout=timeout,
-                    wait_for_workers=False,
-                )
-                master_port = store.port
-                self._coll_manager.set_master_port_info(
-                    self._group_info.group_name, master_port
-                )
-            else:
-                master_port = None
-                count = 0
-                while master_port is None:
-                    master_port = self._coll_manager.get_master_port_info(
-                        self._group_info.group_name
+            connect_timeout = timedelta(
+                seconds=Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
+            )
+
+            # Read the epoch BEFORE we start publishing/joining so the
+            # rendezvous loops below notice any reset that lands between now
+            # and barrier completion.  Used for both the master-port wait and
+            # the barrier wait.
+            barrier_epoch = self._coll_manager.get_collective_group_epoch(
+                self._group_info.group_name
+            )
+            rendezvous_group_name = self._group_info.group_name
+
+            # Track whether rank 0 published a port so cleanup knows whether it
+            # owns resetting the published master port.
+            rank0_published_master_port = False
+            master_port = None
+            store = None
+            try:
+                # Rank 0 binds port=0 on the TCPStore server and publishes its
+                # port BEFORE joining the barrier so no other socket can claim
+                # the port and every non-master reads this epoch's port after
+                # the barrier.
+                if self._rank == 0:
+                    store = dist.TCPStore(
+                        host_name=self._group_info.master_addr,
+                        port=0,
+                        world_size=self._group_info.world_size,
+                        is_master=True,
+                        timeout=connect_timeout,
+                        wait_for_workers=False,
                     )
+                    master_port = store.port
+                    try:
+                        self._coll_manager.set_master_port_info(
+                            self._group_info.group_name, master_port
+                        )
+                    except ValueError as error:
+                        # Another rank unregistered this group concurrently while
+                        # we were binding the store; reset local state and retry.
+                        self._mc_group = None
+                        self._group_info = None
+                        raise MCProcessGroupError(
+                            f"Collective group {rendezvous_group_name} was unregistered "
+                            f"before master port could be published: {error}"
+                        ) from error
+                    rank0_published_master_port = True
+
+                # Rendezvous before process-group init so all expected workers are present.
+                self._coll_manager.join_collective_group_barrier(
+                    self._group_info.group_name,
+                    barrier_epoch,
+                    self._cur_worker_address.get_name(),
+                )
+                barrier_count = self._coll_manager.get_collective_group_barrier_count(
+                    self._group_info.group_name, barrier_epoch
+                )
+                count = 0
+                while barrier_count < self._group_info.world_size:
                     time.sleep(0.001)
+                    barrier_count = (
+                        self._coll_manager.get_collective_group_barrier_count(
+                            self._group_info.group_name, barrier_epoch
+                        )
+                    )
                     count += 1
+                    if count % CollectiveGroup.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
+                        self._raise_if_rendezvous_should_abort(barrier_epoch)
                     if count % Cluster.TIMEOUT_WARN_TIME == 0:
                         self._logger.warning(
-                            f"Waiting for master port for collective group {self._group_info.group_name} to be set for {count // 1000} seconds"
+                            f"Waiting for reconnect barrier of collective group {self._group_info.group_name}: {barrier_count}/{self._group_info.world_size} joined for {count // 1000} seconds"
                         )
+
+                # Read the master port AFTER the barrier.
+                if self._rank != 0:
+                    count = 0
+                    while master_port is None:
+                        master_port = self._coll_manager.get_master_port_info(
+                            self._group_info.group_name
+                        )
+                        if master_port is not None:
+                            break
+                        time.sleep(0.001)
+                        count += 1
+                        if count % CollectiveGroup.RENDEZVOUS_ABORT_CHECK_INTERVAL == 0:
+                            self._raise_if_rendezvous_should_abort(barrier_epoch)
+                        if count % Cluster.TIMEOUT_WARN_TIME == 0:
+                            self._logger.warning(
+                                f"Waiting for master port for collective group {self._group_info.group_name} to be set for {count // 1000} seconds"
+                            )
+
+                self._logger.debug(
+                    f"Initializing process group for collective group {self._group_info.group_name}, master address {self._group_info.master_addr}, master port {master_port}, world size {self._group_info.world_size}, rank {self._rank}"
+                )
+            except BaseException:
+                if rank0_published_master_port:
+                    self._coll_manager.reset_master_port_info(rendezvous_group_name)
+                raise
+
+            # Capture init parameters; blocking TCPStore connect, store sync,
+            # and process-group init run below WITHOUT ``self._lock`` held.
+            mc_group = self._mc_group
+            init_master_addr = self._group_info.master_addr
+            init_world_size = self._group_info.world_size
+            init_rank = self._rank
+            init_group_name = self._group_info.group_name
+            # The torch process-group name must be UNIQUE per rendezvous attempt.
+            init_pg_name = f"{init_group_name}@e{barrier_epoch}"
+
+        # Run the blocking rendezvous/init OUTSIDE ``self._lock`` so peer-death
+        # resets are not blocked while waiting on the store or process group.
+        try:
+            if store is None:
                 store = dist.TCPStore(
-                    host_name=self._group_info.master_addr,
+                    host_name=init_master_addr,
                     port=master_port,
-                    world_size=self._group_info.world_size,
+                    world_size=init_world_size,
                     is_master=False,
-                    timeout=timeout,
+                    timeout=connect_timeout,
                     wait_for_workers=False,
                 )
 
             # Wait until every rank has joined the store before initializing
             # process groups and clearing the published master port.
-            if store.add("__rlinf_init_workers__", 1) == self._group_info.world_size:
+            if store.add("__rlinf_init_workers__", 1) == init_world_size:
                 store.set("__rlinf_init_ready__", "1")
-            store.wait(["__rlinf_init_ready__"], timeout)
+            store.wait(["__rlinf_init_ready__"], connect_timeout)
 
-            self._logger.debug(
-                f"Initializing process group for collective group {self._group_info.group_name}, master address {self._group_info.master_addr}, master port {master_port}, world size {self._group_info.world_size}, rank {self._rank}"
-            )
-
-            self._mc_group.init(
-                world_size=self._group_info.world_size,
-                rank=self._rank,
-                group_name=self._group_info.group_name,
+            mc_group.init(
+                world_size=init_world_size,
+                rank=init_rank,
+                group_name=init_pg_name,
                 options=options,
                 store=store,
             )
+        except MCProcessGroupError:
+            self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
+            raise
+        except Exception as error:
+            self._reset_group_for_rendezvous_retry(mc_group, init_group_name)
+            raise MCProcessGroupError(
+                f"Process group init for collective group {init_group_name} "
+                f"failed: {error}"
+            ) from error
+        finally:
+            if rank0_published_master_port:
+                self._coll_manager.reset_master_port_info(init_group_name)
+        with self._lock:
+            if self._mc_group is not mc_group:
+                raise MCProcessGroupError(
+                    f"Collective group {init_group_name} was reset during "
+                    "initialization; retrying"
+                )
 
-            self._logger.debug(
-                f"Process group {self._group_info.group_name} initialized successfully."
-            )
-
-            if self._rank == 0:
-                # Avoid using the same master port for the next group
-                self._coll_manager.reset_master_port_info(self._group_info.group_name)
+        self._logger.debug(f"Process group {init_group_name} initialized successfully.")
 
     @contextmanager
     def _track_payload_time(self, work: Optional[AsyncFuncWork]):
@@ -2113,7 +2566,7 @@ class CollectiveGroup:
             )
             if peer_device == tensor_device:
                 # The peer worker is on the same device, so we need to use CUDA IPC to send the tensors
-                handle = self._recv_object(comm_id)
+                handle, _ = self._recv_object(comm_id)
                 remote_tensor_func, remote_tensor_args = handle
                 remote_tensor = remote_tensor_func(*remote_tensor_args)
                 tensor.copy_(remote_tensor)

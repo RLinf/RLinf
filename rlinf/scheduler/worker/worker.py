@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import collections
 import ctypes
 import functools
 import inspect
@@ -22,8 +24,11 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import warnings
 from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Collection, Optional, TypeVar
 
 import ray
@@ -43,10 +48,42 @@ from .routing import split_channel_message
 if TYPE_CHECKING:
     from ..collective import CollectiveGroupOptions
     from ..collective.tensor_compression import TensorCodecProvider
-    from ..manager import WorkerInfo
+    from ..manager import CommandManager, WorkerInfo
     from .worker_group import WorkerGroup
 
 WorkerClsType = TypeVar("WorkerClsType")
+
+
+class WorkerCMDType(str, Enum):
+    """Supported command types for side-channel worker command dispatch."""
+
+    INVOKE = "invoke"
+    SHUTDOWN = "shutdown"
+
+
+@dataclass
+class WorkerCMD:
+    """A side-channel command."""
+
+    id: str
+    function_name: str = ""
+    args: tuple[Any, ...] = ()
+    kwargs: dict[str, Any] = field(default_factory=dict)
+    type: WorkerCMDType = WorkerCMDType.INVOKE
+    no_return: bool = False
+
+
+@dataclass
+class WorkerCMDResponse:
+    """The result of executing a registered worker command on side-channel."""
+
+    id: str
+    worker_address: str
+    rank: int
+    function_name: str
+    success: bool
+    result: Any = None
+    error: Optional[str] = None
 
 
 class WorkerMeta(type):
@@ -320,6 +357,7 @@ class Worker(metaclass=WorkerMeta):
     """
 
     PID = None
+    CMD_MANAGER_PID = None
     current_worker = None
     logging.basicConfig()
     logger = logging.getLogger(Cluster.SYS_NAME)
@@ -327,6 +365,7 @@ class Worker(metaclass=WorkerMeta):
     accelerator_type = AcceleratorUtil.get_accelerator_type()
     torch_platform = AcceleratorUtil.get_torch_platform(accelerator_type)
     torch_device_type = AcceleratorUtil.get_device_type(accelerator_type)
+    cmd_manager: Optional["CommandManager"] = None
 
     def __new__(cls, *args, **kwargs):
         """Create a new instance of the Worker class."""
@@ -411,6 +450,10 @@ class Worker(metaclass=WorkerMeta):
             rank (Optional[int]): The rank of this worker in the group. If not provided, it will be set to the environment variable RANK.
 
         """
+        # Unique incarnation ID – distinguishes this actor from a previous
+        # actor spawned at the same WorkerAddress after scale-down/up.
+        self._unique_id = uuid.uuid4().hex[:8]
+
         if rank is not None and parent_address is not None and world_size is not None:
             # The Worker is not a Ray actor
             self._rank = rank
@@ -475,7 +518,7 @@ class Worker(metaclass=WorkerMeta):
         self._setup_worker_info()
 
         # Init ray and managers
-        self._manager_proxy = None
+        self._worker_manager = None
         self._collective = None
         self._setup_managers()
 
@@ -487,7 +530,23 @@ class Worker(metaclass=WorkerMeta):
         self._setup_collective_resources()
 
         self._lock = threading.Lock()
+        self._comm_lock = threading.RLock()
+        # Local cmd queue for self-dispatched peer-liveness checks; deduplicated per group_name.
+        self._self_dispatch_lock = threading.Lock()
+        self._self_dispatched_groups: set[str] = set()
+        self._self_cmd_queue: "collections.deque[WorkerCMD]" = collections.deque()
+
+        # Records handled (peer, incarnation) pairs so duplicate death notifications are no-ops.
+        self._handled_dead_unique_ids: dict[WorkerAddress, set[str]] = {}
+
+        # Worker Command Dispatcher
+        self._cmd_manager: "CommandManager" = None
+        self._cmd_dispatcher_lock = threading.Lock()
+        self._cmd_dispatcher_stop_event = threading.Event()
+        self._cmd_dispatcher_thread: Optional[threading.Thread] = None
+
         Worker.current_worker = self
+        self._start_cmd_dispatcher()
         self._has_initialized = True
 
     @property
@@ -510,11 +569,11 @@ class Worker(metaclass=WorkerMeta):
 
     @property
     def manager_proxy(self):
-        """Get the SchedulerProxy instance for this worker.
+        """Get the WorkerManager proxy.
 
-        This is used to interact with the scheduler and register the worker.
+        This is used to interact with the WorkerManager and register the worker.
         """
-        return self._manager_proxy
+        return self._worker_manager
 
     @property
     def device_lock(self):
@@ -559,6 +618,21 @@ class Worker(metaclass=WorkerMeta):
         from .worker_group import WorkerGroup
 
         return WorkerGroup(cls, args, kwargs)
+
+    @classmethod
+    def get_public_worker_methods(cls) -> dict[str, str]:
+        """Return public callable methods reachable on the worker class, including base Worker methods."""
+        methods: dict[str, str] = {}
+        for klass in cls.__mro__:
+            if klass is object:
+                continue
+            for method_name, attr_value in vars(klass).items():
+                if method_name in methods:
+                    continue
+                if method_name.startswith("_") or not callable(attr_value):
+                    continue
+                methods[method_name] = method_name
+        return methods
 
     @classmethod
     def python_interpreter_for_rank(
@@ -615,12 +689,14 @@ class Worker(metaclass=WorkerMeta):
 
         """
         dst_addr = WorkerAddress(dst_group_name, ranks=dst_rank)
-        group = self._get_collective_group(dst_addr)
-        return group.send(
-            object=object,
-            async_op=async_op,
-            options=options,
-            piggyback_payload=piggyback_payload,
+        return self._run_collective_op_with_retry(
+            worker_addresses=[self._worker_address, dst_addr],
+            operation=lambda: self._get_collective_group(dst_addr).send(
+                object=object,
+                async_op=async_op,
+                options=options,
+                piggyback_payload=piggyback_payload,
+            ),
         )
 
     def recv(
@@ -651,8 +727,12 @@ class Worker(metaclass=WorkerMeta):
             AsyncWork | torch.Tensor | List[torch.Tensor] | Dict[str, torch.Tensor] | Any: An AsyncWork object if async_op is True, otherwise the received object. If the send side sends a piggyback payload, the received object will be a tuple of the received object and the piggyback payload.
         """
         src_addr = WorkerAddress(src_group_name, ranks=src_rank)
-        group = self._get_collective_group(src_addr)
-        return group.recv(async_op=async_op, options=options)
+        return self._run_collective_op_with_retry(
+            worker_addresses=[self._worker_address, src_addr],
+            operation=lambda: self._get_collective_group(src_addr).recv(
+                async_op=async_op, options=options
+            ),
+        )
 
     def send_tensor(
         self,
@@ -685,8 +765,12 @@ class Worker(metaclass=WorkerMeta):
 
         """
         dst_addr = WorkerAddress(dst_group_name, ranks=dst_rank)
-        group = self._get_collective_group(dst_addr)
-        return group.send_tensor(tensor=tensor, async_op=async_op, options=options)
+        return self._run_collective_op_with_retry(
+            worker_addresses=[self._worker_address, dst_addr],
+            operation=lambda: self._get_collective_group(dst_addr).send_tensor(
+                tensor=tensor, async_op=async_op, options=options
+            ),
+        )
 
     def recv_tensor(
         self,
@@ -719,8 +803,12 @@ class Worker(metaclass=WorkerMeta):
 
         """
         src_addr = WorkerAddress(src_group_name, ranks=src_rank)
-        group = self._get_collective_group(src_addr)
-        return group.recv_tensor(tensor=tensor, async_op=async_op, options=options)
+        return self._run_collective_op_with_retry(
+            worker_addresses=[self._worker_address, src_addr],
+            operation=lambda: self._get_collective_group(src_addr).recv_tensor(
+                tensor=tensor, async_op=async_op, options=options
+            ),
+        )
 
     def broadcast(
         self,
@@ -809,13 +897,16 @@ class Worker(metaclass=WorkerMeta):
             src_addr = worker_addresses[0]
         with self._lock:
             worker_addresses.sort()
-            group = self._collective.create_collective_group(worker_addresses)
-
-        return group.broadcast(
-            object=object,
-            src_addr=src_addr,
-            async_op=async_op,
-            options=options,
+        return self._run_collective_op_with_retry(
+            worker_addresses=worker_addresses,
+            operation=lambda: self._collective.create_collective_group(
+                worker_addresses
+            ).broadcast(
+                object=object,
+                src_addr=src_addr,
+                async_op=async_op,
+                options=options,
+            ),
         )
 
     def create_channel(
@@ -862,6 +953,161 @@ class Worker(metaclass=WorkerMeta):
         from ..channel.channel import Channel
 
         return Channel.connect(name=channel_name, current_worker=self)
+
+    @classmethod
+    def get_cmd_manager(cls) -> "CommandManager":
+        """Return the global command manager used for worker commands."""
+        from ..manager import CommandManager
+
+        return CommandManager.get_proxy()
+
+    @classmethod
+    def dispatch_worker_cmd(
+        cls,
+        function_name: str,
+        worker_addresses: list[WorkerAddress],
+        args: tuple[Any, ...] = (),
+        kwargs: Optional[dict[str, Any]] = None,
+        request_id: Optional[str] = None,
+        no_return: bool = False,
+    ) -> list[WorkerCMDResponse]:
+        """Send a worker command through the global command manager."""
+        kwargs = kwargs or {}
+        request_id = request_id or uuid.uuid4().hex
+        request_message = WorkerCMD(
+            id=request_id,
+            function_name=function_name,
+            args=tuple(args),
+            kwargs=kwargs,
+            type=WorkerCMDType.INVOKE,
+            no_return=no_return,
+        )
+
+        current_worker = Worker.current_worker
+        requester_address = (
+            current_worker.worker_address if current_worker is not None else None
+        )
+        if current_worker is not None:
+            invalid_addresses = [
+                worker_address
+                for worker_address in worker_addresses
+                if worker_address == current_worker.worker_address
+            ]
+            if invalid_addresses:
+                raise ValueError(
+                    "dispatch_worker_cmd does not support targeting the current worker. "
+                    f"Use the local method directly instead of command dispatch for {invalid_addresses[0].get_name()}."
+                )
+
+        command_manager = None
+        if len(worker_addresses) > 0:
+            command_manager = cls.get_cmd_manager()
+            for worker_address in worker_addresses:
+                command_manager.put_command(
+                    worker_address,
+                    request_message,
+                    requester_address=requester_address,
+                )
+
+        if not no_return:
+            responses: list[WorkerCMDResponse] = []
+            if len(worker_addresses) > 0:
+                responses = [
+                    cls._wait_for_cmd_response(request_id)
+                    for _ in range(len(worker_addresses))
+                ]
+                command_manager.cleanup_request(request_id)
+            return sorted(responses, key=lambda response: response.rank)
+        return None
+
+    def call_worker_func(
+        self,
+        function_name: str,
+        *args,
+        ranks: Optional[int | list[int]] = None,
+        group_name: Optional[str] = None,
+        wait_timeout_s: Optional[float] = None,
+        **kwargs,
+    ) -> list[WorkerCMDResponse]:
+        """Call a worker command on one or more workers.
+
+        Args:
+            function_name (str): Public worker method name defined on the
+                target worker class.
+            *args: Positional arguments passed to the target worker method.
+            ranks (Optional[int | list[int]]): Target rank(s) within
+                ``group_name``. If ``None``, dispatches to all active ranks in
+                the target group.
+            group_name (Optional[str]): Target worker group root name. If
+                ``None``, uses the current worker's root group.
+            wait_timeout_s (Optional[float]): Maximum seconds to wait for
+                workers in the target group to become active before raising
+                ``ValueError``. If ``None``, wait indefinitely.
+            **kwargs: Keyword arguments passed to the target worker method.
+
+        Returns:
+            list[WorkerCMDResponse]: One response per targeted worker. Each
+            item contains ``success``, ``result`` (on success), or ``error``
+            (on failure). Responses are ordered by the requested target order.
+
+        Raises:
+            ValueError: If the target group has no active workers or if any
+                requested rank is not active in the target group.
+        """
+        target_group_name = group_name or self._group_name
+
+        requested_ranks: Optional[list[int]] = None
+        if ranks is not None:
+            if isinstance(ranks, int):
+                requested_ranks = [ranks]
+            else:
+                requested_ranks = list(ranks)
+
+        def _targets_ready(active_rank_list: list[int]) -> bool:
+            if not active_rank_list:
+                return False
+            if requested_ranks is None:
+                return True
+            active_rank_set = set(active_rank_list)
+            return all(rank in active_rank_set for rank in requested_ranks)
+
+        deadline = (
+            None
+            if wait_timeout_s is None
+            else time.monotonic() + max(wait_timeout_s, 0.0)
+        )
+        active_ranks = self._worker_manager.get_group_ranks(target_group_name)
+        while (not _targets_ready(active_ranks)) and (
+            deadline is None or time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+            active_ranks = self._worker_manager.get_group_ranks(target_group_name)
+        if not active_ranks:
+            raise ValueError(f"No active workers found in group '{target_group_name}'.")
+
+        if requested_ranks is None:
+            target_ranks = active_ranks
+        else:
+            target_ranks = requested_ranks
+
+            invalid_ranks = [
+                rank for rank in target_ranks if rank not in set(active_ranks)
+            ]
+            if invalid_ranks:
+                raise ValueError(
+                    f"Invalid rank(s) specified for group '{target_group_name}': {invalid_ranks}. Active ranks: {active_ranks}"
+                )
+
+        target_addresses = [
+            WorkerAddress(target_group_name, rank) for rank in target_ranks
+        ]
+
+        return self.dispatch_worker_cmd(
+            function_name=function_name,
+            worker_addresses=target_addresses,
+            args=tuple(args),
+            kwargs=kwargs,
+        )
 
     def send_to(
         self,
@@ -959,7 +1205,7 @@ class Worker(metaclass=WorkerMeta):
         if not enable_p2p and channel is None:
             raise ValueError("send_to requires ``channel`` when enable_p2p is False.")
 
-        world_size = get_group_world_size(self._manager_proxy, group_name)
+        world_size = get_group_world_size(self._worker_manager, group_name)
         if batch_size is None:
             batch_size = infer_batch_size(data) * self._world_size
 
@@ -1154,7 +1400,7 @@ class Worker(metaclass=WorkerMeta):
         if not enable_p2p and channel is None:
             raise ValueError("recv_from requires ``channel`` when enable_p2p is False.")
 
-        world_size = get_group_world_size(self._manager_proxy, group_name)
+        world_size = get_group_world_size(self._worker_manager, group_name)
 
         if not decoupled_mode:
             plan = build_recv_plan(
@@ -1273,6 +1519,104 @@ class Worker(metaclass=WorkerMeta):
             received_items = [channel.get(key=entry.key) for entry in plan.entries]
         return _finalize(received_items)
 
+    def get_send_plan_key(
+        self,
+        group_name: str,
+        *,
+        tag: str | None = None,
+        route_key: Any = None,
+        batch_size: int,
+    ) -> list[str]:
+        """Return the channel keys this worker sends to for a routed stream.
+
+        These mirror the keys ``send_to`` would use, letting a caller inspect or
+        clear the exact per-rank queues without duplicating the routing logic.
+
+        Args:
+            group_name: Destination worker group name.
+            tag: Optional routing tag used to build channel keys.
+            route_key: Optional key used to separate independent routed streams.
+            batch_size: Total logical batch size routed to ``group_name``.
+
+        Returns:
+            The channel keys for every shard in this rank's send plan.
+        """
+        from .routing import build_send_plan, get_group_world_size
+
+        plan = build_send_plan(
+            src_group_name=self.worker_address.root_group_name,
+            dst_group_name=group_name,
+            src_rank=self._rank,
+            src_world_size=self._world_size,
+            dst_world_size=get_group_world_size(self._worker_manager, group_name),
+            tag=tag,
+            route_key=route_key,
+            batch_size=batch_size,
+        )
+        return [entry.key for entry in plan.entries]
+
+    def get_recv_plan_key(
+        self,
+        group_name: str,
+        *,
+        tag: str | None = None,
+        route_key: Any = None,
+        batch_size: int,
+        decoupled_mode: bool = False,
+        recv_queue_size: int = 0,
+    ) -> list[str]:
+        """Return the channel keys this worker receives from for a routed stream.
+
+        These mirror the keys ``recv_from`` would use, letting a caller inspect or
+        clear the exact per-rank queues without duplicating the routing logic. The
+        keys are pinned to this worker's rank (``dst_rank``) in both normal and
+        decoupled routing, so clearing them only affects this worker's inbound queue.
+
+        Args:
+            group_name: Source worker group name.
+            tag: Optional routing tag used to build channel keys.
+            route_key: Optional key used to separate independent routed streams.
+            batch_size: Expected local batch size after routing.
+            decoupled_mode: If True, build the decoupled receive plan instead of the
+                fixed rank-paired one.
+            recv_queue_size: Number of receive queue entries used when building the
+                decoupled receive plan.
+
+        Returns:
+            The channel keys for every shard in this rank's receive plan.
+        """
+        from .routing import (
+            build_recv_plan,
+            decoupled_build_recv_plan,
+            get_group_world_size,
+        )
+
+        world_size = get_group_world_size(self._worker_manager, group_name)
+        if decoupled_mode:
+            plan = decoupled_build_recv_plan(
+                src_group_name=group_name,
+                dst_group_name=self.worker_address.root_group_name,
+                recv_rank=self._rank,
+                src_world_size=self._world_size,
+                dst_world_size=world_size,
+                tag=tag,
+                route_key=route_key,
+                batch_size=batch_size,
+                recv_queue_size=recv_queue_size,
+            )
+        else:
+            plan = build_recv_plan(
+                src_group_name=group_name,
+                dst_group_name=self.worker_address.root_group_name,
+                dst_rank=self._rank,
+                src_world_size=world_size,
+                dst_world_size=self._world_size,
+                tag=tag,
+                route_key=route_key,
+                batch_size=batch_size,
+            )
+        return [entry.key for entry in plan.entries]
+
     def get_name(self) -> str:
         """Convert the WorkerAddress to a string representation.
 
@@ -1281,6 +1625,14 @@ class Worker(metaclass=WorkerMeta):
 
         """
         return self._worker_address.get_name()
+
+    def get_actor_name(self) -> str:
+        """Return the immutable Ray actor registration name for this worker."""
+        return self._worker_info.actor_name
+
+    def get_unique_id(self) -> str:
+        """Return the unique incarnation ID for this worker."""
+        return self._unique_id
 
     def get_parent_rank(self) -> int:
         """Get the rank of the parent worker in the WorkerAddress.
@@ -1451,18 +1803,213 @@ class Worker(metaclass=WorkerMeta):
                 "Worker has not been initialized. Please call Worker.__init__(self) in your class's __init__ method."
             )
 
+    def update_state(
+        self,
+        world_size: int,
+    ):
+        """Refresh worker state after membership/rank changes."""
+        self._world_size = world_size
+        os.environ["WORLD_SIZE"] = str(world_size)
+
+        self._setup_accelerator_info()
+        self._setup_master_address_and_port()
+        self._setup_worker_info()
+
+        self._worker_manager.update_worker_info(self._worker_address, self._worker_info)
+
+    @staticmethod
+    def _run_awaitable_sync(awaitable):
+        """Run an awaitable from sync code, even if a loop is active."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(awaitable)
+
+        result: dict[str, Any] = {}
+        error: dict[str, BaseException] = {}
+
+        def run():
+            try:
+                result["value"] = asyncio.run(awaitable)
+            except BaseException as exc:
+                error["value"] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join()
+        if "value" in error:
+            raise error["value"]
+        return result.get("value")
+
+    def _dispatch_cmd_sync(self, cmd: WorkerCMD) -> Optional[WorkerCMDResponse]:
+        """Execute a worker command synchronously in the current process."""
+        return self._run_awaitable_sync(self._dispatch_cmd(cmd))
+
+    @classmethod
+    def _wait_for_cmd_response(cls, request_id: str) -> WorkerCMDResponse:
+        """Poll the command manager until one response is available."""
+        command_manager = cls.get_cmd_manager()
+        while True:
+            try:
+                return command_manager.get_response(request_id, nowait=True)
+            except asyncio.QueueEmpty:
+                time.sleep(0.01)
+
+    def _run_cmd_dispatcher(self):
+        """Continuously serve worker commands from the command manager."""
+
+        async def _dispatch_cmd(cmd: WorkerCMD) -> Optional[WorkerCMDResponse]:
+            """Execute a side-channel command and return its result."""
+            if cmd.type == WorkerCMDType.SHUTDOWN:
+                return None
+
+            try:
+                public_methods = self.get_public_worker_methods()
+                if cmd.function_name not in public_methods:
+                    raise ValueError(
+                        f"Function '{cmd.function_name}' is not a public method on {self.__class__.__name__}."
+                    )
+
+                method_name = public_methods[cmd.function_name]
+                method = getattr(self, method_name)
+                result = method(*cmd.args, **cmd.kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                return WorkerCMDResponse(
+                    id=cmd.id,
+                    worker_address=self._worker_address.get_name(),
+                    rank=self._rank,
+                    function_name=cmd.function_name,
+                    success=True,
+                    result=result,
+                )
+            except Exception:
+                return WorkerCMDResponse(
+                    id=cmd.id,
+                    worker_address=self._worker_address.get_name(),
+                    rank=self._rank,
+                    function_name=cmd.function_name,
+                    success=False,
+                    error=traceback.format_exc(),
+                )
+
+        while not self._cmd_dispatcher_stop_event.is_set():
+            request: Optional[WorkerCMD] = None
+            try:
+                request = self._self_cmd_queue.popleft()
+            except IndexError:
+                pass
+
+            if request is None:
+                try:
+                    request = self._cmd_manager.get_command(
+                        self._worker_address, nowait=True
+                    )
+                except asyncio.QueueEmpty:
+                    time.sleep(0.01)
+                    continue
+                except Exception:
+                    self.log_error(
+                        f"Worker command dispatcher failed to fetch requests:\n{traceback.format_exc()}"
+                    )
+                    continue
+
+            if request.type == WorkerCMDType.SHUTDOWN:
+                break
+
+            response = asyncio.run(_dispatch_cmd(request))
+            if response is None:
+                continue
+            if request.no_return:
+                continue
+
+            try:
+                self._cmd_manager.put_response(request.id, response)
+            except Exception:
+                self.log_error(
+                    f"Worker command dispatcher failed to send response:\n{traceback.format_exc()}"
+                )
+
+    def _start_cmd_dispatcher(self):
+        """Start the background dispatcher thread serving worker commands."""
+        with self._cmd_dispatcher_lock:
+            if (
+                self._cmd_dispatcher_thread is not None
+                and self._cmd_dispatcher_thread.is_alive()
+            ):
+                return
+
+            self._cmd_manager = self.get_cmd_manager()
+            self._cmd_dispatcher_stop_event.clear()
+            self._cmd_dispatcher_thread = threading.Thread(
+                target=self._run_cmd_dispatcher,
+                name=f"{self._worker_name}-cmd-dispatcher",
+                daemon=True,
+            )
+            self._cmd_dispatcher_thread.start()
+
+    def _stop_cmd_dispatcher(self):
+        """Stop the background dispatcher thread."""
+        thread = None
+        with self._cmd_dispatcher_lock:
+            self._cmd_dispatcher_stop_event.set()
+            thread = self._cmd_dispatcher_thread
+
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
+            if thread.is_alive():
+                self.log_warning(
+                    f"Worker command dispatcher thread for {self._worker_name} did not exit within timeout."
+                )
+
+        with self._cmd_dispatcher_lock:
+            self._cmd_dispatcher_thread = None
+            self._cmd_manager = None
+
+    def _shutdown(self):
+        """Release worker-side resources before actor termination."""
+        if self._worker_manager is not None:
+            try:
+                self._worker_manager.unregister_worker(
+                    self._worker_address, unique_id=self._unique_id
+                )
+            except Exception:
+                self.log_warning(
+                    f"Failed to unregister worker during shutdown:\n{traceback.format_exc()}"
+                )
+
+        try:
+            self._stop_cmd_dispatcher()
+        except Exception:
+            self.log_warning(
+                f"Failed to stop command dispatcher during shutdown:\n{traceback.format_exc()}"
+            )
+
+        if self._collective is not None:
+            try:
+                # Peers are not simultaneously entering collective teardown, so
+                # force-abort local NCCL communicators instead of blocking in
+                # ncclCommDestroy.
+                self._collective.reset_all_local_groups(peer_dead=True)
+            except Exception:
+                self.log_warning(
+                    f"Failed to clear collective groups during shutdown:\n{traceback.format_exc()}"
+                )
+
     def _setup_managers(self):
         """When the Worker is not a Ray actor, we need to initialize Ray if it is not already initialized."""
         from ..collective import Collective
         from ..manager import WorkerManager
 
         if (
-            self._manager_proxy is None
+            self._worker_manager is None
             or self._collective is None
             or Worker.PID != os.getpid()
         ):
-            self._manager_proxy = WorkerManager.get_proxy()
-            self._manager_proxy.register_worker(self._worker_address, self._worker_info)
+            self._worker_manager = WorkerManager.get_proxy()
+            self._worker_manager.register_worker(
+                self._worker_address, self._worker_info
+            )
             self._collective = Collective(self)
 
             Worker.PID = os.getpid()
@@ -1493,18 +2040,18 @@ class Worker(metaclass=WorkerMeta):
         from ..manager import WorkerInfo
 
         if self._is_ray_actor:
-            master_worker_address = (
-                self._worker_address.get_parent_address().get_child_address(0)
-            )
-            worker_info: WorkerInfo = None
+            group_name = self._worker_address.root_group_name
+            worker_info: WorkerInfo | None = None
             count = 0
             while worker_info is None:
-                worker_info = self._manager_proxy.get_worker_info(master_worker_address)
+                worker_info = self._worker_manager.get_master_worker_of_group(
+                    group_name
+                )
                 time.sleep(0.001)
                 count += 1
                 if count % Cluster.TIMEOUT_WARN_TIME == 0:
                     self._logger.warning(
-                        f"Waiting for rank 0 of group {self._worker_address.root_group_name} to be up for {count // 1000} seconds"
+                        f"Waiting for master worker of group {group_name} to be up for {count // 1000} seconds"
                     )
             self._master_address = worker_info.node_ip
             self._master_port = worker_info.node_port
@@ -1522,7 +2069,9 @@ class Worker(metaclass=WorkerMeta):
                 self._accelerator_type, visible_devices
             ).items():
                 os.environ.setdefault(key, value)
-        node_accelerator_ranks = cluster.accelerator_ranks[self._cluster_node_rank]
+        node_accelerator_ranks = cluster.get_node_accelerator_ranks(
+            self._cluster_node_rank
+        )
         self.global_accelerator_ids = [
             node_accelerator_ranks[local_id] for local_id in visible_devices
         ]
@@ -1701,14 +2250,224 @@ class Worker(metaclass=WorkerMeta):
         except Exception as e:
             warnings.warn(f"Failed to enable ptrace from any same-UID process: {e}")
 
-    def _get_collective_group(self, peer_addr: WorkerAddress):
+    def _run_collective_op_with_retry(
+        self,
+        worker_addresses: list[WorkerAddress],
+        operation: Callable[[], Any],
+    ) -> Any:
+        """Run a collective op, retrying until another path restores the group.
+
+        On each failure, self-dispatches a peer-liveness check so a dead peer
+        is detected without waiting for WorkerManager's scan.
+        """
+        from ..collective import MCProcessGroupError
+
+        worker_addresses = sorted(worker_addresses, key=lambda addr: addr.get_name())
+        group_name = self._collective._get_group_name(worker_addresses)
+        retry_count = 0
+        next_warn_after_s = Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
+        start_time = time.monotonic()
+        while True:
+            try:
+                with self._comm_lock:
+                    result = operation()
+                return result
+            except MCProcessGroupError as error:
+                retry_count += 1
+                elapsed_s = time.monotonic() - start_time
+                if retry_count == 1 or elapsed_s >= next_warn_after_s:
+                    self.log_warning(
+                        f"Collective communication failed on {group_name} with error {error}; retrying until recovery "
+                        f"({retry_count} retries over {elapsed_s:.2f}s)."
+                    )
+                    while elapsed_s >= next_warn_after_s:
+                        next_warn_after_s += Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
+                self._self_dispatch_dead_peer_check(group_name)
+                time.sleep(0.01)
+
+    def _self_dispatch_dead_peer_check(self, group_name: str) -> None:
+        """Enqueue a deduplicated local liveness check for group_name without a Ray RPC round-trip."""
+        if getattr(self, "_cmd_manager", None) is None:
+            return
+        with self._self_dispatch_lock:
+            if group_name in self._self_dispatched_groups:
+                return
+            self._self_dispatched_groups.add(group_name)
+            self._self_cmd_queue.append(
+                WorkerCMD(
+                    id=uuid.uuid4().hex,
+                    function_name="check_collective_group_liveness",
+                    args=(),
+                    kwargs={"group_name": group_name},
+                    type=WorkerCMDType.INVOKE,
+                    no_return=True,
+                )
+            )
+
+    def check_collective_group_liveness(self, group_name: str) -> dict[str, Any]:
+        """Check peers in a local collective group and invoke on_concerned_worker_death for any dead ones."""
+        # Clear dedup flag first so a new failure burst can re-enqueue a fresh check.
+        with self._self_dispatch_lock:
+            self._self_dispatched_groups.discard(group_name)
+
+        group = self._collective._name_group_map.get(group_name)
+        group_info = getattr(group, "_group_info", None) if group is not None else None
+        if group is None:
+            return {"group_name": group_name, "dead_peers": []}
+
+        # Group already reset; calling on_concerned_worker_death with no unique_id would tear down rebuilt state.
+        if group_info is None:
+            return {"group_name": group_name, "dead_peers": []}
+
+        peer_entries = [
+            (worker_info.address, worker_info.unique_id)
+            for worker_info in group_info.workers
+            if worker_info.address != self._worker_address
+        ]
+
+        dead_peers: list[str] = []
+        for peer_address, recorded_unique_id in peer_entries:
+            try:
+                current_info = self._worker_manager.get_worker_info(peer_address)
+            except Exception:
+                continue
+
+            actor_alive = True
+            if current_info is not None and current_info.actor_name:
+                try:
+                    actor_alive = Worker.check_worker_alive(current_info.actor_name)
+                except Exception:
+                    actor_alive = True
+
+            peer_is_dead = (
+                current_info is None
+                or not current_info.alive
+                or not actor_alive
+                or (
+                    recorded_unique_id is not None
+                    and current_info.unique_id is not None
+                    and current_info.unique_id != recorded_unique_id
+                )
+            )
+            if not peer_is_dead:
+                continue
+
+            dead_peers.append(peer_address.get_name())
+            try:
+                self.on_concerned_worker_death(
+                    dead_worker_address=peer_address,
+                    dead_unique_id=recorded_unique_id,
+                )
+            except Exception:
+                self.log_warning(
+                    f"Self-dispatched on_concerned_worker_death failed for "
+                    f"{peer_address.get_name()}:\n{traceback.format_exc()}"
+                )
+
+        return {"group_name": group_name, "dead_peers": dead_peers}
+
+    def on_concerned_worker_death(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Handle notifications when a concerned worker has died."""
+        with self._comm_lock:
+            # Skip duplicate notifications for the same (peer, incarnation).
+            if dead_unique_id is not None:
+                already_handled = self._handled_dead_unique_ids.get(dead_worker_address)
+                if already_handled is not None and dead_unique_id in already_handled:
+                    # The collective group is still pinned to the dead worker, so we should not skip reset
+                    still_pinned = any(
+                        group._group_info is not None
+                        and any(
+                            worker_info.address == dead_worker_address
+                            and worker_info.unique_id == dead_unique_id
+                            for worker_info in group._group_info.workers
+                        )
+                        for group in self._collective._name_group_map.values()
+                    )
+                    if not still_pinned:
+                        return {
+                            "dead_worker_address": dead_worker_address.get_name(),
+                            "removed_groups": [],
+                        }
+
+            related_group_names: list[str] = []
+            for group_name, group in list(self._collective._name_group_map.items()):
+                if any(
+                    worker == dead_worker_address for worker in group._worker_addresses
+                ):
+                    if dead_unique_id is not None and group._group_info is not None:
+                        matched_worker_info = next(
+                            (
+                                worker_info
+                                for worker_info in group._group_info.workers
+                                if worker_info.address == dead_worker_address
+                            ),
+                            None,
+                        )
+                        # The group was created with a newer incarnation –
+                        # this death notification is stale; skip.
+                        if (
+                            matched_worker_info is not None
+                            and matched_worker_info.unique_id
+                            and matched_worker_info.unique_id != dead_unique_id
+                        ):
+                            continue
+                    related_group_names.append(group_name)
+
+            if len(related_group_names) == 0:
+                return {
+                    "dead_worker_address": dead_worker_address.get_name(),
+                    "removed_groups": [],
+                }
+
+            self.log_info(
+                f"Worker {dead_worker_address.get_name()} died, resetting related groups: {related_group_names}"
+            )
+
+            # Unregister stale groups from the CollectiveManager BEFORE
+            # resetting local state.  Unregister increments the epoch and
+            # clears barrier members; if we reset first, the requeued work
+            # may race ahead and see the old (already-full) barrier, skipping
+            # the rendezvous with the replacement worker.
+            # When we have a unique_id, use the atomic conditional method
+            # that only removes the group if it still references the dead
+            # incarnation — this avoids the TOCTOU race where a replacement
+            # worker has already registered a new group under the same name.
+            from ..manager import CollectiveManager
+
+            coll_manager = CollectiveManager.get_proxy()
+            for group_name in related_group_names:
+                if dead_unique_id is not None:
+                    coll_manager.unregister_collective_group_if_stale(
+                        group_name, dead_worker_address, dead_unique_id
+                    )
+                else:
+                    coll_manager.unregister_collective_group(group_name)
+
+            for group_name in related_group_names:
+                self._collective.reset_local_group(group_name, peer_dead=True)
+
+            # Recorded after reset completes so a mid-reset exception still allows a retry.
+            if dead_unique_id is not None:
+                self._handled_dead_unique_ids.setdefault(
+                    dead_worker_address, set()
+                ).add(dead_unique_id)
+
+    def _get_collective_group(
+        self, peer_addr: WorkerAddress, force_recreate: bool = False
+    ):
         """Get a collective group for communication with a peer worker."""
         workers = [self._worker_address, peer_addr]
         # Ensure the order is the same with the same two ranks
         workers = sorted(workers, key=lambda x: x.get_name())
         self._setup_managers()
         with self._lock:
-            return self._collective.create_collective_group(workers)
+            return self._collective.create_collective_group(
+                workers, force_recreate=force_recreate
+            )
 
     def _setup_worker_info(self):
         """Get the worker information for local access.
@@ -1725,6 +2484,7 @@ class Worker(metaclass=WorkerMeta):
 
         self._worker_info = WorkerInfo(
             address=self._worker_address,
+            actor_name=self._worker_name,
             rank=self._rank,
             group_world_size=self._world_size,
             cluster_node_rank=self._cluster_node_rank,
@@ -1735,7 +2495,12 @@ class Worker(metaclass=WorkerMeta):
             node_port=node_port,
             available_accelerators=self.global_accelerator_ids,
             hardware_infos=self.hardware_infos,
+            unique_id=self._unique_id,
         )
+
+    def _is_ready(self):
+        """Check if the worker is ready."""
+        return self._has_initialized
 
     def __repr__(self):
         """Return a string representation of the Worker."""

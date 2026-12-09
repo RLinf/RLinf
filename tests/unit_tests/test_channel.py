@@ -459,8 +459,8 @@ class ConsumerWorker(Worker):
 # --- Pytest Fixtures ---
 @pytest.fixture(scope="module")
 def cluster():
-    c = Cluster(num_nodes=1)
-    yield c
+    cluster_instance = Cluster(num_nodes=1)
+    yield cluster_instance
 
 
 @pytest.fixture(scope="module")
@@ -486,7 +486,9 @@ def worker_groups(cluster):
     consumer = ConsumerWorker.create_group().launch(
         cluster, name=CONSUMER_GROUP_NAME, placement_strategy=placement
     )
-    return producer, consumer
+    yield producer, consumer
+    producer.shutdown()
+    consumer.shutdown()
 
 
 # Number of simulated nodes (channel workers) for distributed testing
@@ -576,15 +578,15 @@ class DistributedChannel(Channel):
         return channel
 
 
-@pytest.fixture(scope="module")
-def regular_channel():
-    """Create a regular (non-distributed) channel once per module."""
+@pytest.fixture(scope="class")
+def regular_channel(worker_groups):
+    """Create a regular (non-distributed) channel once per test class."""
     return Channel.create(f"{TEST_CHANNEL_NAME}_regular_{uuid.uuid4().hex[:8]}")
 
 
-@pytest.fixture(scope="module")
-def distributed_channel():
-    """Create a distributed channel once per module."""
+@pytest.fixture(scope="class")
+def distributed_channel(worker_groups):
+    """Create a distributed channel once per test class."""
     channel_name = f"distributed_test_channel_{uuid.uuid4().hex[:8]}"
     dist_channel = DistributedChannel.create(channel_name)
     # Verify it's actually distributed (has multiple channel workers)
@@ -1416,6 +1418,35 @@ class TestChannel:
         item_str = str(channel)
         assert all(item in item_str for item in test_items)
 
+    @pytest.mark.parametrize("channel_type", ["regular", "distributed"], indirect=True)
+    def test_clear(self, channel: Channel, channel_type):
+        """Tests clearing a specific key's queue and the whole channel."""
+        # Start from a clean slate regardless of prior tests on this channel.
+        channel.clear()
+
+        # Populate two distinct keys.
+        for item in ["a1", "a2", "a3"]:
+            channel.put(item, key="clear_key_a")
+        for item in ["b1", "b2"]:
+            channel.put(item, key="clear_key_b")
+        assert channel.qsize(key="clear_key_a") == 3
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing one key leaves the other untouched.
+        channel.clear(key="clear_key_a")
+        assert channel.qsize(key="clear_key_a") == 0
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing an unknown key is a no-op.
+        channel.clear(key="clear_key_missing")
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing with no key empties every queue.
+        channel.put("a4", key="clear_key_a")
+        channel.clear()
+        assert channel.qsize(key="clear_key_a") == 0
+        assert channel.qsize(key="clear_key_b") == 0
+
     def _assert_equal(self, received: Any, expected: Any):
         """Helper to compare various data types."""
         assert type(received) is type(expected)
@@ -2095,9 +2126,14 @@ class _FakeGroup:
         self.worker_group_name = name
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def stub_manager(monkeypatch):
-    """Report placements by group name, as the real worker manager does."""
+    """Report placements by group name, as the real worker manager does.
+
+    Only the placement-resolution tests may take this: a stubbed manager makes
+    every real worker look unregistered, which reads as a dead worker to the
+    channel's recovery thread.
+    """
 
     class _Proxy:
         def get_worker_info(self, address):
@@ -2113,7 +2149,7 @@ def stub_manager(monkeypatch):
 
 
 @pytest.fixture
-def group_type(monkeypatch):
+def group_type(monkeypatch, stub_manager):
     """Make the name resolver accept _FakeGroup in place of WorkerGroup."""
     import rlinf.scheduler.cluster.utils as utils_mod
     import rlinf.scheduler.worker as worker_mod

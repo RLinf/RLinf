@@ -76,6 +76,12 @@ class PeekQueue(asyncio.Queue):
         return list(self._queue)
 
 
+def _clear_queue(queue: PeekQueue) -> None:
+    """Remove all items from a queue, waking any putters blocked on a full queue."""
+    while not queue.empty():
+        queue.get_nowait()
+
+
 class LocalChannel:
     """A local channel that holds the data in the current process, which cannot be connected by other workers."""
 
@@ -246,6 +252,20 @@ class LocalChannel:
         """
         self.create_queue(key, maxsize=self.maxsize())
         return self._queue_map[key].peek_all()
+
+    def clear(self, key: Any = None):
+        """Clear the channel queue for a specific key, or all queues if key is None.
+
+        Args:
+            key (Any): The key whose queue should be cleared. If None, every
+                queue in the channel is cleared.
+
+        """
+        if key is None:
+            for queue in self._queue_map.values():
+                _clear_queue(queue)
+        elif key in self._queue_map:
+            _clear_queue(self._queue_map[key])
 
     def remove_key(self, key: Any = DEFAULT_KEY) -> int:
         """Drop every queued item for ``key`` and remove the queue itself.
@@ -507,7 +527,13 @@ class ChannelWorker(Worker):
             nowait (bool): If True, directly raise asyncio.QueueFull if the queue is full. Defaults to False.
 
         """
-        item, (key, weight) = self.recv(src_addr.root_group_name, src_addr.rank_path)
+        try:
+            item, (key, weight) = await self.recv(
+                src_addr.root_group_name, src_addr.rank_path, async_op=True
+            ).async_wait()
+        except BaseException as exc:
+            self.log_warning(f"Channel put recv from {src_addr} failed: {exc}")
+            return
         for out_key, out_item in iter_collected(self._collector, item, key):
             await self._enqueue(out_key, out_item, weight, nowait=nowait)
 
@@ -658,6 +684,27 @@ class ChannelWorker(Worker):
         """
         self.create_queue(key, self.maxsize())
         return self._queue_map[key].peek_all()
+
+    def clear(self, key: Any = None):
+        """Clear the channel queue for a specific key, or all queues if key is None.
+
+        Args:
+            key (Any): The key whose queue should be cleared. If None, every
+                queue held by this channel worker is cleared.
+
+        """
+        if key is None:
+            for queue in self._queue_map.values():
+                _clear_queue(queue)
+            for queues in self._consumer_queues.values():
+                for queue in queues.values():
+                    _clear_queue(queue)
+        else:
+            if key in self._queue_map:
+                _clear_queue(self._queue_map[key])
+            if key in self._consumer_queues:
+                for queue in self._consumer_queues[key].values():
+                    _clear_queue(queue)
 
     def remove_key(self, key: Any = DEFAULT_KEY) -> int:
         """Drop every queued item for ``key`` and delete the key's queues.
