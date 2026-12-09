@@ -61,6 +61,9 @@ dependencies = [
     # Codecs for `env.obs_compression` (Env -> Rollout observation transfer)
     "lz4",
     "zstandard",
+    # Shared HTTP/WS and binary-frame transport (`rlinf.scheduler.transport`)
+    "aiohttp",
+    "msgpack>=1.0,<2",
 
     # Logging
     "wandb<0.25.1",
