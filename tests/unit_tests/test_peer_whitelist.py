@@ -187,7 +187,6 @@ class TestPeerWhitelistMiddleware:
 
 class TestControlPlaneUrl:
     def _unstarted_process(self, bind_host, advertise_host, server_type="srt"):
-        pytest.importorskip("sglang")
         from rlinf.workers.rollout.sglang.process import SGLangServerProcess
 
         process = SGLangServerProcess(

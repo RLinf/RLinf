@@ -3627,7 +3627,6 @@ def test_embodied_sglang_backend_sets_keep_alive_for_router(
 ):
     from types import SimpleNamespace
 
-    pytest.importorskip("sglang.srt.managers.io_struct")
     from rlinf.workers.rollout.sglang import backends as backends_mod
 
     captured: dict = {}
@@ -3665,6 +3664,34 @@ def test_embodied_sglang_backend_sets_keep_alive_for_router(
 
     expected = {"SGLANG_TIMEOUT_KEEP_ALIVE": "120"} if session_enabled else None
     assert captured["extra_env"] == expected
+
+
+def test_embodied_keep_alive_env_forwards_to_uvicorn_config(monkeypatch):
+    uvicorn = pytest.importorskip("uvicorn")
+
+    from rlinf.workers.rollout.sglang.process import (
+        _apply_embodied_keep_alive_from_env,
+    )
+
+    def _fake_run(self):
+        self.started = True
+        captured.append(self.config.timeout_keep_alive)
+
+    captured: list[int] = []
+    monkeypatch.setenv("SGLANG_TIMEOUT_KEEP_ALIVE", "120")
+    monkeypatch.setattr(uvicorn, "run", uvicorn.run)
+    monkeypatch.setattr(uvicorn.Server, "run", _fake_run)
+
+    _apply_embodied_keep_alive_from_env()
+    uvicorn.run(lambda scope, receive, send: None, host="127.0.0.1", port=0)
+    uvicorn.run(
+        lambda scope, receive, send: None,
+        host="127.0.0.1",
+        port=0,
+        timeout_keep_alive=45,
+    )
+
+    assert captured == [120, 45]
 
 
 def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown():

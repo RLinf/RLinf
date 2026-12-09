@@ -24,10 +24,6 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import aiohttp
 from omegaconf import OmegaConf
-from sglang.srt.managers.io_struct import (
-    ReleaseMemoryOccupationReqInput,
-    ResumeMemoryOccupationReqInput,
-)
 
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
@@ -107,11 +103,15 @@ class SGLangEngineBackend(RolloutBackend):
         )
 
     async def offload(self, tags: Optional[list[str]] = None) -> None:
+        from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
+
         await self.engine.tokenizer_manager.release_memory_occupation(
             obj=ReleaseMemoryOccupationReqInput(tags=tags)
         )
 
     async def onload(self, tags: Optional[list[str]] = None) -> None:
+        from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
+
         await self.engine.tokenizer_manager.resume_memory_occupation(
             obj=ResumeMemoryOccupationReqInput(tags=tags)
         )

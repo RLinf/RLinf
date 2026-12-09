@@ -75,6 +75,35 @@ def _watch_parent(parent_pid: int) -> None:
             _kill_own_group()
 
 
+def _apply_embodied_keep_alive_from_env() -> None:
+    """Forward ``SGLANG_TIMEOUT_KEEP_ALIVE`` to ``uvicorn.run`` for embodied servers.
+
+    ``sglang.srt`` reads ``SGLANG_TIMEOUT_KEEP_ALIVE`` natively, whereas
+    ``sglang.multimodal_gen`` invokes ``uvicorn.run`` without
+    ``timeout_keep_alive`` (keeping uvicorn's 5 s default).
+    """
+    raw = os.environ.get("SGLANG_TIMEOUT_KEEP_ALIVE")
+    if not raw:
+        return
+    keep_alive = int(raw)
+    if keep_alive <= 0:
+        return
+
+    import functools
+
+    import uvicorn
+
+    orig_run = getattr(uvicorn.run, "_rlinf_orig_run", uvicorn.run)
+
+    @functools.wraps(orig_run)
+    def _run_with_keep_alive(*args, **kwargs):
+        kwargs.setdefault("timeout_keep_alive", keep_alive)
+        return orig_run(*args, **kwargs)
+
+    _run_with_keep_alive._rlinf_orig_run = orig_run
+    uvicorn.run = _run_with_keep_alive
+
+
 def _run_sglang_server(
     server_type: str,
     server_args_kwargs: dict,
@@ -135,6 +164,7 @@ def _run_sglang_server(
     # metadata discovery hangs.
     with no_proxy_env():
         if server_type == "embodied":
+            _apply_embodied_keep_alive_from_env()
             from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
             from sglang.multimodal_gen.runtime.server_args import (
                 ServerArgs,
