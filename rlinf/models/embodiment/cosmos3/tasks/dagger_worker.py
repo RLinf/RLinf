@@ -22,9 +22,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.distributed.fsdp._common_utils import clean_tensor_name
 
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
-from rlinf.utils.utils import collect_param_names_need_sync
 from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
     AsyncEmbodiedDAGGERFSDPPolicy,
 )
@@ -38,17 +38,11 @@ class Cosmos3DAggerActor(EmbodiedDAGGERFSDPPolicy):
         super().__init__(cfg)
         self._lerobot_ingest_lock = threading.RLock()
 
-    @staticmethod
-    def _collect_param_names_need_sync(module: torch.nn.Module) -> list[str]:
-        """Collect serialized trainable parameter and persistent buffer names for sync."""
-        named = dict(module.named_parameters(remove_duplicate=False))
-        named.update(module.named_buffers(remove_duplicate=False))
-        selected = {id(named[key]) for key in collect_param_names_need_sync(module)}
-        # Activation checkpoint wrappers can rename tensors in the state dict.
-        return [
-            name
-            for name, tensor in module.state_dict(keep_vars=True).items()
-            if id(tensor) in selected
+    def init_worker(self) -> None:
+        super().init_worker()
+        # Cosmos activation checkpoint wrappers omit their prefixes in the state dict.
+        self.param_names_need_sync = [
+            clean_tensor_name(name) for name in self.param_names_need_sync
         ]
 
     def _make_lerobot_dataset(self, **kwargs):
