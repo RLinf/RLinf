@@ -650,6 +650,27 @@ def validate_fp32_master_adamw_config(
         )
 
 
+def validate_fsdp_packing_cfg(cfg: DictConfig) -> None:
+    """Reject FSDP sequence packing for models whose linear-attention layers it would leak through.
+
+    The FSDP actor packs sequences with ``position_ids`` only. transformers splits attention layers
+    by them, but Qwen3.5 Gated DeltaNet layers carry their convolution and recurrent state from one
+    packed sequence into the next unless ``cu_seq_lens_q`` and ``seq_idx`` are passed, which RLinf
+    does not do.
+    """
+    packing = OmegaConf.select(
+        cfg, "runner.enable_dynamic_batch_size", default=False
+    ) or OmegaConf.select(cfg, "actor.model.variable_seq_lengths", default=False)
+    model_type = OmegaConf.select(cfg, "actor.model.model_type", default=None)
+    if packing and model_type == SupportedModel.QWEN3_5.value:
+        raise ValueError(
+            "FSDP sequence packing (runner.enable_dynamic_batch_size or "
+            "actor.model.variable_seq_lengths) leaks Gated DeltaNet state across packed "
+            "sequences for model_type 'qwen3_5'; set both to False. "
+            "See https://github.com/RLinf/RLinf/issues/2045."
+        )
+
+
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
@@ -3669,6 +3690,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
+        validate_fsdp_packing_cfg(cfg)
         cfg.actor = validate_fsdp_cfg(cfg.actor)
 
     if cfg.get("critic", None) is not None:
