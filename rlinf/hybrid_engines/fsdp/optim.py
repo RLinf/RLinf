@@ -21,6 +21,157 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.optim import Optimizer
 
 
+class CompositeOptimizer(Optimizer):
+    """Wrap multiple optimizers behind one ``torch.optim.Optimizer`` interface.
+
+    ``param_groups`` holds the exact group dictionaries owned by the inner
+    optimizers so PyTorch ``LRScheduler`` instances update every sub-optimizer
+    in place.
+    """
+
+    def __init__(
+        self,
+        optimizers: Iterable[Optimizer],
+        lr: float | None = None,
+    ) -> None:
+        sub_optimizers = tuple(optimizers)
+        if not sub_optimizers:
+            raise ValueError("CompositeOptimizer requires at least one optimizer.")
+        for opt in sub_optimizers:
+            if not isinstance(opt, Optimizer):
+                raise TypeError(
+                    "CompositeOptimizer entries must be torch.optim.Optimizer "
+                    f"instances, got {type(opt).__name__}."
+                )
+
+        self.optimizers: tuple[Optimizer, ...] = sub_optimizers
+        self._initialized = False
+        # Initialize PyTorch's hook registries and step wrapper, and validate
+        # parameter disjointness across all sub-optimizers.
+        group_specs = [
+            {"params": group["params"]}
+            for opt in self.optimizers
+            for group in opt.param_groups
+        ]
+        default_lr = (
+            lr
+            if lr is not None
+            else (
+                self.optimizers[0].param_groups[0]["lr"]
+                if self.optimizers[0].param_groups
+                and "lr" in self.optimizers[0].param_groups[0]
+                else self.optimizers[0].defaults.get("lr")
+            )
+        )
+        defaults = {"lr": default_lr} if default_lr is not None else {}
+        super().__init__(group_specs, defaults=defaults)
+        self._initialized = True
+        self.sync_param_groups()
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Reject post-init additions that would desynchronize inner optimizers."""
+        if self._initialized:
+            raise NotImplementedError(
+                "CompositeOptimizer does not support add_param_group; "
+                "modify a wrapped optimizer and call sync_param_groups()."
+            )
+        super().add_param_group(param_group)
+
+    def sync_param_groups(self) -> None:
+        """Rebind ``param_groups`` to the wrapped optimizers' active group dicts."""
+        self.param_groups = [
+            group for opt in self.optimizers for group in opt.param_groups
+        ]
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Clear gradients on every wrapped optimizer."""
+        for opt in self.optimizers:
+            opt.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def step(
+        self, closure: Callable[[], torch.Tensor] | None = None
+    ) -> torch.Tensor | None:
+        """Evaluate ``closure`` once (if given) and step every wrapped optimizer."""
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for opt in self.optimizers:
+            opt.step()
+        return loss
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize each wrapped optimizer's state dictionary."""
+        return {"optimizers": [opt.state_dict() for opt in self.optimizers]}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore each wrapped optimizer and rebind shared ``param_groups``."""
+        saved = state_dict.get("optimizers")
+        if not isinstance(saved, list) or len(saved) != len(self.optimizers):
+            raise ValueError(
+                "CompositeOptimizer state_dict must contain "
+                f"{len(self.optimizers)} sub-optimizer states, got "
+                f"{len(saved) if isinstance(saved, list) else type(saved).__name__}."
+            )
+        for opt, sub_sd in zip(self.optimizers, saved, strict=True):
+            opt.load_state_dict(sub_sd)
+        self.sync_param_groups()
+
+
+def unwrap_optimizers(
+    optimizers: Optimizer | Iterable[Optimizer],
+) -> list[Optimizer]:
+    """Flatten ``CompositeOptimizer`` instances into their leaf optimizers."""
+    if isinstance(optimizers, CompositeOptimizer):
+        return [
+            leaf for sub in optimizers.optimizers for leaf in unwrap_optimizers(sub)
+        ]
+    if isinstance(optimizers, Optimizer):
+        return [optimizers]
+    return [leaf for opt in optimizers for leaf in unwrap_optimizers(opt)]
+
+
+def collect_composite_optimizers(
+    optimizers: Optimizer | Iterable[Optimizer],
+) -> list[CompositeOptimizer]:
+    """Collect all ``CompositeOptimizer`` instances (inner-most first)."""
+    raw = (optimizers,) if isinstance(optimizers, Optimizer) else tuple(optimizers)
+    found: list[CompositeOptimizer] = []
+    for opt in raw:
+        if isinstance(opt, CompositeOptimizer):
+            found.extend(collect_composite_optimizers(opt.optimizers))
+            found.append(opt)
+    return found
+
+
+def group_params_by_lr(
+    named_params: list[tuple[str, torch.nn.Parameter]],
+    base_lr: float,
+    lr_multipliers: dict[str, float] | None,
+    extra_group_kwargs: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Group named parameters by effective learning rate using substring multipliers."""
+    extra = extra_group_kwargs or {}
+    if not named_params:
+        return []
+    if not lr_multipliers:
+        return [{"params": [p for _, p in named_params], "lr": base_lr, **extra}]
+
+    grouped: dict[float, list[torch.nn.Parameter]] = {}
+    for name, param in named_params:
+        mult = 1.0
+        for pattern, value in lr_multipliers.items():
+            if pattern in name:
+                mult = float(value)
+                break
+        grouped.setdefault(base_lr * mult, []).append(param)
+    return [
+        {"params": params, "lr": lr_value, **extra}
+        for lr_value, params in sorted(grouped.items())
+    ]
+
+
 class FP32MasterAdamW(Optimizer):
     """AdamW with FP32 state and master weights for low-precision parameters.
 

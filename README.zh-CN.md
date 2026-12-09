@@ -46,6 +46,7 @@ bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 支持用 FSDP2 在 LIBERO 上全参数微调 OpenWAM。文档：[OpenWAM SFT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_openwam.html)。
 - [2026/12] 🔥 RLinf 支持在 LIBERO 上用 DiffusionART 训练 OpenPI π₀，提供自然锚点和状态聚类两种分组方式。使用自然锚点分组训练单任务，第 50 轮 Object 0 达 99.3% ± 1.2%，LIBERO Spatial 10 个任务中有 8 个达到 86.0%–100.0%；Spatial 全部 10 个任务联合训练第 200 轮，自然锚点达到 74.0%（峰值 75.0%），状态聚类达到 72.6%（峰值 77.6%）。文档：[LIBERO DiffusionART](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero)。
 - [2026/12] 🔥 RLinf 支持在 RoboDojo 和 RoboLab 上用 PPO 训练 OpenPI π₀.₅。文档：[RoboDojo](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robodojo.html)、[RoboLab](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/robolab.html)。
 - [2026/12] 🔥 RLinf 支持双臂 ARX X5 的监督微调与真机评估：基于 20 维双臂 TCP rotation-6D 动作（action horizon 20）训练 OpenPI π₀.₅，并可用 Pico 打分评估，支持单工作站或两节点 Ray 集群。文档：[ARX X5](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/arx5.html)。
@@ -246,6 +247,7 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
           </li>
           <li><b>WAM</b>
             <ul style="margin-left: 0; padding-left: 16px;">
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_openwam.html">OpenWAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_fastwam.html">FastWAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_cosmos3.html">Cosmos3</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_dreamzero.html">DreamZero</a> ✅</li>
