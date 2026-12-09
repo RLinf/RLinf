@@ -1,0 +1,281 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unified environment registry supporting in-tree and out-of-tree registration.
+
+External environments can register through any of three zero-fork mechanisms:
+
+1. Python packages exposing ``[project.entry-points."rlinf.envs"]`` (auto-loaded
+   on first lookup with no environment variables required).
+2. ``RLINF_EXT_MODULE`` pointing to a local Python module with ``register()``.
+3. Declarative ``manifest.yaml`` entries recorded in ``<dir>/registry.json``.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.metadata
+import json
+import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from rlinf.utils.logging import get_logger
+
+from .manifest import EnvManifest, EnvMode, ResourceSpec
+
+logger = get_logger()
+
+ENV_ENTRY_POINT_GROUP = "rlinf.envs"
+
+_MANIFEST_REGISTRY: dict[str, EnvManifest] = {}
+_ENTRY_POINTS_LOADED = False
+_LOADED_EXT_MODULES: set[str] = set()
+
+_BUILTIN_MANIFESTS: dict[str, EnvManifest] = {
+    "python_sandbox": EnvManifest(
+        name="python_sandbox",
+        mode="session",
+        runtime="nono",
+        fallback_runtimes=("bwrap", "container", "venv"),
+        command=("python3",),
+        network=False,
+    ),
+    "swe_bench": EnvManifest(
+        name="swe_bench",
+        mode="session",
+        runtime="container",
+        fallback_runtimes=("bwrap",),
+        network=False,
+        resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
+    ),
+    "osworld": EnvManifest(
+        name="osworld",
+        mode="session",
+        runtime="crosvm",
+        fallback_runtimes=("qemu", "container"),
+        network=False,
+        resources=ResourceSpec(cpu=2.0, memory_mb=4096, kvm=True, disk_mb=8192),
+    ),
+}
+
+
+def register_env(
+    manifest_or_name: EnvManifest | str,
+    *,
+    mode: EnvMode = "session",
+    runtime: str = "venv",
+    fallback_runtimes: tuple[str, ...] = (),
+    loader: str | Callable[..., Any] | None = None,
+    image: str | None = None,
+    command: tuple[str, ...] = (),
+    deps: tuple[str, ...] = (),
+    env_vars: dict[str, str] | None = None,
+    network: bool = False,
+    resources: ResourceSpec | None = None,
+    force: bool = False,
+) -> Any:
+    """Register an environment manifest directly or as a class/factory decorator.
+
+    Args:
+        manifest_or_name: Either a complete :class:`EnvManifest` or an env name
+            string. When given a name without ``loader`` and ``image``, returns
+            a decorator binding the decorated class/factory as ``loader``.
+        mode: Native interaction style (``"vector"`` or ``"session"``).
+        runtime: Preferred runtime driver name.
+        fallback_runtimes: Fallback runtime names.
+        loader: Class, factory callable, or ``"module:attr"`` path.
+        image: Optional container or VM image URI.
+        command: Optional default command inside a sandbox.
+        deps: Python dependency specifiers for isolated venv installs.
+        env_vars: Environment variables injected at launch.
+        network: Whether outbound network is allowed.
+        resources: Per-instance resource quotas.
+        force: Whether to overwrite an existing registration with the same name.
+
+    Returns:
+        The registered :class:`EnvManifest`, or a decorator when used as
+        ``@register_env("my_env", ...)``.
+    """
+    if isinstance(manifest_or_name, EnvManifest):
+        _store_manifest(manifest_or_name, force=force)
+        return manifest_or_name
+
+    name = manifest_or_name
+    if loader is not None or image is not None or command:
+        manifest = EnvManifest(
+            name=name,
+            mode=mode,
+            runtime=runtime,
+            fallback_runtimes=fallback_runtimes,
+            loader=loader,
+            image=image,
+            command=command,
+            deps=deps,
+            env_vars=dict(env_vars) if env_vars else {},
+            network=network,
+            resources=resources or ResourceSpec(),
+        )
+        _store_manifest(manifest, force=force)
+        return manifest
+
+    def _decorator(target: Callable[..., Any]) -> Callable[..., Any]:
+        manifest = EnvManifest(
+            name=name,
+            mode=mode,
+            runtime=runtime,
+            fallback_runtimes=fallback_runtimes,
+            loader=target,
+            image=image,
+            command=command,
+            deps=deps,
+            env_vars=dict(env_vars) if env_vars else {},
+            network=network,
+            resources=resources or ResourceSpec(),
+        )
+        _store_manifest(manifest, force=force)
+        return target
+
+    return _decorator
+
+
+def _store_manifest(manifest: EnvManifest, *, force: bool) -> None:
+    if manifest.name in _MANIFEST_REGISTRY and not force:
+        raise ValueError(
+            f"Environment {manifest.name!r} is already registered; pass "
+            "force=True to override."
+        )
+    _MANIFEST_REGISTRY[manifest.name] = manifest
+
+
+def unregister_env(name: str) -> None:
+    """Remove a registered environment manifest if present."""
+    _MANIFEST_REGISTRY.pop(name, None)
+
+
+def load_external_envs() -> None:
+    """Load external environment plugins from entry points and ``RLINF_EXT_MODULE``."""
+    global _ENTRY_POINTS_LOADED
+    if not _ENTRY_POINTS_LOADED:
+        _ENTRY_POINTS_LOADED = True
+        for ep in importlib.metadata.entry_points(group=ENV_ENTRY_POINT_GROUP):
+            try:
+                loaded = ep.load()
+                if isinstance(loaded, EnvManifest):
+                    register_env(loaded, force=True)
+                elif callable(loaded):
+                    maybe_manifest = loaded()
+                    if isinstance(maybe_manifest, EnvManifest):
+                        register_env(maybe_manifest, force=True)
+            except Exception as exc:
+                logger.warning(
+                    "Failed loading rlinf.envs entry point %r: %s", ep.name, exc
+                )
+
+    ext_mod_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
+    if ext_mod_spec:
+        for mod_name in (m.strip() for m in ext_mod_spec.split(",") if m.strip()):
+            if mod_name in _LOADED_EXT_MODULES:
+                continue
+            mod = importlib.import_module(mod_name)
+            register_fn = getattr(mod, "register", None)
+            if callable(register_fn):
+                register_fn()
+            _LOADED_EXT_MODULES.add(mod_name)
+
+
+def _load_dir_manifest(name: str, env_dir: str | Path | None) -> EnvManifest | None:
+    if env_dir is None:
+        return None
+    registry_file = Path(env_dir) / "registry.json"
+    if not registry_file.is_file():
+        return None
+    data = json.loads(registry_file.read_text(encoding="utf-8"))
+    env_entry = (data.get("envs") or {}).get(name)
+    if not env_entry or "manifest" not in env_entry:
+        return None
+    return EnvManifest.from_dict(env_entry["manifest"])
+
+
+def _legacy_embodied_manifest(name: str) -> EnvManifest | None:
+    from . import SupportedEnvType
+
+    try:
+        SupportedEnvType(name)
+    except ValueError:
+        return None
+    return EnvManifest(
+        name=name,
+        mode="vector",
+        runtime="venv",
+    )
+
+
+def get_env_manifest(
+    name: str,
+    *,
+    env_dir: str | Path | None = None,
+) -> EnvManifest:
+    """Resolve an environment manifest by name across all registration sources.
+
+    Lookup order:
+    1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
+    2. Installed declarative manifests in ``<env_dir>/registry.json``.
+    3. Built-in sandbox manifests and legacy embodied ``SupportedEnvType`` entries.
+
+    Args:
+        name: Registered or built-in environment name.
+        env_dir: Optional ``--dir`` installation directory to check.
+
+    Returns:
+        Resolved :class:`EnvManifest`.
+
+    Raises:
+        KeyError: If no environment matches ``name``.
+    """
+    load_external_envs()
+    if name in _MANIFEST_REGISTRY:
+        return _MANIFEST_REGISTRY[name]
+
+    from_dir = _load_dir_manifest(name, env_dir)
+    if from_dir is not None:
+        return from_dir
+
+    if name in _BUILTIN_MANIFESTS:
+        return _BUILTIN_MANIFESTS[name]
+
+    legacy = _legacy_embodied_manifest(name)
+    if legacy is not None:
+        return legacy
+
+    available = list_envs(env_dir=env_dir)
+    raise KeyError(
+        f"Unknown environment {name!r}; available environments: {available}."
+    )
+
+
+def list_envs(*, env_dir: str | Path | None = None) -> list[str]:
+    """Return sorted names of all discoverable environments."""
+    load_external_envs()
+    names = set(_MANIFEST_REGISTRY) | set(_BUILTIN_MANIFESTS)
+    if env_dir is not None:
+        registry_file = Path(env_dir) / "registry.json"
+        if registry_file.is_file():
+            data = json.loads(registry_file.read_text(encoding="utf-8"))
+            names.update((data.get("envs") or {}).keys())
+    from . import SupportedEnvType
+
+    names.update(member.value for member in SupportedEnvType)
+    return sorted(names)

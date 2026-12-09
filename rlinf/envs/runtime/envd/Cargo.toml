@@ -1,0 +1,14 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "rlinf-envd"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal zero-dependency guest daemon for RLinf sandboxes"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
