@@ -52,7 +52,6 @@ class NativeArm:
         self._config = MarvinArmConfig(
             sdk_root=root,
             robot_ip=profile["robot_ip"],
-            arm_control_mode=profile.get("arm_control_mode", "joint_impedance"),
             enable_hardware=profile.get("enable_hardware", False),
             confirmed_estop=profile.get("confirmed_estop", False),
             confirmed_joint_mapping=profile.get("confirmed_joint_mapping", False),
@@ -66,7 +65,7 @@ class NativeArm:
             joint_velocity_ratio=profile["joint_velocity_ratio"],
             joint_acceleration_ratio=profile["joint_acceleration_ratio"],
         )
-        if self._config.arm_control_mode != "joint_impedance":
+        if profile.get("arm_control_mode", "joint_impedance") != "joint_impedance":
             raise ValueError("Tianji native control requires joint_impedance mode")
         self._timeout = float(profile.get("ready_timeout", 10.0))
         self._stale = float(profile.get("arm_stale_timeout", 0.5))
@@ -251,9 +250,7 @@ class NativeArm:
             self._owns_mode = True
             sdk.enter_joint_impedance()
             sdk.hold(q)
-            sdk.wait_for_startup_feedback(
-                self._timeout, require_configuration=True, require_impedance=True
-            )
+            sdk.wait_for_startup_feedback(self._timeout)
             self._q_previous = q
             self._tracking = (True, True)
             self.idle()
@@ -444,12 +441,11 @@ class NativeArm:
                         reference,
                         self._step[joints],
                         self._dt,
-                        self.kinematics.elbow_world,
                         self._search,
+                        ordinary=ordinary,
                         previous_nsp_step_deg=float(self._offset[i]),
                         previous_limit_multiplier=float(self._multiplier[i]),
                         previous_nsp_acceleration_deg_s2=float(self._acceleration[i]),
-                        ordinary_result=ordinary,
                     )
                 except Exception:
                     if self._mode == "enabled":
@@ -505,10 +501,6 @@ class NativeArm:
             raise RuntimeError("Tianji arm has no commanded joints")
         joints = self._q_previous.reshape(2, 7)[arm_index]
         return transform_to_pose6(self.kinematics.fk_world(arm_index, joints))
-
-    def servo_fault_detail(self, errors: tuple[int, int]) -> str:
-        """Read the faulted axes on a passive session before reporting startup failure."""
-        return self._connected_sdk().servo_fault_detail(errors)
 
     def close(self, *, failed_enable: BaseException | None = None) -> None:
         """Return controlled arms to idle and release the session and process lock."""

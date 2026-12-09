@@ -39,20 +39,6 @@ class SdkKinematicsBatch:
     def __init__(
         self, library: ctypes.CDLL, parameter_type: type[ctypes.Structure]
     ) -> None:
-        # Do not load a second shared library or silently fall back to old SDKs.
-        required = (
-            "FX_Robot_Kine_Batch_ApiVersion",
-            "FX_Robot_Kine_Batch_Layout",
-            "FX_Robot_Kine_IK_NSP_List",
-            "FX_Robot_Kine_FK_World_List",
-            "FX_Robot_Kine_FK_World_Joints_List",
-        )
-        missing = [name for name in required if not hasattr(library, name)]
-        if missing:
-            raise RuntimeError(
-                "libKine.so lacks required batch exports; rebuild/install the SDK: "
-                + ", ".join(missing)
-            )
         self.library = library
         self.parameter_type = parameter_type
         version = self.library.FX_Robot_Kine_Batch_ApiVersion
@@ -104,10 +90,6 @@ class SdkKinematicsBatch:
         ]
         self._fk_joints.restype = ctypes.c_int
 
-    @property
-    def fk_enabled(self) -> bool:
-        return self._fk is not None
-
     def fk_world_list(
         self, sdk_arm: Any, joints_rad: ArrayLike, world_from_base: np.ndarray
     ) -> np.ndarray:
@@ -128,10 +110,6 @@ class SdkKinematicsBatch:
         *,
         with_joints: bool,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-        if self._fk is None:
-            raise RuntimeError(
-                "required SDK batch FK export is unavailable; rebuild/install libKine.so"
-            )
         joints = np.ascontiguousarray(joints_rad, dtype=np.float64)
         base = np.ascontiguousarray(world_from_base, dtype=np.float64)
         if joints.ndim != 2 or joints.shape[1] != 7 or not np.all(np.isfinite(joints)):
@@ -171,11 +149,14 @@ class SdkKinematicsBatch:
         The caller must hold the shared SDK lock. All batch and ordinary operations
         share sdk_arm.kine and the same initialized per-serial SDK state.
         """
-        angles = np.ascontiguousarray(angles_deg, dtype=np.float64)
+        angles = np.asarray(angles_deg, dtype=np.float64)
         if angles.ndim != 1 or not np.all(np.isfinite(angles)):
             raise ValueError("angles_deg must be a finite 1-D list")
+        angles = np.ascontiguousarray(angles)
         outputs = (self.parameter_type * len(angles))()
         successes = (ctypes.c_uint8 * len(angles))()
+        if len(angles) == 0:
+            return True, outputs, successes
         status = self._solve(
             int(sdk_arm.robot_tag),
             ctypes.byref(parameters),

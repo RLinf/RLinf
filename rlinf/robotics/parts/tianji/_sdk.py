@@ -19,12 +19,14 @@ from pathlib import Path
 from types import ModuleType
 
 
-def vendor_module(root: Path, name: str) -> ModuleType:
+def vendor_module(root: Path, name: str, library_name: str) -> ModuleType:
     """Load a file from the chosen SDK without modifying global import paths."""
-    path = root.resolve() / "SDK_PYTHON" / f"{name}.py"
+    directory = root.resolve() / "SDK_PYTHON"
+    library = directory / library_name
+    if not library.is_file():
+        raise FileNotFoundError(f"Marvin SDK library not found: {library}")
+    path = directory / f"{name}.py"
     spec = spec_from_file_location(f"_rlinf_tianji_{name}", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load Tianji SDK binding at {path}")
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

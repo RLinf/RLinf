@@ -14,7 +14,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from the team's robot-bridge-main types.py. See ARM_SOURCE.md.
 
-"""Validated value objects shared by the Marvin controller modules."""
+"""Pose transforms and feedback types shared by the Marvin controller."""
 
 from __future__ import annotations
 
@@ -27,13 +27,6 @@ from scipy.spatial.transform import Rotation
 _IDENTITY3 = np.eye(3)
 _HOMOGENEOUS_ROW = np.array([0.0, 0.0, 0.0, 1.0])
 _GRAM_TOLERANCE = 1e-6 + 1e-5 * _IDENTITY3
-
-
-def _joint_vector(values: ArrayLike, field_name: str, size: int) -> np.ndarray:
-    vector = np.asarray(values, dtype=float).reshape(-1).copy()
-    if vector.shape != (size,) or not np.all(np.isfinite(vector)):
-        raise ValueError(f"{field_name} must be a finite {size}-joint vector")
-    return vector
 
 
 def validate_transform(value: ArrayLike, name: str) -> np.ndarray:
@@ -139,17 +132,6 @@ class ArmFeedback:
     error_code: tuple[int, int]
     low_speed: tuple[bool, bool]
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "q_rad", _joint_vector(self.q_rad, "q_rad", 14))
-        object.__setattr__(
-            self, "dq_rad_s", _joint_vector(self.dq_rad_s, "dq_rad_s", 14)
-        )
-        for name in ("frame_serial", "arm_state", "error_code", "low_speed"):
-            value = tuple(getattr(self, name))
-            if len(value) != 2:
-                raise ValueError(f"{name} must contain left and right values")
-            object.__setattr__(self, name, value)
-
 
 @dataclass(frozen=True)
 class IkResult:
@@ -158,16 +140,3 @@ class IkResult:
     success: bool
     q_rad: np.ndarray | None
     failure_reason: str | None
-
-    def __post_init__(self) -> None:
-        if self.success:
-            q_rad = np.asarray(self.q_rad, dtype=float).reshape(-1).copy()
-            if q_rad.shape != (7,) or not np.all(np.isfinite(q_rad)):
-                raise ValueError("successful IK requires seven finite joints")
-            object.__setattr__(self, "q_rad", q_rad)
-            object.__setattr__(self, "failure_reason", None)
-            return
-
-        object.__setattr__(self, "q_rad", None)
-        reason = str(self.failure_reason or "IK failed").strip()
-        object.__setattr__(self, "failure_reason", reason)

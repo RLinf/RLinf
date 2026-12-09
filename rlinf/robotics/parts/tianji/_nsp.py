@@ -22,7 +22,6 @@ The caller decides whether to execute or only inspect the selected command.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -186,25 +185,11 @@ class NspSearchConfig:
 @dataclass
 class NspCandidate:
     offset_deg: float
-    target_limit_multiplier: float = 1.0
     limit_multiplier: float = 1.0
-    nsp_speed_limit_deg_s: float | None = None
-    nsp_acceleration_limit_deg_s2: float | None = None
     applied_acceleration_deg_s2: float | None = None
-    q_rad: np.ndarray | None = None
     command_q_rad: np.ndarray | None = None
     applied_offset_deg: float | None = None
-    goal_angle_penalty_m: float | None = None
-    elbow_world_m: np.ndarray | None = None
-    distance_m: float | None = None
-    distance_score_m: float | None = None
-    speed_rms_rad_s: float | None = None
-    acceleration_rms_rad_s2: float | None = None
-    speed_penalty_m: float | None = None
-    acceleration_penalty_m: float | None = None
     score: float | None = None
-    position_error_m: float | None = None
-    rotation_error_rad: float | None = None
     rejection: str | None = None
 
 
@@ -237,12 +222,6 @@ def _transition(
     tiers = config.candidate_limit_multipliers
     if tiers is None:
         scale = 1.0
-    else:
-        candidate.target_limit_multiplier = tiers[(index + 1) // 2]
-        scale = previous_scale + dt / (config.limit_transition_s + dt) * (
-            candidate.target_limit_multiplier - previous_scale
-        )
-    if tiers is None:
         speed_step = config.max_nsp_speed_deg_s * dt
         acceleration_step = config.max_nsp_acceleration_deg_s2 * dt**2
         lower = max(-speed_step, previous_step - acceleration_step)
@@ -251,6 +230,10 @@ def _transition(
             raise ValueError("previous NSP rate exceeds the configured limit")
         applied = float(np.clip(candidate.offset_deg, lower, max(lower, upper)))
     else:
+        target_multiplier = tiers[(index + 1) // 2]
+        scale = previous_scale + dt / (config.limit_transition_s + dt) * (
+            target_multiplier - previous_scale
+        )
         velocity = previous_step / dt
         desired_velocity = float(
             np.clip(
@@ -313,8 +296,6 @@ def _transition(
             abs(acceleration) / config.max_nsp_acceleration_deg_s2,
         )
     candidate.limit_multiplier = float(scale)
-    candidate.nsp_speed_limit_deg_s = config.max_nsp_speed_deg_s * scale
-    candidate.nsp_acceleration_limit_deg_s2 = config.max_nsp_acceleration_deg_s2 * scale
     candidate.applied_offset_deg = applied
     candidate.applied_acceleration_deg_s2 = (applied - previous_step) / dt**2
 
@@ -333,10 +314,10 @@ def _tcp_errors(
     joint_points = {}
     if indices:
         joints = np.asarray([results[index].q_rad for index in indices])
-        if with_joints and getattr(kinematics, "joint_fk_batch_enabled", False):
+        if with_joints and kinematics.config.use_kinematics_batch:
             poses, points = kinematics.fk_world_with_joints_list(arm, joints)
             joint_points = dict(zip(indices, points, strict=True))
-        elif getattr(kinematics, "fk_batch_enabled", False):
+        elif kinematics.config.use_kinematics_batch:
             poses = kinematics.fk_world_list(arm, joints)
         else:
             poses = np.asarray([kinematics.fk_world(arm, q) for q in joints])
@@ -365,13 +346,12 @@ def select_nsp_candidate(
     previous_q_rad: ArrayLike,
     previous_step_rad: ArrayLike,
     dt_s: float,
-    elbow_fk: Callable[[int, np.ndarray], np.ndarray],
     config: NspSearchConfig,
     *,
+    ordinary: IkResult,
     previous_nsp_step_deg: float = 0.0,
     previous_limit_multiplier: float = 1.0,
     previous_nsp_acceleration_deg_s2: float = 0.0,
-    ordinary_result: IkResult | None = None,
 ) -> NspSelection:
     """Search around the ordinary IK solution nearest the previous command.
 
@@ -412,13 +392,8 @@ def select_nsp_candidate(
     if target.shape != (4, 4) or not np.all(np.isfinite(target)):
         raise ValueError("world_from_tcp must be a finite 4x4 transform")
 
-    # Reuse the worker's ordinary solve for an apples-to-apples comparison.
-    ordinary = (
-        ordinary_result
-        if ordinary_result is not None
-        else kinematics.ik_world(arm, target, previous)
-    )
-    candidates = [NspCandidate(float(offset)) for offset in config.offsets_deg()]
+    offsets = config.offsets_deg()
+    candidates = [NspCandidate(float(offset)) for offset in offsets]
     reference = ordinary.q_rad if ordinary.success else previous
     plane = kinematics.nsp_basis(arm, reference)[:, 0]
     for index, candidate in enumerate(candidates):
@@ -433,10 +408,9 @@ def select_nsp_candidate(
         )
     command_cache = {}
     goal_results = None
-    if getattr(kinematics, "nsp_batch_enabled", False):
+    if kinematics.config.use_kinematics_batch:
         # All goals and unique nonzero transition angles use the same target,
         # reference and plane. Initialize the SDK once inside one native call.
-        offsets = config.offsets_deg()
         # An invalid ordinary result cannot supply the zero-angle target or
         # command. Solve zero through NSP as well in the recovery branch.
         search_offsets = offsets[1:] if ordinary.success else offsets
@@ -450,8 +424,6 @@ def select_nsp_candidate(
             ) not in requested:
                 requested.append(float(applied))
         results = kinematics.ik_nsp_list_world(arm, target, reference, plane, requested)
-        if len(results) != len(requested):
-            raise RuntimeError("NSP list solver returned an incorrect result count")
         by_angle = dict(zip(requested, results, strict=True))
         goal_results = (
             [ordinary, *(by_angle[float(angle)] for angle in offsets[1:])]
@@ -494,7 +466,6 @@ def select_nsp_candidate(
         if not result.success:
             candidate.rejection = f"IK failed: {result.failure_reason}"
             continue
-        candidate.q_rad = result.q_rad.copy()
         goal_pos_error, goal_rot_error = goal_errors[index]
         if (
             goal_pos_error > config.tcp_position_tolerance_m
@@ -510,10 +481,6 @@ def select_nsp_candidate(
         step = candidate.command_q_rad - previous
         velocity = step / dt_s
         joint_acceleration = (step - previous_step) / dt_s**2
-        candidate.speed_rms_rad_s = float(np.sqrt(np.mean(velocity**2)))
-        candidate.acceleration_rms_rad_s2 = float(
-            np.sqrt(np.mean(joint_acceleration**2))
-        )
         speed = config.max_joint_speed_rad_s
         if speed is not None and np.max(np.abs(step)) > speed * dt_s + 1e-12:
             candidate.rejection = "joint speed limit"
@@ -525,38 +492,29 @@ def select_nsp_candidate(
         ):
             candidate.rejection = "joint acceleration limit"
             continue
-        candidate.position_error_m, candidate.rotation_error_rad = command_errors[index]
+        position_error, rotation_error = command_errors[index]
         if (
-            candidate.position_error_m > config.tcp_position_tolerance_m
-            or candidate.rotation_error_rad > config.tcp_rotation_tolerance_rad
+            position_error > config.tcp_position_tolerance_m
+            or rotation_error > config.tcp_rotation_tolerance_rad
         ):
             candidate.rejection = "TCP error tolerance"
             continue
         elbow = np.asarray(
             goal_points[index][3]
             if index in goal_points
-            else elbow_fk(arm, candidate.q_rad),
+            else kinematics.elbow_world(arm, result.q_rad),
             dtype=float,
         )
         if elbow.shape != (3,) or not np.all(np.isfinite(elbow)):
-            raise ValueError("elbow_fk must return three finite world coordinates")
-        candidate.elbow_world_m = elbow.copy()
-        candidate.distance_m = float(
-            np.linalg.norm(elbow[:2] - np.asarray(config.axis_xy_m))
-        )
-        candidate.distance_score_m = config.distance_score(candidate.distance_m)
-        candidate.goal_angle_penalty_m = (
-            config.goal_angle_weight * candidate.offset_deg**2
-        )
-        candidate.speed_penalty_m = config.speed_weight * candidate.speed_rms_rad_s**2
-        candidate.acceleration_penalty_m = (
-            config.acceleration_weight * candidate.acceleration_rms_rad_s2**2
-        )
+            raise ValueError("expected three finite world coordinates for the elbow")
+        distance = float(np.linalg.norm(elbow[:2] - np.asarray(config.axis_xy_m)))
+        speed_rms = float(np.sqrt(np.mean(velocity**2)))
+        acceleration_rms = float(np.sqrt(np.mean(joint_acceleration**2)))
         candidate.score = (
-            candidate.distance_score_m
-            - candidate.goal_angle_penalty_m
-            - candidate.speed_penalty_m
-            - candidate.acceleration_penalty_m
+            config.distance_score(distance)
+            - config.goal_angle_weight * candidate.offset_deg**2
+            - config.speed_weight * speed_rms**2
+            - config.acceleration_weight * acceleration_rms**2
         )
 
     valid = [

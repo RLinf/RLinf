@@ -40,8 +40,6 @@ def load_databus(sdk_root: str | Path) -> type:
         spec = importlib.util.spec_from_file_location(
             name, root / "scripts/__init__.py"
         )
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load DAS SDK from {root}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         try:
@@ -281,7 +279,6 @@ class NativeFingers:
                     f"{side}_wrist_view": image.copy()
                     for side, image in zip(SIDES, self._images)
                 },
-                "encoder_times": self._encoder_times.copy(),
                 "image_times": self._image_times.copy(),
             }
 
