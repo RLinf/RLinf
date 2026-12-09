@@ -18,13 +18,9 @@ from typing import Any, SupportsFloat
 
 import gymnasium as gym
 
-from rlinf.envs.real.wrappers.episode import PicoEpisodeControlWrapper
 
-
-class TianjiPicoEpisode(PicoEpisodeControlWrapper):
+class TianjiPicoEpisode(gym.Wrapper):
     """Track recording separately from live control using the station's PICO reader."""
-
-    TOGGLE_RECORDING = True
 
     def __init__(
         self,
@@ -36,14 +32,10 @@ class TianjiPicoEpisode(PicoEpisodeControlWrapper):
         failure_button: str | None = None,
         return_button: str | None = None,
     ) -> None:
-        super().__init__(
-            env,
-            start_button=start_button,
-            success_button=success_button,
-            failure_button=failure_button,
-        )
-        if max_record_steps is not None and max_record_steps < 1:
-            raise ValueError("max_episode_steps must be positive or null.")
+        super().__init__(env)
+        self.start_button = start_button
+        self.success_button = success_button
+        self.failure_button = failure_button
         if return_button is not None and return_button in (
             start_button,
             success_button,
@@ -53,6 +45,7 @@ class TianjiPicoEpisode(PicoEpisodeControlWrapper):
                 "The Tianji front-return button must be distinct from the recording buttons"
             )
         self.return_button = return_button
+        self._recording = False
         self._between_takes = False
         self._pending_return_epoch: int | None = None
         self.max_record_steps = max_record_steps
@@ -73,15 +66,15 @@ class TianjiPicoEpisode(PicoEpisodeControlWrapper):
     ) -> tuple[Any, dict[str, Any]]:
         """Begin a live preview with a new clutch anchor and no recording."""
         self._record_steps = 0
-        return super().reset(
-            seed=seed, options={**(options or {}), "skip_wait_for_start": True}
-        )
+        self._recording = False
+        self._drain_presses()
+        return self.env.reset(seed=seed, options=options)
 
     def step(
         self, action: Any
     ) -> tuple[Any, SupportsFloat, bool, bool, dict[str, Any]]:
         """Apply live targets throughout preview; save only a completed marked take."""
-        if not self._running:
+        if not self._recording:
             presses = self._drain_presses()
             if self._pending_return_epoch is not None:
                 self.env.get_wrapper_attr("return_to_front")()
@@ -91,39 +84,50 @@ class TianjiPicoEpisode(PicoEpisodeControlWrapper):
                 self._pending_return_epoch = None
                 presses = []
             obs, reward, terminated, truncated, info = self.env.step(action)
-            self._last_obs = obs
-            started = self._start_if_pressed(presses)
-            if started:
+            self._recording = self.start_button in presses
+            if self._recording:
                 self._between_takes = False
-            event = "start" if started else None
+            event = "start" if self._recording else None
             info.update(
                 pre_record=True,
-                record_reset=started,
-                keyboard_phase="rec" if started else "pre",
+                record_reset=self._recording,
+                keyboard_phase="rec" if self._recording else "pre",
                 keyboard_event=event,
                 pico_episode_event=event,
             )
             return obs, reward, terminated, truncated, info
 
-        obs, reward, terminated, truncated, info = super().step(action)
+        obs, reward, _, _, info = self.env.step(action)
         self._record_steps += 1
-        info["keyboard_phase"] = "rec"
-        event = info["pico_episode_event"]
-        if event == "end_success":
-            self._between_takes = True
-            info["success"] = True
-            info["manual_done"] = True
-        elif event == "end_failure":
-            info["episode_discarded"] = True
-        elif (
-            self.max_record_steps is not None
+        event = None
+        for button in self._drain_presses():
+            if button == self.success_button:
+                event = "end_success"
+                reward = 1.0
+                self._between_takes = True
+                info.update(success=True, manual_done=True)
+                break
+            if button == self.failure_button:
+                event = "end_failure"
+                reward = 0.0
+                info["episode_discarded"] = True
+                break
+
+        terminated = event is not None
+        truncated = (
+            not terminated
+            and self.max_record_steps is not None
             and self._record_steps >= self.max_record_steps
-        ):
-            self._running = False
-            truncated = True
-            info.update(
-                episode_discarded=True,
-                keyboard_event="timeout",
-                pico_episode_event="timeout",
-            )
+        )
+        if truncated:
+            event = "timeout"
+            info["episode_discarded"] = True
+        self._recording = not (terminated or truncated)
+        info.update(
+            pre_record=False,
+            record_reset=False,
+            keyboard_phase="rec",
+            keyboard_event=event,
+            pico_episode_event=event,
+        )
         return obs, reward, terminated, truncated, info
