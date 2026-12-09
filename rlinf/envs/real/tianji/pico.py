@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -74,6 +75,71 @@ class TianjiPicoConfig:
             raise ValueError(
                 "Tianji PICO trigger and stick deadzones must lie in [0, 1)."
             )
+
+
+class _TianjiPicoReader(PicoExpert):
+    """Keep dual-hand clutch and button edges between Tianji control steps."""
+
+    def __init__(self, config: TianjiPicoConfig) -> None:
+        self._received_at = 0.0
+        self._stream_epoch = 0
+        self._was_gripping = [False, False]
+        self._release_seq = [0, 0]
+        self._both_released_seq = 0
+        self._press_counts: Counter[str] = Counter()
+        super().__init__(
+            zmq_addr=config.zmq_addr,
+            max_stale_s=config.max_stale_s,
+            control_threshold=config.grip_threshold,
+        )
+
+    def _record_packet(self, data: dict[str, Any], received_at: float) -> list[str]:
+        stamp = data.get("timestamp_ns")
+        if type(stamp) is not int or stamp <= (self._last_timestamp_ns or 0):
+            return []
+        now = time.monotonic()
+        reconnect = (
+            self._latest_data is None or now - self._received_at > self.max_stale_s
+        )
+        presses = super()._record_packet(data, received_at)
+        if reconnect:
+            # A held button on the first frame is the baseline for the new stream.
+            self._stream_epoch += 1
+            self._button_events.clear()
+            self._press_counts.clear()
+            self._was_gripping = [False, False]
+            presses = []
+        self._press_counts.update(presses)
+        had_grip = any(self._was_gripping)
+        for index, side in enumerate(("left", "right")):
+            controller = data.get(f"{side}_controller")
+            grip = controller.get("grip") if isinstance(controller, Mapping) else None
+            gripping = (
+                isinstance(grip, (int, float)) and self.control_threshold < grip <= 1.0
+            )
+            if self._was_gripping[index] and not gripping:
+                self._release_seq[index] += 1
+            self._was_gripping[index] = gripping
+        if had_grip and not any(self._was_gripping):
+            self._both_released_seq += 1
+        self._received_at = now
+        return presses
+
+    def get_packet(self) -> dict[str, Any] | None:
+        """Return both hands and their edge counts from the same fresh frame."""
+        with self._lock:
+            if (
+                self._latest_data is None
+                or time.monotonic() - self._received_at > self.max_stale_s
+            ):
+                return None
+            return {
+                **self._latest_data,
+                "stream_epoch": self._stream_epoch,
+                "release_seq": tuple(self._release_seq),
+                "both_released_seq": self._both_released_seq,
+                "button_press_counts": dict(self._press_counts),
+            }
 
 
 @dataclass
@@ -313,12 +379,7 @@ class TianjiPicoWrapper(gym.Wrapper):
         self.mapper = TianjiPicoMapper(cfg)
         self._period = 1.0 / env.unwrapped.config.step_frequency
         self._last_step = time.monotonic()
-        self.pico_reader = PicoExpert(
-            zmq_addr=cfg.zmq_addr,
-            max_stale_s=cfg.max_stale_s,
-            require_timestamp=True,
-            control_threshold=cfg.grip_threshold,
-        )
+        self.pico_reader = _TianjiPicoReader(cfg)
 
     def _tracked_epoch(self) -> int | None:
         packet = self.pico_reader.get_packet()
