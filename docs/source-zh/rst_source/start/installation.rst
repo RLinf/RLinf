@@ -123,7 +123,7 @@
       * - ``--venv <dir>``
         - 指定虚拟环境目录（默认 ``.venv``）。
       * - ``--python <version>``
-        - 按需指定 Python 版本（如 ``behavior`` 和 ``d4rl`` 需要 ``3.10``）。
+        - 按需指定 Python 版本（例如 ``d4rl`` 需要 3.10）。BEHAVIOR 安装器使用 Python 3.11.14。
       * - ``--no-root``
         - 跳过 ``sudo`` 系统库安装，适合已预装系统依赖的主机。
       * - ``--no-flash-attn`` / ``--no-apex``

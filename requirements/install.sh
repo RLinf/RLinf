@@ -197,7 +197,7 @@ Common options:
                            UV_TORCH_BACKEND=rocm<version>. Ignored on other platforms.
     --python <version>     Python version for the venv (e.g. 3.11.14). Defaults to 3.11.14,
                            3.12 for arx5, or 3.12.12 for agentic on the torch 2.11 stack.
-                           Must be >=3.10. Some envs (behavior, d4rl) require 3.10 and will override this.
+                           Must be >=3.10. Some envs (e.g. d4rl) require 3.10 and will override this.
     --use-mirror           Use mirrors for faster downloads. GitHub downloads go through
                            the proxy in the GITHUB_PREFIX environment variable
                            (default https://gh-proxy.com/).
@@ -702,7 +702,7 @@ configure_nvidia() {
     _rest=${_torch_ver#*.}
     _tmin=${_rest%%.*}
     if [ -n "$_torch_ver" ] && [[ "$_tmaj" =~ ^[0-9]+$ ]] && [[ "$_tmin" =~ ^[0-9]+$ ]] \
-        && { [ "$_tmaj" -gt 2 ] || { [ "$_tmaj" -eq 2 ] && [ "$_tmin" -ge 11 ]; }; }; then
+        && { [ "$_tmaj" -gt 2 ] || { [ "$_tmaj" -eq 2 ] && [ "$_tmin" -ge 11 ]; } || [[ "$ENV_NAME" == behavior && "$_torch_ver" == 2.7.0 ]]; }; then
         local _cpu_only=0
         # An explicit UV_TORCH_BACKEND=cuXXX wins over driver detection, for
         # hosts with CUDA forward-compatibility libraries installed.
@@ -732,6 +732,10 @@ configure_nvidia() {
             if [ "$_tag_rc" -eq 2 ]; then
                 exit 1
             fi
+        fi
+        if [[ "$ENV_NAME" == behavior && "$_torch_ver" == 2.7.0 && "$UV_TORCH_BACKEND" != auto && "$UV_TORCH_BACKEND" != "$_cuda_tag" ]]; then
+            echo "BEHAVIOR cannot use the requested Torch build: $UV_TORCH_BACKEND." >&2
+            return 1
         fi
         if [ "$_cpu_only" -eq 1 ]; then
             PLATFORM_TORCH_STR=""
@@ -1165,7 +1169,7 @@ configure_metax() {
 
 
 # Envs that need a different torch than the project default (Isaac Sim /
-# OmniGibson need 2.5.1) declare it here, so configure_platform and
+# OmniGibson 3.9.3 use 2.7.0) declare it here, so configure_platform and
 # apply_torch_override re-point TORCH_VERSION, the wheel index and
 # UV_TORCH_BACKEND together instead of a mid-install `uv pip install torch==...`
 # that leaves a mixed torch tree. An explicit --torch always wins.
@@ -1178,7 +1182,7 @@ apply_env_default_torch() {
     [ -n "$TORCH_VERSION" ] && return 0
     local env_torch=""
     case "$ENV_NAME" in
-        behavior) env_torch="2.5.1" ;;
+        behavior) env_torch="2.7.0" ;;
         supermimic)
             case "$PLATFORM" in
                 # mjlab 8bb2bc9 requires torch>=2.14.0.
@@ -2591,7 +2595,7 @@ install_openvla_oft_model() {
             uv pip install git+${GITHUB_PREFIX}https://github.com/RLinf/openvla-oft.git@RLinf/v0.1 --no-build-isolation
             ;;
         behavior)
-            PYTHON_VERSION="3.10"
+            PYTHON_VERSION="3.11.14"
             create_and_sync_venv
             install_common_embodied_deps
             uv pip install git+${GITHUB_PREFIX}https://github.com/moojink/openvla-oft.git  --no-build-isolation
@@ -2732,12 +2736,11 @@ EOF
             install_flash_attn
             ;;
         behavior)
-            PYTHON_VERSION="3.10"
+            PYTHON_VERSION="3.11.14"
             create_and_sync_venv
             install_common_embodied_deps
             uv pip install "rlinf-openpi==0.1.1"
             install_behavior_env
-            uv pip install "${RAY_COMPAT_DEPS[@]}"
             pushd ~ >/dev/null
             install_flash_attn
             popd >/dev/null
@@ -3351,13 +3354,11 @@ install_dreamzero_deps() {
 install_dreamzero_model() {
     case "$ENV_NAME" in
         behavior)
-            # BEHAVIOR/OmniGibson currently requires Python 3.10 and installs
-            # its own Torch 2.5.1 stack inside install_behavior_env.
-            PYTHON_VERSION="3.10"
+            PYTHON_VERSION="3.11.14"
             create_and_sync_venv
             install_common_embodied_deps
-            install_behavior_env
             install_dreamzero_deps
+            install_behavior_env
             pushd ~ >/dev/null
             install_flash_attn
             popd >/dev/null
@@ -3664,6 +3665,8 @@ install_franka_ros_realworld_env() {
 install_env_only() {
     if [ "$ENV_NAME" = "d4rl" ] || [ "$ENV_NAME" = "simple" ]; then
         PYTHON_VERSION="3.10"
+    elif [ "$ENV_NAME" = "behavior" ]; then
+        PYTHON_VERSION="3.11.14"
     elif [ "$ENV_NAME" = "arx5" ] && [ "$USER_SET_PYTHON" -eq 0 ]; then
         # The distributed ARX5 SDK contains CPython 3.12 extensions.
         PYTHON_VERSION="3.12"
@@ -3749,7 +3752,7 @@ install_env_only() {
             install_common_embodied_deps
             install_robodojo_env
             ;;
-        libero|maniskill_libero)
+        behavior|libero|maniskill_libero)
             install_common_embodied_deps
             install_${ENV_NAME}_env
             ;;
@@ -4033,24 +4036,36 @@ install_liberoplus_env() {
 }
 
 install_behavior_env() {
-    # Use BEHAVIOR_PATH as the checkout location if set (shared, cloned on first use);
-    # otherwise clone into the venv.
-    local behavior_dir
-    behavior_dir=$(clone_or_reuse_repo BEHAVIOR_PATH "$VENV_DIR/BEHAVIOR-1K" https://github.com/RLinf/BEHAVIOR-1K.git -b RLinf/v3.7.2 --depth 1)
+    local behavior_dir cuda_version
+    local behavior_repo="${GITHUB_PREFIX}https://github.com/RLinf/BEHAVIOR-1K.git"
+    local behavior_ref=34c155b1420211fa8574ddc165fc1d69b542d767
+    behavior_dir=$(clone_or_reuse_repo BEHAVIOR_PATH "$VENV_DIR/BEHAVIOR-1K" \
+        "$behavior_repo" -b RLinf/v3.9 --depth 1)
+    if [[ -z "${BEHAVIOR_PATH:-}" && ! -L "$VENV_DIR/BEHAVIOR-1K" ]] &&
+        [[ "$(git -C "$behavior_dir" rev-parse HEAD)" != "$behavior_ref" ]]; then
+        if ! git -C "$behavior_dir" cat-file -e "${behavior_ref}^{commit}" 2>/dev/null; then
+            git -C "$behavior_dir" fetch --depth 1 "$behavior_repo" "$behavior_ref"
+        fi
+        git -C "$behavior_dir" checkout --detach "$behavior_ref"
+    fi
+    cuda_version=$(python -c 'import torch; print(torch.version.cuda or "")')
 
+    local -a sdk_env=()
+    if [ "$USE_MIRRORS" -eq 1 ]; then
+        sdk_env+=("PIP_INDEX_URL=${PIP_INDEX_URL:-$UV_DEFAULT_INDEX}")
+    fi
     pushd "$behavior_dir" >/dev/null
-    UV_LINK_MODE=hardlink ./setup.sh --omnigibson --bddl --joylo --confirm-no-conda --accept-nvidia-eula --use-uv
-    # OmniGibson's eval deps need another commit of lerobot, which is in conflict with which rlinf needs.
-    # We actually does not use OmniGibson's lerobot deps, so just install other deps in OmniGibson's eval deps. 
-    uv pip install "dm_tree>=0.1.9" "hydra-core>=1.3.2" "websockets>=15.0.1" "msgpack>=1.1.0" "gspread>=6.2.1" "open3d>=0.19.0" av "numpy<2"
+    env "${sdk_env[@]}" ./setup.sh --cuda-version "$cuda_version" --omnigibson --bddl --joylo \
+        --confirm-no-conda --accept-nvidia-eula
+    uv pip install "warp-lang==1.12.0" "dm_tree>=0.1.9" "hydra-core>=1.3.2" \
+        "msgpack>=1.1.0" "gspread>=6.2.1" "open3d>=0.19.0" av "numpy<2"
     popd >/dev/null
+    export OMNI_KIT_ACCEPT_EULA=YES
+    if ! grep -q '^export OMNI_KIT_ACCEPT_EULA=' "$VENV_DIR/bin/activate" 2>/dev/null; then
+        echo 'export OMNI_KIT_ACCEPT_EULA=YES' >> "$VENV_DIR/bin/activate"
+    fi
     uv pip uninstall flash-attn || true
-    uv pip install ml_dtypes==0.5.3 protobuf==3.20.3
-    uv pip install click==8.2.1
-    uv pip install llvmlite==0.47.0 numba==0.65.1
-    # Re-assert the pin after OmniGibson's setup, which otherwise leaves a torch
-    # tree mixing two versions (inductor then fails in _pad_mm_init).
-    uv pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1
+    uv pip install ml_dtypes==0.5.3 "huggingface-hub>=0.34.4,<1"
 }
 
 install_geniesim_env() {

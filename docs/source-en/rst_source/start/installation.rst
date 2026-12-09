@@ -123,7 +123,7 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
       * - ``--venv <dir>``
         - Choose the virtual environment directory (default ``.venv``).
       * - ``--python <version>``
-        - Override the Python version when needed (for example ``3.10`` for ``behavior`` or ``d4rl``).
+        - Override the Python version when needed (for example ``3.10`` for ``d4rl``). The BEHAVIOR installer uses Python 3.11.14.
       * - ``--no-root``
         - Skip ``sudo`` system package installs on hosts where system libraries are already present.
       * - ``--no-flash-attn`` / ``--no-apex``
