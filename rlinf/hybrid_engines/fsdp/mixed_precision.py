@@ -35,9 +35,6 @@ from rlinf.utils.fsdp_config import (
     _WrapperSpec,
     build_global_fsdp2_mixed_precision,
 )
-from rlinf.utils.fsdp_config import (
-    build_fsdp2_mixed_precision as build_fsdp2_mixed_precision,
-)
 from rlinf.utils.fsdp_config import build_mixed_precision as build_mixed_precision
 from rlinf.utils.logging import get_logger
 

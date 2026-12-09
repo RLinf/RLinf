@@ -394,7 +394,7 @@ Set ``wrap_mode`` to control wrapper boundaries:
 - ``subtree``: wrap each match's complete subtree with no inner wrappers.
 - ``combined``: wrap all matches under their existing common parent with no inner wrappers; all parameters and buffers under that parent must be covered.
 
-Wrappers without a binding inherit the global policy, and nested wrappers keep their own policies. Subtree and combined boundaries must not overlap other explicit wrappers or ``ignored_module_classes``. Both global and named policies default to ``cast_forward_inputs: true``; set it to ``false`` when the module casts inputs itself, such as OpenPI ``RMSNorm``.
+Wrappers without a binding inherit the global policy, and nested wrappers keep their own policies. Subtree and combined boundaries must not overlap other explicit wrappers; under FSDP2 (PyTorch >= 2.7), no explicit wrapper may overlap ``ignored_module_classes``. Both global and named policies default to ``cast_forward_inputs: true``; set it to ``false`` when the module casts inputs itself, such as OpenPI ``RMSNorm``.
 
 FSDP1 and FSDP2 differ in policy fields and parameter constraints:
 
@@ -429,7 +429,7 @@ Retaining Low-Precision Gradients (FSDP1)
 
 Under FSDP1, ``keep_low_precision_grads`` defaults to ``false`` in both global and named policies, converting gradients back to original parameter dtypes for the optimizer. Setting it to ``true`` reduces gradient storage: sharded strategies and CPU parameter offload keep gradients in the compute dtype (``param_dtype``, or original dtype when unset), while ``no_shard`` without CPU offload keeps the effective reduction dtype.
 
-Pair ``no_shard`` with ``FP32MasterAdamW`` to update FP32 parameters from lower-precision gradients across the whole actor:
+Pair ``no_shard`` with ``FP32MasterAdamW`` (``actor.optim.use_fp32_master_params: true``) to update parameters from lower-precision gradients across the whole actor:
 
 .. code-block:: yaml
 

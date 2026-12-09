@@ -35,7 +35,6 @@ from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from rlinf.config import validate_fsdp_cfg
 from rlinf.hybrid_engines.fsdp.compat import apply_buffer_dtype_compatibility
 from rlinf.hybrid_engines.fsdp.mixed_precision import (
-    build_fsdp2_mixed_precision,
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
     plan_fsdp2,
@@ -48,7 +47,10 @@ from rlinf.hybrid_engines.fsdp.utils import (
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster
-from rlinf.utils.fsdp_config import build_global_fsdp2_mixed_precision
+from rlinf.utils.fsdp_config import (
+    build_fsdp2_mixed_precision,
+    build_global_fsdp2_mixed_precision,
+)
 
 # The timeout a bare init_process_group() installs is backend-specific -- 30
 # minutes for NCCL and Gloo, 3636 seconds for HCCL on Ascend -- so no test here
@@ -676,19 +678,54 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
     with pytest.raises(AssertionError, match="amp_autocast"):
         validate_fsdp_cfg(amp_conflict)
 
-    amp_fp32_ok = OmegaConf.create(
+    for output_dtype in (None, "null", "fp32", "32", 32, "32-true"):
+        amp_fp32_ok = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "mixed_precision": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "32-true",
+                        "output_dtype": output_dtype,
+                    },
+                    "amp_autocast": {"enabled": True, "precision": "bf16"},
+                }
+            }
+        )
+        assert validate_fsdp_cfg(amp_fp32_ok).fsdp_config.amp_autocast.enabled is True
+
+    amp_null_ok = OmegaConf.create(
         {
             "fsdp_config": {
                 "strategy": "fsdp2",
                 "mixed_precision": {
-                    "param_dtype": "fp32",
-                    "reduce_dtype": "fp32",
+                    "param_dtype": "null",
+                    "reduce_dtype": "null",
+                    "output_dtype": "null",
                 },
                 "amp_autocast": {"enabled": True, "precision": "bf16"},
             }
         }
     )
-    assert validate_fsdp_cfg(amp_fp32_ok).fsdp_config.amp_autocast.enabled is True
+    assert validate_fsdp_cfg(amp_null_ok).fsdp_config.amp_autocast.enabled is True
+
+    amp_fsdp1_fp32_alias_ok = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "mixed_precision": {
+                    "param_dtype": "32",
+                    "reduce_dtype": 32,
+                    "buffer_dtype": "32-true",
+                },
+                "amp_autocast": {"enabled": True, "precision": "bf16"},
+            }
+        }
+    )
+    assert (
+        validate_fsdp_cfg(amp_fsdp1_fp32_alias_ok).fsdp_config.amp_autocast.enabled
+        is True
+    )
 
     # Global mixed_precision options are validated per strategy at the config boundary.
     with pytest.raises(ValueError, match="Unsupported"):
@@ -725,7 +762,7 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
             )
         )
     # Invalid global mixed_precision options fail with schema ValueError even when
-    # amp_autocast is enabled, and FSDP1 ignores output_dtype when disable=True.
+    # amp_autocast is enabled or disable=True (wrap_model still builds global policies).
     with pytest.raises(ValueError, match="Unsupported"):
         validate_fsdp_cfg(
             OmegaConf.create(
@@ -750,26 +787,59 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
                 }
             )
         )
-    # Disabled FSDP configs bypass global mixed_precision policy construction.
-    for disabled_cfg in (
+    for disabled_bad_cfg, match in (
+        (
+            {
+                "strategy": "fsdp",
+                "disable": True,
+                "mixed_precision": {"output_dtype": "fp32"},
+                "amp_autocast": {"enabled": True, "precision": "bf16"},
+            },
+            "Unsupported",
+        ),
+        (
+            {
+                "strategy": "fsdp2",
+                "disable": True,
+                "mixed_precision": {"cast_root_forward_inputs": False},
+            },
+            "Unsupported",
+        ),
+        (
+            {
+                "strategy": "fsdp2",
+                "disable": True,
+                "mixed_precision": {"output_dtype": "bad_dtype"},
+            },
+            "bad_dtype",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            validate_fsdp_cfg(OmegaConf.create({"fsdp_config": disabled_bad_cfg}))
+
+    for disabled_valid_cfg in (
         {
             "strategy": "fsdp",
             "disable": True,
-            "mixed_precision": {"output_dtype": "fp32"},
+            "mixed_precision": {
+                "param_dtype": "fp32",
+                "reduce_dtype": "fp32",
+                "buffer_dtype": "fp32",
+            },
             "amp_autocast": {"enabled": True, "precision": "bf16"},
         },
         {
             "strategy": "fsdp2",
             "disable": True,
             "mixed_precision": {
-                "cast_root_forward_inputs": False,
-                "output_dtype": "bad_dtype",
+                "param_dtype": "bf16",
+                "reduce_dtype": "fp32",
             },
         },
     ):
         assert (
             validate_fsdp_cfg(
-                OmegaConf.create({"fsdp_config": disabled_cfg})
+                OmegaConf.create({"fsdp_config": disabled_valid_cfg})
             ).fsdp_config.disable
             is True
         )

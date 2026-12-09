@@ -394,7 +394,7 @@ FSDP1 与 FSDP2 都以 ``mixed_precision`` 作为全局默认混合精度配置�
 - ``subtree``：将每个命中模块的整棵子树包成一个 wrapper，内部不再切分。
 - ``combined``：将所有命中模块合并到共同父模块下统一包装，内部不再切分；所选范围必须覆盖该父模块的全部参数与 buffer。
 
-未绑定规则的 wrapper 沿用全局策略，嵌套 wrapper 各自生效。subtree 和 combined 边界不能与其他显式 wrapper 或 ``ignored_module_classes`` 重叠。全局与命名策略的 ``cast_forward_inputs`` 默认均为 ``true``；如果模块内部自行转换输入精度（如 OpenPI 的 ``RMSNorm``\ ），将其设为 ``false``。
+未绑定规则的 wrapper 沿用全局策略，嵌套 wrapper 各自生效。subtree 和 combined 边界不能与其他显式 wrapper 重叠；在 FSDP2（PyTorch >= 2.7）下，任何显式 wrapper 都不能与 ``ignored_module_classes`` 重叠。全局与命名策略的 ``cast_forward_inputs`` 默认均为 ``true``；如果模块内部自行转换输入精度（如 OpenPI 的 ``RMSNorm``\ ），将其设为 ``false``。
 
 FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
 
@@ -429,7 +429,7 @@ FSDP1 与 FSDP2 在策略字段和参数约束上的差异如下：
 
 在 FSDP1 下，全局与命名策略的 ``keep_low_precision_grads`` 默认均为 ``false``，梯度会转回参数原始 dtype 再交给优化器。设为 ``true`` 后可以减少梯度存储占用：分片策略与 CPU 参数 offload 会按计算 dtype（\ ``param_dtype``，未设时为原始 dtype）保留梯度，未启用 CPU offload 的 ``no_shard`` 则保留实际归约 dtype。
 
-在 ``no_shard`` 模式下配合 ``FP32MasterAdamW``，即可用低精度梯度更新 FP32 参数。为整个 actor 启用该优化器的配置如下：
+在 ``no_shard`` 模式下设置 ``actor.optim.use_fp32_master_params: true`` 以启用 ``FP32MasterAdamW``，用低精度梯度更新整个 actor 的参数：
 
 .. code-block:: yaml
 
