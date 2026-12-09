@@ -9302,6 +9302,7 @@ def _openpi_ppo_cfg(monkeypatch, overrides: dict[str, object] | None = None):
     "overrides",
     [
         {},
+        {"algorithm.kl_stop": {"enabled": False}},
         {"algorithm.kl_stop.cache_prefix": True},
         {"actor.model.openpi.task": "RL"},
         {"algorithm.loss_type": "actor"},
@@ -9317,6 +9318,20 @@ def test_openpi_kl_stop_config_accepts_valid_settings(monkeypatch, overrides):
     ("overrides", "error"),
     [
         ({"algorithm.kl_stop": True}, "Expected mapping for algorithm.kl_stop"),
+        (
+            {"algorithm.kl_stop": {"enable": True}},
+            "Unexpected keys in algorithm.kl_stop",
+        ),
+        (
+            {
+                "algorithm.kl_stop": {
+                    "enabled": True,
+                    "target_kl": 0.05,
+                    "extra": 1,
+                }
+            },
+            "Unexpected keys in algorithm.kl_stop",
+        ),
         (
             {"algorithm.kl_stop.enabled": "yes"},
             "Expected boolean algorithm.kl_stop.enabled",
@@ -9344,6 +9359,32 @@ def test_openpi_kl_stop_config_accepts_valid_settings(monkeypatch, overrides):
         (
             {"algorithm.kl_stop.target_kl": float("nan")},
             "Expected a finite positive algorithm.kl_stop.target_kl",
+        ),
+        ({"actor.model.openpi": True}, "algorithm.kl_stop requires"),
+        ({"actor.model.openpi.is_nft": True}, "algorithm.kl_stop requires"),
+        (
+            {
+                "algorithm.kl_stop.cache_prefix": True,
+                "actor.model.openpi.train_expert_only": False,
+            },
+            "algorithm.kl_stop.cache_prefix requires",
+        ),
+        ({"algorithm.envs": "bad"}, "Expected mapping for algorithm.envs"),
+        (
+            {"algorithm.envs": {"libero": "bad"}},
+            "Expected mapping for algorithm.envs.libero",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"reward_type": "action_level"}}},
+            "algorithm.kl_stop requires",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"logprob_type": "token_level"}}},
+            "algorithm.kl_stop requires",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"loss_type": "embodied_nft"}}},
+            "algorithm.kl_stop requires",
         ),
         ({"actor.model.openpi.noise_level": 0.0}, "algorithm.kl_stop requires"),
         ({"actor.model.openpi.noise_level": None}, "algorithm.kl_stop requires"),
@@ -9444,7 +9485,7 @@ def test_openpi_replay_cache_capture_score_parity(replay_cache):
     model = _tiny_pi0_rl(train_expert_only=replay_cache != "observation")
     if replay_cache != "observation":
         model.freeze_vlm()
-    model.eval()
+    model.train()
 
     batch_size = 2
     forward_inputs = {

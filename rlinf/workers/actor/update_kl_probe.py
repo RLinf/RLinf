@@ -31,8 +31,9 @@ class _CapturedBatch:
 
 
 @dataclass
-class _ProbeReference:
-    batches: list[tuple[Any, int]]
+class _ProbeBatch:
+    inputs: Any
+    count: int
     mean: torch.Tensor
     std: torch.Tensor
     stochastic: torch.Tensor
@@ -57,7 +58,7 @@ class UpdateKLProbe:
         self.capture_kwargs: dict[str, Any] = {"denoise_probe": "capture"}
         self._remaining = 0
         self._captured: list[_CapturedBatch] = []
-        self._reference: _ProbeReference | None = None
+        self._reference: list[_ProbeBatch] | None = None
         self.valid_count = 0
         self._first_kl = 0.0
         self.last_kl: float | None = None
@@ -69,6 +70,8 @@ class UpdateKLProbe:
 
     def begin_round(self, batch_size_per_rank: int) -> None:
         """Select the leading samples of the first optimizer batch as the probe."""
+        self._reference = None
+        self._captured.clear()
         self._remaining = min(128, batch_size_per_rank)
         self.valid_count = 0
         self._first_kl = 0.0
@@ -95,8 +98,6 @@ class UpdateKLProbe:
 
     def finish_reference(self) -> None:
         """Assemble the reference after the first gradient accumulation."""
-        std = torch.cat([batch.std for batch in self._captured])
-        stochastic = std > 0
         valid = torch.cat([batch.valid for batch in self._captured])
 
         valid_count = valid.sum()
@@ -106,36 +107,39 @@ class UpdateKLProbe:
             self._reference = None
             self._captured.clear()
             return
-        self._reference = _ProbeReference(
-            batches=[(batch.inputs, batch.mean.size(0)) for batch in self._captured],
-            mean=torch.cat([batch.mean for batch in self._captured]),
-            std=torch.where(stochastic, std, 1.0),
-            stochastic=stochastic,
-            valid=valid,
-        )
+        self._reference = [
+            _ProbeBatch(
+                inputs=batch.inputs,
+                count=batch.mean.size(0),
+                mean=batch.mean,
+                std=torch.where(batch.std > 0, batch.std, 1.0),
+                stochastic=batch.std > 0,
+                valid=batch.valid,
+            )
+            for batch in self._captured
+        ]
         self._captured.clear()
 
     @contextmanager
     def check(self) -> Iterator[None]:
         """Reduce the current KL while the caller handles host-only bookkeeping."""
         reference = self._reference
-        if reference is None or self.valid_count == 0:
+        if not reference or self.valid_count == 0:
             yield
             return
 
-        # Replay the original microbatch shape even when only its leading samples
-        # belong to the probe.
-        mean = torch.cat(
-            [
-                self._score(batch)["denoise_mean"][:count]
-                for batch, count in reference.batches
-            ]
-        )
-        shift = (mean - reference.mean) / reference.std
-        chunk_kl = 0.5 * shift.square().masked_fill(~reference.stochastic, 0).sum(
-            dim=(1, 2)
-        )
-        kl_sum = chunk_kl.masked_fill(~reference.valid, 0).sum()
+        # Replay each microbatch with its original shape so heterogeneous envs
+        # with differing action dimensions do not need cross-batch concatenation.
+        kl_sum: torch.Tensor | None = None
+        for entry in reference:
+            mean = self._score(entry.inputs)["denoise_mean"][: entry.count]
+            shift = (mean - entry.mean) / entry.std
+            chunk_kl = 0.5 * shift.square().masked_fill(~entry.stochastic, 0).sum(
+                dim=tuple(range(1, shift.ndim))
+            )
+            batch_kl = chunk_kl.masked_fill(~entry.valid, 0).sum()
+            kl_sum = batch_kl if kl_sum is None else kl_sum + batch_kl
+        assert kl_sum is not None
         reduction = dist.all_reduce(kl_sum, group=self._group, async_op=True)
         try:
             yield
@@ -154,15 +158,15 @@ class UpdateKLProbe:
         self, steps_used: int, step_budget: int
     ) -> dict[str, int | float]:
         """Report update usage and measured KL for the current round."""
-        metrics = {
-            "actor/optimizer_steps_used": steps_used,
-            "actor/update_kl_stopped": int(self.stopped),
-            "actor/update_kl_probe_count": self.valid_count,
+        metrics: dict[str, int | float] = {
+            "actor/kl_stop/steps_used": steps_used,
             "actor/kl_stop/used_frac": steps_used / step_budget,
+            "actor/kl_stop/stopped": int(self.stopped),
+            "actor/kl_stop/probe_count": self.valid_count,
         }
         if self.last_kl is not None:
             metrics["actor/kl_stop/first_kl"] = self._first_kl
-            metrics["actor/update_kl"] = self.last_kl
+            metrics["actor/kl_stop/last_kl"] = self.last_kl
         return metrics
 
     def end_round(self) -> None:

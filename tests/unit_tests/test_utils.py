@@ -3123,29 +3123,67 @@ def _run_kl_probe(rank, init_file):
             assert probe.last_kl == kl
             assert probe.stopped == (shift == 1.0)
         assert probe.round_metrics(2, 4) == {
-            "actor/optimizer_steps_used": 2,
-            "actor/update_kl_stopped": 1,
-            "actor/update_kl_probe_count": 1,
+            "actor/kl_stop/steps_used": 2,
             "actor/kl_stop/used_frac": 0.5,
+            "actor/kl_stop/stopped": 1,
+            "actor/kl_stop/probe_count": 1,
             "actor/kl_stop/first_kl": 0.125,
-            "actor/update_kl": 0.5,
+            "actor/kl_stop/last_kl": 0.5,
         }
         probe.end_round()
 
+        # Calling begin_round() again without end_round() must discard stale state.
         shift = 0.0
+        probe.begin_round(3)
+        probe.capture_reference(score(batches[0]), masks[0])
         capture(masks)
         with probe.check():
             pass
         assert not probe.stopped
+        assert probe.valid_count == 1
         assert probe.last_kl == 0.0
         assert probe.round_metrics(4, 4) == {
-            "actor/optimizer_steps_used": 4,
-            "actor/update_kl_stopped": 0,
-            "actor/update_kl_probe_count": 1,
+            "actor/kl_stop/steps_used": 4,
             "actor/kl_stop/used_frac": 1.0,
+            "actor/kl_stop/stopped": 0,
+            "actor/kl_stop/probe_count": 1,
             "actor/kl_stop/first_kl": 0.0,
-            "actor/update_kl": 0.0,
+            "actor/kl_stop/last_kl": 0.0,
         }
+        probe.end_round()
+
+        # Heterogeneous microbatches with differing action_env_dim (e.g. 7 vs 14).
+        hetero_batches = [
+            {
+                "delta": torch.cat([torch.ones(2, 4, 1), torch.zeros(2, 4, 6)], dim=-1),
+                "std": torch.cat([torch.ones(2, 4, 1), torch.zeros(2, 4, 6)], dim=-1),
+            },
+            {
+                "delta": torch.cat(
+                    [torch.full((2, 4, 1), 2.0), torch.zeros(2, 4, 13)], dim=-1
+                ),
+                "std": torch.cat([torch.ones(2, 4, 1), torch.zeros(2, 4, 13)], dim=-1),
+            },
+        ]
+        hetero_masks = [
+            torch.tensor([[rank == 0], [False]]),
+            torch.tensor([[rank == 1], [False]]),
+        ]
+        shift = 0.0
+        probe.begin_round(4)
+        for batch, mask in zip(hetero_batches, hetero_masks, strict=True):
+            probe.capture_reference(score(batch), mask)
+        assert not probe.needs_reference
+        probe.finish_reference()
+        assert probe.valid_count == 2
+        # Rank 0 valid chunk: 4 * 0.5 * (0.5 * 1)^2 = 0.5
+        # Rank 1 valid chunk: 4 * 0.5 * (0.5 * 2)^2 = 2.0
+        # Mean KL across 2 valid chunks = 1.25 >= 0.5
+        shift = 0.5
+        with probe.check():
+            pass
+        assert probe.last_kl == pytest.approx(1.25)
+        assert probe.stopped
         probe.end_round()
 
         capture([torch.zeros_like(mask) for mask in masks])
@@ -3155,10 +3193,10 @@ def _run_kl_probe(rank, init_file):
         assert not probe.stopped
         assert probe.last_kl is None
         assert probe.round_metrics(4, 4) == {
-            "actor/optimizer_steps_used": 4,
-            "actor/update_kl_stopped": 0,
-            "actor/update_kl_probe_count": 0,
+            "actor/kl_stop/steps_used": 4,
             "actor/kl_stop/used_frac": 1.0,
+            "actor/kl_stop/stopped": 0,
+            "actor/kl_stop/probe_count": 0,
         }
         probe.end_round()
     finally:
@@ -3171,6 +3209,153 @@ def test_update_kl_probe_dp(tmp_path):
         args=(tmp_path / "ppo-kl-probe",),
         nprocs=2,
     )
+
+
+def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import rlinf.workers.actor.update_kl_probe as kl_probe_mod
+
+    class _NoOpWork:
+        def wait(self) -> None:
+            return None
+
+    def _local_all_reduce(tensor, group=None, async_op=False):
+        return _NoOpWork() if async_op else None
+
+    monkeypatch.setattr(kl_probe_mod.dist, "all_reduce", _local_all_reduce)
+
+    step = 0
+    seen_probes: list[tuple[int, bool]] = []
+    zero_grad_calls = 0
+    opt_step_calls = 0
+
+    def _score(inputs):
+        return {
+            "denoise_mean": inputs["delta"] * float(step),
+            "denoise_std": inputs["std"],
+            "probe_inputs": inputs,
+        }
+
+    probe = UpdateKLProbe(_score, target_kl=1.5, group=None)
+
+    worker = object.__new__(EmbodiedFSDPActor)
+    worker.cfg = OmegaConf.create({"actor": {"global_batch_size": 4}})
+    worker._world_size = 1
+    worker.update_epoch = 2
+    worker._update_kl_probe = probe
+    worker._global_batch_plan = [[0], [1]]
+    worker.torch_platform = SimpleNamespace(empty_cache=lambda: None)
+    worker.worker_timer = lambda _name: nullcontext()
+
+    def _zero_grad():
+        nonlocal zero_grad_calls
+        zero_grad_calls += 1
+
+    worker.optimizer = SimpleNamespace(zero_grad=_zero_grad)
+
+    def _optimizer_step():
+        nonlocal step, opt_step_calls
+        step += 1
+        opt_step_calls += 1
+        return 1.0, [1e-5]
+
+    worker.optimizer_step = _optimizer_step
+    worker.build_optimizer_step_metrics = lambda grad_norm, lr_list: {
+        "actor/grad_norm": grad_norm,
+        "actor/lr": lr_list[0],
+    }
+
+    def _make_micro_batch(rows: int, dim: int):
+        return {
+            "prev_logprobs": torch.zeros(rows, 1),
+            "loss_mask": torch.ones(rows, 1, dtype=torch.bool),
+            "probe_inputs": {
+                "delta": torch.cat(
+                    [torch.ones(rows, 1, 1), torch.zeros(rows, 1, dim - 1)], dim=-1
+                ),
+                "std": torch.cat(
+                    [torch.ones(rows, 1, 1), torch.zeros(rows, 1, dim - 1)], dim=-1
+                ),
+            },
+        }
+
+    def _global_batch_entries():
+        # First global batch has 3 microbatches (2 + 2 + 1 rows); the 3rd must
+        # receive kl_probe=None once the 4-sample probe quota is met.
+        yield [
+            (None, _make_micro_batch(2, 7)),
+            (None, _make_micro_batch(2, 14)),
+            (None, _make_micro_batch(1, 7)),
+        ]
+        yield [(None, _make_micro_batch(4, 7))]
+
+    worker._global_batch_entries = _global_batch_entries
+
+    def _train_micro_batch(
+        micro_batch,
+        metrics,
+        *,
+        is_last,
+        global_batch_rows=None,
+        env_name=None,
+        kl_probe=None,
+    ):
+        seen_probes.append(
+            (micro_batch["prev_logprobs"].shape[0], kl_probe is not None)
+        )
+        if kl_probe is not None:
+            kl_probe.capture_reference(
+                _score(micro_batch["probe_inputs"]), micro_batch["loss_mask"]
+            )
+
+    worker.train_micro_batch = _train_micro_batch
+
+    metrics: dict[str, list[float]] = {}
+    worker._run_policy_updates(metrics)
+
+    # Step 1: KL = 0.5 * 1^2 = 0.5 < 1.5; Step 2: KL = 0.5 * 2^2 = 2.0 >= 1.5 -> stop.
+    assert opt_step_calls == 2
+    assert zero_grad_calls == 3  # 1 before loop + 2 inside finish_global_batch
+    assert seen_probes == [
+        (2, True),
+        (2, True),
+        (1, False),
+        (4, False),
+    ]
+    assert metrics["actor/kl_stop/steps_used"] == [2]
+    assert metrics["actor/kl_stop/used_frac"] == [0.5]
+    assert metrics["actor/kl_stop/stopped"] == [1]
+    assert metrics["actor/kl_stop/probe_count"] == [4]
+    assert metrics["actor/kl_stop/first_kl"] == [pytest.approx(0.5)]
+    assert metrics["actor/kl_stop/last_kl"] == [pytest.approx(2.0)]
+    assert probe._reference is None
+    assert probe._captured == []
+    assert probe._remaining == 0
+
+    # Verify finally cleans up probe state even when an error interrupts the round.
+    def _failing_train_micro_batch(
+        micro_batch,
+        metrics,
+        *,
+        is_last,
+        global_batch_rows=None,
+        env_name=None,
+        kl_probe=None,
+    ):
+        if kl_probe is not None:
+            kl_probe.capture_reference(
+                _score(micro_batch["probe_inputs"]), micro_batch["loss_mask"]
+            )
+        raise RuntimeError("boom")
+
+    worker.train_micro_batch = _failing_train_micro_batch
+    with pytest.raises(RuntimeError, match="boom"):
+        worker._run_policy_updates({})
+    assert probe._reference is None
+    assert probe._captured == []
+    assert probe._remaining == 0
 
 
 def test_policy_loss_spec_and_case_insensitive_lookup():

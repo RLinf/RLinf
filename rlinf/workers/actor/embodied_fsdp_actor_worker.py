@@ -986,11 +986,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 append_to_dict(
                     metrics, self.recompute_prev_logprobs(pool, env_name=env_name)
                 )
-        try:
-            self._run_policy_updates(metrics)
-        finally:
-            if self._update_kl_probe is not None:
-                self._update_kl_probe.end_round()
+        self._run_policy_updates(metrics)
 
         # put LR scheduler step here
         self.lr_scheduler.step()
@@ -1015,46 +1011,50 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if kl_probe is not None:
             kl_probe.begin_round(self.cfg.actor.global_batch_size // self._world_size)
 
-        updates_used = 0
-        self.optimizer.zero_grad()
-        global_batches = chain.from_iterable(
-            self._global_batch_entries() for _ in range(self.update_epoch)
-        )
-        for micro_batch_entries in global_batches:
-            global_batch_rows = sum(
-                batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
+        try:
+            updates_used = 0
+            self.optimizer.zero_grad()
+            global_batches = chain.from_iterable(
+                self._global_batch_entries() for _ in range(self.update_epoch)
             )
-            for idx, (env_name, batch) in enumerate(micro_batch_entries):
-                self.train_micro_batch(
-                    micro_batch=batch,
-                    metrics=metrics,
-                    is_last=(idx + 1) == len(micro_batch_entries),
-                    global_batch_rows=global_batch_rows,
-                    env_name=env_name,
-                    kl_probe=kl_probe
-                    if kl_probe is not None and kl_probe.needs_reference
-                    else None,
+            for micro_batch_entries in global_batches:
+                global_batch_rows = sum(
+                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
                 )
-                # Drop device tensors before staging the next microbatch.
-                micro_batch_entries[idx] = None
-                del batch
+                for idx, (env_name, batch) in enumerate(micro_batch_entries):
+                    self.train_micro_batch(
+                        micro_batch=batch,
+                        metrics=metrics,
+                        is_last=(idx + 1) == len(micro_batch_entries),
+                        global_batch_rows=global_batch_rows,
+                        env_name=env_name,
+                        kl_probe=kl_probe
+                        if kl_probe is not None and kl_probe.needs_reference
+                        else None,
+                    )
+                    # Drop device tensors before staging the next microbatch.
+                    micro_batch_entries[idx] = None
+                    del batch
 
-            if kl_probe is not None and updates_used == 0:
-                with self.worker_timer("update_kl_reference"):
-                    kl_probe.finish_reference()
+                if kl_probe is not None and updates_used == 0:
+                    with self.worker_timer("update_kl_reference"):
+                        kl_probe.finish_reference()
 
-            self.finish_global_batch(metrics, kl_probe=kl_probe)
-            updates_used += 1
-            if kl_probe is not None and kl_probe.stopped:
-                break
+                self.finish_global_batch(metrics, kl_probe=kl_probe)
+                updates_used += 1
+                if kl_probe is not None and kl_probe.stopped:
+                    break
 
-        if kl_probe is not None:
-            append_to_dict(
-                metrics,
-                kl_probe.round_metrics(
-                    updates_used, len(self._global_batch_plan) * self.update_epoch
-                ),
-            )
+            if kl_probe is not None:
+                append_to_dict(
+                    metrics,
+                    kl_probe.round_metrics(
+                        updates_used, len(self._global_batch_plan) * self.update_epoch
+                    ),
+                )
+        finally:
+            if kl_probe is not None:
+                kl_probe.end_round()
 
     def train_micro_batch(
         self,
