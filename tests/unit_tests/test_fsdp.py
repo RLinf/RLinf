@@ -1225,6 +1225,133 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
     assert (after != before).all()
 
 
+# --- OpenWAM SFT worker reuse ----------------------------------------------
+
+
+@pytest.mark.parametrize("param_dtype", ["bf16", None])
+def test_openwam_sft_model_provider_preserves_config_references(
+    monkeypatch, param_dtype
+):
+    """The shared SFT worker keeps root references and accepts null mixed precision."""
+    from pathlib import Path
+
+    import hydra
+
+    import rlinf.models as models
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    cfg.actor.model.model_path = "${runner.logger.log_path}/model"
+    if param_dtype is None:
+        cfg.actor.fsdp_config.mixed_precision = None
+    else:
+        cfg.actor.fsdp_config.mixed_precision.param_dtype = param_dtype
+
+    def build_model(model_cfg, torch_dtype):
+        assert model_cfg.model_path == cfg.runner.logger.log_path + "/model"
+        assert model_cfg.runtime_dtype == param_dtype
+        assert torch_dtype == torch.float32
+        return torch.nn.Linear(1, 1)
+
+    monkeypatch.setitem(models._MODEL_REGISTRY, "openwam", build_model)
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = cfg
+    assert isinstance(worker.model_provider_func(), torch.nn.Linear)
+
+
+def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
+    tmp_path, monkeypatch
+):
+    """FSDPVlaSftWorker restores OpenWAM mixture epochs through forward_set_epoch."""
+    import sys
+    from types import ModuleType
+
+    pytest.importorskip("torchdata")
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.utils.utils import get_rng_state
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class _FakeMixture(torch.utils.data.Dataset):
+        def __init__(self):
+            self.epochs = []
+
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            return {"index": index, "epoch": self.epochs[-1] if self.epochs else 0}
+
+        def set_epoch(self, epoch):
+            self.epochs.append(int(epoch))
+
+    built = []
+
+    def fake_build_dataset(dl_cfg, split):
+        built.append(_FakeMixture())
+        return built[-1]
+
+    registry = ModuleType("openwam.dataloader.registry")
+    registry.build_dataset = fake_build_dataset
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(
+        sys.modules, "openwam.dataloader", ModuleType("openwam.dataloader")
+    )
+    monkeypatch.setitem(sys.modules, "openwam.dataloader.registry", registry)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+
+    ckpt_src = tmp_path / "src_ckpt"
+    ckpt_src.mkdir()
+    (ckpt_src / "config.yaml").write_text(
+        "dataloader:\n"
+        "  type: mixture\n"
+        "  datasets:\n"
+        "    libero: {enabled: true, dataset_dir: /train-host/libero}\n"
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_type": "openwam", "model_path": str(ckpt_src)},
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {"num_workers": 0},
+        }
+    )
+
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = cfg
+    worker._rank, worker._world_size, worker._data_epoch = 0, 1, 0
+    source, _ = worker.build_dataloader("/root")
+    forward_set_epoch(source, 2)
+    iterator = iter(source)
+    next(iterator)
+
+    ckpt = tmp_path / "global_step_1" / "actor"
+    ckpt.mkdir(parents=True)
+    state = source.state_dict()
+    state["_rlinf_data_epoch"] = 2
+    torch.save([state], ckpt / "data.pt")
+    torch.save([get_rng_state()], ckpt / "rng.pt")
+
+    resumed_worker = object.__new__(FSDPVlaSftWorker)
+    resumed_worker.cfg = cfg
+    resumed_worker._rank, resumed_worker._world_size, resumed_worker._data_epoch = (
+        0,
+        1,
+        0,
+    )
+    resumed_worker.data_loader, _ = resumed_worker.build_dataloader("/root")
+    resumed_worker.data_iter = None
+    resumed_worker._load_data_checkpoint(str(ckpt))
+    assert resumed_worker._data_epoch == 2
+    assert built[-1].epochs[-1] == 2
+    remaining = [sample for batch in resumed_worker.data_iter for sample in batch]
+    assert len(remaining) == 4
+    assert {sample["epoch"] for sample in remaining} == {2}
+
+
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
     """An embodied FSDP actor holding only the state its batch planning reads."""
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
