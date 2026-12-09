@@ -466,12 +466,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                 torch.cuda.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
-                extra_metrics = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    extra_metrics["critic/lr"] = lr_list[1]
+                extra_metrics = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, extra_metrics)
 
         self.lr_scheduler.step()
