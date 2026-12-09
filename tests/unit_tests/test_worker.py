@@ -903,6 +903,7 @@ class TestCollectiveRaceGuards:
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()
         worker._handled_dead_unique_ids = {}
+        worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
         worker._worker_manager = mock.Mock()
         worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
@@ -1018,6 +1019,7 @@ class TestCollectiveRaceGuards:
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()
         worker._handled_dead_unique_ids = {}
+        worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
         dead_worker_address = WorkerAddress("peer_group", 1)
         replacement_worker_info = types.SimpleNamespace(
@@ -1039,6 +1041,81 @@ class TestCollectiveRaceGuards:
             "removed_groups": [],
         }
         worker._collective.reset_local_group.assert_not_called()
+
+    def test_unregister_worker_cascades_to_non_actor_children(self):
+        """Unregistering a parent worker cascades death to non-Ray-actor child workers."""
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = object.__new__(WorkerManager)
+        wm._root_workers = []
+        wm._concerned_worker_map = {}
+        wm._pending_death_notifications = {}
+        wm._worker_lifecycle_locks = {}
+        wm._known_dead_workers = set()
+        wm._liveness_lock = threading.RLock()
+
+        def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+            return WorkerInfo(
+                address=addr,
+                actor_name=actor_name,
+                rank=addr.rank,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10000,
+                available_accelerators=[],
+                hardware_infos=[],
+                unique_id=uid,
+                alive=True,
+            )
+
+        parent_addr = WorkerAddress("RolloutGroup", 2)
+        child_addr = WorkerAddress("RolloutGroup", [2, 0])
+        watcher_addr = WorkerAddress("ActorGroup", 0)
+
+        wm.register_worker(
+            parent_addr, _make_info(parent_addr, "RolloutGroup:2", "p-uid")
+        )
+        wm.register_worker(child_addr, _make_info(child_addr, "", "c-uid"))
+        wm.register_worker(
+            watcher_addr, _make_info(watcher_addr, "ActorGroup:0", "a-uid")
+        )
+        wm.register_concerned_workers(watcher_addr, [child_addr])
+
+        dispatched: list[dict] = []
+
+        def fake_dispatch(function_name, worker_addresses, kwargs, no_return=False):
+            dispatched.append(
+                {
+                    "function_name": function_name,
+                    "worker_addresses": worker_addresses,
+                    "kwargs": kwargs,
+                }
+            )
+
+        with (
+            mock.patch.object(wm, "_is_worker_actor_alive", return_value=True),
+            mock.patch.object(Worker, "dispatch_worker_cmd", side_effect=fake_dispatch),
+            mock.patch(
+                "rlinf.scheduler.manager.command_manager.CommandManager.get_proxy",
+                return_value=mock.MagicMock(),
+            ),
+        ):
+            wm.unregister_worker(parent_addr, unique_id="p-uid")
+
+        assert not wm.get_worker_info(parent_addr).alive
+        assert not wm.get_worker_info(child_addr).alive
+        assert len(dispatched) == 1
+        assert dispatched[0]["function_name"] == "on_concerned_worker_death"
+        assert dispatched[0]["worker_addresses"] == [watcher_addr]
+        assert dispatched[0]["kwargs"] == {
+            "dead_worker_address": child_addr,
+            "dead_unique_id": "c-uid",
+        }
 
     def test_run_collective_op_with_retry_waits_for_comm_lock(self):
         worker = object.__new__(Worker)

@@ -2423,7 +2423,7 @@ class Worker(metaclass=WorkerMeta):
                     "removed_groups": [],
                 }
 
-            self.log_info(
+            self.log_debug(
                 f"Worker {dead_worker_address.get_name()} died, resetting related groups: {related_group_names}"
             )
 
@@ -2484,7 +2484,7 @@ class Worker(metaclass=WorkerMeta):
 
         self._worker_info = WorkerInfo(
             address=self._worker_address,
-            actor_name=self._worker_name,
+            actor_name=self._worker_name if self._is_ray_actor else "",
             rank=self._rank,
             group_world_size=self._world_size,
             cluster_node_rank=self._cluster_node_rank,

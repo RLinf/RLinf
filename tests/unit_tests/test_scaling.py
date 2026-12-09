@@ -1,4 +1,4 @@
-# Copyright 2025 The RLinf Authors.
+# Copyright 2026 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -2881,6 +2881,7 @@ class TestCollectiveRaceGuardsDuringScaling:
         group._worker_addresses = [dead_addr]
         worker._collective = mock.Mock()
         worker._collective._name_group_map = {"cg-peer": group}
+        worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
 
         coll_manager = mock.Mock()

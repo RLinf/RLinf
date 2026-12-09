@@ -370,10 +370,15 @@ class WorkerManager(Manager):
             watcher_info = self.get_worker_info(watcher_address)
             watcher_alive = False
             if watcher_info is not None and watcher_info.alive:
-                try:
-                    watcher_alive = self._is_worker_actor_alive(watcher_info.actor_name)
-                except Exception:
-                    watcher_alive = False
+                if not watcher_info.actor_name:
+                    watcher_alive = True
+                else:
+                    try:
+                        watcher_alive = self._is_worker_actor_alive(
+                            watcher_info.actor_name
+                        )
+                    except Exception:
+                        watcher_alive = False
             if not watcher_alive:
                 # Watcher is itself mid-restart (or permanently gone).  We
                 # CANNOT drop the notification: if we do, the central
@@ -434,10 +439,13 @@ class WorkerManager(Manager):
         watcher_info = self.get_worker_info(watcher_address)
         watcher_alive = False
         if watcher_info is not None and watcher_info.alive:
-            try:
-                watcher_alive = self._is_worker_actor_alive(watcher_info.actor_name)
-            except Exception:
-                watcher_alive = False
+            if not watcher_info.actor_name:
+                watcher_alive = True
+            else:
+                try:
+                    watcher_alive = self._is_worker_actor_alive(watcher_info.actor_name)
+                except Exception:
+                    watcher_alive = False
         if not watcher_alive:
             with self._liveness_lock:
                 existing = self._pending_death_notifications.setdefault(
@@ -476,12 +484,16 @@ class WorkerManager(Manager):
                 candidates = [
                     (info.address, info.actor_name, info.unique_id)
                     for info in self._iter_all_worker_infos()
-                    if info.alive and info.address not in self._known_dead_workers
+                    if info.alive
+                    and info.actor_name
+                    and info.address not in self._known_dead_workers
                 ]
                 dead_candidates = [
                     (info.address, info.actor_name, info.unique_id)
                     for info in self._iter_all_worker_infos()
-                    if not info.alive and info.address in self._known_dead_workers
+                    if not info.alive
+                    and info.actor_name
+                    and info.address in self._known_dead_workers
                 ]
 
             confirmed_dead: list[tuple[WorkerAddress, str | None]] = []
@@ -641,6 +653,7 @@ class WorkerManager(Manager):
         should_notify = False
         should_cleanup_commands = False
         dead_unique_id: str | None = unique_id
+        live_descendants: list[tuple[WorkerAddress, str | None]] = []
         lifecycle_lock = self._get_worker_lifecycle_lock(worker_address)
         with lifecycle_lock:
             with self._liveness_lock:
@@ -662,6 +675,22 @@ class WorkerManager(Manager):
                             return
                         dead_unique_id = node._worker_info.unique_id
                         node._worker_info.alive = False
+
+                        def _collect_live_descendants(parent: WorkerNode) -> None:
+                            for child in parent._nodes:
+                                if (
+                                    child._worker_info is not None
+                                    and child._worker_info.alive
+                                ):
+                                    live_descendants.append(
+                                        (
+                                            child._worker_address,
+                                            child._worker_info.unique_id,
+                                        )
+                                    )
+                                _collect_live_descendants(child)
+
+                        _collect_live_descendants(node)
                         break
                 self._known_dead_workers.add(worker_address)
                 should_notify = worker_address in self._concerned_worker_map
@@ -678,6 +707,9 @@ class WorkerManager(Manager):
                 self._notify_concerned_workers(
                     worker_address, dead_unique_id=dead_unique_id
                 )
+
+        for child_address, child_unique_id in live_descendants:
+            self.unregister_worker(child_address, unique_id=child_unique_id)
 
     def register_concerned_workers(
         self, watcher_worker: WorkerAddress, concerned_workers: list[WorkerAddress]
