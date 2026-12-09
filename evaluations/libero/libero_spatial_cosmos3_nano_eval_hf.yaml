@@ -20,7 +20,7 @@ runner:
   logger:
     log_path: "../results"
     project_name: rlinf
-    experiment_name: "libero_spatial_eval_cosmos3_hf"
+    experiment_name: "libero_spatial_eval_cosmos3_nano_hf"
     logger_backends: ["tensorboard"]
   max_epochs: 1
   only_eval: True

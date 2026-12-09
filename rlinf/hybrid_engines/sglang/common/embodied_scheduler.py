@@ -179,26 +179,36 @@ class Scheduler(_Scheduler):
     def _resolve_pipeline_modules(
         self, tags: list[str] | None = None
     ) -> list[tuple[str, torch.nn.Module]]:
+        if tags is not None and len(tags) == 0:
+            raise ValueError(
+                "Expected non-empty embodied offload tags or None, got []."
+            )
         modules = getattr(self.worker.pipeline, "modules", None)
         if not isinstance(modules, Mapping):
-            return []
-        if tags is None or "weights" in tags:
-            return [
-                (name, module)
-                for name, module in modules.items()
-                if isinstance(module, torch.nn.Module)
-            ]
-        selected: list[tuple[str, torch.nn.Module]] = []
+            if tags is None or "weights" in tags:
+                return []
+            raise ValueError(
+                f"Unknown embodied offload tag {tags[0]!r}; expected one of []"
+            )
         available = [
-            name for name, mod in modules.items() if isinstance(mod, torch.nn.Module)
+            (name, module)
+            for name, module in modules.items()
+            if isinstance(module, torch.nn.Module)
         ]
+        if tags is None or "weights" in tags:
+            return available
+        available_map = dict(available)
+        selected: list[tuple[str, torch.nn.Module]] = []
+        seen: set[str] = set()
         for tag in tags:
-            module = modules.get(tag)
-            if not isinstance(module, torch.nn.Module):
+            module = available_map.get(tag)
+            if module is None:
                 raise ValueError(
-                    f"Unknown embodied offload tag {tag!r}; expected one of {available}"
+                    f"Unknown embodied offload tag {tag!r}; expected one of {list(available_map)}"
                 )
-            selected.append((tag, module))
+            if tag not in seen:
+                seen.add(tag)
+                selected.append((tag, module))
         return selected
 
     def release_memory_occupation(
@@ -256,13 +266,13 @@ class Scheduler(_Scheduler):
             raise RuntimeError(
                 "Restart the server after a failed weight synchronization or offload"
             )
+        target_modules = self._resolve_pipeline_modules(tags)
         if not self._offloaded_modules:
             self._is_offloaded = False
             return {"resumed": [], "offloaded": []}
-        if tags is None or "weights" in tags:
-            target_names = list(self._offloaded_modules)
-        else:
-            target_names = [tag for tag in tags if tag in self._offloaded_modules]
+        target_names = [
+            name for name, _ in target_modules if name in self._offloaded_modules
+        ]
         modules = self.worker.pipeline.modules
         resumed: list[str] = []
         try:

@@ -225,8 +225,8 @@ class InferenceHTTPClient:
 
         The result is unpickled from the response, so arbitrary Python
         objects (e.g. a scheduler state dict) come back intact. Callers
-        must only target servers they trust. Control routes require the
-        per-server token and must run on a protected network.
+        must only target servers they trust. Control routes are served on
+        loopback control URLs behind PeerWhitelistMiddleware.
         """
         resp = await self.async_post("/rlinf/run_task_method", _b64_payload(obj))
         return pickle.loads(base64.b64decode(resp["payload_b64"]))
@@ -465,6 +465,7 @@ class InferenceHTTPClient:
 
         for attempt in range(retries + 1):
             is_last = attempt >= retries
+            should_retry = False
             try:
                 async with session.post(
                     f"{self.base_url}{path}",
@@ -473,37 +474,40 @@ class InferenceHTTPClient:
                     **request_kwargs,
                 ) as resp:
                     if resp.status in retry_statuses and not is_last:
-                        if retry_backoff_s > 0:
-                            await asyncio.sleep(retry_backoff_s * float(attempt + 1))
-                        continue
-                    # ClientResponseError is not picklable and Ray would hide it
-                    # behind "can't pickle"; raise HTTPStatusError (a RuntimeError
-                    # subclass) with status and body instead.
-                    if resp.status >= 400:
-                        text = await resp.text()
-                        raise HTTPStatusError(
-                            f"POST {path} failed with HTTP {resp.status}: {text[:2000]}",
-                            status=resp.status,
-                            body=text,
-                        )
-                    if msgpack:
-                        content_type = resp.headers.get("content-type", "").lower()
-                        if "msgpack" not in content_type:
-                            raise RuntimeError(
-                                "expected a msgpack response, got content-type="
-                                f"{resp.headers.get('content-type')!r}"
+                        await resp.read()
+                        should_retry = True
+                    else:
+                        # ClientResponseError is not picklable and Ray would hide it
+                        # behind "can't pickle"; raise HTTPStatusError (a RuntimeError
+                        # subclass) with status and body instead.
+                        if resp.status >= 400:
+                            text = await resp.text()
+                            raise HTTPStatusError(
+                                f"POST {path} failed with HTTP {resp.status}: {text[:2000]}",
+                                status=resp.status,
+                                body=text,
                             )
-                        return unpack_msgpack(await resp.read())
-                    if response_msgpack:
-                        import msgspec
+                        if msgpack:
+                            content_type = resp.headers.get("content-type", "").lower()
+                            if "msgpack" not in content_type:
+                                raise RuntimeError(
+                                    "expected a msgpack response, got content-type="
+                                    f"{resp.headers.get('content-type')!r}"
+                                )
+                            return unpack_msgpack(await resp.read())
+                        if response_msgpack:
+                            import msgspec
 
-                        content_type = resp.headers.get("content-type", "").lower()
-                        if "msgpack" not in content_type:
-                            raise RuntimeError("Expected a msgpack rollout response")
-                        return msgspec.msgpack.decode(await resp.read())
-                    return await resp.json()
+                            content_type = resp.headers.get("content-type", "").lower()
+                            if "msgpack" not in content_type:
+                                raise RuntimeError(
+                                    "Expected a msgpack rollout response"
+                                )
+                            return msgspec.msgpack.decode(await resp.read())
+                        return await resp.json()
             except (aiohttp.ClientError, TimeoutError):
                 if is_last:
                     raise
-                if retry_backoff_s > 0:
-                    await asyncio.sleep(retry_backoff_s * float(attempt + 1))
+                should_retry = True
+            if should_retry and retry_backoff_s > 0:
+                await asyncio.sleep(retry_backoff_s * float(attempt + 1))

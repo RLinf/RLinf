@@ -16,25 +16,40 @@
 
 Runners call ``session_server.get_proxy()`` once after starting the session
 server group and pass the returned :class:`SessionProxy` to callers such as
-``EnvWorker``. The proxy hides whether transport goes over RLinf channels
-(:class:`ChannelSessionProxy`, zero-pickle tensor transfer) or HTTP
-(:class:`HttpSessionProxy`).
+``AgentLoopWorker`` and ``EnvWorker``. The proxy hides whether transport goes
+over RLinf channels (:class:`ChannelSessionProxy`, direct tensor transfer)
+or HTTP (:class:`HttpSessionProxy`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Optional
 
 import torch
 
 from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.scheduler.channel import Channel
+from rlinf.utils.logging import get_logger
+
+logger = get_logger()
+
+# Status the session server answers for calls on a discarded group.
+_DISCARDED_STATUS = 410
+
+# A connection the server had already closed surfaces on the next request as
+# a reset; an idempotent lifecycle call resends over a fresh connection.
+# Non-idempotent calls (create_session, generate) never retry here.
+_CONNECT_RETRY_ATTEMPTS = 3
+_CONNECT_RETRY_INTERVAL_S = 0.5
 
 __all__ = [
+    "SessionDiscardedError",
     "SessionEndpointSpec",
     "EmbodiedInferRequest",
     "EmbodiedInferResponse",
@@ -43,6 +58,18 @@ __all__ = [
     "HttpSessionProxy",
     "build_session_proxy",
 ]
+
+
+class SessionDiscardedError(RuntimeError):
+    """The session server discarded the group this call belongs to.
+
+    Raised from a 410 response so ``AgentLoopWorker`` can convert it into
+    ``GroupDiscarded`` without circular imports.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -67,6 +94,7 @@ class EmbodiedInferRequest:
 
     req_id: str
     mode: Literal["train", "eval"]
+    resp_key: Optional[str] = None
     policy_input: Optional[PolicyInput] = None
     obs: Optional[dict[str, Any]] = None
     stage_id: Optional[int] = None
@@ -109,6 +137,11 @@ class SessionProxy:
     def num_servers(self) -> int:
         return len(self.endpoints)
 
+    @property
+    def keepalive_timeout_s(self) -> float:
+        """Idle connection timeout shorter than the server's keep-alive."""
+        return self.endpoints[0].keepalive_timeout_s
+
     def bind_caller(self, *, rank: int, node_rank: Optional[int] = None) -> None:
         """Bind caller topology for local-node routing preference."""
         self._caller_rank = int(rank)
@@ -133,6 +166,47 @@ class SessionProxy:
             if local:
                 return local[self._caller_rank % len(local)]
         return self.endpoints[self._caller_rank % len(self.endpoints)]
+
+    def session_base_url(self, group_id: int, session_id: str) -> str:
+        """Return the OpenAI-compatible ``.../sessions/{session_id}/v1`` base URL."""
+        raise NotImplementedError
+
+    async def create_session(
+        self, group_id: int, traj_index: int, group_size: int, task_name: str
+    ) -> str:
+        """Open the session of one trajectory; returns its session id."""
+        raise NotImplementedError
+
+    async def generate(
+        self,
+        group_id: int,
+        session_id: str,
+        input_ids: list[int],
+        sampling_params: Optional[dict] = None,
+    ) -> dict:
+        """Run one agentic generate turn; returns the server's response dict."""
+        raise NotImplementedError
+
+    async def close(
+        self,
+        group_id: int,
+        session_id: str,
+        kept_lens: dict[int, int],
+        extra_fields_train: Optional[dict[str, list]] = None,
+        verify_result: Optional[dict] = None,
+        *,
+        is_end: Optional[dict[int, bool]] = None,
+    ) -> None:
+        """Declare a trajectory's verdict; it produces no more tokens."""
+        raise NotImplementedError
+
+    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
+        """Report a trajectory's score; returns whether the group is complete."""
+        raise NotImplementedError
+
+    async def abort(self, group_id: int, reason: str) -> None:
+        """Void the whole group; the session server reports the discard."""
+        raise NotImplementedError
 
     async def embodied_step(
         self,
@@ -171,26 +245,138 @@ class ChannelSessionProxy(SessionProxy):
                 raise ValueError(
                     f"ChannelSessionProxy endpoint rank={spec.rank} is missing channels."
                 )
+            if getattr(spec.req_channel, "is_local", False) or getattr(
+                spec.resp_channel, "is_local", False
+            ):
+                raise ValueError(
+                    f"ChannelSessionProxy endpoint rank={spec.rank} requires "
+                    "distributed Ray channels, not LocalChannel."
+                )
+        self._free_slots: list[int] = []
+        self._next_slot: int = 0
+        self._allocated_keys: set[tuple[int, str]] = set()
+        self._pending_remove_works: list[Any] = []
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "endpoints": self.endpoints,
+            "_caller_rank": self._caller_rank,
+            "_caller_node_rank": self._caller_node_rank,
+            "_caller_bound": self._caller_bound,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.endpoints = state["endpoints"]
+        self._caller_rank = state["_caller_rank"]
+        self._caller_node_rank = state["_caller_node_rank"]
+        self._caller_bound = bool(state.get("_caller_bound", False))
+        self._free_slots = []
+        self._next_slot = 0
+        self._allocated_keys = set()
+        self._pending_remove_works = []
+
+    def _alloc_slot(self) -> int:
+        slot = self._next_slot
+        self._next_slot += 1
+        return slot
+
+    def _record_remove_work(self, work: Any) -> None:
+        self._pending_remove_works = [
+            pending
+            for pending in self._pending_remove_works
+            if not (callable(getattr(pending, "done", None)) and pending.done())
+        ]
+        if work is not None:
+            self._pending_remove_works.append(work)
 
     async def _rpc(self, request: EmbodiedInferRequest) -> EmbodiedInferResponse:
         endpoint = self.select_endpoint(request.routing_key)
-        await endpoint.req_channel.put(
-            request, key=endpoint.rank, async_op=True
-        ).async_wait()
-        response = await asyncio.wait_for(
-            endpoint.resp_channel.get(key=request.req_id, async_op=True).async_wait(),
-            timeout=endpoint.request_timeout_s,
-        )
-        if not isinstance(response, EmbodiedInferResponse):
-            raise TypeError(
-                f"Expected EmbodiedInferResponse for req_id={request.req_id!r}, "
-                f"got {type(response).__name__}."
+        slot: Optional[int] = None
+        resp_key: Optional[str] = None
+        matched = False
+        deadline = time.monotonic() + float(endpoint.request_timeout_s)
+        try:
+            if request.resp_key is None:
+                slot = (
+                    self._free_slots.pop() if self._free_slots else self._alloc_slot()
+                )
+                resp_key = f"caller:{self._caller_rank}:{slot}"
+                wire_request = replace(request, resp_key=resp_key)
+            else:
+                resp_key = request.resp_key
+                wire_request = request
+            self._allocated_keys.add((endpoint.rank, resp_key))
+            put_remaining = deadline - time.monotonic()
+            if put_remaining <= 0:
+                raise asyncio.TimeoutError(
+                    f"Timed out sending EmbodiedInferRequest req_id={request.req_id!r}."
+                )
+            await asyncio.wait_for(
+                endpoint.req_channel.put(
+                    wire_request, key=endpoint.rank, async_op=True
+                ).async_wait(),
+                timeout=put_remaining,
             )
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(
+                        f"Timed out waiting for EmbodiedInferResponse "
+                        f"req_id={request.req_id!r}."
+                    )
+                response = await asyncio.wait_for(
+                    endpoint.resp_channel.get(key=resp_key, async_op=True).async_wait(),
+                    timeout=remaining,
+                )
+                if not isinstance(response, EmbodiedInferResponse):
+                    raise TypeError(
+                        f"Expected EmbodiedInferResponse for req_id={request.req_id!r}, "
+                        f"got {type(response).__name__}."
+                    )
+                if response.req_id != request.req_id:
+                    continue
+                matched = True
+                break
+        finally:
+            if matched:
+                if slot is not None:
+                    self._free_slots.append(slot)
+            elif resp_key is not None:
+                # Retire timed-out or cancelled slots instead of returning them
+                # to _free_slots so an in-flight remove_key or late reply never
+                # collides with a subsequent RPC's response queue.
+                try:
+                    work = endpoint.resp_channel.remove_key(resp_key, async_op=True)
+                    self._record_remove_work(work)
+                except BaseException:
+                    pass
         if response.error is not None:
             raise RuntimeError(
                 f"Session server request failed (rank={endpoint.rank}): {response.error}"
             )
         return response
+
+    async def aclose(self) -> None:
+        endpoints_by_rank = {spec.rank: spec for spec in self.endpoints}
+        pending_works = list(self._pending_remove_works)
+        self._pending_remove_works.clear()
+        allocated = list(self._allocated_keys)
+        self._allocated_keys.clear()
+        self._free_slots.clear()
+        for rank, resp_key in allocated:
+            spec = endpoints_by_rank.get(rank)
+            if spec is not None and spec.resp_channel is not None:
+                try:
+                    work = spec.resp_channel.remove_key(resp_key, async_op=True)
+                    if work is not None:
+                        pending_works.append(work)
+                except BaseException:
+                    pass
+        awaitables = [
+            work.async_wait() for work in pending_works if hasattr(work, "async_wait")
+        ]
+        if awaitables:
+            await asyncio.gather(*awaitables, return_exceptions=True)
 
     async def embodied_step(
         self,
@@ -277,75 +463,150 @@ class HttpSessionProxy(SessionProxy):
             self._clients[endpoint.rank] = client
         return client
 
-    async def embodied_step(
-        self,
-        policy_input: PolicyInput,
-        *,
-        stage_id: Optional[int] = None,
-        routing_key: Optional[int] = None,
-    ) -> Optional[torch.Tensor]:
-        import pickle
+    def session_base_url(self, group_id: int, session_id: str) -> str:
+        """Return the base URL of one session's OpenAI-compatible endpoints."""
+        endpoint = self.select_endpoint(group_id)
+        assert endpoint.http_url is not None
+        return f"{endpoint.http_url.rstrip('/')}/sessions/{session_id}/v1"
 
-        endpoint = self.select_endpoint(routing_key)
-        client = self._client_for(endpoint)
-        response = await client.async_post(
-            "/v1/embodied/step",
+    async def create_session(
+        self, group_id: int, traj_index: int, group_size: int, task_name: str
+    ) -> str:
+        resp = await self._checked_post(
+            group_id,
+            "/sessions",
             {
-                "policy_input": pickle.dumps(
-                    policy_input, protocol=pickle.HIGHEST_PROTOCOL
-                ),
-                "stage_id": stage_id,
-                "routing_key": routing_key,
-                "caller_rank": self._bound_caller_rank,
+                "group_id": group_id,
+                "traj_index": traj_index,
+                "group_size": group_size,
+                "task_name": task_name,
             },
-            msgpack=True,
-            response_msgpack=True,
-            timeout_s=endpoint.request_timeout_s,
-            max_retries=0,
         )
-        if response.get("error") is not None:
-            raise RuntimeError(
-                f"Session server HTTP step failed (rank={endpoint.rank}): {response['error']}"
-            )
-        actions_blob = response.get("actions")
-        return None if actions_blob is None else pickle.loads(actions_blob)
+        return resp["session_id"]
 
-    async def embodied_eval(
+    async def generate(
         self,
-        obs: dict[str, Any],
-        *,
-        stage_id: Optional[int] = None,
-        reset: bool = False,
-        routing_key: Optional[int] = None,
-    ) -> torch.Tensor:
-        import pickle
-
-        endpoint = self.select_endpoint(routing_key)
-        client = self._client_for(endpoint)
-        response = await client.async_post(
-            "/v1/embodied/eval",
-            {
-                "obs": pickle.dumps(obs, protocol=pickle.HIGHEST_PROTOCOL),
-                "stage_id": stage_id,
-                "reset": reset,
-                "routing_key": routing_key,
-                "caller_rank": self._bound_caller_rank,
-            },
-            msgpack=True,
-            response_msgpack=True,
+        group_id: int,
+        session_id: str,
+        input_ids: list[int],
+        sampling_params: Optional[dict] = None,
+    ) -> dict:
+        endpoint = self.select_endpoint(group_id)
+        body: dict[str, Any] = {"input_ids": input_ids}
+        if sampling_params is not None:
+            body["sampling_params"] = sampling_params
+        resp = await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/generate",
+            body,
             timeout_s=endpoint.request_timeout_s,
-            max_retries=0,
         )
-        if response.get("error") is not None:
-            raise RuntimeError(
-                f"Session server HTTP eval failed (rank={endpoint.rank}): {response['error']}"
+        resp.setdefault("logprobs", None)
+        return resp
+
+    async def close(
+        self,
+        group_id: int,
+        session_id: str,
+        kept_lens: dict[int, int],
+        extra_fields_train: Optional[dict[str, list]] = None,
+        verify_result: Optional[dict] = None,
+        *,
+        is_end: Optional[dict[int, bool]] = None,
+    ) -> None:
+        body: dict[str, Any] = {"kept_lens": kept_lens}
+        if is_end:
+            body["is_end"] = is_end
+        if extra_fields_train:
+            body["verdict"] = {"extra_fields_train": extra_fields_train}
+        if verify_result is not None:
+            body["verify_result"] = verify_result
+        await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/close",
+            body,
+            retry_connect_errors=True,
+        )
+
+    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
+        resp = await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/reward",
+            {"reward": reward},
+            retry_connect_errors=True,
+        )
+        return bool(resp.get("group_complete", False))
+
+    async def abort(self, group_id: int, reason: str) -> None:
+        await self._checked_post(
+            group_id,
+            f"/groups/{group_id}/abort",
+            {"reason": reason},
+            retry_connect_errors=True,
+        )
+
+    async def _checked_post(
+        self,
+        group_id: int,
+        path: str,
+        body: dict,
+        timeout_s: Optional[float] = None,
+        retry_connect_errors: bool = False,
+    ) -> dict:
+        """POST to the group's server and turn a 410 into a discard.
+
+        Lifecycle calls (close, reward, abort) retry when a previously pooled
+        socket resets; create_session and generate never retry so they cannot
+        create duplicate sessions or sample a turn twice.
+        """
+        if not retry_connect_errors:
+            return await self._post_once(group_id, path, body, timeout_s)
+        import aiohttp
+
+        connect_errors = (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError)
+        for attempt in range(_CONNECT_RETRY_ATTEMPTS):
+            try:
+                return await self._post_once(group_id, path, body, timeout_s)
+            except connect_errors as exc:
+                logger.warning(
+                    "POST %s for group %d failed on attempt %d/%d (%r), retrying",
+                    path,
+                    group_id,
+                    attempt + 1,
+                    _CONNECT_RETRY_ATTEMPTS + 1,
+                    exc,
+                )
+                await asyncio.sleep(_CONNECT_RETRY_INTERVAL_S * (attempt + 1))
+        return await self._post_once(group_id, path, body, timeout_s)
+
+    async def _post_once(
+        self,
+        group_id: int,
+        path: str,
+        body: dict,
+        timeout_s: Optional[float],
+    ) -> dict:
+        """One POST, with a 410 turned into a :class:`SessionDiscardedError`."""
+        from rlinf.utils.http_client import HTTPStatusError
+
+        endpoint = self.select_endpoint(group_id)
+        try:
+            return await self._client_for(endpoint).async_post(
+                path, body, timeout_s=timeout_s
             )
-        actions_blob = response.get("actions")
-        if actions_blob is None:
-            raise RuntimeError(
-                "Session server returned no actions for HTTP eval request."
-            )
-        return pickle.loads(actions_blob)
+        except HTTPStatusError as exc:
+            if exc.status == _DISCARDED_STATUS:
+                raise SessionDiscardedError(self._error_message(exc)) from exc
+            raise
+
+    @staticmethod
+    def _error_message(exc: Any) -> str:
+        """The server's ``error`` field out of a 410 body, best effort."""
+        try:
+            message = json.loads(exc.body).get("error")
+        except (ValueError, AttributeError):
+            message = None
+        return str(message) if message else str(exc)
 
     async def aclose(self) -> None:
         clients = list(self._clients.values())

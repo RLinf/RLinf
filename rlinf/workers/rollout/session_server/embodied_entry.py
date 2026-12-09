@@ -68,7 +68,6 @@ class EmbodiedEntry:
         max_concurrent_requests: int = 2,
         adapter: Optional[SGLangEmbodiedAdapter] = None,
     ) -> None:
-        self._cfg = cfg
         self._rank = rank
         self._select_backend_client = select_backend_client
         self._backend_client_count = backend_client_count

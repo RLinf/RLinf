@@ -439,15 +439,22 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
     )
 
 
-def launch_embodied_session_server(cfg: DictConfig, cluster, rollout_placement):
-    """Launch the embodied session server and optional router when required by the backend."""
+def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
+    """Launch the unified session server group and optional router when required."""
     if cfg.rollout.get("rollout_backend") != "sglang":
         return None, None
-    from rlinf.workers.rollout.sglang.launcher import (
-        launch_sglang_embodied_session_server,
-    )
+    from omegaconf import OmegaConf
 
-    return launch_sglang_embodied_session_server(cfg, cluster, rollout_placement)
+    from rlinf.config import resolve_session_task_type
+
+    task_type = resolve_session_task_type(cfg, allow_unknown=True)
+    if task_type != "embodied" and not OmegaConf.select(
+        cfg, "session_server.enable", default=False
+    ):
+        return None, None
+    from rlinf.workers.rollout.sglang.launcher import launch_sglang_session_server
+
+    return launch_sglang_session_server(cfg, cluster, rollout_placement)
 
 
 class RunningStatusManager:

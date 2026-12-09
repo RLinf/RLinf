@@ -27,6 +27,7 @@ import asyncio
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
+import numpy as np
 import torch
 from ray.exceptions import RayActorError
 
@@ -435,6 +436,8 @@ def estimate_payload_bytes(item: Any) -> int:
             return _BYTES_PER_LIST_ELEMENT
         if isinstance(value, torch.Tensor):
             return value.numel() * value.element_size()
+        if isinstance(value, (np.ndarray, np.generic)):
+            return int(value.nbytes)
         if isinstance(value, (bytes, bytearray, memoryview)):
             return len(value)
         if isinstance(value, str):

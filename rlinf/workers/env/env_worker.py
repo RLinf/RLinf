@@ -91,6 +91,7 @@ class EnvWorker(Worker):
         self._session_proxy = None
         self._pending_proxy_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._pending_proxy_commits: list[asyncio.Task] = []
+        self._active_proxy_eval_tasks: dict[int, asyncio.Task] = {}
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
         self.should_stop = False
@@ -1302,13 +1303,18 @@ class EnvWorker(Worker):
                 decoupled_mode=self.env_decoupled_mode,
             ).async_wait()
         else:
-            task = self._pending_proxy_tasks.pop((mode, stage_id), None)
+            key = (mode, stage_id)
+            task = self._pending_proxy_tasks.get(key)
             if task is None:
                 raise RuntimeError(
                     f"Expected pending {mode} proxy task for stage_id={stage_id}, "
                     f"found keys {sorted(self._pending_proxy_tasks)}."
                 )
-            actions = await task
+            try:
+                actions = await task
+            finally:
+                if self._pending_proxy_tasks.get(key) is task:
+                    self._pending_proxy_tasks.pop(key, None)
         return actions
 
     @Worker.timer("run_interact_once")
@@ -1426,8 +1432,8 @@ class EnvWorker(Worker):
 
                 if self._session_proxy is not None and self._pending_proxy_commits:
                     commits = list(self._pending_proxy_commits)
-                    self._pending_proxy_commits.clear()
                     await asyncio.gather(*commits)
+                    self._pending_proxy_commits.clear()
                 self.store_last_obs_and_intervened_info(env_outputs)
                 self.finish_rollout()
         except BaseException:
@@ -1445,7 +1451,7 @@ class EnvWorker(Worker):
         """Bind a transport-agnostic :class:`SessionProxy` for session-server rollouts."""
         session_proxy.bind_caller(
             rank=self._rank,
-            node_rank=int(getattr(self, "_node_rank", 0)),
+            node_rank=max(0, int(self._cluster_node_rank)),
         )
         self._session_proxy = session_proxy
 
@@ -1464,6 +1470,12 @@ class EnvWorker(Worker):
 
     async def close_session_proxy(self) -> None:
         """Cancel pending proxy RPCs and close any lazily opened proxy clients."""
+        eval_future = self._eval_future
+        if eval_future is not None and not eval_future.done():
+            eval_future.cancel()
+            await asyncio.gather(eval_future, return_exceptions=True)
+            if self._eval_future is eval_future:
+                self._eval_future = None
         await self._cancel_pending_proxy_tasks()
         if self._session_proxy is not None:
             proxy = self._session_proxy
@@ -1525,7 +1537,12 @@ class EnvWorker(Worker):
                     if self._eval_future is not None and self._eval_future.done():
                         self._eval_future = None
         else:
-            result = await self._evaluate_with_proxy()
+            self._eval_future = asyncio.create_task(self._evaluate_with_proxy())
+            try:
+                result = await asyncio.shield(self._eval_future)
+            finally:
+                if self._eval_future is not None and self._eval_future.done():
+                    self._eval_future = None
         return result
 
     async def _evaluate_with_proxy(self):
@@ -1560,7 +1577,9 @@ class EnvWorker(Worker):
                 )
             )
 
+        cooperative = self.supports_cooperative_stop()
         pending_eval: dict[int, asyncio.Task] = {}
+        self._active_proxy_eval_tasks = pending_eval
         eval_stopped = False
         try:
             for eval_rollout_epoch in range(self.eval_rollout_epoch):
@@ -1573,7 +1592,15 @@ class EnvWorker(Worker):
                         self.eval_prev_done[stage_id] = torch.zeros(
                             self.eval_num_envs_per_stage, dtype=torch.bool
                         )
-                        extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                        if cooperative:
+                            extracted_obs, infos = await asyncio.to_thread(
+                                self.eval_env_list[stage_id].reset
+                            )
+                        else:
+                            extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                        if self.should_stop:
+                            eval_stopped = True
+                            break
                         env_output = EnvOutput(
                             obs=extracted_obs,
                             final_obs=(
@@ -1586,6 +1613,8 @@ class EnvWorker(Worker):
                         pending_eval[stage_id] = _submit_eval(
                             env_output, stage_id, force_reset=True
                         )
+                if eval_stopped:
+                    break
 
                 eval_epoch_done = False
                 for eval_step in range(self.n_eval_chunk_steps):
@@ -1593,7 +1622,16 @@ class EnvWorker(Worker):
                         if self.should_stop:
                             eval_stopped = True
                             break
-                        action_payload = await pending_eval.pop(stage_id)
+                        eval_rpc_task = pending_eval[stage_id]
+                        try:
+                            action_payload = await eval_rpc_task
+                        except asyncio.CancelledError:
+                            if not self.should_stop:
+                                raise
+                            eval_stopped = True
+                            break
+                        finally:
+                            pending_eval.pop(stage_id, None)
                         if self.should_stop:
                             eval_stopped = True
                             break
@@ -1605,9 +1643,17 @@ class EnvWorker(Worker):
                             raw_chunk_actions = raw_chunk_actions.detach().cpu().numpy()
                         else:
                             raw_chunk_actions = np.asarray(raw_chunk_actions)
-                        env_output, env_info = self.env_evaluate_step(
-                            raw_chunk_actions, stage_id
-                        )
+                        if cooperative:
+                            env_output, env_info = await asyncio.to_thread(
+                                self.env_evaluate_step, raw_chunk_actions, stage_id
+                            )
+                        else:
+                            env_output, env_info = self.env_evaluate_step(
+                                raw_chunk_actions, stage_id
+                            )
+                        if self.should_stop:
+                            eval_stopped = True
+                            break
 
                         for key, value in env_info.items():
                             eval_metrics[key].append(value)
@@ -1646,6 +1692,10 @@ class EnvWorker(Worker):
                     pending_eval.clear()
 
                 self.finish_rollout(mode="eval")
+        except KeyboardInterrupt:
+            if not self.should_stop:
+                raise
+            eval_stopped = True
         finally:
             if pending_eval:
                 for task in pending_eval.values():
@@ -1653,6 +1703,8 @@ class EnvWorker(Worker):
                         task.cancel()
                 await asyncio.gather(*pending_eval.values(), return_exceptions=True)
                 pending_eval.clear()
+            if self._active_proxy_eval_tasks is pending_eval:
+                self._active_proxy_eval_tasks = {}
 
         if eval_stopped:
             result = {}
@@ -1835,6 +1887,9 @@ class EnvWorker(Worker):
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
+        for task in list(self._active_proxy_eval_tasks.values()):
+            if not task.done():
+                task.cancel()
         try:
             if self._eval_future is not None:
                 await asyncio.wait([self._eval_future])

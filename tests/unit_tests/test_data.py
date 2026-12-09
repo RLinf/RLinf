@@ -3606,6 +3606,7 @@ def test_embodied_eval_runner_stops_decoupled_evaluation_service():
     def _make_runner(env_error: Exception | None = None):
         runner = object.__new__(EmbodiedEvalRunner)
         runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
+        runner.session_server = None
         runner.env_channel = Mock()
         runner.rollout_channel = Mock()
         runner.logger = Mock()

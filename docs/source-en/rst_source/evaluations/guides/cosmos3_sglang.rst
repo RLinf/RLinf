@@ -1,146 +1,243 @@
 Cosmos3 SGLang Evaluation
 =========================
 
-Evaluate Cosmos3-Nano or Cosmos3-Edge on LIBERO with SGLang Diffusion as the inference backend. RLinf launches SGLang Diffusion server instances across your rollout GPUs according to your configured parallelism (DP, TP, SP, and CFG) and collects task-level LIBERO success rates.
+Overview
+--------
 
-Prerequisites and Setup
------------------------
+Evaluate exported Cosmos3-Edge or Cosmos3-Nano ``model_diffusers`` directories on LIBERO-Spatial with the SGLang rollout backend (``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` and ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``), or evaluate Cosmos3-Nano with the Hugging Face rollout backend (``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``). With the SGLang backend, RLinf launches one SGLang server per GPU group across rollout GPUs and batches parallel environments sharing a task prompt; the Hugging Face backend runs in-process on rollout workers, and both return 7-D LIBERO action chunks.
 
-- **Hardware:** 1–8× 80 GB GPUs (1 GPU suffices for a quick check; the full LIBERO-Spatial example uses all available rollout GPUs).
-- **Environment:** Follow :ref:`SGLang RL and Evaluation Environment <cosmos3-sglang-install>` in :doc:`Cosmos3 SFT and NFT Training </rst_source/examples/embodied/sft_cosmos3>` to create ``.venv-sglang`` with LIBERO, the Cosmos3 SGLang Diffusion runtime, and ``cosmos-framework`` (including ``libero_native_frame_wise_relative_rot6d.json``).
-- **Checkpoint:** Export an RLinf SFT or Diffusion-NFT checkpoint to ``model_diffusers`` following :ref:`Export RLinf Checkpoints to Diffusers Format <cosmos3-checkpoint-conversion>`. Once exported, evaluation runs offline because the tokenizer and processor files live inside ``model_diffusers``.
+.. grid:: 2 4 4 4
+   :gutter: 2
 
-See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and Docker Hub images.
+   .. grid-item-card:: Benchmark
+      :text-align: center
 
-.. dropdown:: Lightweight eval-only setup
+      LIBERO-Spatial (``libero``)
 
-   Hosts that only run SGLang evaluation without Cosmos3 actor training dependencies can omit ``--model cosmos3`` and clone ``cosmos-framework`` separately for the normalization JSON:
+   .. grid-item-card:: Models
+      :text-align: center
 
-   .. code-block:: bash
+      Cosmos3-Edge · Cosmos3-Nano
 
-      bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang
-      git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+   .. grid-item-card:: Config Dir
+      :text-align: center
 
-Run Evaluation
---------------
+      ``evaluations/libero/``
 
-Cosmos3-Edge (LIBERO-Spatial)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   .. grid-item-card:: Related Training
+      :text-align: center
 
-Activate ``.venv-sglang`` and set ``rollout.model.model_path`` and ``rollout.model.action_stats_path`` in ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``:
+      :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>`
 
-.. code-block:: yaml
+Setup and Run
+-------------
 
-   rollout:
-     model:
-       model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
-       action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>`); the Hugging Face tab also loads a local ``Wan2.2_VAE.pth`` file. Once local assets are prepared, evaluation runs offline because checkpoint export bundles the tokenizer and processor inside ``model_diffusers``. See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and Docker Hub images.
 
-Launch evaluation from the repository root:
+.. tab-set::
 
-.. code-block:: bash
+   .. tab-item:: Cosmos3-Edge (SGLang)
 
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+      **1. Install**
 
-Or pass the two paths directly as CLI overrides without editing the YAML:
+      Create an evaluation-only ``.venv-sglang`` and clone ``cosmos-framework`` for the action statistics file (if you already built ``.venv-sglang`` in :ref:`Cosmos3-Edge Diffusion-NFT <cosmos3-sglang-install>`, activate it directly):
 
-.. code-block:: bash
+      .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
-     rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
-     rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # Optional: enable GIT_LFS_SKIP_SMUDGE=1 to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep them as LFS pointer files for a faster clone; evaluation only reads the JSON action stats
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
-Cosmos3-Nano (LIBERO-Spatial)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      **2. Launch Evaluation**
 
-Set ``rollout.model.model_path`` and ``rollout.model.action_stats_path`` in ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml``, then launch:
+      Update the local paths in ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``:
 
-.. code-block:: bash
+      .. code-block:: yaml
 
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang \
-     rollout.model.model_path=./model_diffusers \
-     rollout.model.action_stats_path=./libero_native_frame_wise_relative_rot6d.json \
-     env.eval.total_num_envs=128
+         rollout:
+           model:
+             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
+             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
 
-The default config is ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml`` (one SGLang server per GPU). Scale ``env.eval.total_num_envs`` with your GPU count and memory (for example, ``128`` on 8 GPUs). Evaluation runs offline because checkpoint conversion copies the tokenizer into ``model_diffusers/text_tokenizer/``.
+      Run evaluation from the repository root:
 
-.. note::
+      .. code-block:: bash
 
-   To evaluate Cosmos3-Nano with native Hugging Face rollout instead of SGLang, activate ``.venv``, set the local model, VAE, and stats paths in ``evaluations/libero/libero_spatial_cosmos3_eval_hf.yaml``, and run ``bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_hf``.
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
 
-Evaluation Output and Results
------------------------------
+   .. tab-item:: Cosmos3-Nano (SGLang)
 
-Inspect ``logs/<timestamp>-<config>/eval_embodiment.log`` to confirm the run progresses through four milestones in order:
+      **1. Install**
 
-1. Server launch: ``Launching sglang server (version=..., server_type=embodied): ...``
-2. Server readiness: ``sglang server ready at http://...``
-3. Per-episode outcomes: ``[libero eval] task_id=.., trial_id=.., success=..``
-4. Final summary table: ``eval/success_once``, ``eval/success_at_end``, and ``eval/num_trajectories`` (500 trajectories for a full LIBERO-Spatial pass)
+      Create ``.venv-sglang`` and clone ``cosmos-framework`` for the action statistics file (if you already built ``.venv-sglang``, activate it directly with ``source .venv-sglang/bin/activate``):
 
-To record evaluation videos, set ``env.eval.video_cfg.save_video: true`` in the YAML; RLinf writes them under ``<log_path>/video/eval``. See :ref:`LIBERO evaluation configuration <libero-eval-config>` for LIBERO trajectory counting rules and :doc:`../reference/results` for log formats.
+      .. code-block:: bash
 
-Configuration Parameters
-------------------------
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # Optional: enable GIT_LFS_SKIP_SMUDGE=1 to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep them as LFS pointer files for a faster clone; evaluation only reads the JSON action stats
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
-Common model, SGLang parallelism, and LIBERO evaluation fields:
+      **2. Launch Evaluation**
+
+      Update the local paths in ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``:
+
+      .. code-block:: yaml
+
+         rollout:
+           model:
+             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
+             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      Run evaluation from the repository root:
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang
+
+   .. tab-item:: Cosmos3-Nano (Hugging Face)
+
+      **1. Install and Prepare Assets**
+
+      Install the native Hugging Face Cosmos3 environment and download the Wan 2.2 VAE checkpoint (if you already created ``.venv`` in :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>`, skip installation and run ``source .venv/bin/activate``):
+
+      .. code-block:: bash
+
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+           --local-dir ./assets/Wan2.2-TI2V-5B
+
+      **2. Launch Evaluation**
+
+      Update the local paths in ``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``:
+
+      .. code-block:: yaml
+
+         rollout:
+           model:
+             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      Run evaluation from the repository root:
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf
+
+.. dropdown:: Key Configuration
+
+   Common fields across the Cosmos3 LIBERO evaluation configs:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 38 62
+
+      * - Field
+        - Meaning
+      * - ``rollout.model.model_path``
+        - Exported ``model_diffusers`` directory containing ``model_index.json``.
+      * - ``rollout.model.action_stats_path``
+        - Action statistics file (``libero_native_frame_wise_relative_rot6d.json``), matching training.
+      * - ``rollout.model.action_normalization``
+        - Normalization mode (``quantile_rot``), matching training.
+      * - ``rollout.model.num_action_chunks``
+        - Actions returned per request (``16``); ``env.eval.max_steps_per_rollout_epoch`` must be divisible by this value.
+      * - ``rollout.model.num_inference_steps`` / ``num_frames`` / ``size``
+        - Diffusion denoising steps and video geometry; must match training.
+      * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
+        - Per-server parallelism (SGLang tabs); RLinf automatically derives GPUs per server from their product and allocates servers across rollout GPUs.
+      * - ``rollout.sglang.server.attention_backend``
+        - Attention kernel (SGLang tabs; ``FA`` by default, switch to ``TORCH_SDPA`` if FlashAttention is unavailable).
+      * - ``rollout.sglang.server.batching_max_size``
+        - Maximum parallel environments sharing a task prompt batched into one request (SGLang tabs; ``8`` by default).
+      * - ``rollout.pipeline_stage_num``
+        - Pipeline stages overlapping environment stepping with rollout inference (``1`` in Edge SGLang eval, ``2`` in Nano SGLang and Hugging Face eval).
+      * - ``session_server.generate_timeout_s``
+        - Per-request HTTP timeout in seconds (SGLang tabs; ``600``).
+      * - ``env.eval.total_num_envs``
+        - Total parallel environments across workers (default ``128``).
+
+Results
+-------
+
+Held-out LIBERO-Spatial accuracy (500 ordered trajectories, ``eval/success_once``) using ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 34 16 16
+
+   * - Checkpoint
+     - Config
+     - Trajectories
+     - ``eval/success_once``
+   * - Cosmos3-Edge (10k LIBERO-all SFT)
+     - ``libero_spatial_cosmos3_edge_eval_sglang``
+     - 500
+     - 83.4%
+   * - Cosmos3-Edge (50-step Diffusion-NFT EMA)
+     - ``libero_spatial_cosmos3_edge_eval_sglang``
+     - 500
+     - **98.0%**
+
+SGLang batching and pipeline throughput speedup on 500 LIBERO-Spatial trajectories (128 parallel environments across 8 GPUs):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 34 32
+
+   * - ``batching_max_size``
+     - ``pipeline_stage_num``
+     - Relative Throughput
+   * - 1
+     - 16
+     - 1.00×
+   * - 2
+     - 8
+     - 1.73×
+   * - 4
+     - 4
+     - 2.65×
+   * - 8
+     - 2
+     - **3.33×**
+
+Grouping parallel environments with identical prompts and overlapping CPU simulation stepping with GPU denoising preserves evaluation accuracy (with 32 parallel environments over 128 trajectories, ``batching_max_size: 8`` and ``pipeline_stage_num: 2`` reach **1.80×** relative throughput).
+
+Set ``env.eval.video_cfg.save_video: true`` to save evaluation videos under ``<log_path>/video/eval``. See :ref:`LIBERO evaluation configuration <libero-eval-config>` for trajectory counting rules and :doc:`../reference/results` for metric definitions.
+
+Troubleshooting
+---------------
 
 .. list-table::
    :header-rows: 1
    :widths: 38 62
 
-   * - Parameter
-     - Meaning
-   * - ``rollout.model.model_path``
-     - Exported ``model_diffusers`` directory containing ``model_index.json``.
-   * - ``rollout.model.action_stats_path``
-     - Quantile normalization JSON matching training (``*_rot6d.json``).
-   * - ``rollout.model.action_normalization``
-     - Normalization mode (``quantile_rot``); must match training.
-   * - ``rollout.model.num_action_chunks``
-     - Action steps returned per inference call (16); ``env.eval.max_steps_per_rollout_epoch`` must be divisible by this value.
-   * - ``rollout.model.num_inference_steps`` / ``num_frames`` / ``size``
-     - Diffusion denoising steps and video geometry; must match training.
-   * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
-     - Per-server parallelism (DP, TP, SP, CFG). Omit ``rollout.sglang.server.num_gpus``; RLinf derives GPUs per server from ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` and allocates server instances automatically across rollout GPUs.
-   * - ``rollout.sglang.server.attention_backend``
-     - Server attention kernel (``FA`` in the example configs; set ``TORCH_SDPA`` if FlashAttention is unavailable).
-   * - ``rollout.sglang.server.batching_max_size``
-     - Maximum number of parallel envs sharing the same task instruction batched into one server inference request (8 in the example configs).
-   * - ``session_server.generate_timeout_s``
-     - Per-request HTTP timeout in seconds (recommended ``600``).
-   * - ``env.eval.total_num_envs``
-     - Total parallel LIBERO envs across workers.
-
-Troubleshooting and Notes
--------------------------
-
-Common issues during Cosmos3 SGLang evaluation:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 40 60
-
    * - Symptom
      - Fix
-   * - SGLang cannot find model components
+   * - SGLang cannot find model components (SGLang tabs)
      - Confirm ``rollout.model.model_path`` points to the ``model_diffusers`` directory containing ``model_index.json``.
    * - Actions look wrong or success rate is near zero
-     - Verify ``action_normalization``, ``action_stats_path``, ``num_inference_steps``, ``num_frames``, and ``size`` match training.
-   * - First batch hits an HTTP timeout
+     - Verify ``action_normalization`` (``quantile_rot``), ``action_stats_path``, ``num_inference_steps``, ``num_frames``, and ``size`` match training (and ``wan_vae_path`` for the Hugging Face tab).
+   * - First batch hits an HTTP timeout (SGLang tabs)
      - Increase ``session_server.generate_timeout_s`` and ``session_server.http_max_retries``.
-   * - Local requests are intercepted by a proxy
+   * - Local requests are intercepted by a proxy (SGLang tabs)
      - Export ``NO_PROXY=127.0.0.1,localhost`` before launching.
    * - LIBERO rendering fails
      - ``run_eval.sh`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.
    * - GPUs remain occupied after an aborted run
-     - Check ``nvidia-smi`` for leftover rollout worker or SGLang server processes; on a dedicated host, stop your Ray session with ``ray stop`` (check ``ray status`` first on shared machines because ``ray stop`` is machine-wide).
+     - Check ``nvidia-smi`` for leftover processes; on a dedicated host run ``ray stop`` (check ``ray status`` first on shared hosts because ``ray stop`` is machine-wide).
 
 Related Docs
-~~~~~~~~~~~~
+------------
 
-- :doc:`Cosmos3 SFT and NFT Training </rst_source/examples/embodied/sft_cosmos3>` — run Cosmos3 SFT and Diffusion-NFT RL training before evaluation.
-- :doc:`LIBERO Evaluation </rst_source/evaluations/guides/libero>` — full LIBERO test-set coverage rules, LIBERO-PRO, and LIBERO-PLUS.
-- :doc:`Evaluation Configuration </rst_source/evaluations/reference/configuration>` — reference for ``env.eval`` and rollout evaluation fields.
-- :doc:`Evaluation Results </rst_source/evaluations/reference/results>` — log layout, metrics summary, and video output.
-- :doc:`Worker Placement Strategy </rst_source/concepts/placement>` — configure GPU allocation across env and rollout workers.
+- :doc:`Cosmos3 SFT </rst_source/examples/embodied/sft_cosmos3>` — train Cosmos3-Edge or Cosmos3-Nano SFT checkpoints and export a ``model_diffusers`` directory.
+- :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>` — train Cosmos3-Edge with Diffusion-NFT and the SGLang rollout backend.
+- :doc:`LIBERO Evaluation </rst_source/evaluations/guides/libero>` — LIBERO suite coverage rules, LIBERO-PRO, and LIBERO-PLUS.
+- :doc:`Evaluation Configuration </rst_source/evaluations/reference/configuration>` — reference for ``env.eval`` fields.
+- :doc:`Evaluation Results </rst_source/evaluations/reference/results>` — evaluation metrics and video output layout.

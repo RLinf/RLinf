@@ -299,10 +299,10 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
       * - ``libero_spatial_dreamzero_eval_sglang.yaml``
         - Spatial
         - DreamZero (SGLang backend)
-      * - ``libero_spatial_cosmos3_eval_sglang.yaml``
+      * - ``libero_spatial_cosmos3_nano_eval_sglang.yaml``
         - Spatial
         - Cosmos3-Nano (SGLang backend)
-      * - ``libero_spatial_cosmos3_eval_hf.yaml``
+      * - ``libero_spatial_cosmos3_nano_eval_hf.yaml``
         - Spatial
         - Cosmos3-Nano (HF backend)
       * - ``libero_spatial_cosmos3_edge_eval_sglang.yaml``

@@ -303,14 +303,14 @@ class FSDPActor(FSDPModelManager, Worker):
         )
         targets = (
             self._weight_dst_rank_in_rollout
-            if self.is_pipeline
+            if self.is_disaggregated
             else [self._weight_dst_rank_in_rollout]
         )
         self.send_hf_weights(
             rollout_state_dict,
             self._rollout_group_name,
             targets,
-            use_cuda_ipc=not self.is_pipeline,
+            use_cuda_ipc=not self.is_disaggregated,
             dtype=rollout_dtype,
         )
 

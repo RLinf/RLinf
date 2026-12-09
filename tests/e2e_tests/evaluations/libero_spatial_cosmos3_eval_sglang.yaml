@@ -1,6 +1,8 @@
 defaults:
   - env/libero_spatial@env.eval
+  - model/cosmos3_nano@rollout.model
   - override hydra/job_logging: stdout
+  - _self_
 
 hydra:
   run:
@@ -54,10 +56,6 @@ rollout:
   rollout_backend: "sglang"
   enable_offload: False
   pipeline_stage_num: 1
-  return_logprobs: false
-  sampling_params:
-    do_sample: false
-    max_new_tokens: 1
 
   router:
     enable: false
@@ -70,7 +68,7 @@ rollout:
   sglang:
     serving_mode: "embodied"
     backend_type: server
-    seed: 1140
+    seed: ${rollout.model.seed}
     tensor_parallel_size: 1
     pipeline_parallel_size: 1
     launch_server: true
@@ -86,24 +84,9 @@ rollout:
       batching_max_size: 8
 
   model:
-    model_type: "cosmos3"
-    precision: bf16
-    raw_action_dim: 10  # model action representation: 3 trans + 6 rot6d + 1 gripper
-    action_dim: 7  # env action dim (libero: 3 trans + 3 axis-angle + 1 gripper)
     model_path: /workspace/dataset/Cosmos3-Nano
     # https://github.com/NVIDIA/cosmos-framework/blob/main/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
     action_stats_path: /workspace/dataset/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-    action_normalization: "quantile_rot"
-    embodiment_tag: "libero_sim"
-    is_lora: False
-    num_action_chunks: 16
-    action_mode: "policy"
-    action_fps: 20.0
-    fps: 20
-    num_inference_steps: 30
-    action_view_point: "ego_view"
-    num_frames: 17
-    size: "320x192"
 
 session_server:
   enable: true

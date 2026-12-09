@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import signal
+import sys
 import time
 import typing
 
@@ -31,10 +32,6 @@ if typing.TYPE_CHECKING:
 
 
 class EmbodiedEvalRunner:
-    session_server = None
-    session_router = None
-    _session_stopped = False
-
     def __init__(
         self,
         cfg: "DictConfig",
@@ -49,6 +46,7 @@ class EmbodiedEvalRunner:
         self.session_server = session_server
         self.session_router = session_router
         self._session_stopped = False
+        self._session_serve_handles: list[Handle] = []
         self.env = env
 
         # Data channels
@@ -85,20 +83,25 @@ class EmbodiedEvalRunner:
             session_handle.wait()
         if self.session_server is not None:
             from rlinf.workers.rollout.sglang.launcher import (
-                connect_embodied_session_server,
+                start_embodied_session_server,
             )
 
-            connect_embodied_session_server(
-                self.session_server, self.rollout, self.session_router
-            )
-            self.session_server.serve(
+            self._session_serve_handles = start_embodied_session_server(
+                session_server=self.session_server,
+                rollout_group=self.rollout,
+                env_group=self.env,
+                env_init_handle=env_handle,
                 req_channel=self.session_req_channel,
                 resp_channel=self.session_resp_channel,
-            ).wait()
-        env_handle.wait()
-        if self.session_server is not None:
-            session_proxy = self.session_server.get_proxy()
-            self.env.set_session_proxy(session_proxy).wait()
+                session_router=self.session_router,
+            )
+        else:
+            env_handle.wait()
+
+    def _wait_with_session_server(self, handle: Handle):
+        from rlinf.workers.rollout.sglang.launcher import wait_with_session_server
+
+        return wait_with_session_server(handle, self._session_serve_handles)
 
     def evaluate(self):
         if self.session_server is None:
@@ -144,10 +147,11 @@ class EmbodiedEvalRunner:
                 if env_decoupled_mode:
                     self.rollout.stop_evaluate_service().wait()
         else:
-            env_results = self.env.evaluate(
+            env_handle: Handle = self.env.evaluate(
                 input_channel=self.env_channel,
                 rollout_channel=self.rollout_channel,
-            ).wait()
+            )
+            env_results = self._wait_with_session_server(env_handle)
             rollout_metrics = {}
 
         finalized = self.env.execute_on(0).finalize_eval_results(env_results).wait()[0]
@@ -166,31 +170,29 @@ class EmbodiedEvalRunner:
     def _finish_run(self) -> None:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
+            from rlinf.workers.rollout.sglang.launcher import (
+                stop_embodied_session_server,
+            )
+
             self._session_stopped = True
-            steps = [
-                (
-                    "env.close_session_proxy",
-                    lambda: self.env.close_session_proxy().wait(),
-                ),
-                ("session_server.stop", lambda: self.session_server.stop().wait()),
-            ]
-            if self.session_router is not None:
-                steps.append(
-                    ("session_router.stop", lambda: self.session_router.stop().wait())
+            serve_handles = list(self._session_serve_handles)
+            self._session_serve_handles = []
+            errors.extend(
+                stop_embodied_session_server(
+                    env_group=self.env,
+                    session_server=self.session_server,
+                    session_router=self.session_router,
+                    rollout_group=self.rollout,
+                    serve_handles=serve_handles,
+                    logger=self.logger,
                 )
-            steps.append(("rollout.stop", lambda: self.rollout.stop().wait()))
-            for label, action in steps:
-                try:
-                    action()
-                except BaseException as exc:
-                    self.logger.warning(f"Teardown step {label} failed: {exc!r}")
-                    errors.append(exc)
+            )
         try:
             self.metric_logger.finish()
         except BaseException as exc:
             self.logger.warning(f"Teardown step metric_logger.finish failed: {exc!r}")
             errors.append(exc)
-        if errors:
+        if errors and sys.exc_info()[0] is None:
             raise errors[0]
 
     def run(self):

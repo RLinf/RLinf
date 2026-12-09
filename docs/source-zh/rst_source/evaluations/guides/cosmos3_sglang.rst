@@ -1,146 +1,243 @@
 Cosmos3 SGLang 评测
 ===================
 
-使用 SGLang Diffusion 作为推理后端，在 LIBERO 上评测 Cosmos3-Nano 或 Cosmos3-Edge。RLinf 会按配置的并行度（支持 DP、TP、SP 与 CFG 并行）在 rollout GPU 上自动拉起 SGLang Diffusion server，并汇总 LIBERO 任务成功率。
+概览
+----
 
-前置条件与准备
---------------
+使用 SGLang rollout 后端在 LIBERO-Spatial 上评测导出的 Cosmos3-Edge 或 Cosmos3-Nano ``model_diffusers`` 目录（``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 与 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``），或使用 Hugging Face rollout 后端评测 Cosmos3-Nano（``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``）。使用 SGLang 后端时，RLinf 会按并行度在 rollout GPU 上自动拉起 SGLang server 并合并相同任务指令的并行环境；使用 Hugging Face 后端时直接在 rollout worker 进程内推理，两者均返回 7 维 LIBERO 动作块。
 
-- **硬件**：1–8 张 80 GB GPU（单卡即可完成快速验证，完整 LIBERO-Spatial 示例默认使用全部可用 rollout GPU）。
-- **环境**：按 :doc:`Cosmos3 监督微调与 NFT 训练 </rst_source/examples/embodied/sft_cosmos3>` 中的 :ref:`SGLang 训练与评测环境 <cosmos3-sglang-install>` 创建 ``.venv-sglang``，安装 LIBERO、Cosmos3 SGLang Diffusion 运行时及 ``cosmos-framework``\ （内含 ``libero_native_frame_wise_relative_rot6d.json``）。
-- **权重**：按 :ref:`导出为 Diffusers 格式 <cosmos3-checkpoint-conversion>` 将 RLinf SFT 或 Diffusion-NFT checkpoint 导出为 ``model_diffusers``。导出后 tokenizer 与 processor 文件已包含在内，评测可直接离线运行。
+.. grid:: 2 4 4 4
+   :gutter: 2
 
-国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
+   .. grid-item-card:: 评测基准
+      :text-align: center
 
-.. dropdown:: 精简纯评测安装
+      LIBERO-Spatial（``libero``）
 
-   只做 SGLang 评测、无需 Cosmos3 训练依赖时，可省略 ``--model cosmos3``，并单独克隆 ``cosmos-framework`` 获取归一化统计文件：
+   .. grid-item-card:: 支持模型
+      :text-align: center
 
-   .. code-block:: bash
+      Cosmos3-Edge · Cosmos3-Nano
 
-      bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang
-      git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
+   .. grid-item-card:: 配置目录
+      :text-align: center
 
-启动评测
+      ``evaluations/libero/``
+
+   .. grid-item-card:: 关联训练
+      :text-align: center
+
+      :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>`
+
+安装与运行
+----------
+
+评测需要 4–8 张 NVIDIA A800 / A100 80 GB GPU 以及导出的 ``model_diffusers`` 目录（见 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）；Hugging Face Tab 还需准备本地 ``Wan2.2_VAE.pth`` 权重文件。导出时已将 tokenizer 与 processor 复制到 ``model_diffusers`` 目录内，本地资源就绪后即可离线运行评测。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
+
+.. tab-set::
+
+   .. tab-item:: Cosmos3-Edge（SGLang）
+
+      **1. 安装环境**
+
+      创建纯评测 ``.venv-sglang`` 并克隆 ``cosmos-framework`` 获取动作统计文件（如果已在 :ref:`Cosmos3-Edge Diffusion-NFT <cosmos3-sglang-install>` 中建好 ``.venv-sglang``，直接激活即可）：
+
+      .. code-block:: bash
+
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # 可选：开启后会跳过下载仓库中的 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+
+      **2. 启动评测**
+
+      在 ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 中填写本地路径：
+
+      .. code-block:: yaml
+
+         rollout:
+           model:
+             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
+             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      在仓库根目录启动评测：
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+
+   .. tab-item:: Cosmos3-Nano（SGLang）
+
+      **1. 安装环境**
+
+      创建 ``.venv-sglang`` 并克隆 ``cosmos-framework`` 获取动作统计文件（如已建好 ``.venv-sglang``，直接执行 ``source .venv-sglang/bin/activate`` 激活即可）：
+
+      .. code-block:: bash
+
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # 可选：开启后会跳过下载仓库中的 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+
+      **2. 启动评测**
+
+      在 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml`` 中填写本地路径：
+
+      .. code-block:: yaml
+
+         rollout:
+           model:
+             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
+             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      在仓库根目录启动评测：
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_sglang
+
+   .. tab-item:: Cosmos3-Nano（Hugging Face）
+
+      **1. 安装环境与准备资源**
+
+      安装原生 Hugging Face Cosmos3 环境并下载 Wan 2.2 VAE 权重（如果已在 :doc:`Cosmos3 监督微调 <../../examples/embodied/sft_cosmos3>` 中建好 ``.venv``，直接执行 ``source .venv/bin/activate`` 即可）：
+
+      .. code-block:: bash
+
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
+           --local-dir ./assets/Wan2.2-TI2V-5B
+
+      **2. 启动评测**
+
+      在 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml`` 中填写本地路径：
+
+      .. code-block:: yaml
+
+         rollout:
+           model:
+             model_path: ./assets/cosmos3-nano-policy-liberoall-5k/model_diffusers
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      在仓库根目录启动评测：
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh libero libero_spatial_cosmos3_nano_eval_hf
+
+.. dropdown:: 关键配置
+
+   Cosmos3 LIBERO 评测常用配置项如下：
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 38 62
+
+      * - 配置项
+        - 说明
+      * - ``rollout.model.model_path``
+        - 导出的 ``model_diffusers`` 目录（须包含 ``model_index.json``）。
+      * - ``rollout.model.action_stats_path``
+        - 动作统计文件（``libero_native_frame_wise_relative_rot6d.json``），须与训练一致。
+      * - ``rollout.model.action_normalization``
+        - 动作归一化方式（``quantile_rot``），须与训练一致。
+      * - ``rollout.model.num_action_chunks``
+        - 单次请求返回的动作步数（``16``）；``env.eval.max_steps_per_rollout_epoch`` 须能被这个值整除。
+      * - ``rollout.model.num_inference_steps`` / ``num_frames`` / ``size``
+        - 扩散去噪步数与输入视频尺寸，须与训练一致。
+      * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
+        - 单实例并行度（SGLang Tab）；RLinf 自动按四者乘积推导每个 server 占用的 GPU 数并在 rollout GPU 上切分实例。
+      * - ``rollout.sglang.server.attention_backend``
+        - 注意力后端（SGLang Tab；默认为 ``FA``，未安装 FlashAttention 时改为 ``TORCH_SDPA``）。
+      * - ``rollout.sglang.server.batching_max_size``
+        - 单次请求最多合并多少个相同任务指令的并行环境（SGLang Tab；默认为 ``8``）。
+      * - ``rollout.pipeline_stage_num``
+        - 重叠环境步进与 rollout 推理的流水线阶段数（Edge SGLang 默认 ``1``，Nano SGLang 与 Hugging Face 默认 ``2``）。
+      * - ``session_server.generate_timeout_s``
+        - 单次 HTTP 请求超时秒数（SGLang Tab；``600``）。
+      * - ``env.eval.total_num_envs``
+        - 全部 worker 上的并行环境总数（默认 ``128``）。
+
+评测结果
 --------
 
-Cosmos3-Edge（LIBERO-Spatial）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+使用 ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 在 500 条有序 LIBERO-Spatial 轨迹上实测的独立评测准确率（``eval/success_once``）：
 
-激活 ``.venv-sglang``，在 ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 中填写本地路径：
+.. list-table::
+   :header-rows: 1
+   :widths: 34 34 16 16
 
-.. code-block:: yaml
+   * - Checkpoint
+     - 配置
+     - 轨迹数
+     - ``eval/success_once``
+   * - Cosmos3-Edge（10k LIBERO-all SFT）
+     - ``libero_spatial_cosmos3_edge_eval_sglang``
+     - 500
+     - 83.4%
+   * - Cosmos3-Edge（50 步 Diffusion-NFT EMA）
+     - ``libero_spatial_cosmos3_edge_eval_sglang``
+     - 500
+     - **98.0%**
 
-   rollout:
-     model:
-       model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
-       action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+在 8 张 GPU 上运行 500 条 LIBERO-Spatial 轨迹（128 个并行环境）时，SGLang 合批推理与流水线并行的吞吐加速比如下：
 
-在仓库根目录启动评测：
+.. list-table::
+   :header-rows: 1
+   :widths: 34 34 32
 
-.. code-block:: bash
+   * - ``batching_max_size``
+     - ``pipeline_stage_num``
+     - 相对吞吐
+   * - 1
+     - 16
+     - 1.00×
+   * - 2
+     - 8
+     - 1.73×
+   * - 4
+     - 4
+     - 2.65×
+   * - 8
+     - 2
+     - **3.33×**
 
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang
+将相同任务指令的并行环境合批推理并重叠 CPU 环境步进与 GPU 扩散去噪，评测成功率保持不变；在 32 个并行环境（128 条轨迹）下，``batching_max_size: 8`` 与 ``pipeline_stage_num: 2`` 的相对吞吐为 **1.80×**。
 
-也可以不修改 YAML，直接在命令行覆盖这两个路径：
+在 YAML 中设置 ``env.eval.video_cfg.save_video: true`` 可将评测视频保存到 ``<log_path>/video/eval``。LIBERO 轨迹计数规则见 :ref:`LIBERO 评测配置 <libero-eval-config>`，指标定义见 :doc:`../reference/results`。
 
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_edge_eval_sglang \
-     rollout.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
-     rollout.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
-
-Cosmos3-Nano（LIBERO-Spatial）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-在 ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml`` 中填写 ``rollout.model.model_path`` 与 ``rollout.model.action_stats_path`` 后启动：
-
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang \
-     rollout.model.model_path=./model_diffusers \
-     rollout.model.action_stats_path=./libero_native_frame_wise_relative_rot6d.json \
-     env.eval.total_num_envs=128
-
-默认配置为 ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml``\ （每张 GPU 启动一个 SGLang server），按 GPU 数量与显存调整 ``env.eval.total_num_envs``\ （例如 8 卡设 ``128``）。转换 checkpoint 时已将 tokenizer 复制到 ``model_diffusers/text_tokenizer/``，评测阶段离线运行，无需访问 Hugging Face。
-
-.. note::
-
-   如果不用 SGLang，可激活 ``.venv``，在 ``evaluations/libero/libero_spatial_cosmos3_eval_hf.yaml`` 中填写本地模型、VAE 与统计文件路径，运行 ``bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_hf`` 启动原生 Hugging Face 评测。
-
-评测输出与效果
---------------
-
-查看 ``logs/<时间戳>-<config>/eval_embodiment.log``，确认依次出现以下四个节点：
-
-1. 启动 server：``Launching sglang server (version=..., server_type=embodied): ...``
-2. server 就绪：``sglang server ready at http://...``
-3. 逐 episode 输出：``[libero eval] task_id=.., trial_id=.., success=..``
-4. 汇总表格：输出 ``eval/success_once``、``eval/success_at_end`` 与 ``eval/num_trajectories``\ （完整 LIBERO-Spatial 评测共 500 条轨迹）
-
-如需保存评测视频，在 YAML 中设置 ``env.eval.video_cfg.save_video: true``，视频会写入 ``<log_path>/video/eval``。LIBERO 轨迹计数规则见 :ref:`LIBERO 评测配置 <libero-eval-config>`，日志与指标格式见 :doc:`../reference/results`。
-
-相关参数说明
-------------
-
-模型、SGLang 并行度与 LIBERO 评测常用配置项：
+常见问题
+--------
 
 .. list-table::
    :header-rows: 1
    :widths: 38 62
 
-   * - 参数
-     - 说明
-   * - ``rollout.model.model_path``
-     - 导出的 ``model_diffusers`` 目录（须包含 ``model_index.json``）。
-   * - ``rollout.model.action_stats_path``
-     - 与训练一致的 quantile 归一化统计文件（``*_rot6d.json``）。
-   * - ``rollout.model.action_normalization``
-     - 动作归一化方式（``quantile_rot``），须与训练一致。
-   * - ``rollout.model.num_action_chunks``
-     - 单次推理返回的动作步数（16）；``env.eval.max_steps_per_rollout_epoch`` 必须是这个值的整数倍。
-   * - ``rollout.model.num_inference_steps`` / ``num_frames`` / ``size``
-     - 扩散去噪步数与输入视频尺寸，须与训练一致。
-   * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
-     - 单实例并行度（支持 DP、TP、SP 与 CFG 并行）。省略 ``rollout.sglang.server.num_gpus``，RLinf 会按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导每个 server 占用的 GPU 数，并在 rollout GPU 上自动切分实例。
-   * - ``rollout.sglang.server.attention_backend``
-     - 推理注意力后端（示例默认为 ``FA``；机器未装 FlashAttention 时改为 ``TORCH_SDPA``）。
-   * - ``rollout.sglang.server.batching_max_size``
-     - 单次批量推理中，最多将多少个相同任务指令的并行环境合并为一个请求（示例默认为 8）。
-   * - ``session_server.generate_timeout_s``
-     - 单次 HTTP 请求超时秒数，建议设为 ``600``。
-   * - ``env.eval.total_num_envs``
-     - 全部 worker 上的并行 LIBERO 环境总数。
-
-常见问题与注意事项
-------------------
-
-Cosmos3 SGLang 评测常见报错与处理方式：
-
-.. list-table::
-   :header-rows: 1
-   :widths: 40 60
-
    * - 现象
      - 处理
-   * - SGLang 找不到模型组件
+   * - SGLang 找不到模型组件（SGLang Tab）
      - 确认 ``rollout.model.model_path`` 指向包含 ``model_index.json`` 的 ``model_diffusers`` 目录。
    * - 动作异常或成功率接近 0
-     - 核对 ``action_normalization``、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否与训练一致。
-   * - 首批请求 HTTP 超时
+     - 核对 ``action_normalization``\ （``quantile_rot``）、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否与训练一致（Hugging Face Tab 还需核对 ``wan_vae_path``）。
+   * - 首批请求 HTTP 超时（SGLang Tab）
      - 调大 ``session_server.generate_timeout_s`` 与 ``session_server.http_max_retries``。
-   * - 本地请求被代理拦截
+   * - 本地请求被代理拦截（SGLang Tab）
      - 启动前导出 ``NO_PROXY=127.0.0.1,localhost``。
    * - LIBERO 渲染报错
-     - ``run_eval.sh`` 默认使用 EGL；无 EGL 的机器请导出 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
+     - ``run_eval.sh`` 默认使用 EGL；无 EGL 时导出 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
    * - 异常退出后 GPU 未释放
-     - 用 ``nvidia-smi`` 检查是否仍有残留 rollout worker 或 SGLang server 进程；独占机器上可执行 ``ray stop`` 清理 Ray 会话（共享机器上先用 ``ray status`` 确认无他人任务，因为 ``ray stop`` 会影响整机）。
+     - 用 ``nvidia-smi`` 检查残留进程；独占机器上执行 ``ray stop`` 清理（共享机器上先执行 ``ray status`` 确认无他人任务，因为 ``ray stop`` 会影响整机）。
 
 相关文档
-~~~~~~~~
+--------
 
-- :doc:`Cosmos3 监督微调与 NFT 训练 </rst_source/examples/embodied/sft_cosmos3>`：在评测前完成 Cosmos3 SFT 与 Diffusion-NFT 训练。
-- :doc:`LIBERO 评测指南 </rst_source/evaluations/guides/libero>`：查看完整测试集覆盖规则以及 LIBERO-PRO / LIBERO-PLUS 评测方式。
-- :doc:`评测配置参考 </rst_source/evaluations/reference/configuration>`：查看 ``env.eval`` 与评测通用配置字段。
-- :doc:`评测结果与日志 </rst_source/evaluations/reference/results>`：了解日志结构、汇总指标与视频输出。
-- :doc:`Worker Placement 策略 </rst_source/concepts/placement>`：配置 env 与 rollout worker 的 GPU 分配方式。
+- :doc:`Cosmos3 监督微调 </rst_source/examples/embodied/sft_cosmos3>`：训练 Cosmos3-Edge 或 Cosmos3-Nano SFT 权重并导出 ``model_diffusers`` 目录。
+- :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>`：使用 SGLang rollout 后端对 Cosmos3-Edge 做 Diffusion-NFT 训练。
+- :doc:`LIBERO 评测指南 </rst_source/evaluations/guides/libero>`：LIBERO 测试集覆盖规则以及 LIBERO-PRO / LIBERO-PLUS 评测。
+- :doc:`评测配置参考 </rst_source/evaluations/reference/configuration>`：``env.eval`` 字段说明。
+- :doc:`评测结果与日志 </rst_source/evaluations/reference/results>`：评测指标定义与视频输出目录说明。

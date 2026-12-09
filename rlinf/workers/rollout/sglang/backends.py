@@ -24,10 +24,6 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import aiohttp
 from omegaconf import OmegaConf
-from sglang.srt.managers.io_struct import (
-    ReleaseMemoryOccupationReqInput,
-    ResumeMemoryOccupationReqInput,
-)
 
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
@@ -107,11 +103,15 @@ class SGLangEngineBackend(RolloutBackend):
         )
 
     async def offload(self, tags: Optional[list[str]] = None) -> None:
+        from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
+
         await self.engine.tokenizer_manager.release_memory_occupation(
             obj=ReleaseMemoryOccupationReqInput(tags=tags)
         )
 
     async def onload(self, tags: Optional[list[str]] = None) -> None:
+        from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
+
         await self.engine.tokenizer_manager.resume_memory_occupation(
             obj=ResumeMemoryOccupationReqInput(tags=tags)
         )
@@ -144,7 +144,10 @@ class SGLangEngineBackend(RolloutBackend):
         return RolloutEngineStats(**state)
 
     def shutdown(self) -> None:
-        self.engine.shutdown()
+        engine = self._engine
+        self._engine = None
+        if engine is not None:
+            engine.shutdown()
 
 
 class SGLangServerBackend(RolloutBackend):
@@ -259,7 +262,9 @@ class SGLangServerBackend(RolloutBackend):
                     self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
                 )
             }
-        expose_to_router = session_server_enabled or self._expose_to_router
+        expose_to_router = (
+            session_server_enabled and self._server_type == "srt"
+        ) or self._expose_to_router
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
@@ -371,27 +376,27 @@ class SGLangServerBackend(RolloutBackend):
             {"new_version": str(version), "abort_all_requests": False},
         )
 
-    async def offload(self, tags: Optional[list[str]] = None) -> None:
+    async def offload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
-            await self.http_client.async_run_task_method(
+            return await self.http_client.async_run_task_method(
                 io_struct.TaskMethodInput(
                     method_name="release_memory_occupation",
                     kwargs={"tags": tags},
                 )
             )
-            return
         await self.http_client.async_release_memory_occupation(tags=tags)
+        return None
 
-    async def onload(self, tags: Optional[list[str]] = None) -> None:
+    async def onload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
-            await self.http_client.async_run_task_method(
+            return await self.http_client.async_run_task_method(
                 io_struct.TaskMethodInput(
                     method_name="resume_memory_occupation",
                     kwargs={"tags": tags},
                 )
             )
-            return
         await self.http_client.async_resume_memory_occupation(tags=tags)
+        return None
 
     async def abort_generation(self) -> None:
         await self.http_client.async_abort_generation(
@@ -413,24 +418,32 @@ class SGLangServerBackend(RolloutBackend):
 
     async def async_shutdown(self) -> None:
         """Close the HTTP session cleanly and terminate the server subprocess."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
-        if self._process is not None:
-            self._process.terminate()
-            self._process = None
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                await client.aclose()
+        finally:
+            if self._process is not None:
+                proc = self._process
+                self._process = None
+                proc.terminate()
 
     def shutdown(self) -> None:
-        if self._client is not None:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._client.aclose())
-            except RuntimeError:
-                asyncio.run(self._client.aclose())
-            self._client = None
-        if self._process is not None:
-            self._process.terminate()
-            self._process = None
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(client.aclose())
+                except RuntimeError:
+                    asyncio.run(client.aclose())
+        finally:
+            if self._process is not None:
+                proc = self._process
+                self._process = None
+                proc.terminate()
 
 
 def make_backend(

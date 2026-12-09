@@ -75,6 +75,42 @@ def _watch_parent(parent_pid: int) -> None:
             _kill_own_group()
 
 
+def _apply_embodied_keep_alive_from_env() -> None:
+    """Forward ``SGLANG_TIMEOUT_KEEP_ALIVE`` to ``uvicorn.run`` for embodied servers.
+
+    ``sglang.srt`` reads ``SGLANG_TIMEOUT_KEEP_ALIVE`` natively, whereas
+    ``sglang.multimodal_gen`` invokes ``uvicorn.run`` without
+    ``timeout_keep_alive`` (keeping uvicorn's 5 s default).
+    """
+    raw = os.environ.get("SGLANG_TIMEOUT_KEEP_ALIVE")
+    if not raw:
+        return
+    try:
+        keep_alive = int(raw)
+    except ValueError:
+        get_logger().warning(
+            "Ignoring invalid SGLANG_TIMEOUT_KEEP_ALIVE=%r; expected a positive integer.",
+            raw,
+        )
+        return
+    if keep_alive <= 0:
+        return
+
+    import functools
+
+    import uvicorn
+
+    orig_run = getattr(uvicorn.run, "_rlinf_orig_run", uvicorn.run)
+
+    @functools.wraps(orig_run)
+    def _run_with_keep_alive(*args, **kwargs):
+        kwargs.setdefault("timeout_keep_alive", keep_alive)
+        return orig_run(*args, **kwargs)
+
+    _run_with_keep_alive._rlinf_orig_run = orig_run
+    uvicorn.run = _run_with_keep_alive
+
+
 def _run_sglang_server(
     server_type: str,
     server_args_kwargs: dict,
@@ -135,27 +171,35 @@ def _run_sglang_server(
     # metadata discovery hangs.
     with no_proxy_env():
         if server_type == "embodied":
-            from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
-            from sglang.multimodal_gen.runtime.server_args import (
-                ServerArgs,
-                set_global_server_args,
-            )
-
-            server_args_kwargs["master_port"] = dist_port
-            server_args = ServerArgs.from_kwargs(**server_args_kwargs)
-            server_args.scheduler_ports = server_args_kwargs["scheduler_ports"]
-            server_args.scheduler_port = server_args.scheduler_ports[0]
-            set_global_server_args(server_args)
-            if apply_rlinf_patch:
-                from rlinf.hybrid_engines.sglang.common import embodied_scheduler
-
-                dispatch_launch(
-                    server_args,
-                    run_scheduler_process_func=embodied_scheduler.run_scheduler_process,
-                    app_factory=embodied_scheduler.create_app,
+            try:
+                _apply_embodied_keep_alive_from_env()
+                from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
+                from sglang.multimodal_gen.runtime.server_args import (
+                    ServerArgs,
+                    set_global_server_args,
                 )
-            else:
-                dispatch_launch(server_args)
+
+                server_args_kwargs["master_port"] = dist_port
+                server_args = ServerArgs.from_kwargs(**server_args_kwargs)
+                server_args.scheduler_ports = server_args_kwargs["scheduler_ports"]
+                server_args.scheduler_port = server_args.scheduler_ports[0]
+                set_global_server_args(server_args)
+                if apply_rlinf_patch:
+                    from rlinf.hybrid_engines.sglang.common import embodied_scheduler
+
+                    dispatch_launch(
+                        server_args,
+                        run_scheduler_process_func=embodied_scheduler.run_scheduler_process,
+                        app_factory=embodied_scheduler.create_app,
+                    )
+                else:
+                    dispatch_launch(server_args)
+            except Exception as e:  # pragma: no cover — surface to parent
+                try:
+                    ready_pipe.send(repr(e))
+                except Exception:
+                    pass
+                raise
         else:
             if apply_rlinf_patch:
                 # Must precede the launch_server import below: the Patcher
@@ -366,76 +410,87 @@ class SGLangServerProcess:
         ctx = mp.get_context("spawn")
         parent_pipe, child_pipe = ctx.Pipe(duplex=False)
         self._ready_pipe = parent_pipe
-        proc = ctx.Process(
-            target=_run_sglang_server,
-            args=(
-                self._server_type,
-                server_kwargs,
-                dist_port,
-                child_pipe,
-            ),
-            kwargs={
-                "apply_rlinf_patch": self._apply_rlinf_patch,
-                "dist_init_addr": self._dist_init_addr,
-                "extra_env": self._extra_env,
-                "parent_pid": os.getpid(),
-            },
-            daemon=False,
-        )
-        proc.start()
+        try:
+            proc = ctx.Process(
+                target=_run_sglang_server,
+                args=(
+                    self._server_type,
+                    server_kwargs,
+                    dist_port,
+                    child_pipe,
+                ),
+                kwargs={
+                    "apply_rlinf_patch": self._apply_rlinf_patch,
+                    "dist_init_addr": self._dist_init_addr,
+                    "extra_env": self._extra_env,
+                    "parent_pid": os.getpid(),
+                },
+                daemon=False,
+            )
+            proc.start()
+            self._server_proc = proc
+            self._server_port = http_port
+        except BaseException:
+            try:
+                child_pipe.close()
+            except OSError:
+                pass
+            self.terminate()
+            raise
         # We hand the write end to the child; close ours so the read end
         # signals EOF if the child dies before sending anything.
         child_pipe.close()
+        try:
+            if self._advertise_host is None:
+                import ray.util
 
-        self._server_proc = proc
-        self._server_port = http_port
-        if self._advertise_host is None:
-            import ray.util
+                self._advertise_host = ray.util.get_node_ip_address()
 
-            self._advertise_host = ray.util.get_node_ip_address()
+            if self._node_rank == 0:
+                try:
+                    # Readiness is probed from this process; loopback is
+                    # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
+                    _wait_for_http_health(
+                        host="127.0.0.1",
+                        port=http_port,
+                        is_alive=lambda: self._server_proc.is_alive(),
+                    )
+                except RuntimeError as e:
+                    # If the child exited, include the error it wrote to the
+                    # pipe (launch_server level only; scheduler tracebacks are
+                    # in this log).
+                    child_failure = self.poll_child_failure()
+                    self._log_error(f"sglang server failed to become healthy: {e!r}")
+                    self.terminate()
+                    if child_failure is not None:
+                        exitcode, child_error = child_failure
+                        raise RuntimeError(
+                            f"{e} Child process exited with code {exitcode}: "
+                            f"{child_error or '<no exception captured>'}. See the "
+                            f"worker log for the child's full traceback."
+                        ) from e
+                    raise
+                self._log_info(f"sglang server ready at {self.get_server_url()}")
+                return
 
-        if self._node_rank == 0:
-            try:
-                # Readiness is probed from this process; loopback is
-                # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
-                _wait_for_http_health(
-                    host="127.0.0.1",
-                    port=http_port,
-                    is_alive=lambda: self._server_proc.is_alive(),
+            # Non-entry: launch_server never returns here and readiness is the
+            # entry's /health; only check that the child survived spawn.
+            time.sleep(2.0)
+            if not proc.is_alive():
+                msg = (
+                    f"sglang server subprocess on node_rank {self._node_rank} of "
+                    f"{self._nnodes} exited during spawn; see the worker log."
                 )
-            except RuntimeError as e:
-                # If the child exited, include the error it wrote to the
-                # pipe (launch_server level only; scheduler tracebacks are
-                # in this log).
-                child_failure = self.poll_child_failure()
-                self._log_error(f"sglang server failed to become healthy: {e!r}")
+                self._log_error(msg)
                 self.terminate()
-                if child_failure is not None:
-                    exitcode, child_error = child_failure
-                    raise RuntimeError(
-                        f"{e} Child process exited with code {exitcode}: "
-                        f"{child_error or '<no exception captured>'}. See the "
-                        f"worker log for the child's full traceback."
-                    ) from e
-                raise
-            self._log_info(f"sglang server ready at {self.get_server_url()}")
-            return
-
-        # Non-entry: launch_server never returns here and readiness is the
-        # entry's /health; only check that the child survived spawn.
-        time.sleep(2.0)
-        if not proc.is_alive():
-            msg = (
-                f"sglang server subprocess on node_rank {self._node_rank} of "
-                f"{self._nnodes} exited during spawn; see the worker log."
+                raise RuntimeError(msg)
+            self._log_info(
+                f"sglang server node_rank={self._node_rank}/{self._nnodes} spawned; "
+                f"readiness is delegated to the entry node's /health."
             )
-            self._log_error(msg)
+        except BaseException:
             self.terminate()
-            raise RuntimeError(msg)
-        self._log_info(
-            f"sglang server node_rank={self._node_rank}/{self._nnodes} spawned; "
-            f"readiness is delegated to the entry node's /health."
-        )
+            raise
 
     def is_child_alive(self) -> bool:
         """Whether the sglang server subprocess is still running."""
@@ -508,22 +563,27 @@ class SGLangServerProcess:
     def terminate(self) -> None:
         """Terminate the sglang server subprocess (and its process group)."""
         proc = self._server_proc
-        if proc is None:
-            return
-        self._log_info(f"Shutting down sglang server pid={proc.pid}.")
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            proc.terminate()
-        proc.join(timeout=10)
-        if proc.is_alive():  # pragma: no cover — best-effort kill
+        if proc is not None:
+            self._log_info(f"Shutting down sglang server pid={proc.pid}.")
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
-                proc.kill()
-            proc.join(timeout=5)
-        self._server_proc = None
-        self._server_port = None
+                proc.terminate()
+            proc.join(timeout=10)
+            if proc.is_alive():  # pragma: no cover — best-effort kill
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+                proc.join(timeout=5)
+            self._server_proc = None
+            self._server_port = None
+        if self._ready_pipe is not None:
+            try:
+                self._ready_pipe.close()
+            except OSError:
+                pass
+            self._ready_pipe = None
 
 
 def _assert_embodied_sglang_supports_rlinf_patch() -> None:

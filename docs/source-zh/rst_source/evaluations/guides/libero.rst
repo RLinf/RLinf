@@ -299,10 +299,10 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       * - ``libero_spatial_dreamzero_eval_sglang.yaml``
         - Spatial
         - DreamZero（SGLang 后端）
-      * - ``libero_spatial_cosmos3_eval_sglang.yaml``
+      * - ``libero_spatial_cosmos3_nano_eval_sglang.yaml``
         - Spatial
         - Cosmos3-Nano（SGLang 后端）
-      * - ``libero_spatial_cosmos3_eval_hf.yaml``
+      * - ``libero_spatial_cosmos3_nano_eval_hf.yaml``
         - Spatial
         - Cosmos3-Nano（HF 后端）
       * - ``libero_spatial_cosmos3_edge_eval_sglang.yaml``

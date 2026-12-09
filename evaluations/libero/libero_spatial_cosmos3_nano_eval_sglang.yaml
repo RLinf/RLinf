@@ -20,7 +20,7 @@ runner:
   logger:
     log_path: "../results"
     project_name: rlinf
-    experiment_name: "libero_spatial_eval_cosmos3_sglang"
+    experiment_name: "libero_spatial_eval_cosmos3_nano_sglang"
     logger_backends: ["tensorboard"]
 
   max_epochs: 1
@@ -55,10 +55,6 @@ rollout:
   rollout_backend: "sglang"
   enable_offload: False
   pipeline_stage_num: 2
-  return_logprobs: false
-  sampling_params:
-    do_sample: false
-    max_new_tokens: 1
 
   router:
     enable: false

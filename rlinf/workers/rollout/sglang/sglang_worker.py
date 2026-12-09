@@ -116,6 +116,7 @@ class SGLangWorker(Worker):
         # Weight version of this instance (advanced training step count).
         self._weight_version: int = 0
         self._is_offloaded: bool = False
+        self._fully_offloaded: bool = False
         # Pause mode of the current pause, None when not paused. Remembered
         # so continue_generation knows what to resume.
         self._pause_mode: Optional[str] = None
@@ -397,7 +398,12 @@ class SGLangWorker(Worker):
                 f"got {visible_devices}; group rollout placement per instance"
             )
 
-        server_args = OmegaConf.to_container(sglang_cfg.server, resolve=True)
+        raw_server_cfg = sglang_cfg.get("server", None)
+        if raw_server_cfg is None:
+            raise ValueError(
+                "Embodied SGLang requires a rollout.sglang.server configuration block."
+            )
+        server_args = OmegaConf.to_container(raw_server_cfg, resolve=True)
         server_args["num_gpus"] = num_gpus
         needs_rlinf_patch = bool(
             not self.only_eval
@@ -434,9 +440,11 @@ class SGLangWorker(Worker):
 
         self.log_info(f"Stopping SGLang worker {self._rank} ...")
         if self._backend is not None:
-            await self._backend.async_shutdown()
+            backend = self._backend
             self._backend = None
+            await backend.async_shutdown()
         self._is_offloaded = False
+        self._fully_offloaded = False
         self.log_info(f"SGLang worker {self._rank} stopped.")
 
     async def _validate_weight_at_first(self):
@@ -570,20 +578,24 @@ class SGLangWorker(Worker):
         else:
             await self._backend.initialize()
         self.log_info(f"SGLang worker {self._rank} initialized.")
-        if self._server_type == "srt":
-            if self.weight_reload == "sync":
-                if self._cfg_rollout.validate_weight:
-                    await self._validate_weight_at_first()
-                if self._placement.is_collocated:
-                    await self.offload_engine()
-                if self._use_auto_scheduler:
-                    asyncio.create_task(self._scheduler.main_loop())
-            elif self.weight_reload == "cpu":
-                if self._placement.is_collocated:
-                    await self.offload_engine()
-        else:
-            if self.enable_offload and not self.only_eval:
-                await self.offload_model()
+        try:
+            if self._server_type == "srt":
+                if self.weight_reload == "sync":
+                    if self._cfg_rollout.validate_weight:
+                        await self._validate_weight_at_first()
+                    if self._placement.is_collocated:
+                        await self.offload_engine()
+                    if self._use_auto_scheduler:
+                        asyncio.create_task(self._scheduler.main_loop())
+                elif self.weight_reload == "cpu":
+                    if self._placement.is_collocated:
+                        await self.offload_engine()
+            else:
+                if self.enable_offload and not self.only_eval:
+                    await self.offload_model()
+        except BaseException:
+            await self._shutdown_backend_quietly()
+            raise
 
     async def _initialize_multi_node_server_backend(self) -> None:
         """Server-backend init with instance-wide readiness signaling.
@@ -621,7 +633,7 @@ class SGLangWorker(Worker):
                     self, self._placement, ready=True, timeout_s=300.0
                 )
             except BaseException:
-                self._shutdown_backend_quietly()
+                await self._shutdown_backend_quietly()
                 raise
             return
         await self._backend.initialize()
@@ -633,13 +645,17 @@ class SGLangWorker(Worker):
                 poll_child_failure=self._backend.poll_server_process_failure,
             )
         except BaseException:
-            self._shutdown_backend_quietly()
+            await self._shutdown_backend_quietly()
             raise
 
-    def _shutdown_backend_quietly(self) -> None:
+    async def _shutdown_backend_quietly(self) -> None:
         """Shut the backend down without masking the in-flight error."""
+        if self._backend is None:
+            return
+        backend = self._backend
+        self._backend = None
         try:
-            self._backend.shutdown()
+            await backend.async_shutdown()
         except Exception:
             self.log_warning(
                 "Backend shutdown after an initialization failure raised; "
@@ -683,17 +699,54 @@ class SGLangWorker(Worker):
 
     async def offload_model(self, tags: Optional[list[str]] = None) -> None:
         """Offload embodied SGLang server modules to CPU."""
-        if self._backend is None or self._is_offloaded:
+        if (
+            not self._is_model_instance_entry
+            or self._backend is None
+            or self._fully_offloaded
+        ):
             return
-        await self._backend.offload(tags=tags)
-        self._is_offloaded = True
+        try:
+            res = await self._backend.offload(tags=tags)
+        except BaseException:
+            # Partial offload may already have moved modules before failing.
+            self._is_offloaded = True
+            self._fully_offloaded = False
+            raise
+        if tags is None or "weights" in tags:
+            self._is_offloaded = True
+            self._fully_offloaded = True
+        else:
+            self._fully_offloaded = False
+            if isinstance(res, dict) and "offloaded" in res:
+                self._is_offloaded = bool(res["offloaded"])
+            else:
+                self._is_offloaded = True
 
     async def reload_model(self, tags: Optional[list[str]] = None) -> None:
         """Restore offloaded embodied SGLang server modules back to GPU."""
-        if self._backend is None or not self._is_offloaded:
+        if (
+            not self._is_model_instance_entry
+            or self._backend is None
+            or not self._is_offloaded
+        ):
             return
-        await self._backend.onload(tags=tags)
-        self._is_offloaded = False
+        try:
+            res = await self._backend.onload(tags=tags)
+        except BaseException:
+            # Partial reload may already have restored some modules to GPU.
+            self._is_offloaded = True
+            self._fully_offloaded = False
+            raise
+        if tags is None or "weights" in tags:
+            self._is_offloaded = False
+            self._fully_offloaded = False
+        elif isinstance(res, dict):
+            if "offloaded" in res:
+                self._is_offloaded = bool(res["offloaded"])
+            if not self._is_offloaded or bool(res.get("resumed")):
+                self._fully_offloaded = False
+        else:
+            self._fully_offloaded = False
 
     async def abort_generation(self):
         """Abort the generation."""
@@ -720,7 +773,7 @@ class SGLangWorker(Worker):
             raise RuntimeError("Standalone evaluation has no actor to synchronize")
         if not self._is_model_instance_entry:
             return None
-        if self.enable_offload:
+        if self.enable_offload or self._is_offloaded:
             await self.reload_model()
         result = await self._backend.sync_weights(pause_mode=self._pause_mode)
         if isinstance(result, dict) and "version" in result:

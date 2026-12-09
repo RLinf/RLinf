@@ -6739,6 +6739,7 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     worker = object.__new__(EnvWorker)
     worker.eval_env_list = [base]
     worker.should_stop = False
+    worker._active_proxy_eval_tasks = {}
     worker._logger = logging.getLogger("arx5-cleanup-test")
     worker._stacklevel = 1
 
@@ -6956,6 +6957,10 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
             return self._value
 
     runner = object.__new__(EmbodiedEvalRunner)
+    runner.session_server = None
+    runner.session_router = None
+    runner._session_stopped = False
+    runner._session_serve_handles = []
     runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
     runner.metric_logger = SimpleNamespace(
         log_path=str(tmp_path),
@@ -6999,6 +7004,7 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
     ]
     worker.should_stop = False
     worker._eval_future = None
+    worker._active_proxy_eval_tasks = {}
     worker._logger = logging.getLogger("eval-close-stages-test")
     worker._stacklevel = 1
 

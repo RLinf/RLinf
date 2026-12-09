@@ -4,9 +4,7 @@ DreamZero SGLang 评测
 概览
 ----
 
-通过 RLinf 的 SGLang embodied 后端，使用 SGLang 原生 Diffusers 格式的 DreamZero checkpoint 在 LIBERO 上评测 DreamZero。
-
-与 :doc:`../../examples/embodied/sft_dreamzero` 中的原生评测相比，SGLang 具身后端在独立的 SGLang Diffusion server 进程中运行 DreamZero 网络。RLinf 按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导每个 server 的 GPU 数并拉起对应实例，在 CPU 侧运行 DreamZero 观测变换、向 ``/v1/actions/generations`` 发送请求，并将返回的动作块反归一化后送入 LIBERO。
+使用 SGLang rollout 后端在 LIBERO-Spatial 上评测 Diffusers 格式的 DreamZero checkpoint（``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``）。RLinf 会按并行度在 rollout GPU 上自动拉起 SGLang server，在 CPU 侧完成观测变换，并将返回的 16 步动作块反归一化后送入 LIBERO。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -19,7 +17,7 @@ DreamZero SGLang 评测
    .. grid-item-card:: 支持模型
       :text-align: center
 
-      DreamZero WAN2.2-5B（SGLang 后端）
+      DreamZero WAN2.2-5B（SGLang rollout）
 
    .. grid-item-card:: 配置目录
       :text-align: center
@@ -34,7 +32,7 @@ DreamZero SGLang 评测
 安装与运行
 ----------
 
-DreamZero SGLang 评测需要 CUDA 13.0 及以上版本，以及 1–8 张 80 GB NVIDIA GPU（可按需通过 TP、SP 或 CFG 并行扩展单实例卡数）。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 GitHub 镜像见 :doc:`安装 </rst_source/start/installation>`。
+DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 GB GPU。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
 
 .. tab-set::
 
@@ -42,17 +40,14 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本，以及 1–8 张 80 GB
 
       **1. 安装环境**
 
-      克隆 RLinf 并安装 LIBERO 与 DreamZero 依赖；如果环境中未包含 ``RLinf/dreamzero``，一并克隆并导出 ``DREAMZERO_PATH``：
+      安装 LIBERO 与 DreamZero 依赖（脚本会自动将 ``dreamzero0/dreamzero`` 安装到 ``.venv-dreamzero`` 中）：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
-         bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero
-         source .venv-dreamzero/bin/activate
-         git clone https://github.com/RLinf/dreamzero.git ../dreamzero
-         export DREAMZERO_PATH="$PWD/../dreamzero"
+         bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
 
-      DreamZero 的 SGLang 服务支持在 `sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_ 中维护，拉取该分支并安装 ``diffusion`` extra：
+      拉取支持 DreamZero 推理服务的 SGLang 分支（`sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_）并安装 ``diffusion`` extra：
 
       .. code-block:: bash
 
@@ -70,77 +65,86 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本，以及 1–8 张 80 GB
          hf download RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers \
            --local-dir ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
-      .. dropdown:: 生成自定义 ``metadata.json``
-
-         checkpoint 中默认包含 ``experiment_cfg/metadata.json``。如果待测权重缺少该文件，可从 LIBERO 数据集生成并在启动时追加 ``rollout.model.metadata_json_path=./assets/metadata.json``：
-
-         .. code-block:: bash
-
-            python toolkits/lerobot/generate_dreamzero_metadata.py \
-              --preset libero_sim \
-              --dataset-root ./data/libero \
-              --output-metadata ./assets/metadata.json
-
       **3. 启动评测**
 
-      在仓库根目录启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地权重目录并启动评测：
 
       .. code-block:: bash
 
          bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
            rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
-相关参数说明
-------------
+.. dropdown:: 生成自定义 ``metadata.json``
+
+   官方权重已包含 ``experiment_cfg/metadata.json``。如果待测权重缺少这个文件，可从 LIBERO 数据集生成并在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中将 ``rollout.model.metadata_json_path`` 设为 ``./assets/metadata.json``：
+
+   .. code-block:: bash
+
+      python toolkits/lerobot/generate_dreamzero_metadata.py \
+        --preset libero_sim \
+        --dataset-root ./data/libero \
+        --output-metadata ./assets/metadata.json
+
+.. dropdown:: 关键配置与并行设置
+
+   ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 常用配置项如下：
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 38 62
+
+      * - 配置项
+        - 说明
+      * - ``rollout.rollout_backend`` / ``rollout.sglang.serving_mode``
+        - 保持 ``sglang`` 与 ``embodied``，启用 SGLang rollout 后端。
+      * - ``rollout.sglang.server.pipeline_config.default_num_inference_steps``
+        - SGLang server 侧 DreamZero 去噪步数（默认 ``16``）。
+      * - ``rollout.sglang.server.pipeline_config.cfg_scale``
+        - classifier-free guidance 系数（默认 ``5.0``）。
+      * - ``rollout.sglang.server.tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
+        - 单实例张量并行、序列并行与 CFG 并行度；RLinf 自动按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 推导每个 server 占用的 GPU 数。
+      * - ``rollout.model.model_path``
+        - SGLang 加载的 DreamZero Diffusers checkpoint 目录。
+      * - ``rollout.model.metadata_json_path``
+        - 动作推理前后归一化所用的统计文件。
+      * - ``rollout.model.num_action_chunks``
+        - 单次请求返回的动作步数（``16``）；``env.eval.max_steps_per_rollout_epoch`` 须能被这个值整除。
+      * - ``session_server.generate_timeout_s`` / ``http_max_retries``
+        - 单次 HTTP 请求超时秒数（``600``）与评测阶段重试次数（``5``）。
+
+   例如，每个 SGLang server 使用两卡序列并行（TP 与 CFG 保持为 ``1``）时，在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中修改：
+
+   .. code-block:: yaml
+
+      rollout:
+        sglang:
+          server:
+            sp_degree: 2
+
+评测结果
+--------
+
+`RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers <https://huggingface.co/RLinf/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers>`_\ （由 18,000 步 SFT checkpoint 转换而来，第 3,000–21,000 步完整评测曲线见 :doc:`DreamZero SFT <../../examples/embodied/sft_dreamzero>`）在 LIBERO-Spatial 上的参考评测结果如下：
 
 .. list-table::
    :header-rows: 1
-   :widths: 38 62
+   :widths: 32 32 18 18
 
-   * - 字段
-     - 作用
-   * - ``rollout.rollout_backend: sglang``
-     - 选择 SGLang rollout 后端。
-   * - ``rollout.sglang.serving_mode: embodied``
-     - 启用具身 SGLang rollout。
-   * - ``rollout.sglang.server.pipeline_config.default_num_inference_steps``
-     - server 侧 DreamZero 去噪步数。
-   * - ``rollout.sglang.server.pipeline_config.cfg_scale``
-     - 动作推理的 classifier-free guidance 系数。
-   * - ``rollout.sglang.server.cfg_parallel_degree``
-     - 设为 ``2`` 时将 CFG 正负分支切分到不同 rank。
-   * - ``rollout.sglang.server.tp_size``
-     - DreamZero DiT 的 tensor 并行度。
-   * - ``rollout.sglang.server.sp_degree``
-     - DreamZero DiT 注意力序列并行度。
-   * - ``rollout.model.model_path``
-     - SGLang 加载的 DreamZero Diffusers checkpoint 目录。
-   * - ``rollout.model.metadata_json_path``
-     - 动作推理前后归一化所用的统计文件。
-   * - ``rollout.model.num_action_chunks``
-     - 单次请求返回的动作步数；``env.eval.max_steps_per_rollout_epoch`` 须能被这个值整除。
-   * - ``session_server.generate_timeout_s``
-     - 单次 HTTP 请求超时秒数（示例配置默认为 ``600``）。
-   * - ``session_server.http_max_retries``
-     - 评测阶段失败请求的重试次数（示例配置默认为 ``5``）。
+   * - Checkpoint
+     - 配置
+     - 轨迹数
+     - ``eval/success_once``
+   * - DreamZero WAN2.2-5B（18k LIBERO SFT）
+     - ``libero_spatial_dreamzero_eval_sglang``
+     - 512（``total_num_envs: 128``）
+     - **96.68%**
 
-并行覆盖参数
-------------
+在 128 个并行环境下，每个 SGLang server 通过编译 DiT 组件（``dreamzero_compile_components: true``）与回合内按环境复用 KV 缓存（``dreamzero_max_sessions: 128``）降低单步推理耗时，并可按 ``tp_size``、``sp_degree`` 或 ``cfg_parallel_degree`` 扩展多卡并行。
 
-CFG 并行是可选项，保持 ``cfg_parallel_degree: 1`` 即不开启。RLinf 会按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导每个 server 实例的 GPU 数，并在 rollout GPU 上切分实例。不要传 ``rollout.sglang.server.num_gpus``\ （``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中不含这个字段）。
+默认配置开启 ``auto_reset: True`` 与有序初始状态（``max_steps_per_rollout_epoch: 1920``），可在单个 epoch 内覆盖全部 500 个初始状态。LIBERO 轨迹计数规则见 :ref:`LIBERO 评测配置 <libero-eval-config>`，指标定义见 :doc:`../reference/results`。
 
-例如，每个 server 使用两卡 SP 并行，TP 和 CFG 并行度均保持为 ``1``\ ：
-
-.. code-block:: bash
-
-   bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-     rollout.sglang.server.sp_degree=2 \
-     rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
-
-结果与常见问题
---------------
-
-评测日志保存在 ``logs/<timestamp>-<config>/eval_embodiment.log``，记录 SGLang server 启动、端口就绪、逐回合结果与 ``eval/success_once``\ （详见 :doc:`../reference/results`）。该配置开启 ``auto_reset: True`` 与有序初始状态以较少并行环境覆盖完整套件，轨迹计数规则见 :ref:`LIBERO 评测配置 <libero-eval-config>`。
+常见问题
+--------
 
 .. list-table::
    :header-rows: 1
@@ -151,6 +155,13 @@ CFG 并行是可选项，保持 ``cfg_parallel_degree: 1`` 即不开启。RLinf 
    * - SGLang 找不到模型组件
      - 确认 ``rollout.model.model_path`` 指向下载后的 Diffusers checkpoint 目录。
    * - metadata 加载失败
-     - 将 ``rollout.model.metadata_json_path`` 设为针对 ``libero_sim`` 生成的 ``metadata.json`` 文件。
-   * - 本地 HTTP 请求误走代理
+     - 将 ``rollout.model.metadata_json_path`` 设为使用 ``--preset libero_sim`` 生成的 ``metadata.json`` 文件。
+   * - 本地 HTTP 请求被代理拦截
      - 启动评测前导出 ``NO_PROXY=127.0.0.1,localhost``。
+
+相关文档
+--------
+
+- :doc:`DreamZero SFT </rst_source/examples/embodied/sft_dreamzero>`：在 LIBERO 上训练 DreamZero 并查看各训练步数下的评测结果。
+- :doc:`LIBERO 评测指南 </rst_source/evaluations/guides/libero>`：LIBERO 测试集覆盖规则与原生评测配置。
+- :doc:`评测结果与日志 </rst_source/evaluations/reference/results>`：评测指标定义与视频输出目录说明。

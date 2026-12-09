@@ -18,7 +18,7 @@ Entrypoints:
 
 * :func:`attach_workers_to_router` — register an existing worker group's
   servers on an existing ``SGLangRouterWorker`` group and return its URL.
-* :func:`launch_sglang_embodied_session_server` — launch the CPU
+* :func:`launch_sglang_session_server` — launch the CPU
   :class:`SessionServerWorker` group and optional ``SGLangRouterWorker``
   group over the rollout nodes.
 * :func:`launch_sglang_router_and_server` — returns the worker-group
@@ -43,6 +43,7 @@ Entrypoints:
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Sequence
 
 from omegaconf import DictConfig, OmegaConf
@@ -97,7 +98,7 @@ def attach_workers_to_router(
     return router_group.get_router_url().wait()[0]
 
 
-def launch_sglang_embodied_session_server(
+def launch_sglang_session_server(
     cfg: DictConfig,
     cluster: Cluster,
     rollout_placement: PlacementStrategy,
@@ -106,12 +107,17 @@ def launch_sglang_embodied_session_server(
 
     Reads placement and routing settings exclusively from ``cfg.session_server``
     and ``cfg.rollout.router``. When ``session_server.num_servers`` is unset,
-    defaults to one session server per rollout node.
+    defaults to one session server per rollout node. Agentic tasks enable the
+    router by default unless ``rollout.router.enable`` is explicitly ``False``;
+    embodied tasks enable the router only when ``rollout.router.enable`` is
+    ``True``.
     """
+    from rlinf.config import resolve_session_task_type
     from rlinf.workers.rollout.session_server.server_worker import (
         SessionServerWorker,
     )
 
+    task_type = resolve_session_task_type(cfg)
     rollout_placements = rollout_placement.get_placement(cluster)
     rollout_node_ranks = list(
         dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
@@ -160,30 +166,45 @@ def launch_sglang_embodied_session_server(
     )
 
     session_router = None
-    router_enabled = bool(OmegaConf.select(cfg, "rollout.router.enable", default=False))
+    default_router_enable = task_type == "agentic"
+    router_enabled = bool(
+        OmegaConf.select(cfg, "rollout.router.enable", default=default_router_enable)
+    )
     if router_enabled:
         router_cfg = OmegaConf.select(cfg, "rollout.router", default=None)
         router_node_group = OmegaConf.select(
             cfg, "rollout.router.node_group", default=None
         )
+        default_router_group_name = (
+            "SessionServerRouter" if task_type == "agentic" else "SGLangRouterGroup"
+        )
         router_group_name = str(
             OmegaConf.select(
-                cfg, "rollout.router.group_name", default="SGLangRouterGroup"
+                cfg, "rollout.router.group_name", default=default_router_group_name
             )
-            or "SGLangRouterGroup"
+            or default_router_group_name
         )
         router_node_rank = 0 if router_node_group is not None else rollout_node_ranks[0]
+        default_router_cfg = OmegaConf.create(
+            {
+                "type": "sglang",
+                "policy": "manual" if task_type == "agentic" else "round_robin",
+                "disable_retries": True,
+                "disable_health_check": True,
+                "request_timeout_secs": 1800 if task_type == "agentic" else 600,
+            }
+        )
+        effective_router_cfg = (
+            OmegaConf.merge(
+                default_router_cfg,
+                OmegaConf.to_container(router_cfg, resolve=True),
+            )
+            if router_cfg is not None
+            else default_router_cfg
+        )
         session_router = SGLangRouterWorker.create_group(
             config=cfg,
-            router_cfg=router_cfg
-            if router_cfg is not None
-            else OmegaConf.create(
-                {
-                    "policy": "round_robin",
-                    "disable_retries": True,
-                    "disable_health_check": True,
-                }
-            ),
+            router_cfg=effective_router_cfg,
         ).launch(
             cluster=cluster,
             name=router_group_name,
@@ -219,6 +240,88 @@ def connect_embodied_session_server(
     if not server_urls:
         raise ValueError("Expected at least one embodied SGLang server URL, got none")
     session_server.set_backend_endpoints(server_urls=server_urls).wait()
+
+
+def start_embodied_session_server(
+    *,
+    session_server: WorkerGroup,
+    rollout_group: WorkerGroup,
+    env_group: WorkerGroup,
+    env_init_handle,
+    req_channel,
+    resp_channel,
+    session_router: WorkerGroup | None = None,
+    actor_channel=None,
+) -> list:
+    """Connect, serve, and bind the embodied session server group to env workers."""
+    connect_embodied_session_server(session_server, rollout_group, session_router)
+    serve_kwargs = {
+        "req_channel": req_channel,
+        "resp_channel": resp_channel,
+    }
+    if actor_channel is not None:
+        serve_kwargs["actor_channel"] = actor_channel
+    session_server.serve(**serve_kwargs).wait()
+    serve_handles = [
+        session_server.execute_on(rank).wait_until_stopped()
+        for rank in range(len(session_server.worker_info_list))
+    ]
+    env_init_handle.wait()
+    session_proxy = session_server.get_proxy()
+    env_group.set_session_proxy(session_proxy).wait()
+    return serve_handles
+
+
+def wait_with_session_server(handle, serve_handles: Sequence):
+    """Wait on ``handle`` while surfacing any unexpected session-server exit immediately."""
+    if not serve_handles:
+        return handle.wait()
+    while not handle.done():
+        for serve_handle in serve_handles:
+            if serve_handle.done():
+                serve_handle.wait()
+                raise RuntimeError(
+                    "SessionServerWorker stopped unexpectedly while waiting on environment rollout."
+                )
+        time.sleep(0.05)
+    return handle.wait()
+
+
+def stop_embodied_session_server(
+    *,
+    env_group,
+    session_server,
+    session_router,
+    rollout_group,
+    serve_handles: Sequence,
+    logger,
+) -> list[BaseException]:
+    """Stop embodied session-server components in order with per-step error isolation."""
+    errors: list[BaseException] = []
+    steps = [
+        (
+            "env.close_session_proxy",
+            lambda: env_group.close_session_proxy().wait(),
+        ),
+        ("session_server.stop", lambda: session_server.stop().wait()),
+    ]
+    for idx, serve_handle in enumerate(serve_handles):
+        steps.append(
+            (
+                f"session_server.wait_until_stopped[{idx}]",
+                serve_handle.wait,
+            )
+        )
+    if session_router is not None:
+        steps.append(("session_router.stop", lambda: session_router.stop().wait()))
+    steps.append(("rollout.stop", lambda: rollout_group.stop().wait()))
+    for label, action in steps:
+        try:
+            action()
+        except BaseException as exc:
+            logger.warning(f"Teardown step {label} failed: {exc!r}")
+            errors.append(exc)
+    return errors
 
 
 def launch_sglang_router_and_server(

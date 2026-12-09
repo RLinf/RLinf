@@ -15,6 +15,7 @@
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -57,11 +58,6 @@ if TYPE_CHECKING:
 
 
 class EmbodiedRunner:
-    session_server = None
-    session_router = None
-    _session_rollout_offload = False
-    _session_stopped = False
-
     def __init__(
         self,
         cfg: DictConfig,
@@ -92,6 +88,8 @@ class EmbodiedRunner:
             self.cfg.rollout.get("enable_offload", False)
         )
         self._session_stopped = False
+        self._session_serve_handles: list[Handle] = []
+        self._log_stopped = False
         self.env = env
         self.critic = critic
         self.reward = reward
@@ -116,12 +114,16 @@ class EmbodiedRunner:
         )
 
         # Data channels
-        self.env_channel = Channel.create("Env")
-        self.rollout_channel = Channel.create("Rollout")
         if self.session_server is None:
+            self.env_channel = Channel.create("Env")
+            self.rollout_channel = Channel.create("Rollout")
             self.session_req_channel = None
             self.session_resp_channel = None
         else:
+            self.env_channel = (
+                Channel.create("Env") if self.reward is not None else None
+            )
+            self.rollout_channel = None
             self.session_req_channel = Channel.create("SessionReq")
             self.session_resp_channel = Channel.create("SessionResp")
         # Trajectory assembly runs on the channel worker, so neither the env
@@ -219,21 +221,21 @@ class EmbodiedRunner:
             session_handle.wait()
         if self.session_server is not None:
             from rlinf.workers.rollout.sglang.launcher import (
-                connect_embodied_session_server,
+                start_embodied_session_server,
             )
 
-            connect_embodied_session_server(
-                self.session_server, self.rollout, self.session_router
-            )
-            self.session_server.serve(
+            self._session_serve_handles = start_embodied_session_server(
+                session_server=self.session_server,
+                rollout_group=self.rollout,
+                env_group=self.env,
+                env_init_handle=env_handle,
                 req_channel=self.session_req_channel,
                 resp_channel=self.session_resp_channel,
+                session_router=self.session_router,
                 actor_channel=self.actor_channel,
-            ).wait()
-        env_handle.wait()
-        if self.session_server is not None:
-            session_proxy = self.session_server.get_proxy()
-            self.env.set_session_proxy(session_proxy).wait()
+            )
+        else:
+            env_handle.wait()
         self.actor.init_worker().wait()
 
         resume_dir = self.cfg.runner.get("resume_dir", None)
@@ -258,6 +260,20 @@ class EmbodiedRunner:
                 {idx: int(version) for idx, version in enumerate(versions)}
             ).wait()
 
+    def _wait_with_session_server(self, handle: Handle):
+        from rlinf.workers.rollout.sglang.launcher import wait_with_session_server
+
+        return wait_with_session_server(handle, self._session_serve_handles)
+
+    def _offload_rollout_after_step(self) -> None:
+        if sys.exc_info()[0] is None:
+            self.rollout.offload_model().wait()
+            return
+        try:
+            self.rollout.offload_model().wait()
+        except BaseException as exc:
+            self.logger.warning(f"Rollout offload failed during error unwind: {exc!r}")
+
     def evaluate(self):
         if self._session_rollout_offload:
             self.rollout.reload_model().wait()
@@ -274,12 +290,12 @@ class EmbodiedRunner:
                 env_results = env_handle.wait()
                 rollout_handle.wait()
             else:
-                env_results = env_handle.wait()
+                env_results = self._wait_with_session_server(env_handle)
         finally:
             if self._session_rollout_offload and not self.cfg.runner.get(
                 "only_eval", False
             ):
-                self.rollout.offload_model().wait()
+                self._offload_rollout_after_step()
         finalized = (
             self.env.execute_on(0)
             .finalize_eval_results(env_results, step=self.global_step)
@@ -479,10 +495,23 @@ class EmbodiedRunner:
             for k, v in self._aggregate_numeric_metrics(actor_rollout_metrics).items()
         }
         if self.session_server is not None:
-            session_metrics_list = self.session_server.get_metrics().wait()
-            rollout_metrics.update(
-                self._aggregate_numeric_metrics(session_metrics_list)
-            )
+            session_metrics_list = [
+                m for m in self.session_server.get_metrics().wait() if m
+            ]
+            if session_metrics_list:
+                session_metrics = {
+                    key: sum(m.get(key, 0) for m in session_metrics_list)
+                    for key in session_metrics_list[0]
+                }
+                forward_count = session_metrics.get("session_server/forward_count", 0)
+                if forward_count:
+                    session_metrics["session_server/forward_time_avg_s"] = (
+                        session_metrics.get("session_server/forward_time_total_s", 0.0)
+                        / forward_count
+                    )
+                rollout_metrics.update(
+                    {f"rollout/{k}": v for k, v in session_metrics.items()}
+                )
         training_metrics = {
             f"train/{k}": v
             for k, v in self._aggregate_numeric_metrics(actor_training_metrics).items()
@@ -549,35 +578,35 @@ class EmbodiedRunner:
     def _finish_run(self) -> None:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
+            from rlinf.workers.rollout.sglang.launcher import (
+                stop_embodied_session_server,
+            )
+
             self._session_stopped = True
-            steps = [
-                (
-                    "env.close_session_proxy",
-                    lambda: self.env.close_session_proxy().wait(),
-                ),
-                ("session_server.stop", lambda: self.session_server.stop().wait()),
-            ]
-            if self.session_router is not None:
-                steps.append(
-                    ("session_router.stop", lambda: self.session_router.stop().wait())
+            serve_handles = list(self._session_serve_handles)
+            self._session_serve_handles = []
+            errors.extend(
+                stop_embodied_session_server(
+                    env_group=self.env,
+                    session_server=self.session_server,
+                    session_router=self.session_router,
+                    rollout_group=self.rollout,
+                    serve_handles=serve_handles,
+                    logger=self.logger,
                 )
-            steps.append(("rollout.stop", lambda: self.rollout.stop().wait()))
-            for label, action in steps:
-                try:
-                    action()
-                except BaseException as exc:
-                    self.logger.warning(f"Teardown step {label} failed: {exc!r}")
-                    errors.append(exc)
+            )
         try:
             self.metric_logger.finish()
         except BaseException as exc:
             self.logger.warning(f"Teardown step metric_logger.finish failed: {exc!r}")
             errors.append(exc)
 
-        self.log_queue.put(None)
-        self.log_queue.join()
-        self.log_thread.join(timeout=1.0)
-        if errors:
+        if not self._log_stopped:
+            self._log_stopped = True
+            self.log_queue.put(None)
+            self.log_queue.join()
+            self.log_thread.join(timeout=1.0)
+        if errors and sys.exc_info()[0] is None:
             raise errors[0]
 
     def _should_profile_step(self, step_idx: int) -> bool:
@@ -618,7 +647,8 @@ class EmbodiedRunner:
         for _step in range(start_step, self.max_steps):
             # set global step
             self.actor.set_global_step(self.global_step).wait()
-            self._rollout_data_worker.set_global_step(self.global_step).wait()
+            if self.session_server is None:
+                self.rollout.set_global_step(self.global_step).wait()
             self.env.set_global_step(self.global_step).wait()
 
             profiled_step = (
@@ -662,14 +692,14 @@ class EmbodiedRunner:
                             actor_recv_handle.wait()
                             rollout_handle.wait()
                         else:
-                            env_handle.wait()
+                            self._wait_with_session_server(env_handle)
                             self.session_server.flush().wait()
                             actor_recv_handle.wait()
                         if self.reward is not None:
                             reward_handle.wait()
                     finally:
                         if self._session_rollout_offload:
-                            self.rollout.offload_model().wait()
+                            self._offload_rollout_after_step()
 
                 # compute advantages and returns.
                 with self.timer("cal_adv_and_returns"):
@@ -721,7 +751,8 @@ class EmbodiedRunner:
         for _step in range(start_step, self.max_steps):
             # set global step
             self.actor.set_global_step(self.global_step).wait()
-            self._rollout_data_worker.set_global_step(self.global_step).wait()
+            if self.session_server is None:
+                self.rollout.set_global_step(self.global_step).wait()
             self.env.set_global_step(self.global_step).wait()
 
             profiled_step = (
@@ -765,13 +796,13 @@ class EmbodiedRunner:
                         if rollout_handle is not None:
                             rollout_handle.wait()
                         else:
-                            env_handle.wait()
+                            self._wait_with_session_server(env_handle)
                             self.session_server.flush().wait()
                         if self.reward is not None:
                             reward_handle.wait()
                 finally:
                     if self._session_rollout_offload:
-                        self.rollout.offload_model().wait()
+                        self._offload_rollout_after_step()
 
                 env_bootstrap_handle: Handle | None = None
                 if self.overlap_env_bootstrap and _step + 1 < self.max_steps:
