@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import os
 from contextlib import nullcontext
 from typing import ContextManager, Union
@@ -22,9 +23,10 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     StateDictType,
 )
+from torch.distributed.fsdp.wrap import _module_wrap_policy
 from torch.optim import Optimizer
 
-from rlinf.hybrid_engines.fsdp import FSDP, CPUOffload
+from rlinf.hybrid_engines.fsdp import FSDP, CPUOffload, ShardingStrategy
 from rlinf.hybrid_engines.fsdp.compat import apply_buffer_dtype_compatibility
 from rlinf.hybrid_engines.fsdp.mixed_precision import (
     build_mixed_precision,
@@ -134,6 +136,142 @@ class FSDPStrategy(FSDPStrategyBase):
             return
         self._rebind_sharded_tensor_views(handle)
 
+    @staticmethod
+    def _has_explicit_wrap_config(fsdp_config) -> bool:
+        if fsdp_config.get("disable", False):
+            return True
+        if fsdp_config.get("wrappers"):
+            return True
+        wrap_policy_cfg = fsdp_config.get("wrap_policy") or {}
+        return any(
+            wrap_policy_cfg.get(key) is not None
+            for key in (
+                "transformer_layer_cls_to_wrap",
+                "module_classes_to_wrap",
+                "no_split_names",
+            )
+        )
+
+    @staticmethod
+    def _has_accelerator() -> bool:
+        return (
+            Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+            and Worker.torch_device_type not in (None, "cpu")
+        )
+
+    @torch.no_grad()
+    def _sync_groups(
+        self, device_mesh: DeviceMesh
+    ) -> list[torch.distributed.ProcessGroup]:
+        """Return the process group(s) over which module states must match."""
+        if not torch.distributed.is_initialized() or self.world_size <= 1:
+            return []
+        groups = [device_mesh.get_group(dim) for dim in range(device_mesh.ndim)]
+        return [
+            group for group in groups if torch.distributed.get_world_size(group) > 1
+        ]
+
+    @staticmethod
+    @torch.no_grad()
+    def _broadcast_tensor(
+        tensor: torch.Tensor,
+        src: int,
+        group: torch.distributed.ProcessGroup,
+    ) -> None:
+        if tensor.is_contiguous():
+            torch.distributed.broadcast(tensor, src=src, group=group)
+            return
+        contiguous = tensor.contiguous()
+        torch.distributed.broadcast(contiguous, src=src, group=group)
+        tensor.copy_(contiguous)
+
+    def _prepare_no_shard_states(
+        self,
+        model: nn.Module,
+        mixed_precision,
+        local_rank: int,
+        device_mesh: DeviceMesh,
+    ) -> tuple[list[nn.Parameter] | None, bool]:
+        """Exclude frozen parameters and check whether a single root NO_SHARD unit is valid."""
+        # Parameter casting (or child cast_forward_inputs under fp32 param_dtype)
+        # relies on child FSDP handles at submodule boundaries.
+        if mixed_precision.param_dtype is not None and (
+            mixed_precision.param_dtype != torch.float32
+            or mixed_precision.cast_forward_inputs
+        ):
+            return None, False
+
+        all_params = list(model.parameters())
+        has_accelerator = self._has_accelerator()
+        target_device = (
+            torch.device(f"{Worker.torch_device_type}:{local_rank}")
+            if has_accelerator
+            else torch.device("cpu")
+        )
+        sync_groups = self._sync_groups(device_mesh)
+
+        # Keep meta-device checks symmetric across ranks so non-zero ranks
+        # initialized on meta tensors do not skip the broadcast below.
+        has_meta = any(param.is_meta for param in all_params) or any(
+            buf.is_meta for buf in model.buffers()
+        )
+        if sync_groups:
+            meta_flag = torch.tensor(
+                int(has_meta), dtype=torch.int32, device=target_device
+            )
+            for group in sync_groups:
+                torch.distributed.all_reduce(
+                    meta_flag, op=torch.distributed.ReduceOp.MAX, group=group
+                )
+            has_meta = bool(meta_flag.item())
+        if has_meta:
+            return None, False
+
+        ignored_states: list[nn.Parameter] | None = None
+        ignored_set: set[nn.Parameter] = set()
+
+        if any(param.requires_grad for param in all_params):
+            frozen_params = [
+                param
+                for param in all_params
+                if not param.requires_grad
+                and (
+                    mixed_precision.param_dtype is None
+                    or param.dtype == mixed_precision.param_dtype
+                )
+            ]
+            if frozen_params:
+                ignored_states = frozen_params
+                ignored_set = set(frozen_params)
+                if has_accelerator:
+                    for param in ignored_states:
+                        param.data = self._move_tensor(param.data, target_device)
+                for group in sync_groups:
+                    src_rank = torch.distributed.get_global_rank(group, 0)
+                    for param in ignored_states:
+                        self._broadcast_tensor(param.data, src=src_rank, group=group)
+
+        managed_params = [param for param in all_params if param not in ignored_set]
+        param_dtypes = {param.dtype for param in managed_params}
+        grad_flags = {param.requires_grad for param in managed_params}
+        ignored_module_classes = tuple(mixed_precision._module_classes_to_ignore)
+        has_ignored_modules = bool(ignored_module_classes) and any(
+            isinstance(module, ignored_module_classes) for module in model.modules()
+        )
+        # Single-root wrapping requires excluded frozen weights, use_orig_params=True
+        # (for name-based optimizer partitioning), and uniform dtype/requires_grad on
+        # remaining managed parameters.
+        can_use_single_root = (
+            bool(ignored_states)
+            and bool(managed_params)
+            and bool(self.cfg.fsdp_config.use_orig_params)
+            and len(param_dtypes) <= 1
+            and len(grad_flags) <= 1
+            and not has_ignored_modules
+        )
+        return ignored_states, can_use_single_root
+
     def wrap_model(self, model: nn.Module, device_mesh: DeviceMesh) -> FSDP:
         """
         Wrap the model with FSDP using the specified configuration,
@@ -162,37 +300,71 @@ class FSDPStrategy(FSDPStrategyBase):
         sharding_strategy = get_sharding_strategy(
             self.cfg.fsdp_config.sharding_strategy
         )
+        has_accelerator = self._has_accelerator()
+        local_rank = int(os.environ["LOCAL_RANK"]) if has_accelerator else 0
 
-        auto_wrap_policy = get_fsdp_wrap_policy(
-            module=model,
-            config=self.cfg.fsdp_config,
-            is_lora=self.cfg.model.is_lora,
-            model_type=self.cfg.model.model_type,
-        )
-        auto_wrap_policy = get_mixed_precision_wrap_policy(
-            model, self.cfg.fsdp_config, auto_wrap_policy, mixed_precision
-        )
+        ignored_states = None
+        use_single_root_no_shard = False
+        if (
+            sharding_strategy == ShardingStrategy.NO_SHARD
+            and not self.cfg.fsdp_config.cpu_offload
+            and not self._has_explicit_wrap_config(self.cfg.fsdp_config)
+        ):
+            ignored_states, use_single_root_no_shard = self._prepare_no_shard_states(
+                model, mixed_precision, local_rank, device_mesh
+            )
+
+        if use_single_root_no_shard:
+            auto_wrap_policy = None
+        else:
+            auto_wrap_policy = get_fsdp_wrap_policy(
+                module=model,
+                config=self.cfg.fsdp_config,
+                is_lora=self.cfg.model.is_lora,
+                model_type=self.cfg.model.model_type,
+            )
+            auto_wrap_policy = get_mixed_precision_wrap_policy(
+                model, self.cfg.fsdp_config, auto_wrap_policy, mixed_precision
+            )
+            if (
+                auto_wrap_policy is None
+                and not self.cfg.fsdp_config.get("disable", False)
+                and (
+                    mixed_precision.param_dtype is not None
+                    or mixed_precision.buffer_dtype is not None
+                )
+            ):
+                ignored_classes = tuple(mixed_precision._module_classes_to_ignore)
+                if ignored_classes and any(
+                    isinstance(module, ignored_classes) for module in model.modules()
+                ):
+                    # FSDP1 runs _override_module_mixed_precision only when auto_wrap_policy is set.
+                    auto_wrap_policy = functools.partial(
+                        _module_wrap_policy, module_classes=set(ignored_classes)
+                    )
 
         backward_prefetch = get_backward_prefetch_strategy(
             self.cfg.fsdp_config.backward_prefetch
         )
 
         cpu_offload = CPUOffload(offload_params=self.cfg.fsdp_config.cpu_offload)
+        device_id = local_rank if has_accelerator else torch.device("cpu")
 
         fsdp_model = FSDP(
             module=model,
             param_init_fn=init_fn,
             auto_wrap_policy=auto_wrap_policy,
-            device_id=int(os.environ["LOCAL_RANK"]),
+            device_id=device_id,
             sharding_strategy=sharding_strategy,
             mixed_precision=mixed_precision,
-            sync_module_states=True,
+            sync_module_states=has_accelerator,
             device_mesh=device_mesh,
             forward_prefetch=self.cfg.fsdp_config.forward_prefetch,
             backward_prefetch=backward_prefetch,
             limit_all_gathers=self.cfg.fsdp_config.limit_all_gathers,
             use_orig_params=self.cfg.fsdp_config.use_orig_params,
             cpu_offload=cpu_offload,
+            ignored_states=ignored_states,
         )
         apply_buffer_dtype_compatibility(fsdp_model)
         return fsdp_model
@@ -362,7 +534,11 @@ class FSDPStrategy(FSDPStrategyBase):
         Returns:
             - float: The total norm of the gradients before clipping.
         """
-        device = torch.device(f"{Worker.torch_device_type}:{os.environ['LOCAL_RANK']}")
+        device = (
+            torch.device(f"{Worker.torch_device_type}:{os.environ['LOCAL_RANK']}")
+            if self._has_accelerator()
+            else torch.device("cpu")
+        )
         max_norm = float(self.cfg.optim.clip_grad)
         norm_type = float(norm_type)
         debug_nan_checks = self.cfg.get("debug_nan_checks", False)

@@ -37,6 +37,7 @@ env:
     max_steps_per_rollout_epoch: 80
 
 rollout:
+  # `enable_offload` defaults to True in base/embodied_rl (for <=40 GB GPUs); set False on >=80 GB GPUs to avoid per-step CPU-GPU offload transfers.
   sampling_params:
     do_sample: True
     temperature_train: 1.0
@@ -46,6 +47,7 @@ rollout:
     repetition_penalty: 1.0
 
 actor:
+  # `enable_offload` defaults to True in base/embodied_rl (for <=40 GB GPUs); set False on >=80 GB GPUs.
   micro_batch_size: 40
   global_batch_size: 640
   model:

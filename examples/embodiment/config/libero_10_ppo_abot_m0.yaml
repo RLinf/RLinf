@@ -126,6 +126,11 @@ actor:
     clip_grad: 1.0
     critic_warmup_steps: 10
 
+  # On >=80 GB GPUs, since >96% of abot_m0 parameters are frozen, you can set
+  # `sharding_strategy: "no_shard"`, `use_orig_params: true`,
+  # `gradient_checkpointing: false`, `actor.optim.use_fp32_master_params: true`,
+  # and `actor.model.precision: "bf16"` (with `mixed_precision.param_dtype: null`)
+  # so frozen weights are excluded while trainable heads keep FP32 master weights.
   fsdp_config:
     strategy: "fsdp"
     gradient_checkpointing: true

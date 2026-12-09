@@ -141,6 +141,8 @@ actor:
     clip_grad: 1.0
     critic_warmup_steps: 0
   
+  # On >=80 GB GPUs, you can set `enable_offload: False` on rollout/actor and
+  # `gradient_checkpointing: False` to avoid offload transfers and recomputation.
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "full_shard"

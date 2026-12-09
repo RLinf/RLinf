@@ -145,6 +145,9 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
+    # Enables single-root NO_SHARD over trainable LoRA parameters (and keeps
+    # coarse dtype-uniform subtrees when sharding is enabled).
+    use_orig_params: True
     gradient_checkpointing: False
     mixed_precision:
       param_dtype: null

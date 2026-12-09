@@ -719,7 +719,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             "forward_prefetch", False
         )
         cfg.fsdp_config.limit_all_gathers = cfg.fsdp_config.get(
-            "limit_all_gathers", False
+            "limit_all_gathers", True
         )
         cfg.fsdp_config.backward_prefetch = cfg.fsdp_config.get(
             "backward_prefetch", None
@@ -2379,6 +2379,14 @@ def validate_embodied_cfg(cfg):
             stage_num=stage_num,
             actor_world_size=component_placement.get_world_size("actor"),
         )
+        if cfg.runner.get("use_training_pipeline", False):
+            rollout_epoch = cfg.env.train.get("rollout_epoch") or 1
+            if rollout_epoch < 2:
+                logging.warning(
+                    f"runner.use_training_pipeline=True with env.train.rollout_epoch={rollout_epoch!r} "
+                    "cannot overlap rollout epochs with actor updates and may increase step latency; "
+                    "set env.train.rollout_epoch >= 2 for pipelined training."
+                )
     for rank in range(env_world_size):
         resolve_env_worker_interpreter(cfg, rank, env_world_size)
     with open_dict(cfg):

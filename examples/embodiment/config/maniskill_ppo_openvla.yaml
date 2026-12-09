@@ -36,6 +36,7 @@ env:
     enable_offload: True
 
 rollout:
+  # `enable_offload` defaults to True in base/embodied_rl (for <=40 GB GPUs); set False on >=80 GB GPUs to avoid per-step CPU-GPU offload transfers.
   pipeline_stage_num: 2
   sampling_params:
     do_sample: True
@@ -47,6 +48,7 @@ rollout:
     max_new_tokens: 7
 
 actor:
+  # `enable_offload` defaults to True in base/embodied_rl (for <=40 GB GPUs); set False on >=80 GB GPUs.
   micro_batch_size: 80
   global_batch_size: 640
   model:

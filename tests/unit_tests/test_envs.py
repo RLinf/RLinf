@@ -1327,3 +1327,64 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+def test_validate_embodied_cfg_warns_only_for_pipeline_rollout_epoch_lt_2(
+    monkeypatch, caplog
+):
+    import logging
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+    from omegaconf import open_dict
+
+    import rlinf.config as config_module
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = root / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setattr(config_module, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        config_module,
+        "HybridComponentPlacement",
+        lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
+    )
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        base_cfg = compose(config_name="libero_goal_ppo_openpi")
+
+    def _run(rollout_epoch: int, pipeline_stage_num: int):
+        cfg = OmegaConf.create(OmegaConf.to_container(base_cfg, resolve=True))
+        with open_dict(cfg):
+            cfg.runner.use_training_pipeline = True
+            cfg.algorithm.recompute_logprobs = False
+            cfg.env.train.rollout_epoch = rollout_epoch
+            cfg.rollout.pipeline_stage_num = pipeline_stage_num
+            cfg.env.train.total_num_envs = max(2, pipeline_stage_num)
+            cfg.actor.global_batch_size = (
+                cfg.env.train.total_num_envs
+                * rollout_epoch
+                * (
+                    cfg.env.train.max_steps_per_rollout_epoch
+                    // cfg.actor.model.num_action_chunks
+                )
+            )
+            cfg.actor.micro_batch_size = min(
+                cfg.actor.micro_batch_size, cfg.actor.global_batch_size
+            )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            validate_embodied_cfg(cfg)
+        return [
+            rec.message
+            for rec in caplog.records
+            if "use_training_pipeline" in rec.message
+        ]
+
+    warnings_lt2 = _run(rollout_epoch=1, pipeline_stage_num=2)
+    assert len(warnings_lt2) == 1
+    assert "env.train.rollout_epoch=1" in warnings_lt2[0]
+
+    assert _run(rollout_epoch=2, pipeline_stage_num=1) == []
+    assert _run(rollout_epoch=2, pipeline_stage_num=2) == []

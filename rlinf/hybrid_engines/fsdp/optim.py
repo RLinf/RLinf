@@ -220,6 +220,51 @@ def validate_adam_mixed_precision(
         )
 
 
+def _clone_optimizer_params(
+    params_list: list[torch.Tensor | dict[str, Any]],
+) -> list[torch.Tensor | dict[str, Any]]:
+    cloned: list[torch.Tensor | dict[str, Any]] = []
+    for item in params_list:
+        if not isinstance(item, dict):
+            cloned.append(item)
+            continue
+        group = dict(item)
+        if "params" in group and not isinstance(group["params"], torch.Tensor):
+            group["params"] = list(group["params"])
+        cloned.append(group)
+    return cloned
+
+
+def _build_torch_optimizer(
+    optimizer_cls: type[Optimizer],
+    params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+    *,
+    fused: bool = False,
+    **kwargs: Any,
+) -> Optimizer:
+    params_list = _clone_optimizer_params(list(params))
+    if not fused:
+        return optimizer_cls(params_list, **kwargs)
+    try:
+        return optimizer_cls(_clone_optimizer_params(params_list), fused=True, **kwargs)
+    except torch.OutOfMemoryError:
+        raise
+    except (RuntimeError, TypeError):
+        return optimizer_cls(_clone_optimizer_params(params_list), **kwargs)
+
+
+def build_adam(
+    params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+    *,
+    fused: bool = False,
+    capturable: bool = False,
+) -> Optimizer:
+    """Build native Adam, falling back if ``fused`` is unsupported."""
+    return _build_torch_optimizer(
+        torch.optim.Adam, params, fused=fused, capturable=capturable
+    )
+
+
 def build_adamw(
     params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
     *,
@@ -236,9 +281,10 @@ def build_adamw(
     if use_fp32_master_params:
         return FP32MasterAdamW(params, eps=eps, weight_decay=weight_decay)
 
-    try:
-        return torch.optim.AdamW(
-            params, eps=eps, weight_decay=weight_decay, fused=fused
-        )
-    except (RuntimeError, TypeError):
-        return torch.optim.AdamW(params, eps=eps, weight_decay=weight_decay)
+    return _build_torch_optimizer(
+        torch.optim.AdamW,
+        params,
+        eps=eps,
+        weight_decay=weight_decay,
+        fused=fused,
+    )
