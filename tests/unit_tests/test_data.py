@@ -4256,7 +4256,9 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
         worker._accelerator_type = AcceleratorType.NO_ACCEL
         worker._timer_metrics = {}
         worker._interact_task = None
+        worker._train_stop_requested = False
         worker.env_list = []
+        worker.smooth_intervene = SmoothInterveneController(1, 1, 1, 4)
         worker.rollout_epoch = 1
         worker.stage_num = 1
         worker.n_train_chunk_steps = 1
@@ -4330,6 +4332,7 @@ def test_async_env_stop_waits_for_blocking_hardware_before_close(operation):
         worker._interact_task = None
         worker._env_future = None
         worker._train_stop_task = None
+        worker._train_stop_requested = False
         worker.log_info = lambda message: None
         if operation == "reset":
             worker.stage_num = 1
@@ -4371,16 +4374,25 @@ def test_async_runner_preserves_errors_and_masks_interrupts(phase, error_type, c
     runner = object.__new__(AsyncEmbodiedRunner)
     runner.global_step = 0
     runner.logger = Mock()
-    runner.metric_logger = SimpleNamespace(finish=lambda: calls.append("metrics"))
+    runner.metric_logger = SimpleNamespace(
+        finish=lambda: (
+            assert_sigint_restored(),
+            calls.append("metrics"),
+        )
+    )
     runner.env = SimpleNamespace(
         init_worker=Mock(),
         close_train_envs=lambda: SimpleNamespace(wait=close),
     )
     failed_handle = SimpleNamespace(wait=Mock(side_effect=original))
+
+    def assert_sigint_restored():
+        assert signal.getsignal(signal.SIGINT) == previous
+
     for name in ("rollout", "actor", "reward"):
 
         def stop(name=name):
-            assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+            assert_sigint_restored()
             calls.append(name)
 
         setattr(
@@ -4412,6 +4424,34 @@ def test_async_runner_preserves_errors_and_masks_interrupts(phase, error_type, c
     assert signal.getsignal(signal.SIGINT) == previous
 
 
+def test_async_runner_close_requires_all_ranks_and_works_off_main_thread():
+    runner = object.__new__(AsyncEmbodiedRunner)
+    runner.logger = Mock()
+    runner.metric_logger = SimpleNamespace(finish=Mock())
+    runner.rollout = SimpleNamespace(stop=Mock())
+    runner.actor = SimpleNamespace(stop=Mock())
+    runner.reward = None
+    runner.env = SimpleNamespace(
+        close_train_envs=lambda: SimpleNamespace(wait=lambda: [True, False])
+    )
+    assert not runner._close_train_envs_safely(stop_workers=True)
+    runner.rollout.stop.assert_not_called()
+    runner.metric_logger.finish.assert_not_called()
+
+    runner.env = SimpleNamespace(
+        close_train_envs=lambda: SimpleNamespace(wait=lambda: [True, True])
+    )
+    results = []
+    worker_thread = threading.Thread(
+        target=lambda: results.append(runner._close_train_envs_safely())
+    )
+    worker_thread.start()
+    worker_thread.join(timeout=2)
+    assert not worker_thread.is_alive()
+    assert results == [True]
+    runner.metric_logger.finish.assert_called_once()
+
+
 def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
     class Device:
         supports_cooperative_stop = True
@@ -4440,6 +4480,7 @@ def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
         device = Device()
         worker = object.__new__(AsyncEnvWorker)
         worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._train_stop_requested = False
         worker._group_name, worker._world_size = "test", 1
         worker.broadcast = Mock()
         worker.cfg = OmegaConf.create({})
@@ -4467,6 +4508,202 @@ def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
         assert results == [None, None, True]
         assert await worker.close_train_envs()
         assert device.closed == 1
+
+    asyncio.run(run())
+
+
+def test_async_env_unexpected_interrupt_becomes_runtime_error_and_allows_close():
+    class LocalStop(KeyboardInterrupt):
+        pass
+
+    class Device:
+        supports_cooperative_stop = True
+
+        def __init__(self):
+            self.closed = 0
+            self.hold_threads = []
+
+        def interrupt(self):
+            raise LocalStop("camera timeout")
+
+        def get_hold_actions(self, fallback=None):
+            self.hold_threads.append(threading.get_ident())
+            raise LocalStop("local sigint")
+
+        def request_stop(self):
+            pass
+
+        def close(self):
+            self.closed += 1
+
+    async def run():
+        device = Device()
+        loop_thread = threading.get_ident()
+        worker = object.__new__(AsyncEnvWorker)
+        worker.env_list = [device]
+        worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._train_stop_requested = False
+        worker.log_info = Mock()
+
+        with pytest.raises(RuntimeError, match="camera timeout"):
+            await worker._call_train_env(device.interrupt)
+
+        # Smooth-intervene hold-action reads also go through _call_train_env.
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker._prefetched_train_bootstrap = None
+        worker._trajectory_step = 0
+        worker._rank = 0
+        worker.rollout_epoch = 1
+        worker.stage_num = 1
+        worker.n_train_chunk_steps = 2
+        worker.train_num_envs_per_stage = 1
+        worker.train_batch_size = 1
+        worker.enable_online_lerobot = False
+        worker.env_decoupled_mode = False
+        worker.collect_final_values = False
+        worker._supplied_actions = {}
+        worker.train_assignment = SimpleNamespace(
+            cfg=SimpleNamespace(auto_reset=True, ignore_terminations=False)
+        )
+        worker.smooth_intervene = SmoothInterveneController(1, 1, 2, 2, enabled=True)
+        worker.smooth_intervene.next_intervene_flags[0] = True
+        worker.bootstrap_step = Mock(
+            return_value=[EnvOutput(obs={"states": torch.zeros(1, 4)})]
+        )
+        with pytest.raises(RuntimeError, match="local sigint"):
+            await worker._run_interact_once(
+                Mock(), Mock(), None, cooperative_yield=True
+            )
+        assert len(device.hold_threads) == 1
+        assert device.hold_threads[0] != loop_thread
+
+        # Chunk-publish smooth-intervene hold-action reads also go through _call_train_env.
+        worker.smooth_intervene.next_intervene_flags[0] = False
+        worker._send_train_bootstrap = Mock()
+        worker._build_env_transition = Mock(return_value=EnvTransition())
+        worker._maybe_wait_env_delay = AsyncMock()
+        worker._recv_actions = AsyncMock(return_value=torch.zeros(1, 2, 2))
+        worker.env_interact_step = Mock(
+            return_value=(
+                EnvOutput(
+                    obs={"states": torch.zeros(1, 4)},
+                    transition=EnvTransition(
+                        dones=torch.tensor([[False, False]]),
+                        intervene_flags=torch.tensor([[False, True]]),
+                    ),
+                ),
+                {},
+                {},
+            )
+        )
+        with pytest.raises(RuntimeError, match="local sigint"):
+            await worker._run_interact_once(
+                Mock(), Mock(), None, cooperative_yield=True
+            )
+        assert len(device.hold_threads) == 2
+        assert device.hold_threads[1] != loop_thread
+
+        assert await worker.close_train_envs()
+        assert device.closed == 1
+
+    asyncio.run(run())
+
+
+def test_async_env_close_ignores_prior_interact_failure():
+    class Device:
+        supports_cooperative_stop = True
+
+        def __init__(self):
+            self.closed = 0
+
+        def request_stop(self):
+            pass
+
+        def close(self):
+            self.closed += 1
+
+    async def run():
+        device = Device()
+        worker = object.__new__(AsyncEnvWorker)
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker.env_list = [device]
+        worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._train_stop_requested = False
+        worker.log_info = Mock()
+        worker._run_interact_once = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            await worker.interact(Mock(), Mock(), None, Mock())
+
+        assert await worker.close_train_envs()
+        assert device.closed == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("timing", ["before_init", "during_setup"])
+def test_async_env_close_prevents_init_hardware_reset(timing):
+    class Device:
+        supports_cooperative_stop = True
+
+        def __init__(self):
+            self.reset_called = False
+            self.closed = 0
+
+        def reset(self):
+            self.reset_called = True
+            return {"states": torch.zeros(1, 4)}, {}
+
+        def request_stop(self):
+            pass
+
+        def close(self):
+            self.closed += 1
+
+    async def run():
+        device = Device()
+        worker = object.__new__(AsyncEnvWorker)
+        worker._interact_task = worker._env_future = worker._train_stop_task = None
+        worker._train_stop_requested = False
+        worker.env_list = []
+        worker._group_name, worker._world_size = "test", 1
+        worker.broadcast = Mock()
+        worker.cfg = OmegaConf.create({})
+        worker.use_reward_model = False
+        worker.enable_train, worker.enable_eval = True, False
+        worker.stage_num = worker.train_num_envs_per_stage = 1
+        worker.train_assignment = SimpleNamespace(
+            cfg=OmegaConf.create({"auto_reset": True})
+        )
+        worker.eval_assignment = None
+        worker.train_enable_offload = False
+        worker.reward_mode = "none"
+        worker.last_obs_list, worker.last_intervened_info_list = [], []
+        worker.log_info = Mock()
+        queued_close = None
+
+        def setup_envs(*args, **kwargs):
+            nonlocal queued_close
+            if timing == "during_setup":
+                queued_close = asyncio.create_task(worker.close_train_envs())
+            return [device]
+
+        worker._setup_env_and_wrappers = Mock(side_effect=setup_envs)
+
+        if timing == "before_init":
+            assert not await worker.close_train_envs()
+            await worker.init_worker()
+            worker._setup_env_and_wrappers.assert_not_called()
+            assert not device.reset_called
+            assert device.closed == 0
+        else:
+            await worker.init_worker()
+            assert queued_close is not None
+            assert await queued_close
+            assert not device.reset_called
+            assert device.closed == 1
 
     asyncio.run(run())
 

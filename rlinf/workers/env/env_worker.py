@@ -1027,6 +1027,8 @@ class EnvWorker(Worker):
         epoch_id: int,
         chunk_id: int,
         stage_id: int,
+        *,
+        policy_input: PolicyInput | None = None,
     ) -> EnvPart | None:
         """Publish one environment outcome and schedule its next model input."""
         # The policy and environment halves of a chunk share this identity.
@@ -1058,17 +1060,18 @@ class EnvWorker(Worker):
                 stage_id,
                 chunk_id + 1,
             )
-        continue_smooth = self.smooth_intervene.on_chunk_done(
-            stage_id, env_output.intervene_flags, env_output.dones
-        )
-        if continue_smooth and not is_last:
-            policy_input = self.smooth_intervene.build_external_policy_input(
-                stage_id,
-                env=self.env_list[stage_id],
-                obs=self._train_policy_obs(env_output, env_output.obs),
+        if policy_input is None:
+            continue_smooth = self.smooth_intervene.on_chunk_done(
+                stage_id, env_output.intervene_flags, env_output.dones
             )
-        else:
-            policy_input = self._build_policy_input(env_output)
+            if continue_smooth and not is_last:
+                policy_input = self.smooth_intervene.build_external_policy_input(
+                    stage_id,
+                    env=self.env_list[stage_id],
+                    obs=self._train_policy_obs(env_output, env_output.obs),
+                )
+            else:
+                policy_input = self._build_policy_input(env_output)
         # Piggyback the completed transition on the next policy request so
         # Rollout remains the Actor channel's only producer.
         env_part = EnvPart(
@@ -1137,11 +1140,15 @@ class EnvWorker(Worker):
         env_outputs: list[EnvOutput],
         step_id: int,
         epoch_id: int,
+        *,
+        policy_inputs: list[PolicyInput] | None = None,
     ) -> None:
         for stage_id in range(self.stage_num):
             # Bootstrap starts chunk zero; no earlier transition exists yet.
             key = TrajectoryKey(step_id, epoch_id, self._rank, stage_id, 0)
-            if self.smooth_intervene.is_active(stage_id):
+            if policy_inputs is not None:
+                policy_input = policy_inputs[stage_id]
+            elif self.smooth_intervene.is_active(stage_id):
                 policy_input = self.smooth_intervene.build_external_policy_input(
                     stage_id,
                     env=self.env_list[stage_id],
@@ -1281,11 +1288,30 @@ class EnvWorker(Worker):
                 self._prefetched_train_bootstrap = None
             else:
                 env_outputs = await self._call_train_env(self.bootstrap_step)
+                policy_inputs = None
+                if any(
+                    self.smooth_intervene.is_active(stage_id)
+                    for stage_id in range(self.stage_num)
+                ):
+                    policy_inputs = [
+                        await self._call_train_env(
+                            self.smooth_intervene.build_external_policy_input,
+                            stage_id,
+                            env=self.env_list[stage_id],
+                            obs=self._train_policy_obs(
+                                env_outputs[stage_id], env_outputs[stage_id].obs
+                            ),
+                        )
+                        if self.smooth_intervene.is_active(stage_id)
+                        else self._build_policy_input(env_outputs[stage_id])
+                        for stage_id in range(self.stage_num)
+                    ]
                 self._send_train_bootstrap(
                     rollout_channel,
                     env_outputs,
                     self._trajectory_step,
                     epoch,
+                    policy_inputs=policy_inputs,
                 )
             # Preserve the pre-action boundary until chunk zero completes.
             initial_transitions = [
@@ -1339,6 +1365,23 @@ class EnvWorker(Worker):
                                 reward_model_output.detach().float().reshape(-1).cpu()
                             )
 
+                    next_policy_input = None
+                    if self.smooth_intervene.enabled:
+                        is_last = chunk_step_idx == self.n_train_chunk_steps - 1
+                        continue_smooth = self.smooth_intervene.on_chunk_done(
+                            stage_id,
+                            env_output.intervene_flags,
+                            env_output.dones,
+                        )
+                        if continue_smooth and not is_last:
+                            next_policy_input = await self._call_train_env(
+                                self.smooth_intervene.build_external_policy_input,
+                                stage_id,
+                                env=self.env_list[stage_id],
+                                obs=self._train_policy_obs(env_output, env_output.obs),
+                            )
+                        else:
+                            next_policy_input = self._build_policy_input(env_output)
                     self._publish_step(
                         rollout_channel,
                         env_output,
@@ -1348,6 +1391,7 @@ class EnvWorker(Worker):
                         epoch,
                         chunk_step_idx,
                         stage_id,
+                        policy_input=next_policy_input,
                     )
                     if (
                         get_env_attr(self.env_list[stage_id], "insert_delay_metrics")
@@ -1374,8 +1418,8 @@ class EnvWorker(Worker):
 
         return {**env_metrics, **self.train_assignment.scoped(env_metrics)}
 
-    async def _call_train_env(self, func, *args):
-        return func(*args)
+    async def _call_train_env(self, func, *args, **kwargs):
+        return func(*args, **kwargs)
 
     @Worker.timer("interact")
     async def interact(
@@ -1584,9 +1628,7 @@ class EnvWorker(Worker):
         await self._close_envs(self.eval_env_list, (self._eval_future,))
         self.log_info("Evaluation environments closed.")
 
-    async def _close_envs(
-        self, env_list, pending, *, cancel_task=None, raise_pending_errors=False
-    ):
+    async def _close_envs(self, env_list, pending, *, cancel_task=None):
         first_error: BaseException | None = None
         for env in env_list:
             request_stop = get_env_attr(env, "request_stop")
@@ -1602,12 +1644,9 @@ class EnvWorker(Worker):
         try:
             if pending:
                 await asyncio.wait(pending)
-            if raise_pending_errors:
                 for task in pending:
                     if not task.cancelled():
-                        error = task.exception()
-                        if first_error is None:
-                            first_error = error
+                        task.exception()
         finally:
             for env in env_list:
                 close = getattr(env, "close", None)

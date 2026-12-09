@@ -14,6 +14,7 @@
 
 import asyncio
 import signal
+import threading
 import time
 from typing import TYPE_CHECKING, Union
 
@@ -128,30 +129,33 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         return eval_metrics
 
     def _close_train_envs_safely(self, *, stop_workers: bool = False) -> bool:
-        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        on_main = threading.current_thread() is threading.main_thread()
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if on_main else None
         try:
             try:
-                cooperative = any(self.env.close_train_envs().wait())
+                results = self.env.close_train_envs().wait()
+                cooperative = bool(results) and all(results)
             except Exception:
                 self.logger.exception("Failed to close training environments.")
                 return False
-            if cooperative:
-                if stop_workers:
-                    for worker in (self.rollout, self.actor, self.reward):
-                        if worker is not None:
-                            try:
-                                worker.stop().wait()
-                            except Exception:
-                                self.logger.exception("Failed to stop training worker.")
-                                cooperative = False
-                try:
-                    self.metric_logger.finish()
-                except Exception:
-                    self.logger.exception("Failed to finish training metrics.")
-                    cooperative = False
-            return cooperative
         finally:
-            signal.signal(signal.SIGINT, previous)
+            if on_main:
+                signal.signal(signal.SIGINT, previous)
+        if cooperative:
+            if stop_workers:
+                for worker in (self.rollout, self.actor, self.reward):
+                    if worker is not None:
+                        try:
+                            worker.stop().wait()
+                        except Exception:
+                            self.logger.exception("Failed to stop training worker.")
+                            cooperative = False
+            try:
+                self.metric_logger.finish()
+            except Exception:
+                self.logger.exception("Failed to finish training metrics.")
+                cooperative = False
+        return cooperative
 
     def init_workers(self):
         try:

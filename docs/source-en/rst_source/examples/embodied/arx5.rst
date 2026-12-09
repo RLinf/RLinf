@@ -200,7 +200,9 @@ Setup and Run
 
       Update the CAN ports, V4L2 camera paths, and any ``camera_rotations`` from Tab 1 in ``evaluations/realworld/realworld_dual_arx5_openpi_pi05_eval.yaml``. Keep PICO tracking active and the emergency stop within reach before starting rollout. The config defaults to ``cluster.num_nodes: 1`` (auto-starts Ray) for a single GPU workstation wired to both arms.
 
-      Single-workstation runs require the ``--env arx5 --model openpi`` environment from Tab 3 with ``ARX5_beta`` on ``PYTHONPATH``. If you split robot control and GPU inference across two hosts as in Tabs 1 and 3, start the two-node Ray cluster in the dropdown below first.
+      Single-workstation runs require the ``--env arx5 --model openpi`` environment from Tab 3 with ``ARX5_beta`` on ``PYTHONPATH``.
+
+      For two-host evaluation (Tabs 1 and 3), set ``cluster.num_nodes: 2`` and move the ``arx5`` node group (``node_ranks: 1``) and hardware config (``node_rank: 1``) to rank 1 in the eval YAML (see :doc:`../../guides/realworld_robot`), then start the two-node Ray cluster shown in Tab 5 and launch from the GPU host.
 
       Point ``ARX5_SFT_CHECKPOINT`` to the checkpoint step you want to evaluate (replace ``global_step_30000`` with your chosen step), match ``ARX5_NORM_STATS`` and ``ARX5_TASK_DESCRIPTION`` to training, and launch:
 
@@ -213,53 +215,34 @@ Setup and Run
 
       On the PICO controllers, press **B** to start an episode, **X** to score a success, or **A** to score a failure. The terminal prints the scored success rate. Press Ctrl+C to request shutdown and wait for both arms to park before exiting.
 
-      .. dropdown:: Two-node Ray evaluation (optional)
-
-         To split GPU rollout (rank 0) and ARX X5 control (rank 1) across two hosts, set ``cluster.num_nodes: 2`` and move the ``arx5`` node group (``node_ranks: 1``) and its hardware config (``node_rank: 1``) to rank 1 in the eval YAML (see :doc:`../../guides/realworld_robot`).
-
-         Activate ``.venv`` on both hosts, export ``ARX5_beta`` on ``PYTHONPATH`` on the robot host, and start Ray before launching evaluation on the GPU host:
-
-         .. code-block:: bash
-
-            # GPU host (rank 0; replace with your GPU host IP)
-            export RLINF_NODE_RANK=0
-            ray start --head --port=6379 --node-ip-address=192.168.1.10
-
-            # Robot host (rank 1; replace with your ARX5_beta path and host IPs)
-            export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
-            export RLINF_NODE_RANK=1
-            ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
-
-         Confirm ``ray status`` on the GPU host lists both nodes before launching (see :doc:`../../guides/multi_node` for multi-NIC settings).
-
    .. tab-item:: 5. Online DAgger
 
       Start from a verified SFT checkpoint and use PICO to correct the model during task execution. Successful episodes supply human intervention windows for training.
 
       **1. Start the two-node Ray cluster**
 
-      Use the same RLinf revision on both hosts, with the robot environment from Tab 1 and the GPU environment from Tab 3. The default placement uses one GPU for training and inference; 80 GB of GPU memory is recommended. The robot host connects the arms, cameras, and PICO and needs no GPU.
+      DAgger defaults to ``cluster.num_nodes: 2`` (rank 0 GPU host, rank 1 robot host). Use the same RLinf revision on both hosts, with the robot environment from Tab 1 and the GPU environment from Tab 3. The default placement uses one GPU for training and inference (80 GB GPU memory recommended); the robot host connects the arms, cameras, and PICO and needs no GPU.
 
-      .. dropdown:: Start Ray on both hosts
+      Activate ``.venv`` on both hosts, export ``ARX5_beta`` on ``PYTHONPATH`` on the robot host, replace the example IPs and SDK path, and start Ray:
 
-         Replace the example IP addresses and SDK path with your own. On the GPU host:
+      .. code-block:: bash
 
-         .. code-block:: bash
+         # GPU host (rank 0)
+         source .venv/bin/activate
+         export RLINF_NODE_RANK=0
+         ray start --head --port=6379 --node-ip-address=192.168.1.10
 
-            export RLINF_NODE_RANK=0
-            ray start --head --port=6379 --node-ip-address=192.168.1.10
+         # Robot host (rank 1)
+         source .venv/bin/activate
+         export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+         export RLINF_NODE_RANK=1
+         ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
 
-         On the robot host:
-
-         .. code-block:: bash
-
-            export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
-            export RLINF_NODE_RANK=1
-            ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+      Confirm ``ray status`` on the GPU host lists both nodes before launching (see :doc:`../../guides/multi_node` for multi-NIC settings).
 
       **2. Configure and launch DAgger**
 
-      Set the CAN ports, camera paths, and ``camera_rotations`` in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. For state-conditioned π₀.₅, set ``actor.model.openpi.discrete_state_input=true``.
+      Set the CAN ports, camera paths, and ``camera_rotations`` in ``examples/embodiment/config/realworld_dual_arx5_dagger_openpi.yaml``. Match the checkpoint, normalization statistics, and task description to SFT. For state-conditioned π₀.₅, pass ``actor.model.openpi.discrete_state_input=true`` to the launch command below.
 
       On the GPU host, replace the example paths and prompt with those of your SFT run:
 
@@ -272,15 +255,19 @@ Setup and Run
 
       **3. Correct actions and stop**
 
-      After reset and PICO calibration, press **B** to start. Hold a controller's grip button to take over its arm; while holding it, squeeze the trigger to close the gripper or release the trigger to open it. Release the grip button to return control to the model.
+      After reset and automatic PICO calibration (press **Y** to recalibrate), press **B** to start. Hold a controller's grip button to take over its arm; while holding it, squeeze the trigger to close the gripper or release the trigger to open it. Release the grip button to return control to the model.
 
-      Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Press Ctrl+C to stop; wait for the robot to park and the program to exit.
+      Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Press Ctrl+C to stop and wait for both arms to park before exiting.
 
-      .. dropdown:: Intervention and data delivery
+      .. warning::
+
+         Completed episodes flush every 1,000 action steps rather than immediately after **X** or while waiting for **B**, and flushing can briefly pause arm control. Before pressing Ctrl+C, confirm the episodes you need appear in ``online_lerobot``; unflushed episodes may be lost.
+
+      .. dropdown:: Smooth intervention and episode filtering
 
          Smooth intervention is enabled by default with ``env.train.smooth_intervene: true`` and requires ``runner.enable_decoupled_mode: false``. Holding intervention across action chunks skips the next model inference. Briefly overlap the grip buttons when switching hands; taking over after releasing both can wait for a policy response.
 
-         Only successful episodes are retained. Training samples require human intervention on every non-padding frame of the action window. Completed episodes are delivered after each round of 1,000 action steps; pressing **X** or waiting for **B** does not immediately deliver them. Delivery can pause control. Before exiting, confirm that the episodes you need have reached ``online_lerobot``; undelivered episodes may be lost.
+         By default, only successful episodes with at least 20 human-intervened steps are retained, and training uses action chunks whose non-padding frames are all human-intervened.
 
       .. dropdown:: Training settings
 
