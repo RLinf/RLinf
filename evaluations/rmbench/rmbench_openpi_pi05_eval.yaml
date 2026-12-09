@@ -60,7 +60,7 @@ rollout:
   enable_offload: false
   pipeline_stage_num: 1
   model:
-    model_path: /path/to/checkpoints/global_step_10000
+    model_path: /path/to/checkpoints/global_step_11642
     precision: bf16
     action_dim: 14
     num_action_chunks: 32

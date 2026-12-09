@@ -70,7 +70,7 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
          bash evaluations/run_eval.sh rmbench rmbench_openpi_pi05_eval \
            env.eval.init_params.rmbench_path="$PWD/RMBench" \
            env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python" \
-           rollout.model.model_path="$PWD/logs/<run>/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
+           rollout.model.model_path="$PWD/logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
            rollout.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"
 
       The OpenPI policy fixes action sampling with ``rollout.model.openpi.eval_seed``. With Short Memory enabled, the simulator records every control step (including steps inside an action chunk) and feeds eight frames spaced 53 steps apart at 15 Hz.

@@ -4654,7 +4654,7 @@ install_rmbench_env() {
     set_torch_cuda_arch_list
     uv pip install 'numpy<2' 'opencv-python<4.12' sapien==3.0.0b1 mplib==0.2.1 \
         gymnasium==0.29.1 open3d==0.18.0 transforms3d==0.4.2 toppra==0.6.3 \
-        trimesh h5py huggingface_hub warp-lang==1.12.0 'setuptools_scm>=6.2'
+        trimesh h5py warp-lang==1.12.0 'setuptools_scm>=6.2'
     uv pip install git+${GITHUB_PREFIX}https://github.com/NVlabs/curobo.git@v0.7.8 --no-build-isolation
 }
 

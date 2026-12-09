@@ -80,7 +80,7 @@ Short Memory 如何使用历史帧见 :doc:`Short Memory <pi0/short_memory>`。
 
       **1. 安装**
 
-      在 RLinf 根目录安装 OpenPI 训练环境到 ``.venv``\ （用于数据转换、SFT 与推理；评测时会另建 ``.rmbench-venv`` 隔离 SAPIEN/CuRobo 模拟器并下载仿真资产），然后检出固定版本的 RMBench 仓库：
+      在 RLinf 根目录安装 OpenPI 训练环境到 ``.venv``\ （``--model openpi --env rmbench`` 仅安装 OpenPI 与数据依赖，不含 SAPIEN/CuRobo，用于数据转换、SFT 与推理；评测时会另建 ``.rmbench-venv`` 隔离 SAPIEN/CuRobo 模拟器并下载仿真资产），然后检出固定版本的 RMBench 仓库：
 
       .. code-block:: bash
 
@@ -99,7 +99,7 @@ Short Memory 如何使用历史帧见 :doc:`Short Memory <pi0/short_memory>`。
          python -m toolkits.rmbench.prepare_data --dataset-root RMBench/data/demo_clean \
            --output-dir rmbench_lerobot
 
-      转换后会生成 ``rmbench_lerobot/train`` 和 ``rmbench_lerobot/val``。图像直接写入 Parquet 文件，请为原始数据和转换后的数据集预留充足磁盘空间。
+      转换后会生成 ``rmbench_lerobot/train`` 和 ``rmbench_lerobot/val``。图像直接写入 Parquet 文件，请为原始数据和转换后的数据集预留数十 GB 可用磁盘空间。
 
       **3. 下载模型**
 
@@ -112,7 +112,7 @@ Short Memory 如何使用历史帧见 :doc:`Short Memory <pi0/short_memory>`。
 
       **4. 启动训练**
 
-      默认配置使用 8 张 80 GB GPU（每卡 micro-batch size 为 8，global batch size 为 128），全参数微调 11,642 步（约 5 个 epoch）。调整 GPU 数量时请同步修改 ``actor.micro_batch_size``\ ，确保 GPU 数量乘以每卡 batch size 能整除 128：
+      默认配置（``examples/sft/config/rmbench_sft_openpi_pi05.yaml``\ ）使用 8 张 80 GB GPU（每卡 micro-batch size 为 8，global batch size 为 128），全参数微调 11,642 步（约 5 个 epoch）。调整 GPU 数量时请同步修改 ``actor.micro_batch_size``\ ，确保 GPU 数量乘以每卡 batch size 能整除 128：
 
       .. code-block:: bash
 
@@ -126,6 +126,6 @@ Short Memory 如何使用历史帧见 :doc:`Short Memory <pi0/short_memory>`。
 可视化与结果
 ------------
 
-运行 ``tensorboard --logdir ./logs --port 6006`` 查看训练 loss，指标定义与 Weights & Biases / SwanLab 配置见 :doc:`训练指标 </rst_source/reference/metrics>`。
+运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``train/loss``\ ，指标定义与 Weights & Biases / SwanLab 配置见 :doc:`训练指标 </rst_source/reference/metrics>`。正常训练时 ``train/loss`` 会在 11,642 步内平稳下降。
 
-训练每 2,329 步保存一次 checkpoint（共 11,642 步），保存在 ``logs/<run>/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>/``。评测时将该 checkpoint 目录与 ``rmbench_lerobot/norm_stats.json`` 传入 :doc:`RMBench 评测指南 <../../evaluations/guides/rmbench>`\ ，即可在模拟器中统计闭环成功率 ``eval/success_once``。
+训练每 2,329 步保存一次 checkpoint（最终为 ``global_step_11642``\ ），保存在 ``logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>/``。评测时将该 checkpoint 目录与 ``rmbench_lerobot/norm_stats.json`` 传入 :doc:`RMBench 评测指南 <../../evaluations/guides/rmbench>`\ ，即可在模拟器中统计闭环成功率 ``eval/success_once``\ （默认任务为 ``observe_and_pickup``\ ）。

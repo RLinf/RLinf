@@ -134,7 +134,6 @@ jobs:
               - 'toolkits/realworld_check/**'
               - 'toolkits/replay_buffer/**'
               - 'toolkits/lerobot/**'
-              - 'toolkits/rmbench/**'
               - 'toolkits/dual_franka/**'
               - 'toolkits/cosmos3/**'
               - 'toolkits/supermimic/**'

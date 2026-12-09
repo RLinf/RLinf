@@ -62,18 +62,19 @@ def _read_joints(group: h5py.Group) -> np.ndarray:
 
 def _rgb_image(data: bytes) -> bytes:
     # XPolicyLab marks standard JPEGs with a COM segment before the scan data.
-    offset = 2
-    while offset + 4 <= len(data) and data[offset] == 0xFF:
-        marker = data[offset + 1]
-        if marker == 0xFF:
-            offset += 1
-            continue
-        if marker in (0xDA, 0xD9):
-            break
-        end = offset + 2 + int.from_bytes(data[offset + 2 : offset + 4], "big")
-        if marker == 0xFE and data[offset + 4 : end] == b"XPL-RGB1":
-            return data
-        offset = end
+    if data[:2] == b"\xff\xd8":
+        offset = 2
+        while offset + 4 <= len(data) and data[offset] == 0xFF:
+            marker = data[offset + 1]
+            if marker == 0xFF:
+                offset += 1
+                continue
+            if marker in (0xDA, 0xD9):
+                break
+            end = offset + 2 + int.from_bytes(data[offset + 2 : offset + 4], "big")
+            if marker == 0xFE and data[offset + 4 : end] == b"XPL-RGB1":
+                return data
+            offset = end
 
     # Older RMBench JPEGs have the color channels reversed in the file.
     with Image.open(BytesIO(data)) as image:
@@ -95,11 +96,21 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
     from rlinf.data.storage.lerobot.writer import write_embedded_episode
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
+    dataset_root = Path(dataset_root).expanduser()
+    output_dir = Path(output_dir).expanduser()
     tasks = sorted(dataset_root.glob("*/aloha_agilex/data"))
     if not tasks:
         raise ValueError(
             f"Expected RMBench task/aloha_agilex/data directories in {dataset_root}."
         )
+    task_episodes: list[tuple[Path, list[Path]]] = []
+    for task in tasks:
+        paths = sorted(task.glob("*.hdf5"))
+        if len(paths) <= 5:
+            raise ValueError(
+                f"Expected more than 5 episodes in {task}, found {len(paths)}."
+            )
+        task_episodes.append((task, paths))
     config = get_openpi_config("pi05_rmbench")
     transform = transforms.compose(config.data.policy_transforms().inputs)
     stats = {key: normalize.RunningStats() for key in ("state", "actions")}
@@ -118,12 +129,7 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
         )
         for split in ("train", "val")
     }
-    for task in tqdm.tqdm(tasks, desc="Preparing RMBench tasks"):
-        paths = sorted(task.glob("*.hdf5"))
-        if len(paths) <= 5:
-            raise ValueError(
-                f"Expected more than 5 episodes in {task}, found {len(paths)}."
-            )
+    for _, paths in tqdm.tqdm(task_episodes, desc="Preparing RMBench tasks"):
         val_indices = set(np.random.default_rng(42).permutation(len(paths))[:5])
         for index, path in enumerate(paths):
             with h5py.File(path, "r") as episode:

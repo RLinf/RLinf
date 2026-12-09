@@ -13,8 +13,11 @@
 # limitations under the License.
 
 
+import ctypes
 import json
+import os
 import random
+import signal
 import sys
 from collections import deque
 from multiprocessing.connection import Connection
@@ -23,6 +26,9 @@ from typing import Any
 import numpy as np
 
 from rlinf.utils.logging import get_logger
+
+MAX_SEED_SCREEN_ATTEMPTS = 1000
+_PR_SET_PDEATHSIG = 1
 
 
 class RMBenchSimulator:
@@ -40,6 +46,14 @@ class RMBenchSimulator:
         self.instruction_type = cfg["instruction_type"]
         self.episodes = cfg["episodes"]
         self.max_episode_steps = cfg["max_episode_steps"]
+        self.max_seed_screen_attempts = int(
+            cfg.get("max_seed_screen_attempts", MAX_SEED_SCREEN_ATTEMPTS)
+        )
+        if self.max_seed_screen_attempts <= 0:
+            raise ValueError(
+                "RMBench expects max_seed_screen_attempts > 0, "
+                f"got {self.max_seed_screen_attempts}."
+            )
         self.record_video = cfg["record_video"]
         self.seed = 100_000 * (1 + cfg["seed"])
         self.episode = 0
@@ -65,7 +79,8 @@ class RMBenchSimulator:
     def reset(self) -> dict[str, Any]:
         """Screen seeds with the expert and recreate the accepted scene."""
         self.close()
-        while True:
+        start_seed = self.seed
+        for _ in range(self.max_seed_screen_attempts):
             seed = self.seed
             self.seed += 1
             try:
@@ -79,6 +94,12 @@ class RMBenchSimulator:
                 self.task.close_env()
             if self.task.plan_success and self.task.check_success():
                 break
+        else:
+            raise RuntimeError(
+                f"RMBench expert failed to find a valid seed for task "
+                f"{self.task_name!r} after {self.max_seed_screen_attempts} "
+                f"attempts starting from seed {start_seed}."
+            )
 
         self.active = True
         self.task.setup_demo(
@@ -185,10 +206,31 @@ class RMBenchSimulator:
             )
 
 
+def _set_parent_death_signal() -> None:
+    if sys.platform != "linux":
+        return
+    parent_pid = os.getppid()
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    libc.prctl.restype = ctypes.c_int
+    if libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    if os.getppid() != parent_pid:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
 def run(connection: Connection, cfg: dict[str, Any]) -> None:
     """Serve the owning RMBench environment adapter."""
     simulator = RMBenchSimulator(cfg)
     try:
+        connection.send("ready")
         while True:
             try:
                 command, payload = connection.recv()
@@ -206,6 +248,7 @@ def run(connection: Connection, cfg: dict[str, Any]) -> None:
 
 def main() -> None:
     """Run the simulator command loop in the benchmark's Python environment."""
+    _set_parent_death_signal()
     with Connection(int(sys.argv[1])) as connection:
         run(connection, json.loads(sys.argv[2]))
 

@@ -80,7 +80,7 @@ Setup and Run
 
       **1. Install**
 
-      Install the OpenPI environment into ``.venv`` (used for data preparation, SFT, and inference; evaluation adds a separate ``.rmbench-venv`` for the SAPIEN/CuRobo simulator worker and its asset download), then check out the pinned RMBench commit:
+      Install the OpenPI environment into ``.venv`` (``--model openpi --env rmbench`` installs OpenPI and data dependencies without SAPIEN/CuRobo, covering data preparation, SFT, and inference; evaluation adds a separate ``.rmbench-venv`` for the SAPIEN/CuRobo simulator worker and its asset download), then check out the pinned RMBench commit:
 
       .. code-block:: bash
 
@@ -99,7 +99,7 @@ Setup and Run
          python -m toolkits.rmbench.prepare_data --dataset-root RMBench/data/demo_clean \
            --output-dir rmbench_lerobot
 
-      Camera frames are embedded in the output Parquet files under ``rmbench_lerobot/train`` and ``rmbench_lerobot/val``, so keep disk space for both the downloads and the converted dataset.
+      Camera frames are embedded in the output Parquet files under ``rmbench_lerobot/train`` and ``rmbench_lerobot/val``, so keep tens of GB of free disk space for both the downloads and the converted dataset.
 
       **3. Download the Model**
 
@@ -112,7 +112,7 @@ Setup and Run
 
       **4. Launch Training**
 
-      Runs full-parameter SFT for 11,642 optimizer steps with a global batch size of 128 (~5 epochs on 8 × 80 GB GPUs, micro-batch size 8). When changing the GPU count, adjust ``actor.micro_batch_size`` so ``global_batch_size`` remains divisible by ``GPUs × micro_batch_size``:
+      Launch full-parameter SFT using ``examples/sft/config/rmbench_sft_openpi_pi05.yaml`` for 11,642 optimizer steps with a global batch size of 128 (~5 epochs on 8 × 80 GB GPUs, micro-batch size 8). When changing the GPU count, adjust ``actor.micro_batch_size`` so ``global_batch_size`` remains divisible by ``GPUs × micro_batch_size``:
 
       .. code-block:: bash
 
@@ -126,6 +126,6 @@ Setup and Run
 Visualization and Results
 -------------------------
 
-Track training loss with ``tensorboard --logdir ./logs --port 6006`` (see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions and Weights & Biases / SwanLab setup).
+Track ``train/loss`` with ``tensorboard --logdir ./logs --port 6006`` (see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions and Weights & Biases / SwanLab setup). A healthy run shows ``train/loss`` decreasing steadily across the 11,642 SFT steps.
 
-Checkpoints are saved every 2,329 steps up to step 11,642 under ``logs/<run>/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>/``. Pass a saved checkpoint directory and ``rmbench_lerobot/norm_stats.json`` to the :doc:`RMBench evaluation guide <../../evaluations/guides/rmbench>` to measure closed-loop ``eval/success_once`` in the simulator.
+Checkpoints are saved every 2,329 steps up to ``global_step_11642`` under ``logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>/``. Pass a saved checkpoint directory and ``rmbench_lerobot/norm_stats.json`` to the :doc:`RMBench evaluation guide <../../evaluations/guides/rmbench>` to measure closed-loop ``eval/success_once`` in the simulator (default task: ``observe_and_pickup``).

@@ -54,7 +54,7 @@ RMBench 评测
 
       **2. 下载仿真资产**
 
-      在 RMBench 目录下载资产后，切回 ``.venv`` 运行策略推理：
+      在 RMBench 目录下载资产后，切回 ``.venv`` 运行 policy 推理：
 
       .. code-block:: bash
 
@@ -63,14 +63,14 @@ RMBench 评测
 
       **3. 启动评测**
 
-      通过 Hydra CLI 参数传入本地路径并启动 ``rmbench_openpi_pi05_eval``\ （默认评测 ``observe_and_pickup`` 的 ``seen`` 指令集，共跑 100 个经 expert 筛选的 episode；初次运行可追加 ``env.eval.rollout_epoch=1`` 先跑 1 个 episode）：
+      通过 Hydra CLI 参数传入本地路径并启动 ``rmbench_openpi_pi05_eval``\ （默认评测 ``observe_and_pickup`` 的 ``seen`` 指令集，共跑 100 个经专家筛选的 episode；初次运行可追加 ``env.eval.rollout_epoch=1`` 先跑 1 个 episode）：
 
       .. code-block:: bash
 
          bash evaluations/run_eval.sh rmbench rmbench_openpi_pi05_eval \
            env.eval.init_params.rmbench_path="$PWD/RMBench" \
            env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python" \
-           rollout.model.model_path="$PWD/logs/<run>/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
+           rollout.model.model_path="$PWD/logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
            rollout.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"
 
       OpenPI policy 通过 ``rollout.model.openpi.eval_seed`` 固定动作采样随机种子。开启 Short Memory 后，模拟器会记录每个控制步的观测（含 action chunk 内部步），按 15 Hz 间隔 53 步提取 8 帧。

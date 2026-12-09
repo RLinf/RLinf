@@ -19,6 +19,7 @@ import json
 import os
 import signal
 import subprocess
+import time
 from multiprocessing.connection import Pipe
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,9 @@ from torch.utils._pytree import tree_map_only
 
 class RMBenchEnv:
     """Run serial RMBench episodes through the standard evaluation worker."""
+
+    _CLOSE_WAIT_TIMEOUT = 5.0
+    _GROUP_CLEANUP_TIMEOUT = 2.0
 
     def __init__(
         self,
@@ -51,6 +55,26 @@ class RMBenchEnv:
             raise ValueError(
                 "RMBench expects auto_reset=false and ignore_terminations=false, "
                 f"got {cfg.auto_reset} and {cfg.ignore_terminations}."
+            )
+        if cfg.max_episode_steps is None or cfg.max_episode_steps <= 0:
+            raise ValueError(
+                f"RMBench expects max_episode_steps > 0, got {cfg.max_episode_steps}."
+            )
+        max_rollout_steps = cfg.get("max_steps_per_rollout_epoch")
+        if max_rollout_steps is not None and max_rollout_steps < cfg.max_episode_steps:
+            raise ValueError(
+                "RMBench expects max_steps_per_rollout_epoch >= max_episode_steps so "
+                f"episodes finish and report metrics, got {max_rollout_steps} < "
+                f"{cfg.max_episode_steps}."
+            )
+        if (short_memory := cfg.get("short_memory")) is not None and (
+            short_memory.num_frames < 1
+            or short_memory.stride < 1
+            or short_memory.fps <= 0
+        ):
+            raise ValueError(
+                "RMBench short_memory requires num_frames >= 1, stride >= 1, and "
+                f"fps > 0, got {short_memory}."
             )
 
         self.cfg = cfg
@@ -111,9 +135,40 @@ class RMBenchEnv:
         finally:
             child.close()
 
+        try:
+            ready = self._recv("startup")
+            if ready != "ready":
+                raise RuntimeError(
+                    f"Unexpected RMBench simulator startup message: {ready!r}."
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def _recv(self, action: str) -> Any:
+        try:
+            return self._connection.recv()
+        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
+            process = self._process
+            self.close()
+            returncode = process.returncode if process is not None else None
+            raise RuntimeError(
+                f"RMBench simulator exited unexpectedly during {action} "
+                f"(exit code {returncode})."
+            ) from exc
+
     def _request(self, command: str, payload: Any = None) -> Any:
-        self._connection.send((command, payload))
-        return self._connection.recv()
+        try:
+            self._connection.send((command, payload))
+            return self._connection.recv()
+        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
+            process = self._process
+            self.close()
+            returncode = process.returncode if process is not None else None
+            raise RuntimeError(
+                f"RMBench simulator exited unexpectedly during {command!r} "
+                f"(exit code {returncode})."
+            ) from exc
 
     def reset(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Reset to the next scene accepted by the RMBench expert."""
@@ -149,21 +204,41 @@ class RMBenchEnv:
     def update_reset_state_ids(self) -> None:
         """RMBench advances through accepted seeds in the simulator."""
 
+    @staticmethod
+    def _signal_process_group(pgid: int, sig: int) -> bool:
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+
     def close(self) -> None:
         """Close the pipe and reap the simulator and its planner processes."""
         process = self._process
         if process is None:
             return
         self._process = None
+        pgid = process.pid
         self._connection.close()
         try:
-            process.wait(timeout=10)
+            process.wait(timeout=self._CLOSE_WAIT_TIMEOUT)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
+            if self._signal_process_group(pgid, signal.SIGTERM):
+                try:
+                    process.wait(timeout=self._CLOSE_WAIT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    self._signal_process_group(pgid, signal.SIGKILL)
+                    process.wait()
+            else:
+                process.wait()
+        if self._signal_process_group(pgid, signal.SIGTERM):
+            deadline = time.monotonic() + self._GROUP_CLEANUP_TIMEOUT
+            while time.monotonic() < deadline:
+                if not self._signal_process_group(pgid, 0):
+                    break
+                time.sleep(0.05)
+            else:
+                self._signal_process_group(pgid, signal.SIGKILL)
 
     def __del__(self) -> None:
         self.close()
