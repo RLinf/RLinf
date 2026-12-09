@@ -17,15 +17,19 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
+from functools import partial
+from types import MethodType
 from typing import Any, Literal
 
 import torch
+import torch.nn.functional as F
 from omegaconf import DictConfig
 
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
 from rlinf.models.embodiment.cosmos3.env_io import Cosmos3EnvIO
-from rlinf.models.embodiment.cosmos3.sampling import bridge, libero_sde, rl_sampler
+from rlinf.models.embodiment.cosmos3.sampling import rl_sampler
 from rlinf.models.embodiment.modules.value_head import ValueHead
 from rlinf.utils.logging import get_logger
 
@@ -75,8 +79,8 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         dtype = next(self.value_head.parameters()).dtype
         return self.value_head(features.to(dtype))[:, 0].float()
 
-    def _score_mask(self, context: bridge.WAMContext) -> torch.Tensor:
-        mask = bridge.action_latents(context, context.free_mask)
+    def _score_mask(self, context: rl_sampler.WAMContext) -> torch.Tensor:
+        mask = rl_sampler.action_latents(context, context.free_mask)
         rotation = mask[..., 3:9].all(dim=-1, keepdim=True).expand(*mask.shape[:-1], 3)
         return torch.cat((mask[..., :3], rotation, mask[..., 9:10]), dim=-1)
 
@@ -102,8 +106,8 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         # endpoint, not the velocity itself, into the seven policy coordinates.
         t = times[indices].reshape(-1, 1, 1)
         affines = self._sde_rotation_affines(actions)
-        state7 = libero_sde.to_sde_action(actions, *affines)
-        clean7 = libero_sde.to_sde_action(actions - t * velocity, *affines)
+        state7 = rl_sampler.to_sde_action(actions, *affines)
+        clean7 = rl_sampler.to_sde_action(actions - t * velocity, *affines)
         angular_velocity = (state7[..., 3:6] - clean7[..., 3:6]) / t
         velocity = torch.cat(
             (velocity[..., :3], angular_velocity, velocity[..., 9:10]), dim=-1
@@ -119,8 +123,8 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
 
     def _context(
         self, replay: dict[str, torch.Tensor], seeds: list[int]
-    ) -> bridge.WAMContext:
-        return bridge.prepare_context(self.omni, self.native_batch(replay), seeds)
+    ) -> rl_sampler.WAMContext:
+        return rl_sampler.prepare_context(self.omni, self.native_batch(replay), seeds)
 
     @torch.no_grad()
     def predict_action_batch(
@@ -142,20 +146,20 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         context = self._context(replay, seeds)
         times = rl_sampler.get_timesteps(self.num_steps, self.device)
         selected = random.randrange(self.num_steps) if mode == "train" else -1
-        state = bridge.enforce_condition(context, context.state)
+        state = rl_sampler.enforce_condition(context, context.state)
         score_mask = self._score_mask(context)
         values = []
         old_logprob = None
         for index in range(self.num_steps):
-            velocity, features = bridge.predict_velocity(
+            velocity, features = rl_sampler.predict_velocity(
                 self.omni, context, state, times[index]
             )
             if compute_values:
                 values.append(self._value(features))
             next_state = state + (times[index + 1] - times[index]) * velocity
             if index == selected:
-                actions_pre = bridge.action_latents(context, state)
-                action_velocity = bridge.action_latents(context, velocity)
+                actions_pre = rl_sampler.action_latents(context, state)
+                action_velocity = rl_sampler.action_latents(context, velocity)
                 indices = torch.full(
                     (batch_size,), index, device=state.device, dtype=torch.long
                 )
@@ -163,7 +167,7 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
                     actions_pre, action_velocity, indices, times
                 )
                 sample = mean + std * torch.randn_like(mean)
-                native_next = libero_sde.from_sde_action(
+                native_next = rl_sampler.from_sde_action(
                     sample, actions_pre, *self._sde_rotation_affines(actions_pre)
                 )
                 next_state[:, context.action_offset :] = native_next.reshape(
@@ -176,8 +180,8 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
                 replay["wam_state"] = state
                 replay["wam_action_next"] = sample
                 replay["denoise_inds"] = indices
-            state = bridge.enforce_condition(context, next_state)
-        native_actions = bridge.action_latents(context, state)
+            state = rl_sampler.enforce_condition(context, next_state)
+        native_actions = rl_sampler.action_latents(context, state)
         actions = self.decode_actions(native_actions)
         replay["action"] = actions.reshape(batch_size, -1)
         return actions, {
@@ -204,12 +208,12 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         indices = forward_inputs["denoise_inds"].long()
         context = self._context(forward_inputs, [0] * state.shape[0])
         times = rl_sampler.get_timesteps(self.num_steps, state.device)
-        velocity, features = bridge.predict_velocity(
+        velocity, features = rl_sampler.predict_velocity(
             self.omni, context, state, times[indices]
         )
         mean, std = self._sde_distribution(
-            bridge.action_latents(context, state),
-            bridge.action_latents(context, velocity),
+            rl_sampler.action_latents(context, state),
+            rl_sampler.action_latents(context, velocity),
             indices,
             times,
         )
@@ -256,8 +260,6 @@ def prepare_moe_gen_lora(
 ) -> None:
     """Initialize generation-only LoRA from base weights or a full LoRA PPO checkpoint."""
     from peft import LoraConfig, inject_adapter_in_model
-
-    from rlinf.models.embodiment.cosmos3.sampling.scoring import align_lora_projection
 
     # Plain SFT weights use .weight; adapter checkpoints use .base_layer.weight.
     state = _read_ppo_checkpoint(checkpoint_path) if checkpoint_path else None
@@ -308,3 +310,87 @@ def prepare_moe_gen_lora(
             param.data = param.data.to(dtype=dtype)
     if has_adapters:
         model.load_state_dict(state, strict=True)
+
+
+# A LIBERO rollout projects 16 samples of 16 noisy action frames per call.
+# Fix only the output projection's matrix geometry across both policy roles.
+_ACTION_PROJECTION_ROWS = 256
+
+
+def _lora_linear_forward(layer: torch.nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    if (
+        x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.dtype == layer.weight.dtype
+        and x.shape[-1] == layer.in_features
+        and x.numel()
+    ):
+        from rlinf.models.embodiment.cosmos3.modules.lora import FixedLoRAMatmul
+
+        return FixedLoRAMatmul.apply(x, layer.weight)
+    return F.linear(x, layer.weight)
+
+
+def align_lora_projection(projection: torch.nn.Module) -> None:
+    """Keep the PEFT parameters and hooks; fix only the two adapter GEMMs."""
+    for layer in (projection.lora_A["default"], projection.lora_B["default"]):
+        layer.forward = MethodType(_lora_linear_forward, layer)
+
+
+def _embed_timesteps(
+    native: Callable,
+    timesteps: torch.Tensor,
+    packed_seq: Any,
+    target_dtype: torch.dtype,
+) -> torch.Tensor:
+    if packed_seq.uses_single_timestep or timesteps.numel() == 0:
+        return native(timesteps, packed_seq, target_dtype)
+
+    # Match the rollout's one-row MLP even when replay mixes denoising steps.
+    # Embeddings must be computed with the current parameters on each forward.
+    steps, inverse = torch.unique(timesteps, return_inverse=True)
+    embeddings = torch.cat(
+        [native(step.reshape(1), packed_seq, target_dtype) for step in steps]
+    )
+    return embeddings.index_select(0, inverse)
+
+
+def _project_actions(
+    native: Callable,
+    x: torch.Tensor,
+    domain_id: torch.Tensor | None = None,
+    *,
+    type_id: torch.Tensor | None = None,
+) -> torch.Tensor:
+    # Shared-weight Cosmos projectors call their otherwise identical ID argument type_id.
+    domain_id = domain_id if domain_id is not None else type_id
+    if x.ndim != 2 or x.shape[0] == 0 or domain_id is None:
+        return native(x, domain_id)
+
+    n = x.shape[0]
+    domain_id = domain_id.reshape(-1)
+    if domain_id.numel() != n:
+        if domain_id.numel() == 0 or n % domain_id.numel():
+            return native(x, domain_id)
+        domain_id = domain_id.repeat_interleave(n // domain_id.numel())
+    if n == _ACTION_PROJECTION_ROWS:
+        return native(x, domain_id)
+
+    outputs = []
+    for start in range(0, n, _ACTION_PROJECTION_ROWS):
+        rows = x[start : start + _ACTION_PROJECTION_ROWS]
+        domains = domain_id[start : start + _ACTION_PROJECTION_ROWS]
+        count = rows.shape[0]
+        pad = _ACTION_PROJECTION_ROWS - count
+        if pad:
+            rows = F.pad(rows, (0, 0, 0, pad))
+            domains = torch.cat((domains, domains[-1:].expand(pad)))
+        outputs.append(native(rows, domains)[:count])
+    return torch.cat(outputs)
+
+
+def align_ppo_scoring(net: torch.nn.Module) -> None:
+    """Install PPO-specific forwards on a newly built Cosmos network before FSDP."""
+    # Keep native modules and their parameters in place for hooks and checkpoints.
+    net._embed_packed_timesteps = partial(_embed_timesteps, net._embed_packed_timesteps)
+    net.llm2action.forward = partial(_project_actions, net.llm2action.forward)
