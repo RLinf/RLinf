@@ -1742,6 +1742,8 @@ def validate_embodied_cfg(cfg):
         _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
     model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
     algorithm_cfg = cfg.get("algorithm", {}) or {}
+    if not only_eval and cfg.get("algorithm", None) is not None:
+        _validate_ppo_clip_cfg(cfg.algorithm)
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)
@@ -2788,6 +2790,7 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
                 )
             ),
         )
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3446,6 +3449,7 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
         _validate_importance_sampling_cfg(cfg.algorithm)
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3585,6 +3589,38 @@ def _validate_loss_agg_cfg(algorithm_cfg: DictConfig) -> None:
     if loss_agg_func is not None:
         load_user_extension_module()
         get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+
+
+def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
+    """Validate PPO dual-clip and log-ratio clipping options in ``algorithm``."""
+    from rlinf.algorithms.utils import resolve_clip_ratio_c
+
+    resolve_clip_ratio_c(algorithm_cfg.get("clip_ratio_c", None))
+    clip_min = algorithm_cfg.get("clip_log_ratio_min", None)
+    clip_max = algorithm_cfg.get("clip_log_ratio_max", None)
+    for name, value in (
+        ("algorithm.clip_log_ratio_min", clip_min),
+        ("algorithm.clip_log_ratio_max", clip_max),
+    ):
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(
+                f"Expected {name} to be None or a finite number, got {value!r}."
+            )
+    if (
+        clip_min is not None
+        and clip_max is not None
+        and float(clip_min) > float(clip_max)
+    ):
+        raise ValueError(
+            "Expected algorithm.clip_log_ratio_min <= algorithm.clip_log_ratio_max, "
+            f"got {clip_min!r} > {clip_max!r}."
+        )
 
 
 def validate_cfg(cfg: DictConfig) -> DictConfig:
