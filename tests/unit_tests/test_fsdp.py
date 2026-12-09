@@ -1225,6 +1225,133 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
     assert (after != before).all()
 
 
+# --- OpenWAM SFT worker reuse ----------------------------------------------
+
+
+@pytest.mark.parametrize("param_dtype", ["bf16", None])
+def test_openwam_sft_model_provider_preserves_config_references(
+    monkeypatch, param_dtype
+):
+    """The shared SFT worker keeps root references and accepts null mixed precision."""
+    from pathlib import Path
+
+    import hydra
+
+    import rlinf.models as models
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    cfg.actor.model.model_path = "${runner.logger.log_path}/model"
+    if param_dtype is None:
+        cfg.actor.fsdp_config.mixed_precision = None
+    else:
+        cfg.actor.fsdp_config.mixed_precision.param_dtype = param_dtype
+
+    def build_model(model_cfg, torch_dtype):
+        assert model_cfg.model_path == cfg.runner.logger.log_path + "/model"
+        assert model_cfg.runtime_dtype == param_dtype
+        assert torch_dtype == torch.float32
+        return torch.nn.Linear(1, 1)
+
+    monkeypatch.setitem(models._MODEL_REGISTRY, "openwam", build_model)
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = cfg
+    assert isinstance(worker.model_provider_func(), torch.nn.Linear)
+
+
+def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
+    tmp_path, monkeypatch
+):
+    """FSDPVlaSftWorker restores OpenWAM mixture epochs through forward_set_epoch."""
+    import sys
+    from types import ModuleType
+
+    pytest.importorskip("torchdata")
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.utils.utils import get_rng_state
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class _FakeMixture(torch.utils.data.Dataset):
+        def __init__(self):
+            self.epochs = []
+
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            return {"index": index, "epoch": self.epochs[-1] if self.epochs else 0}
+
+        def set_epoch(self, epoch):
+            self.epochs.append(int(epoch))
+
+    built = []
+
+    def fake_build_dataset(dl_cfg, split):
+        built.append(_FakeMixture())
+        return built[-1]
+
+    registry = ModuleType("openwam.dataloader.registry")
+    registry.build_dataset = fake_build_dataset
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(
+        sys.modules, "openwam.dataloader", ModuleType("openwam.dataloader")
+    )
+    monkeypatch.setitem(sys.modules, "openwam.dataloader.registry", registry)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+
+    ckpt_src = tmp_path / "src_ckpt"
+    ckpt_src.mkdir()
+    (ckpt_src / "config.yaml").write_text(
+        "dataloader:\n"
+        "  type: mixture\n"
+        "  datasets:\n"
+        "    libero: {enabled: true, dataset_dir: /train-host/libero}\n"
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_type": "openwam", "model_path": str(ckpt_src)},
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {"num_workers": 0},
+        }
+    )
+
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = cfg
+    worker._rank, worker._world_size, worker._data_epoch = 0, 1, 0
+    source, _ = worker.build_dataloader("/root")
+    forward_set_epoch(source, 2)
+    iterator = iter(source)
+    next(iterator)
+
+    ckpt = tmp_path / "global_step_1" / "actor"
+    ckpt.mkdir(parents=True)
+    state = source.state_dict()
+    state["_rlinf_data_epoch"] = 2
+    torch.save([state], ckpt / "data.pt")
+    torch.save([get_rng_state()], ckpt / "rng.pt")
+
+    resumed_worker = object.__new__(FSDPVlaSftWorker)
+    resumed_worker.cfg = cfg
+    resumed_worker._rank, resumed_worker._world_size, resumed_worker._data_epoch = (
+        0,
+        1,
+        0,
+    )
+    resumed_worker.data_loader, _ = resumed_worker.build_dataloader("/root")
+    resumed_worker.data_iter = None
+    resumed_worker._load_data_checkpoint(str(ckpt))
+    assert resumed_worker._data_epoch == 2
+    assert built[-1].epochs[-1] == 2
+    remaining = [sample for batch in resumed_worker.data_iter for sample in batch]
+    assert len(remaining) == 4
+    assert {sample["epoch"] for sample in remaining} == {2}
+
+
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
     """An embodied FSDP actor holding only the state its batch planning reads."""
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
@@ -3143,3 +3270,1681 @@ def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch)
         assert seen[-1]["importance_sampling_fix"] is False
     finally:
         LOSS_REGISTRY.pop("test_fsdp_stage2_capture", None)
+
+
+def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch.distributed.checkpoint.state_dict import StateDictOptions
+
+    from rlinf.hybrid_engines.fsdp.muon import Muon
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
+    from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, get_lr_scheduler
+    from rlinf.utils.utils import warmup_optimizer_state
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            is_available=lambda: False,
+            synchronize=lambda: None,
+            ipc_collect=lambda: None,
+            empty_cache=lambda: None,
+        ),
+    )
+
+    model = torch.nn.Sequential(
+        torch.nn.Linear(4, 4, bias=True),
+        torch.nn.LayerNorm(4),
+    )
+    muon_opt = Muon([model[0].weight], lr=1e-2, weight_decay=0.01)
+    adam_opt = torch.optim.AdamW(
+        [model[0].bias, model[1].weight, model[1].bias], lr=1e-2
+    )
+    composite = CompositeOptimizer([muon_opt, adam_opt])
+
+    assert unwrap_optimizers(composite) == [muon_opt, adam_opt]
+    assert unwrap_optimizers(adam_opt) == [adam_opt]
+    with pytest.raises(NotImplementedError, match="add_param_group"):
+        composite.add_param_group({"params": [torch.nn.Parameter(torch.zeros(2))]})
+
+    hook_calls: list[int] = []
+    composite.register_step_pre_hook(lambda opt, args, kwargs: hook_calls.append(1))
+
+    # Warmup unwraps sub-optimizers so AdamW step counters reset to 0 and outer
+    # step_pre_hooks do not fire before real training steps.
+    warmup_optimizer_state(composite)
+    assert hook_calls == []
+    assert "momentum_buffer" in muon_opt.state[model[0].weight]
+    assert adam_opt.state[model[0].bias]["step"].item() == 0
+
+    # Verify HF cosine scheduler reading optimizer.defaults["lr"] works.
+    cosine_sched = get_lr_scheduler(
+        "cosine", composite, num_warmup_steps=1, num_training_steps=4, min_lr=1e-3
+    )
+    assert cosine_sched is not None
+    # Reset group LRs after probing cosine_sched creation (which sets step 0 LR).
+    for group in composite.param_groups:
+        group["lr"] = 1e-2
+    scheduler = torch.optim.lr_scheduler.LambdaLR(composite, lambda step: 0.5**step)
+    loss = model(torch.ones(2, 4)).sum()
+    loss.backward()
+    composite.step()
+    assert hook_calls == [1]
+    assert adam_opt.state[model[0].bias]["step"].item() == 1
+
+    scheduler.step()
+    assert muon_opt.param_groups[0]["lr"] == pytest.approx(5e-3)
+    assert adam_opt.param_groups[0]["lr"] == pytest.approx(5e-3)
+
+    opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
+    # Verify Checkpoint also materializes generator iterables without exhausting them.
+    gen_ckpt = Checkpoint(
+        model=model,
+        optimizers=(opt for opt in (muon_opt, adam_opt)),
+        lr_schedulers=scheduler,
+        opts=opts,
+        fsdp_version=FSDPVersion.FSDP2,
+        checkpoint_format="local_shard",
+    )
+    assert gen_ckpt.optimizers == [muon_opt, adam_opt]
+
+    ckpt = Checkpoint(
+        model=model,
+        optimizers=composite,
+        lr_schedulers=scheduler,
+        opts=opts,
+        fsdp_version=FSDPVersion.FSDP2,
+        checkpoint_format="local_shard",
+    )
+    saved = ckpt.state_dict()
+    assert isinstance(saved["optimizers"], list) and len(saved["optimizers"]) == 2
+
+    ckpt.load_state_dict(saved)
+    scheduler.step()
+    assert muon_opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+    assert adam_opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+
+    bad_saved = dict(saved)
+    bad_saved["optimizers"] = saved["optimizers"][:1]
+    with pytest.raises(ValueError, match="Expected 2 optimizer state_dicts"):
+        ckpt.load_state_dict(bad_saved)
+
+    # A single-optimizer state_dict is a dict of length 2 ("state", "param_groups");
+    # loading it into a 2-optimizer composite must raise ValueError instead of
+    # iterating dict keys.
+    single_dict_saved = dict(saved)
+    single_dict_saved["optimizers"] = adam_opt.state_dict()
+    with pytest.raises(ValueError, match="Expected a sequence of 2 optimizer"):
+        ckpt.load_state_dict(single_dict_saved)
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    strategy = FSDP2Strategy(
+        cfg=OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}}), world_size=1
+    )
+    strategy.onload_optimizer(composite, torch.device("meta"))
+    assert muon_opt.state[model[0].weight]["momentum_buffer"].device.type == "meta"
+    assert adam_opt.state[model[0].bias]["exp_avg"].device.type == "meta"
+
+
+def test_muon_optimizer_orthogonalizes_2d_and_3d_and_partitions_parameters():
+    from rlinf.hybrid_engines.fsdp.muon import (
+        Muon,
+        build_muon,
+        zeropower_via_newtonschulz5,
+    )
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+
+    torch.manual_seed(0)
+    tall = torch.randn(8, 4)
+    ortho_tall = zeropower_via_newtonschulz5(tall, steps=5).float()
+    assert ortho_tall.shape == (8, 4)
+    tall_sv = torch.linalg.svdvals(ortho_tall)
+    assert tall_sv.min() > 0.5 and tall_sv.max() < 1.3
+    assert (ortho_tall * tall).sum() > 0
+
+    batched = torch.randn(3, 4, 8)
+    ortho_batched = zeropower_via_newtonschulz5(batched, steps=5)
+    assert ortho_batched.shape == (3, 4, 8)
+    ref_batched = torch.stack(
+        [zeropower_via_newtonschulz5(batched[i], steps=5) for i in range(3)]
+    )
+    torch.testing.assert_close(ortho_batched, ref_batched, rtol=0.0, atol=0.0)
+    batched_sv = torch.linalg.svdvals(ortho_batched.float())
+    assert batched_sv.min() > 0.5 and batched_sv.max() < 1.3
+
+    # Match PyTorch native Muon on 2D weights when available.
+    if hasattr(torch.optim, "Muon"):
+        w_rlinf = torch.nn.Parameter(torch.randn(8, 16))
+        w_torch = torch.nn.Parameter(w_rlinf.detach().clone())
+        opt_rlinf = Muon(
+            [w_rlinf],
+            lr=1e-2,
+            weight_decay=0.01,
+            momentum=0.95,
+            nesterov=True,
+            ns_steps=5,
+            eps=1e-7,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        opt_torch = torch.optim.Muon(
+            [w_torch],
+            lr=1e-2,
+            weight_decay=0.01,
+            momentum=0.95,
+            nesterov=True,
+            ns_steps=5,
+            eps=1e-7,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        for _ in range(3):
+            g = torch.randn_like(w_rlinf)
+            w_rlinf.grad = g.clone()
+            w_torch.grad = g.clone()
+            opt_rlinf.step()
+            opt_torch.step()
+        torch.testing.assert_close(w_rlinf, w_torch, atol=1e-5, rtol=1e-5)
+
+    # lr=0 accumulates momentum without mutating weights.
+    w_zero_lr = torch.nn.Parameter(torch.randn(4, 4))
+    w_zero_orig = w_zero_lr.detach().clone()
+    opt_zero = Muon([w_zero_lr], lr=0.0, weight_decay=0.1)
+    w_zero_lr.grad = torch.ones_like(w_zero_lr)
+    opt_zero.step()
+    torch.testing.assert_close(w_zero_lr, w_zero_orig, atol=0.0, rtol=0.0)
+    assert opt_zero.state[w_zero_lr]["momentum_buffer"].abs().sum() > 0
+
+    class ToyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(16, 4)
+            self.block = torch.nn.Linear(4, 4, bias=True)
+            self.experts = torch.nn.Parameter(torch.randn(2, 4, 4))
+            self.norm = torch.nn.LayerNorm(4)
+            self.lm_head = torch.nn.Linear(4, 16, bias=False)
+
+    model = ToyModel()
+    opt = build_muon(
+        list(model.named_parameters()),
+        lr=1e-2,
+        weight_decay=0.0,
+        include_3d_params=True,
+    )
+    assert isinstance(opt, CompositeOptimizer)
+    muon_opt, adam_opt = opt.optimizers
+    assert isinstance(muon_opt, Muon)
+    muon_params = {p for g in muon_opt.param_groups for p in g["params"]}
+    adam_params = {p for g in adam_opt.param_groups for p in g["params"]}
+    assert muon_params == {model.block.weight, model.experts}
+    assert adam_params == {
+        model.embed_tokens.weight,
+        model.block.bias,
+        model.norm.weight,
+        model.norm.bias,
+        model.lm_head.weight,
+    }
+
+    before_block = model.block.weight.detach().clone()
+    before_experts = model.experts.detach().clone()
+    x = model.embed_tokens(torch.tensor([1, 2]))
+    y = model.lm_head(
+        model.norm(model.block(x) + x @ model.experts[0].T + x @ model.experts[1].T)
+    )
+    y.pow(2).mean().backward()
+    opt.step()
+    assert not torch.equal(model.block.weight, before_block)
+    assert not torch.equal(model.experts, before_experts)
+
+    # Rejects parameter sets with no eligible matrix parameters instead of
+    # silently falling back to AdamW.
+    with pytest.raises(ValueError, match="matched no trainable matrix parameters"):
+        build_muon(
+            [("norm.weight", torch.nn.Parameter(torch.ones(4)))],
+            lr=1e-2,
+            weight_decay=0.0,
+        )
+
+
+def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
+    from unittest.mock import MagicMock
+
+    from rlinf.config import validate_fsdp_cfg
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.muon import Muon
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+
+    class SmallPolicy(torch.nn.Module):
+        lr_multipliers = {"special_proj": 0.5}
+
+        def __init__(self):
+            super().__init__()
+            self.hidden = torch.nn.Linear(4, 4, bias=True)
+            self.special_proj = torch.nn.Linear(4, 4, bias=False)
+            self.value_head = torch.nn.Linear(4, 1, bias=True)
+            self.hook_registrations = 0
+            self.hook_steps = 0
+
+        def register_optimizer_hooks(self, optimizer):
+            self.hook_registrations += 1
+            optimizer.register_step_pre_hook(
+                lambda opt, args, kwargs: setattr(
+                    self, "hook_steps", self.hook_steps + 1
+                )
+            )
+
+    def make_mgr(optim_cfg, fsdp_cfg):
+        mgr = object.__new__(FSDPModelManager)
+        mgr._logger = MagicMock()
+        mgr.store_requires_grad_param_name = []
+        mgr._cfg = OmegaConf.create({"optim": optim_cfg, "fsdp_config": fsdp_cfg})
+        return mgr
+
+    # Existing configs setting optimizer: adam, adamw, null, or omitted all build AdamW.
+    for opt_name in ("adam", "adamw", None):
+        model = SmallPolicy()
+        mgr = make_mgr(
+            {"optimizer": opt_name, "lr": 1e-3, "value_lr": 2e-3},
+            {"strategy": "fsdp", "sharding_strategy": "full_shard"},
+        )
+        opt = mgr.build_optimizer(model)
+        assert isinstance(opt, torch.optim.AdamW)
+        assert [g["lr"] for g in opt.param_groups] == [5e-4, 1e-3, 2e-3]
+        assert opt.param_groups[-1]["role"] == "critic"
+        assert mgr.build_optimizer_step_metrics(
+            0.5, [g["lr"] for g in opt.param_groups]
+        ) == {
+            "actor/grad_norm": 0.5,
+            "actor/lr": 5e-4,
+            "critic/lr": 2e-3,
+        }
+        assert model.hook_registrations == 1
+        assert model.hook_steps == 0
+
+    # Muon on FSDP2 partitions actor matrices and supports critic warmup + rebuild.
+    model = SmallPolicy()
+    mgr = make_mgr(
+        {
+            "optimizer": "muon",
+            "lr": 1e-3,
+            "value_lr": 2e-3,
+            "weight_decay": 0.01,
+            "muon_exclude_patterns": ["bias", "special_proj"],
+        },
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    critic_opt = mgr.build_optimizer(model, enable_critic_warmup=True)
+    assert isinstance(critic_opt, torch.optim.AdamW)
+    # Critic-only warmup must not register actor optimizer hooks or log critic/lr.
+    assert model.hook_registrations == 0
+    assert mgr.build_optimizer_step_metrics(1.0, [0.0]) == {
+        "actor/grad_norm": 1.0,
+        "actor/lr": 0.0,
+    }
+
+    full_opt = mgr.build_optimizer(model, enable_critic_warmup=False)
+    assert isinstance(full_opt, CompositeOptimizer)
+    assert model.hook_registrations == 1
+    assert model.hook_steps == 0
+    muon_opt, adam_opt = full_opt.optimizers
+    assert isinstance(muon_opt, Muon)
+    muon_params = {p for g in muon_opt.param_groups for p in g["params"]}
+    adam_params = {p for g in adam_opt.param_groups for p in g["params"]}
+    assert muon_params == {model.hidden.weight}
+    assert adam_params == {
+        model.hidden.bias,
+        model.special_proj.weight,
+        model.value_head.weight,
+        model.value_head.bias,
+    }
+    assert full_opt.param_groups[-1]["role"] == "critic"
+    full_lrs = [g["lr"] for g in full_opt.param_groups]
+    assert len(full_lrs) == 4
+    assert mgr.build_optimizer_step_metrics(0.5, full_lrs) == {
+        "actor/grad_norm": 0.5,
+        "actor/lr": 1e-3,
+        "critic/lr": 2e-3,
+    }
+
+    # Actor-only Muon has >=2 param groups ([Muon, AdamW]) and must not log critic/lr.
+    actor_only = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=True))
+    actor_only_mgr = make_mgr(
+        {"optimizer": "muon", "lr": 1e-3},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    actor_only_opt = actor_only_mgr.build_optimizer(actor_only)
+    assert isinstance(actor_only_opt, CompositeOptimizer)
+    actor_only_lrs = [g["lr"] for g in actor_only_opt.param_groups]
+    assert len(actor_only_lrs) == 2
+    assert actor_only_mgr.build_optimizer_step_metrics(0.25, actor_only_lrs) == {
+        "actor/grad_norm": 0.25,
+        "actor/lr": 1e-3,
+    }
+
+    (
+        model.hidden(torch.ones(2, 4))
+        + model.special_proj(torch.ones(2, 4))
+        + model.value_head(torch.ones(2, 4))
+    ).sum().backward()
+    full_opt.step()
+    assert model.hook_steps == 1
+
+    # Config boundary validation rejects FSDP1, use_fp32_master_params, cpu_offload,
+    # bare-string/non-string muon_exclude_patterns, and unknown optimizer names.
+    for optim_override, fsdp_override, match in (
+        ({}, {"strategy": "fsdp"}, "strategy='fsdp2'"),
+        (
+            {"use_fp32_master_params": True},
+            {"strategy": "fsdp2"},
+            "does not support use_fp32_master_params",
+        ),
+        ({}, {"strategy": "fsdp2", "cpu_offload": True}, "cpu_offload"),
+        (
+            {"muon_exclude_patterns": "embed"},
+            {"strategy": "fsdp2"},
+            "muon_exclude_patterns must be a sequence of strings",
+        ),
+        (
+            {"muon_exclude_patterns": [123]},
+            {"strategy": "fsdp2"},
+            "muon_exclude_patterns entries must be strings",
+        ),
+        (
+            {"optimizer": "unknown_opt"},
+            {"strategy": "fsdp2"},
+            "Unsupported optim.optimizer",
+        ),
+    ):
+        full_cfg = OmegaConf.create(
+            {
+                "optim": {"optimizer": "muon", **optim_override},
+                "fsdp_config": {
+                    "sharding_strategy": "full_shard",
+                    "mixed_precision": {
+                        "param_dtype": None,
+                        "reduce_dtype": None,
+                        "buffer_dtype": None,
+                    },
+                    **fsdp_override,
+                },
+            }
+        )
+        with pytest.raises(ValueError, match=match):
+            validate_fsdp_cfg(full_cfg)
+
+    bad_exclude_mgr = make_mgr(
+        {"optimizer": "muon", "lr": 1e-3, "muon_exclude_patterns": "embed"},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    with pytest.raises(ValueError, match="exclude_patterns must be a sequence"):
+        bad_exclude_mgr.build_optimizer(actor_only)
+
+    unknown_mgr = make_mgr(
+        {"optimizer": "unknown_opt", "lr": 1e-3, "value_lr": 2e-3},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    with pytest.raises(ValueError, match="Unsupported optim.optimizer"):
+        unknown_mgr.build_optimizer(SmallPolicy())
+
+
+def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.hybrid_engines.fsdp import (
+        DTensor,
+        MixedPrecisionPolicy,
+        OffloadPolicy,
+        Replicate,
+    )
+    from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
+    from rlinf.utils.utils import warmup_optimizer_state
+
+    assert Replicate is not None
+    Worker.torch_platform = SimpleNamespace(
+        is_available=lambda: False,
+        synchronize=lambda: None,
+        ipc_collect=lambda: None,
+        empty_cache=lambda: None,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+
+        def make_base_model():
+            torch.manual_seed(7)
+            base = torch.nn.Sequential(
+                torch.nn.Linear(8, 8, bias=True),
+                torch.nn.LayerNorm(8),
+                torch.nn.Linear(8, 4, bias=False),
+            )
+            base._no_split_modules = ["Linear"]
+            return base
+
+        def build_model_and_opt():
+            model = apply_fsdp2_to_model(
+                make_base_model(),
+                {},
+                mesh,
+                MixedPrecisionPolicy(),
+                OffloadPolicy(),
+                reshard_after_forward=True,
+            )
+            opt = build_muon(list(model.named_parameters()), lr=1e-2, weight_decay=0.01)
+            warmup_optimizer_state(opt)
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 0.5**step)
+            return model, opt, sched
+
+        def step_with_sharded_grads(target_model, target_opt, target_sched, step_idx):
+            # Populate sharded DTensor gradients directly instead of running CPU
+            # FSDP2 forward/backward: PyTorch 2.6's CPU Stream lacks record_event
+            # (Ascend CI), and vendor FSDP2 patches (e.g. torch_musa) assume
+            # accelerator streams during forward/backward hooks.
+            target_opt.zero_grad()
+            gen = torch.Generator().manual_seed(100 + step_idx)
+            for param in target_model.parameters():
+                full_grad = torch.randn(param.shape, dtype=param.dtype, generator=gen)
+                if isinstance(param, DTensor):
+                    param.grad = DTensor.from_local(
+                        full_grad,
+                        device_mesh=param.device_mesh,
+                        placements=(Replicate(),) * param.device_mesh.ndim,
+                        run_check=False,
+                    ).redistribute(
+                        device_mesh=param.device_mesh,
+                        placements=param.placements,
+                    )
+                else:
+                    param.grad = full_grad
+            target_opt.step()
+            target_sched.step()
+
+        cfg = OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}})
+        strategy = FSDP2Strategy(cfg=cfg, world_size=world_size)
+
+        if mode == "save_and_resume":
+            model, opt, sched = build_model_and_opt()
+            muon_sub = opt.optimizers[0]
+            assert isinstance(muon_sub, Muon)
+            muon_weights = [p for g in muon_sub.param_groups for p in g["params"]]
+            assert all(isinstance(p, DTensor) for p in muon_weights)
+            for p in muon_weights:
+                buf = muon_sub.state[p]["momentum_buffer"]
+                assert isinstance(buf, DTensor)
+                assert buf.placements == p.placements
+
+            for step in range(2):
+                step_with_sharded_grads(model, opt, sched, step)
+
+            # Exercise composite optimizer onload/offload on real FSDP2 states.
+            strategy.offload_optimizer(opt)
+            strategy.onload_optimizer(opt, torch.device("cpu"))
+
+            strategy.save_checkpoint(
+                model, opt, sched, ckpt_dir, save_full_model_weights=False
+            )
+
+            resumed_model, resumed_opt, resumed_sched = build_model_and_opt()
+            strategy.load_checkpoint(
+                resumed_model, resumed_opt, resumed_sched, ckpt_dir
+            )
+
+            for step in range(2, 4):
+                step_with_sharded_grads(model, opt, sched, step)
+                step_with_sharded_grads(resumed_model, resumed_opt, resumed_sched, step)
+
+            sd_live = strategy.get_model_state_dict(
+                model, cpu_offload=True, full_state_dict=True
+            )
+            sd_resumed = strategy.get_model_state_dict(
+                resumed_model, cpu_offload=True, full_state_dict=True
+            )
+            if rank == 0:
+                ref_model = make_base_model()
+                ref_opt = build_muon(
+                    list(ref_model.named_parameters()), lr=1e-2, weight_decay=0.01
+                )
+                warmup_optimizer_state(ref_opt)
+                ref_sched = torch.optim.lr_scheduler.LambdaLR(
+                    ref_opt, lambda step: 0.5**step
+                )
+                for step in range(4):
+                    step_with_sharded_grads(ref_model, ref_opt, ref_sched, step)
+                sd_ref = ref_model.state_dict()
+                for key in sd_live:
+                    torch.testing.assert_close(
+                        sd_resumed[key], sd_live[key], atol=0.0, rtol=0.0
+                    )
+                    torch.testing.assert_close(
+                        sd_live[key], sd_ref[key], atol=1e-6, rtol=1e-6
+                    )
+                assert resumed_opt.param_groups[0]["lr"] == pytest.approx(
+                    opt.param_groups[0]["lr"]
+                )
+        elif mode == "reshard_load":
+            model, opt, sched = build_model_and_opt()
+            strategy.load_checkpoint(model, opt, sched, ckpt_dir)
+            muon_sub = opt.optimizers[0]
+            w0 = muon_sub.param_groups[0]["params"][0]
+            assert muon_sub.state[w0]["momentum_buffer"].full_tensor().norm() > 0
+            assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
+    ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
+    torch.multiprocessing.spawn(
+        _fsdp2_muon_dcp_worker,
+        args=(2, str(tmp_path / "r_2"), ckpt_dir, "save_and_resume"),
+        nprocs=2,
+        join=True,
+    )
+    # Cross-world-size reshard: load 2-rank Muon DCP checkpoint on 1 rank.
+    torch.multiprocessing.spawn(
+        _fsdp2_muon_dcp_worker,
+        args=(1, str(tmp_path / "r_1"), ckpt_dir, "reshard_load"),
+        nprocs=1,
+        join=True,
+    )
+
+
+def _cpu_slab_allocator(num_bytes: int) -> torch.Tensor:
+    return torch.empty(num_bytes, dtype=torch.uint8, device="cpu")
+
+
+def test_pinned_pool_reuses_slabs_under_variable_sizes():
+    from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
+
+    slab_bytes = 4 * 1024 * 1024  # 4 MiB
+    max_pool_bytes = 8 * 1024 * 1024  # 8 MiB (at most 2 slabs)
+    pool = PinnedActivationPool(
+        max_pool_bytes=max_pool_bytes,
+        slab_bytes=slab_bytes,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    for step in range(30):
+        live = []
+        for layer in range(4):
+            rows = 450 + ((step * 17 + layer * 31) % 450)
+            shape = torch.Size([rows, 1024])
+            alloc = pool.try_allocate(shape, torch.bfloat16)
+            assert alloc is not None
+            slab, view = alloc
+            assert view.shape == shape
+            assert view.dtype == torch.bfloat16
+            view.fill_(float(step + layer))
+            live.append((slab, view, float(step + layer)))
+
+        for _, view, expected in live:
+            assert float(view[0, 0]) == expected
+            assert float(view[-1, -1]) == expected
+
+        for slab, _, _ in live:
+            pool.release_slab_lease(slab)
+
+        assert pool.allocated_bytes <= max_pool_bytes
+
+    assert pool.allocated_slabs == 2
+    assert pool.slab_reuses > 20
+    assert pool.alloc_fallbacks == 0
+    assert pool.free_slab_count == 1
+    assert pool._current_slab is not None
+    assert pool._current_slab.active_leases == 0
+    assert pool._current_slab.offset == 0
+
+
+def test_pinned_pool_handles_oversized_and_exhaustion_fallbacks():
+    from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
+
+    slab_bytes = 2 * 1024 * 1024  # 2 MiB
+    max_pool_bytes = 4 * 1024 * 1024  # 4 MiB (2 slabs)
+    pool = PinnedActivationPool(
+        max_pool_bytes=max_pool_bytes,
+        slab_bytes=slab_bytes,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    assert pool.try_allocate(torch.Size([1024, 1024]), torch.float32) is None
+    assert pool.alloc_fallbacks == 1
+
+    a1 = pool.try_allocate(torch.Size([768, 1024]), torch.bfloat16)
+    a2 = pool.try_allocate(torch.Size([768, 1024]), torch.bfloat16)
+    a3 = pool.try_allocate(torch.Size([768, 1024]), torch.bfloat16)
+    assert a1 is not None
+    assert a2 is not None
+    assert a3 is None
+    assert pool.allocated_bytes == max_pool_bytes
+    assert pool.alloc_fallbacks == 2
+
+    pool.release_slab_lease(a1[0])
+    pool.release_slab_lease(a2[0])
+
+    a4 = pool.try_allocate(torch.Size([768, 1024]), torch.bfloat16)
+    assert a4 is not None
+    assert pool.allocated_bytes == max_pool_bytes
+    pool.release_slab_lease(a4[0])
+
+
+def test_pinned_pool_supports_multiple_dtypes():
+    from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=4 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+    dtypes = [
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+        torch.int64,
+        torch.int32,
+        torch.bool,
+    ]
+    leases = []
+    for dt in dtypes:
+        alloc = pool.try_allocate(torch.Size([64, 128]), dt)
+        assert alloc is not None
+        slab, view = alloc
+        assert view.dtype == dt
+        assert view.shape == torch.Size([64, 128])
+        leases.append(slab)
+    for slab in leases:
+        pool.release_slab_lease(slab)
+
+
+def test_pinned_slab_tracks_all_pack_and_cross_stream_read_events(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import _PinnedSlab
+    from rlinf.scheduler import Worker
+
+    created_events: list[MagicMock] = []
+    current_stream_holder = ["stream_1"]
+
+    class _FakePlatform:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream(_device):
+            return current_stream_holder[0]
+
+        @staticmethod
+        def Event():
+            ev = MagicMock()
+            created_events.append(ev)
+            return ev
+
+    monkeypatch.setattr(Worker, "torch_platform", _FakePlatform)
+
+    slab = _PinnedSlab(torch.empty(1024, dtype=torch.uint8))
+    fake_device = torch.device("cuda", 0)
+
+    # Handle A unpacks on stream_1.
+    slab.mark_device_read(fake_device)
+    # Handle B unpacks on stream_2.
+    current_stream_holder[0] = "stream_2"
+    slab.mark_device_read(fake_device)
+    # Handle C is freed without unpack while its D2H pack_event is still pending.
+    pack_event = MagicMock()
+    slab.mark_event(pack_event)
+
+    assert len(created_events) == 2
+    created_events[0].record.assert_called_once_with("stream_1")
+    created_events[1].record.assert_called_once_with("stream_2")
+
+    slab.wait_ready()
+    created_events[0].synchronize.assert_called_once()
+    created_events[1].synchronize.assert_called_once()
+    pack_event.synchronize.assert_called_once()
+    assert not slab.stream_read_events
+    assert not slab.pending_events
+
+
+def test_pinned_pool_default_cap_prefers_node_local_world_size(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import activation_offload
+    from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
+
+    fake_ram = 1000 * (1024**3)  # 1000 GiB
+    monkeypatch.setattr(activation_offload, "_detect_host_ram_bytes", lambda: fake_ram)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.setenv("NODE_LOCAL_WORLD_SIZE", "8")
+
+    pool = PinnedActivationPool(slab_allocator=_cpu_slab_allocator)
+    expected = int((fake_ram * 0.35) // 8)
+    assert pool.max_pool_bytes == expected
+
+
+def test_pinned_pool_clear_preserves_leased_slab_accounting_and_syncs_free_slabs():
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
+
+    slab_bytes = 1024 * 1024  # 1 MiB
+    max_pool_bytes = 4 * 1024 * 1024  # 4 slabs max
+    pool = PinnedActivationPool(
+        max_pool_bytes=max_pool_bytes,
+        slab_bytes=slab_bytes,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    # Allocate 3 x 768 KiB -> 3 distinct slabs (2 non-current + 1 current), all leased.
+    leases = []
+    for _ in range(3):
+        alloc = pool.try_allocate(torch.Size([384, 1024]), torch.bfloat16)
+        assert alloc is not None
+        leases.append(alloc[0])
+    # Allocate and release a 4th slab with a pending DMA event so it sits idle in _free_slabs.
+    alloc4 = pool.try_allocate(torch.Size([384, 1024]), torch.bfloat16)
+    assert alloc4 is not None
+    pending_ev = MagicMock()
+    pool.release_slab_lease(alloc4[0], event=pending_ev)
+
+    assert pool.allocated_slabs == 4
+    pool.clear()
+    # Idle slab's pending event must have been synchronized before dropping; 3 leased slabs remain counted.
+    pending_ev.synchronize.assert_called_once()
+    assert pool.allocated_slabs == 3
+
+    # Releasing the 3 leased slabs returns them to the pool without exceeding max_pool_bytes.
+    for slab in leases:
+        pool.release_slab_lease(slab)
+    assert pool.allocated_slabs == 3
+
+    # Attempting to simultaneously allocate 5 slabs must fail on the 5th (cap is 4).
+    live = [
+        pool.try_allocate(torch.Size([384, 1024]), torch.bfloat16) for _ in range(5)
+    ]
+    assert sum(1 for x in live if x is not None) == 4
+    assert live[4] is None
+    assert pool.allocated_slabs == 4
+    for item in live:
+        if item is not None:
+            pool.release_slab_lease(item[0])
+
+
+def test_activation_offload_skips_meta_and_parameter_views_and_releases_on_error(
+    monkeypatch,
+):
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    # 1. Meta tensors must be skipped without consuming slab leases (even with NO_ACCEL or CUDA).
+    pool = PinnedActivationPool(
+        max_pool_bytes=2 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+    with activation_cpu_offload_context(
+        enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+    ):
+        x_meta = torch.empty(512, 512, device="meta", requires_grad=True)
+        _ = (x_meta * 2.0) * (x_meta + 1.0)
+    assert pool.alloc_hits == 0
+
+    # 2. On CPU-only NO_ACCEL (Worker.torch_platform is None), entering context must not crash.
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(Worker, "torch_device_type", None)
+    with activation_cpu_offload_context(
+        enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+    ):
+        x_cpu = torch.randn(32, 32, requires_grad=True)
+        (x_cpu * x_cpu).sum().backward()
+    assert pool.alloc_hits == 0
+
+    # 3. If D2H stream/copy setup raises after try_allocate, slab lease must be released.
+    class _FailingPlatform:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream(_device):
+            raise RuntimeError("injected stream failure")
+
+    monkeypatch.setattr(Worker, "torch_platform", _FailingPlatform)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    with pytest.raises(RuntimeError, match="injected stream failure"):
+        with activation_cpu_offload_context(
+            enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+        ):
+            x_fail = torch.randn(128, 128, requires_grad=True)
+            _ = (x_fail * 2.0) * (x_fail + 1.0)
+    # Slab lease was released on error, so full 2 MiB allocation still succeeds.
+    alloc = pool.try_allocate(torch.Size([512, 1024]), torch.float32)
+    assert alloc is not None
+    pool.release_slab_lease(alloc[0])
+
+
+def test_pinned_pool_resolve_slab_bytes_boundaries():
+    from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
+
+    assert PinnedActivationPool.resolve_slab_bytes(0, None) == 0
+    assert PinnedActivationPool.resolve_slab_bytes(0, 1024) == 0
+    assert PinnedActivationPool.resolve_slab_bytes(-128, 1024) == 0
+    assert PinnedActivationPool.resolve_slab_bytes(500, 1024) == 256
+    assert PinnedActivationPool.resolve_slab_bytes(100, 1024) == 0
+    assert PinnedActivationPool.resolve_slab_bytes(100, None) == 0
+    assert PinnedActivationPool.resolve_slab_bytes(1024, 500) == 256
+    assert PinnedActivationPool.resolve_slab_bytes(1024, -10) == 0
+
+    zero_pool = PinnedActivationPool(
+        max_pool_bytes=0,
+        slab_bytes=1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+    assert zero_pool.slab_bytes == 0
+    assert zero_pool.try_allocate(torch.Size([16]), torch.float32) is None
+
+    small_pool = PinnedActivationPool(
+        max_pool_bytes=500,
+        slab_bytes=1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+    assert small_pool.slab_bytes == 256
+    assert small_pool.slab_bytes % PinnedActivationPool.SLAB_ALIGNMENT == 0
+
+
+def test_pinned_pool_gc_reentrancy_and_clear_detachment():
+    import gc
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        _PinnedActivationHandle,
+    )
+
+    slab_bytes = 1024 * 1024  # 1 MiB
+    trigger_gc = [False]
+
+    def _gc_triggering_allocator(num_bytes: int) -> torch.Tensor:
+        if trigger_gc[0]:
+            gc.collect()
+        return _cpu_slab_allocator(num_bytes)
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=3 * slab_bytes,
+        slab_bytes=slab_bytes,
+        slab_allocator=_gc_triggering_allocator,
+    )
+
+    # Allocate a handle on slab 1 and trap it in an unreachable reference cycle.
+    alloc1 = pool.try_allocate(torch.Size([384, 1024]), torch.bfloat16)
+    assert alloc1 is not None
+    slab1, view1 = alloc1
+    handle = _PinnedActivationHandle(
+        pool=pool,
+        slab=slab1,
+        cpu_view=view1,
+        device=torch.device("cpu"),
+    )
+    cycle = [handle]
+    cycle.append(cycle)
+    del handle, cycle, alloc1, view1
+
+    # Allocating slab 2 invokes cyclic GC while try_allocate() holds pool._lock.
+    # RLock prevents self-deadlock and lets slab 1 release back to _free_slabs.
+    trigger_gc[0] = True
+    alloc2 = pool.try_allocate(torch.Size([384, 1024]), torch.bfloat16)
+    assert alloc2 is not None
+    slab2, _ = alloc2
+    assert pool.allocated_slabs == 2
+    assert pool.free_slab_count == 1
+    assert slab1.active_leases == 0
+
+    # Allocate slab 3 (reuses slab1) and slab 4 (new 3rd physical slab), leaving
+    # slab2 as a leased non-current slab while slab1 is freed with an event that
+    # releases slab2 during clear()'s wait_ready().
+    trigger_gc[0] = False
+    alloc3 = pool.try_allocate(torch.Size([384, 1024]), torch.bfloat16)
+    assert alloc3 is not None and alloc3[0] is slab1
+    alloc4 = pool.try_allocate(torch.Size([384, 1024]), torch.bfloat16)
+    assert alloc4 is not None
+    slab3 = alloc4[0]
+    assert pool.allocated_slabs == 3
+
+    class _ReleasingEvent:
+        def __init__(self):
+            self.synced = False
+
+        def synchronize(self):
+            self.synced = True
+            pool.release_slab_lease(slab2)
+
+    ev = _ReleasingEvent()
+    pool.release_slab_lease(slab1, event=ev)
+    assert pool.free_slab_count == 1
+
+    pool.clear()
+    assert ev.synced
+    assert pool.allocated_slabs == 2
+    assert pool.free_slab_count == 1
+    assert slab2.active_leases == 0
+
+    pool.release_slab_lease(slab3)
+    pool.clear()
+    assert pool.allocated_slabs == 0
+    assert pool.free_slab_count == 0
+
+
+def test_activation_offload_pin_memory_false_and_conflicting_pool_args(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    class _CpuTestPlatform:
+        @staticmethod
+        def is_available():
+            return False
+
+    monkeypatch.setattr(Worker, "torch_platform", _CpuTestPlatform)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=2 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    # pin_memory=False must ignore pinned_pool and use pageable CPU memory with
+    # synchronous H2D unpack (non_blocking=False).
+    x_ref = torch.randn(64, 64, requires_grad=True)
+    x_off = x_ref.detach().clone().requires_grad_(True)
+    ((x_ref * 2.0) * (x_ref + 1.0)).sum().backward()
+    with activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=False,
+        min_bytes=0,
+        pinned_pool=pool,
+    ):
+        loss = ((x_off * 2.0) * (x_off + 1.0)).sum()
+
+    orig_to = torch.Tensor.to
+    non_blocking_calls: list[bool] = []
+
+    def _spy_to(self, *args, **kwargs):
+        if "non_blocking" in kwargs:
+            non_blocking_calls.append(kwargs["non_blocking"])
+        return orig_to(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "to", _spy_to)
+        loss.backward()
+
+    assert pool.alloc_hits == 0
+    assert pool.alloc_fallbacks == 0
+    assert non_blocking_calls
+    assert all(nb is False for nb in non_blocking_calls)
+    assert torch.equal(x_ref.grad, x_off.grad)
+
+    with pytest.raises(ValueError, match="pinned_pool"):
+        activation_cpu_offload_context(
+            enabled=True,
+            pin_memory=True,
+            pinned_pool=pool,
+            pinned_pool_max_bytes=1024 * 1024,
+        )
+    with pytest.raises(ValueError, match="pinned_pool"):
+        activation_cpu_offload_context(
+            enabled=True,
+            pin_memory=True,
+            pinned_pool=pool,
+            pinned_slab_bytes=1024 * 1024,
+        )
+
+
+def test_activation_offload_skips_expanded_subclasses_sparse_and_empty(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    class _CpuTestPlatform:
+        @staticmethod
+        def is_available():
+            return False
+
+    monkeypatch.setattr(Worker, "torch_platform", _CpuTestPlatform)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    class _CustomTensor(torch.Tensor):
+        pass
+
+    saved_records: list[tuple[type, tuple[int, ...]]] = []
+
+    class _SaveTensorFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, to_save_holder):
+            ctx.save_for_backward(to_save_holder[0])
+            return x * 2.0
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            (saved,) = ctx.saved_tensors
+            saved_records.append(
+                (
+                    type(saved),
+                    tuple(saved.stride())
+                    if saved.layout == torch.strided and not saved.is_nested
+                    else (),
+                )
+            )
+            return grad_output * 2.0, None
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=4 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    def _run_save(to_save: torch.Tensor, *, min_bytes: int = 1024) -> None:
+        x = torch.randn(4, 4, requires_grad=True)
+        with activation_cpu_offload_context(
+            enabled=True,
+            pin_memory=True,
+            min_bytes=min_bytes,
+            pinned_pool=pool,
+        ):
+            # Wrap to_save in a tuple so Function.apply() does not query
+            # .sizes() on ragged C++ nested tensors before save_for_backward().
+            out = _SaveTensorFn.apply(x, (to_save,))
+        out.sum().backward()
+
+    # Broadcast/expanded zero-stride views (both small and large backing storage).
+    expanded_small = torch.ones(1, 256).expand(1024, 256)
+    _run_save(expanded_small)
+    assert saved_records[-1] == (torch.Tensor, (0, 1))
+
+    expanded_large_storage = torch.ones(1024, 256)[:1].expand(1024, 256)
+    _run_save(expanded_large_storage)
+    assert saved_records[-1] == (torch.Tensor, (0, 1))
+
+    # Overlapping view whose backing storage is smaller than logical nbytes.
+    overlapping = torch.ones(512).as_strided((256, 256), (1, 1))
+    _run_save(overlapping)
+    assert saved_records[-1] == (torch.Tensor, (1, 1))
+
+    # Non-plain Tensor subclass and Parameter view (weight.t()).
+    custom = torch.randn(64, 64).as_subclass(_CustomTensor)
+    _run_save(custom)
+    assert saved_records[-1][0] is _CustomTensor
+
+    param_view = torch.nn.Parameter(torch.randn(64, 64)).t()
+    _run_save(param_view)
+    assert saved_records[-1] == (torch.Tensor, (1, 64))
+
+    # Non-strided (sparse), strided C++ nested, quantized, and zero-size tensors.
+    sparse = torch.zeros(64, 64).to_sparse()
+    _run_save(sparse, min_bytes=0)
+    assert saved_records[-1] == (torch.Tensor, ())
+
+    nested = torch.nested.nested_tensor(
+        [torch.randn(32, 32), torch.randn(16, 32)], layout=torch.strided
+    )
+    _run_save(nested, min_bytes=0)
+    assert saved_records[-1] == (torch.Tensor, ())
+
+    quantized = torch.quantize_per_tensor(torch.randn(64, 64), 0.1, 0, torch.quint8)
+    _run_save(quantized, min_bytes=0)
+    assert saved_records[-1] == (torch.Tensor, (64, 1))
+
+    empty = torch.empty(0, 256)
+    _run_save(empty, min_bytes=0)
+    assert saved_records[-1][0] is torch.Tensor
+
+    assert pool.alloc_hits == 0
+    assert pool.alloc_fallbacks == 0
+
+    # Plain strided tensor and size-1 dim with stride 0 still offload cleanly.
+    _run_save(torch.randn(64, 64))
+    _run_save(torch.randn(64, 64).expand(1, 64, 64))
+    assert pool.alloc_hits == 2
+    assert pool.alloc_fallbacks == 0
+
+
+def test_pinned_handle_locks_read_event_and_skips_redundant_pack_event(monkeypatch):
+    import threading
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        _PinnedActivationHandle,
+    )
+    from rlinf.scheduler import Worker
+
+    created_events: list[MagicMock] = []
+    lock_held_on_read: list[bool] = []
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=2 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    class _FakePlatform:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream(_device):
+            acquired_other_thread: list[bool] = []
+
+            def _probe():
+                got = pool._lock.acquire(blocking=False)
+                if got:
+                    pool._lock.release()
+                acquired_other_thread.append(got)
+
+            t = threading.Thread(target=_probe)
+            t.start()
+            t.join()
+            lock_held_on_read.append(not acquired_other_thread[0])
+            return "stream_1"
+
+        @staticmethod
+        def Event():
+            ev = MagicMock()
+            created_events.append(ev)
+            return ev
+
+    monkeypatch.setattr(Worker, "torch_platform", _FakePlatform)
+
+    class _FakeOffloadView:
+        def __init__(self, data: torch.Tensor, *, fail: bool = False):
+            self._data = data
+            self._fail = fail
+
+        def to(self, _device, non_blocking=False):
+            if self._fail:
+                raise RuntimeError("injected H2D failure")
+            return self._data
+
+    alloc1 = pool.try_allocate(torch.Size([64, 64]), torch.float32)
+    alloc2 = pool.try_allocate(torch.Size([64, 64]), torch.float32)
+    alloc3 = pool.try_allocate(torch.Size([64, 64]), torch.float32)
+    assert alloc1 is not None and alloc2 is not None and alloc3 is not None
+    slab = alloc1[0]
+    assert alloc2[0] is slab and alloc3[0] is slab
+
+    fake_device = torch.device("cuda", 0)
+    pack_ev_unpacked = MagicMock()
+    pack_ev_skipped = MagicMock()
+    pack_ev_failed_unpack = MagicMock()
+
+    h_unpacked = _PinnedActivationHandle(
+        pool=pool,
+        slab=slab,
+        cpu_view=_FakeOffloadView(alloc1[1]),
+        device=fake_device,
+        pack_stream="stream_1",
+        pack_event=pack_ev_unpacked,
+    )
+    h_skipped = _PinnedActivationHandle(
+        pool=pool,
+        slab=slab,
+        cpu_view=_FakeOffloadView(alloc2[1]),
+        device=fake_device,
+        pack_stream="stream_1",
+        pack_event=pack_ev_skipped,
+    )
+    h_failed = _PinnedActivationHandle(
+        pool=pool,
+        slab=slab,
+        cpu_view=_FakeOffloadView(alloc3[1], fail=True),
+        device=fake_device,
+        pack_stream="stream_1",
+        pack_event=pack_ev_failed_unpack,
+    )
+
+    # Normal unpack records stream read event under pool._lock, so release()
+    # omits the now-redundant pack_event from slab.pending_events.
+    lock_held_on_read.clear()
+    _ = h_unpacked.unpack()
+    assert lock_held_on_read == [False, True]
+    h_unpacked.release()
+    assert not slab.pending_events
+
+    # Failed unpack leaves _unpacked=False so release() retains pack_event.
+    with pytest.raises(RuntimeError, match="injected H2D failure"):
+        h_failed.unpack()
+    h_failed.release()
+    assert slab.pending_events == [pack_ev_failed_unpack]
+
+    # Handle freed without unpacking retains pack_event on slab.
+    h_skipped.release()
+    assert slab.pending_events == [pack_ev_failed_unpack, pack_ev_skipped]
+
+    slab.wait_ready()
+    assert len(created_events) == 1
+    created_events[0].synchronize.assert_called_once()
+    pack_ev_unpacked.synchronize.assert_not_called()
+    pack_ev_failed_unpack.synchronize.assert_called_once()
+    pack_ev_skipped.synchronize.assert_called_once()
+
+
+def test_activation_offload_pack_exception_releases_lease_cleanly(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp import activation_offload
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=2 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    # 1. Event() allocated before copy_() fails cleanly without calling
+    #    stream.synchronize() and releases the slab lease.
+    fake_stream = MagicMock()
+
+    class _EventAllocFailPlatform:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream(_device):
+            return fake_stream
+
+        @staticmethod
+        def Event():
+            raise RuntimeError("injected event alloc failure")
+
+    monkeypatch.setattr(Worker, "torch_platform", _EventAllocFailPlatform)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    with pytest.raises(RuntimeError, match="injected event alloc failure"):
+        with activation_cpu_offload_context(
+            enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+        ):
+            x = torch.randn(64, 64, requires_grad=True)
+            _ = (x * 2.0) * (x + 1.0)
+    fake_stream.synchronize.assert_not_called()
+    alloc = pool.try_allocate(torch.Size([512, 1024]), torch.float32)
+    assert alloc is not None
+    pool.release_slab_lease(alloc[0])
+
+    # 2. Failure during _PinnedActivationHandle construction inside try:
+    #    must still release the slab lease rather than leaking it.
+    class _CpuTestPlatform:
+        @staticmethod
+        def is_available():
+            return False
+
+    monkeypatch.setattr(Worker, "torch_platform", _CpuTestPlatform)
+
+    def _failing_handle(*_args, **_kwargs):
+        raise RuntimeError("injected handle construction failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(activation_offload, "_PinnedActivationHandle", _failing_handle)
+        with pytest.raises(RuntimeError, match="injected handle construction failure"):
+            with activation_cpu_offload_context(
+                enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+            ):
+                x = torch.randn(64, 64, requires_grad=True)
+                _ = (x * 2.0) * (x + 1.0)
+    alloc2 = pool.try_allocate(torch.Size([512, 1024]), torch.float32)
+    assert alloc2 is not None
+    pool.release_slab_lease(alloc2[0])
+
+
+def test_activation_offload_deduplicates_shared_tensors_per_context(monkeypatch):
+    import gc
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    class _CpuTestPlatform:
+        @staticmethod
+        def is_available():
+            return False
+
+    monkeypatch.setattr(Worker, "torch_platform", _CpuTestPlatform)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=4 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    # 1. Shared input across Q/K/V-like projections offloads once with exact grads.
+    q_proj = nn.Linear(128, 128, bias=False)
+    k_proj = nn.Linear(128, 128, bias=False)
+    v_proj = nn.Linear(128, 128, bias=False)
+
+    h_ref = torch.randn(64, 128, requires_grad=True)
+    h_off = h_ref.detach().clone().requires_grad_(True)
+    (q_proj(h_ref) + k_proj(h_ref) + v_proj(h_ref)).pow(2).sum().backward()
+    ref_grads = (
+        h_ref.grad.clone(),
+        q_proj.weight.grad.clone(),
+        k_proj.weight.grad.clone(),
+        v_proj.weight.grad.clone(),
+    )
+    for p in (q_proj.weight, k_proj.weight, v_proj.weight):
+        p.grad = None
+
+    with activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=True,
+        min_bytes=1024,
+        pinned_pool=pool,
+    ):
+        out = q_proj(h_off) + k_proj(h_off) + v_proj(h_off)
+    assert pool.alloc_hits == 1
+    out.pow(2).sum().backward()
+    gc.collect()
+
+    assert torch.equal(ref_grads[0], h_off.grad)
+    assert torch.equal(ref_grads[1], q_proj.weight.grad)
+    assert torch.equal(ref_grads[2], k_proj.weight.grad)
+    assert torch.equal(ref_grads[3], v_proj.weight.grad)
+    assert pool._current_slab is not None
+    assert pool._current_slab.active_leases == 0
+
+    # 2. Different strides (h vs h.t()) and in-place _version bumps do not collide.
+    saved_values: list[torch.Tensor] = []
+
+    class _SaveCloneFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, to_save):
+            ctx.save_for_backward(to_save)
+            return x * 2.0
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            (saved,) = ctx.saved_tensors
+            saved_values.append(saved.clone())
+            return grad_output * 2.0, None
+
+    hits_before = pool.alloc_hits
+    base = torch.ones(64, 64)
+    x1 = torch.randn(4, 4, requires_grad=True)
+    x2 = torch.randn(4, 4, requires_grad=True)
+    x3 = torch.randn(4, 4, requires_grad=True)
+    with activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=True,
+        min_bytes=1024,
+        pinned_pool=pool,
+    ):
+        y1 = _SaveCloneFn.apply(x1, base)
+        y2 = _SaveCloneFn.apply(x2, base.t())
+        base.add_(5.0)
+        y3 = _SaveCloneFn.apply(x3, base)
+    assert pool.alloc_hits - hits_before == 3
+    y3.sum().backward()
+    assert torch.equal(saved_values[-1], torch.full((64, 64), 6.0))
+    del y1, y2, y3
+    gc.collect()
+
+    # 3. Dedup cache holds only weak refs so backward inside the same context
+    #    frees slab leases immediately, and the context object is re-enterable.
+    small_pool = PinnedActivationPool(
+        max_pool_bytes=256 * 1024,
+        slab_bytes=256 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+    ctx = activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=True,
+        min_bytes=1024,
+        pinned_pool=small_pool,
+    )
+    with ctx:
+        a = torch.full((256, 192), 2.0)  # 192 KiB > half of 256 KiB slab
+        xa = torch.randn(4, 4, requires_grad=True)
+        ya = _SaveCloneFn.apply(xa, a) + _SaveCloneFn.apply(xa, a)
+        assert small_pool.alloc_hits == 1
+        ya.sum().backward()
+        del ya, a
+        gc.collect()
+        assert small_pool._current_slab is not None
+        assert small_pool._current_slab.active_leases == 0
+
+        b = torch.full((256, 192), 3.0)
+        xb = torch.randn(4, 4, requires_grad=True)
+        yb = _SaveCloneFn.apply(xb, b)
+        yb.sum().backward()
+        assert torch.equal(saved_values[-1], torch.full((256, 192), 3.0))
+        del yb, b
+        gc.collect()
+    assert small_pool.alloc_fallbacks == 0
+
+    # Re-entering the same context object starts with a clean cache.
+    with ctx:
+        c = torch.full((64, 64), 7.0)
+        xc = torch.randn(4, 4, requires_grad=True)
+        yc = _SaveCloneFn.apply(xc, c) + _SaveCloneFn.apply(xc, c)
+    yc.sum().backward()
+    assert torch.equal(saved_values[-1], torch.full((64, 64), 7.0))
+    assert small_pool.alloc_hits == 3
+    assert small_pool.alloc_fallbacks == 0
+
+
+class _ActivationOffloadToyBlock(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.fc1 = nn.Linear(dim, dim, bias=False)
+        self.fc2 = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = torch.relu(self.fc1(x))
+        h_t = h.transpose(0, 1)
+        out = self.fc2(h_t.transpose(0, 1))
+        return x + out
+
+
+def test_activation_offload_exact_gradients_and_bounded_memory():
+    import gc
+
+    from torch.utils.checkpoint import checkpoint
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    if Worker.torch_platform is None or not Worker.torch_platform.is_available():
+        pytest.skip("Accelerator required for device activation offload test")
+
+    device = torch.device(Worker.torch_device_type, 0)
+    dim = 1024
+    num_layers = 6
+
+    torch.manual_seed(123)
+    ref_blocks = nn.ModuleList(
+        [_ActivationOffloadToyBlock(dim) for _ in range(num_layers)]
+    ).to(device=device, dtype=torch.bfloat16)
+    pool_blocks = nn.ModuleList(
+        [_ActivationOffloadToyBlock(dim) for _ in range(num_layers)]
+    ).to(device=device, dtype=torch.bfloat16)
+    pool_blocks.load_state_dict(ref_blocks.state_dict())
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=32 * 1024 * 1024,
+        slab_bytes=8 * 1024 * 1024,
+    )
+
+    # Also verify nn.Linear weight.t() parameter views are skipped by _pack().
+    lin = nn.Linear(dim, dim, bias=False).to(device=device, dtype=torch.bfloat16)
+    x_small = torch.randn(2, dim, device=device, dtype=torch.bfloat16)
+    with activation_cpu_offload_context(
+        enabled=True, pin_memory=True, min_bytes=1024 * 1024, pinned_pool=pool
+    ):
+        _ = lin(x_small).sum()
+    assert pool.alloc_hits == 0
+
+    seq_lens = [1024, 1317, 1599, 1877, 1111, 2048, 1433, 1721]
+    for seq_len in seq_lens:
+        x_ref = torch.randn(
+            seq_len, dim, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        x_pool = x_ref.detach().clone().requires_grad_(True)
+
+        h_ref = x_ref
+        for blk in ref_blocks:
+            h_ref = checkpoint(blk, h_ref, use_reentrant=False)
+        loss_ref = h_ref.float().pow(2).mean()
+        loss_ref.backward()
+
+        with activation_cpu_offload_context(
+            enabled=True,
+            pin_memory=True,
+            min_bytes=1024 * 1024,
+            gpu_memory_threshold_bytes=0,
+            pinned_pool=pool,
+        ):
+            h_pool = x_pool
+            for blk in pool_blocks:
+                h_pool = checkpoint(blk, h_pool, use_reentrant=False)
+        loss_pool = h_pool.float().pow(2).mean()
+        loss_pool.backward()
+
+        Worker.torch_platform.synchronize(device)
+        gc.collect()
+
+        assert torch.equal(loss_ref.detach(), loss_pool.detach())
+        assert torch.equal(x_ref.grad, x_pool.grad)
+        for p_ref, p_pool in zip(ref_blocks.parameters(), pool_blocks.parameters()):
+            assert torch.equal(p_ref.grad, p_pool.grad)
+            p_ref.grad = None
+            p_pool.grad = None
+
+        assert pool.allocated_bytes <= 32 * 1024 * 1024
+
+    assert pool.alloc_hits > 0
+    assert pool.slab_reuses > 0
+    assert pool.alloc_fallbacks == 0
+    pool.clear()
+
+
+def test_activation_offload_retain_graph_and_fallback_exactness():
+    from torch.utils.checkpoint import checkpoint
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    if Worker.torch_platform is None or not Worker.torch_platform.is_available():
+        pytest.skip("Accelerator required for device activation offload test")
+
+    device = torch.device(Worker.torch_device_type, 0)
+    dim = 1024
+    pool = PinnedActivationPool(
+        max_pool_bytes=4 * 1024 * 1024,
+        slab_bytes=4 * 1024 * 1024,
+    )
+    blocks = nn.ModuleList([_ActivationOffloadToyBlock(dim) for _ in range(4)]).to(
+        device=device, dtype=torch.float32
+    )
+    x = torch.randn(512, dim, device=device, dtype=torch.float32, requires_grad=True)
+
+    with activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=True,
+        min_bytes=512 * 1024,
+        gpu_memory_threshold_bytes=0,
+        pinned_pool=pool,
+    ):
+        h = x
+        for blk in blocks:
+            h = checkpoint(blk, h, use_reentrant=False)
+    loss = h.pow(2).mean()
+    loss.backward(retain_graph=True)
+    g1 = x.grad.detach().clone()
+    x.grad = None
+    loss.backward()
+    g2 = x.grad.detach().clone()
+
+    Worker.torch_platform.synchronize(device)
+    assert torch.equal(g1, g2)
+    assert pool.alloc_hits > 0
+    assert pool.alloc_fallbacks > 0
+    pool.clear()
+
+
+def test_activation_offload_post_copy_record_error_syncs_and_releases(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    if Worker.torch_platform is None or not Worker.torch_platform.is_available():
+        pytest.skip("Accelerator required for device activation offload test")
+
+    real_platform = Worker.torch_platform
+    device = torch.device(Worker.torch_device_type, 0)
+
+    class _FailingRecordEvent:
+        def record(self, _stream):
+            raise RuntimeError("injected event record failure")
+
+    class _FailingRecordPlatform:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream(dev):
+            return real_platform.current_stream(dev)
+
+        @staticmethod
+        def Event():
+            return _FailingRecordEvent()
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=2 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+    )
+    monkeypatch.setattr(Worker, "torch_platform", _FailingRecordPlatform)
+
+    with pytest.raises(RuntimeError, match="injected event record failure"):
+        with activation_cpu_offload_context(
+            enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+        ):
+            x = torch.randn(64, 64, device=device, requires_grad=True)
+            _ = (x * 2.0) * (x + 1.0)
+
+    # Stream was synchronized and slab lease released without recording a broken event.
+    alloc = pool.try_allocate(torch.Size([512, 1024]), torch.float32)
+    assert alloc is not None
+    assert not alloc[0].pending_events
+    pool.release_slab_lease(alloc[0])
+    pool.clear()
