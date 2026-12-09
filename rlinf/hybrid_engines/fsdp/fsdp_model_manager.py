@@ -70,8 +70,6 @@ class FSDPModelManager:
     FSDP Model Manager for RL training
     """
 
-    _collect_param_names_need_sync = staticmethod(collect_param_names_need_sync)
-
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
         Initialize FSDP Model Manager.
@@ -313,7 +311,7 @@ class FSDPModelManager:
 
         # here record the original trainable parameters' names before FSDP wrapping
         # persist buffers' names are also recorded, which will be used for weight syncing.
-        self.param_names_need_sync = self._collect_param_names_need_sync(module)
+        self.param_names_need_sync = collect_param_names_need_sync(module)
 
         # build model, optimizer, lr_scheduler, grad_scaler
         self.model = self._strategy.wrap_model(
