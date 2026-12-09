@@ -121,9 +121,4 @@ class LiberoOutputs(transforms.DataTransformFn):
     action_dim: int = 7
 
     def __call__(self, data: dict) -> dict:
-        actions = np.asarray(data["actions"])
-        if not 0 < self.action_dim <= actions.shape[-1]:
-            raise ValueError(
-                f"Cannot decode {self.action_dim} of {actions.shape[-1]} actions"
-            )
-        return {"actions": actions[:, : self.action_dim]}
+        return {"actions": np.asarray(data["actions"][:, : self.action_dim])}
