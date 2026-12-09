@@ -23,7 +23,7 @@ targets on the actor, and :class:`RolloutBufferWorker` admission limits.
 Lifecycle of a ``scale_out`` request:
 1. Triggered either programmatically on :class:`AsyncAgentRunner` or out-of-band
    by atomically writing a JSON request to the configured control file (or via
-   ``python -m rlinf.runners.rollout_scaler scale-out ...``).
+   ``python -m rlinf.elastic.rollout_scaler scale-out ...``).
 2. Background warmup (overlapped with training / data wait): allocates new
    workers in the existing rollout :class:`WorkerGroup` on the requested GPUs
    and starts ``init_worker(actor_weight_rank_by_instance=...)`` with
@@ -50,7 +50,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Sequence
 
 from rlinf.scheduler import Cluster, FlexiblePlacementStrategy
-from rlinf.workers.rollout.utils import assign_rollout_targets_to_actors
+from rlinf.scheduler.cluster.node import NodeGroupInfo
+from rlinf.scheduler.placement.placement import MultiNodeGroupResolver
+from rlinf.workers.rollout.utils import (
+    DisaggRankMapper,
+    assign_rollout_targets_to_actors,
+    instance_ids_to_entry_process_ranks,
+)
 
 if typing.TYPE_CHECKING:
     from rlinf.runners.async_agent_runner import AsyncAgentRunner
@@ -140,10 +146,22 @@ class _PendingScaleOut:
     instance_ranks: dict[int, list[int]]
     instance_entry_ranks: dict[int, int]
     instance_hardware_ranks: dict[int, list[int]]
+    node_group: tuple[str, ...]
     actor_additions: dict[int, list[tuple[int, int]]]
     init_handle: "Handle"
     state: Literal["warming_up", "ready_for_sync"] = "warming_up"
     url_by_instance: dict[int, str] = field(default_factory=dict)
+
+
+def _normalize_node_group(
+    node_group: Optional[str | Sequence[str]],
+) -> tuple[str, ...]:
+    """Normalize a node-group label specification into a canonical tuple."""
+    if node_group is None:
+        return (NodeGroupInfo.DEFAULT_GROUP_LABEL,)
+    if isinstance(node_group, str):
+        return (node_group,)
+    return tuple(str(label) for label in node_group)
 
 
 def write_scale_request(control_file: str, request: RolloutScaleRequest) -> None:
@@ -187,7 +205,9 @@ class RolloutScaler:
         self._active_instance_entry_rank: dict[int, int] = {}
         self._active_instance_urls: dict[int, str] = {}
         self._active_instance_hardware_ranks: dict[int, list[int]] = {}
-        self._reserved_non_rollout_hw: set[int] = set()
+        self._active_instance_node_group: dict[int, tuple[str, ...]] = {}
+        self._reserved_non_rollout_hw: list[tuple[tuple[str, ...], int]] = []
+        self._actor_targets: dict[int, set[tuple[int, int]]] = {}
 
         self._pending_scale_outs: list[_PendingScaleOut] = []
         self._pending_scale_ins: list[RolloutScaleRequest] = []
@@ -195,6 +215,24 @@ class RolloutScaler:
         self._history: list[dict[str, Any]] = []
 
         self._init_hardware_bookkeeping()
+        self._init_actor_target_bookkeeping()
+
+    @staticmethod
+    def _component_node_group(placement: Any, comp: str) -> tuple[str, ...]:
+        """Resolve the node-group label(s) of a statically placed component."""
+        if hasattr(placement, "get_strategy"):
+            try:
+                strategy = placement.get_strategy(comp)
+            except Exception:
+                strategy = None
+            if strategy is not None:
+                labels = getattr(strategy, "_node_group_labels", None)
+                if labels:
+                    return _normalize_node_group(labels)
+                label = getattr(strategy, "_node_group_label", None)
+                if label:
+                    return _normalize_node_group(label)
+        return (NodeGroupInfo.DEFAULT_GROUP_LABEL,)
 
     def _init_hardware_bookkeeping(self) -> None:
         """Record initially allocated GPU ranks across all components."""
@@ -209,11 +247,14 @@ class RolloutScaler:
             except Exception:
                 ranks = None
             if ranks:
-                self._reserved_non_rollout_hw.update(int(r) for r in ranks)
+                ng_key = self._component_node_group(placement, comp)
+                for r in ranks:
+                    self._reserved_non_rollout_hw.append((ng_key, int(r)))
 
         nnodes = int(placement.rollout_nnodes_per_model_instance)
         gpus_per_proc = int(placement.rollout_gpus_per_process)
         num_instances = int(placement.rollout_num_model_instances)
+        rollout_ng = self._component_node_group(placement, "rollout")
         try:
             rollout_hw = list(placement.get_hardware_ranks("rollout") or ())
         except Exception:
@@ -223,6 +264,7 @@ class RolloutScaler:
             entry = placement.rollout_model_instance_entry_process_rank(inst_id)
             self._active_instance_entry_rank[inst_id] = entry
             self._active_instance_ranks[inst_id] = [entry + i for i in range(nnodes)]
+            self._active_instance_node_group[inst_id] = rollout_ng
             start = inst_id * gpus_per_instance
             end = start + gpus_per_instance
             if end <= len(rollout_hw):
@@ -231,6 +273,36 @@ class RolloutScaler:
                 ]
             else:
                 self._active_instance_hardware_ranks[inst_id] = []
+
+    def _init_actor_target_bookkeeping(self) -> None:
+        """Initialize per-actor rollout weight-sync targets locally without actor RPCs.
+
+        Mirrors :meth:`DisaggRankMapper.get_actor_rank_to_rollout_rank_map` so
+        scale-out warmup can assign targets immediately while the actor is busy
+        inside ``run_training()``.
+        """
+        placement = self._runner.component_placement
+        if placement is None:
+            return
+        actor_world_size = int(placement.actor_world_size)
+        rollout_tp_size = int(placement.rollout_tp_size)
+        rollout_world_size = (
+            int(placement.rollout_num_model_instances) * rollout_tp_size
+        )
+        rank_map = DisaggRankMapper.get_actor_rank_to_rollout_rank_map(
+            actor_tp_size=1,
+            actor_pp_size=1,
+            actor_world_size=actor_world_size,
+            rollout_tp_size=rollout_tp_size,
+            rollout_world_size=rollout_world_size,
+        )
+        self._actor_targets = {
+            int(actor_rank): {
+                (int(t[0]), int(t[1]))
+                for t in instance_ids_to_entry_process_ranks(targets, placement)
+            }
+            for actor_rank, targets in rank_map.items()
+        }
 
     def register_initial_urls(self, entry_urls: list[str]) -> None:
         """Record the initial active rollout instances' advertised server URLs."""
@@ -257,13 +329,56 @@ class RolloutScaler:
     def has_pending_scale_ins(self) -> bool:
         return bool(self._pending_scale_ins)
 
-    def _in_use_hardware_ranks(self) -> set[int]:
-        used = set(self._reserved_non_rollout_hw)
-        for hw in self._active_instance_hardware_ranks.values():
-            used.update(hw)
+    def _resolve_hardware_keys(
+        self,
+        node_group: tuple[str, ...],
+        hw_ranks: Sequence[int],
+    ) -> list[tuple[str, Any, int]]:
+        """Map ``(node_group, hw_rank)`` pairs to canonical overlap keys.
+
+        When a real :class:`Cluster` with matching :class:`NodeGroupInfo`s is
+        available, resolves each rank to its physical ``(node_rank, local_hw)``
+        so cross-node-group overlaps are caught accurately. Falls back to
+        node-group-scoped keys when running against lightweight cluster stubs.
+        """
+        cluster = self._cluster or getattr(self._runner.rollout, "_cluster", None)
+        resolver: Optional[MultiNodeGroupResolver] = None
+        if cluster is not None and hasattr(cluster, "get_node_group"):
+            node_groups = [cluster.get_node_group(lbl) for lbl in node_group]
+            if node_groups and all(ng is not None for ng in node_groups):
+                resolver = MultiNodeGroupResolver(node_groups)
+
+        keys: list[tuple[str, Any, int]] = []
+        for hw_rank in hw_ranks:
+            rank_int = int(hw_rank)
+            if resolver is not None:
+                try:
+                    node = resolver.get_node_by_hardware_rank(rank_int)
+                    local_hw = resolver.get_local_hardware_rank(rank_int)
+                    keys.append(("physical", int(node.node_rank), int(local_hw)))
+                    continue
+                except ValueError:
+                    pass
+            keys.append(("scoped", node_group, rank_int))
+        return keys
+
+    def _in_use_hardware_keys(self) -> set[tuple[str, Any, int]]:
+        used: set[tuple[str, Any, int]] = set()
+        reserved_by_group: dict[tuple[str, ...], list[int]] = {}
+        for ng_key, hw_rank in self._reserved_non_rollout_hw:
+            reserved_by_group.setdefault(ng_key, []).append(hw_rank)
+        for ng_key, ranks in reserved_by_group.items():
+            used.update(self._resolve_hardware_keys(ng_key, ranks))
+
+        for inst_id, hw in self._active_instance_hardware_ranks.items():
+            ng_key = self._active_instance_node_group.get(
+                inst_id, (NodeGroupInfo.DEFAULT_GROUP_LABEL,)
+            )
+            used.update(self._resolve_hardware_keys(ng_key, hw))
+
         for pending in self._pending_scale_outs:
             for hw in pending.instance_hardware_ranks.values():
-                used.update(hw)
+                used.update(self._resolve_hardware_keys(pending.node_group, hw))
         return used
 
     def _resolve_cluster(self) -> Cluster:
@@ -367,14 +482,17 @@ class RolloutScaler:
                 f"Failed to write rollout scaling status to {self._status_file}: {exc}"
             )
 
-    def _query_current_actor_target_counts(self) -> tuple[int, dict[int, int]]:
-        """Query current rollout target counts per actor rank (incl. pending scale-outs)."""
+    def _current_actor_target_counts(self) -> tuple[int, dict[int, int]]:
+        """Return current rollout target counts per actor rank locally (incl. pending).
+
+        Computed purely from local bookkeeping so scale-out warmup never blocks
+        behind a synchronous ``actor.run_training()`` RPC.
+        """
         actor_world_size = int(self._runner.component_placement.actor_world_size)
-        counts: dict[int, int] = dict.fromkeys(range(actor_world_size), 0)
-        if hasattr(self._runner.actor, "get_rollout_weight_dst_ranks"):
-            per_actor_targets = self._runner.actor.get_rollout_weight_dst_ranks().wait()
-            for actor_rank, targets in enumerate(per_actor_targets):
-                counts[actor_rank] = len(targets)
+        counts: dict[int, int] = {
+            rank: len(self._actor_targets.get(rank, ()))
+            for rank in range(actor_world_size)
+        }
         for pending in self._pending_scale_outs:
             for actor_rank, additions in pending.actor_additions.items():
                 counts[actor_rank] = counts.get(actor_rank, 0) + len(additions)
@@ -418,7 +536,10 @@ class RolloutScaler:
                     f"rollout_batch_size ({min_buffered})."
                 )
 
-    def _validate_scale_out_hardware(self, request: RolloutScaleRequest) -> None:
+    def _validate_scale_out_shape(
+        self, request: RolloutScaleRequest
+    ) -> list[list[int]]:
+        """Validate scale-out hardware rank layout and return a sorted non-mutating copy."""
         if not request.hardware_ranks:
             raise ValueError("scale_out requires non-empty hardware_ranks.")
         placement = self._runner.component_placement
@@ -430,27 +551,54 @@ class RolloutScaler:
                 f"multiple of rollout_nnodes_per_model_instance ({nnodes})."
             )
         flat_requested: list[int] = []
+        normalized_procs: list[list[int]] = []
         for proc_gpus in request.hardware_ranks:
             if len(proc_gpus) != gpus_per_proc:
                 raise ValueError(
                     f"Each scale_out process must specify exactly {gpus_per_proc} "
                     f"hardware rank(s) (matching rollout_gpus_per_process), got {proc_gpus}."
                 )
-            flat_requested.extend(proc_gpus)
+            sorted_proc = sorted(int(g) for g in proc_gpus)
+            if sorted_proc[0] < 0:
+                raise ValueError(
+                    f"Hardware ranks must be non-negative, got {proc_gpus}."
+                )
+            normalized_procs.append(sorted_proc)
+            flat_requested.extend(sorted_proc)
         if len(flat_requested) != len(set(flat_requested)):
             raise ValueError(
                 f"Duplicate hardware ranks in scale_out request: {request.hardware_ranks}."
             )
-        overlap = set(flat_requested) & self._in_use_hardware_ranks()
-        if overlap:
+        # Match FlexiblePlacementStrategy.get_placement() process ordering up front
+        # without mutating request.hardware_ranks in place.
+        normalized_procs.sort(key=lambda g: g[0])
+        return normalized_procs
+
+    def _validate_scale_out_overlap(
+        self,
+        sorted_hw_ranks: list[list[int]],
+        node_group: tuple[str, ...],
+    ) -> None:
+        flat_requested = [g for proc in sorted_hw_ranks for g in proc]
+        in_use = self._in_use_hardware_keys()
+        requested_keys = self._resolve_hardware_keys(node_group, flat_requested)
+        overlapping_ranks = sorted(
+            {
+                hw_rank
+                for hw_rank, key in zip(flat_requested, requested_keys)
+                if key in in_use
+            }
+        )
+        if overlapping_ranks:
             raise ValueError(
-                f"Requested hardware ranks {sorted(overlap)} are already allocated "
+                f"Requested hardware ranks {overlapping_ranks} are already allocated "
                 f"to active or pending workers."
             )
 
     def _start_scale_out(self, request: RolloutScaleRequest) -> dict[str, Any]:
         """Spawn new rollout workers and kick off non-blocking SGLang warmup."""
-        self._validate_scale_out_hardware(request)
+        sorted_hw_ranks = self._validate_scale_out_shape(request)
+        node_group_key = _normalize_node_group(request.node_group)
 
         if request.refresh_nodes:
             cluster = self._resolve_cluster()
@@ -460,12 +608,14 @@ class RolloutScaler:
                 f"(+{len(new_nodes)} new node(s))."
             )
 
+        self._validate_scale_out_overlap(sorted_hw_ranks, node_group_key)
+
         placement = self._runner.component_placement
         nnodes = int(placement.rollout_nnodes_per_model_instance)
         rollout_tp_size = int(placement.rollout_tp_size)
 
         strategy = FlexiblePlacementStrategy(
-            hardware_ranks_list=request.hardware_ranks,
+            hardware_ranks_list=[list(g) for g in sorted_hw_ranks],
             node_group_label=request.node_group,
         )
         new_ranks = self._runner.rollout.add_workers(strategy, wait_ready=True)
@@ -485,15 +635,13 @@ class RolloutScaler:
             instance_ranks.setdefault(inst_id, []).append(rank)
             if placement.rollout_node_rank_in_model_instance(rank) == 0:
                 instance_entry_ranks[inst_id] = rank
-            instance_hardware_ranks.setdefault(inst_id, []).extend(
-                request.hardware_ranks[idx]
-            )
+            instance_hardware_ranks.setdefault(inst_id, []).extend(sorted_hw_ranks[idx])
 
         instance_ids = sorted(instance_entry_ranks.keys())
         entry_ranks = [instance_entry_ranks[i] for i in instance_ids]
 
         try:
-            actor_world_size, current_counts = self._query_current_actor_target_counts()
+            actor_world_size, current_counts = self._current_actor_target_counts()
             actor_additions, actor_weight_rank_by_instance = (
                 assign_rollout_targets_to_actors(
                     actor_world_size=actor_world_size,
@@ -517,6 +665,7 @@ class RolloutScaler:
             instance_ranks=instance_ranks,
             instance_entry_ranks=instance_entry_ranks,
             instance_hardware_ranks=instance_hardware_ranks,
+            node_group=node_group_key,
             actor_additions=actor_additions,
             init_handle=init_handle,
         )
@@ -569,19 +718,31 @@ class RolloutScaler:
     def _poll_control_file(self) -> None:
         if not self._control_file or not os.path.exists(self._control_file):
             return
+        claim_path = (
+            f"{self._control_file}.processing.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        )
         try:
-            with open(self._control_file, "r", encoding="utf-8") as f:
+            os.replace(self._control_file, claim_path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.warning(
+                f"Failed to claim rollout scale control file {self._control_file}: {exc}"
+            )
+            return
+        try:
+            with open(claim_path, "r", encoding="utf-8") as f:
                 payload = json.load(f)
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning(
                 f"Ignoring unreadable rollout scale control file {self._control_file}: {exc}"
             )
             return
-        # Remove control file once read so subsequent polls do not re-read it.
-        try:
-            os.remove(self._control_file)
-        except OSError:
-            pass
+        finally:
+            try:
+                os.remove(claim_path)
+            except OSError:
+                pass
 
         requests_list = payload if isinstance(payload, list) else [payload]
         for raw_item in requests_list:
@@ -658,10 +819,19 @@ class RolloutScaler:
         self._pending_scale_outs = still_pending
 
     def _cleanup_failed_workers(self, ranks: list[int]) -> None:
-        try:
-            self._runner.rollout.execute_on(*ranks, fail_fast=False).stop().wait()
-        except Exception:
-            pass
+        stop_handles = []
+        for rank in ranks:
+            try:
+                stop_handles.append(
+                    self._runner.rollout.execute_on(rank, fail_fast=False).stop()
+                )
+            except Exception:
+                pass
+        for handle in stop_handles:
+            try:
+                handle.wait()
+            except Exception:
+                pass
         try:
             self._runner.rollout.remove_workers(ranks)
         except Exception as exc:
@@ -688,7 +858,12 @@ class RolloutScaler:
     def finalize_promoted_scale_outs(
         self, promoted: list[_PendingScaleOut], version: int
     ) -> list[int]:
-        """Register promoted rollout servers with the router and activate them."""
+        """Register promoted rollout servers with the router and activate them.
+
+        Runs after existing active instances have already synced weights and
+        resumed serving, so a registration or capacity-update failure rolls back
+        only the newly promoted instances without terminating the training run.
+        """
         registered_urls: list[str] = []
         promoted_instance_ids: list[int] = []
         new_max_inflight: Optional[int] = None
@@ -698,14 +873,26 @@ class RolloutScaler:
             for item in promoted:
                 for inst_id in item.instance_ids:
                     url = item.url_by_instance[inst_id]
-                    self._runner._session_router.register_server(url).wait()
+                    self._runner._session_router.with_fail_fast(False).register_server(
+                        url
+                    ).wait()
                     registered_urls.append(url)
                 if item.request.max_inflight_groups is not None:
                     new_max_inflight = item.request.max_inflight_groups
                 if item.request.max_buffered_groups is not None:
                     new_max_buffered = item.request.max_buffered_groups
 
+            if new_max_inflight is not None or new_max_buffered is not None:
+                self._runner.rollout_buffer.with_fail_fast(False).update_capacity(
+                    max_inflight_groups=new_max_inflight,
+                    max_buffered_groups=new_max_buffered,
+                ).wait()
+
             for item in promoted:
+                for actor_rank, targets in item.actor_additions.items():
+                    self._actor_targets.setdefault(actor_rank, set()).update(
+                        (int(t[0]), int(t[1])) for t in targets
+                    )
                 for inst_id in item.instance_ids:
                     self._active_instance_ranks[inst_id] = list(
                         item.instance_ranks[inst_id]
@@ -716,6 +903,7 @@ class RolloutScaler:
                     self._active_instance_hardware_ranks[inst_id] = list(
                         item.instance_hardware_ranks[inst_id]
                     )
+                    self._active_instance_node_group[inst_id] = item.node_group
                     self._active_instance_urls[inst_id] = item.url_by_instance[inst_id]
                     self._runner._rollout_loaded_versions[inst_id] = version
                     promoted_instance_ids.append(inst_id)
@@ -729,20 +917,22 @@ class RolloutScaler:
                         "urls": item.url_by_instance,
                     },
                 )
-
-            if new_max_inflight is not None or new_max_buffered is not None:
-                self._runner.rollout_buffer.update_capacity(
-                    max_inflight_groups=new_max_inflight,
-                    max_buffered_groups=new_max_buffered,
-                ).wait()
         except BaseException as exc:
             for url in registered_urls:
                 try:
-                    self._runner._session_router.unregister_server(url).wait()
+                    self._runner._session_router.with_fail_fast(
+                        False
+                    ).unregister_server(url).wait()
                 except Exception:
                     pass
             self.rollback_promoted_scale_outs(promoted, exc)
-            raise
+            if not isinstance(exc, Exception):
+                raise
+            logger.error(
+                f"Rolled back promoted rollout scale-out after error ({exc!r}); "
+                f"training continues with {len(self._active_instance_entry_rank)} active instance(s)."
+            )
+            return []
 
         logger.info(
             f"Dynamic rollout scale-out active: +{len(promoted_instance_ids)} instance(s) "
@@ -751,18 +941,30 @@ class RolloutScaler:
         return promoted_instance_ids
 
     def rollback_promoted_scale_outs(
-        self, promoted: list[_PendingScaleOut], error: BaseException
+        self,
+        promoted: list[_PendingScaleOut],
+        error: BaseException,
+        *,
+        detach_actor: bool = True,
     ) -> None:
         """Cleanly detach and tear down promoted instances if sync/registration fails."""
         all_targets: list[tuple[int, int]] = []
         for item in promoted:
-            for targets in item.actor_additions.values():
+            for actor_rank, targets in item.actor_additions.items():
                 all_targets.extend(targets)
-        if all_targets and hasattr(
-            self._runner.actor, "remove_rollout_weight_dst_ranks"
+                tracked = self._actor_targets.get(actor_rank)
+                if tracked is not None:
+                    for target in targets:
+                        tracked.discard((int(target[0]), int(target[1])))
+        if (
+            detach_actor
+            and all_targets
+            and hasattr(self._runner.actor, "remove_rollout_weight_dst_ranks")
         ):
             try:
-                self._runner.actor.remove_rollout_weight_dst_ranks(all_targets).wait()
+                self._runner.actor.with_fail_fast(
+                    False
+                ).remove_rollout_weight_dst_ranks(all_targets).wait()
             except Exception as exc:
                 logger.warning(f"Failed detaching actor targets during rollback: {exc}")
         for item in promoted:
@@ -770,6 +972,7 @@ class RolloutScaler:
                 self._active_instance_ranks.pop(inst_id, None)
                 self._active_instance_entry_rank.pop(inst_id, None)
                 self._active_instance_hardware_ranks.pop(inst_id, None)
+                self._active_instance_node_group.pop(inst_id, None)
                 self._active_instance_urls.pop(inst_id, None)
                 self._runner._rollout_loaded_versions.pop(inst_id, None)
             self._cleanup_failed_workers(item.new_ranks)
@@ -804,15 +1007,6 @@ class RolloutScaler:
                 )
                 continue
 
-            if (
-                req.max_inflight_groups is not None
-                or req.max_buffered_groups is not None
-            ):
-                self._runner.rollout_buffer.update_capacity(
-                    max_inflight_groups=req.max_inflight_groups,
-                    max_buffered_groups=req.max_buffered_groups,
-                ).wait()
-
             entry_ranks = [self._active_instance_entry_rank[i] for i in valid_ids]
             all_worker_ranks = [
                 r for i in valid_ids for r in self._active_instance_ranks[i]
@@ -823,45 +1017,73 @@ class RolloutScaler:
                 if i in self._active_instance_urls
             ]
 
-            # 1. Stop routing new traffic to the instances being removed.
-            for url in urls:
-                self._runner._session_router.unregister_server(url).wait()
+            try:
+                # 1. Stop routing new traffic to the instances being removed.
+                for url in urls:
+                    self._runner._session_router.with_fail_fast(
+                        False
+                    ).unregister_server(url).wait()
 
-            # 2. Best-effort drain in-flight requests, then abort any stragglers.
-            self._drain_or_abort_instances(entry_ranks, req.drain_timeout_s)
+                # 2. Best-effort drain in-flight requests, then abort any stragglers.
+                self._drain_or_abort_instances(entry_ranks, req.drain_timeout_s)
 
-            # 3. Detach weight-sync targets on Actor before stopping engines.
-            targets_to_remove = [
-                (entry_rank, tp_rank)
-                for entry_rank in entry_ranks
-                for tp_rank in range(rollout_tp_size)
-            ]
-            if hasattr(self._runner.actor, "remove_rollout_weight_dst_ranks"):
-                self._runner.actor.remove_rollout_weight_dst_ranks(
-                    targets_to_remove
-                ).wait()
+                # 3. Detach weight-sync targets on Actor before stopping engines.
+                targets_to_remove = [
+                    (entry_rank, tp_rank)
+                    for entry_rank in entry_ranks
+                    for tp_rank in range(rollout_tp_size)
+                ]
+                if hasattr(self._runner.actor, "remove_rollout_weight_dst_ranks"):
+                    self._runner.actor.with_fail_fast(
+                        False
+                    ).remove_rollout_weight_dst_ranks(targets_to_remove).wait()
+                remove_set = set(targets_to_remove)
+                for tracked in self._actor_targets.values():
+                    tracked.difference_update(remove_set)
 
-            # 4. Stop SGLang subprocesses and remove Ray actors from WorkerGroup.
-            self._cleanup_failed_workers(all_worker_ranks)
+                # 4. Stop SGLang subprocesses and remove Ray actors from WorkerGroup.
+                self._cleanup_failed_workers(all_worker_ranks)
 
-            for inst_id in valid_ids:
-                self._active_instance_ranks.pop(inst_id, None)
-                self._active_instance_entry_rank.pop(inst_id, None)
-                self._active_instance_hardware_ranks.pop(inst_id, None)
-                self._active_instance_urls.pop(inst_id, None)
-                self._runner._rollout_loaded_versions.pop(inst_id, None)
-                removed_all.append(inst_id)
+                for inst_id in valid_ids:
+                    self._active_instance_ranks.pop(inst_id, None)
+                    self._active_instance_entry_rank.pop(inst_id, None)
+                    self._active_instance_hardware_ranks.pop(inst_id, None)
+                    self._active_instance_node_group.pop(inst_id, None)
+                    self._active_instance_urls.pop(inst_id, None)
+                    self._runner._rollout_loaded_versions.pop(inst_id, None)
+                    removed_all.append(inst_id)
 
-            logger.info(
-                f"Rollout scale-in {req.request_id}: removed instance(s) {valid_ids} "
-                f"(remaining active={len(self._active_instance_entry_rank)})."
-            )
-            self._record_event(
-                req,
-                "completed",
-                detail=f"Removed rollout instances {valid_ids}.",
-                extra={"instance_ids": valid_ids},
-            )
+                # 5. Apply optional buffer capacity adjustment once instances are removed.
+                if (
+                    req.max_inflight_groups is not None
+                    or req.max_buffered_groups is not None
+                ):
+                    self._runner.rollout_buffer.with_fail_fast(False).update_capacity(
+                        max_inflight_groups=req.max_inflight_groups,
+                        max_buffered_groups=req.max_buffered_groups,
+                    ).wait()
+
+                logger.info(
+                    f"Rollout scale-in {req.request_id}: removed instance(s) {valid_ids} "
+                    f"(remaining active={len(self._active_instance_entry_rank)})."
+                )
+                self._record_event(
+                    req,
+                    "completed",
+                    detail=f"Removed rollout instances {valid_ids}.",
+                    extra={"instance_ids": valid_ids},
+                )
+            except Exception as exc:
+                logger.error(
+                    f"Rollout scale-in {req.request_id} failed for instance(s) "
+                    f"{valid_ids}: {exc!r}"
+                )
+                self._record_event(
+                    req,
+                    "failed",
+                    detail=f"Scale-in failed: {exc}",
+                    extra={"instance_ids": valid_ids},
+                )
 
         return removed_all
 
@@ -907,7 +1129,20 @@ class RolloutScaler:
         pending_list = list(self._pending_scale_outs)
         self._pending_scale_outs.clear()
         for pending in pending_list:
-            self._cleanup_failed_workers(pending.new_ranks)
+            if pending.state == "ready_for_sync" or pending.init_handle.done():
+                self._cleanup_failed_workers(pending.new_ranks)
+            else:
+                # Warming-up SGLangServerProcess.start() blocks the actor event
+                # loop in synchronous health polling (up to 900s). Kill directly
+                # and let the subprocess parent-death watchdog reap SGLang.
+                try:
+                    self._runner.rollout.remove_workers(
+                        pending.new_ranks, call_close=False
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed removing warming-up rollout ranks {pending.new_ranks}: {exc}"
+                    )
             self._record_event(
                 pending.request,
                 "cancelled",
@@ -930,7 +1165,7 @@ def _parse_gpu_groups(raw_groups: Sequence[str]) -> list[list[int]]:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI helper to submit dynamic rollout scale requests to a running job."""
     parser = argparse.ArgumentParser(
-        prog="python -m rlinf.runners.rollout_scaler",
+        prog="python -m rlinf.elastic.rollout_scaler",
         description="Send dynamic rollout scale-out / scale-in commands to a running AsyncAgentRunner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)

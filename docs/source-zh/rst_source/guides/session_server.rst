@@ -143,7 +143,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 生成成为瓶颈时，你可以在不重启训练、不中断在线采样的情况下，把新的 rollout 实例扩容到空闲 GPU 或新加入的 Ray 节点，也可以在需要回收 GPU 时把实例缩容下线。只要开启了 session server 与共享 SGLang Router，即可使用动态扩缩容。
 
-.. figure:: ../../_static/svg/dynamic_rollout_scaling_zh.svg
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/dynamic_rollout_scaling_zh.svg
    :align: center
    :width: 100%
    :class: no-dark-invert
@@ -179,22 +179,22 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 .. code-block:: bash
 
    # 在空闲 GPU 2、3 上新增 1 个 TP2 rollout 实例，并调高在途并发上限
-   python -m rlinf.runners.rollout_scaler scale-out \
+   python -m rlinf.elastic.rollout_scaler scale-out \
      --control-file ./logs/my_run/rollout_scale_control.json \
      --gpus 2,3 --max-inflight 24
 
    # 探测新加入 Ray 集群的节点，并在新节点上扩容 2 个 TP2 实例
-   python -m rlinf.runners.rollout_scaler scale-out \
+   python -m rlinf.elastic.rollout_scaler scale-out \
      --control-file ./logs/my_run/rollout_scale_control.json \
      --refresh-nodes --gpus 8,9 --gpus 10,11
 
    # 在下一个步骤边界排空并下线实例 2
-   python -m rlinf.runners.rollout_scaler scale-in \
+   python -m rlinf.elastic.rollout_scaler scale-in \
      --control-file ./logs/my_run/rollout_scale_control.json \
      --instances 2 --drain-timeout 30 --max-inflight 16
 
    # 查看当前活跃实例、预热进度与历史扩缩容记录
-   python -m rlinf.runners.rollout_scaler status \
+   python -m rlinf.elastic.rollout_scaler status \
      --control-file ./logs/my_run/rollout_scale_control.json
 
 每个 ``--gpus`` 参数对应一个新增 rollout 进程的全局 GPU 编号列表，GPU 数量需与单个 rollout 进程配置一致。如果目标 GPU 位于训练启动后新加入的 Ray 节点，附加 ``--refresh-nodes`` 先刷新集群节点列表。

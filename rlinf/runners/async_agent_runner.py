@@ -23,8 +23,8 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+from rlinf.elastic import RolloutScaler, RolloutScaleRequest
 from rlinf.runners.agent_runner import AgentRunner
-from rlinf.runners.rollout_scaler import RolloutScaler, RolloutScaleRequest
 from rlinf.scheduler import Channel, Cluster
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.metric_utils import aggregate_agent_metrics
@@ -235,7 +235,9 @@ class AsyncAgentRunner(AgentRunner):
         if scaler is not None:
             scaler.poll(force=force)
 
-    def _rollout_target(self, instance_ids: Optional[set[int]]):
+    def _rollout_target(
+        self, instance_ids: Optional[set[int]], *, fail_fast: bool = True
+    ):
         """The rollout group restricted to `instance_ids` (None = all).
 
         `execute_on` applies to exactly one remote call and takes worker
@@ -243,12 +245,12 @@ class AsyncAgentRunner(AgentRunner):
         helper converts instance ids to their entry-process ranks first.
         """
         if instance_ids is None:
-            return self.rollout
+            return self.rollout if fail_fast else self.rollout.with_fail_fast(False)
         ranks = sorted(
             instance_id * self.component_placement.rollout_nnodes_per_model_instance
             for instance_id in instance_ids
         )
-        return self.rollout.execute_on(*ranks)
+        return self.rollout.execute_on(*ranks, fail_fast=fail_fast)
 
     def _sync_weights_for_instances(
         self,
@@ -301,20 +303,34 @@ class AsyncAgentRunner(AgentRunner):
                     self.pause_mode
                 ).wait()
 
+        actor_targets_added = False
+        actor_sync_handle: Optional[Handle] = None
         try:
             if ready_scale_outs:
                 merged_additions = scaler.merge_actor_additions(ready_scale_outs)
-                self.actor.add_rollout_weight_dst_ranks(merged_additions).wait()
+                self.actor.with_fail_fast(False).add_rollout_weight_dst_ranks(
+                    merged_additions
+                ).wait()
+                actor_targets_added = True
 
             with self.timer("sync/transfer"):
-                self.actor.sync_model_to_rollout()
-                self._rollout_target(sync_target_ids).sync_model_from_actor(
-                    version=version
-                ).wait()
+                actor_target = (
+                    self.actor.with_fail_fast(False) if ready_scale_outs else self.actor
+                )
+                actor_sync_handle = actor_target.sync_model_to_rollout()
+                self._rollout_target(
+                    sync_target_ids, fail_fast=not bool(ready_scale_outs)
+                ).sync_model_from_actor(version=version).wait()
+                actor_sync_handle.wait()
                 self.actor.del_reshard_state_dict().wait()
         except BaseException as exc:
             if ready_scale_outs and scaler is not None:
-                scaler.rollback_promoted_scale_outs(ready_scale_outs, exc)
+                detach_actor = actor_targets_added and (
+                    actor_sync_handle is None or actor_sync_handle.done()
+                )
+                scaler.rollback_promoted_scale_outs(
+                    ready_scale_outs, exc, detach_actor=detach_actor
+                )
             raise
 
         if pause_generation and (pause_target_ids is None or pause_target_ids):

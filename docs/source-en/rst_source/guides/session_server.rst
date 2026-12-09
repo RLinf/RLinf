@@ -143,7 +143,7 @@ Dynamic Rollout Scaling
 
 When generation is the bottleneck, you can add rollout instances onto idle GPUs or newly joined Ray nodes—or remove instances when you need GPUs back—without restarting training or interrupting active traffic. Dynamic scaling works whenever the session server and shared SGLang router are enabled.
 
-.. figure:: ../../_static/svg/dynamic_rollout_scaling_en.svg
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/dynamic_rollout_scaling_en.svg
    :align: center
    :width: 100%
    :class: no-dark-invert
@@ -179,22 +179,22 @@ While training runs, submit scale-out, scale-in, or status commands against the 
 .. code-block:: bash
 
    # Add one TP2 rollout instance on idle GPUs 2 and 3 and raise in-flight capacity
-   python -m rlinf.runners.rollout_scaler scale-out \
+   python -m rlinf.elastic.rollout_scaler scale-out \
      --control-file ./logs/my_run/rollout_scale_control.json \
      --gpus 2,3 --max-inflight 24
 
    # Probe newly joined Ray nodes before placing two new TP2 instances
-   python -m rlinf.runners.rollout_scaler scale-out \
+   python -m rlinf.elastic.rollout_scaler scale-out \
      --control-file ./logs/my_run/rollout_scale_control.json \
      --refresh-nodes --gpus 8,9 --gpus 10,11
 
    # Drain and remove instance 2 at the next step boundary
-   python -m rlinf.runners.rollout_scaler scale-in \
+   python -m rlinf.elastic.rollout_scaler scale-in \
      --control-file ./logs/my_run/rollout_scale_control.json \
      --instances 2 --drain-timeout 30 --max-inflight 16
 
    # Inspect active instances, pending warmups, and request history
-   python -m rlinf.runners.rollout_scaler status \
+   python -m rlinf.elastic.rollout_scaler status \
      --control-file ./logs/my_run/rollout_scale_control.json
 
 Each ``--gpus`` flag gives the comma-separated global GPU ranks for one new rollout process and must match the rollout process GPU width. Pass ``--refresh-nodes`` when adding instances on nodes that joined the Ray cluster after training started.

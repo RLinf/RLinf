@@ -257,7 +257,7 @@ def scale_out_sglang_servers(
         server_group._cluster.refresh_nodes()
 
     placement = FlexiblePlacementStrategy(
-        hardware_ranks_list=hardware_ranks_list,
+        hardware_ranks_list=[list(g) for g in hardware_ranks_list],
         node_group_label=node_group,
     )
     new_ranks = server_group.add_workers(placement, wait_ready=True)
@@ -269,19 +269,28 @@ def scale_out_sglang_servers(
         )
         if router_group is not None:
             for url in new_urls:
-                router_group.register_server(url).wait()
+                router_group.with_fail_fast(False).register_server(url).wait()
                 registered_urls.append(url)
     except BaseException:
         if router_group is not None:
             for url in registered_urls:
                 try:
-                    router_group.unregister_server(url).wait()
+                    router_group.with_fail_fast(False).unregister_server(url).wait()
                 except Exception:
                     pass
-        try:
-            server_group.execute_on(*new_ranks, fail_fast=False).stop().wait()
-        except Exception:
-            pass
+        stop_handles = []
+        for rank in new_ranks:
+            try:
+                stop_handles.append(
+                    server_group.execute_on(rank, fail_fast=False).stop()
+                )
+            except Exception:
+                pass
+        for handle in stop_handles:
+            try:
+                handle.wait()
+            except Exception:
+                pass
         server_group.remove_workers(new_ranks)
         raise
     return new_ranks, new_urls
@@ -307,22 +316,36 @@ def scale_in_sglang_servers(
     if not ordered_ranks:
         return [], []
     removed_urls: list[str] = []
-    try:
-        urls = (
-            server_group.execute_on(*ordered_ranks, fail_fast=False)
-            .get_server_url()
-            .wait()
-        )
-        removed_urls = [str(u) for u in urls if u is not None]
-    except Exception:
-        removed_urls = []
+    for rank in ordered_ranks:
+        try:
+            urls = (
+                server_group.execute_on(rank, fail_fast=False).get_server_url().wait()
+            )
+            for u in urls:
+                if u is not None:
+                    removed_urls.append(str(u))
+        except Exception:
+            continue
 
     if router_group is not None:
         for url in removed_urls:
-            router_group.unregister_server(url).wait()
+            try:
+                router_group.with_fail_fast(False).unregister_server(url).wait()
+            except Exception:
+                pass
 
+    stop_handles = []
+    for rank in ordered_ranks:
+        try:
+            stop_handles.append(server_group.execute_on(rank, fail_fast=False).stop())
+        except Exception:
+            pass
     try:
-        server_group.execute_on(*ordered_ranks, fail_fast=False).stop().wait()
+        for handle in stop_handles:
+            try:
+                handle.wait()
+            except Exception:
+                pass
     finally:
         removed = server_group.remove_workers(ordered_ranks)
     return removed, removed_urls

@@ -284,13 +284,22 @@ class FSDPActor(FSDPModelManager, Worker):
             "Dynamic rollout weight targets are only supported in disaggregated mode."
         )
         to_remove = {(int(t[0]), int(t[1])) for t in targets}
+        removed_here = [
+            (int(t[0]), int(t[1]))
+            for t in self._weight_dst_rank_in_rollout
+            if (int(t[0]), int(t[1])) in to_remove
+        ]
         self._weight_dst_rank_in_rollout = [
             t
             for t in self._weight_dst_rank_in_rollout
             if (int(t[0]), int(t[1])) not in to_remove
         ]
+        for entry_rank, tp_rank in removed_here:
+            self.destroy_p2p_collective_group(
+                self._rollout_group_name, [entry_rank, tp_rank]
+            )
         self.log_info(
-            f"Actor rank {self._rank} updated rollout weight targets (-{len(to_remove)}): "
+            f"Actor rank {self._rank} updated rollout weight targets (-{len(removed_here)}): "
             f"{self._weight_dst_rank_in_rollout}"
         )
         return list(self._weight_dst_rank_in_rollout)
