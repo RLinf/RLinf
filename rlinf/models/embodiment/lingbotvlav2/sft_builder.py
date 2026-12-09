@@ -23,8 +23,6 @@ import torch
 import yaml
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.optim import Optimizer
-from torch.optim.lr_scheduler import LRScheduler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
@@ -296,38 +294,6 @@ class V2OfficialFSDP2Strategy(FSDP2Strategy):
         model.vla_model = native
         return fully_shard(model, mesh=device_mesh, reshard_after_forward=False)
 
-    @classmethod
-    def save_checkpoint(
-        cls,
-        model: nn.Module,
-        optimizers: Optimizer,
-        lr_schedulers: LRScheduler,
-        save_path: str,
-        **kwargs: Any,
-    ) -> None:
-        """Save the individual optimizers held by the Muon wrapper."""
-        super().save_checkpoint(
-            model, optimizers.optimizers, lr_schedulers, save_path, **kwargs
-        )
-
-    @classmethod
-    def load_checkpoint(
-        cls,
-        model: nn.Module,
-        optimizers: Optimizer,
-        lr_schedulers: LRScheduler,
-        load_path: str,
-        **kwargs: Any,
-    ) -> None:
-        """Restore the Muon optimizers from a resumable V2 checkpoint."""
-        for name in ("data.pt", "rng.pt"):
-            path = Path(load_path) / name
-            if not path.is_file():
-                raise FileNotFoundError(f"V2 SFT resume requires {path}")
-        super().load_checkpoint(
-            model, optimizers.optimizers, lr_schedulers, load_path, **kwargs
-        )
-
 
 class V2SftTeachers:
     """Build the frozen teachers and prepare targets for the V2 policy."""
@@ -400,48 +366,3 @@ class V2SftTeachers:
                 else:
                     batch["future_video_targets"] = video
         return batch
-
-
-def build_official_sft_optimizer(model: nn.Module, train: dict[str, Any]) -> Optimizer:
-    """Construct upstream Muon and attach its MoE load hook."""
-    from lingbotvla.models.vla.lingbot_vla.moe_load_balance import (
-        build_moe_load_balance_hook,
-    )
-    from lingbotvla.optim import build_muon_optimizer
-
-    if train["optimizer"] != "muon":
-        raise ValueError(f"V2 SFT requires Muon, got {train['optimizer']!r}")
-    optimizer = build_muon_optimizer(
-        model,
-        SimpleNamespace(**train),
-        lr=train["lr"],
-        weight_decay=train.get("weight_decay", 0),
-    )
-    if train["use_moe"]:
-        optimizer.register_step_pre_hook(
-            build_moe_load_balance_hook(
-                model,
-                coeff=train["bias_update_speed"],
-                bias_centering=train.get("bias_centering", False),
-                update_interval=train.get("bias_update_interval", 1),
-            )
-        )
-    return optimizer
-
-
-def build_official_sft_scheduler(
-    optimizer: Optimizer, train: dict[str, Any], total_steps: int
-) -> LRScheduler:
-    """Construct the upstream update-based schedule."""
-    from lingbotvla.optim import build_lr_scheduler
-
-    return build_lr_scheduler(
-        optimizer,
-        train_steps=total_steps,
-        lr=train["lr"],
-        lr_min=train["lr_min"],
-        lr_start=train.get("lr_start", 0),
-        lr_decay_style=train["lr_decay_style"],
-        lr_warmup_ratio=train.get("lr_warmup_ratio", 0),
-        lr_decay_ratio=train.get("lr_decay_ratio", 1),
-    )

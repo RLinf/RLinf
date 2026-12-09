@@ -12,19 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
 from typing import Any
 
-from omegaconf import DictConfig
-from torch import nn
-from torch.optim import Optimizer
-from torch.optim.lr_scheduler import LRScheduler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
     V2OfficialFSDP2Strategy,
     build_official_sft_dataloader,
-    build_official_sft_optimizer,
-    build_official_sft_scheduler,
 )
 from rlinf.models.embodiment.lingbotvlav2.utils import read_v2_training_config
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
@@ -56,22 +51,6 @@ class FSDPLingbotVLAV2OfficialSftWorker(FSDPVlaSftWorker):
             self.torch_device_type,
         )
 
-    def build_optimizer(
-        self, model: nn.Module, enable_critic_warmup: bool = False
-    ) -> Optimizer:
-        return build_official_sft_optimizer(model, self._training_config["train"])
-
-    def build_lr_scheduler(
-        self, optimizer: Optimizer, optim_config: DictConfig, last_epoch: int = -1
-    ) -> LRScheduler:
-        if last_epoch != -1:
-            raise ValueError("Resume the V2 scheduler through its checkpoint state")
-        return build_official_sft_scheduler(
-            optimizer,
-            self._training_config["train"],
-            int(optim_config.total_training_steps),
-        )
-
     def _validate_checkpoint_loader(self) -> None:
         if not isinstance(self.data_loader, StatefulDataLoader):
             raise TypeError(
@@ -93,4 +72,8 @@ class FSDPLingbotVLAV2OfficialSftWorker(FSDPVlaSftWorker):
                 "Official V2 SFT resume with data.image_augment enabled requires "
                 "data.num_workers=0 from the start of training."
             )
+        for name in ("data.pt", "rng.pt"):
+            path = Path(load_path) / name
+            if not path.is_file():
+                raise FileNotFoundError(f"V2 SFT resume requires {path}")
         super().load_checkpoint(load_path)

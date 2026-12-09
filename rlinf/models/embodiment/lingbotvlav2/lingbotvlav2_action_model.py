@@ -40,10 +40,12 @@ from lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla import (
     apply_lingbot_qwen3_vl_patch,
 )
 from omegaconf import DictConfig, OmegaConf
+from torch.optim import Optimizer
 from torch.utils._pytree import tree_map
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.lingbotvlav2.utils import (
+    build_official_lr_multipliers,
     is_rl_trainable,
     read_checkpoint_values,
     read_v2_training_config,
@@ -118,6 +120,8 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):
         super().__init__()
         self.sft_teachers: V2SftTeachers | None = None
+        self.lr_multipliers: dict[str, float] = {}
+        self._moe_load_balance_cfg: dict[str, Any] | None = None
         if torch_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(
                 "Expected model.precision bf16 (rollout) or fp32 (actor), "
@@ -173,9 +177,17 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         )
         if self.trainability_source == "official":
             recipe = read_v2_training_config(config.lingbotvlav2.training_config_path)
-            values = {**values, **recipe["model"], **recipe["train"]}
+            train_cfg = recipe["train"]
+            self.lr_multipliers = build_official_lr_multipliers(train_cfg)
+            if train_cfg.get("use_moe", False):
+                self._moe_load_balance_cfg = {
+                    "coeff": float(train_cfg["bias_update_speed"]),
+                    "bias_centering": bool(train_cfg.get("bias_centering", False)),
+                    "update_interval": int(train_cfg.get("bias_update_interval", 1)),
+                }
+            values = {**values, **recipe["model"], **train_cfg}
             for key in ("train_expert_only", "freeze_vision_encoder"):
-                values[key] = bool(recipe["train"].get(key, False))
+                values[key] = bool(train_cfg.get(key, False))
         model_config = build_checkpoint_config(values, config.tokenizer_path)
         if self.trainability_source == "rlinf":
             model_config.train_expert_only = True
@@ -281,6 +293,18 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             sum(p.numel() for p in self.parameters()),
             self.horizon,
             self.latent_dim,
+        )
+
+    def register_optimizer_hooks(self, optimizer: Optimizer) -> None:
+        """Attach the Official V2 MoE load-balance pre-step hook when enabled."""
+        if self.trainability_source != "official" or self._moe_load_balance_cfg is None:
+            return
+        from lingbotvla.models.vla.lingbot_vla.moe_load_balance import (
+            build_moe_load_balance_hook,
+        )
+
+        optimizer.register_step_pre_hook(
+            build_moe_load_balance_hook(self, **self._moe_load_balance_cfg)
         )
 
     def gradient_checkpointing_enable(self, **kwargs: Any) -> None:

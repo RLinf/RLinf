@@ -104,6 +104,21 @@ def read_v2_training_config(training_config_path: str | Path) -> dict[str, Any]:
     return recipe
 
 
+def build_official_lr_multipliers(train_cfg: dict[str, Any]) -> dict[str, float]:
+    """Return per-layer MoE expert LR multipliers for the Official V2 recipe."""
+    if not (
+        train_cfg.get("use_moe", False) and train_cfg.get("use_moe_expert_lr", False)
+    ):
+        return {}
+    token_moe_layers = train_cfg.get("token_moe_layers") or ()
+    if not token_moe_layers:
+        return {}
+    token_scale = (
+        float(train_cfg["token_num_experts"]) / float(train_cfg["token_top_k"])
+    ) ** 0.5
+    return {f".layers.{int(idx)}.mlp.experts.": token_scale for idx in token_moe_layers}
+
+
 # Maps a latent [batch, horizon, dim] and per-sample times [batch] to a velocity.
 VelocityFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 

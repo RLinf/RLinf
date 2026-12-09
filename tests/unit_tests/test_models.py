@@ -6601,14 +6601,19 @@ def test_lingbotvlav2_official_resume_rejects_parallel_image_augmentation(tmp_pa
 
 @pytest.mark.parametrize("missing", ["data.pt", "rng.pt"])
 def test_lingbotvlav2_official_resume_requires_data_and_rng(tmp_path, missing):
-    from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
-        V2OfficialFSDP2Strategy,
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
+        FSDPLingbotVLAV2OfficialSftWorker,
     )
 
     for name in {"data.pt", "rng.pt"} - {missing}:
         (tmp_path / name).touch()
+    worker = object.__new__(FSDPLingbotVLAV2OfficialSftWorker)
+    worker.data_loader = StatefulDataLoader(torch.arange(4), num_workers=0)
+    worker._training_config = {"data": {"image_augment": False}}
     with pytest.raises(FileNotFoundError, match=missing.replace(".", r"\.")):
-        V2OfficialFSDP2Strategy.load_checkpoint(None, None, None, str(tmp_path))
+        worker.load_checkpoint(str(tmp_path))
 
 
 def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_release_config(
@@ -6740,6 +6745,7 @@ def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
     from hydra import compose, initialize_config_dir
 
     from examples.sft.train_vla_sft import _sft_worker_class
+    from rlinf.config import validate_fsdp_cfg
     from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
         FSDPLingbotVLAV2OfficialSftWorker,
     )
@@ -6753,10 +6759,25 @@ def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
     ):
         cfg = compose(config_name="robotwin_sft_lingbotvlav2")
     OmegaConf.resolve(cfg)
+    validate_fsdp_cfg(cfg.actor)
 
     assert cfg.actor.model.trainability_source == "official"
     assert cfg.actor.model.enable_alignment_heads is True
     assert (cfg.actor.micro_batch_size, cfg.actor.global_batch_size) == (32, 256)
+    assert cfg.actor.optim.optimizer == "muon"
+    assert cfg.actor.optim.lr == pytest.approx(1e-4)
+    assert cfg.actor.optim.min_lr == pytest.approx(5e-5)
+    assert cfg.actor.optim.lr_scheduler == "cosine"
+    assert cfg.actor.optim.weight_decay == 0.0
+    assert cfg.actor.optim.adam_beta2 == pytest.approx(0.95)
+    assert cfg.actor.optim.muon_include_3d_params is True
+    assert list(cfg.actor.optim.muon_exclude_patterns) == [
+        "embed_tokens",
+        "embedding",
+        "pos_embed",
+        "lm_head",
+        "output_layer",
+    ]
     assert cfg.actor.optim.total_training_steps == 10000
     assert _sft_worker_class(cfg.actor.model) is FSDPLingbotVLAV2OfficialSftWorker
     assert issubclass(FSDPLingbotVLAV2OfficialSftWorker, FSDPVlaSftWorker)
@@ -9910,48 +9931,148 @@ def test_lingbotvlav2_training_recipe_parses_auxiliary_coefficients(tmp_path):
     assert values["align_params"] == {}
 
 
-def test_lingbotvlav2_official_muon_groups():
-    pytest.importorskip("lingbotvla")
-    from rlinf.models.embodiment.lingbotvlav2.sft_builder import (
-        build_official_sft_optimizer,
+def test_lingbotvlav2_official_muon_groups(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.hybrid_engines.fsdp.muon import Muon
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+    from rlinf.models.embodiment.lingbotvlav2.sft_worker import (
+        FSDPLingbotVLAV2OfficialSftWorker,
     )
+    from rlinf.models.embodiment.lingbotvlav2.utils import (
+        build_official_lr_multipliers,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name="robotwin_sft_lingbotvlav2")
+    OmegaConf.resolve(cfg)
+
+    train = {
+        "use_moe": True,
+        "use_moe_expert_lr": True,
+        "token_moe_layers": [0],
+        "token_num_experts": 32,
+        "token_top_k": 4,
+    }
 
     class Policy(torch.nn.Module):
         def __init__(self):
             super().__init__()
+            self.lr_multipliers = build_official_lr_multipliers(train)
             self.model = torch.nn.Module()
             self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
             layer = self.model.layers[0]
             layer.mlp = torch.nn.Module()
             layer.mlp.experts = torch.nn.Module()
             layer.mlp.experts.gate_proj = torch.nn.Parameter(torch.randn(2, 3, 3))
+            layer.input_layernorm = torch.nn.Module()
+            layer.input_layernorm.beta = torch.nn.Linear(3, 3, bias=False)
             self.dense = torch.nn.Linear(3, 3)
             self.embed_tokens = torch.nn.Embedding(8, 3)
+            self.pos_embed = torch.nn.Embedding(4, 3)
+            self.hook_calls = 0
 
-    train = {
-        "optimizer": "muon",
-        "use_moe": True,
-        "use_moe_expert_lr": True,
-        "token_moe_layers": [0],
-        "token_num_experts": 32,
-        "token_top_k": 4,
-        "bias_update_speed": 0,
-        "lr": 1e-4,
-        "lr_min": 5e-5,
-        "max_steps": 50000,
-        "lr_decay_style": "cosine",
-    }
+        def register_optimizer_hooks(self, optimizer):
+            optimizer.register_step_pre_hook(
+                lambda opt, args, kwargs: setattr(
+                    self, "hook_calls", self.hook_calls + 1
+                )
+            )
+
+    worker = object.__new__(FSDPLingbotVLAV2OfficialSftWorker)
+    worker._cfg = cfg.actor
+    worker._logger = MagicMock()
+    worker.store_requires_grad_param_name = []
+
     model = Policy()
-    optimizer = build_official_sft_optimizer(model, train)
+    optimizer = worker.build_optimizer(model)
+    assert isinstance(optimizer, CompositeOptimizer)
     assert len(optimizer.optimizers) == 2
+    muon_opt, adam_opt = optimizer.optimizers
+    assert isinstance(muon_opt, Muon)
+    assert isinstance(adam_opt, torch.optim.AdamW)
+
+    muon_params = {p for g in muon_opt.param_groups for p in g["params"]}
+    adam_params = {p for g in adam_opt.param_groups for p in g["params"]}
+    assert muon_params == {
+        model.model.layers[0].mlp.experts.gate_proj,
+        model.model.layers[0].input_layernorm.beta.weight,
+        model.dense.weight,
+    }
+    assert adam_params == {
+        model.dense.bias,
+        model.embed_tokens.weight,
+        model.pos_embed.weight,
+    }
     expected_lrs = [1e-4, 1e-4 * 8**0.5]
     assert sorted({g["lr"] for g in optimizer.param_groups}) == pytest.approx(
         expected_lrs
     )
+
+    scheduler = worker.build_lr_scheduler(optimizer, cfg.actor.optim)
+    assert model.hook_calls == 0
     before = {name: p.detach().clone() for name, p in model.named_parameters()}
     sum(p.square().sum() for p in model.parameters()).backward()
     optimizer.step()
+    assert model.hook_calls == 1
     assert all(not torch.equal(before[n], p) for n, p in model.named_parameters())
+
+    scheduler.step()
+    assert optimizer.param_groups[0]["lr"] <= 1e-4
+    assert optimizer.param_groups[0]["lr"] > 5e-5
+
+
+def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
+    pytest.importorskip("lingbotvla")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
+    from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
+        Qwen2TokenMoeBlock,
+    )
+
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
+        LingbotVLAV2ActionModel,
+    )
+
+    def make_moe_block():
+        block = Qwen2TokenMoeBlock.__new__(Qwen2TokenMoeBlock)
+        torch.nn.Module.__init__(block)
+        block.register_buffer("tokens_per_expert", torch.tensor([10.0, 2.0]))
+        block.register_buffer("e_score_correction_bias", torch.zeros(2))
+        block.register_buffer("last_tokens_per_expert", torch.zeros(2))
+        return block
+
+    param = torch.nn.Parameter(torch.randn(2, 2))
+    adapter = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
+    torch.nn.Module.__init__(adapter)
+    adapter.moe = make_moe_block()
+    adapter.trainability_source = "official"
+    adapter._moe_load_balance_cfg = {
+        "coeff": 0.5,
+        "bias_centering": False,
+        "update_interval": 1,
+    }
+    opt_official = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_official)
+    opt_official.step()
+    torch.testing.assert_close(
+        adapter.moe.e_score_correction_bias, torch.tensor([-0.5, 0.5])
+    )
+    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.zeros(2))
+
+    adapter.moe = make_moe_block()
+    adapter.trainability_source = "rlinf"
+    opt_rlinf = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_rlinf)
+    opt_rlinf.step()
+    torch.testing.assert_close(adapter.moe.e_score_correction_bias, torch.zeros(2))
+    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.tensor([10.0, 2.0]))
 
 
 def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
