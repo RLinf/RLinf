@@ -45,7 +45,6 @@ runner:
     logger_backends: []
   local_startup_check: toolkits.realworld_check.check_tianji.prepare_local_collection
   num_data_episodes: 20
-  collection_target: successful
   record_task_description: false
 
 env:

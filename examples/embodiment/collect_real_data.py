@@ -63,18 +63,11 @@ from rlinf.utils.logging import get_logger
 class DataCollector(Worker):
     """Step a real robot and write the enabled demonstration stores."""
 
-    collection_target = "successful"
-
     def __init__(self, cfg):
         super().__init__()
 
         self.cfg = cfg
         self.num_data_episodes = cfg.runner.num_data_episodes
-        self.collection_target = cfg.runner.get("collection_target", "successful")
-        if self.collection_target not in {"successful", "completed"}:
-            raise ValueError(
-                "runner.collection_target must be 'successful' or 'completed'."
-            )
         self.total_cnt = 0
         self._stop_requested = threading.Event()
         self._run_future = None
@@ -137,15 +130,13 @@ class DataCollector(Worker):
         only_success = bool(dc_cfg.get("only_success", False))
         streaming = bool(dc_cfg.get("streaming", False))
         self._preexisting_success = (
-            preexisting_episodes
-            if self.collection_target == "completed" or (only_success and not streaming)
-            else 0
+            preexisting_episodes if only_success and not streaming else 0
         )
         if preexisting_episodes:
             self.log_info(
                 f"[resume] {preexisting_episodes} pre-existing episodes; "
                 f"{self._preexisting_success} count toward the "
-                f"{self.num_data_episodes}-{self.collection_target} target"
+                f"{self.num_data_episodes}-success target"
             )
 
     def _data_collection_cfg(self, cfg):
@@ -314,11 +305,7 @@ class DataCollector(Worker):
         r_val = self._reward_value(reward)
         manual_done = self._manual_done(info)
         self.total_cnt += 1
-        if self.collection_target == "completed":
-            save_episode = not bool(
-                np.asarray(info.get("fault_truncated", False)).any()
-            )
-        elif self.manual_episode_control_only:
+        if self.manual_episode_control_only:
             save_episode = bool(manual_done)
         else:
             save_episode = bool(r_val >= 0.5 or manual_done)
@@ -437,7 +424,7 @@ class DataCollector(Worker):
                 if save_episode:
                     success_cnt += 1
                     self.log_info(
-                        f"Episode accepted (reward={r_val}, manual_done={manual_done}). "
+                        f"Success (reward={r_val}, manual_done={manual_done}). "
                         f"Total: {success_cnt}/{self.num_data_episodes}"
                     )
                     self._commit_replay_episode(replay_rollout)
@@ -445,7 +432,7 @@ class DataCollector(Worker):
                 else:
                     self.log_info(
                         f"Episode ended (reward={r_val:.2f}). "
-                        f"Discarded. Total accepted: {success_cnt}/{self.num_data_episodes}"
+                        f"Discarded. Total success: {success_cnt}/{self.num_data_episodes}"
                     )
 
                 if self._stop_requested.is_set():
