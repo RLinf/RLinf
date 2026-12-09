@@ -77,7 +77,7 @@ def iter_named_tensor_buckets(
             prepared_items = []
             currently_hold = 0
 
-    if prepared_items:
+    if currently_hold > 0:
         bucket_plan.append(prepared_items)
         prepared_items = []
         currently_hold = 0
@@ -243,7 +243,8 @@ class BucketWeightSyncer(WeightSyncer):
         Initialize the sender for weight synchronization.
 
         Args:
-            - state_dict (dict[str, torch.Tensor | DTensor]): The model's exported parameter and buffer names.
+            - state_dict (dict[str, torch.Tensor | DTensor]): The model's state dictionary. For BucketWeightSyncer,
+                it's not used, just to keep the interface consistent with other syncers.
             - param_names_need_sync (list[str]): A list of parameter names that need to be synchronized.
             - send (SendFn): The function for sender to communicate with the receiver.
             - recv (RecvFn | None): The function for receiver to communicate with the sender.
@@ -251,15 +252,9 @@ class BucketWeightSyncer(WeightSyncer):
                 this flag because the caller's send function already handles sender selection.
         """
 
-        del send, recv, is_sender
-        # Checkpoint wrappers expose unwrapped names in the exported state dict.
-        self.param_names_need_sync = [
-            name
-            if name in state_dict
-            else name.replace("_checkpoint_wrapped_module.", "")
-            for name in param_names_need_sync
-        ]
-        self.param_names_need_sync_set = set(self.param_names_need_sync)
+        del state_dict, send, recv, is_sender
+        self.param_names_need_sync = param_names_need_sync
+        self.param_names_need_sync_set = set(param_names_need_sync)
         if not self.param_names_need_sync_set:
             raise ValueError("param_names_need_sync must not be empty")
         self._sender_initialized = True
