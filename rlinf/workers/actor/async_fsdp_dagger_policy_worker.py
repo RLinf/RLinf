@@ -24,11 +24,9 @@ from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPoli
 
 
 class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
-    def __init__(self, cfg):
-        super().__init__(cfg)
-        self.should_stop = False
-        self._receiver_future = None
-        self._recv_queue = None
+    should_stop = False
+    _receiver_future = None
+    _recv_queue = None
 
     async def recv_rollout_trajectories(self, input_channel):
         if self.should_stop or input_channel is None:
@@ -65,15 +63,11 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
     def _recv_rollout_thread_main(self, input_channel):
         split_num = self._rollout_geometry.shards_per_actor()
         while not self.should_stop:
-            received_any = False
-            for _ in range(split_num):
-                try:
+            try:
+                for _ in range(split_num):
                     trajectory = input_channel.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                self._recv_queue.put(trajectory)
-                received_any = True
-            if not received_any:
+                    self._recv_queue.put(trajectory)
+            except asyncio.QueueEmpty:
                 time.sleep(0.1)
 
     def _drain_received_trajectories(self, max_trajectories: int | None = None):
