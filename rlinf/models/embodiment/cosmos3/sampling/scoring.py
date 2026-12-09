@@ -44,8 +44,6 @@ def _lora_linear_forward(layer: torch.nn.Linear, x: torch.Tensor) -> torch.Tenso
 def align_lora_projection(projection: torch.nn.Module) -> None:
     """Keep the PEFT parameters and hooks; fix only the two adapter GEMMs."""
     for layer in (projection.lora_A["default"], projection.lora_B["default"]):
-        if layer.bias is not None:
-            raise ValueError("WAM generation LoRA requires bias-free adapter matrices")
         layer.forward = MethodType(_lora_linear_forward, layer)
 
 

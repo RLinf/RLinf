@@ -549,18 +549,11 @@ def get_model(cfg: DictConfig, *, checkpoint_path: str | None = None):
             model, resolve_model_path(adapter.path), adapter.get("scale", 1.0)
         )
 
-    is_wam_ppo = (
+    if (
         model_type == SupportedModel.COSMOS3.value
-        and model_cfg.get("cosmos3", {}).get("task") == "rl"
-    )
-    if model_cfg.is_lora and model_cfg.get("lora_target_scope") == "cosmos3_moe_gen":
-        if not is_wam_ppo:
-            raise ValueError("cosmos3_moe_gen LoRA requires a Cosmos3 RL policy")
-        if model_cfg.get("lora_path"):
-            raise ValueError(
-                "For cosmos3_moe_gen use runner.ckpt_path with SFT or full PPO weights; "
-                "adapter-only lora_path is unsupported"
-            )
+        and model_cfg.is_lora
+        and model_cfg.get("lora_target_scope") == "cosmos3_moe_gen"
+    ):
         from rlinf.models.embodiment.cosmos3.tasks.rl import prepare_moe_gen_lora
 
         prepare_moe_gen_lora(model, model_cfg.lora_rank, checkpoint_path)
@@ -627,12 +620,7 @@ def get_model(cfg: DictConfig, *, checkpoint_path: str | None = None):
                 param.requires_grad = True
 
     if checkpoint_path:
-        if is_wam_ppo:
-            from rlinf.models.embodiment.cosmos3.tasks.rl import load_ppo_checkpoint
-
-            load_ppo_checkpoint(model, checkpoint_path)
-        else:
-            model.load_state_dict(torch.load(checkpoint_path))
+        model.load_state_dict(torch.load(checkpoint_path))
     return model
 
 

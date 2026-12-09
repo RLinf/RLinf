@@ -105,11 +105,6 @@ def to_sde_action(
     action, rotation_offset, rotation_scale, axisangle_offset, axisangle_scale
 ):
     """Map normalized WAM [xyz,rot6d,gripper,pad] to normalized [xyz,rotvec,gripper]."""
-    if action.shape[-1] < 10:
-        raise ValueError(
-            "LIBERO WAM actions must contain at least ten native coordinates."
-        )
-    action = action if action.dtype == torch.float64 else action.float()
     raw = action[..., 3:9] * rotation_scale.to(action) + rotation_offset.to(action)
     vector = _rotation_vector(_rotation_matrix(raw))
     rotation = (vector - axisangle_offset.to(action)) / axisangle_scale.to(action)
@@ -120,15 +115,6 @@ def from_sde_action(
     sample, template, rotation_offset, rotation_scale, axisangle_offset, axisangle_scale
 ):
     """Lift a normalized 7D sample to the network latent, with zero padding."""
-    if (
-        sample.shape[-1] != 7
-        or template.shape[-1] < 10
-        or sample.shape[:-1] != template.shape[:-1]
-    ):
-        raise ValueError(
-            "Expected a 7D LIBERO sample and a matching padded WAM action template."
-        )
-    sample = sample if sample.dtype == torch.float64 else sample.float()
     vector = sample[..., 3:6] * axisangle_scale.to(sample) + axisangle_offset.to(sample)
     columns = _rotation_columns(vector)
     rotation = (columns - rotation_offset.to(sample)) / rotation_scale.to(sample)

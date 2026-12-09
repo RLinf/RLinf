@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -29,47 +28,15 @@ class Cosmos3EnvIO:
 
     _task_bytes_limit = 4096
 
-    @staticmethod
-    def _images(images: Any) -> torch.Tensor:
-        if isinstance(images, (list, tuple)):
-            images = torch.stack([torch.as_tensor(image) for image in images])
-        images = torch.as_tensor(images).detach().cpu()
-        if images.ndim == 5 and images.shape[1] == 1:
-            images = images[:, 0]
-        if images.ndim != 4 or images.shape[0] == 0:
-            raise ValueError(
-                f"Expected nonempty RGB [B,H,W,3] or [B,3,H,W], got {images.shape}."
-            )
-        if images.shape[-1] != 3 and images.shape[1] == 3:
-            images = images.permute(0, 2, 3, 1)
-        if images.shape[-1] != 3 or not torch.isfinite(images).all():
-            raise ValueError("Expected finite three-channel RGB images.")
-        if images.min() < 0 or images.max() > 255:
-            raise ValueError("Expected RGB pixels in [0,255].")
-        if images.is_floating_point() and images.max() <= 1:
-            images = images * 255
-        return images.to(torch.uint8).contiguous()
-
     def replay_observation(self, env_obs: dict[str, Any]) -> dict[str, torch.Tensor]:
         """Store exact task strings and cameras in batch-first replay tensors."""
-        image = env_obs.get("main_images", env_obs.get("images"))
-        if image is None:
-            raise ValueError("WAM PPO requires env_obs['main_images'].")
-        image = self._images(image)
+        image = env_obs["main_images"].cpu().contiguous()
+        tasks = env_obs["task_descriptions"]
         batch_size = image.shape[0]
-        tasks = env_obs.get("task_descriptions", env_obs.get("task"))
-        if isinstance(tasks, str):
-            tasks = [tasks] * batch_size
-        if tasks is None or len(tasks) != batch_size:
-            raise ValueError(f"Expected {batch_size} task descriptions.")
         task_bytes = torch.zeros(batch_size, self._task_bytes_limit, dtype=torch.uint8)
         task_lengths = torch.empty(batch_size, dtype=torch.long)
         for index, task in enumerate(tasks):
-            if not isinstance(task, str) or not task.strip():
-                raise ValueError("WAM PPO requires nonempty task descriptions.")
             encoded = task.encode("utf-8")
-            if len(encoded) > self._task_bytes_limit:
-                raise ValueError(f"Task exceeds {self._task_bytes_limit} UTF-8 bytes.")
             task_bytes[index, : len(encoded)] = torch.tensor(
                 list(encoded), dtype=torch.uint8
             )
@@ -80,12 +47,9 @@ class Cosmos3EnvIO:
             "task_lengths": task_lengths,
         }
         if env_obs.get("wrist_images") is not None:
-            wrist = self._images(env_obs["wrist_images"])
-            if wrist.shape[0] != batch_size:
-                raise ValueError(
-                    "Main and wrist cameras must have matching batch sizes."
-                )
-            result["observation/wrist_image"] = wrist
+            result["observation/wrist_image"] = (
+                env_obs["wrist_images"].cpu().contiguous()
+            )
         return result
 
     def native_batch(self, replay: dict[str, torch.Tensor]) -> dict[str, Any]:
@@ -172,13 +136,9 @@ class Cosmos3EnvIO:
         from cosmos_framework.data.generator.action.utils import action_processing
 
         if self._action_normalizer is None:
-            stats = self.model_cfg.get("action_stats_path") or (
-                Path(action_processing.__file__).parents[1]
-                / "normalizer_stats/libero_native_frame_wise_relative_rot6d.json"
-            )
             self._action_normalizer = action_processing.load_action_normalizer(
                 "quantile_rot",
-                stats_path=stats,
+                stats_path=self.model_cfg.action_stats_path,
                 stats_key="global_raw",
                 apply_forward_clamp=False,
                 expected_dim=10,

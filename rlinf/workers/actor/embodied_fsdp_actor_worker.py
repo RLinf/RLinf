@@ -1055,9 +1055,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "loss_type": self.cfg.algorithm.loss_type,
             "logprob_type": self.cfg.algorithm.logprob_type,
             "reward_type": self.cfg.algorithm.reward_type,
-            "single_action_dim": self.cfg.actor.model.get(
-                "logprob_action_dim", self.cfg.actor.model.get("action_dim", 7)
-            ),
+            "single_action_dim": self.cfg.actor.model.get("action_dim", 7),
             "logprobs": output_dict["logprobs"],
             "values": output_dict.get("values", None),
             "old_logprobs": prev_logprobs,
@@ -1123,9 +1121,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     entropy,
                     entropy_type=self.cfg.algorithm.entropy_type,
                     loss_mask=entropy_mask,
-                    action_dim=self.cfg.actor.model.get(
-                        "logprob_action_dim", self.cfg.actor.model.get("action_dim", 7)
-                    ),
+                    action_dim=self.cfg.actor.model.get("action_dim", 7),
                     batch_size=output_dict["logprobs"].shape[0],
                 )
                 if self.cfg.algorithm.entropy_bonus > 0:
