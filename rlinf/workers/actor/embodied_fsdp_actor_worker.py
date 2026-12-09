@@ -190,6 +190,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if needed, offload model parameters and optimizer states to CPU.
         """
         self.setup_model_and_optimizer()
+        if OmegaConf.select(self.cfg.actor.model, "cosmos3.task") == "rl":
+            # Cosmos activation checkpointing strips wrapper names on state dict export.
+            self.param_names_need_sync = [
+                name.replace("_checkpoint_wrapped_module.", "")
+                for name in self.param_names_need_sync
+            ]
 
         if self.enable_offload:
             self.offload_param_and_grad()
