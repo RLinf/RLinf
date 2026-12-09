@@ -3265,6 +3265,40 @@ def test_streamed_adamw_load_state_dict_normalizes_backend_flags_and_validates_g
         assert float(opt.state[p]["step"].item()) == 5.0
 
 
+def test_streamed_adamw_load_state_dict_ignores_fp32_master_for_fp32_param():
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
+    from rlinf.scheduler import Worker
+
+    accel_avail = _has_test_accelerator()
+    device = torch.device(Worker.torch_device_type if accel_avail else "cpu")
+    p = torch.nn.Parameter(torch.full((8,), 5.0, dtype=torch.float32, device=device))
+    opt = StreamedAdamW([p], lr=1e-3, eps=1e-8, weight_decay=0.0)
+
+    sd = {
+        "state": {
+            0: {
+                "step": torch.tensor(2.0, dtype=torch.float32),
+                "exp_avg": torch.zeros(8, dtype=torch.float32),
+                "exp_avg_sq": torch.zeros(8, dtype=torch.float32),
+                "fp32_master_param": torch.full((8,), 99.0, dtype=torch.float32),
+            }
+        },
+        "param_groups": opt.state_dict()["param_groups"],
+    }
+    opt.load_state_dict(sd)
+    assert "fp32_master_param" not in opt.state[p]
+
+    p.grad = torch.zeros_like(p)
+    opt.step()
+    torch.testing.assert_close(p.detach(), torch.full_like(p, 5.0), atol=0.0, rtol=0.0)
+
+    # Even if injected manually after load, step() must drop stale fp32_master_param.
+    opt.state[p]["fp32_master_param"] = torch.full((8,), 99.0, dtype=torch.float32)
+    opt.step()
+    assert "fp32_master_param" not in opt.state[p]
+    torch.testing.assert_close(p.detach(), torch.full_like(p, 5.0), atol=0.0, rtol=0.0)
+
+
 def test_streamed_adamw_restore_host_state_handles_missing_step_and_device_bf16():
     from rlinf.hybrid_engines.fsdp.optim import build_adamw
     from rlinf.scheduler import Worker
@@ -3304,11 +3338,11 @@ def test_streamed_adamw_restore_host_state_handles_missing_step_and_device_bf16(
 def test_streamed_adamw_validation_and_chunk_budget():
     from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
 
+    assert StreamedAdamW.CHUNK_BYTES == 256 << 20
     p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16))
-    with pytest.raises(ValueError, match="chunk_bytes"):
-        StreamedAdamW([p], chunk_bytes=0)
-    with pytest.raises(ValueError, match="chunk_bytes"):
-        StreamedAdamW([p], chunk_bytes=-128)
+    for bad_chunk_bytes in (0, -128, True, False):
+        with pytest.raises(ValueError, match="chunk_bytes"):
+            StreamedAdamW([p], chunk_bytes=bad_chunk_bytes)
     for flag in ("amsgrad", "capturable", "differentiable"):
         with pytest.raises(ValueError, match=flag):
             StreamedAdamW([p], **{flag: True})
@@ -3318,6 +3352,19 @@ def test_streamed_adamw_validation_and_chunk_budget():
         StreamedAdamW([p], fused=True)
     with pytest.raises(ValueError, match="multi-tensor"):
         StreamedAdamW([p], foreach=False)
+
+    # Non-contiguous parameters must produce contiguous host master copies.
+    p_transposed = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.bfloat16).t())
+    assert not p_transposed.is_contiguous()
+    opt_transposed = StreamedAdamW([p_transposed])
+    assert opt_transposed.state[p_transposed]["fp32_master_param"].is_contiguous()
+
+    # Empty (0-element) shards must hit the host-state fast path even when pinning is enabled.
+    p_empty = torch.nn.Parameter(torch.empty((0,), dtype=torch.bfloat16))
+    opt_empty = StreamedAdamW([p_empty])
+    orig_exp_avg = opt_empty.state[p_empty]["exp_avg"]
+    opt_empty._ensure_param_host_state(p_empty, need_pin=True)
+    assert opt_empty.state[p_empty]["exp_avg"] is orig_exp_avg
 
     # 3 BF16 params, each needing 3 * 32 * 4 = 384 bytes; chunk_bytes=512 must pack 1 per chunk
     # (pre-append flush prevents packing 2 params = 768 bytes into one chunk).
@@ -3336,7 +3383,7 @@ def test_streamed_adamw_validation_and_chunk_budget():
 
 def test_streamed_adamw_step_accel_synchronizes_streams_on_exception(monkeypatch):
     from contextlib import nullcontext
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, call
 
     from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
     from rlinf.scheduler import Worker
@@ -3348,12 +3395,13 @@ def test_streamed_adamw_step_accel_synchronizes_streams_on_exception(monkeypatch
         p.grad = torch.ones_like(p)
 
     opt = StreamedAdamW(params, chunk_bytes=256)
+    fake_h2d = MagicMock()
+    fake_d2h = MagicMock()
     fake_platform = MagicMock()
+    fake_platform.Stream.side_effect = [fake_h2d, fake_d2h]
     fake_platform.stream.side_effect = lambda _stream: nullcontext()
     fake_platform.current_stream.return_value = MagicMock()
     fake_platform.Event.side_effect = lambda: MagicMock()
-    opt.h2d = MagicMock()
-    opt.d2h = MagicMock()
     monkeypatch.setattr(Worker, "torch_platform", fake_platform)
 
     calls = 0
@@ -3371,8 +3419,57 @@ def test_streamed_adamw_step_accel_synchronizes_streams_on_exception(monkeypatch
         opt._step_accel_group(opt.param_groups[0], params, _failing_multi_tensor_adam)
 
     assert calls == 2
-    opt.h2d.synchronize.assert_called_once()
-    opt.d2h.synchronize.assert_called_once()
+    assert fake_platform.Stream.call_args_list == [
+        call(device=params[0].device),
+        call(device=params[0].device),
+    ]
+    fake_h2d.synchronize.assert_called_once()
+    fake_d2h.synchronize.assert_called_once()
+
+
+def test_streamed_adamw_oversized_chunk_does_not_inflate_staging_slots(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
+    from rlinf.scheduler import Worker
+
+    # 4 normal BF16 params (192 B each <= 256 B) + 1 oversized BF16 param (1536 B > 256 B).
+    params = [
+        torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16)) for _ in range(4)
+    ] + [torch.nn.Parameter(torch.randn(128, dtype=torch.bfloat16))]
+    for p in params:
+        p.grad = torch.ones_like(p)
+
+    opt = StreamedAdamW(params, chunk_bytes=256)
+    fake_platform = MagicMock()
+    fake_platform.Stream.side_effect = lambda device=None: MagicMock()
+    fake_platform.stream.side_effect = lambda _stream: nullcontext()
+    fake_platform.current_stream.return_value = MagicMock()
+    fake_platform.Event.side_effect = lambda: MagicMock()
+    monkeypatch.setattr(Worker, "torch_platform", fake_platform)
+
+    orig_empty = torch.empty
+    staging_lengths: list[int] = []
+
+    def _spy_empty(*args, **kwargs):
+        if (
+            len(args) == 1
+            and isinstance(args[0], int)
+            and kwargs.get("dtype") == torch.float32
+        ):
+            staging_lengths.append(args[0])
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _spy_empty)
+
+    with torch.no_grad():
+        opt._step_accel_group(
+            opt.param_groups[0], params, lambda *_args, **_kwargs: None
+        )
+
+    # Normal chunks allocate 3 slots of 48 floats (192 B); oversized param allocates 1 slot of 384 floats (1536 B).
+    assert staging_lengths == [48, 48, 48, 384]
 
 
 def test_streamed_adamw_step_cpu_fallback_late_trainable_and_scheduler():
@@ -3460,11 +3557,15 @@ def test_streamed_adamw_step_accel_multi_chunk_matches_fp32_adamw():
 
     device = torch.device(Worker.torch_device_type)
     torch.manual_seed(42)
-    # 5 parameters with tiny chunk_bytes forces > SLOTS (3) chunks to exercise pipelining.
-    params = [
-        torch.nn.Parameter(torch.randn(32, dtype=torch.bfloat16, device=device))
-        for _ in range(4)
-    ] + [torch.nn.Parameter(torch.randn(32, dtype=torch.float32, device=device))]
+    # 5 normal chunks (<= 512 B, > SLOTS=3) + 1 oversized chunk (768 B > 512 B).
+    params = (
+        [
+            torch.nn.Parameter(torch.randn(32, dtype=torch.bfloat16, device=device))
+            for _ in range(4)
+        ]
+        + [torch.nn.Parameter(torch.randn(32, dtype=torch.float32, device=device))]
+        + [torch.nn.Parameter(torch.randn(64, dtype=torch.bfloat16, device=device))]
+    )
     ref_params = [torch.nn.Parameter(p.detach().float().clone()) for p in params]
 
     opt = build_adamw(
@@ -3472,7 +3573,7 @@ def test_streamed_adamw_step_accel_multi_chunk_matches_fp32_adamw():
         eps=1e-8,
         weight_decay=0.02,
         streamed_adamw=True,
-        streamed_adamw_chunk_bytes=256,
+        streamed_adamw_chunk_bytes=512,
     )
     assert len(opt.chunks(params)) > opt.SLOTS
 
@@ -3510,6 +3611,59 @@ def test_streamed_adamw_step_accel_multi_chunk_matches_fp32_adamw():
         torch.testing.assert_close(
             opt.state[p]["exp_avg"],
             ref_opt.state[rp]["exp_avg"].cpu(),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+def test_streamed_adamw_step_mixed_cpu_and_accel_param_group():
+    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
+    from rlinf.scheduler import Worker
+
+    if not _has_test_accelerator():
+        pytest.skip("Accelerator required to test mixed CPU/accelerator param groups")
+
+    device = torch.device(Worker.torch_device_type)
+    torch.manual_seed(7)
+    for accel_first in (True, False):
+        p_accel = torch.nn.Parameter(
+            torch.randn(16, dtype=torch.bfloat16, device=device)
+        )
+        p_cpu = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+        ref_accel = torch.nn.Parameter(p_accel.detach().float().clone())
+        ref_cpu = torch.nn.Parameter(p_cpu.detach().float().clone())
+
+        group_params = [p_accel, p_cpu] if accel_first else [p_cpu, p_accel]
+        opt = StreamedAdamW(
+            group_params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01
+        )
+        ref_accel_opt = torch.optim.AdamW(
+            [ref_accel], lr=1e-3, eps=1e-8, weight_decay=0.01, fused=False, foreach=True
+        )
+        ref_cpu_opt = torch.optim.AdamW(
+            [ref_cpu], lr=1e-3, eps=1e-8, weight_decay=0.01, fused=False, foreach=True
+        )
+
+        g_accel = torch.randn_like(p_accel)
+        g_cpu = torch.randn_like(p_cpu)
+        p_accel.grad = g_accel.clone()
+        p_cpu.grad = g_cpu.clone()
+        ref_accel.grad = g_accel.float().clone()
+        ref_cpu.grad = g_cpu.float().clone()
+
+        opt.step()
+        ref_accel_opt.step()
+        ref_cpu_opt.step()
+
+        torch.testing.assert_close(
+            opt.state[p_accel]["fp32_master_param"],
+            ref_accel.detach().cpu(),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            opt.state[p_cpu]["fp32_master_param"],
+            ref_cpu.detach(),
             atol=1e-5,
             rtol=1e-5,
         )
@@ -3636,11 +3790,14 @@ def test_fsdp_streamed_adamw_rejects_conflicting_configs():
 
     model = torch.nn.Linear(4, 4, bias=False)
 
-    for extra_optim, grad_scaler_enabled in (
-        ({"use_fp32_master_params": True}, False),
-        ({"use_fp32_master_params": False}, True),
+    def _make_cfg(
+        *,
+        strategy: str = "fsdp2",
+        use_orig_params: bool = False,
+        grad_scaler_enabled: bool = False,
+        extra_optim: dict | None = None,
     ):
-        cfg = OmegaConf.create(
+        return OmegaConf.create(
             {
                 "model": {"model_type": "qwen2.5", "precision": "bf16"},
                 "optim": {
@@ -3648,11 +3805,12 @@ def test_fsdp_streamed_adamw_rejects_conflicting_configs():
                     "adam_beta1": 0.9,
                     "adam_beta2": 0.999,
                     "streamed_adamw": True,
-                    **extra_optim,
+                    **(extra_optim or {}),
                 },
                 "fsdp_config": {
-                    "strategy": "fsdp2",
+                    "strategy": strategy,
                     "sharding_strategy": "full_shard",
+                    "use_orig_params": use_orig_params,
                     "mixed_precision": {
                         "param_dtype": "bf16",
                         "reduce_dtype": "fp32",
@@ -3663,6 +3821,14 @@ def test_fsdp_streamed_adamw_rejects_conflicting_configs():
                 },
             }
         )
+
+    for extra_optim, grad_scaler_enabled in (
+        ({"use_fp32_master_params": True}, False),
+        ({"use_fp32_master_params": False}, True),
+    ):
+        cfg = _make_cfg(
+            grad_scaler_enabled=grad_scaler_enabled, extra_optim=extra_optim
+        )
         with pytest.raises(ValueError, match="streamed_adamw"):
             validate_fsdp_cfg(cfg)
 
@@ -3672,3 +3838,16 @@ def test_fsdp_streamed_adamw_rejects_conflicting_configs():
         mgr.store_requires_grad_param_name = []
         with pytest.raises(ValueError, match="streamed_adamw"):
             mgr.build_optimizer(model)
+
+    # FSDP1 requires use_orig_params=True so DCP save_checkpoint does not crash on pinned host state.
+    with pytest.raises(ValueError, match="use_orig_params"):
+        validate_fsdp_cfg(_make_cfg(strategy="fsdp", use_orig_params=False))
+    validate_fsdp_cfg(_make_cfg(strategy="fsdp", use_orig_params=True))
+    validate_fsdp_cfg(_make_cfg(strategy="fsdp2", use_orig_params=False))
+
+    # Boolean chunk_bytes must be rejected in config validation as well.
+    for bad_chunk_bytes in (0, -1, True, False):
+        with pytest.raises(ValueError, match="streamed_adamw_chunk_bytes"):
+            validate_fsdp_cfg(
+                _make_cfg(extra_optim={"streamed_adamw_chunk_bytes": bad_chunk_bytes})
+            )

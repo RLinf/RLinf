@@ -791,6 +791,14 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
 
         optim_cfg = cfg.get("optim", None) or {}
         if optim_cfg.get("streamed_adamw", False):
+            if (
+                str(cfg.fsdp_config.strategy).lower() == "fsdp"
+                and not cfg.fsdp_config.use_orig_params
+            ):
+                raise ValueError(
+                    "optim.streamed_adamw=True with fsdp_config.strategy=fsdp "
+                    "requires fsdp_config.use_orig_params=True (or strategy=fsdp2)."
+                )
             if optim_cfg.get("use_fp32_master_params", False):
                 raise ValueError(
                     "optim.streamed_adamw=True cannot be combined with "
@@ -804,7 +812,9 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                     "fsdp_config.grad_scaler.enabled=True."
                 )
             chunk_bytes = optim_cfg.get("streamed_adamw_chunk_bytes", None)
-            if chunk_bytes is not None and int(chunk_bytes) <= 0:
+            if chunk_bytes is not None and (
+                isinstance(chunk_bytes, bool) or int(chunk_bytes) <= 0
+            ):
                 raise ValueError(
                     "optim.streamed_adamw_chunk_bytes must be positive, "
                     f"got {chunk_bytes}."
