@@ -15,7 +15,6 @@
 import asyncio
 import os
 import threading
-from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -493,12 +492,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             if self.enable_drq:
                 drq.apply_drq(batch["curr_obs"], pad=4)
                 drq.apply_drq(batch["next_obs"], pad=4)
-            train_micro_batch_list[idx] = batch
+            train_micro_batch_list[idx] = batch["forward_inputs"]
 
-        return self._update_sft_batches(
-            (batch["forward_inputs"] for batch in train_micro_batch_list),
-            self.gradient_accumulation,
-        )
+        return self._update_sft_batches(train_micro_batch_list)
 
     def update_lerobot_one_epoch(self):
         """Run one LeRobot update epoch."""
@@ -517,7 +513,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     batch = self.model.stage_lerobot_sft_batch(batch, self.device)
                 train_micro_batch_list[idx] = batch
 
-        result = self._update_sft_batches(train_micro_batch_list, num_batches)
+        result = self._update_sft_batches(train_micro_batch_list)
         with self._lerobot_loader_lock:
             self._data_epoch += 1
             if hasattr(self._lerobot_loader.sampler, "set_epoch"):
@@ -525,46 +521,20 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self._lerobot_iter = iter(self._lerobot_loader)
         return result
 
-    @staticmethod
-    def _mean_sft_metric(values: list[torch.Tensor]) -> float:
-        # Transfer ordinary same-device scalars together after the optimizer step.
-        if all(
-            type(value) is torch.Tensor and value.device == values[0].device
-            for value in values
-        ):
-            return float(np.mean(torch.stack(values).tolist()))
-        return float(np.mean([value.item() for value in values]))
-
-    def _update_sft_batches(self, batches: Iterable[dict], num_batches: int) -> dict:
+    def _update_sft_batches(self, batches: list[dict]) -> dict:
+        num_batches = len(batches)
         self.optimizer.zero_grad()
         losses = []
-        metrics = {}
         for idx, batch in enumerate(batches):
             backward_ctx = self.before_micro_batch(
                 self.model, is_last_micro_batch=(idx + 1) == num_batches
             )
             with backward_ctx:
                 with self.amp_context:
-                    output = self.forward_actor(batch)
-                if isinstance(output, dict):
-                    loss = output["loss"]
-                    append_to_dict(
-                        metrics,
-                        {
-                            f"dagger/{key}": value.detach()
-                            .to(torch.float32, copy=True)
-                            .reshape(())
-                            for key, value in output.items()
-                            if key != "loss"
-                            and torch.is_tensor(value)
-                            and value.numel() == 1
-                        },
-                    )
-                else:
-                    loss = output
-                loss = loss / num_batches
-                self.grad_scaler.scale(loss).backward()
-            losses.append(loss.detach().reshape(()))
+                    actor_loss = self.forward_actor(batch)
+                actor_loss = actor_loss / num_batches
+                self.grad_scaler.scale(actor_loss).backward()
+            losses.append(actor_loss.detach())
 
         grad_norm, _ = self.optimizer_step()
         successful = bool(torch.isfinite(torch.as_tensor(grad_norm)))
@@ -575,9 +545,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         self.optimizer.zero_grad(set_to_none=True)
 
         return {
-            **{key: self._mean_sft_metric(values) for key, values in metrics.items()},
+            "dagger/actor_loss": np.mean([loss.item() for loss in losses])
+            * num_batches,
             "dagger/update_skipped": float(not successful),
-            "dagger/actor_loss": self._mean_sft_metric(losses) * num_batches,
             "actor/lr": self.optimizer.param_groups[0]["lr"],
             "actor/grad_norm": grad_norm,
         }

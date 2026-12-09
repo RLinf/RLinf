@@ -30,6 +30,7 @@ import torch
 
 from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
 from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
+from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
 from rlinf.models.embodiment.cosmos3.transforms import (
     CONCAT_VIEW_DESCRIPTION,
@@ -44,6 +45,11 @@ logger = get_logger()
 
 class Cosmos3DAgger(Cosmos3Policy):
     """Train the native Cosmos3 policy on expert-labeled LeRobot windows."""
+
+    def forward(
+        self, forward_type: ForwardType = ForwardType.SFT, **kwargs: Any
+    ) -> torch.Tensor:
+        return super().forward(forward_type=forward_type, **kwargs)["loss"]
 
     def build_dagger_dataset(self, **kwargs: Any) -> Cosmos3RollingLeRobotDataset:
         """Sample full action and video windows for the joint objective."""

@@ -38,7 +38,28 @@ class ForwardType(Enum):
     REFL = "refl"
 
 
-class BasePolicy(ABC):
+class DAggerTrainingMixin:
+    """Default online dataset, batch placement, and optimizer-step hooks for DAgger."""
+
+    def build_dagger_dataset(self, **kwargs: Any) -> RollingLeRobotDataset:
+        """Build the online LeRobot dataset used to sample DAgger updates."""
+        from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+
+        return RollingLeRobotDataset(**kwargs)
+
+    def stage_lerobot_sft_batch(
+        self, batch: dict[str, Any], device: torch.device | str | int
+    ) -> dict[str, Any]:
+        """Place a sampled LeRobot batch on the training device before preprocessing."""
+        from rlinf.utils.nested_dict_process import put_tensor_device
+
+        return put_tensor_device(batch, device=device)
+
+    def on_dagger_optimizer_step(self, step: int, *, restored: bool = False) -> None:
+        """Notify the policy of a completed or restored optimizer step."""
+
+
+class BasePolicy(DAggerTrainingMixin, ABC):
     """
     Base interface for all policies.
 
@@ -110,23 +131,6 @@ class BasePolicy(ABC):
 
     def iql_forward(self, **kwargs):
         raise NotImplementedError
-
-    def build_dagger_dataset(self, **kwargs: Any) -> RollingLeRobotDataset:
-        """Build the online LeRobot dataset used to sample DAgger updates."""
-        from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
-
-        return RollingLeRobotDataset(**kwargs)
-
-    def stage_lerobot_sft_batch(
-        self, batch: dict[str, Any], device: torch.device | str | int
-    ) -> dict[str, Any]:
-        """Place a sampled LeRobot batch on the training device before preprocessing."""
-        from rlinf.utils.nested_dict_process import put_tensor_device
-
-        return put_tensor_device(batch, device=device)
-
-    def on_dagger_optimizer_step(self, step: int, *, restored: bool = False) -> None:
-        """Notify the policy of a completed or restored optimizer step."""
 
     def prepare_dagger_sft_batch(self, batch):
         raise NotImplementedError(

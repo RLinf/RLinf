@@ -3968,6 +3968,51 @@ def test_phyai_eval_requires_a_nonempty_openpi_config_name(phyai_example_cfg):
         validate_embodied_cfg(phyai_example_cfg)
 
 
+def test_openpi_dagger_supports_the_shared_training_hooks(tmp_path):
+    from rlinf.data.datasets.dagger import RollingLeRobotDataset
+    from rlinf.models.embodiment.openpi.tasks.dagger import Pi0DAgger
+
+    policy = Pi0DAgger.__new__(Pi0DAgger)
+    torch.nn.Module.__init__(policy)
+    dataset = policy.build_dagger_dataset(
+        root_dir=tmp_path, chunk_size=4, in_memory_mode=True
+    )
+    actions = torch.ones(1, 4, 7)
+    batch = policy.stage_lerobot_sft_batch({"actions": actions}, torch.device("cpu"))
+
+    assert type(dataset) is RollingLeRobotDataset
+    torch.testing.assert_close(batch["actions"], actions)
+    policy.on_dagger_optimizer_step(1)
+    policy.on_dagger_optimizer_step(1, restored=True)
+
+
+def test_cosmos3_dagger_returns_the_native_sft_loss(monkeypatch):
+    from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
+    from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+
+    class TinyOmni(torch.nn.Linear):
+        def _encode_vision_item(self, image):
+            return self(image)
+
+        def training_step(self, data, step):
+            loss = self._encode_vision_item(data["image"]).square().mean()
+            return {"vision_loss": loss.detach()}, loss
+
+    monkeypatch.setitem(
+        sys.modules, "cosmos_framework.utils.misc", SimpleNamespace(to=torch.Tensor.to)
+    )
+    omni = TinyOmni(2, 1, bias=False)
+    data = {"image": torch.ones(1, 2)}
+    sft_output = Cosmos3Policy(omni, ema_enabled=False)(ForwardType.SFT, data=data)
+    dagger_loss = Cosmos3DAgger(omni, ema_enabled=False)(ForwardType.SFT, data=data)
+
+    assert "vision_loss" in sft_output
+    torch.testing.assert_close(dagger_loss, sft_output["loss"])
+    sft_grad = torch.autograd.grad(sft_output["loss"], omni.weight)[0]
+    dagger_grad = torch.autograd.grad(dagger_loss, omni.weight)[0]
+    torch.testing.assert_close(dagger_grad, sft_grad)
+
+
 def _cosmos3_sglang_cfg(batching_max_size=None):
     server = (
         {} if batching_max_size is None else {"batching_max_size": batching_max_size}
