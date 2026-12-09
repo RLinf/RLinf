@@ -56,9 +56,12 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
 
     Each trajectory runs independently as an asyncio task:
     1. Opens a stateful simulator session on ``EmbodiedEnvToolWorker``.
-    2. Loops turn-by-turn, sending only incremental delta text and the new
-       turn's PNG camera images to ``SessionServerWorker`` (which keeps an
-       engine-side SGLang streaming session open and writes incremental
+    2. Loops turn-by-turn, sending only the incremental delta text, its
+       pre-tokenized ``input_ids`` (for Token-In-Token-Out stateless forwarding
+       without prior-turn re-tokenization), and the new turn's PNG camera
+       images to ``SessionServerWorker`` (which forwards accumulated
+       ``input_ids + image_data`` through the stateless router with
+       content-addressed ``/media/<digest>`` URLs and writes incremental
        ``PayloadPart`` records to the payload channel).
     3. Parses the returned JSON macro action and steps the simulator.
     4. Always closes the simulator session in ``finally`` (including on
@@ -172,6 +175,20 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         token_ids = self.tokenizer.encode(delta_text, add_special_tokens=False)
         return len(token_ids) + num_images * self._tokens_per_image_estimate
 
+    def _encode_turn_delta(self, delta_text: str, *, turn_index: int) -> list[int]:
+        """Encode one incremental turn's ``delta_text`` for TITO forwarding.
+
+        Matches the read-side HuggingFace processor convention
+        (``add_special_tokens=True`` on turn 0, ``False`` on turn 1+) while
+        keeping each image represented by its single ``<|image_pad|>`` token ID
+        so SGLang expands image tokens directly on ``input_ids`` without ever
+        detokenizing or re-tokenizing earlier assistant turns.
+        """
+        tokenizer = (
+            getattr(self._processor_or_load(), "tokenizer", None) or self.tokenizer
+        )
+        return list(tokenizer.encode(delta_text, add_special_tokens=(turn_index == 0)))
+
     def _render_turn_delta(
         self,
         *,
@@ -259,8 +276,14 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     image_data=image_data,
                     last_output_ended_with_eos=last_ended_with_eos,
                 )
+                delta_input_ids = self._encode_turn_delta(
+                    delta_text, turn_index=turn_index
+                )
                 if turn_index > 0:
-                    obs_tokens = self._estimate_obs_tokens(delta_text, len(image_data))
+                    obs_tokens = (
+                        len(delta_input_ids)
+                        + len(image_data) * self._tokens_per_image_estimate
+                    )
                     if obs_tokens >= remaining_budget:
                         break
                     remaining_budget -= obs_tokens
@@ -279,6 +302,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         binding.session_id,
                         text=delta_text,
                         image_data=image_data,
+                        input_ids=delta_input_ids,
                         sampling_params={
                             "max_new_tokens": turn_max_new_tokens,
                             "skip_special_tokens": False,

@@ -614,6 +614,12 @@ class TestSessionServerStatelessMediaUrls:
         class _DummyTokenizer:
             eos_token_id = 2
 
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                prefix = [99] if add_special_tokens else []
+                return prefix + [ord(ch) for ch in text[:4]]
+
+        recorded_calls: list[dict] = []
+
         class _DummyProcessor:
             tokenizer = _DummyTokenizer()
 
@@ -650,7 +656,8 @@ class TestSessionServerStatelessMediaUrls:
 
             class _FailingClient:
                 async def generate_multimodal(self, *args, **kwargs):
-                    del args, kwargs
+                    del args
+                    recorded_calls.append(dict(kwargs))
                     raise HTTPStatusError(
                         f"POST /sessions/s0/generate failed with HTTP {status_code}",
                         status_code,
@@ -668,10 +675,143 @@ class TestSessionServerStatelessMediaUrls:
             with pytest.raises(GroupDiscarded, match=f"generate_http_{code}"):
                 asyncio.run(_make_agent(code).run_session_trajectory(binding, [], {}))
 
+        # Turn 0 passes pre-tokenized delta input_ids with add_special_tokens=True.
+        assert recorded_calls
+        assert recorded_calls[0]["input_ids"] == [
+            99,
+            ord("P"),
+            ord("R"),
+            ord("O"),
+            ord("M"),
+        ]
+
         # 4xx client/protocol errors still raise loudly.
         with pytest.raises(HTTPStatusError) as exc_info:
             asyncio.run(_make_agent(400).run_session_trajectory(binding, [], {}))
         assert exc_info.value.status == 400
+
+    def test_stateless_tito_multiturn_sends_input_ids_without_text_and_clears_history(
+        self,
+    ):
+        calls: list[tuple[str, dict, dict]] = []
+        # Turn 0 returns a BPE-drifted pair [30, 1590] ("?", "):") whose
+        # string form "?):" would re-tokenize into a single merged token if
+        # resent as text; TITO must preserve [30, 1590] bit-for-bit on Turn 1.
+        turn_outputs = [
+            ("?):", [30, 1590]),
+            ("ok", [77, 78]),
+        ]
+
+        class _FakeRouter:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del timeout_s
+                calls.append((path, dict(body), dict(headers or {})))
+                idx = len(calls) - 1
+                out_text, out_ids = turn_outputs[idx]
+                return {
+                    "text": out_text,
+                    "output_ids": list(out_ids),
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 2,
+                        "prompt_tokens": 100 * (idx + 1),
+                        "cached_tokens": 0 if idx == 0 else 100,
+                        "output_token_logprobs": [[-0.2] for _ in out_ids],
+                    },
+                }
+
+        worker, emitted_parts = self._make_worker(
+            router_client=_FakeRouter(), group_size=1, use_media_urls=True
+        )
+        b64_a = _b64(_PNG_A)
+        b64_b = _b64(_PNG_B)
+        url_a = f"http://127.0.0.1:8030/media/{_sha256_hex(_PNG_A)}"
+
+        async def _run():
+            created = await worker._create_session(
+                {
+                    "group_id": 51,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": "embodied_vlm",
+                }
+            )
+            assert created.status_code == 200
+            sid = json.loads(created.body)["session_id"]
+
+            # Invalid non-int input_ids rejected with 400.
+            bad_tok = await worker._generate(
+                sid,
+                {"text": "SYS+U0", "input_ids": [1, True], "image_data": [b64_a]},
+            )
+            assert bad_tok.status_code == 400
+
+            r0 = await worker._generate(
+                sid,
+                {
+                    "text": "SYS+U0",
+                    "input_ids": [1, 2, 248053, 248056, 248054],
+                    "image_data": [b64_a],
+                },
+            )
+            assert r0.status_code == 200
+            assert len(calls) == 1
+            assert "text" not in calls[0][1]
+            assert calls[0][1]["input_ids"] == [1, 2, 248053, 248056, 248054]
+            assert calls[0][1]["image_data"] == [b64_a]
+
+            # Mixing text-only mode on a TITO session is rejected with 400.
+            mixed = await worker._generate(sid, {"text": "+U1", "image_data": [b64_b]})
+            assert mixed.status_code == 400
+
+            r1 = await worker._generate(
+                sid,
+                {
+                    "text": "+U1",
+                    "input_ids": [9, 248053, 248056, 248054],
+                    "image_data": [b64_b],
+                },
+            )
+            assert r1.status_code == 200
+            assert len(calls) == 2
+            assert "text" not in calls[1][1]
+            # Exact Turn-0 delta + exact Turn-0 output_ids [30, 1590] + Turn-1 delta.
+            assert calls[1][1]["input_ids"] == [
+                1,
+                2,
+                248053,
+                248056,
+                248054,
+                30,
+                1590,
+                9,
+                248053,
+                248056,
+                248054,
+            ]
+            # Prior frame uses /media/<sha256> URL; new Turn-1 frame stays inline.
+            assert calls[1][1]["image_data"] == [url_a, b64_b]
+
+            # PayloadParts stay in multimodal assembly contract (delta_text + empty input_ids).
+            assert len(emitted_parts) == 2
+            assert emitted_parts[0].input_ids == []
+            assert emitted_parts[0].delta_text == "SYS+U0"
+            assert emitted_parts[0].image_data == [b64_a]
+            assert emitted_parts[1].input_ids == []
+            assert emitted_parts[1].delta_text == "+U1"
+            assert emitted_parts[1].image_data == [b64_b]
+
+            assert worker._retained_history_bytes > 0
+            assert worker._media_store.total_bytes == len(_PNG_A) + len(_PNG_B)
+
+            closed = await worker._close_session(
+                sid, {"kept_lens": {0: 2, 1: 2}, "is_end": {1: True}}
+            )
+            assert closed.status_code == 200
+            assert worker._retained_history_bytes == 0
+            assert worker._media_store.total_bytes == 0
+
+        asyncio.run(_run())
 
 
 @pytest.mark.skipif(not _HAS_SGLANG, reason="requires sglang")

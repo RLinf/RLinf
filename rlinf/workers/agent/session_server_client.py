@@ -201,11 +201,14 @@ class SessionServerClient:
     ) -> dict:
         """Run one multimodal / text generate call on a session.
 
-        Sends only the incremental turn ``text`` and new ``image_data``; the
-        session server appends them to the session's stateless history, serves
-        images via content-addressed ``/media/<digest>`` URLs, forwards through
-        the router, and records the incremental turn into the group's payload
-        channel.
+        Sends only the incremental turn ``text``, optional pre-tokenized delta
+        ``input_ids``, and new ``image_data``. When ``input_ids`` is supplied,
+        the session server runs in multimodal Token-In-Token-Out (TITO) mode
+        and forwards exact accumulated ``input_ids + image_data`` through the
+        router (never re-tokenizing earlier assistant turns); otherwise it
+        falls back to stateless accumulated text forwarding. In both modes,
+        prior images are served via content-addressed ``/media/<digest>`` URLs
+        and the incremental turn is written to the group's payload channel.
         """
         body: dict[str, Any] = {"text": text}
         if image_data is not None:

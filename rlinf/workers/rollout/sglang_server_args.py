@@ -70,6 +70,7 @@ _FIRST_CLASS_OWNERS: dict[str, str] = {
 _SESSION_MANAGED_ENV_KEY: str = "SGLANG_TIMEOUT_KEEP_ALIVE"
 _MEDIA_REQUEST_TIMEOUT_ENV_KEY: str = "REQUEST_TIMEOUT"
 _DEFAULT_SESSION_MEDIA_REQUEST_TIMEOUT_S: str = "30"
+_MM_AVOID_RETOKENIZE_ENV_KEY: str = "SGLANG_MM_AVOID_RETOKENIZE"
 
 _UNBIASED_SPECULATIVE_THRESHOLD_KEYS: tuple[str, ...] = (
     "speculative_accept_threshold_single",
@@ -339,6 +340,10 @@ def resolve_extra_env(
         resolved_env.setdefault(
             _MEDIA_REQUEST_TIMEOUT_ENV_KEY, _DEFAULT_SESSION_MEDIA_REQUEST_TIMEOUT_S
         )
+        # Preserve caller-supplied token IDs (TITO multimodal mode) even if
+        # SGLang's uncached multimodal preprocessing fallback executes instead
+        # of the cached compose_image_artifacts fast path.
+        resolved_env.setdefault(_MM_AVOID_RETOKENIZE_ENV_KEY, "1")
     return resolved_env or None
 
 

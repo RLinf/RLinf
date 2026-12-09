@@ -112,10 +112,16 @@ class _SessionState:
     # Set while a request of this session is being served, by either
     # endpoint: a session handles one request at a time.
     inflight: bool = False
-    # Stateless multimodal multi-turn history (committed prompt+response text
-    # and image refs — content-addressed /media/<digest> URLs when
-    # use_media_urls is True, or raw base64 strings otherwise) resent on turn 2+.
+    # Stateless multimodal multi-turn history resent on turn 2+.
+    # In Token-In-Token-Out (TITO) mode (when the caller supplies incremental
+    # delta ``input_ids``), ``committed_input_ids`` accumulates exact token IDs
+    # (delta prompt IDs + engine ``output_ids``) so prior assistant turns are
+    # never detokenized and re-tokenized by the engine. Legacy text-only
+    # callers without ``input_ids`` fall back to ``committed_text``.
+    # ``all_image_data`` holds content-addressed /media/<digest> URLs when
+    # use_media_urls is True, or raw base64 strings otherwise.
     committed_text: str = ""
+    committed_input_ids: list[int] = field(default_factory=list)
     all_image_data: list[str] = field(default_factory=list)
     history_bytes: int = 0
 
@@ -517,10 +523,16 @@ class SessionServerWorker(Worker):
         session: _SessionState,
         appended_text: str,
         appended_images: Optional[list[str]],
+        appended_input_ids: Optional[list[int]] = None,
     ) -> None:
-        """Record committed turn text and image refs for stateless resend on turn 2+."""
-        added = len(appended_text)
-        session.committed_text += appended_text
+        """Record committed turn history and image refs for stateless resend on turn 2+."""
+        added = 0
+        if appended_input_ids:
+            session.committed_input_ids.extend(appended_input_ids)
+            added += 8 * len(appended_input_ids)
+        if appended_text:
+            session.committed_text += appended_text
+            added += len(appended_text)
         if appended_images:
             session.all_image_data.extend(appended_images)
             added += sum(len(img) for img in appended_images)
@@ -537,6 +549,7 @@ class SessionServerWorker(Worker):
             )
             session.history_bytes = 0
         session.committed_text = ""
+        session.committed_input_ids.clear()
         session.all_image_data.clear()
 
     def _get_media(self, digest: str) -> Response:
@@ -851,13 +864,27 @@ class SessionServerWorker(Worker):
         else:
             if input_ids is None:
                 input_ids = []
-            elif not isinstance(input_ids, list):
-                return None, (400, "input_ids must be a list when provided")
+            elif not isinstance(input_ids, list) or any(
+                not isinstance(tok, int) or isinstance(tok, bool) for tok in input_ids
+            ):
+                return None, (
+                    400,
+                    "input_ids must be a list of ints when provided",
+                )
             if image_data is not None and (
                 not isinstance(image_data, list)
                 or any(not isinstance(item, str) for item in image_data)
             ):
                 return None, (400, "image_data must be a list of base64 strings")
+        use_tito_ids = bool(is_text_mode and input_ids)
+        if is_text_mode and session.turns:
+            session_uses_tito = bool(session.committed_input_ids)
+            if use_tito_ids != session_uses_tito:
+                return None, (
+                    400,
+                    "cannot mix token-id (TITO) and text-only multimodal turns "
+                    "within the same session",
+                )
         if prev_kept_len is not None and (
             not isinstance(prev_kept_len, int) or prev_kept_len < 0
         ):
@@ -871,7 +898,7 @@ class SessionServerWorker(Worker):
 
         group = self._groups[session.group_id]
         version_start = min(self._loaded_versions)
-        if is_text_mode and not input_ids:
+        if is_text_mode:
             if session.entry is None:
                 session.entry = "multimodal"
             turn = TurnRecord(
@@ -920,9 +947,17 @@ class SessionServerWorker(Worker):
                 ]
             else:
                 engine_turn_images = images_for_turn
-            send_text = session.committed_text + delta_text
             send_images = [*session.all_image_data, *engine_turn_images]
-            forwarded["text"] = send_text
+            if use_tito_ids:
+                # Token-In-Token-Out (TITO) multimodal mode: forward exact
+                # committed token IDs (previous delta IDs + exact engine
+                # output_ids) plus this turn's delta input_ids, omitting "text"
+                # so SGLang expands image placeholders directly on input_ids
+                # and never re-tokenizes prior assistant outputs (eliminating
+                # BPE retokenization drift).
+                forwarded["input_ids"] = [*session.committed_input_ids, *input_ids]
+            else:
+                forwarded["text"] = session.committed_text + delta_text
             if send_images:
                 forwarded["image_data"] = send_images
             forwarded.setdefault(
@@ -935,9 +970,8 @@ class SessionServerWorker(Worker):
         forwarded["sampling_params"] = self._merged_sampling_params(sampling_overrides)
         if is_text_mode:
             # Keep matched stop/EOS tokens (e.g. <|im_end|>) and special-token
-            # boundaries intact in result["text"] so committed_text + next
-            # delta_text matches output_ids without dropping 1 EOS token on
-            # stateless history resends.
+            # boundaries intact in result["text"] so both agent-side parsing
+            # and legacy text-only history resends stay aligned with output_ids.
             forwarded["sampling_params"].setdefault("no_stop_trim", True)
             forwarded["sampling_params"].setdefault("skip_special_tokens", False)
             forwarded["sampling_params"].setdefault(
@@ -1033,7 +1067,7 @@ class SessionServerWorker(Worker):
             group_id=session.group_id,
             traj_index=session.traj_index,
             turn_index=len(session.turns),
-            input_ids=list(input_ids),
+            input_ids=[] if is_text_mode else list(input_ids),
             output_ids=list(output_ids),
             logprobs=logprobs,
             version_start=version_start,
@@ -1063,10 +1097,18 @@ class SessionServerWorker(Worker):
             # turn a failed forward never records is no rewrite either.
             self._metrics["session_server/prefix_rewritten"] += 1
         if is_text_mode:
-            self._append_history(
-                session, delta_text + str(output_text or ""), history_images
-            )
-        if input_ids:
+            if use_tito_ids:
+                self._append_history(
+                    session,
+                    "",
+                    history_images,
+                    appended_input_ids=[*input_ids, *output_ids],
+                )
+            else:
+                self._append_history(
+                    session, delta_text + str(output_text or ""), history_images
+                )
+        if not is_text_mode and input_ids:
             session.last_input = list(input_ids)
         session.last_output = list(output_ids)
         if self._verify_assembly:
