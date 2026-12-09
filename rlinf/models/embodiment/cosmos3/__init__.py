@@ -297,8 +297,10 @@ def get_model(cfg: DictConfig, torch_dtype=None):
 
     if is_rl:
         from rlinf.config import torch_dtype_from_precision
-        from rlinf.models.embodiment.cosmos3.sampling.scoring import align_ppo_scoring
-        from rlinf.models.embodiment.cosmos3.tasks.rl import Cosmos3RL
+        from rlinf.models.embodiment.cosmos3.tasks.rl import (
+            Cosmos3RL,
+            align_ppo_scoring,
+        )
 
         # Reduced BF16 accumulation can select different precision at different
         # packed token counts, changing frozen-policy PPO likelihood ratios.
