@@ -61,6 +61,7 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         # SAC-specific initialization
         self.replay_buffer = None
         self.target_model = None
+        self._target_shadow_f32 = None
         self.entropy_temp = None
         self.demo_buffer = None
         self.alpha_optimizer = None
@@ -286,7 +287,7 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         assert self.target_model_initialized
 
         with torch.no_grad():
-            if not hasattr(self, "_target_shadow_f32"):
+            if self._target_shadow_f32 is None:
                 # Non-DSRL path (or before shadow init): direct EMA update
                 for (name1, online_param), (name2, target_param) in zip(
                     self.model.named_parameters(),
@@ -882,6 +883,10 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             cpu_offload=False,
             full_state_dict=True,
         )
+        if self._target_shadow_f32 is not None:
+            # Reseed the FP32 EMA shadow from the restored target weights.
+            for name, param in self.target_model.named_parameters():
+                self._target_shadow_f32[name].copy_(param.detach())
 
         # load replay buffer
         buffer_load_path = os.path.join(
