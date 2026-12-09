@@ -15,7 +15,7 @@
      - 配置字段
      - 参考源码
    * - 规则 Reward
-     - ``register_reward(name, cls)``
+     - ``register_reward(name, cls_or_loader)``
      - ``reward.reward_type``
      - ``rlinf/algorithms/rewards/__init__.py``
 
@@ -53,7 +53,7 @@
 
 - ``__init__(self, config)`` 接收 Hydra 配置中的 ``cfg.reward`` 节点。
 - ``get_reward(self, completions, answers, **kwargs)`` 按顺序为每条回复返回一个浮点分值；如需同时获取输入 prompt，在 YAML 中设置 ``reward.use_prompt: True`` 即可通过 ``kwargs["prompts"]`` 读取。
-- ``register_reward("exact_match", ExactMatchReward)`` 将类写入 ``reward_registry``，``RewardWorker`` 启动时会通过 ``get_rule_based_reward_class("exact_match")`` 实例化它。
+- ``register_reward("exact_match", ExactMatchReward)`` 将打分类或无参延迟加载函数写入 ``reward_registry``\ （覆盖已有条目时传入 ``force=True``\ ）；``get_rule_based_reward_class`` 查找未命中时会自动加载 ``RLINF_EXT_MODULE``。
 
 2. 在 YAML 中启用并本地验证
 ---------------------------

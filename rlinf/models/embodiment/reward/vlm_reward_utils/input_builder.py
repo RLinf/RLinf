@@ -73,18 +73,40 @@ def extract_images(
 INPUT_BUILDER_REGISTRY: dict[str, type] = {}
 
 
-def register_input_builder(name: str):
+def _load_extension_module() -> None:
+    from rlinf.scheduler.cluster import load_user_extension_module
+
+    load_user_extension_module()
+
+
+def register_input_builder(name: str, *, force: bool = False):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("InputBuilder name must be a non-empty string.")
+    name_lower = name.strip().lower()
+
     def decorator(cls: type):
-        INPUT_BUILDER_REGISTRY[name.lower()] = cls
+        if not force and name_lower in INPUT_BUILDER_REGISTRY:
+            raise ValueError(
+                f"InputBuilder {name_lower!r} is already registered. "
+                "Set force=True to override it."
+            )
+        INPUT_BUILDER_REGISTRY[name_lower] = cls
         return cls
 
     return decorator
 
 
 def get_input_builder(name: str) -> type:
-    name_lower = name.lower()
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"InputBuilder {name!r} not registered")
+    name_lower = name.strip().lower()
     if name_lower not in INPUT_BUILDER_REGISTRY:
-        raise ValueError(f"InputBuilder '{name}' not registered")
+        _load_extension_module()
+    if name_lower not in INPUT_BUILDER_REGISTRY:
+        raise ValueError(
+            f"InputBuilder {name!r} not registered. "
+            f"Available: {sorted(INPUT_BUILDER_REGISTRY)}"
+        )
     return INPUT_BUILDER_REGISTRY[name_lower]
 
 

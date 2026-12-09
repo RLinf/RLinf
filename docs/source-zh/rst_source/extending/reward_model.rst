@@ -3,7 +3,7 @@
 
 在 RLinf 中训练并部署具身 RL 的奖励模型，或接入自定义奖励模型类。按需求选择对应路径：
 
-- **路径 A：实现并注册自定义奖励模型**——继承 ``BaseRewardModel`` 并注册到 ``reward_model_registry``，或在内置 VLM 奖励模型上注册自定义输入构造器与输出解析器。
+- **路径 A：实现并注册自定义奖励模型**——继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册，或在内置 VLM 奖励模型上注册自定义输入构造器与输出解析器。
 - **路径 B：训练并使用内置奖励模型**——采集轨迹、预处理数据、训练 ResNet 图像二分类模型或微调 VLM 奖励模型（单帧、历史窗口 VLM Trend，或 Success + Potential shaping VLM），并接入仿真或真机 RL。
 
 速览
@@ -17,7 +17,7 @@
      - 内容
      - 直达章节
    * - 自定义奖励模型
-     - 继承 ``BaseRewardModel``、在 ``reward_model_registry`` 中注册，或扩展 VLM ``input_builder`` / ``reward_parser`` 插件
+     - 继承 ``BaseRewardModel``、通过 ``register_reward_model`` 注册，或扩展 VLM 输入构造器与解析器插件
      - :ref:`1. 自定义奖励模型 <custom-reward-model>`
    * - 内置仿真场景工作流
      - 轨迹采集、数据预处理、ResNet / VLM Trend / Success + Potential 训练，以及在线 RL 推理（本地 Hugging Face 或 SGLang API）
@@ -34,7 +34,7 @@
 1. 自定义奖励模型
 -----------------
 
-新增自定义奖励模型架构时，继承 ``BaseRewardModel`` 并在 ``rlinf/models/embodiment/reward/__init__.py`` 中注册。在线 RL 推理使用的 ``EmbodiedRewardWorker`` 与训练使用的 ``FSDPRewardWorker`` 都会通过 ``get_reward_model_class`` 按 ``model_type`` 查找实现类。
+新增自定义奖励模型架构时，继承 ``BaseRewardModel`` 并通过 ``register_reward_model`` 注册模型类或按需加载函数。在线 RL 推理与奖励训练 worker 都会通过 ``get_reward_model_class`` 查找实现类，并在未命中时自动加载 ``RLINF_EXT_MODULE``。
 
 实现奖励模型类
 ^^^^^^^^^^^^^^
@@ -78,19 +78,48 @@
 注册奖励模型
 ^^^^^^^^^^^^
 
-在 ``rlinf/models/embodiment/reward/__init__.py`` 的 ``_REWARD_MODEL_IMPORTS`` 中添加按需导入项（``reward_model_registry`` 与 ``get_reward_model_class`` 均读取该表）：
+.. tab-set::
 
-.. code-block:: python
+   .. tab-item:: 外部仓库注册（Out-of-Tree）
+      :sync: ext-out-of-tree
 
-   _REWARD_MODEL_IMPORTS = {
-       # ...
-       "my_reward": (
-           "rlinf.models.embodiment.reward.my_reward_model",
-           "MyRewardModel",
-       ),
-   }
+      在外部包的 ``register()`` 函数中调用 ``register_reward_model``，并在启动前导出 ``RLINF_EXT_MODULE``\ （见 :ref:`out-of-tree-extensions`\ ）。可直接传入类对象，也可传入无参延迟加载函数；如需覆盖已有注册项，传入 ``force=True``：
 
-如需通过 ``FSDPRewardWorker`` 训练并经过 ``actor.model.model_type`` 配置校验，同时在 ``rlinf/config.py`` 的 ``SupportedModel`` 中注册该名称。
+      .. code-block:: python
+
+         # my_pkg/rlinf_ext.py
+         from rlinf.models.embodiment.reward import register_reward_model
+
+
+         def _load_my_reward():
+             from my_pkg.my_reward_model import MyRewardModel
+
+             return MyRewardModel
+
+
+         def register():
+             register_reward_model("my_reward", _load_my_reward)
+
+      .. code-block:: bash
+
+         export RLINF_EXT_MODULE=my_pkg.rlinf_ext
+
+   .. tab-item:: 主仓库内注册（In-Tree）
+      :sync: ext-in-tree
+
+      在 ``rlinf/models/embodiment/reward/__init__.py`` 的 ``_REWARD_MODEL_IMPORTS`` 中添加按需导入项，模块加载时会自动通过 ``register_reward_model`` 注册：
+
+      .. code-block:: python
+
+         _REWARD_MODEL_IMPORTS = {
+             # ...
+             "my_reward": (
+                 "rlinf.models.embodiment.reward.my_reward_model",
+                 "MyRewardModel",
+             ),
+         }
+
+如需通过 ``FSDPRewardWorker`` 训练并经过 ``actor.model.model_type`` 配置校验，同时在 ``SupportedModel``\ （或通过 ``register_model``\ ）中注册该名称。
 
 在 YAML 中选择并验证
 ^^^^^^^^^^^^^^^^^^^^
@@ -123,10 +152,10 @@
 自定义 VLM 输入构造器与输出解析器
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-如果自定义奖励复用 VLM 底座、只需修改 prompt 格式或文本解析逻辑，保持 ``model_type: "vlm"`` 或 ``"buffered_vlm"``，直接注册插件即可，无需新建模型类：
+如果自定义奖励复用 VLM 底座、只需修改 prompt 格式或文本解析逻辑，保持 ``model_type`` 为 ``"vlm"`` 或 ``"buffered_vlm"``，直接注册插件即可，无需新建模型类。两类注册表查找时同样会自动加载 ``RLINF_EXT_MODULE``，并支持 ``force=True`` 覆盖：
 
-- 在 ``rlinf/models/embodiment/reward/vlm_reward_utils/input_builder.py`` 中用 ``@register_input_builder("<name>")`` 注册输入构造器，并在 YAML 中设置 ``reward.model.input_builder_name``。
-- 在 ``rlinf/models/embodiment/reward/vlm_reward_utils/reward_parser.py`` 中用 ``@register_reward_parser("<name>")`` 注册解析器，并在 YAML 中设置 ``reward.model.reward_parser_name``。
+- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.input_builder`` 导入 ``@register_input_builder("<name>")`` 注册输入构造器，并在 YAML 中设置 ``reward.model.input_builder_name``。
+- 从 ``rlinf.models.embodiment.reward.vlm_reward_utils.reward_parser`` 导入 ``@register_reward_parser("<name>")`` 注册解析器，并在 YAML 中设置 ``reward.model.reward_parser_name``。
 
 
 .. _sim-reward-model:

@@ -15,7 +15,7 @@ Extension Point at a Glance
      - Selected By
      - Reference File
    * - Rule-based reward
-     - ``register_reward(name, cls)``
+     - ``register_reward(name, cls_or_loader)``
      - ``reward.reward_type``
      - ``rlinf/algorithms/rewards/__init__.py``
 
@@ -53,7 +53,7 @@ How the calls fit together:
 
 - ``__init__(self, config)`` receives the ``cfg.reward`` section from Hydra.
 - ``get_reward(self, completions, answers, **kwargs)`` returns one float score per completion. Set ``reward.use_prompt: True`` in YAML if you also want ``kwargs["prompts"]`` passed in.
-- ``register_reward("exact_match", ExactMatchReward)`` adds the class to ``reward_registry`` so ``get_rule_based_reward_class("exact_match")`` instantiates it inside ``RewardWorker``.
+- ``register_reward("exact_match", ExactMatchReward)`` registers a reward class or lazy loader in ``reward_registry`` (use ``force=True`` to override an existing entry). Lookup through ``get_rule_based_reward_class`` loads ``RLINF_EXT_MODULE`` automatically before instantiating the scorer.
 
 2. Select in YAML and Verify Locally
 ------------------------------------
