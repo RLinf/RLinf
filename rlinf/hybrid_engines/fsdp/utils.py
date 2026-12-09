@@ -78,19 +78,37 @@ def create_device_mesh(
 
     Args:
         world_size: Number of ranks participating in FSDP.
-        sharding_strategy: Use a replica mesh for FSDP2 ``no_shard``.
-        hybrid_shard_size: Validated shard group size for hybrid sharding.
+        sharding_strategy: Sharding strategy; ``"no_shard"`` builds a
+            ``(world_size, 1)`` replica mesh for FSDP2 and ``"hybrid_shard"``
+            builds a 2-D ``(ddp, fsdp)`` mesh.
+        hybrid_shard_size: Shard group size (integer >= 2 dividing
+            ``world_size``), required for ``"hybrid_shard"`` and forbidden for
+            other strategies.
 
     Returns:
         DeviceMesh: A mesh named ``fsdp``, or ``(ddp, fsdp)`` for replicated meshes.
 
     Raises:
-        ValueError: If the shard size does not divide the world size.
+        ValueError: If ``sharding_strategy`` and ``hybrid_shard_size`` are
+            incompatible, ``hybrid_shard_size`` is not an integer >= 2, or
+            ``world_size`` is not divisible by ``hybrid_shard_size``.
     """
-    if hybrid_shard_size is not None and world_size % hybrid_shard_size:
+    normalized_sharding = str(sharding_strategy).strip().lower().replace("-", "_")
+    if normalized_sharding == "hybrid_shard":
+        if type(hybrid_shard_size) is not int or hybrid_shard_size < 2:
+            raise ValueError(
+                "hybrid_shard requires hybrid_shard_size to be an integer of at least 2; "
+                f"got {hybrid_shard_size!r}."
+            )
+        if world_size % hybrid_shard_size:
+            raise ValueError(
+                f"FSDP world size ({world_size}) must be divisible by "
+                f"hybrid_shard_size ({hybrid_shard_size})."
+            )
+    elif hybrid_shard_size is not None:
         raise ValueError(
-            f"Actor world size ({world_size}) must be divisible by "
-            f"hybrid_shard_size ({hybrid_shard_size})."
+            "hybrid_shard_size requires sharding_strategy='hybrid_shard'; "
+            f"got sharding_strategy={sharding_strategy!r}."
         )
 
     if torch.distributed.is_initialized():
@@ -103,7 +121,7 @@ def create_device_mesh(
         # No backend is passed, so torch still resolves the per-device backend
         # it would have picked on its own; only the timeout changes.
         torch.distributed.init_process_group(timeout=Cluster.get_collective_timeout())
-    if str(sharding_strategy).strip().lower().replace("-", "_") == "no_shard":
+    if normalized_sharding == "no_shard":
         return init_device_mesh(
             Worker.torch_device_type,
             mesh_shape=(world_size, 1),

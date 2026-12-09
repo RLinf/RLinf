@@ -307,7 +307,7 @@ JAX 对齐与收敛关键配置
 
 .. dropdown:: 跨节点混合分片
 
-   选择 ``hybrid_shard`` 后，训练状态在节点内分片、在节点间复制。用 ``hybrid_shard_size`` 指定每个分片组的 actor rank 数（至少为 2，且须整除 actor rank 总数）。以下配置适用于 2 个节点、每节点 4 个 actor rank 的情况，保留配置原有的混合精度设置，并覆盖以下字段：
+   选择 ``hybrid_shard`` 后，训练状态在节点内分片、在节点间复制。用 ``hybrid_shard_size`` 指定每个分片组的 actor rank 数（至少为 2，且须整除 actor rank 总数）。以 2 个节点、每节点 4 个 actor rank 为例，保留原配置的混合精度设置，覆盖以下字段：
 
    .. code-block:: yaml
 

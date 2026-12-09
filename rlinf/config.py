@@ -3640,6 +3640,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
+        if (
+            cfg.get("inference", None) is not None
+            and cfg.inference.get("fsdp_config", None) is not None
+        ):
+            cfg.inference = validate_fsdp_cfg(cfg.inference)
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":

@@ -613,9 +613,12 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - Sharding strategy: ``full_shard``, ``shard_grad_op``, ``hybrid_shard`` (FSDP1
        only), or ``no_shard``.
    * - ``actor.fsdp_config.hybrid_shard_size``
-     - FSDP1: number of actor ranks per sharding group (integer >= 2; must divide the
-       total number of actor ranks). Required when ``sharding_strategy`` is
-       ``hybrid_shard``; must remain ``null`` for other strategies.
+     - FSDP1: number of consecutive actor ranks per sharding group (integer >= 2;
+       must divide the total number of actor ranks). Shards state within each group
+       and replicates across groups; place each consecutive group on one node (see
+       :doc:`../concepts/placement`). Required when ``sharding_strategy`` is
+       ``hybrid_shard``; must remain ``null`` for other strategies. Not supported
+       with disaggregated actor-to-inference weight sync.
    * - ``actor.fsdp_config.cpu_offload``
      - FSDP2: keep parameters on CPU, moving them to GPU only when needed.
    * - ``actor.fsdp_config.offload_pin_memory``
