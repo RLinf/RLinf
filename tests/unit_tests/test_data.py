@@ -3743,6 +3743,27 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
     assert RollingLeRobotDataset.archived_shard_info(shard) is None
 
 
+def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
+    import logging
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+
+    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+    actor.cfg = OmegaConf.create(
+        {"algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}}}
+    )
+    actor._rank = actor._next_lerobot_archive_id = 0
+    actor._stacklevel = 1
+    actor._logger = logging.getLogger(__name__)
+    actor.dataset = RollingLeRobotDataset(root_dir=tmp_path, in_memory_mode=True)
+    partial = tmp_path / "rank_0" / "id_5"
+    partial.mkdir(parents=True)
+    assert actor._discover_lerobot_resume_shards() == []
+    assert actor._next_lerobot_archive_id == 6
+    assert partial.is_dir() and str(partial) in caplog.text
+
+
 def test_lerobot_archive_error_stops_training(tmp_path):
     """A failed write retains pending episodes and reaches the training caller."""
     import logging

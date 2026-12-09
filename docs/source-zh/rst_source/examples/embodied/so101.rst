@@ -290,7 +290,7 @@ SO-101 配置、SFT 与 HG-DAgger
 
          常用归档与容错配置项：
 
-         * ``algorithm.dagger.online_lerobot.data_path`` 默认指向 ``${runner.logger.log_path}/online_lerobot``。新目录启动时没有在线样本；复用已有归档会恢复有效分片，遇到不完整或不兼容的分片则停止启动。
+         * ``algorithm.dagger.online_lerobot.data_path`` 默认指向 ``${runner.logger.log_path}/online_lerobot``。新目录从空数据集开始。复用目录时，actor 会恢复有效分片，并在日志中列出跳过的路径。后续归档使用新编号，中断时留下的文件会保留在原处。
          * ``algorithm.dagger.online_lerobot.min_frames`` 默认为 ``1``，便于用一个合格窗口验证首次更新；正式训练可提高门槛，先积累更多纠正片段再开始更新。
          * ``env.train.override_cfg.camera_reopen_attempts`` 决定相机丢帧时每一步最多尝试读取和重新打开多少次，次数用尽后该步报错。
 

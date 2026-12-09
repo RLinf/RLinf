@@ -108,7 +108,6 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             return []
 
         valid_shards = []
-        invalid_shards = []
         for child in rank_dir.iterdir():
             if not child.is_dir() or not child.name.startswith("id_"):
                 continue
@@ -116,9 +115,12 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 shard_id = int(child.name.removeprefix("id_"))
             except ValueError:
                 continue
+            self._next_lerobot_archive_id = max(
+                self._next_lerobot_archive_id, shard_id + 1
+            )
             shard_info = self.dataset.archived_shard_info(child)
             if shard_info is None:
-                invalid_shards.append(child)
+                self.log_warning(f"Skipping invalid LeRobot resume shard: {child}")
                 continue
             valid_shards.append(
                 {
@@ -127,13 +129,6 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     "num_episodes": int(shard_info["num_episodes"]),
                     "num_frames": int(shard_info["num_frames"]),
                 }
-            )
-
-        if invalid_shards:
-            raise ValueError(
-                "Found invalid LeRobot archive shard(s) under "
-                f"{rank_dir}: {invalid_shards[0]}. Remove incomplete shards or "
-                "use a new data_path before starting online DAgger."
             )
 
         if not valid_shards:
