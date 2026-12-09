@@ -30,8 +30,8 @@ _IMAGE_CACHE_LOCK = threading.Lock()
 
 def _image_processor_pixel_policy(
     image_processor: Any,
-) -> tuple[int, int]:
-    """Return ``(min_pixels, max_pixels)`` for vision image preprocessing."""
+) -> tuple[int, int, int, int]:
+    """Return ``(min_pixels, max_pixels, patch_size, merge_size)`` for vision preprocessing."""
     patch_size = int(getattr(image_processor, "patch_size", 14))
     merge_size = int(getattr(image_processor, "merge_size", 2))
     factor = patch_size * merge_size
@@ -50,7 +50,7 @@ def _image_processor_pixel_policy(
         raise ValueError(
             f"Invalid image pixel policy: factor={factor}, min={min_pixels}, max={max_pixels}."
         )
-    return min_pixels, max_pixels
+    return min_pixels, max_pixels, patch_size, merge_size
 
 
 def process_single_image(
@@ -59,15 +59,29 @@ def process_single_image(
     *,
     dtype: torch.dtype | None = None,
     cache: MutableMapping[
-        tuple[str, torch.dtype | None], tuple[torch.Tensor, torch.Tensor, int]
+        tuple[str, torch.dtype | None, int, int, int, int],
+        tuple[torch.Tensor, torch.Tensor, int],
     ]
     | None = None,
     cache_max_items: int = _DEFAULT_IMAGE_CACHE_MAX_ITEMS,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Preprocess one raw Qwen-VL image into ``(pixel_values, image_grid_thw, num_tokens)``."""
+    image_processor = getattr(processor, "image_processor", processor)
+    min_pixels, max_pixels, patch_size, merge_size = _image_processor_pixel_policy(
+        image_processor
+    )
     use_cache = cache is not None and cache_max_items > 0
     cache_key = (
-        (hashlib.sha256(image_bytes).hexdigest(), dtype) if use_cache else ("", None)
+        (
+            hashlib.sha256(image_bytes).hexdigest(),
+            dtype,
+            min_pixels,
+            max_pixels,
+            patch_size,
+            merge_size,
+        )
+        if use_cache
+        else None
     )
     if use_cache:
         with _IMAGE_CACHE_LOCK:
@@ -81,8 +95,6 @@ def process_single_image(
 
     from PIL import Image
 
-    image_processor = getattr(processor, "image_processor", processor)
-    min_pixels, max_pixels = _image_processor_pixel_policy(image_processor)
     with Image.open(io.BytesIO(image_bytes)) as opened:
         rgb = opened.convert("RGB")
     try:
@@ -111,7 +123,6 @@ def process_single_image(
         image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
     image_grid_thw = image_grid_thw.reshape(-1, 3).to(dtype=torch.long)
 
-    merge_size = int(getattr(image_processor, "merge_size", 2))
     num_tokens = int(image_grid_thw.prod(dim=1).sum().item()) // (merge_size**2)
     if num_tokens <= 0:
         raise ValueError(

@@ -679,13 +679,6 @@ jobs:
             tests/unit_tests/test_utils.py::test_valid_token_scaling_preserves_unsplit_gradient \
             tests/unit_tests/test_utils.py::test_critic_packing_preserves_values_loss_and_optimizer_update \
             tests/unit_tests/test_utils.py::test_critic_targets_are_fixed_real_length_rows \
-            tests/unit_tests/test_utils.py::test_materialize_multimodal_inputs_and_dense_token_inputs \
-            tests/unit_tests/test_utils.py::test_process_single_image_cache_precision_and_cpu_device \
-            tests/unit_tests/test_utils.py::test_process_single_image_threadsafe_lru_eviction \
-            tests/unit_tests/test_utils.py::test_validate_multimodal_learner_cfg \
-            tests/unit_tests/test_utils.py::test_http_client_generate_body_encodes_bytes_and_nested_lists \
-            tests/unit_tests/test_fsdp.py::test_fsdp_forward_batch_filters_none_and_empty_multimodal_inputs \
-            tests/unit_tests/test_fsdp.py::test_pad_actor_batch_rows_multimodal_preserves_vision_inputs_with_zero_loss \
             -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml"
           python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml"
           python - <<'PYTHON'

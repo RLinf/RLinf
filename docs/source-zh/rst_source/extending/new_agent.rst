@@ -369,12 +369,14 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
       Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这几个 token，并在 ``sampling_params["logit_bias"]`` 中屏蔽它们，防止模型自行生成。
 
-   正式训练前，可针对本地 Qwen3.5 checkpoint 目录（例如 ``./Qwen3.5-4B``）运行对齐检查：``CUDA_VISIBLE_DEVICES=0,1`` 会完整执行 SGLang rollout 检查及 Megatron-Bridge Actor/Critic 更新，``CUDA_VISIBLE_DEVICES=0`` 则仅执行 SGLang rollout 检查并跳过 Actor/Critic 更新（成功均返回退出码 ``0``）：
+   正式训练前，用本地 Qwen3.5 checkpoint 目录（例如 ``./Qwen3.5-4B``）验证 rollout 与训练的图像对齐：
 
    .. code-block:: bash
 
       CUDA_VISIBLE_DEVICES=0,1 bash tests/parity_tests/qwen35_image_alignment/run.sh \
           rollout.model.model_path=./Qwen3.5-4B
+
+   设置 ``CUDA_VISIBLE_DEVICES=0,1`` 会运行 SGLang rollout 检查和 Megatron-Bridge Actor/Critic 更新；设置 ``CUDA_VISIBLE_DEVICES=0`` 只运行 SGLang rollout 检查，跳过 Actor/Critic 更新。两种模式成功均返回退出码 ``0``。
 
 4. 配置与启动
 -------------

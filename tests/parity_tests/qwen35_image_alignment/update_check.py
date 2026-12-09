@@ -44,6 +44,11 @@ def update(worker, rows_file: str, critic: bool) -> dict:
     dp_rank = parallel_state.get_data_parallel_rank()
     dp_size = parallel_state.get_data_parallel_world_size()
     turns = [turn for group in groups[dp_rank::dp_size] for turn in group]
+    if not turns:
+        raise RuntimeError(
+            f"No rollout turns assigned to dp_rank={dp_rank} "
+            f"(dp_size={dp_size}, groups={len(groups)})."
+        )
     batch = DynamicRolloutResult(
         group_id=dp_rank,
         num_sequence=len(turns),
@@ -188,7 +193,8 @@ if __name__ == "__main__":
         strategy = placement.get_strategy(args.role)
         slots = strategy.get_placement(cluster)
         if (
-            visible_gpus
+            not has_actor_override
+            and visible_gpus
             and len(visible_gpus) == len(slots)
             and all(0 <= g < cluster.num_accelerators for g in visible_gpus)
             and {s.local_accelerator_rank for s in slots} != set(visible_gpus)

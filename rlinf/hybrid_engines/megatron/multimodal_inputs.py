@@ -24,10 +24,6 @@ def _validate_no_literal_visual_tokens(
     model: torch.nn.Module,
 ) -> None:
     """Reject literal visual special tokens outside real image/video spans."""
-    if not (
-        hasattr(model, "image_token_id") and hasattr(model, "vision_start_token_id")
-    ):
-        return
     token_types = mm_token_type_ids.to(device=input_ids.device)
     active = attention_mask.bool()
     visual = input_ids == model.image_token_id

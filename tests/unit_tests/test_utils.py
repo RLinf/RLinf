@@ -4491,11 +4491,15 @@ def test_process_single_image_cache_precision_and_cpu_device():
 
         def __call__(self, images, **kwargs):
             self.calls.append((images[0].size, kwargs))
+            grid = (
+                [[1, 2, 2]] if kwargs["size"]["longest_edge"] < 50000 else [[1, 4, 4]]
+            )
+            rows = grid[0][1] * grid[0][2]
             return {
                 "pixel_values": (
-                    torch.arange(256, dtype=torch.float32) / 255.0
-                ).reshape(16, 16),
-                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                    torch.arange(rows * 16, dtype=torch.float32) / 255.0
+                ).reshape(rows, 16),
+                "image_grid_thw": torch.tensor(grid),
             }
 
     buf = io.BytesIO()
@@ -4503,15 +4507,23 @@ def test_process_single_image_cache_precision_and_cpu_device():
     raw, ip, cache = buf.getvalue(), FakeImageProc(), {}
 
     px1, grid1, ntok1 = process_single_image(
-        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=2
+        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=4
     )
     px2, _, _ = process_single_image(
-        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=2
+        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=4
     )
     assert px1.dtype == torch.float16 and px1 is px2 and len(ip.calls) == 1
     assert ip.calls[0][1]["device"] == "cpu"
     assert ip.calls[0][1]["size"] == {"shortest_edge": 56 * 56, "longest_edge": 100000}
     assert ntok1 == 4 and grid1.tolist() == [[1, 4, 4]]
+
+    # Changing pixel policy on a shared cache must miss instead of returning stale tensors.
+    ip_small = FakeImageProc(longest=10000)
+    px3, grid3, ntok3 = process_single_image(
+        raw, ip_small, dtype=torch.float16, cache=cache, cache_max_items=4
+    )
+    assert px3 is not px1 and ntok3 == 1 and grid3.tolist() == [[1, 2, 2]]
+    assert len(ip_small.calls) == 1 and len(cache) == 2
 
     class DegenerateImageProc(FakeImageProc):
         def __call__(self, images, **kwargs):

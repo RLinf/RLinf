@@ -229,18 +229,36 @@ else:
                     self.server_args.disable_fast_image_processor = saved
 
         async def process_mm_data_async(
-            self, image_data, input_text, request_obj, **kwargs
+            self,
+            image_data,
+            input_text,
+            request_obj,
+            *,
+            audio_data=None,
+            video_data=None,
+            max_req_input_len=None,
+            **kwargs,
         ):
+            forward_kwargs = dict(kwargs)
+            if audio_data is not None:
+                forward_kwargs["audio_data"] = audio_data
+            if video_data is not None:
+                forward_kwargs["video_data"] = video_data
+            if max_req_input_len is not None:
+                forward_kwargs["max_req_input_len"] = max_req_input_len
+
             params = getattr(request_obj, "sampling_params", None) or {}
             spans = (params.get("custom_params") or {}).get(IMAGE_SPANS_PARAM)
             if spans is None:
                 return await super().process_mm_data_async(
-                    image_data, input_text, request_obj, **kwargs
+                    image_data, input_text, request_obj, **forward_kwargs
                 )
             if (
                 not isinstance(input_text, list)
                 or request_obj.video_data
                 or request_obj.audio_data
+                or video_data
+                or audio_data
                 or any(isinstance(image, dict) for image in image_data or [])
             ):
                 raise ValueError(
@@ -264,6 +282,8 @@ else:
             max_items = self._aligned_item_cache_max_items
             can_cache_all = (
                 bool(image_data)
+                and not audio_data
+                and not video_data
                 and not kwargs
                 and max_items > 0
                 and all(_is_inline_cacheable_image(im) for im in image_data)
@@ -275,7 +295,7 @@ else:
                         image_data,
                         self._tokenizer.decode(markers * len(validated)),
                         request_obj,
-                        **kwargs,
+                        **forward_kwargs,
                     )
                 finally:
                     _ALIGNED_CPU_PREPROCESS.reset(token)
@@ -306,7 +326,7 @@ else:
                         miss_images,
                         self._tokenizer.decode(markers * len(miss_images)),
                         request_obj,
-                        **kwargs,
+                        **forward_kwargs,
                     )
                 finally:
                     _ALIGNED_CPU_PREPROCESS.reset(token)

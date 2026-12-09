@@ -369,12 +369,14 @@ In multi-turn visual agent RL, mismatched image preprocessing between SGLang rol
 
       Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]``.
 
-   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``): ``CUDA_VISIBLE_DEVICES=0,1`` runs both SGLang rollout checks and Megatron-Bridge Actor/Critic updates, while ``CUDA_VISIBLE_DEVICES=0`` runs SGLang rollout checks only and skips Actor/Critic updates (both exit ``0`` on success):
+   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``):
 
    .. code-block:: bash
 
       CUDA_VISIBLE_DEVICES=0,1 bash tests/parity_tests/qwen35_image_alignment/run.sh \
           rollout.model.model_path=./Qwen3.5-4B
+
+   With two GPUs (``CUDA_VISIBLE_DEVICES=0,1``), the script runs both SGLang rollout checks and Megatron-Bridge Actor/Critic updates. With one GPU (``CUDA_VISIBLE_DEVICES=0``), it runs SGLang rollout checks only and skips Actor/Critic updates. Both modes exit ``0`` on success.
 
 4. Configure and Launch
 -----------------------

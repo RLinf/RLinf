@@ -72,6 +72,8 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
     actor.transformer_config = SimpleNamespace(sequence_parallel=False)
     identity_model = torch.nn.Identity()
     identity_model.post_process = False
+    identity_model.image_token_id = 99
+    identity_model.vision_start_token_id = 98
     actor.model = [identity_model]
     actor.cfg = OmegaConf.create(
         {
@@ -118,7 +120,7 @@ def test_run_forward_backward_prepares_multimodal_inputs(monkeypatch):
     grid = torch.tensor([[1, 2, 2]])
     actor.run_forward_backward(
         {
-            "input_ids": [torch.tensor([10, 11, 12, 13])],
+            "input_ids": [torch.tensor([98, 99, 12, 13])],
             "attention_mask": [torch.ones(4)],
             "multi_modal_inputs": [
                 {
@@ -183,6 +185,7 @@ def test_ma_megatron_critic_forward_step_packing_and_multimodal(
     )
 
     def fake_custom_forward(model, **kwargs):
+        captured.clear()
         captured.update(
             {
                 "input_ids_ndim": kwargs["input_ids"].ndim,
@@ -191,12 +194,17 @@ def test_ma_megatron_critic_forward_step_packing_and_multimodal(
                 "has_packed_params": kwargs["packed_seq_params"] is not None,
             }
         )
+        for key in ("pixel_values", "image_grid_thw", "mm_token_type_ids"):
+            if key in kwargs:
+                captured[key] = kwargs[key]
         total = int(kwargs["packed_seq_params"].cu_seqlens_q[-1].item())
         return torch.arange(total, dtype=torch.float32).reshape(1, total, 1)
 
     critic.custom_forward = fake_custom_forward
     model = torch.nn.Module()
     model.post_process = True
+    model.image_token_id = 99
+    model.vision_start_token_id = 98
     batch = {
         "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5])],
         "response_mask": [
@@ -213,27 +221,31 @@ def test_ma_megatron_critic_forward_step_packing_and_multimodal(
         "has_packed_params": True,
     }
     if packs_inputs:
-        from rlinf.hybrid_engines.megatron import multimodal_inputs as mm_inputs_mod
-
-        mm_calls = 0
-
-        def fake_ragged_mm(batch_in, mod, rows, *, aligned_mode=True):
-            nonlocal mm_calls
-            mm_calls += 1
-            tokens, mask, _, packed_params = orig_prepare(rows, mod)
-            return {
-                "input_ids": tokens,
-                "attention_mask": mask,
-                "position_ids": None,
-                "packed_seq_params": packed_params,
-            }
-
-        monkeypatch.setattr(mm_inputs_mod, "ragged_multimodal_inputs", fake_ragged_mm)
+        pixels = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+        grid = torch.tensor([[1, 2, 2]])
+        mm_batch = {
+            "input_ids": [torch.tensor([98, 99, 3]), torch.tensor([4, 5])],
+            "response_mask": [
+                torch.tensor([False, False, True]),
+                torch.tensor([False, True]),
+            ],
+            "multi_modal_inputs": [
+                {
+                    "pixel_values": pixels,
+                    "image_grid_thw": grid,
+                    "mm_token_type_ids": torch.tensor([0, 1, 0], dtype=torch.uint8),
+                },
+                None,
+            ],
+        }
         prepare_calls = 0
-        output, collect = critic.get_forward_step_func()(
-            iter([{**batch, "multi_modal_inputs": [None, None]}]), model
-        )
-        assert len(collect(output)) == 2 and mm_calls == 1 and prepare_calls == 0
+        output, collect = critic.get_forward_step_func()(iter([mm_batch]), model)
+        assert len(collect(output)) == 2 and prepare_calls == 0
+        assert captured["has_attention_mask"] is True
+        assert captured["has_position_ids"] is False
+        assert torch.equal(captured["pixel_values"], pixels)
+        assert torch.equal(captured["image_grid_thw"], grid)
+        assert captured["mm_token_type_ids"].tolist() == [[0, 1, 0], [0, 0, 0]]
 
 
 class TestExtractVersionedTrajectoryRecords:

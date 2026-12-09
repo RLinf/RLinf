@@ -653,8 +653,17 @@ def test_aligned_qwen_processor_per_image_lru_cache(qwen_image_processor, monkey
         )
 
     ids1, sp1 = build_prompt([w1])
-    out1 = asyncio.run(processor.process_mm_data_async([img1], ids1, make_req(sp1)))
+    out1 = asyncio.run(
+        processor.process_mm_data_async(
+            [img1],
+            ids1,
+            make_req(sp1),
+            audio_data=None,
+            max_req_input_len=4096,
+        )
+    )
     assert call_img_counts == [1]
+    assert len(processor._aligned_item_cache) == 1
     assert [it.offsets for it in out1.mm_items] == [[(sp1[0][0], sp1[0][1] - 1)]]
 
     # Simulate SGLang Scheduler.release_features() clearing outgoing request tensors.
@@ -662,10 +671,17 @@ def test_aligned_qwen_processor_per_image_lru_cache(qwen_image_processor, monkey
 
     ids2, sp2 = build_prompt([w1, w2])
     out2 = asyncio.run(
-        processor.process_mm_data_async([img1, img2], ids2, make_req(sp2))
+        processor.process_mm_data_async(
+            [img1, img2],
+            ids2,
+            make_req(sp2),
+            audio_data=None,
+            max_req_input_len=4096,
+        )
     )
     # Turn 2 only misses on img2, so HuggingFace processor saw [1, 1] images total.
     assert call_img_counts == [1, 1]
+    assert len(processor._aligned_item_cache) == 2
     assert [it.offsets for it in out2.mm_items] == [[(s, e - 1)] for s, e in sp2]
     assert torch.equal(out2.mm_items[0].feature.cpu(), px1)
     assert torch.equal(out2.mm_items[1].feature.cpu(), px2)
@@ -675,7 +691,13 @@ def test_aligned_qwen_processor_per_image_lru_cache(qwen_image_processor, monkey
     ids3 = [99, 98, *ids3]
     sp3 = [[s + 2, e + 2] for s, e in sp3]
     out3 = asyncio.run(
-        processor.process_mm_data_async([img1, img2], ids3, make_req(sp3))
+        processor.process_mm_data_async(
+            [img1, img2],
+            ids3,
+            make_req(sp3),
+            audio_data=None,
+            max_req_input_len=4096,
+        )
     )
     assert call_img_counts == [1, 1]
     assert [it.offsets for it in out3.mm_items] == [[(s, e - 1)] for s, e in sp3]
