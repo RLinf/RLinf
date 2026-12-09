@@ -54,6 +54,17 @@ def _openpi_is_dsrl(cfg: DictConfig) -> bool:
     return str(openpi_cfg.get("task", "")).lower() == "dsrl"
 
 
+def _dsrl_chunk_reward(rewards: torch.Tensor) -> torch.Tensor:
+    """Reduce per-action rewards ``[B, chunk]`` to one critic reward per chunk, ``[B, 1]``.
+
+    DSRL trains the critic on chunk-level transitions: a chunk that reaches the goal is the terminal
+    transition whichever action inside it succeeded (reference: sparse ``-1`` per chunk, ``0`` on the
+    terminal chunk). Reading only the first action's reward gives a successful chunk a ``-1`` target
+    when the success happens after its first action.
+    """
+    return rewards.max(dim=-1, keepdim=True).values
+
+
 class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
@@ -362,7 +373,9 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         if use_dsrl:
             num_action_chunks = self.cfg.actor.model.get("num_action_chunks", 1)
             discount = gamma**num_action_chunks
-            rewards_for_bootstrap = batch["rewards"][:, 0:1].to(self.torch_dtype)
+            rewards_for_bootstrap = _dsrl_chunk_reward(batch["rewards"]).to(
+                self.torch_dtype
+            )
         else:
             discount = gamma
             rewards_for_bootstrap = (
