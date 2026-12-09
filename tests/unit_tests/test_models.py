@@ -38,7 +38,7 @@ import torch
 from omegaconf import OmegaConf
 from safetensors.torch import load_file, save_file
 
-from rlinf.algorithms.losses import compute_ppo_critic_loss
+from rlinf.algorithms.losses import compute_ppo_actor_loss, compute_ppo_critic_loss
 from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
 from rlinf.algorithms.refl_scorers import build_refl_scorer, register_refl_scorer
 from rlinf.config import SupportedModel, validate_embodied_cfg
@@ -46,6 +46,7 @@ from rlinf.envs.action_utils import prepare_actions
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
+from rlinf.models.embodiment.go2_policy import Go2Policy
 from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
 from rlinf.models.embodiment.modules.rlt_token_transformer import (
     RLTTokenTransformer,
@@ -98,6 +99,223 @@ from toolkits.openwam.export_checkpoint import (
     export_checkpoint,
     infer_step,
 )
+
+
+@pytest.mark.parametrize("seed", [None, 0, "0"])
+def test_hf_rollout_training_seed_controls_checkpoint_sampling(tmp_path, seed):
+    from rlinf.utils.utils import get_rng_state, set_rng_state
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    checkpoint = tmp_path / "policy.pt"
+    torch.save({"model_state_dict": Go2Policy().state_dict()}, checkpoint)
+    cfg = OmegaConf.create(
+        {"actor": {"seed": seed}, "runner": {}, "rollout": {"model": {}}}
+    )
+    config_dir = (
+        Path(__file__).resolve().parents[2] / "examples/embodiment/config/model"
+    )
+    model_cfg = OmegaConf.load(config_dir / "go2_policy.yaml")
+    model_cfg.load_to_device = False
+    model_cfg.model_path = str(checkpoint)
+    if seed is not None:
+        cfg.rollout.seed = "${actor.seed}"
+    previous_rng = get_rng_state()
+    try:
+        actions = []
+        for rank, inherited_seed in ((0, 111), (0, 222), (1, 111)):
+            torch.manual_seed(inherited_seed)
+            worker = object.__new__(MultiStepRolloutWorker)
+            worker._rank = rank
+            worker.device = 0
+            worker.cfg = cfg
+            worker.model_cfg = model_cfg
+            worker.algorithm_cfg = {}
+            worker.enable_train = True
+            worker.enable_opd = worker.enable_dagger = False
+            worker.enable_prefix = worker.enable_rlt = worker.enable_offload = False
+            worker.enable_cuda_graph = worker.value_only_bootstrap = False
+            worker.expert_model = worker.rlt_feature_model = None
+            worker.init_worker()
+            sampled, _ = worker.hf_model.predict_action_batch(
+                {"states": torch.zeros(4, 235)}
+            )
+            actions.append(sampled)
+        assert torch.equal(actions[0], actions[1]) == (seed is not None)
+        assert torch.equal(actions[0], actions[2]) == (seed is None)
+    finally:
+        set_rng_state(previous_rng)
+
+
+def test_go2_worker_uses_deterministic_evaluation_unless_sampling_is_requested():
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    worker = object.__new__(MultiStepRolloutWorker)
+    worker._accelerator_type = None
+    worker._timer_metrics = {}
+    worker.model_cfg = OmegaConf.create({"model_type": "go2_policy"})
+    worker.algorithm_cfg = {}
+    worker.hf_model = Go2Policy()
+    worker.expert_model = None
+    worker.enable_dagger = False
+    worker._eval_sampling_params = {}
+    obs = {"states": torch.zeros(4, 235)}
+    mean = worker.hf_model.actor(obs["states"]).unsqueeze(1)
+    deterministic, _ = worker.predict(obs, mode="eval")
+    torch.testing.assert_close(deterministic, mean, rtol=0, atol=0)
+    worker._eval_sampling_params = {"do_sample": True}
+    sampled, _ = worker.predict(obs, mode="eval")
+    assert not torch.equal(sampled, mean)
+
+
+@pytest.mark.parametrize("layout", ["monolithic", "split"])
+@pytest.mark.parametrize("missing_actor_weight", [False, True])
+@pytest.mark.parametrize("checkpoint_log_std", [False, True])
+def test_go2_evaluator_restores_actor_and_std(
+    tmp_path, layout, missing_actor_weight, checkpoint_log_std
+):
+    from examples.embodiment.go2_abc._evaluate_runtime import (
+        _load_runner_checkpoint_compat,
+    )
+
+    def module():
+        model = torch.nn.Module()
+        model.mlp = torch.nn.Sequential(torch.nn.Linear(3, 2))
+        return model
+
+    actor, critic = module(), module()
+    actor.distribution = torch.nn.Module()
+    target_std = "std_param" if checkpoint_log_std else "log_std_param"
+    actor.distribution.register_parameter(
+        target_std, torch.nn.Parameter(torch.zeros(2))
+    )
+
+    class SplitRunner:
+        device = "cpu"
+        alg = SimpleNamespace(actor=actor, critic=critic)
+
+        def load(self, path, map_location, strict=True):
+            state = torch.load(path, map_location=map_location, weights_only=True)
+            actor.load_state_dict(state["actor_state_dict"], strict=strict)
+            critic.load_state_dict(state["critic_state_dict"], strict=strict)
+
+    runner = SplitRunner()
+    actor_mlp = module().mlp.state_dict()
+    critic_mlp = module().mlp.state_dict()
+    if missing_actor_weight:
+        del actor_mlp["0.weight"]
+    std = torch.tensor([0.25, 0.5])
+    source_std = "log_std" if checkpoint_log_std else "std"
+    std_value = std.log() if checkpoint_log_std else std
+    if layout == "monolithic":
+        state = {
+            "model_state_dict": {
+                **{f"actor.{k}": v for k, v in actor_mlp.items()},
+                **{f"critic.{k}": v for k, v in critic_mlp.items()},
+                source_std: std_value,
+            }
+        }
+    else:
+        state = {
+            "actor_state_dict": {
+                **{f"mlp.{k}": v for k, v in actor_mlp.items()},
+                f"distribution.{source_std}_param": std_value,
+            },
+            "critic_state_dict": {f"mlp.{k}": v for k, v in critic_mlp.items()},
+        }
+    checkpoint = tmp_path / "checkpoint.pt"
+    torch.save(state, checkpoint)
+    if missing_actor_weight:
+        with pytest.raises(RuntimeError, match=r"mlp\.0\.weight"):
+            _load_runner_checkpoint_compat(runner, str(checkpoint))
+    else:
+        _load_runner_checkpoint_compat(runner, str(checkpoint))
+        torch.testing.assert_close(actor.mlp.state_dict(), actor_mlp)
+        torch.testing.assert_close(critic.mlp.state_dict(), critic_mlp)
+        torch.testing.assert_close(
+            getattr(actor.distribution, target_std),
+            std if checkpoint_log_std else std.log(),
+        )
+
+
+@pytest.mark.parametrize("source", ["episodes", "summary"])
+@pytest.mark.parametrize("token", ["NaN", "1e999", "-1e999"])
+def test_go2_evaluator_rejects_nonfinite_measurements(tmp_path, source, token):
+    import json
+
+    from examples.embodiment.go2_abc.evaluate import MIN_EPISODES, TASKS, read_episodes
+
+    task = TASKS["A"]
+    folder = tmp_path / task.name
+    folder.mkdir()
+    row = {
+        "task_id": task.task_id,
+        "family_id": task.family_id,
+        "episode_success": False,
+        "mean_lin_vel_error_xy": 0.25,
+    }
+    summary = {
+        "train_task": task.name,
+        "eval_task": task.gym_id,
+        "num_episodes": MIN_EPISODES,
+        "success_rate": 0.0,
+        "mean_lin_vel_error": 0.25,
+    }
+    episodes = [row] * MIN_EPISODES
+    if source == "episodes":
+        episodes[0] = dict(row, mean_lin_vel_error_xy="invalid")
+    sidecar = (
+        dict(summary, mean_lin_vel_error="invalid") if source == "summary" else summary
+    )
+    (folder / f"{task.name}.json").write_text(
+        json.dumps({"summary": summary, "episodes": episodes}).replace(
+            '"invalid"', token
+        )
+    )
+    (folder / "summary.json").write_text(
+        json.dumps({task.name: sidecar}).replace('"invalid"', token)
+    )
+    with pytest.raises(ValueError, match=f"Nonfinite evaluation measurement {token}"):
+        read_episodes(tmp_path, task, task.name)
+
+
+def test_go2_checkpoint_rejects_pickled_module(tmp_path):
+    checkpoint = tmp_path / "policy.pt"
+    torch.save({"extra": torch.nn.Identity()}, checkpoint)
+    with pytest.raises(pickle.UnpicklingError):
+        Go2Policy(str(checkpoint))
+
+
+@pytest.mark.parametrize("wrapped", [True, False], ids=["rsl", "rlinf"])
+def test_go2_checkpoint_supports_ppo_update_and_analytical_kl(tmp_path, wrapped):
+    checkpoint = tmp_path / "policy.pt"
+    weights = Go2Policy().state_dict()
+    torch.save({"model_state_dict": weights} if wrapped else weights, checkpoint)
+    policy = Go2Policy(str(checkpoint))
+    torch.testing.assert_close(policy.state_dict(), weights, rtol=0, atol=0)
+    actor_before = policy.actor[0].weight.detach().clone()
+    critic_before = policy.critic[0].weight.detach().clone()
+    observations = torch.randn(8, 235)
+    _, rollout = policy.predict_action_batch({"states": observations})
+    batch = {key: value.clone() for key, value in rollout["forward_inputs"].items()}
+    output = policy(forward_inputs=batch)
+    torch.testing.assert_close(output["kl_divergence"], torch.zeros(8))
+    actor_loss, _ = compute_ppo_actor_loss(
+        output["logprobs"].sum(-1),
+        rollout["prev_logprobs"].clone().sum(-1),
+        0.2,
+        0.2,
+        torch.ones(8),
+    )
+    previous = rollout["prev_values"].clone()
+    critic_loss, _ = compute_ppo_critic_loss(
+        output["values"], previous + 1, previous, 0.2, 10.0
+    )
+    optimizer = torch.optim.Adam(policy.parameters(), lr=3e-4)
+    (actor_loss + critic_loss).backward()
+    optimizer.step()
+    assert not torch.equal(policy.actor[0].weight, actor_before)
+    assert not torch.equal(policy.critic[0].weight, critic_before)
+    assert (policy(forward_inputs=batch)["kl_divergence"] > 0).all()
 
 
 @pytest.mark.parametrize("layout", ["hwc", "chw"])
