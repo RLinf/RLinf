@@ -78,7 +78,7 @@ Run XRoboToolkit PC Service and the RLinf publisher on the Tianji control host. 
 
       Leave the publisher running. Release the controller from the hold utility, robot server or Marvin Platform. Use the probe to check both arms. Confirm the E-stop, joint mapping and CCS-680 model before starting collection.
 
-      Run from the repository root with the station model at ``../tianji-runtime/models/marvin/marvin_dual.mujoco.xml``, or export ``TIANJI_FRONT_MODEL`` in the second terminal with the model's absolute path. For a custom controller profile, export ``TIANJI_PROFILE`` in that terminal and use the same file with the probe's ``--profile`` option.
+      In ``realworld_tianji_collect_data_pico_real.yaml``, set ``startup_front_model`` to the absolute path of ``marvin_dual.mujoco.xml`` on the control host. For a custom controller profile, export ``TIANJI_PROFILE`` in the second terminal and use the same file with the probe's ``--profile`` option.
 
       At startup both arms return to the front preset and both grippers receive a 100 mm opening target. Clear the return path and release both Grips before starting collection.
 
@@ -112,19 +112,19 @@ Start a dedicated Ray cluster. Use the GPU host as rank 0 and the control host a
    export RAY_ADDRESS="<gpu-ip>:6389"
    RLINF_NODE_RANK=1 ray start --address="$RAY_ADDRESS"
 
-On the GPU host, point RLinf at the control host's Python and source checkout. Set the model path and normalization statistics from the same fine-tuning run.
+On the GPU host, point RLinf at the control host's Python and source checkout.
 
 .. code-block:: bash
 
    export RAY_ADDRESS="<gpu-ip>:6389"
    export TIANJI_NUC_PYTHON="<control-host-venv>/bin/python"
    export TIANJI_NUC_REPO="<control-host-rlinf-checkout>"
-   export TIANJI_PI0_MODEL_PATH="<model-directory>"
-   export TIANJI_PI0_NORM_STATS="<norm-stats-json>"
 
-On the GPU host, export ``TIANJI_SDK_ROOT`` and ``TIANJI_FRONT_MODEL`` to the SDK and station-model paths on the control host. If the station uses a custom profile, export ``TIANJI_PROFILE`` to its path on the control host.
+On the GPU host, export ``TIANJI_SDK_ROOT`` with the SDK path on the control host. If the station uses a custom profile, export ``TIANJI_PROFILE`` to its path on the control host.
 
-Check that the starting poses in ``realworld_dual_tianji_openpi_pi0_eval.yaml`` match your checkpoint and fixture. The arms return to the collection preset, adjust the right wrist view and hold for three seconds. After checking the work area, E-stop, gripper clearance and arm mapping, run one chunk of four 14-dimensional actions.
+In ``realworld_dual_tianji_openpi_pi0_eval.yaml``, use GPU-host paths for ``model_path`` (the Pi0 checkpoint directory) and ``norm_stats_path`` (the matching ``norm_stats.json``). Set ``startup_front_model`` to the absolute path of the MuJoCo XML file on the control host.
+
+Check that the starting poses match your checkpoint and fixture. The arms return to the collection preset, adjust the right wrist view and hold for three seconds. After checking the work area, E-stop, gripper clearance and arm mapping, run one chunk of four 14-dimensional actions.
 
 .. code-block:: bash
 

@@ -34,7 +34,7 @@ cluster:
             confirmed_robot_model: CCS-680
             front_gripper_aperture_m: 0.10
             # Return once before enabling PICO preview, using the station's collision model.
-            startup_front_model: ${oc.env:TIANJI_FRONT_MODEL,../tianji-runtime/models/marvin/marvin_dual.mujoco.xml}
+            startup_front_model: /path/to/model  # MuJoCo XML on the control host.
 
 runner:
   task_type: embodied

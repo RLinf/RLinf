@@ -39,7 +39,7 @@ cluster:
             collection_start_tcp:
               - [0.189574689, 0.268116295, -0.368153542, -0.000121415, 0.000383905, -0.511457443]
               - [0.189568520, -0.267254233, -0.366884619, -0.000133378, -0.003708842, 0.516149700]
-            startup_front_model: ${oc.env:TIANJI_FRONT_MODEL}
+            startup_front_model: /path/to/model  # MuJoCo XML on the control host.
             front_gripper_aperture_m: 0.10
             post_front_reset_delay_s: 3.0
             # Right TCP local +Y 5 deg from FRONT, with the same target XYZ.
@@ -107,7 +107,7 @@ rollout:
   collect_transitions: false
   collect_prev_infos: false
   model:
-    model_path: ${oc.env:TIANJI_PI0_MODEL_PATH}
+    model_path: /path/to/model  # Pi0 checkpoint directory on the GPU host.
     precision: bf16
     pi05: false
     action_dim: 14
@@ -126,4 +126,4 @@ rollout:
       wrist_image_key: extra_view_image
       extra_delta_transform: false
       output_action_dim: 14
-      norm_stats_path: ${oc.env:TIANJI_PI0_NORM_STATS}
+      norm_stats_path: /path/to/model  # norm_stats.json from the same fine-tuning run.

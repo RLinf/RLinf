@@ -78,7 +78,7 @@ PICO 手柄遥操作
 
       保持发布器运行，退出占用控制柜的持位工具、机器人服务或 Marvin Platform。用前面的 ``--probe`` 命令读取双臂反馈，现场确认急停、关节映射和 CCS-680 型号。
 
-      从仓库根目录启动采集。站点模型默认位于 ``../tianji-runtime/models/marvin/marvin_dual.mujoco.xml``，如需更换模型，在第二个终端用 ``export TIANJI_FRONT_MODEL`` 导出模型的绝对路径。使用自定义控制器配置时，在同一终端用 ``export TIANJI_PROFILE`` 导出文件路径，探测时用 ``--profile`` 指向同一文件。
+      在 ``realworld_tianji_collect_data_pico_real.yaml`` 中，把 ``startup_front_model`` 改为控制机上 ``marvin_dual.mujoco.xml`` 的绝对路径。使用自定义控制器配置时，在第二个终端用 ``export TIANJI_PROFILE`` 导出文件路径，探测时用 ``--profile`` 指向同一文件。
 
       启动采集时，双臂会自动回到正面预备位，两个夹爪的目标开度均为 100 mm。清空回位路径、松开两侧握键后，在第二个终端运行采集命令。
 
@@ -112,19 +112,19 @@ GPU 主机负责推理，天机控制机负责环境。两台机器检出同一�
    export RAY_ADDRESS="<gpu-ip>:6389"
    RLINF_NODE_RANK=1 ray start --address="$RAY_ADDRESS"
 
-在 GPU 主机上填写控制机的 Python 与 RLinf 路径，并指定同一次微调得到的模型目录和归一化文件。
+在 GPU 主机上填写控制机的 Python 和 RLinf 路径。
 
 .. code-block:: bash
 
    export RAY_ADDRESS="<gpu-ip>:6389"
    export TIANJI_NUC_PYTHON="<control-host-venv>/bin/python"
    export TIANJI_NUC_REPO="<control-host-rlinf-checkout>"
-   export TIANJI_PI0_MODEL_PATH="<model-directory>"
-   export TIANJI_PI0_NORM_STATS="<norm-stats-json>"
 
-在 GPU 主机上用 ``export`` 导出 ``TIANJI_SDK_ROOT`` 和 ``TIANJI_FRONT_MODEL``，分别指向控制机上的 SDK 和站点模型。使用自定义控制器配置时，也要导出 ``TIANJI_PROFILE``，指向控制机上的配置文件。
+在 GPU 主机上导出 ``TIANJI_SDK_ROOT``，指向控制机上的 SDK 目录。使用自定义控制器配置时，也要导出 ``TIANJI_PROFILE``，指向控制机上的配置文件。
 
-核对 ``realworld_dual_tianji_openpi_pi0_eval.yaml`` 中的双臂起始位姿，确保与训练数据和当前工位一致。双臂先回到采集起姿，调整右腕视角并持位三秒。确认工作区、急停、夹爪间隙和左右臂映射后运行评估。模型推理一次，双臂依次执行 4 个动作，每个动作包含 14 个目标值。
+在 ``realworld_dual_tianji_openpi_pi0_eval.yaml`` 中，``model_path`` 和 ``norm_stats_path`` 分别填 GPU 主机上的 π0 权重目录和配套的 ``norm_stats.json`` 文件路径。``startup_front_model`` 填控制机上 MuJoCo XML 文件的绝对路径。
+
+核对双臂起始位姿，确保与训练数据和当前工位一致。双臂先回到采集起姿，调整右腕视角并持位三秒。确认工作区、急停、夹爪间隙和左右臂映射后运行评估。模型推理一次，双臂依次执行 4 个动作，每个动作包含 14 个目标值。
 
 .. code-block:: bash
 
