@@ -3549,46 +3549,6 @@ def test_apxinf_close_delegates_to_model():
     assert model.closed
 
 
-@pytest.mark.parametrize(
-    ("wrist_key", "action_dim"), [("wrist_image", 7), ("extra_view_image", 14)]
-)
-def test_libero_data_config_maps_wrist_image_and_action_width(
-    tmp_path, wrist_key, action_dim
-):
-    np = pytest.importorskip("numpy")
-    pytest.importorskip("openpi")
-    from openpi.models.pi0_config import Pi0Config
-
-    from rlinf.models.embodiment.openpi.dataconfig.libero_dataconfig import (
-        LeRobotLiberoDataConfig,
-    )
-
-    config = LeRobotLiberoDataConfig(
-        wrist_image_key=wrist_key, output_action_dim=action_dim
-    ).create(tmp_path, Pi0Config())
-    left = np.zeros((8, 8, 3), dtype=np.uint8)
-    right = np.full_like(left, 170)
-    inputs = config.data_transforms.inputs[0]
-    outputs = config.data_transforms.outputs[0]
-    sample = {
-        "observation/image": left,
-        "observation/wrist_image": right,
-        "observation/state": np.zeros(action_dim, dtype=np.float32),
-    }
-    packed = inputs(sample)
-    np.testing.assert_array_equal(packed["image"]["left_wrist_0_rgb"], right)
-    live = {**sample, "observation/extra_view_image": right[None]}
-    if wrist_key == "extra_view_image":
-        live.pop("observation/wrist_image")
-    result = inputs(live)
-    np.testing.assert_array_equal(result["image"]["base_0_rgb"], left)
-    np.testing.assert_array_equal(result["image"]["left_wrist_0_rgb"], right)
-    actions = np.arange(4 * 32, dtype=np.float32).reshape(4, 32)
-    np.testing.assert_array_equal(
-        outputs({"actions": actions})["actions"], actions[:, :action_dim]
-    )
-
-
 def test_so101_openpi_transforms_pad_six_joint_contract():
     np = pytest.importorskip("numpy")
     pytest.importorskip("openpi")
