@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..discovery import RobotConfig
+from ..discovery.autoconfig import resolve_robot_ip
 from ..parts.cameras import Camera
 from ..parts.end_effectors import EndEffector
 from ..robot import Robot
@@ -34,7 +35,7 @@ class UR5eRobot(Robot):
     def build_arms(
         cls,
         *,
-        robot_ip: str,
+        robot_ip: Optional[str],
         node_rank: Optional[int],
         backend: Optional[str] = None,
         frequency: float = 500.0,
@@ -53,6 +54,12 @@ class UR5eRobot(Robot):
         controller_node = (
             node_rank if controller_node_rank is None else controller_node_rank
         )
+        if robot_ip is None and controller_node is not None:
+            robot_ip = resolve_robot_ip(controller_node, robot_type=cls.ROBOT_TYPE)
+        if not robot_ip:
+            raise ValueError(
+                f"UR5e needs robot_ip or a UR5e address on controller node {controller_node}."
+            )
         arm = Arm.backend(backend or cls.BACKEND).declare(
             robot_ip,
             frequency=frequency,
@@ -88,7 +95,7 @@ class UR5eRobot(Robot):
     def build(
         cls,
         *,
-        robot_ip: str,
+        robot_ip: Optional[str],
         node_rank: Optional[int],
         backend: Optional[str] = None,
         frequency: float = 500.0,

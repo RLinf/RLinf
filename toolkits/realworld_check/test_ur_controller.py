@@ -24,6 +24,7 @@ running controller.
 """
 
 import argparse
+import signal
 import time
 from collections.abc import Iterable, Iterator
 
@@ -193,7 +194,11 @@ def main() -> None:
     except KeyboardInterrupt:
         logger.info("Interrupted; stopping the UR servo session.")
     finally:
-        robot.disconnect()
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            robot.disconnect()
+        finally:
+            signal.signal(signal.SIGINT, previous)
 
 
 if __name__ == "__main__":

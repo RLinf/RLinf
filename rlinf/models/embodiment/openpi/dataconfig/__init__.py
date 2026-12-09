@@ -287,6 +287,7 @@ _CONFIGS = [
         log_interval=5,
         save_interval=250,
     ),
+    # UR5e shares the Franka transforms but uses its own dataset and normalization statistics.
     TrainConfig(
         name="pi05_ur5e",
         model=pi0_config.Pi0Config(

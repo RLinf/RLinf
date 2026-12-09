@@ -14,7 +14,6 @@
 
 """UR e-Series position servo through ``ur_rtde``."""
 
-import ipaddress
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -24,11 +23,18 @@ from typing import Any, ClassVar, Optional
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
-from rlinf.robotics.parts.base import Action, Features, Observation
+from rlinf.robotics.parts.base import (
+    Action,
+    FaultLevel,
+    Features,
+    HealthStatus,
+    Observation,
+)
 from rlinf.robotics.parts.claims import DeviceClaim
 from rlinf.utils.logging import get_logger
 
 from .base import Arm, BaseArm, CartesianCompliance
+from .franka import validated_robot_ip
 
 
 @dataclass
@@ -89,12 +95,7 @@ class URRTDEArm(BaseArm):
         lookahead_time: float = 0.1,
         gain: float = 300,
     ) -> None:
-        try:
-            ipaddress.ip_address(robot_ip)
-        except ValueError:
-            raise ValueError(
-                f"URRTDEArm requires a robot IP address, got {robot_ip!r}."
-            ) from None
+        robot_ip = validated_robot_ip(robot_ip, type(self).__name__)
         for name, value, low, high in (
             ("frequency", frequency, 0.0, 500.0),
             ("lookahead_time", lookahead_time, 0.03, 0.2),
@@ -194,6 +195,7 @@ class URRTDEArm(BaseArm):
                     "Could not fully close the failed UR connection."
                 )
             raise
+        self.report_health(None)
         return self._control
 
     def _check_error(self) -> None:
@@ -305,6 +307,13 @@ class URRTDEArm(BaseArm):
         with self._condition:
             if self._error is None:
                 self._error = error
+                self.report_health(
+                    HealthStatus(
+                        healthy=False,
+                        level=FaultLevel.UNRECOVERABLE_FAULT,
+                        error_message=str(error),
+                    )
+                )
             self._target = None
             self._stop.set()
             self._condition.notify_all()

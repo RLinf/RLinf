@@ -31,7 +31,6 @@ from rlinf.envs.real.utils.video import VideoPlayer
 from rlinf.robotics import RobotInfo, UR5eConfig, UR5eRobot
 from rlinf.robotics.actions import ActionKind, ActionPart
 from rlinf.robotics.parts.arms.base import BaseArm
-from rlinf.robotics.parts.arms.ur_rtde import URRTDEArm
 from rlinf.robotics.parts.cameras import CameraInfo
 from rlinf.robotics.parts.end_effectors import EndEffector
 from rlinf.scheduler import WorkerInfo
@@ -450,8 +449,9 @@ class URCollectionEnv(gym.Env):
         except BaseException:
             try:
                 # A remote target may be accepted before send_action returns here.
-                if isinstance(self._arm, URRTDEArm):
-                    self._arm.hold_if_servoing()
+                hold = getattr(self._arm, "hold_if_servoing", None)
+                if callable(hold):
+                    hold()
                     self._arm_was_driving = False
                 else:
                     self.hold_measured_pose()

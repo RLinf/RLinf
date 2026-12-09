@@ -6960,6 +6960,29 @@ def test_ur_declaration_and_observation_do_not_start_motion():
         )
 
 
+def test_ur_resolves_its_controller_address_on_the_selected_node():
+    from rlinf.robotics.robots.ur5e import UR5eRobot
+
+    def resource(kind, ip):
+        return SimpleNamespace(
+            type=kind, infos=[SimpleNamespace(config=SimpleNamespace(robot_ip=ip))]
+        )
+
+    resources = [resource("Franka", "10.0.0.1"), resource("UR5e", "10.0.0.2")]
+    settings = {"node_rank": 0, "controller_node_rank": 2}
+    with mock.patch("rlinf.scheduler.Cluster") as cluster:
+        lookup = cluster.return_value.get_node_info
+        lookup.return_value.hardware_resources = resources
+        arm = UR5eRobot.build_arms(robot_ip=None, **settings)["arm"]
+        lookup.assert_called_once_with(2)
+        assert (arm.node_rank, arm._robot_ip) == (2, "10.0.0.2")
+        resources.append(resource("UR5e", "10.0.0.3"))
+        with pytest.raises(ValueError, match="set robot_ip explicitly"):
+            UR5eRobot.build_arms(robot_ip=None, **settings)
+        arm = UR5eRobot.build_arms(robot_ip="10.0.0.3", **settings)["arm"]
+        assert arm._robot_ip == "10.0.0.3"
+
+
 def test_ur_state_reports_six_joints_and_a_quaternion(ur_arm):
     arm, made = ur_arm
     receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
@@ -7043,6 +7066,8 @@ def test_ur_rejects_invalid_servo_settings_before_connecting(settings):
 
 @pytest.mark.parametrize("failure", ["exception", "rejected"])
 def test_ur_servo_failures_surface_until_reconnect(ur_arm, failure):
+    from rlinf.robotics.parts.base import FaultLevel
+
     arm, made = ur_arm
     control_cls = made["rtde_control"].RTDEControlInterface
     control = control_cls.instances[-1]
@@ -7058,11 +7083,15 @@ def test_ur_servo_failures_surface_until_reconnect(ur_arm, failure):
         arm.get_state()
     with pytest.raises(RuntimeError, match="servo failed"):
         arm.send_action({"tcp_pose": target})
+    diagnosis = arm.diagnose()
+    assert not diagnosis.healthy and diagnosis.level == FaultLevel.UNRECOVERABLE_FAULT
+    assert diagnosis.error_message
     arm.disconnect()
     arm.disconnect()
     assert control.disconnect_count == 1
     arm.connect()
     assert arm.is_robot_up()
+    assert arm.diagnose().healthy
     assert control_cls.instances[-1].commands == []
 
 
