@@ -58,6 +58,21 @@ Cosmos3 SGLang 评测
 
 默认配置为 ``evaluations/libero/libero_spatial_cosmos3_eval_sglang.yaml``\ （每张 GPU 启动一个 SGLang server），按 GPU 数量与显存调整 ``env.eval.total_num_envs``\ （例如 8 卡设 ``128``）。转换 checkpoint 时已将 tokenizer 复制到 ``model_diffusers/text_tokenizer/``，评测阶段离线运行，无需访问 Hugging Face。
 
+使用已在运行的动作服务
+----------------------
+
+评测可以直接连接已经在运行的动作服务（本机或其他机器均可），服务端可以是任意实现了 ``POST /v1/actions/generations``、并使用下文 msgpack 请求与响应格式的推理引擎。此时 driver 不启动、也不关闭任何 server：
+
+.. code-block:: bash
+
+   export ACTION_SERVER_KEY=...   # 仅当服务校验 bearer token 时需要
+   bash evaluations/run_eval.sh libero libero_spatial_cosmos3_eval_sglang \
+     rollout.sglang.launch_server=false \
+     'rollout.sglang.server_urls=[http://10.0.0.5:8000]' \
+     rollout.sglang.api_key_env=ACTION_SERVER_KEY
+
+**命令说明：** 第 ``i`` 个 rollout worker 向 ``server_urls[i % len(server_urls)]`` 发请求，每个请求都带 ``Authorization: Bearer $ACTION_SERVER_KEY``。在运行命令的 shell 中 export 该变量。多机集群上请在 head 节点执行 ``ray start`` 之后再 export：RLinf 只把 ``ray start`` 之后新设置或修改的环境变量转发给其他节点上的 worker。若在 ``ray start`` 之前 export，只有自身 ``ray start`` 环境中已有该变量的节点能拿到，其他节点上的 rollout worker 会报错提示该变量未设置。也可以在每个节点执行 ``ray start`` 之前都 export 它。``rollout.sglang.server.batching_max_size`` 请设为该服务单次能接受的最大 batch，adapter 仍按它切分请求。
+
 .. dropdown:: SGLang 服务工作流程
 
    每张 GPU 启动一个 SGLang server 并绑定给对应的 rollout worker，单步推理按以下四步流转：
@@ -96,6 +111,10 @@ Cosmos3 SGLang 评测
         - 单次请求最多批处理的环境数（示例 ``8``，未设置时默认 ``1``）。
       * - ``rollout.sglang.http_timeout_s``
         - HTTP 超时秒数；扩散推理耗时较长，建议设为 ``600``。
+      * - ``rollout.sglang.server_urls``
+        - 已在运行的动作服务的 base URL 列表，需同时设置 ``launch_server: false``；为 ``null`` 时由 driver 启动 server。
+      * - ``rollout.sglang.api_key_env``
+        - 存放服务 bearer token 的环境变量名；为 ``null`` 时不发送 ``Authorization`` 头。
       * - ``env.eval.total_num_envs``
         - 并行环境数，按 GPU 数量与显存调整。
 

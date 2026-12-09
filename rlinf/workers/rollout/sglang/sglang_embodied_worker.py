@@ -18,7 +18,8 @@ server, no in-worker subprocess).
 
 Used by embodied sglang-convert-action models (e.g. DreamZero). The eval driver
 launches the ``sglang serve`` server group via
-:func:`launch_sglang_router_and_server` and pushes the server URLs to each
+:func:`launch_sglang_router_and_server`, or takes the running servers listed in
+``rollout.sglang.server_urls``, and pushes the server URLs to each
 rollout worker via :meth:`set_sglang_server_urls`; the worker picks the URL
 at its own rank (for N-server parallel throughput), loads the sglang action converter
 registered for ``rollout.model.model_type``, and is driven by
@@ -27,6 +28,7 @@ host its own HTTP server (the agent path uses
 :class:`SGLangAgentWorkerWithHTTPServer`).
 """
 
+import os
 from typing import Any, Literal, Optional
 
 import torch
@@ -43,8 +45,8 @@ class SGLangEmbodiedWorker(EmbodiedRolloutRouterWorker):
     http_service_name = "sglang server"
     missing_urls_error = (
         "sglang server URLs not set; the eval driver must call "
-        "rollout_group.set_sglang_server_urls(urls) (after "
-        "launch_sglang_router_and_server) before init_workers()."
+        "rollout_group.set_sglang_server_urls(urls) with the launched "
+        "servers or rollout.sglang.server_urls before init_workers()."
     )
 
     def __init__(
@@ -73,8 +75,27 @@ class SGLangEmbodiedWorker(EmbodiedRolloutRouterWorker):
         await super().init_worker()
         self.sglang_adapter = adapter_cls(self.cfg, self._rank)
 
+    @staticmethod
+    def _auth_headers(sglang_cfg: DictConfig) -> dict[str, str]:
+        """Return the bearer header named by ``rollout.sglang.api_key_env``."""
+        api_key_env = sglang_cfg.get("api_key_env", None)
+        if not api_key_env:
+            return {}
+        api_key = os.environ.get(api_key_env)
+        if not api_key:
+            raise RuntimeError(
+                f"rollout.sglang.api_key_env is {api_key_env!r}, but that "
+                "environment variable is unset or empty in the rollout worker; "
+                "export it in the shell that starts the eval (on a multi-node "
+                "cluster, after ray start on the head node)."
+            )
+        return {"Authorization": f"Bearer {api_key}"}
+
+    def _http_client_headers(self) -> dict[str, str]:
+        return self._auth_headers(self.cfg.rollout.get("sglang", {}))
+
     def set_sglang_server_urls(self, urls) -> None:
-        """Receive the sglang server URLs the driver launched."""
+        """Receive the server URLs the driver launched or was configured with."""
         self._set_http_server_urls(urls)
 
     def predict(

@@ -97,12 +97,17 @@ class EmbodiedRolloutRouterWorker(Worker):
             int(self._rank) % len(self._http_server_urls)
         ]
 
+    def _http_client_headers(self) -> dict[str, str]:
+        return {}
+
     async def init_worker(self) -> None:
         """Initialize the HTTP client after the driver supplies server URLs."""
         from rlinf.utils.http_client import InferenceHTTPClient
 
         self._init_http_server()
-        self.http_client = InferenceHTTPClient(self.http_server_url)
+        self.http_client = InferenceHTTPClient(
+            self.http_server_url, headers=self._http_client_headers()
+        )
         http_cfg = self.cfg.rollout.get(self.http_config_key, {})
         self._http_timeout_s = float(
             http_cfg.get("http_timeout_s", http_cfg.get("timeout_s", 120.0))
