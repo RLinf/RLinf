@@ -364,9 +364,10 @@ def register_loss_scale(name: str):
 def get_loss_scales(names: list[str]) -> list[Callable]:
     loss_scales = []
     for name in names:
-        if name not in LOSS_SCALE_REGISTRY:
+        key = name.lower()
+        if key not in LOSS_SCALE_REGISTRY:
             raise ValueError(f"Loss scale process {name} not registered")
-        loss_scales.append(LOSS_SCALE_REGISTRY[name])
+        loss_scales.append(LOSS_SCALE_REGISTRY[key])
     return loss_scales
 
 
@@ -385,7 +386,8 @@ def get_toolcall_parser(name: str) -> Callable:
     if not TOOLCALL_PARSER_REGISTRY:
         from rlinf.agents.tool_call import parsers  # noqa: F401
 
-    if name not in TOOLCALL_PARSER_REGISTRY:
+    key = name.lower()
+    if key not in TOOLCALL_PARSER_REGISTRY:
         raise ValueError(f"Toolcall parser {name} not registered")
-    cls = TOOLCALL_PARSER_REGISTRY[name]
+    cls = TOOLCALL_PARSER_REGISTRY[key]
     return cls()

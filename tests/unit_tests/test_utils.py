@@ -4252,3 +4252,192 @@ def test_safe_normalize_handles_single_valid_element():
     expected_std = multi_values[multi_mask].std()
     expected = (multi_values - 3.0) / (expected_std + 1e-5)
     torch.testing.assert_close(normalized_multi, expected)
+
+
+def test_activation_to_func_resolves_approx_gelu_and_openai_gelu():
+    from rlinf.config import activation_to_func, gelu_impl
+
+    x = torch.tensor([-1.5, 0.0, 1.5])
+    approx_fn = activation_to_func("approx-gelu")
+    torch.testing.assert_close(
+        approx_fn(x), torch.nn.functional.gelu(x, approximate="tanh")
+    )
+
+    openai_fn = activation_to_func("gelu", openai_gelu=True)
+    assert callable(openai_fn)
+    torch.testing.assert_close(openai_fn(x), gelu_impl(x))
+
+
+def test_megatron_config_builders_raise_value_errors(monkeypatch):
+    import dataclasses
+    import types
+
+    from rlinf.config import _build_model_parallel_config, build_transformer_config
+
+    if importlib.util.find_spec("megatron") is None:
+
+        @dataclasses.dataclass
+        class _FakeModelParallelConfig:
+            fp16: bool = False
+            bf16: bool = False
+
+        @dataclasses.dataclass
+        class _FakeTransformerConfig:
+            num_layers: int = 1
+
+        megatron = types.ModuleType("megatron")
+        core = types.ModuleType("megatron.core")
+        mp_mod = types.ModuleType("megatron.core.model_parallel_config")
+        mp_mod.ModelParallelConfig = _FakeModelParallelConfig
+        tf_pkg = types.ModuleType("megatron.core.transformer")
+        tf_mod = types.ModuleType("megatron.core.transformer.transformer_config")
+        tf_mod.TransformerConfig = _FakeTransformerConfig
+        utils_mod = types.ModuleType("megatron.core.utils")
+        utils_mod.init_method_normal = lambda std: None
+        utils_mod.scaled_init_method_normal = lambda std, num_layers: None
+        training = types.ModuleType("megatron.training")
+        gv_mod = types.ModuleType("megatron.training.global_vars")
+        gv_mod.get_timers = lambda: None
+        for name, mod in (
+            ("megatron", megatron),
+            ("megatron.core", core),
+            ("megatron.core.model_parallel_config", mp_mod),
+            ("megatron.core.transformer", tf_pkg),
+            ("megatron.core.transformer.transformer_config", tf_mod),
+            ("megatron.core.utils", utils_mod),
+            ("megatron.training", training),
+            ("megatron.training.global_vars", gv_mod),
+        ):
+            monkeypatch.setitem(sys.modules, name, mod)
+
+    with pytest.raises(ValueError, match="precision not found"):
+        _build_model_parallel_config(OmegaConf.create({}))
+
+    with pytest.raises(
+        ValueError,
+        match=r"num_layers \(5\) should be divisible by pipeline_model_parallel_size \(2\)",
+    ):
+        build_transformer_config(
+            OmegaConf.create(
+                {
+                    "precision": "bf16",
+                    "num_layers": 5,
+                    "pipeline_model_parallel_size": 2,
+                }
+            )
+        )
+
+
+def test_algorithm_registries_lookup_case_insensitively():
+    import rlinf.algorithms.loss_scales  # noqa: F401
+    import rlinf.algorithms.losses  # noqa: F401
+    from rlinf.algorithms.registry import (
+        get_loss_scales,
+        get_policy_loss,
+        get_toolcall_parser,
+    )
+
+    assert get_policy_loss("ACTOR") is get_policy_loss("actor")
+    assert get_loss_scales(["GROUP_LEVEL", "Turn_Level"]) == get_loss_scales(
+        ["group_level", "turn_level"]
+    )
+    assert type(get_toolcall_parser("QWEN2.5")) is type(get_toolcall_parser("qwen2.5"))
+
+
+@pytest.mark.parametrize("valid_count", [0, 1, 2])
+def test_safe_normalize_handles_zero_one_and_multiple_valid_entries(valid_count):
+    values = torch.tensor([[2.0, 4.0, 100.0]])
+    mask = torch.arange(3).reshape(1, 3) < valid_count
+
+    result = safe_normalize(values, mask)
+
+    assert torch.isfinite(result).all()
+    if valid_count == 0:
+        torch.testing.assert_close(result, values)
+    elif valid_count == 1:
+        assert result[0, 0].item() == pytest.approx(0.0)
+    else:
+        torch.testing.assert_close(result, (values - 3.0) / (math.sqrt(2.0) + 1e-5))
+
+
+def test_safe_normalize_without_mask_handles_empty_singleton_and_batch():
+    empty = torch.empty((0, 3))
+    torch.testing.assert_close(safe_normalize(empty, None), empty)
+
+    singleton = torch.tensor([[2.0]])
+    torch.testing.assert_close(safe_normalize(singleton, None), torch.tensor([[0.0]]))
+
+    batch = torch.tensor([[2.0, 4.0]])
+    torch.testing.assert_close(
+        safe_normalize(batch, None), (batch - 3.0) / (math.sqrt(2.0) + 1e-5)
+    )
+
+
+def test_single_element_advantages_avoid_nan_and_preserve_multi_element_numerics():
+    from rlinf.algorithms.advantages import (
+        compute_grpo_advantages,
+        compute_grpo_turn_advantages,
+        compute_grpo_video_advantages,
+        compute_raw_advantages,
+    )
+
+    gae_out = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        reward_type="action_level",
+        rewards=torch.tensor([[[2.0]]]),
+        values=torch.tensor([[[0.5]], [[0.0]]]),
+        dones=torch.tensor([[[False]], [[True]]]),
+        loss_mask=torch.ones((1, 1, 1), dtype=torch.bool),
+        gamma=0.99,
+        gae_lambda=0.95,
+        normalize_advantages=True,
+        normalize_returns=True,
+    )
+    assert torch.isfinite(gae_out["advantages"]).all()
+    assert torch.isfinite(gae_out["returns"]).all()
+    torch.testing.assert_close(gae_out["advantages"], torch.tensor([[[0.0]]]))
+    torch.testing.assert_close(gae_out["returns"], torch.tensor([[[0.0]]]))
+
+    grpo_single, _ = compute_grpo_advantages(
+        rewards=torch.tensor([[3.0], [5.0]]),
+        loss_mask=torch.ones((2, 2), dtype=torch.bool),
+        group_size=1,
+    )
+    torch.testing.assert_close(grpo_single, torch.zeros((2, 2)))
+
+    grpo_pair, _ = compute_grpo_advantages(
+        rewards=torch.tensor([[2.0, 4.0]]),
+        loss_mask=torch.ones((1, 2), dtype=torch.bool),
+        group_size=2,
+    )
+    torch.testing.assert_close(
+        grpo_pair,
+        torch.tensor([[-1.0, 1.0]]) / (math.sqrt(2.0) + 1e-6),
+    )
+
+    for mode in ("frame", "video"):
+        video_adv, _ = compute_grpo_video_advantages(
+            rewards=torch.tensor([[3.0, 5.0]]),
+            loss_mask=torch.ones((1, 2), dtype=torch.bool),
+            group_size=1,
+            advantage_mode=mode,
+        )
+        torch.testing.assert_close(video_adv, torch.zeros((1, 2)))
+
+    for mode in ("trajectory", "turn"):
+        turn_adv = compute_grpo_turn_advantages(
+            rewards=torch.tensor([[3.0], [5.0]]),
+            group_size=1,
+            idx_to_traj=[0, 1],
+            advantage_mode=mode,
+        )
+        torch.testing.assert_close(turn_adv, torch.zeros(2))
+
+    raw_single, _ = compute_raw_advantages(
+        rewards=torch.tensor([3.0, 7.0]),
+        loss_mask=torch.tensor([[True, False]]),
+        normalize_advantages=True,
+    )
+    assert torch.isfinite(raw_single).all()
+    assert raw_single[0, 0].item() == pytest.approx(0.0)

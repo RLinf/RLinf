@@ -613,9 +613,16 @@ def expand_to_target_dim(tensor, target_shape):
     return tensor
 
 
-def safe_normalize(array, loss_mask):
+def safe_normalize(
+    array: torch.Tensor, loss_mask: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Normalize using the mean and sample standard deviation of valid entries.
+
+    Returns ``array`` unchanged when no valid entries are selected, and uses a
+    zero standard deviation when only one valid entry is selected.
+    """
     valid_array = array[loss_mask]
-    if len(valid_array) > 0:
+    if valid_array.numel() > 0:
         mean = valid_array.mean()
         # Sample std is NaN for a single element, which happens when one env
         # contributes only one chunk. That sample is already at the mean.

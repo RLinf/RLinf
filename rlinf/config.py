@@ -258,6 +258,11 @@ def erf_gelu(x):
     )
 
 
+def approx_gelu(x: torch.Tensor) -> torch.Tensor:
+    """Tanh-approximated GELU activation."""
+    return F.gelu(x, approximate="tanh")
+
+
 def activation_to_func(
     activation: str, openai_gelu: bool = False, onnx_safe: bool = False
 ) -> Callable:
@@ -293,7 +298,7 @@ def activation_to_func(
     # Give openai_gelu precedence over other activations if set, for HF compatibility.
     # Normally this is off and shouldn't affect regular model training.
     if openai_gelu:
-        activation_func = openai_gelu
+        activation_func = gelu_impl
     elif activation in ["gelu", "geglu", "fast-geglu"]:
         activation_func = F.gelu
     elif onnx_safe:
@@ -305,6 +310,8 @@ def activation_to_func(
         activation_func = F.silu
     elif activation == "squared-relu":
         activation_func = squared_relu
+    elif activation == "approx-gelu":
+        activation_func = approx_gelu
 
     return activation_func
 
@@ -3731,7 +3738,7 @@ def build_transformer_config(cfg) -> "TransformerConfig":
     num_layers = cfg.get("num_layers", 1)
     if num_layers % cfg.get("pipeline_model_parallel_size", 1) != 0:
         raise ValueError(
-            f"num_layers ({cfg.num_layers}) should be divisible by "
+            f"num_layers ({num_layers}) should be divisible by "
             f"pipeline_model_parallel_size ({cfg.get('pipeline_model_parallel_size', 1)})"
         )
 
@@ -3914,7 +3921,7 @@ def _build_model_parallel_config(cfg: DictConfig) -> "ModelParallelConfig":
 
     # dtype used in p2p communication
     if cfg.get("precision", None) is None:
-        raise f"precision not found in {cfg}."
+        raise ValueError(f"precision not found in {cfg}.")
     torch_dtype = torch_dtype_from_precision(cfg.precision)
     params_dtype = (
         torch_dtype if torch_dtype in [torch.bfloat16, torch.float16] else torch.float32
