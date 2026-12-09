@@ -2633,6 +2633,85 @@ def _make_ema_model_manager(
     return mgr
 
 
+@pytest.mark.parametrize("use_dsrl", [False, True], ids=["sac", "dsrl"])
+def test_sac_resume_continues_target_updates(tmp_path, monkeypatch, request, use_dsrl):
+    from types import SimpleNamespace
+
+    from rlinf.data.storage.replay.buffer import TrajectoryReplayBuffer
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            is_available=lambda: False,
+            synchronize=lambda: None,
+            ipc_collect=lambda: None,
+            empty_cache=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    cfg = OmegaConf.create(
+        {
+            "actor": {"fsdp_config": {"use_orig_params": True}},
+            "algorithm": {"tau": 0.005},
+        }
+    )
+    strategy = FSDPStrategy(cfg=cfg.actor, world_size=1)
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1
+    )
+    request.addfinalizer(dist.destroy_process_group)
+
+    def make_worker(target_weight):
+        worker = object.__new__(EmbodiedSACFSDPPolicy)
+        worker.cfg = cfg
+        worker._rank = 0
+        worker._strategy = strategy
+        worker.is_weight_offloaded = worker.is_optimizer_offloaded = False
+        worker.model = nn.Linear(1, 1, dtype=torch.bfloat16)
+        worker.target_model = nn.Linear(1, 1, dtype=torch.bfloat16)
+        worker.target_model.requires_grad_(False)
+        with torch.no_grad():
+            worker.model.weight.fill_(0.25)
+            worker.target_model.weight.fill_(target_weight)
+            worker.target_model.bias.zero_()
+        worker.optimizer = torch.optim.AdamW([worker.model.bias])
+        worker.qf_optimizer = torch.optim.AdamW([worker.model.weight])
+        worker.lr_scheduler = torch.optim.lr_scheduler.StepLR(worker.optimizer, 1)
+        worker.qf_lr_scheduler = torch.optim.lr_scheduler.StepLR(worker.qf_optimizer, 1)
+        worker.alpha_optimizer = None
+        worker.replay_buffer = TrajectoryReplayBuffer()
+        request.addfinalizer(worker.replay_buffer.close)
+        worker.target_model_initialized = True
+        worker.target_update_type = "all"
+        worker.use_dsrl = use_dsrl
+        if use_dsrl:
+            worker._init_target_shadow()
+        return worker
+
+    uninterrupted = make_worker(0.5)
+    resumed = make_worker(0.125)
+    checkpoint = tmp_path / "checkpoint"
+    uninterrupted.save_checkpoint(checkpoint, step=1)
+    resumed.load_checkpoint(checkpoint)
+
+    torch.testing.assert_close(
+        resumed.target_model.weight, uninterrupted.target_model.weight
+    )
+    resumed.soft_update_target_model()
+    uninterrupted.soft_update_target_model()
+    observation = torch.ones(1, 1, dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        resumed.target_model(observation),
+        uninterrupted.target_model(observation),
+        rtol=0,
+        atol=0,
+    )
+
+
 def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
