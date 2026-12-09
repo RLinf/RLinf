@@ -1,7 +1,7 @@
 天机 CCS-680 双臂
 =================
 
-在直连控制器和两侧 DAS 的 Linux x86-64 主机上，用 RLinf 启动双臂阻抗保持，并通过 Gym 环境采集两路腕部 RGB 图像和双臂位姿。这个示例使用当前位姿作为目标，运行时无需 GPU 或模型权重。
+用 PICO 手柄遥操作天机 CCS-680 双臂并录制示范数据，也可以用独立的 GPU 主机运行四步 OpenPI π0 真机评估。
 
 **前置条件：** Linux x86-64、Python 3.11、uv 和现场配套的私有 SDK 归档。GPU 推理节点的环境配置见 :doc:`RLinf 安装说明 <../../start/installation>`。
 
@@ -33,14 +33,6 @@
 
          cp rlinf/robotics/parts/tianji/ccs680.yaml ./my-ccs680.yaml
 
-   .. tab-item:: 离线采集
-
-      用模拟设备运行正式采集入口。默认采集一个 10 步的持位 episode，文件写入 ``results/tianji_hold/pickle_episode/``。通用环境的奖励为零，文件名中的 ``fail`` 表示未标注任务成功。
-
-      .. code-block:: bash
-
-         python examples/embodiment/collect_real_data.py --config-name realworld_tianji_hold
-
    .. tab-item:: 真机反馈与保持
 
       先退出占用控制器的 Marvin Platform 或其他控制程序。本机 SDK 独占 UDP 4730。以下命令读取左右臂的物理反馈、控制状态、错误码和帧号，读完释放连接。
@@ -56,23 +48,12 @@
          python toolkits/realworld_check/check_tianji.py --hold \
            --confirmed-estop --confirmed-joint-mapping --confirmed-robot-model CCS-680
 
-      要验证完整的 RLinf 环境和采集流程，退出上一个持位进程，再运行下面的命令。环境以当前双臂位姿和已有夹爪目标开始采集，10 步后关闭设备。
-
-      .. code-block:: bash
-
-         python examples/embodiment/collect_real_data.py --config-name realworld_tianji_hold \
-           env.eval.override_cfg.is_dummy=false \
-           cluster.node_groups.0.hardware.configs.0.enable_hardware=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_estop=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_joint_mapping=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_robot_model=CCS-680
-
 动作与观测
 ----------
 
 ``TianjiTCPEnv-v1`` 每步接收 14 个绝对目标值。前七个属于左臂，后七个属于右臂。每侧依次为世界坐标系的 XYZ（米）、滚转、俯仰、偏航（弧度）和夹距（0 至 0.150 米）。调用 ``reset()`` 读取当前状态。生成保持动作时，TCP 使用实测位姿，夹爪沿用已下发的夹距。
 
-观测含 14 维实测 TCP 与夹距，以及两路 240 × 320 × 3 的 RGB 图像。``info`` 另含 14 维实测关节角（弧度）和 2 维夹爪目标（米）。示例默认每秒运行 10 步，底层双臂控制循环按 50 Hz 调度。后续推理程序可以通过同一环境的 ``step(action)`` 发送目标。
+观测含 14 维实测 TCP 与夹距，以及两路 240 × 320 × 3 的 RGB 图像。``info`` 另含 14 维实测关节角（弧度）和 2 维夹爪目标（米）。遥操作和推理的环境频率均为 30 Hz，底层双臂控制循环按 50 Hz 调度。后续推理程序可以通过同一环境的 ``step(action)`` 发送目标。
 
 PICO 手柄遥操作
 ------------------
@@ -81,7 +62,7 @@ PICO 手柄遥操作
 
 .. tab-set::
 
-   .. tab-item:: 连接头显并试操
+   .. tab-item:: 连接头显
 
       参考独立遥操作项目使用的 `PC Service 1.0.0 <https://github.com/XR-Robotics/XRoboToolkit-PC-Service/releases/tag/v1.0.0>`_ 和 `PICO 客户端 1.1.1 <https://github.com/XR-Robotics/XRoboToolkit-Unity-Client/releases/tag/v1.1.1>`_。头显与控制主机需网络互通。在已安装服务的控制主机上，先在第一个终端启动服务和发布器。如果服务已运行，直接执行两条 Python 命令。
 
@@ -91,36 +72,24 @@ PICO 手柄遥操作
          python toolkits/realworld_check/publish_tianji_pico.py --check-sdk
          python toolkits/realworld_check/publish_tianji_pico.py
 
-      在头显 XRoboToolkit 客户端连接头显可达的控制主机 IP，打开 Send。发布器显示收到双手数据后，在第二个终端查看 30 帧，再用同一副真实手柄驱动模拟双臂。预览和采集均可在此模式验证。
+      用头显客户端连接控制主机并打开 Send。发布器收到双手数据后，在第二个终端查看 30 帧。
 
       .. code-block:: bash
 
          python toolkits/realworld_check/test_pico_data.py \
            --zmq-addr tcp://127.0.0.1:5557 --max-messages 30
-         python examples/embodiment/collect_real_data.py \
-           --config-name realworld_tianji_collect_data_pico
 
    .. tab-item:: 遥操作和记录真机
 
-      保持第一个终端的发布器运行。退出第二个终端的模拟采集程序，并释放占用控制柜的持位工具、旧 robot server 或 Marvin Platform。按前文用 ``--probe`` 确认双臂就绪。启动真机时，两夹爪将到达现场配置的启动开度。
+      保持发布器运行，退出占用控制柜的持位工具、机器人服务或 Marvin Platform。用前面的 ``--probe`` 命令读取双臂反馈，现场确认急停、关节映射和 CCS-680 型号。
+
+      从仓库根目录启动采集。站点模型默认位于 ``../tianji-runtime/models/marvin/marvin_dual.mujoco.xml``，如需更换模型，在第二个终端用 ``export TIANJI_FRONT_MODEL`` 导出模型的绝对路径。使用自定义控制器配置时，在同一终端用 ``export TIANJI_PROFILE`` 导出文件路径，探测时用 ``--profile`` 指向同一文件。
+
+      启动采集时，双臂会自动回到正面预备位，两个夹爪的目标开度均为 100 mm。清空回位路径、松开两侧握键后，在第二个终端运行采集命令。
 
       .. code-block:: bash
 
-         python examples/embodiment/collect_real_data.py \
-           --config-name realworld_tianji_collect_data_pico \
-           env.eval.override_cfg.is_dummy=false \
-           cluster.node_groups.0.hardware.configs.0.enable_hardware=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_estop=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_joint_mapping=true \
-           cluster.node_groups.0.hardware.configs.0.confirmed_robot_model=CCS-680
-
-      换过 USB 接口或工具标定时，将 ``"cluster.node_groups.0.hardware.configs.0.profile_path=$TIANJI_PROFILE"`` 加到命令末尾，并让 ``TIANJI_PROFILE`` 指向与探测时相同的完整配置。
-
-真机采集使用原遥操作程序的正面预备位。请从仓库根目录启动，将站点模型放在 ``../tianji-runtime/models/marvin/marvin_dual.mujoco.xml``，也可通过 ``TIANJI_FRONT_MODEL`` 指定模型的绝对路径。启动前清空双臂到预备位之间的工作区，松开手柄侧握键，再运行：
-
-.. code-block:: bash
-
-   bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico_real
+         bash examples/embodiment/collect_data.sh realworld_tianji_collect_data_pico_real
 
 程序用实测关节角检查两臂朝向和沿途的模型间隙，然后以最高 8 度/秒的关节指令速度回位。两臂在 1 度误差内静止后才进入 PICO 预览。后方起步或间隙不足会使启动中止。模型覆盖双臂、固定夹爪、立柱和底座，现场桌面及物品仍需操作员确认。启动时自动回位一次。
 
@@ -155,16 +124,14 @@ GPU 主机负责推理，天机控制机负责环境。两台机器检出同一�
    export TIANJI_NUC_REPO="<control-host-rlinf-checkout>"
    export TIANJI_PI0_MODEL_PATH="<model-directory>"
    export TIANJI_PI0_NORM_STATS="<norm-stats-json>"
-   bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval \
-     env.eval.max_episode_steps=4 env.eval.max_steps_per_rollout_epoch=4
 
-控制机提供模拟观测，每轮执行一组 4 步、每步 14 个值的动作。
+在 GPU 主机上用 ``export`` 导出 ``TIANJI_SDK_ROOT`` 和 ``TIANJI_FRONT_MODEL``，分别指向控制机上的 SDK 和站点模型。使用自定义控制器配置时，也要导出 ``TIANJI_PROFILE``，指向控制机上的配置文件。
 
-运行真机评估前，在 GPU 主机设置 `TIANJI_SDK_ROOT` 和 `TIANJI_FRONT_MODEL`，填写控制机上的 SDK 和站点模型路径。需要自定义控制器配置时，通过 `TIANJI_PROFILE` 指定控制机上的配置文件。核对 `realworld_tianji_pi0_eval_real_4step.yaml` 的采集起姿与权重和工位一致。真机先回采集位，再调整右腕视角，持位三秒后开始推理。确认工作区、急停、夹爪间隙和左右臂映射后，用以下参数启用硬件。
+核对 ``realworld_dual_tianji_openpi_pi0_eval.yaml`` 中的双臂起始位姿，确保与训练数据和当前工位一致。双臂先回到采集起姿，调整右腕视角并持位三秒。确认工作区、急停、夹爪间隙和左右臂映射后运行评估。模型推理一次，双臂依次执行 4 个动作，每个动作包含 14 个目标值。
 
 .. code-block:: bash
 
    station=cluster.node_groups.1.hardware.configs.0
-   bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval_real_4step \
+   bash evaluations/run_eval.sh realworld realworld_dual_tianji_openpi_pi0_eval \
      "$station.enable_hardware=true" "$station.confirmed_estop=true" \
      "$station.confirmed_joint_mapping=true" "$station.confirmed_robot_model=CCS-680"

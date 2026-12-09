@@ -1,0 +1,129 @@
+defaults:
+  - model/pi0@rollout.model
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+tianji_node_env:
+  nuc:
+    - node_ranks: 1
+      python_interpreter_path: ${oc.env:TIANJI_NUC_PYTHON}
+      env_vars:
+        - PYTHONPATH: ${oc.env:TIANJI_NUC_REPO}
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    rollout: {node_group: gpu, placement: 0}
+    env: {node_group: tianji, placement: 0}
+  node_groups:
+    - label: gpu
+      node_ranks: 0
+    - label: tianji
+      node_ranks: 1
+      env_configs: ${tianji_node_env.nuc}
+      hardware:
+        type: Tianji
+        configs:
+          - node_rank: 1
+            runtime_dir: ${oc.env:TIANJI_SDK_ROOT}
+            profile_path: ${oc.env:TIANJI_PROFILE,null}
+            # Reference for the example checkpoint. Set both TCPs to your collection start.
+            # World XYZ (m), XYZ Euler (rad), in left then right arm order.
+            collection_start_tcp:
+              - [0.189574689, 0.268116295, -0.368153542, -0.000121415, 0.000383905, -0.511457443]
+              - [0.189568520, -0.267254233, -0.366884619, -0.000133378, -0.003708842, 0.516149700]
+            startup_front_model: ${oc.env:TIANJI_FRONT_MODEL}
+            front_gripper_aperture_m: 0.10
+            post_front_reset_delay_s: 3.0
+            # Right TCP local +Y 5 deg from FRONT, with the same target XYZ.
+            policy_view_right_joints_deg: [-122.17211, -55.99541, 84.30020, -116.67819, -66.80354, -10.01528, -6.74058]
+            right_max_joint_step_rad: 0.325
+            enable_hardware: false
+            confirmed_estop: false
+            confirmed_joint_mapping: false
+            confirmed_robot_model: ""
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  max_epochs: 1
+  max_steps: 1
+  val_check_interval: -1
+  logger:
+    log_path: ./results/tianji_pi0_eval
+    project_name: rlinf
+    experiment_name: tianji_pi0_eval
+    logger_backends: []
+
+env:
+  group_name: TianjiEnvGroup
+  enable_offload: false
+  eval:
+    rollout_epoch: 1
+    env_type: real
+    requires_ros_setup: false
+    total_num_envs: 1
+    auto_reset: false
+    ignore_terminations: false
+    reward_mode: raw
+    wrap_obs_mode: simple
+    seed: 0
+    group_size: 1
+    use_fixed_reset_state_ids: false
+    max_episode_steps: 4
+    max_steps_per_rollout_epoch: 4
+    teleop: none
+    main_image_key: left_wrist_view
+
+    video_cfg:
+      save_video: false
+      info_on_video: true
+      video_base_dir: ${runner.logger.log_path}/video
+
+    init_params:
+      id: TianjiTCPEnv-v1
+      num_envs: null
+
+    override_cfg:
+      is_dummy: false
+      require_collection_start: true
+      allow_gripper_overshoot: true
+      step_frequency: 30.0
+      task_description: Put the black tape in the bowl.
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  enable_offload: false
+  pipeline_stage_num: 1
+  recompute_logprobs: false
+  collect_transitions: false
+  collect_prev_infos: false
+  model:
+    model_path: ${oc.env:TIANJI_PI0_MODEL_PATH}
+    precision: bf16
+    pi05: false
+    action_dim: 14
+    num_action_chunks: 4
+    num_steps: 5
+    rewrite_chunk_gripper: false
+    openpi:
+      task: eval
+      config_name: pi0_libero
+      torch_compile: false
+      embed_dtype: bf16
+      num_images_in_input: 3
+      action_horizon: 50
+      detach_critic_input: true
+    openpi_data:
+      wrist_image_key: extra_view_image
+      extra_delta_transform: false
+      output_action_dim: 14
+      norm_stats_path: ${oc.env:TIANJI_PI0_NORM_STATS}
