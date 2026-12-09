@@ -15,6 +15,7 @@
 import bisect
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..cluster import Cluster
@@ -25,12 +26,12 @@ from .manager import Manager
 class WorkerAddress:
     """A class that describes the path to a worker in a WorkerGroup."""
 
-    def __init__(self, root_group_name: str, ranks: int | list[int] = []):
+    def __init__(self, root_group_name: str, ranks: int | Sequence[int] = ()):
         """Initialize the WorkerAddress.
 
         Args:
             root_group_name (str): The name of the root worker group.
-            ranks (int | List[int]): The ranks of the worker in the group. If a single integer is provided, it will be treated as a list with one element. If a list is provided, it means the path to the worker in the group.
+            ranks (int | Sequence[int]): The ranks of the worker in the group. If a single integer is provided, it will be treated as a list with one element. If a sequence is provided, it means the path to the worker in the group.
 
         """
         assert ":" not in root_group_name, (
@@ -38,6 +39,8 @@ class WorkerAddress:
         )
         if isinstance(ranks, int):
             ranks = [ranks]
+        else:
+            ranks = list(ranks)
         self.root_group_name = root_group_name
         self.rank_path = ranks
         self.rank = ranks[-1] if ranks else 0

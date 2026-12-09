@@ -3742,6 +3742,58 @@ class TestFailureRecoveryConcurrency:
 
         assert collective._group_info_is_fresh(group_info) is True
 
+    def test_create_collective_group_ignores_stale_group_info(self):
+        """A stale central ``CollectiveGroupInfo`` is dropped at creation time."""
+        from rlinf.scheduler.manager import CollectiveGroupInfo
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+        cur_addr = WorkerAddress("RolloutGroup", [1, 0])
+        peer_addr = WorkerAddress("ActorGroup", 0)
+
+        stale_self = mock.Mock(spec=WorkerInfo)
+        stale_self.address = cur_addr
+        stale_self.unique_id = "old-uid"
+        live_peer = mock.Mock(spec=WorkerInfo)
+        live_peer.address = peer_addr
+        live_peer.unique_id = "actor-uid"
+
+        stale_group_info = mock.Mock(spec=CollectiveGroupInfo)
+        stale_group_info.workers = [live_peer, stale_self]
+
+        current_self = mock.Mock(spec=WorkerInfo)
+        current_self.alive = True
+        current_self.unique_id = "new-uid"
+        current_peer = mock.Mock(spec=WorkerInfo)
+        current_peer.alive = True
+        current_peer.unique_id = "actor-uid"
+
+        worker_manager = mock.Mock()
+        worker_manager.get_worker_info.side_effect = (
+            lambda addr, **_kw: current_peer if addr == peer_addr else current_self
+        )
+        coll_manager = mock.Mock()
+        coll_manager.get_collective_group.return_value = stale_group_info
+
+        collective = object.__new__(Collective)
+        collective._name_group_map = {}
+        collective._coll_manager = coll_manager
+        collective._worker_manager = worker_manager
+        collective._cur_worker_address = cur_addr
+        collective._logger = mock.Mock()
+
+        with mock.patch(
+            "rlinf.scheduler.collective.collective.CollectiveGroup"
+        ) as mock_cg_cls:
+            collective.create_collective_group([peer_addr, cur_addr])
+
+        mock_cg_cls.assert_called_once_with(
+            None,
+            collective,
+            "cg-ActorGroup:0-RolloutGroup:1:0",
+            [peer_addr, cur_addr],
+            cur_addr,
+        )
+
     def test_notify_concerned_workers_retains_watchers_across_deaths(self):
         """Repeated deaths at the same address must continue to notify watchers.
 
@@ -4114,8 +4166,9 @@ class TestRendezvousAbortEscape:
         group._raise_if_rendezvous_should_abort(barrier_epoch=3)
 
     def test_aborts_on_epoch_advance(self):
-        """Another live watcher already reset the group — bail."""
+        """Another live watcher already reset the group — bail and clear stale state."""
         group = self._make_group()
+        group._mc_group = mock.Mock()
         group._coll_manager.get_collective_group_epoch.return_value = 4
         group._collective._worker_manager.get_worker_info.return_value = mock.Mock(
             alive=True
@@ -4123,6 +4176,9 @@ class TestRendezvousAbortEscape:
 
         with pytest.raises(MCProcessGroupError, match="was reset during rendezvous"):
             group._raise_if_rendezvous_should_abort(barrier_epoch=3)
+
+        assert group._group_info is None
+        assert group._mc_group is None
 
     def test_aborts_when_peer_marked_dead(self):
         """Primary escape path: peer's ``WorkerInfo.alive`` went false.

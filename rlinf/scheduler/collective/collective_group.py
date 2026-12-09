@@ -1703,8 +1703,11 @@ class CollectiveGroup:
             self._group_info.group_name
         )
         if current_epoch != barrier_epoch:
+            stale_group_name = self._group_info.group_name
+            self._group_info = None
+            self._mc_group = None
             raise MCProcessGroupError(
-                f"Collective group {self._group_info.group_name} was reset "
+                f"Collective group {stale_group_name} was reset "
                 f"during rendezvous (epoch {barrier_epoch} -> {current_epoch})"
             )
 

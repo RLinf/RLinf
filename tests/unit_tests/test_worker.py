@@ -1117,6 +1117,23 @@ class TestCollectiveRaceGuards:
             "dead_unique_id": "c-uid",
         }
 
+    def test_worker_address_normalizes_sequence_ranks(self):
+        """Tuple and list rank paths compare equal and share map lookups."""
+        tuple_addr = WorkerAddress("RolloutGroup", (1, 0))
+        list_addr = WorkerAddress("RolloutGroup", [1, 0])
+
+        assert tuple_addr == list_addr
+        assert hash(tuple_addr) == hash(list_addr)
+        assert tuple_addr.rank_path == [1, 0]
+        assert tuple_addr.get_child_address(2) == WorkerAddress(
+            "RolloutGroup", [1, 0, 2]
+        )
+        assert {tuple_addr: "hit"}[list_addr] == "hit"
+
+        empty_a = WorkerAddress("GroupA")
+        empty_b = WorkerAddress("GroupB")
+        assert empty_a.rank_path is not empty_b.rank_path
+
     def test_run_collective_op_with_retry_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
         worker._comm_lock = threading.RLock()

@@ -66,8 +66,12 @@ class Collective:
         if force_recreate:
             self._name_group_map.pop(group_name, None)
 
-        # Check if the group already exists in the global collective manager
+        # Check if the group already exists in the global collective manager.
+        # Ignore stale entries whose recorded incarnations are no longer alive
+        # so the new CollectiveGroup waits for fresh metadata on first use.
         group_info = self._coll_manager.get_collective_group(group_name)
+        if group_info is not None and not self._group_info_is_fresh(group_info):
+            group_info = None
         self._name_group_map[group_name] = CollectiveGroup(
             group_info, self, group_name, worker_addresses, self._cur_worker_address
         )
