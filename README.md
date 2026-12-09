@@ -47,6 +47,7 @@ That launches ManiSkill3 PPO MLP training on one GPU. Next, read the [RLinf Walk
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports π₀.₅ SFT with Short Memory and closed-loop evaluation on [RMBench](https://rmbench.github.io/). Docs: [RMBench Training](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/rmbench.html), [RMBench Evaluation](https://rlinf.readthedocs.io/en/latest/rst_source/evaluations/guides/rmbench.html).
 - [2026/12] 🔥 RLinf supports full-parameter OpenWAM SFT on LIBERO with FSDP2. Doc: [OpenWAM SFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_openwam.html).
 - [2026/12] 🔥 RLinf supports DiffusionART for OpenPI π₀ on LIBERO with natural-anchor and state-cluster grouping. With natural-anchor grouping at round 50, single-task Object 0 reaches 99.3% ± 1.2% and 8 of 10 LIBERO Spatial tasks reach 86.0%–100.0%; on joint ten-task Spatial training at round 200, natural anchor reaches 74.0% (peak 75.0%) and state clusters reach 72.6% (peak 77.6%). Doc: [DiffusionART on LIBERO](https://rlinf.readthedocs.io/en/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero).
 - [2026/12] 🔥 RLinf supports PPO training on RoboDojo and RoboLab with OpenPI π₀.₅. Docs: [RoboDojo](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robodojo.html), [RoboLab](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robolab.html).
@@ -343,6 +344,7 @@ The components below cover simulators, real-world environments, and training alg
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/libero.html#liberopro-plus-benchmark">LIBERO-Pro &amp; LIBERO-Plus</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/libero.html#libero-mem-benchmark">LIBERO-Mem</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robotwin.html">RoboTwin</a> ✅</li>
+          <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/rmbench.html">RMBench</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/roboverse.html">RoboVerse</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/behavior.html">BEHAVIOR</a> ✅</li>
           <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/metaworld.html">MetaWorld</a> ✅</li>
