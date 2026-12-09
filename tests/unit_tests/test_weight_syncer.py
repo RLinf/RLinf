@@ -1846,8 +1846,9 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
     assert not runner.log_thread.is_alive()
 
 
+@pytest.mark.parametrize("with_reward", [True, False])
 def test_async_ppo_embodied_runner_forwards_reward_and_critic_by_name(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, with_reward
 ) -> None:
     import rlinf.runners.async_ppo_embodied_runner as async_ppo_mod
     import rlinf.runners.embodied_runner as embodied_mod
@@ -1878,11 +1879,30 @@ def test_async_ppo_embodied_runner_forwards_reward_and_critic_by_name(
             },
         }
     )
+
+    env_interact_kwargs: list[dict] = []
+    reward_compute_kwargs: list[dict] = []
+    reward_handle = _Handle()
+    reward_stop_handle = _Handle()
+
+    class _RecordingEnvWorker(_LifecycleWorker):
+        def interact(self, **kwargs) -> _Handle:
+            env_interact_kwargs.append(kwargs)
+            return _Handle()
+
+    class _RecordingRewardWorker:
+        def compute_rewards_async(self, **kwargs) -> _Handle:
+            reward_compute_kwargs.append(kwargs)
+            return reward_handle
+
+        def stop(self) -> _Handle:
+            return reward_stop_handle
+
     actor = _LifecycleWorker()
     rollout = _LifecycleWorker()
-    env = _LifecycleWorker()
+    env = _RecordingEnvWorker()
     critic = object()
-    reward = object()
+    reward = _RecordingRewardWorker() if with_reward else None
 
     runner = AsyncPPOEmbodiedRunner(
         cfg=cfg,
@@ -1892,12 +1912,37 @@ def test_async_ppo_embodied_runner_forwards_reward_and_critic_by_name(
         critic=critic,
         reward=reward,
     )
-    try:
-        assert runner.reward is reward
-        assert runner.critic is critic
-        assert runner.reward_channel == "ch:Reward"
-    finally:
-        runner._finish_run()
+    runner.max_steps = 0
+    runner.update_rollout_weights = MagicMock()
+    runner.drain_pending_rollout_weight_sync = MagicMock()
+
+    runner.run()
+
+    assert runner.reward is reward
+    assert runner.critic is critic
+    assert runner.reward_channel == ("ch:Reward" if with_reward else None)
+    assert env_interact_kwargs == [
+        {
+            "input_channel": "ch:Env",
+            "rollout_channel": "ch:Rollout",
+            "reward_channel": "ch:Reward" if with_reward else None,
+            "metric_channel": "ch:EnvMetric",
+        }
+    ]
+    if with_reward:
+        assert reward_compute_kwargs == [
+            {
+                "input_channel": "ch:Reward",
+                "output_channel": "ch:Env",
+            }
+        ]
+        assert reward_stop_handle.wait_calls == 1
+        assert reward_handle.wait_calls == 1
+    else:
+        assert reward_compute_kwargs == []
+        assert reward_stop_handle.wait_calls == 0
+        assert reward_handle.wait_calls == 0
+    assert not runner.log_thread.is_alive()
 
 
 def test_rollout_request_completes_only_after_weights_are_applied() -> None:

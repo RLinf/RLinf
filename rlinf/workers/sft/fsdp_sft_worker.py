@@ -92,7 +92,9 @@ class FSDPSftWorker(FSDPModelManager, Worker):
         self._infer_total_training_steps()
         self.setup_model_and_optimizer()
 
-        if self.cfg.actor.get("enable_offload", False):
+        if self.cfg.actor.get("enable_offload", False) and not self.cfg.actor.get(
+            "fsdp_config", {}
+        ).get("cpu_offload", False):
             self.offload_param_and_grad()
             self.offload_optimizer()
 

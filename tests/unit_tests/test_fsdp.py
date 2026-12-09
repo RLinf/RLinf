@@ -2813,6 +2813,231 @@ def test_fsdp_sft_worker_reloads_offloaded_state_before_train_and_eval(monkeypat
     assert events == [("train_forward",)]
 
 
+@pytest.mark.parametrize("cpu_offload", [False, True])
+def test_fsdp_sft_worker_init_offload_respects_cpu_offload(monkeypatch, cpu_offload):
+    from contextlib import nullcontext
+
+    import rlinf.workers.sft.fsdp_sft_worker as sft_mod
+    from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+
+    monkeypatch.setattr(sft_mod, "all_reduce_dict", lambda metrics, op=None: metrics)
+
+    events = []
+
+    class _RecordingStrategy:
+        def offload_param_and_grad(self, model, offload_grad):
+            events.append(("offload_param", offload_grad))
+
+        def offload_optimizer(self, optimizer):
+            events.append(("offload_optim",))
+
+        def onload_param_and_grad(self, model, device, onload_grad):
+            events.append(("load_param", device, onload_grad))
+
+        def onload_optimizer(self, optimizer, device):
+            events.append(("load_optim", device))
+
+        def clip_grad_norm_(self, model, norm_type=2.0, max_norm=1.0):
+            return 0.0
+
+    class _TinySftWorker(FSDPSftWorker):
+        def build_dataloader(self, data_paths, eval_dataset=False):
+            raise NotImplementedError
+
+        def setup_model_and_optimizer(self):
+            self.model = torch.nn.Linear(2, 1)
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-2)
+            self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+                self.optimizer, lambda _: 1.0
+            )
+            self.grad_scaler = torch.amp.GradScaler(enabled=False)
+
+        def get_train_model_output(self, batch):
+            events.append(("train_forward",))
+            loss = (self.model(batch) ** 2).mean()
+            return loss, {"loss": loss.detach().item()}
+
+        def get_eval_model_output(self, batch):
+            events.append(("eval_forward",))
+            return 1
+
+    worker = object.__new__(_TinySftWorker)
+    worker._strategy = _RecordingStrategy()
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {
+                "enable_offload": True,
+                "fsdp_config": {"cpu_offload": cpu_offload},
+                "optim": {"clip_grad": 1.0, "total_training_steps": 4},
+            },
+            "runner": {"max_epochs": 1, "max_steps": 4},
+        }
+    )
+    worker._cfg = worker.cfg.actor
+    worker.device = torch.device("cpu")
+    worker.ema = None
+    worker.optimizer_steps = 0
+    worker.critic_warmup_steps = 0
+    worker.gradient_accumulation = 1
+    worker.eval_batch_size = 1
+    worker.global_step = 0
+    worker._data_epoch = 0
+    worker._data_iter_offset = 0
+    worker.is_weight_offloaded = False
+    worker.is_optimizer_offloaded = False
+    worker.data_loader = torch.utils.data.DataLoader(
+        [torch.ones(2), torch.ones(2)], batch_size=1
+    )
+    worker.data_iter = iter(worker.data_loader)
+    worker.eval_data_loader = torch.utils.data.DataLoader([torch.ones(2)], batch_size=1)
+    worker.worker_timer = lambda *args, **kwargs: nullcontext()
+    worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
+
+    worker.init_worker()
+    worker.run_eval()
+    worker.run_training()
+
+    if cpu_offload:
+        assert events == [("eval_forward",), ("train_forward",)]
+        assert not worker.is_weight_offloaded
+        assert not worker.is_optimizer_offloaded
+    else:
+        assert events == [
+            ("offload_param", False),
+            ("offload_optim",),
+            ("load_param", torch.device("cpu"), False),
+            ("eval_forward",),
+            ("load_optim", torch.device("cpu")),
+            ("train_forward",),
+        ]
+        assert not worker.is_weight_offloaded
+        assert not worker.is_optimizer_offloaded
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Requires CUDA for FSDP CPU offload"
+)
+@pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
+@pytest.mark.parametrize("cpu_offload", [True, False])
+def test_fsdp_sft_worker_offload_modes_run_on_cuda(monkeypatch, strategy, cpu_offload):
+    from contextlib import nullcontext
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+
+    if dist.is_initialized():
+        pytest.skip("Requires its own process group")
+
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", free_port())
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda", raising=False)
+    monkeypatch.setattr(Worker, "torch_platform", torch.cuda, raising=False)
+
+    class _CudaTinySftWorker(FSDPSftWorker):
+        def build_dataloader(self, data_paths, eval_dataset=False):
+            raise NotImplementedError
+
+        def model_provider_func(self):
+            model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 2))
+            model._no_split_modules = ["Linear"]
+            return model
+
+        def get_train_model_output(self, batch):
+            out = self.model(batch.to(self.device))
+            loss = (out**2).mean()
+            return loss, {"loss": loss.detach().item()}
+
+        def get_eval_model_output(self, batch):
+            with torch.no_grad():
+                out = self.model(batch.to(self.device))
+            assert torch.isfinite(out).all()
+            return 1
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "enable_offload": True,
+                "model": {
+                    "model_type": "mlp_policy",
+                    "precision": "fp32",
+                    "is_lora": False,
+                },
+                "optim": {
+                    "lr": 1e-3,
+                    "adam_beta1": 0.9,
+                    "adam_beta2": 0.999,
+                    "adam_eps": 1e-8,
+                    "weight_decay": 0.0,
+                    "clip_grad": 1.0,
+                    "lr_scheduler": "constant",
+                    "total_training_steps": 4,
+                },
+                "fsdp_config": {
+                    "strategy": strategy,
+                    "sharding_strategy": "full_shard",
+                    "cpu_offload": cpu_offload,
+                    "offload_pin_memory": False,
+                    "reshard_after_forward": True,
+                    "enable_gradient_accumulation": False,
+                    "forward_prefetch": False,
+                    "limit_all_gathers": False,
+                    "backward_prefetch": None,
+                    "use_orig_params": False,
+                    "use_liger_kernel": False,
+                    "gradient_checkpointing": False,
+                    "mixed_precision": {
+                        "param_dtype": None,
+                        "reduce_dtype": None,
+                        "buffer_dtype": None,
+                    },
+                    "amp_autocast": {"enabled": False, "precision": "bf16"},
+                    "grad_scaler": {"enabled": False},
+                },
+            },
+            "runner": {"max_epochs": 1, "max_steps": 4},
+        }
+    )
+
+    try:
+        worker = object.__new__(_CudaTinySftWorker)
+        worker._world_size = 1
+        worker._rank = 0
+        FSDPModelManager.__init__(worker, cfg.actor, world_size=1, rank=0)
+        worker.cfg = cfg
+        worker.gradient_accumulation = 1
+        worker.eval_batch_size = 1
+        worker.global_step = 0
+        worker._data_epoch = 0
+        worker._data_iter_offset = 0
+        worker.data_loader = torch.utils.data.DataLoader(
+            [torch.ones(4), torch.ones(4)], batch_size=1
+        )
+        worker.data_iter = iter(worker.data_loader)
+        worker.eval_data_loader = torch.utils.data.DataLoader(
+            [torch.ones(4)], batch_size=1
+        )
+        worker.worker_timer = lambda *args, **kwargs: nullcontext()
+
+        worker.init_worker()
+        assert worker.is_weight_offloaded is (not cpu_offload)
+        assert worker.is_optimizer_offloaded is (not cpu_offload)
+
+        eval_metrics = worker.run_eval()
+        assert eval_metrics["eval_accuracy"] == pytest.approx(1.0)
+        for _ in range(2):
+            train_metrics = worker.run_training()
+            assert torch.isfinite(torch.tensor(train_metrics["loss"]))
+
+        if cpu_offload:
+            assert all(p.device.type == "cpu" for p in worker.model.parameters())
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
 def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypatch):
     from rlinf.algorithms.registry import (
         LOSS_REGISTRY,

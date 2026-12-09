@@ -131,6 +131,11 @@ class AsyncPPOEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             actor_channel=self.actor_channel,
             metric_channel=self.rollout_metric_channel,
         )
+        if self.reward is not None:
+            reward_handle: Handle = self.reward.compute_rewards_async(
+                input_channel=self.reward_channel,
+                output_channel=self.env_channel,
+            )
 
         actor_handle: Handle = self.actor.recv_rollout_trajectories(
             input_channel=self.actor_channel
@@ -284,6 +289,9 @@ class AsyncPPOEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
 
         self.env.stop().wait()
         self.rollout.stop().wait()
+        if self.reward is not None:
+            self.reward.stop().wait()
+            reward_handle.wait()
 
         env_handle.wait()
         rollout_handle.wait()
