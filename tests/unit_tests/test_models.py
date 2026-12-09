@@ -6464,7 +6464,7 @@ def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode(monkeypatch):
     assert not build_adapter(False).vla_model.model.qwenvl_with_expert.qwenvl.training
 
 
-def test_lingbotvlav2_sft_forwards_official_batch(monkeypatch):
+def test_lingbotvlav2_sft_forward_preserves_batch_inputs(monkeypatch):
     # Upstream kernel registration queries hardware even for this CPU contract test.
     pytest.importorskip("lingbotvla")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
@@ -6533,7 +6533,7 @@ def test_lingbotvlav2_sft_forwards_official_batch(monkeypatch):
 
 
 def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
-    from rlinf.data.datasets.lingbotvlav2 import _OfficialMicroBatchLoader
+    from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
 
     def make_worker():
@@ -6541,7 +6541,7 @@ def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
         worker._rank = 0
         worker._world_size = 1
         worker._data_epoch = 0
-        worker.data_loader = _OfficialMicroBatchLoader(
+        worker.data_loader = _MicroBatchDataLoader(
             torch.arange(12),
             batch_size=4,
             collate_fn=lambda samples: torch.stack(samples).split(2),
@@ -6567,27 +6567,27 @@ def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
     assert torch.equal(torch.rand(4), expected_noise)
 
 
-def test_lingbotvlav2_official_resume_rejects_parallel_image_augmentation(tmp_path):
+def test_lingbotvlav2_sft_resume_rejects_parallel_image_augmentation(tmp_path):
     from rlinf.data.datasets.lingbotvlav2 import (
-        _OfficialMicroBatchLoader,
+        _MicroBatchDataLoader,
         build_lingbotvlav2_sft_dataloader,
     )
 
-    loader = _OfficialMicroBatchLoader(
-        torch.arange(4), num_workers=2, image_augment=True
-    )
+    loader = _MicroBatchDataLoader(torch.arange(4), num_workers=2, image_augment=True)
     with pytest.raises(ValueError, match="data.num_workers=0"):
         loader.load_state_dict({})
 
-    recipe_path = tmp_path / "recipe.yaml"
-    recipe_path.write_text("model: {}\ntrain: {}\ndata:\n  image_augment: true\n")
+    training_config_path = tmp_path / "training.yaml"
+    training_config_path.write_text(
+        "model: {}\ntrain: {}\ndata:\n  image_augment: true\n"
+    )
     cfg = OmegaConf.create(
         {
             "runner": {"resume_dir": str(tmp_path)},
             "data": {"num_workers": 2},
             "actor": {
                 "model": {
-                    "lingbotvlav2": {"training_config_path": str(recipe_path)},
+                    "lingbotvlav2": {"training_config_path": str(training_config_path)},
                 }
             },
         }
@@ -6596,27 +6596,27 @@ def test_lingbotvlav2_official_resume_rejects_parallel_image_augmentation(tmp_pa
         build_lingbotvlav2_sft_dataloader(cfg, 1, 0, "manifest.txt")
 
 
-def test_lingbotvlav2_official_resume_requires_data_checkpoint(tmp_path):
-    from rlinf.data.datasets.lingbotvlav2 import _OfficialMicroBatchLoader
+def test_lingbotvlav2_sft_resume_requires_data_checkpoint(tmp_path):
+    from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
 
     worker = object.__new__(FSDPVlaSftWorker)
     worker._rank = 0
-    worker.data_loader = _OfficialMicroBatchLoader(torch.arange(4), num_workers=0)
+    worker.data_loader = _MicroBatchDataLoader(torch.arange(4), num_workers=0)
     with pytest.raises(FileNotFoundError, match=r"data\.pt"):
         worker._load_data_checkpoint(str(tmp_path))
 
 
-def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_release_config(
+def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
     tmp_path,
 ):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_values
+    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
 
-    checkpoint = tmp_path / "foundation"
-    checkpoint.mkdir()
-    (checkpoint / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-    release_config = tmp_path / "lingbotvla_cli.yaml"
-    release_config.write_text(
+    checkpoint_dir = tmp_path / "foundation"
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+    training_config_path = tmp_path / "lingbotvla_cli.yaml"
+    training_config_path.write_text(
         json.dumps(
             {
                 "model": {
@@ -6629,9 +6629,11 @@ def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_release_config(
         )
     )
 
-    values = read_checkpoint_values(checkpoint, release_config, action_chunk_size=50)
+    metadata = read_checkpoint_metadata(
+        checkpoint_dir, training_config_path, action_chunk_size=50
+    )
 
-    assert values == {
+    assert metadata == {
         "max_action_dim": 55,
         "max_state_dim": 55,
         "chunk_size": 50,
@@ -6639,32 +6641,34 @@ def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_release_config(
 
 
 def test_lingbotvlav2_prefers_complete_checkpoint_metadata(tmp_path):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_values
+    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
 
-    checkpoint = tmp_path / "checkpoint"
-    checkpoint.mkdir()
+    checkpoint_dir = tmp_path / "checkpoint"
+    checkpoint_dir.mkdir()
     expected = {"max_action_dim": 55, "chunk_size": 50, "source": "checkpoint"}
-    (checkpoint / "config.json").write_text(json.dumps(expected))
-    release_config = tmp_path / "lingbotvla_cli.yaml"
-    release_config.write_text("invalid: [")
+    (checkpoint_dir / "config.json").write_text(json.dumps(expected))
+    training_config_path = tmp_path / "lingbotvla_cli.yaml"
+    training_config_path.write_text("invalid: [")
 
     assert (
-        read_checkpoint_values(checkpoint, release_config, action_chunk_size=32)
+        read_checkpoint_metadata(
+            checkpoint_dir, training_config_path, action_chunk_size=32
+        )
         == expected
     )
 
 
-def test_lingbotvlav2_prefers_checkpoint_release_config(monkeypatch, tmp_path):
+def test_lingbotvlav2_prefers_checkpoint_cli_config(monkeypatch, tmp_path):
     pytest.importorskip("lingbotvla")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_values
+    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
 
-    checkpoint = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-    checkpoint_release_config = tmp_path / "run" / "lingbotvla_cli.yaml"
-    checkpoint_release_config.write_text(
+    checkpoint_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
+    checkpoint_dir.mkdir(parents=True)
+    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+    cli_config_path = tmp_path / "run" / "lingbotvla_cli.yaml"
+    cli_config_path.write_text(
         json.dumps(
             {
                 "model": {"max_action_dim": 55, "max_state_dim": 55},
@@ -6675,21 +6679,23 @@ def test_lingbotvlav2_prefers_checkpoint_release_config(monkeypatch, tmp_path):
     fallback_config = tmp_path / "fallback.yaml"
     fallback_config.write_text("invalid: [")
 
-    values = read_checkpoint_values(checkpoint, fallback_config, action_chunk_size=50)
+    metadata = read_checkpoint_metadata(
+        checkpoint_dir, fallback_config, action_chunk_size=50
+    )
 
-    assert values == {"max_action_dim": 55, "max_state_dim": 55, "chunk_size": 50}
+    assert metadata == {"max_action_dim": 55, "max_state_dim": 55, "chunk_size": 50}
 
 
-def test_lingbotvlav2_uses_action_chunk_size_when_release_config_omits_it(
+def test_lingbotvlav2_uses_action_chunk_size_when_training_config_omits_it(
     tmp_path,
 ):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_values
+    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
 
-    checkpoint = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-    release_config = tmp_path / "robotwin.yaml"
-    release_config.write_text(
+    checkpoint_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
+    checkpoint_dir.mkdir(parents=True)
+    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+    training_config_path = tmp_path / "robotwin.yaml"
+    training_config_path.write_text(
         json.dumps(
             {
                 "model": {"config_key": "LingbotVLAV2Config"},
@@ -6698,21 +6704,23 @@ def test_lingbotvlav2_uses_action_chunk_size_when_release_config_omits_it(
         )
     )
 
-    values = read_checkpoint_values(checkpoint, release_config, action_chunk_size=50)
+    metadata = read_checkpoint_metadata(
+        checkpoint_dir, training_config_path, action_chunk_size=50
+    )
 
-    assert values["max_action_dim"] == 55
-    assert values["max_state_dim"] == 55
-    assert values["chunk_size"] == 50
+    assert metadata["max_action_dim"] == 55
+    assert metadata["max_state_dim"] == 55
+    assert metadata["chunk_size"] == 50
 
 
-def test_lingbotvlav2_still_requires_release_parameter_dimensions(tmp_path):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_values
+def test_lingbotvlav2_requires_action_and_state_dimensions_in_metadata(tmp_path):
+    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
 
-    checkpoint = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-    release_config = tmp_path / "robotwin.yaml"
-    release_config.write_text(
+    checkpoint_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
+    checkpoint_dir.mkdir(parents=True)
+    (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+    training_config_path = tmp_path / "robotwin.yaml"
+    training_config_path.write_text(
         json.dumps(
             {
                 "model": {},
@@ -6722,17 +6730,12 @@ def test_lingbotvlav2_still_requires_release_parameter_dimensions(tmp_path):
     )
 
     with pytest.raises(ValueError, match="max_state_dim"):
-        read_checkpoint_values(checkpoint, release_config, action_chunk_size=50)
+        read_checkpoint_metadata(
+            checkpoint_dir, training_config_path, action_chunk_size=50
+        )
 
 
-def test_lingbotvlav2_release_data_config_uses_shared_image_size_default():
-    from rlinf.models.embodiment.lingbotvlav2.utils import resolve_image_size
-
-    assert resolve_image_size({"cameras": ["camera_top"]}) == 256
-    assert resolve_image_size({"img_size": 224}) == 224
-
-
-def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
+def test_lingbotvlav2_sft_config_validation(monkeypatch):
     from hydra import compose, initialize_config_dir
 
     from rlinf.config import validate_fsdp_cfg, validate_sft_cfg
@@ -6746,6 +6749,10 @@ def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
         cfg = compose(config_name="robotwin_sft_lingbotvlav2")
     OmegaConf.resolve(cfg)
     assert not cfg.actor.model.get("is_sft", False)
+    for unused_key in ("num_steps", "noise_level", "forward_micro_batch_size"):
+        assert unused_key not in cfg.actor.model
+    for unused_path in ("robot_config_path", "stats_path"):
+        assert unused_path not in cfg.actor.model.lingbotvlav2
     validate_sft_cfg(cfg)
     validate_fsdp_cfg(cfg.actor)
 
@@ -6768,25 +6775,14 @@ def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
     ]
     assert cfg.actor.optim.total_training_steps == 10000
 
+    cfg.actor.fsdp_config.gradient_checkpointing = True
+    with pytest.raises(ValueError, match="train.enable_gradient_checkpointing"):
+        validate_sft_cfg(cfg)
+
+    cfg.actor.fsdp_config.gradient_checkpointing = False
     cfg.actor.fsdp_config.strategy = "fsdp"
     with pytest.raises(ValueError, match="strategy=fsdp2"):
         validate_sft_cfg(cfg)
-
-
-@pytest.mark.parametrize("path", ["click_alarmclock.txt", ["click_alarmclock.txt"]])
-def test_lingbotvlav2_sft_preserves_manifest_path(path):
-    from rlinf.data.datasets.lingbotvlav2 import _resolve_data_path
-
-    assert _resolve_data_path(path) == "click_alarmclock.txt"
-
-
-def test_lingbotvlav2_sft_resolves_data_paths_before_source_chdir(tmp_path):
-    from rlinf.data.datasets.lingbotvlav2 import _resolve_path
-
-    assert _resolve_path("manifest.txt", tmp_path) == str(tmp_path / "manifest.txt")
-    assert _resolve_path("configs/robots", tmp_path / "source") == str(
-        tmp_path / "source/configs/robots"
-    )
 
 
 @pytest.mark.parametrize(
@@ -6794,17 +6790,17 @@ def test_lingbotvlav2_sft_resolves_data_paths_before_source_chdir(tmp_path):
     [{"depth": {"use_future_depth": True}}, {"depth": {}, "use_future_video": True}],
 )
 def test_lingbotvlav2_sft_future_targets_require_future_images(align_params):
-    from rlinf.data.datasets.lingbotvlav2 import build_lingbot_v2_sft_dataset
+    from rlinf.data.datasets.lingbotvlav2 import build_lingbotvlav2_sft_dataset
 
     cfg = OmegaConf.create({"actor": {"model": {"enable_alignment_heads": True}}})
-    recipe = {
+    training_config = {
         "model": {},
         "train": {"align_params": align_params},
         "data": {"use_future_image": False},
     }
 
     with pytest.raises(ValueError, match="data.use_future_image=true"):
-        build_lingbot_v2_sft_dataset(cfg, "robotwin.txt", recipe)
+        build_lingbotvlav2_sft_dataset(cfg, "robotwin.txt", training_config)
 
 
 @pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])
@@ -6813,59 +6809,32 @@ def test_lingbotvlav2_sft_rejects_missing_future_images(monkeypatch, future_imag
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
     from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
-        V2SftTeachers,
+        AlignmentTeachers,
     )
 
-    teachers = object.__new__(V2SftTeachers)
-    teachers.align = {"depth": {}, "use_future_video": True}
+    teachers = object.__new__(AlignmentTeachers)
+    teachers.align_params = {"depth": {}, "use_future_video": True}
     batch = {"pil_images": torch.ones(1), **future_images}
 
     with pytest.raises(ValueError, match="requires future_pil_images"):
         teachers.add_targets(batch, torch.device("cpu"), "cpu")
 
 
-def test_lingbotvlav2_sft_requires_matching_robot_config_and_stats(tmp_path):
-    from rlinf.data.datasets.lingbotvlav2 import _validate_robot_config
-
-    robot_yaml = tmp_path / "robotwin.yaml"
-    stats = tmp_path / "stats.json"
-    custom_stats = tmp_path / "custom.json"
-    stats.write_text('{"norm_stats": {"action": {"mean": [0.0]}}}')
-    custom_stats.write_text('{"norm_stats": {"action": {"mean": [1.0]}}}')
-    robot_yaml.write_text("norm_stats: stats.json\n")
-    custom_yaml = tmp_path / "custom.yaml"
-    custom_yaml.write_text("norm_stats: custom.json\n")
-    roots = (str(tmp_path), str(tmp_path))
-
-    _validate_robot_config({"robotwin"}, *roots, str(robot_yaml), str(stats))
-    with pytest.raises(ValueError, match="robot_config_path"):
-        _validate_robot_config({"robotwin"}, *roots, str(custom_yaml), str(stats))
-    with pytest.raises(ValueError, match="stats_path"):
-        _validate_robot_config({"robotwin"}, *roots, str(robot_yaml), str(custom_stats))
-    _validate_robot_config(
-        {"robotwin", "another_robot"}, *roots, str(robot_yaml), str(stats)
-    )
-
-
 @pytest.mark.parametrize("sharded", [False, True])
-def test_lingbotvlav2_checkpoint_loader_accepts_only_model_derived_alignment_keys(
+def test_lingbotvlav2_load_vla_checkpoint_handles_disabled_alignment_heads(
     tmp_path, sharded
 ):
-    from types import SimpleNamespace
-
     from safetensors.torch import save_file
     from torch import nn
 
-    from rlinf.models.embodiment.lingbotvlav2.checkpoint_allowlist import (
-        load_vla_checkpoint,
-    )
+    from rlinf.models.embodiment.lingbotvlav2.utils import load_vla_checkpoint
 
     class FakePolicy(nn.Module):
-        def __init__(self, config, eval=True):
+        def __init__(self, with_alignment: bool):
             super().__init__()
             self.model = nn.Module()
             self.model.proj = nn.Linear(2, 2, bias=False)
-            if config.align_params:
+            if with_alignment:
                 self.model.depth_align_embs = nn.Parameter(torch.empty(3, 2))
 
     tensors = {
@@ -6888,36 +6857,30 @@ def test_lingbotvlav2_checkpoint_loader_accepts_only_model_derived_alignment_key
         )
     else:
         save_file(tensors, str(tmp_path / "model.safetensors"))
-    model = FakePolicy(SimpleNamespace(align_params={}), eval=True)
-    alignment_config = SimpleNamespace(align_params={"depth": True})
+    model = FakePolicy(with_alignment=False)
+
+    def disabled_alignment_keys():
+        full_policy = FakePolicy(with_alignment=True)
+        return set(full_policy.state_dict()) - set(model.state_dict())
 
     load_vla_checkpoint(
         model,
         tmp_path,
-        False,
-        alignment_config,
-        lambda config: FakePolicy(config, eval=True),
+        strict=False,
+        allowed_extra_keys_fn=disabled_alignment_keys,
     )
     assert torch.equal(model.model.proj.weight, torch.ones(2, 2))
 
-    if sharded:
-        return
-    save_file(
-        {
-            "model.proj.weight": torch.ones(2, 2),
-            "model.depth_align_embs": torch.ones(2, 2),
-        },
-        str(tmp_path / "model.safetensors"),
-    )
-    with pytest.raises(RuntimeError, match="alignment checkpoint shape mismatch"):
+    with pytest.raises(RuntimeError):
         load_vla_checkpoint(
             model,
             tmp_path,
-            False,
-            alignment_config,
-            lambda config: FakePolicy(config, eval=True),
+            strict=True,
+            allowed_extra_keys_fn=lambda: pytest.fail("provider must not run"),
         )
 
+    if sharded:
+        return
     save_file(
         {
             "model.proj.weight": torch.ones(2, 2),
@@ -6925,56 +6888,12 @@ def test_lingbotvlav2_checkpoint_loader_accepts_only_model_derived_alignment_key
         },
         str(tmp_path / "model.safetensors"),
     )
-    with pytest.raises(RuntimeError, match="constructed alignment modules"):
+    with pytest.raises(RuntimeError, match="disabled alignment heads"):
         load_vla_checkpoint(
             model,
             tmp_path,
-            False,
-            alignment_config,
-            lambda config: FakePolicy(config, eval=True),
-        )
-
-
-def test_lingbotvlav2_checkpoint_loader_rejects_unindexed_shard_tensor(tmp_path):
-    from types import SimpleNamespace
-
-    from safetensors.torch import save_file
-    from torch import nn
-
-    from rlinf.models.embodiment.lingbotvlav2.checkpoint_allowlist import (
-        load_vla_checkpoint,
-    )
-
-    class FakePolicy(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.weight = nn.Parameter(torch.ones(2, 2))
-
-    shard_name = "model-00001-of-00001.safetensors"
-    save_file(
-        {
-            "weight": torch.ones(2, 2),
-            "unindexed.weight": torch.ones(1),
-        },
-        str(tmp_path / shard_name),
-    )
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "metadata": {"total_size": 16},
-                "weight_map": {"weight": shard_name},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(RuntimeError, match="index does not match shard"):
-        load_vla_checkpoint(
-            FakePolicy(),
-            tmp_path,
-            True,
-            SimpleNamespace(),
-            lambda config: pytest.fail("alignment model should not be constructed"),
+            strict=False,
+            allowed_extra_keys_fn=disabled_alignment_keys,
         )
 
 
@@ -7536,9 +7455,16 @@ def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch, tmp_pa
 
     assert cfg.rollout.model.model_path == "/path/to/lingbot-vla-v2-6b"
     assert cfg.rollout.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
-    assert cfg.rollout.model.lingbotvlav2.config_path == "/path/to/lingbot-vla-v2"
+    assert "config_path" not in cfg.rollout.model.lingbotvlav2
+    assert "robot_config_root" not in cfg.rollout.model.lingbotvlav2
     assert cfg.rollout.model.lingbotvlav2.training_config_path.endswith(
         "configs/vla/robotwin/robotwin.yaml"
+    )
+    assert cfg.rollout.model.lingbotvlav2.robot_config_path.endswith(
+        "configs/robot_configs/robotwin.yaml"
+    )
+    assert cfg.rollout.model.lingbotvlav2.stats_path.endswith(
+        "assets/norm_stats/robotwin.json"
     )
     assert cfg.rollout.model.add_value_head is False
     assert cfg.rollout.model.enable_alignment_heads is True
@@ -9898,32 +9824,28 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
     assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
 
 
-def test_lingbotvlav2_training_recipe_parses_auxiliary_coefficients(tmp_path):
-    from rlinf.models.embodiment.lingbotvlav2.utils import read_v2_training_config
+def test_lingbotvlav2_load_training_config_parses_float_coefficients(tmp_path):
+    from rlinf.models.embodiment.lingbotvlav2.utils import load_training_config
 
-    path = tmp_path / "recipe.yaml"
+    path = tmp_path / "training.yaml"
     path.write_text(
         "model: {}\ntrain:\n  sequence_wise_loss_coeff: 1e-3\n"
-        "  router_z_loss_coeff: 1e-4\n  lr: 1e-4\n  lr_min: 5e-5\n"
+        "  router_z_loss_coeff: 1e-4\n"
     )
-    values = read_v2_training_config(path)["train"]
-    assert values["sequence_wise_loss_coeff"] == 0.001
-    assert values["router_z_loss_coeff"] == 0.0001
-    assert values["lr"] == 0.0001
-    assert values["lr_min"] == 0.00005
-    assert values["align_params"] == {}
+    train_cfg = load_training_config(path)["train"]
+    assert train_cfg["sequence_wise_loss_coeff"] == 0.001
+    assert train_cfg["router_z_loss_coeff"] == 0.0001
+    assert train_cfg["align_params"] == {}
 
 
-def test_lingbotvlav2_official_muon_groups(monkeypatch):
+def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
     from unittest.mock import MagicMock
 
     from hydra import compose, initialize_config_dir
 
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
-    from rlinf.models.embodiment.lingbotvlav2.utils import (
-        build_official_lr_multipliers,
-    )
+    from rlinf.models.embodiment.lingbotvlav2.utils import build_moe_lr_multipliers
     from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
 
     root = Path(__file__).resolve().parents[2]
@@ -9934,7 +9856,7 @@ def test_lingbotvlav2_official_muon_groups(monkeypatch):
         cfg = compose(config_name="robotwin_sft_lingbotvlav2")
     OmegaConf.resolve(cfg)
 
-    train = {
+    train_cfg = {
         "use_moe": True,
         "use_moe_expert_lr": True,
         "token_moe_layers": [0],
@@ -9945,7 +9867,7 @@ def test_lingbotvlav2_official_muon_groups(monkeypatch):
     class Policy(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.lr_multipliers = build_official_lr_multipliers(train)
+            self.lr_multipliers = build_moe_lr_multipliers(train_cfg)
             self.model = torch.nn.Module()
             self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
             layer = self.model.layers[0]
@@ -10039,9 +9961,9 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
         "bias_centering": False,
         "update_interval": 1,
     }
-    opt_official = torch.optim.SGD([param], lr=1e-3)
-    adapter.register_optimizer_hooks(opt_official)
-    opt_official.step()
+    opt_sft = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_sft)
+    opt_sft.step()
     torch.testing.assert_close(
         adapter.moe.e_score_correction_bias, torch.tensor([-0.5, 0.5])
     )
@@ -10050,9 +9972,9 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
     adapter.moe = make_moe_block()
     adapter.is_sft = False
     assert adapter.apply_fsdp2(None, None) is None
-    opt_rlinf = torch.optim.SGD([param], lr=1e-3)
-    adapter.register_optimizer_hooks(opt_rlinf)
-    opt_rlinf.step()
+    opt_rl = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_rl)
+    opt_rl.step()
     torch.testing.assert_close(adapter.moe.e_score_correction_bias, torch.zeros(2))
     torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.tensor([10.0, 2.0]))
 

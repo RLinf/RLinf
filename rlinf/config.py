@@ -2715,11 +2715,19 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
         elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
-            strategy = cfg.actor.get("fsdp_config", {}).get("strategy")
+            fsdp_cfg = cfg.actor.get("fsdp_config", {})
+            strategy = fsdp_cfg.get("strategy")
             if strategy != "fsdp2":
                 raise ValueError(
                     "LingBot-VLA V2 SFT requires actor.fsdp_config.strategy=fsdp2, "
                     f"got {strategy!r}."
+                )
+            if fsdp_cfg.get("gradient_checkpointing", False):
+                raise ValueError(
+                    "LingBot-VLA V2 SFT configures gradient checkpointing via "
+                    "train.enable_gradient_checkpointing in "
+                    "actor.model.lingbotvlav2.training_config_path; "
+                    "keep actor.fsdp_config.gradient_checkpointing=false."
                 )
             with open_dict(cfg.actor.model):
                 cfg.actor.model.is_sft = True

@@ -25,40 +25,41 @@ from typing import Any, Callable, Optional
 
 import torch
 import yaml
+from torch import nn
 
 _DEFAULT_IMAGE_SIZE = 256
 
 
-def read_checkpoint_values(
-    checkpoint: str | Path,
+def read_checkpoint_metadata(
+    checkpoint_dir: str | Path,
     training_config_path: str | Path,
     action_chunk_size: int,
 ) -> dict[str, Any]:
-    """Read checkpoint metadata, completing it from the release config."""
-    checkpoint = Path(checkpoint)
-    with (checkpoint / "config.json").open() as source:
-        values = json.load(source)
-    if "max_action_dim" in values and "chunk_size" in values:
-        return values
+    """Read checkpoint metadata, falling back to the training config if incomplete."""
+    checkpoint_dir = Path(checkpoint_dir)
+    with (checkpoint_dir / "config.json").open() as f:
+        metadata = json.load(f)
+    if "max_action_dim" in metadata and "chunk_size" in metadata:
+        return metadata
 
-    checkpoint_release_config = checkpoint.parent.parent.parent / "lingbotvla_cli.yaml"
-    if checkpoint_release_config.is_file():
+    cli_config_path = checkpoint_dir.parent.parent.parent / "lingbotvla_cli.yaml"
+    if cli_config_path.is_file():
         from lingbotvla.checkpoint_metadata import read_checkpoint_config
 
-        return read_checkpoint_config(checkpoint)
+        return read_checkpoint_config(checkpoint_dir)
 
-    release_config_path = Path(training_config_path).expanduser()
-    with release_config_path.open() as source:
-        release_config = yaml.safe_load(source)
-    values = {**release_config["model"], **release_config["train"]}
-    values.setdefault("chunk_size", action_chunk_size)
+    fallback_config_path = Path(training_config_path).expanduser()
+    with fallback_config_path.open() as f:
+        fallback_config = yaml.safe_load(f)
+    metadata = {**fallback_config["model"], **fallback_config["train"]}
+    metadata.setdefault("chunk_size", action_chunk_size)
     for field in ("max_action_dim", "max_state_dim", "chunk_size"):
-        if not isinstance(values.get(field), int) or values[field] <= 0:
+        if not isinstance(metadata.get(field), int) or metadata[field] <= 0:
             raise ValueError(
-                f"Expected positive {field} in {release_config_path}, "
-                f"got {values.get(field)!r}."
+                f"Expected positive {field} in {fallback_config_path}, "
+                f"got {metadata.get(field)!r}."
             )
-    return values
+    return metadata
 
 
 def resolve_image_size(data_config: dict[str, Any]) -> int:
@@ -86,26 +87,71 @@ def is_rl_trainable(name: str) -> bool:
     )
 
 
-def read_v2_training_config(training_config_path: str | Path) -> dict[str, Any]:
-    """Read V2 SFT settings with upstream defaults and numeric coefficients."""
-    with Path(training_config_path).expanduser().open() as source:
-        recipe = yaml.safe_load(source)
-    recipe["train"].setdefault("align_params", {})
+def load_training_config(training_config_path: str | Path) -> dict[str, Any]:
+    """Load the upstream LingBot-VLA V2 training YAML and coerce float coefficients."""
+    with Path(training_config_path).expanduser().open() as f:
+        training_config = yaml.safe_load(f)
+    training_config["train"].setdefault("align_params", {})
     for key in (
         "bias_update_speed",
         "sequence_wise_loss_coeff",
         "router_z_loss_coeff",
         "routed_scaling_factor",
-        "lr",
-        "lr_min",
     ):
-        if key in recipe["train"]:
-            recipe["train"][key] = float(recipe["train"][key])
-    return recipe
+        if key in training_config["train"]:
+            training_config["train"][key] = float(training_config["train"][key])
+    return training_config
 
 
-def build_official_lr_multipliers(train_cfg: dict[str, Any]) -> dict[str, float]:
-    """Return per-layer MoE expert LR multipliers for the Official V2 recipe."""
+def load_vla_checkpoint(
+    model: nn.Module,
+    checkpoint_dir: Path,
+    strict: bool = True,
+    allowed_extra_keys_fn: Callable[[], set[str]] | None = None,
+) -> None:
+    """Load safetensors weights, optionally allowing extra keys from a provider."""
+    from safetensors.torch import load_model
+    from transformers.modeling_utils import load_sharded_checkpoint
+
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        result = load_sharded_checkpoint(
+            model, str(checkpoint_dir), strict=strict, prefer_safe=True
+        )
+        missing = set(result.missing_keys)
+        unexpected = set(result.unexpected_keys)
+    elif (checkpoint_dir / "model.safetensors").is_file():
+        raw_missing, raw_unexpected = load_model(
+            model,
+            str(checkpoint_dir / "model.safetensors"),
+            strict=strict,
+        )
+        missing = set(raw_missing)
+        unexpected = set(raw_unexpected)
+    else:
+        raise FileNotFoundError(f"No safetensors checkpoint in {checkpoint_dir}")
+
+    if missing:
+        raise RuntimeError(
+            f"Checkpoint is missing required LingBot-VLA V2 keys: {sorted(missing)}"
+        )
+    if not unexpected:
+        return
+    if strict or allowed_extra_keys_fn is None:
+        raise RuntimeError(
+            f"Unexpected LingBot-VLA V2 checkpoint keys: {sorted(unexpected)}"
+        )
+
+    allowed = allowed_extra_keys_fn()
+    if unexpected != allowed:
+        raise RuntimeError(
+            "Unexpected checkpoint keys outside the disabled alignment heads: "
+            f"extra={sorted(unexpected)} allowed={sorted(allowed)}"
+        )
+
+
+def build_moe_lr_multipliers(train_cfg: dict[str, Any]) -> dict[str, float]:
+    """Return per-layer MoE expert LR multipliers from the training config."""
     if not (
         train_cfg.get("use_moe", False) and train_cfg.get("use_moe_expert_lr", False)
     ):

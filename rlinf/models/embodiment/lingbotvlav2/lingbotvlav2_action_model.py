@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LingBot-VLA 2.0 flow-SDE PPO with an explicit latent trajectory likelihood."""
+"""LingBot-VLA 2.0 policy adapter for RLinf SFT and flow-SDE PPO."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -22,7 +22,6 @@ from typing import Any
 import torch
 import torch.nn as nn
 import yaml
-from accelerate import init_empty_weights
 from lingbotvla.checkpoint_metadata import build_checkpoint_config
 from lingbotvla.data.vla_data.utils import FeatureTransform
 from lingbotvla.distributed.parallel_state import (
@@ -47,10 +46,11 @@ from torch.utils._pytree import tree_map
 from rlinf.hybrid_engines.fsdp import FSDPModule
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.lingbotvlav2.utils import (
-    build_official_lr_multipliers,
+    build_moe_lr_multipliers,
     is_rl_trainable,
-    read_checkpoint_values,
-    read_v2_training_config,
+    load_training_config,
+    load_vla_checkpoint,
+    read_checkpoint_metadata,
     resolve_image_size,
     sample_with_one_sde_step,
     score_sde_step,
@@ -59,79 +59,85 @@ from rlinf.models.embodiment.modules.value_head import ValueHead
 from rlinf.scheduler import Worker
 from rlinf.utils.logging import get_logger
 
-from .checkpoint_allowlist import load_vla_checkpoint
 
+class AlignmentTeachers:
+    """Build frozen depth and video teachers and compute alignment targets."""
 
-class V2SftTeachers:
-    """Build the frozen teachers and prepare targets for the V2 policy."""
-
-    def __init__(self, align: dict[str, Any], use_compile: bool):
+    def __init__(self, align_params: dict[str, Any], use_compile: bool):
         from lingbotvla.models.vla.vision_models.module_utils import (
             build_depth_model,
             build_video_model,
         )
 
-        self.align = align
-        self.depth_models = build_depth_model(align)
+        self.align_params = align_params
+        self.depth_models = build_depth_model(align_params)
         if use_compile:
-            self.depth_models = tuple(torch.compile(m) for m in self.depth_models)
-        if align.get("use_future_video", False):
-            self.video_teacher = build_video_model(align["video"])
+            self.depth_models = tuple(
+                torch.compile(model) for model in self.depth_models
+            )
+        if align_params.get("use_future_video", False):
+            self.video_teacher = build_video_model(align_params["video"])
 
     def add_targets(
         self, batch: dict[str, Any], device: torch.device, device_type: str
     ) -> dict[str, Any]:
-        """Return the batch with the targets requested by the recipe."""
+        """Return the batch augmented with depth and future-video teacher targets."""
         from lingbotvla.models.vla.vision_models.module_utils import (
             get_depth_target,
             get_video_target,
         )
 
         batch = dict(batch)
-        current = batch.pop("pil_images").to(device)
-        use_future_depth = self.align["depth"].get("use_future_depth", False)
-        use_future_video = self.align.get("use_future_video", False)
-        future = None
+        pil_images = batch.pop("pil_images").to(device)
+        use_future_depth = self.align_params["depth"].get("use_future_depth", False)
+        use_future_video = self.align_params.get("use_future_video", False)
+        future_pil_images = None
         if use_future_depth or use_future_video:
-            future = batch.pop("future_pil_images", None)
-            if future is None:
+            future_pil_images = batch.pop("future_pil_images", None)
+            if future_pil_images is None:
                 raise ValueError(
                     "Future alignment requires future_pil_images in the batch."
                 )
-            future = future.to(device)
-        fps = batch.pop("future_video_effective_fps", None)
-        if isinstance(fps, torch.Tensor):
-            fps = fps.to(device)
+            future_pil_images = future_pil_images.to(device)
+        effective_fps = batch.pop("future_video_effective_fps", None)
+        if isinstance(effective_fps, torch.Tensor):
+            effective_fps = effective_fps.to(device)
         with (
             torch.no_grad(),
             torch.autocast(device_type, dtype=torch.bfloat16),
         ):
             batch["depth_targets"], _ = get_depth_target(
-                self.align["depth"]["model_type"], self.depth_models, current
+                self.align_params["depth"]["model_type"],
+                self.depth_models,
+                pil_images,
             )
             if use_future_depth:
                 batch["future_depth_targets"], _ = get_depth_target(
-                    self.align["depth"]["model_type"], self.depth_models, future
+                    self.align_params["depth"]["model_type"],
+                    self.depth_models,
+                    future_pil_images,
                 )
             if use_future_video:
-                video = get_video_target(
+                video_targets = get_video_target(
                     self.video_teacher,
-                    current,
-                    future,
-                    self.align["video"],
-                    effective_fps=fps,
+                    pil_images,
+                    future_pil_images,
+                    self.align_params["video"],
+                    effective_fps=effective_fps,
                 )
-                if isinstance(video, dict):
-                    batch["future_video_targets"] = video["patch"]
-                    batch["future_video_cls_targets"] = video.get("cls")
-                    batch["future_video_current_patch"] = video.get("current_patch")
-                elif isinstance(video, tuple):
+                if isinstance(video_targets, dict):
+                    batch["future_video_targets"] = video_targets["patch"]
+                    batch["future_video_cls_targets"] = video_targets.get("cls")
+                    batch["future_video_current_patch"] = video_targets.get(
+                        "current_patch"
+                    )
+                elif isinstance(video_targets, tuple):
                     (
                         batch["future_video_targets"],
                         batch["future_video_cls_targets"],
-                    ) = video
+                    ) = video_targets
                 else:
-                    batch["future_video_targets"] = video
+                    batch["future_video_targets"] = video_targets
         return batch
 
 
@@ -140,10 +146,12 @@ class V2SftTeachers:
 # are not rounded away, and bf16 in the rollout. FSDP2 casts the actor's fp32
 # weights to bf16 for compute, which matches the rollout's bf16 copy.
 _COMPUTE_DTYPE = torch.bfloat16
-_REQUIRED_PATHS = (
+_COMMON_REQUIRED_PATHS = (
     "model_path",
     "tokenizer_path",
     "lingbotvlav2.training_config_path",
+)
+_RL_REQUIRED_PATHS = (
     "lingbotvlav2.robot_config_path",
     "lingbotvlav2.stats_path",
 )
@@ -158,18 +166,13 @@ _DEFAULT_SFT_METRIC_KEYS = (
 )
 
 
-def _build_alignment_policy(config: Any) -> nn.Module:
-    with init_empty_weights():
-        return LingbotVlaV2Policy(config, eval=True)
-
-
 class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
-    """Adapt the installed V2 policy and FeatureTransform to RLinf PPO.
+    """Adapt the LingBot-VLA 2.0 policy to RLinf SFT and flow-SDE PPO.
 
-    A training rollout takes the flow-SDE transition at one random denoising
-    step per sample and the ODE elsewhere; evaluation uses the ODE throughout.
-    PPO scores that step on the latent coordinates the robot transform decodes
-    into the 14 RoboTwin controls.
+    In RL rollouts, one random denoising step per sample uses the flow-SDE
+    transition while other steps follow the ODE; evaluation uses the ODE
+    throughout. PPO scores that step on the latent coordinates decoded into
+    the 14 RoboTwin controls.
     """
 
     _no_split_modules = ["Qwen2DecoderLayer", "Qwen3VLTextDecoderLayer"]
@@ -191,29 +194,41 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
 
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):
         super().__init__()
-        self.sft_teachers: V2SftTeachers | None = None
+        self.sft_teachers: AlignmentTeachers | None = None
         self.lr_multipliers: dict[str, float] = {}
         self._moe_load_balance_cfg: dict[str, Any] | None = None
-        self._official_recipe: dict[str, Any] | None = None
+        self._training_config: dict[str, Any] | None = None
         if torch_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(
                 "Expected model.precision bf16 (rollout) or fp32 (actor), "
                 f"got {torch_dtype}."
             )
-        for key in _REQUIRED_PATHS:
+        self.is_sft = bool(OmegaConf.select(config, "is_sft", default=False))
+        required_paths = (
+            _COMMON_REQUIRED_PATHS
+            if self.is_sft
+            else _COMMON_REQUIRED_PATHS + _RL_REQUIRED_PATHS
+        )
+        for key in required_paths:
             if not OmegaConf.select(config, key):
                 raise ValueError(f"Expected an absolute path in model.{key}, got none.")
         self.config = config
         self.log_detailed_sft_metrics = bool(
             OmegaConf.select(config, "log_detailed_sft_metrics", default=False)
         )
-        self.num_steps = int(config.num_steps)
-        self.forward_micro_batch_size = int(config.forward_micro_batch_size)
-        if self.forward_micro_batch_size < 1:
-            raise ValueError("forward_micro_batch_size must be positive")
-        self.noise_level = float(config.noise_level)
-        if self.num_steps < 2 or not self.noise_level > 0:
-            raise ValueError("V2 flow-SDE requires num_steps >= 2 and noise_level > 0")
+        self.num_steps: int | None = None
+        self.forward_micro_batch_size: int | None = None
+        self.noise_level: float | None = None
+        if not self.is_sft:
+            self.num_steps = int(config.num_steps)
+            self.forward_micro_batch_size = int(config.forward_micro_batch_size)
+            if self.forward_micro_batch_size < 1:
+                raise ValueError("forward_micro_batch_size must be positive")
+            self.noise_level = float(config.noise_level)
+            if self.num_steps < 2 or not self.noise_level > 0:
+                raise ValueError(
+                    "V2 flow-SDE requires num_steps >= 2 and noise_level > 0"
+                )
         if config.is_lora:
             raise ValueError("V2 LoRA is not supported")
         # Rollout and standalone evaluation workers have no process group.
@@ -239,36 +254,42 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             ):
                 raise ValueError("V2 parallel state must match RLinf data parallelism")
 
-        weights = Path(config.model_path).expanduser()
-        self.is_sft = bool(OmegaConf.select(config, "is_sft", default=False))
-        values = read_checkpoint_values(
-            weights,
+        checkpoint_dir = Path(config.model_path).expanduser()
+        checkpoint_meta = read_checkpoint_metadata(
+            checkpoint_dir,
             config.lingbotvlav2.training_config_path,
             int(config.num_action_chunks),
         )
         if self.is_sft:
-            recipe = read_v2_training_config(config.lingbotvlav2.training_config_path)
-            self._official_recipe = recipe
-            train_cfg = recipe["train"]
-            self.lr_multipliers = build_official_lr_multipliers(train_cfg)
+            training_config = load_training_config(
+                config.lingbotvlav2.training_config_path
+            )
+            self._training_config = training_config
+            train_cfg = training_config["train"]
+            self.lr_multipliers = build_moe_lr_multipliers(train_cfg)
             if train_cfg.get("use_moe", False):
                 self._moe_load_balance_cfg = {
                     "coeff": float(train_cfg["bias_update_speed"]),
                     "bias_centering": bool(train_cfg.get("bias_centering", False)),
                     "update_interval": int(train_cfg.get("bias_update_interval", 1)),
                 }
-            values = {**values, **recipe["model"], **train_cfg}
+            checkpoint_meta = {
+                **checkpoint_meta,
+                **training_config["model"],
+                **train_cfg,
+            }
             for key in ("train_expert_only", "freeze_vision_encoder"):
-                values[key] = bool(train_cfg.get(key, False))
-        model_config = build_checkpoint_config(values, config.tokenizer_path)
+                checkpoint_meta[key] = bool(train_cfg.get(key, False))
+        model_config = build_checkpoint_config(checkpoint_meta, config.tokenizer_path)
         if not self.is_sft:
             model_config.train_expert_only = True
             model_config.freeze_vision_encoder = True
         self.enable_alignment_heads = bool(
             OmegaConf.select(config, "enable_alignment_heads", default=True)
         )
-        alignment_model_config = deepcopy(model_config)
+        full_model_config = None
         if not self.enable_alignment_heads:
+            full_model_config = deepcopy(model_config)
             model_config.align_params = {}
         model_config.use_cache = not self.is_sft
         if not self.is_sft:
@@ -292,20 +313,24 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         apply_lingbot_qwen3_vl_patch()
         apply_lingbot_qwen2_patch()
         self.vla_model = LingbotVlaV2Policy(model_config, eval=True)
-        if (
-            not (weights / "model.safetensors.index.json").is_file()
-            and not (weights / "model.safetensors").is_file()
-        ):
-            raise FileNotFoundError(f"No safetensors checkpoint in {weights}")
         if self.is_sft:
-            # Preserve Foundation precision before checkpoint copy into parameters.
+            # Preserve Foundation weight precision before copying checkpoint tensors.
             self.vla_model.to(dtype=torch_dtype)
+
+        def _disabled_alignment_keys() -> set[str]:
+            from accelerate import init_empty_weights
+
+            with init_empty_weights():
+                full_policy = LingbotVlaV2Policy(full_model_config, eval=True)
+            return set(full_policy.state_dict()) - set(self.vla_model.state_dict())
+
         load_vla_checkpoint(
             self.vla_model,
-            weights,
-            self.enable_alignment_heads,
-            alignment_model_config,
-            _build_alignment_policy,
+            checkpoint_dir,
+            strict=self.enable_alignment_heads,
+            allowed_extra_keys_fn=(
+                None if self.enable_alignment_heads else _disabled_alignment_keys
+            ),
         )
         if not self.is_sft:
             self.vla_model.to(dtype=_COMPUTE_DTYPE)
@@ -329,28 +354,34 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
                 bias_last=True,
             ).to(dtype=torch_dtype)
 
-        with (
-            Path(config.lingbotvlav2.training_config_path).expanduser().open() as source
-        ):
-            data_config = dict(yaml.safe_load(source)["data"])
-        for key in ("joints", "norm_type"):
-            data_config[key] = [
-                str(item) if isinstance(item, dict) else item
-                for item in data_config[key]
-            ]
-        data_config["img_size"] = resolve_image_size(data_config)
-        self.image_size = data_config["img_size"]
-        self.processor = build_processor(config.tokenizer_path)
-        self.transform = FeatureTransform(
-            config.lingbotvlav2.robot_config_path,
-            SimpleNamespace(**data_config),
-            model_config,
-            self.processor,
-            chunk_size=self.horizon,
-            norm_stats_path=config.lingbotvlav2.stats_path,
-        )
-        if self.transform.actions_convert_from_state:
-            raise ValueError("RoboTwin V2 needs direct qpos action commands")
+        self.image_size: int | None = None
+        self.processor = None
+        self.transform = None
+        if not self.is_sft:
+            with (
+                Path(config.lingbotvlav2.training_config_path)
+                .expanduser()
+                .open() as source
+            ):
+                data_config = dict(yaml.safe_load(source)["data"])
+            for key in ("joints", "norm_type"):
+                data_config[key] = [
+                    str(item) if isinstance(item, dict) else item
+                    for item in data_config[key]
+                ]
+            data_config["img_size"] = resolve_image_size(data_config)
+            self.image_size = data_config["img_size"]
+            self.processor = build_processor(config.tokenizer_path)
+            self.transform = FeatureTransform(
+                config.lingbotvlav2.robot_config_path,
+                SimpleNamespace(**data_config),
+                model_config,
+                self.processor,
+                chunk_size=self.horizon,
+                norm_stats_path=config.lingbotvlav2.stats_path,
+            )
+            if self.transform.actions_convert_from_state:
+                raise ValueError("RoboTwin V2 needs direct qpos action commands")
         for name, module in self.named_modules():
             module._fsdp_wrap_name = name.rsplit(".", 1)[-1]
         self.vla_model.model.qwenvl_with_expert.qwen_expert.model.norm._fsdp_wrap_name = "expert_final_norm"
@@ -365,49 +396,51 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
     def apply_fsdp2(
         self, device_mesh: DeviceMesh, fsdp_config: DictConfig
     ) -> FSDPModule | None:
-        """Wrap the Official V2 policy with its upstream FSDP2 boundaries."""
+        """Wrap the LingBot-VLA V2 policy with upstream FSDP2 boundaries for SFT."""
         if not self.is_sft:
             return None
         from lingbotvla.distributed.torch_parallelize import build_parallelize_model
 
         from rlinf.hybrid_engines.fsdp import fully_shard
 
-        recipe = (
-            self._official_recipe
-            if self._official_recipe is not None
-            else read_v2_training_config(self.config.lingbotvlav2.training_config_path)
+        training_config = (
+            self._training_config
+            if self._training_config is not None
+            else load_training_config(self.config.lingbotvlav2.training_config_path)
         )
-        train = recipe["train"]
-        native = self.vla_model
-        align = native.config.align_params
-        if align:
-            self.sft_teachers = V2SftTeachers(align, train["use_compile"])
-        native = build_parallelize_model(
-            native,
-            enable_full_shard=train["enable_full_shard"],
-            enable_mixed_precision=train.get("enable_mixed_precision", True),
-            enable_fp32=train["enable_fp32"],
-            enable_gradient_checkpointing=train["enable_gradient_checkpointing"],
-            basic_modules=native._no_split_modules,
-            enable_reentrant=train.get("enable_reentrant", False),
-            enable_forward_prefetch=train.get("enable_forward_prefetch", False),
+        train_cfg = training_config["train"]
+        vla_model = self.vla_model
+        align_params = vla_model.config.align_params
+        if align_params:
+            self.sft_teachers = AlignmentTeachers(
+                align_params, train_cfg["use_compile"]
+            )
+        vla_model = build_parallelize_model(
+            vla_model,
+            enable_full_shard=train_cfg["enable_full_shard"],
+            enable_mixed_precision=train_cfg.get("enable_mixed_precision", True),
+            enable_fp32=train_cfg["enable_fp32"],
+            enable_gradient_checkpointing=train_cfg["enable_gradient_checkpointing"],
+            basic_modules=vla_model._no_split_modules,
+            enable_reentrant=train_cfg.get("enable_reentrant", False),
+            enable_forward_prefetch=train_cfg.get("enable_forward_prefetch", False),
             fsdp_llm_blocks=False,
             ignore_norm=False,
-            use_depth_align=bool(align),
-            split_fused_experts_from_decoder_fsdp=train.get(
+            use_depth_align=bool(align_params),
+            split_fused_experts_from_decoder_fsdp=train_cfg.get(
                 "split_fused_experts_from_decoder_fsdp", False
             ),
-            vlm_fsdp=train["vlm_fsdp"],
-            use_future_image=bool(align)
-            and recipe["data"].get("use_future_image", False),
+            vlm_fsdp=train_cfg["vlm_fsdp"],
+            use_future_image=bool(align_params)
+            and training_config["data"].get("use_future_image", False),
         )
-        if train["use_compile"]:
-            native = torch.compile(native)
-        self.vla_model = native
+        if train_cfg["use_compile"]:
+            vla_model = torch.compile(vla_model)
+        self.vla_model = vla_model
         return fully_shard(self, mesh=device_mesh, reshard_after_forward=False)
 
     def register_optimizer_hooks(self, optimizer: Optimizer) -> None:
-        """Attach the Official V2 MoE load-balance pre-step hook when enabled."""
+        """Attach the MoE load-balance pre-step hook when enabled for SFT."""
         if not self.is_sft or self._moe_load_balance_cfg is None:
             return
         from lingbotvla.models.vla.lingbot_vla.moe_load_balance import (
@@ -617,8 +650,8 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         return self.default_forward(**kwargs)
 
     def sft_forward(self, data: dict, **kwargs: Any) -> dict:
-        """Compute the Official SFT losses and preserve the recipe's masks."""
-        device = next(iter(self.vla_model.model.parameters())).device
+        """Compute SFT losses and auxiliary alignment or MoE metrics."""
+        device = next(self.vla_model.parameters()).device
         if self.sft_teachers is not None:
             data = self.sft_teachers.add_targets(data, device, device.type)
         data = tree_map(
@@ -656,14 +689,14 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             loss_dict,
             *_,
         ) = outputs
-        sft_diagnostics = {
+        extra_metrics = {
             key: value
             for key, value in loss_dict.items()
             if key != "batch_mean_losses"
             and (self.log_detailed_sft_metrics or key in _DEFAULT_SFT_METRIC_KEYS)
         }
-        if "moe_summary/entropy_avg_rank0" in sft_diagnostics:
-            sft_diagnostics["moe_summary/entropy_avg"] = sft_diagnostics.pop(
+        if "moe_summary/entropy_avg_rank0" in extra_metrics:
+            extra_metrics["moe_summary/entropy_avg"] = extra_metrics.pop(
                 "moe_summary/entropy_avg_rank0"
             )
         return {
@@ -673,7 +706,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             "future_depth_loss": loss_future_depth,
             "future_video_loss": loss_future_video,
             "seq_wise_loss": seq_wise_loss,
-            **sft_diagnostics,
+            **extra_metrics,
         }
 
     def default_forward(

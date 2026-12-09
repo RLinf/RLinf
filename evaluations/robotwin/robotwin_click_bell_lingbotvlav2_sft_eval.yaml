@@ -75,8 +75,6 @@ rollout:
     add_value_head: false
     enable_alignment_heads: true
     lingbotvlav2:
-      config_path: /path/to/lingbot-vla-v2
       training_config_path: /path/to/lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml
       robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-      robot_config_root: /path/to/lingbot-vla-v2/configs/robot_configs
       stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json

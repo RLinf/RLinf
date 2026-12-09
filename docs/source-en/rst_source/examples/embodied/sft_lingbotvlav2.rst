@@ -120,14 +120,10 @@ Setup and Run
              lingbotvlav2:
                config_path: /path/to/lingbot-vla-v2
                training_config_path: /path/to/your/robotwin.yaml
-               robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-               stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
          data:
            train_data_paths: /path/to/robotwin_train.txt
 
-      Use the upstream recipe to select the training attention backend and robot mapping directory.
-
-      Each manifest entry selects a robot YAML in that directory by name. Set ``robot_config_path`` to the YAML selected for the robot you will evaluate. Set ``stats_path`` to the file named by ``norm_stats`` in that YAML. Relative ``norm_stats`` paths start at the LingBot-VLA V2 source directory.
+      The upstream recipe selects the training attention backend, gradient checkpointing, and robot mapping directory. Each manifest entry loads its robot YAML and normalization stats from that directory by name.
 
       The example uses Muon on one node with 8 GPUs, 32 samples per GPU, a global batch size of 256, and a 10,000-update scheduler.
 
@@ -147,7 +143,7 @@ Setup and Run
 
       The upstream RoboTwin workflow makes the same backend choices in its `SFT recipe <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/configs/vla/robotwin/robotwin.yaml#L36>`__ and `deployment policy <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/deploy/lingbot_vla_v2_policy.py#L289-L290>`__.
 
-      Evaluation uses GPU 0 for rollout and GPU 1 for RoboTwin. Set ``ROBOTWIN_PATH`` to your existing checkout if it is outside the RLinf repository. Copy the model paths from training into ``rollout.model`` in ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml``.
+      Evaluation uses GPU 0 for rollout and GPU 1 for RoboTwin. Set ``ROBOTWIN_PATH`` to your existing checkout if it is outside the RLinf repository. Set the model, tokenizer, training config, robot config, and normalization stats paths under ``rollout.model`` in ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml``.
 
       Keep the alignment heads enabled to match the SFT checkpoint. Set ``SFT_CHECKPOINT_DIR`` to the absolute path of your ``global_step_N`` directory. Pass the full weights file saved by RLinf.
 

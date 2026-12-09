@@ -23,21 +23,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
 
-import yaml
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.models.embodiment.lingbotvlav2.utils import (
-    read_checkpoint_values,
-    read_v2_training_config,
+    load_training_config,
+    read_checkpoint_metadata,
     resolve_image_size,
 )
 
 
-def _namespace(value: Any) -> Any:
+def _to_namespace(value: Any) -> Any:
     if isinstance(value, dict):
-        return SimpleNamespace(**{key: _namespace(item) for key, item in value.items()})
+        return SimpleNamespace(
+            **{key: _to_namespace(item) for key, item in value.items()}
+        )
     if isinstance(value, list):
-        return [_namespace(item) for item in value]
+        return [_to_namespace(item) for item in value]
     return value
 
 
@@ -69,44 +70,16 @@ def _resolve_path(path: str | Path, base_dir: str | Path) -> str:
     return str(path.resolve())
 
 
-def _validate_robot_config(
-    robot_names: set[str],
-    robot_config_root: str,
-    source_root: str,
-    robot_config_path: str,
-    stats_path: str,
-) -> None:
-    configured_robot = _resolve_path(robot_config_path, os.getcwd())
-    configured_stats = _resolve_path(stats_path, os.getcwd())
-    dataset_robots = {
-        _resolve_path(f"{name}.yaml", robot_config_root) for name in robot_names
-    }
-    if configured_robot not in dataset_robots:
-        raise ValueError(
-            f"lingbotvlav2.robot_config_path resolves to {configured_robot}, "
-            f"but the training manifest selects {sorted(dataset_robots)}. "
-            "Choose the training mapping for the robot you will evaluate."
-        )
-    with open(configured_robot, encoding="utf-8") as source:
-        dataset_stats = _resolve_path(yaml.safe_load(source)["norm_stats"], source_root)
-    if dataset_stats != configured_stats:
-        raise ValueError(
-            f"V2 SFT uses {dataset_stats} with {configured_robot}, but "
-            f"lingbotvlav2.stats_path resolves to {configured_stats}. "
-            "Set stats_path to the norm_stats file in the robot mapping."
-        )
-
-
-def build_lingbot_v2_sft_dataset(
+def build_lingbotvlav2_sft_dataset(
     cfg: Any, data_paths: Any, training_config: dict[str, Any]
 ):
-    """Build the V2 dataset with the recipe's auxiliary training inputs."""
+    """Build the LingBot-VLA V2 SFT dataset with auxiliary alignment inputs."""
     model_cfg = cfg.actor.model
-    training_model_config = {**training_config["model"], **training_config["train"]}
-    align_params = training_model_config["align_params"]
+    merged_model_cfg = {**training_config["model"], **training_config["train"]}
+    align_params = merged_model_cfg["align_params"]
     if not model_cfg.get("enable_alignment_heads", True):
         align_params = {}
-    training_model_config["align_params"] = align_params
+    merged_model_cfg["align_params"] = align_params
     data_config = dict(training_config["data"])
     if align_params:
         use_future_targets = align_params["depth"].get(
@@ -115,7 +88,7 @@ def build_lingbot_v2_sft_dataset(
         if use_future_targets and not data_config.get("use_future_image", False):
             raise ValueError(
                 "Future depth or video alignment requires data.use_future_image=true "
-                "in the Official V2 recipe."
+                "in training_config_path."
             )
     else:
         data_config["use_future_image"] = False
@@ -129,47 +102,34 @@ def build_lingbot_v2_sft_dataset(
 
     apply_lingbot_qwen3_vl_patch()
 
-    lingbotvla_cfg = model_cfg.lingbotvlav2
-    config_path = str(Path(lingbotvla_cfg.config_path).expanduser().resolve())
+    lingbotvlav2_cfg = model_cfg.lingbotvlav2
+    config_path = str(Path(lingbotvlav2_cfg.config_path).expanduser().resolve())
     training_config_path = (
-        Path(lingbotvla_cfg.training_config_path).expanduser().resolve()
+        Path(lingbotvlav2_cfg.training_config_path).expanduser().resolve()
     )
-    training_model_config["tokenizer_path"] = str(model_cfg.tokenizer_path)
-    training_model_config["return_image_grid_thw"] = True
+    merged_model_cfg["tokenizer_path"] = str(model_cfg.tokenizer_path)
+    merged_model_cfg["return_image_grid_thw"] = True
 
-    policy_values = read_checkpoint_values(
+    checkpoint_meta = read_checkpoint_metadata(
         model_cfg.model_path, training_config_path, int(model_cfg.num_action_chunks)
     )
-    policy_values = {**policy_values, **training_model_config}
-    policy_config = build_checkpoint_config(policy_values, model_cfg.tokenizer_path)
-    policy_config.n_action_steps = int(model_cfg.num_action_chunks)
-    policy_config.num_steps = int(
-        getattr(model_cfg, "num_steps", policy_config.num_steps)
+    policy_config = build_checkpoint_config(
+        {**checkpoint_meta, **merged_model_cfg}, model_cfg.tokenizer_path
     )
+    policy_config.n_action_steps = int(model_cfg.num_action_chunks)
 
-    processor = build_processor(training_model_config["tokenizer_path"])
+    processor = build_processor(merged_model_cfg["tokenizer_path"])
     data_config["robot_config_root"] = _resolve_path(
         data_config["robot_config_root"], config_path
     )
     train_path = _resolve_data_path(data_paths)
-    robot_names = {data_config["data_name"]}
     if data_config["data_name"] == "multi":
-        from lingbotvla.data.vla_data.multi_vla_dataset import get_all_tasks
-
         train_path = ",".join(
             _resolve_path(manifest, os.getcwd()) for manifest in train_path.split(",")
         )
-        robot_names = set(get_all_tasks(train_path)[0])
     else:
         train_path = _resolve_path(train_path, os.getcwd())
     data_config["train_path"] = train_path
-    _validate_robot_config(
-        robot_names,
-        data_config["robot_config_root"],
-        config_path,
-        lingbotvla_cfg.robot_config_path,
-        lingbotvla_cfg.stats_path,
-    )
     data_config["chunk_size"] = int(model_cfg.num_action_chunks)
     data_config["prompt_type"] = data_config.get("prompt_type", "global")
     data_config["img_size"] = resolve_image_size(data_config)
@@ -177,13 +137,13 @@ def build_lingbot_v2_sft_dataset(
         data_config[key] = [
             str(item) if isinstance(item, dict) else item for item in data_config[key]
         ]
-    dataset_config = _namespace(data_config)
+    dataset_config = _to_namespace(data_config)
 
     # Upstream robot configs resolve norm_stats relative to the project root.
     with _working_directory(config_path):
         dataset = build_vla_dataset(
             dataset_config=dataset_config,
-            model_config=_namespace(training_model_config),
+            model_config=_to_namespace(merged_model_cfg),
             config=policy_config,
             processor=processor,
             use_depth_align=bool(align_params),
@@ -191,7 +151,7 @@ def build_lingbot_v2_sft_dataset(
     return dataset
 
 
-class _OfficialMicroBatchLoader(StatefulDataLoader):
+class _MicroBatchDataLoader(StatefulDataLoader):
     def __init__(self, *args: Any, image_augment: bool = False, **kwargs: Any) -> None:
         self._image_augment = bool(image_augment)
         super().__init__(*args, **kwargs)
@@ -206,7 +166,7 @@ class _OfficialMicroBatchLoader(StatefulDataLoader):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         if self._image_augment and self.num_workers:
             raise ValueError(
-                "Official V2 SFT resume with data.image_augment enabled requires "
+                "LingBot-VLA V2 SFT resume with data.image_augment enabled requires "
                 "data.num_workers=0 from the start of training."
             )
         super().load_state_dict(state_dict)
@@ -224,16 +184,18 @@ def build_lingbotvlav2_sft_dataloader(
     if eval_dataset:
         raise ValueError("LingBot-VLA V2 SFT expects training data only")
 
-    recipe = read_v2_training_config(cfg.actor.model.lingbotvlav2.training_config_path)
-    workers = int(cfg.data.num_workers)
-    image_augment = bool(recipe["data"].get("image_augment", False))
+    training_config = load_training_config(
+        cfg.actor.model.lingbotvlav2.training_config_path
+    )
+    num_workers = int(cfg.data.num_workers)
+    image_augment = bool(training_config["data"].get("image_augment", False))
     if (
         cfg.get("runner", {}).get("resume_dir") is not None
         and image_augment
-        and workers
+        and num_workers
     ):
         raise ValueError(
-            "Official V2 SFT resume with data.image_augment enabled requires "
+            "LingBot-VLA V2 SFT resume with data.image_augment enabled requires "
             "data.num_workers=0 from the start of training."
         )
 
@@ -251,28 +213,30 @@ def build_lingbotvlav2_sft_dataloader(
         dp_mode="fsdp2",
         device_type=device_type,
     )
-    dataset = build_lingbot_v2_sft_dataset(cfg, data_paths, recipe)
+    dataset = build_lingbotvlav2_sft_dataset(cfg, data_paths, training_config)
     if len(dataset) < cfg.actor.global_batch_size:
         raise ValueError(
-            f"V2 SFT requires at least {cfg.actor.global_batch_size} samples "
-            f"for one update, got {len(dataset)}"
+            f"LingBot-VLA V2 SFT requires at least {cfg.actor.global_batch_size} "
+            f"samples for one update, got {len(dataset)}"
         )
-    local_batch = cfg.actor.global_batch_size // world_size
+    local_batch_size = cfg.actor.global_batch_size // world_size
     sampler = StatefulDistributedSampler(
         dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=cfg.actor.seed
     )
-    loader = _OfficialMicroBatchLoader(
+    loader = _MicroBatchDataLoader(
         dataset,
-        batch_size=local_batch,
+        batch_size=local_batch_size,
         sampler=sampler,
         collate_fn=MakeMicroBatchCollator(
-            num_micro_batch=local_batch // cfg.actor.micro_batch_size,
+            num_micro_batch=local_batch_size // cfg.actor.micro_batch_size,
             internal_data_collator=CollatePipeline([VLADataCollatorWithPacking()]),
         ),
-        num_workers=workers,
+        num_workers=num_workers,
         drop_last=True,
         pin_memory=True,
-        prefetch_factor=recipe["data"].get("prefetch_factor", 4) if workers else None,
+        prefetch_factor=(
+            training_config["data"].get("prefetch_factor", 4) if num_workers else None
+        ),
         image_augment=image_augment,
     )
     return loader, {"num_samples": len(dataset)}

@@ -43,8 +43,6 @@ actor:
     lingbotvlav2:
       config_path: /path/to/lingbot-vla-v2
       training_config_path: /path/to/lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml
-      robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-      stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
   micro_batch_size: 32
   global_batch_size: 256
   seed: 42
@@ -53,7 +51,6 @@ actor:
   fsdp_config:
     strategy: fsdp2
     gradient_checkpointing: false
-    reshard_after_forward: false
 
   optim:
     optimizer: muon
