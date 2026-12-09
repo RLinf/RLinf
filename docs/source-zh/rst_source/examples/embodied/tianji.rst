@@ -158,11 +158,7 @@ GPU 主机负责推理，天机控制机负责环境。两台机器检出同一�
    bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval \
      env.eval.max_episode_steps=4 env.eval.max_steps_per_rollout_epoch=4
 
-控制机提供模拟观测，每轮执行一组 4 步、每步 14 个值的动作。如果要检查模型在采集画面上的输出，在 GPU 主机把一条轨迹的 Parquet 文件传给回放工具。
-
-.. code-block:: bash
-
-   python toolkits/realworld_check/replay_tianji_pi0.py "<episode-parquet>" --frame 0
+控制机提供模拟观测，每轮执行一组 4 步、每步 14 个值的动作。
 
 运行真机评估前，在 GPU 主机设置 `TIANJI_SDK_ROOT` 和 `TIANJI_FRONT_MODEL`，填写控制机上的 SDK 和站点模型路径。需要自定义控制器配置时，通过 `TIANJI_PROFILE` 指定控制机上的配置文件。核对 `realworld_tianji_pi0_eval_real_4step.yaml` 的采集起姿与权重和工位一致。真机先回采集位，再调整右腕视角，持位三秒后开始推理。确认工作区、急停、夹爪间隙和左右臂映射后，用以下参数启用硬件。
 

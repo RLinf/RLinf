@@ -158,11 +158,7 @@ On the GPU host, point RLinf at the control host's Python and source checkout. S
    bash evaluations/run_eval.sh realworld realworld_tianji_pi0_eval \
      env.eval.max_episode_steps=4 env.eval.max_steps_per_rollout_epoch=4
 
-This evaluation uses dummy observations on the control host and executes one chunk of four 14-value actions. To check the same model against a recorded camera frame, pass an episode Parquet file to the replay tool on the GPU host.
-
-.. code-block:: bash
-
-   python toolkits/realworld_check/replay_tianji_pi0.py "<episode-parquet>" --frame 0
+This evaluation uses dummy observations on the control host and executes one chunk of four 14-value actions.
 
 For a physical run, set `TIANJI_SDK_ROOT` and `TIANJI_FRONT_MODEL` on the GPU host to the runtime and station-model paths on the control host. Set `TIANJI_PROFILE` to a controller profile on the control host if required. Check that the collection reference in `realworld_tianji_pi0_eval_real_4step.yaml` matches your checkpoint and fixture. The physical configuration returns to the collection preset, prepares the right wrist view, and waits three seconds before inference. After checking the work area, emergency stop, gripper clearance, and arm mapping, enable the hardware with the configuration overrides shown below.
 
