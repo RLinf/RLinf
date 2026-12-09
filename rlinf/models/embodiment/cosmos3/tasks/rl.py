@@ -79,11 +79,6 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
         dtype = next(self.value_head.parameters()).dtype
         return self.value_head(features.to(dtype))[:, 0].float()
 
-    def _score_mask(self, context: rl_sampler.WAMContext) -> torch.Tensor:
-        mask = rl_sampler.action_latents(context, context.free_mask)
-        rotation = mask[..., 3:9].all(dim=-1, keepdim=True).expand(*mask.shape[:-1], 3)
-        return torch.cat((mask[..., :3], rotation, mask[..., 9:10]), dim=-1)
-
     def _sde_rotation_affines(self, reference):
         if (
             self._rotation_affines is None
@@ -100,31 +95,36 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
             )
         return self._rotation_affines
 
-    def _sde_distribution(self, actions, velocity, indices, times):
-        # Rectified flow uses x_t = (1-t)*x_clean + t*eps. The SFT
-        # network predicts velocity in rot6d, so convert its implied clean
-        # endpoint, not the velocity itself, into the seven policy coordinates.
-        t = times[indices].reshape(-1, 1, 1)
-        affines = self._sde_rotation_affines(actions)
-        state7 = rl_sampler.to_sde_action(actions, *affines)
-        clean7 = rl_sampler.to_sde_action(actions - t * velocity, *affines)
-        angular_velocity = (state7[..., 3:6] - clean7[..., 3:6]) / t
-        velocity = torch.cat(
-            (velocity[..., :3], angular_velocity, velocity[..., 9:10]), dim=-1
+    def _action_step(self, context, state, velocity, indices, affines, sample=None):
+        """Draw or replay a stochastic action and score its executed prefix."""
+        times = context.timesteps
+        mean, std = rl_sampler.sample_mean_var(
+            context.actions(state),
+            context.actions(velocity),
+            times[indices],
+            times[indices + 1],
+            affines,
+            float(self.rl_cfg.noise_level),
         )
-        actions = state7
-        return rl_sampler.sample_mean_var(
-            actions,
-            velocity,
-            indices,
-            noise_level=float(self.rl_cfg.noise_level),
-            timesteps=times,
+        if sample is None:
+            sample = mean + std * torch.randn_like(mean)
+        chunk = self.action_chunk
+        logprobs = rl_sampler.gaussian_logprob(
+            sample[:, :chunk],
+            mean[:, :chunk],
+            std[:, :chunk],
+            native_mask=context.actions(context.free_mask)[:, :chunk],
         )
+        return sample, logprobs.contiguous()
 
     def _context(
         self, replay: dict[str, torch.Tensor], seeds: list[int]
     ) -> rl_sampler.WAMContext:
-        return rl_sampler.prepare_context(self.omni, self.native_batch(replay), seeds)
+        # Rollout and replay must evaluate the same deterministic denoiser.
+        self.omni.eval()
+        return rl_sampler.prepare_context(
+            self.omni, self.native_batch(replay), seeds, self.num_steps
+        )
 
     @torch.no_grad()
     def predict_action_batch(
@@ -136,18 +136,15 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Use the PPO time grid; evaluation omits the stochastic action step."""
         del kwargs
-        # Density recomputation must use the same deterministic denoiser mode.
-        self.omni.eval()
         replay = self.replay_observation(env_obs)
         batch_size = replay["observation/image"].shape[0]
         if mode != "train":
             compute_values = False
         seeds = torch.randint(0, 2**31, (batch_size,)).tolist()
         context = self._context(replay, seeds)
-        times = rl_sampler.get_timesteps(self.num_steps, self.device)
+        times = context.timesteps
         selected = random.randrange(self.num_steps) if mode == "train" else -1
         state = rl_sampler.enforce_condition(context, context.state)
-        score_mask = self._score_mask(context)
         values = []
         old_logprob = None
         for index in range(self.num_steps):
@@ -158,36 +155,26 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
                 values.append(self._value(features))
             next_state = state + (times[index + 1] - times[index]) * velocity
             if index == selected:
-                actions_pre = rl_sampler.action_latents(context, state)
-                action_velocity = rl_sampler.action_latents(context, velocity)
                 indices = torch.full(
                     (batch_size,), index, device=state.device, dtype=torch.long
                 )
-                mean, std = self._sde_distribution(
-                    actions_pre, action_velocity, indices, times
+                affines = self._sde_rotation_affines(state)
+                sample, old_logprob = self._action_step(
+                    context, state, velocity, indices, affines
                 )
-                sample = mean + std * torch.randn_like(mean)
                 native_next = rl_sampler.from_sde_action(
-                    sample, actions_pre, *self._sde_rotation_affines(actions_pre)
+                    sample, context.action_shape[-1], *affines
                 )
-                next_state[:, context.action_offset :] = native_next.reshape(
-                    batch_size, -1
-                )
-                # Keep the Gaussian draw before the many-to-one rot6d conversion.
-                old_logprob = rl_sampler.gaussian_logprob(
-                    sample, mean, std, mask=score_mask
-                )
+                context.actions(next_state).copy_(native_next)
+                # Replay the Gaussian draw before the many-to-one rot6d conversion.
                 replay["wam_state"] = state
                 replay["wam_action_next"] = sample
                 replay["denoise_inds"] = indices
             state = rl_sampler.enforce_condition(context, next_state)
-        native_actions = rl_sampler.action_latents(context, state)
-        actions = self.decode_actions(native_actions)
+        actions = self.decode_actions(context.actions(state))
         replay["action"] = actions.reshape(batch_size, -1)
         return actions, {
-            "prev_logprobs": None
-            if old_logprob is None
-            else old_logprob[:, : self.action_chunk].contiguous(),
+            "prev_logprobs": old_logprob,
             "prev_values": torch.stack(values, dim=1).mean(dim=1, keepdim=True)
             if values
             else torch.zeros(batch_size, 1, device=self.device),
@@ -202,25 +189,23 @@ class Cosmos3RL(Cosmos3EnvIO, Cosmos3Policy):
     ) -> dict[str, torch.Tensor]:
         """Re-evaluate the cached state/output without resampling the WAM path."""
         del kwargs
-        self.omni.eval()
         state = forward_inputs["wam_state"].detach().float()
         action_next = forward_inputs["wam_action_next"].detach().float()
         indices = forward_inputs["denoise_inds"].long()
         context = self._context(forward_inputs, [0] * state.shape[0])
-        times = rl_sampler.get_timesteps(self.num_steps, state.device)
         velocity, features = rl_sampler.predict_velocity(
-            self.omni, context, state, times[indices]
+            self.omni, context, state, context.timesteps[indices]
         )
-        mean, std = self._sde_distribution(
-            rl_sampler.action_latents(context, state),
-            rl_sampler.action_latents(context, velocity),
+        _, logprobs = self._action_step(
+            context,
+            state,
+            velocity,
             indices,
-            times,
+            self._sde_rotation_affines(state),
+            sample=action_next,
         )
-        score_mask = self._score_mask(context)
-        logprobs = rl_sampler.gaussian_logprob(action_next, mean, std, mask=score_mask)
         return {
-            "logprobs": logprobs[:, : self.action_chunk].contiguous(),
+            "logprobs": logprobs,
             "values": self._value(features)
             if compute_values
             else torch.zeros(state.shape[0], device=state.device),
