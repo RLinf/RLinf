@@ -269,15 +269,12 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
    * - ``rollout.match_actor_precision``
      - Apply the OpenPI actor's FSDP1 mixed-precision configuration under
        ``actor.fsdp_config`` to the unsharded Hugging Face rollout model before
-       weight sync (default ``false``). Requires
-       ``actor.fsdp_config.amp_autocast.enabled``,
-       ``actor.fsdp_config.mixed_precision.cast_forward_inputs``, and
-       ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` to be
-       ``false`` (already disabled in ``hybrid_engines/openpi_fsdp``), plus
-       matching rollout and actor model precision. For bucket weight sync, set
-       ``weight_syncer.bucket.bucket_dtype`` to ``null`` or ``fp32``. See the
-       **Advanced configuration (optional)** section in
-       :doc:`../examples/embodied/pi0` for the OpenPI FSDP1 overlay.
+       weight sync (default ``False``). Requires matching rollout and actor
+       model precision, disabled FSDP1 AMP autocast and forward-input casting,
+       and ``null`` or ``fp32`` bucket dtype for bucket weight sync. See
+       **Align rollout and actor FSDP mixed precision** under **Advanced
+       configuration (optional)** in :doc:`../examples/embodied/pi0` for the
+       exact prerequisite keys and OpenPI FSDP1 overlay.
    * - ``rollout.model.model_path``
      - Model checkpoint path used by rollout (may match the actor).
    * - ``rollout.model.precision``
