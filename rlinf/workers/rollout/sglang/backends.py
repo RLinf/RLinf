@@ -259,7 +259,9 @@ class SGLangServerBackend(RolloutBackend):
                     self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
                 )
             }
-        expose_to_router = session_server_enabled or self._expose_to_router
+        expose_to_router = (
+            session_server_enabled and self._server_type == "srt"
+        ) or self._expose_to_router
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
@@ -371,27 +373,27 @@ class SGLangServerBackend(RolloutBackend):
             {"new_version": str(version), "abort_all_requests": False},
         )
 
-    async def offload(self, tags: Optional[list[str]] = None) -> None:
+    async def offload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
-            await self.http_client.async_run_task_method(
+            return await self.http_client.async_run_task_method(
                 io_struct.TaskMethodInput(
                     method_name="release_memory_occupation",
                     kwargs={"tags": tags},
                 )
             )
-            return
         await self.http_client.async_release_memory_occupation(tags=tags)
+        return None
 
-    async def onload(self, tags: Optional[list[str]] = None) -> None:
+    async def onload(self, tags: Optional[list[str]] = None) -> Optional[dict]:
         if self._server_type == "embodied":
-            await self.http_client.async_run_task_method(
+            return await self.http_client.async_run_task_method(
                 io_struct.TaskMethodInput(
                     method_name="resume_memory_occupation",
                     kwargs={"tags": tags},
                 )
             )
-            return
         await self.http_client.async_resume_memory_occupation(tags=tags)
+        return None
 
     async def abort_generation(self) -> None:
         await self.http_client.async_abort_generation(

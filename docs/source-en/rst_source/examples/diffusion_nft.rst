@@ -318,14 +318,21 @@ Running ``install.sh`` clones the validated NVIDIA/cosmos-framework revision (in
 
       **2. Launch**
 
-      Run Diffusion-NFT on 4× NVIDIA A800 / A100 80 GB GPUs (collocated on ``0-3``) with ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``:
+      Update the local paths in ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``:
+
+      .. code-block:: yaml
+
+         actor:
+           model:
+             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      Run Diffusion-NFT on 4× NVIDIA A800 / A100 80 GB GPUs (collocated on ``0-3``):
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang \
-           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang
 
       RLinf launches one SGLang server per rollout GPU during startup and shuts them down when training finishes.
 
@@ -341,14 +348,21 @@ Running ``install.sh`` clones the validated NVIDIA/cosmos-framework revision (in
 
       **2. Launch**
 
-      Run Diffusion-NFT with the Hugging Face rollout backend using ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``:
+      Update the local paths in ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``:
+
+      .. code-block:: yaml
+
+         actor:
+           model:
+             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      Run Diffusion-NFT with the Hugging Face rollout backend:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_hf \
-           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_hf
 
 .. dropdown:: Key Settings and Checkpoint Export
 
@@ -376,7 +390,7 @@ Running ``install.sh`` clones the validated NVIDIA/cosmos-framework revision (in
    .. code-block:: bash
 
       python -m toolkits.cosmos3.convert_checkpoint \
-        --src ./results/libero_spatial_nft_cosmos3_edge_sglang/checkpoints/global_step_50/actor/nft_rollout_state.pt \
+        --src ./logs/<timestamp>-libero_spatial_nft_cosmos3_edge_sglang/libero_spatial_nft_cosmos3_edge_sglang/checkpoints/global_step_50/actor/nft_rollout_state.pt \
         --base-model-path ./assets/Cosmos3-Edge \
         --out ./assets/cosmos3-edge-nft-step50
 

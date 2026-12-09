@@ -69,16 +69,23 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
       **3. Launch Evaluation**
 
-      Run ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` from the repository root:
+      Update the checkpoint path in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``:
+
+      .. code-block:: yaml
+
+         rollout:
+           model:
+             model_path: ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
+
+      Run evaluation from the repository root:
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-           rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
+         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang
 
 .. dropdown:: Generate Custom ``metadata.json``
 
-   The published checkpoint includes ``experiment_cfg/metadata.json``. If your checkpoint omits it, generate one from the LIBERO dataset and pass ``rollout.model.metadata_json_path=./assets/metadata.json`` at launch:
+   The published checkpoint includes ``experiment_cfg/metadata.json``. If your checkpoint omits it, generate one from the LIBERO dataset and set ``rollout.model.metadata_json_path: ./assets/metadata.json`` in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``:
 
    .. code-block:: bash
 
@@ -87,7 +94,7 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
         --dataset-root ./data/libero \
         --output-metadata ./assets/metadata.json
 
-.. dropdown:: Key Configuration and Parallel Overrides
+.. dropdown:: Key Configuration and Parallel Settings
 
    Common fields in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``:
 
@@ -114,13 +121,14 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
       * - ``session_server.generate_timeout_s`` / ``http_max_retries``
         - Per-request HTTP timeout in seconds (``600``) and evaluation retry count (``5``).
 
-   For example, run 2-GPU sequence parallelism per SGLang server with TP and CFG set to ``1``:
+   For example, to run 2-GPU sequence parallelism per SGLang server (with TP and CFG at ``1``), update ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``:
 
-   .. code-block:: bash
+   .. code-block:: yaml
 
-      bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-        rollout.sglang.server.sp_degree=2 \
-        rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
+      rollout:
+        sglang:
+          server:
+            sp_degree: 2
 
 Results
 -------

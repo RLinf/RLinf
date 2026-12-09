@@ -92,6 +92,7 @@ class EmbodiedRunner:
             self.cfg.rollout.get("enable_offload", False)
         )
         self._session_stopped = False
+        self._session_serve_handles: list[Handle] = []
         self.env = env
         self.critic = critic
         self.reward = reward
@@ -230,6 +231,10 @@ class EmbodiedRunner:
                 resp_channel=self.session_resp_channel,
                 actor_channel=self.actor_channel,
             ).wait()
+            self._session_serve_handles = [
+                self.session_server.execute_on(rank).wait_until_stopped()
+                for rank in range(len(self.session_server._workers))
+            ]
         env_handle.wait()
         if self.session_server is not None:
             session_proxy = self.session_server.get_proxy()
@@ -258,6 +263,20 @@ class EmbodiedRunner:
                 {idx: int(version) for idx, version in enumerate(versions)}
             ).wait()
 
+    def _wait_with_session_server(self, handle: Handle):
+        watched = getattr(self, "_session_serve_handles", None)
+        if not watched:
+            return handle.wait()
+        while not handle.done():
+            for serve_handle in watched:
+                if serve_handle.done():
+                    serve_handle.wait()
+                    raise RuntimeError(
+                        "SessionServerWorker stopped unexpectedly while waiting on environment rollout."
+                    )
+            time.sleep(0.05)
+        return handle.wait()
+
     def evaluate(self):
         if self._session_rollout_offload:
             self.rollout.reload_model().wait()
@@ -274,7 +293,7 @@ class EmbodiedRunner:
                 env_results = env_handle.wait()
                 rollout_handle.wait()
             else:
-                env_results = env_handle.wait()
+                env_results = self._wait_with_session_server(env_handle)
         finally:
             if self._session_rollout_offload and not self.cfg.runner.get(
                 "only_eval", False
@@ -479,10 +498,21 @@ class EmbodiedRunner:
             for k, v in self._aggregate_numeric_metrics(actor_rollout_metrics).items()
         }
         if self.session_server is not None:
-            session_metrics_list = self.session_server.get_metrics().wait()
-            rollout_metrics.update(
-                self._aggregate_numeric_metrics(session_metrics_list)
-            )
+            session_metrics_list = [
+                m for m in self.session_server.get_metrics().wait() if m
+            ]
+            if session_metrics_list:
+                session_metrics = {
+                    key: sum(m.get(key, 0) for m in session_metrics_list)
+                    for key in session_metrics_list[0]
+                }
+                forward_count = session_metrics.get("session_server/forward_count", 0)
+                if forward_count:
+                    session_metrics["session_server/forward_time_avg_s"] = (
+                        session_metrics.get("session_server/forward_time_total_s", 0.0)
+                        / forward_count
+                    )
+                rollout_metrics.update(session_metrics)
         training_metrics = {
             f"train/{k}": v
             for k, v in self._aggregate_numeric_metrics(actor_training_metrics).items()
@@ -550,6 +580,7 @@ class EmbodiedRunner:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             self._session_stopped = True
+            self._session_serve_handles = []
             steps = [
                 (
                     "env.close_session_proxy",
@@ -618,7 +649,8 @@ class EmbodiedRunner:
         for _step in range(start_step, self.max_steps):
             # set global step
             self.actor.set_global_step(self.global_step).wait()
-            self._rollout_data_worker.set_global_step(self.global_step).wait()
+            if self.session_server is None:
+                self.rollout.set_global_step(self.global_step).wait()
             self.env.set_global_step(self.global_step).wait()
 
             profiled_step = (
@@ -662,7 +694,7 @@ class EmbodiedRunner:
                             actor_recv_handle.wait()
                             rollout_handle.wait()
                         else:
-                            env_handle.wait()
+                            self._wait_with_session_server(env_handle)
                             self.session_server.flush().wait()
                             actor_recv_handle.wait()
                         if self.reward is not None:
@@ -721,7 +753,8 @@ class EmbodiedRunner:
         for _step in range(start_step, self.max_steps):
             # set global step
             self.actor.set_global_step(self.global_step).wait()
-            self._rollout_data_worker.set_global_step(self.global_step).wait()
+            if self.session_server is None:
+                self.rollout.set_global_step(self.global_step).wait()
             self.env.set_global_step(self.global_step).wait()
 
             profiled_step = (
@@ -765,7 +798,7 @@ class EmbodiedRunner:
                         if rollout_handle is not None:
                             rollout_handle.wait()
                         else:
-                            env_handle.wait()
+                            self._wait_with_session_server(env_handle)
                             self.session_server.flush().wait()
                         if self.reward is not None:
                             reward_handle.wait()

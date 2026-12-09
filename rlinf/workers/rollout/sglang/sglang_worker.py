@@ -116,6 +116,7 @@ class SGLangWorker(Worker):
         # Weight version of this instance (advanced training step count).
         self._weight_version: int = 0
         self._is_offloaded: bool = False
+        self._fully_offloaded: bool = False
         # Pause mode of the current pause, None when not paused. Remembered
         # so continue_generation knows what to resume.
         self._pause_mode: Optional[str] = None
@@ -437,6 +438,7 @@ class SGLangWorker(Worker):
             await self._backend.async_shutdown()
             self._backend = None
         self._is_offloaded = False
+        self._fully_offloaded = False
         self.log_info(f"SGLang worker {self._rank} stopped.")
 
     async def _validate_weight_at_first(self):
@@ -683,17 +685,37 @@ class SGLangWorker(Worker):
 
     async def offload_model(self, tags: Optional[list[str]] = None) -> None:
         """Offload embodied SGLang server modules to CPU."""
-        if self._backend is None or self._is_offloaded:
+        if (
+            not self._is_model_instance_entry
+            or self._backend is None
+            or self._fully_offloaded
+        ):
             return
-        await self._backend.offload(tags=tags)
-        self._is_offloaded = True
+        res = await self._backend.offload(tags=tags)
+        if tags is None:
+            self._is_offloaded = True
+            self._fully_offloaded = True
+        else:
+            self._fully_offloaded = False
+            if isinstance(res, dict) and "offloaded" in res:
+                self._is_offloaded = bool(res["offloaded"])
+            else:
+                self._is_offloaded = True
 
     async def reload_model(self, tags: Optional[list[str]] = None) -> None:
         """Restore offloaded embodied SGLang server modules back to GPU."""
-        if self._backend is None or not self._is_offloaded:
+        if (
+            not self._is_model_instance_entry
+            or self._backend is None
+            or not self._is_offloaded
+        ):
             return
-        await self._backend.onload(tags=tags)
-        self._is_offloaded = False
+        res = await self._backend.onload(tags=tags)
+        self._fully_offloaded = False
+        if tags is None:
+            self._is_offloaded = False
+        elif isinstance(res, dict) and "offloaded" in res:
+            self._is_offloaded = bool(res["offloaded"])
 
     async def abort_generation(self):
         """Abort the generation."""

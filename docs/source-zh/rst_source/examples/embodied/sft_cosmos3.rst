@@ -92,16 +92,25 @@ Cosmos3 监督微调
 
       **4. 启动 SFT**
 
-      在仓库根目录使用 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 启动 Edge SFT：
+      在 ``examples/sft/config/libero_sft_cosmos3_edge.yaml`` 中填写本地路径：
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./data/LIBERO_LeRobot_v3
+
+         actor:
+           model:
+             model_path: ./assets/Cosmos3-Edge-DCP-py311
+             tokenizer_path: ./assets/Cosmos3-Edge
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      在仓库根目录启动 Edge SFT：
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge \
-           data.train_data_paths=./data/LIBERO_LeRobot_v3 \
-           actor.model.model_path=./assets/Cosmos3-Edge-DCP-py311 \
-           actor.model.tokenizer_path=./assets/Cosmos3-Edge \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge
 
    .. tab-item:: Cosmos3-Nano
 
@@ -143,16 +152,25 @@ Cosmos3 监督微调
 
       **4. 启动 SFT**
 
-      在仓库根目录使用 ``examples/sft/config/libero_sft_cosmos3.yaml`` 启动 Nano SFT：
+      在 ``examples/sft/config/libero_sft_cosmos3.yaml`` 中填写本地路径：
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./data/LIBERO_LeRobot_v3
+
+         actor:
+           model:
+             model_path: ./assets/Cosmos3-Nano-DCP-py311
+             tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      在仓库根目录启动 Nano SFT：
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3 \
-           data.train_data_paths=./data/LIBERO_LeRobot_v3 \
-           actor.model.model_path=./assets/Cosmos3-Nano-DCP-py311 \
-           actor.model.tokenizer_path=./assets/Qwen3-VL-8B-Instruct-tokenizer \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
 
 .. warning::
 
@@ -210,12 +228,12 @@ Cosmos3 监督微调
 导出 Checkpoint
 ~~~~~~~~~~~~~~~
 
-SFT 将 FSDP2 权重保存在 ``results/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。运行 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>` 或 :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 前，先将权重导出为 ``model_diffusers`` 目录：
+SFT 将 FSDP2 权重保存在 ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``。运行 :doc:`Cosmos3 SGLang 评测 </rst_source/evaluations/guides/cosmos3_sglang>` 或 :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 前，先将权重导出为 ``model_diffusers`` 目录：
 
 .. code-block:: bash
 
    python -m toolkits.cosmos3.convert_checkpoint \
-     --src ./results/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
+     --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
      --base-model-path ./assets/Cosmos3-Edge \
      --out ./assets/cosmos3-edge-policy-liberoall-10k
 
@@ -263,7 +281,7 @@ Cosmos3-Nano 在 LIBERO 上完整的 5,000 步 SFT 损失曲线：
 
    Cosmos3-Nano 在 LIBERO 上 5,000 步 ``train/flow_matching_loss_action`` 曲线。
 
-运行 ``tensorboard --logdir ./results`` 可查看实时训练曲线，指标定义见 :doc:`训练指标 </rst_source/reference/metrics>`。
+运行 ``tensorboard --logdir ./logs`` 可查看实时训练曲线，指标定义见 :doc:`训练指标 </rst_source/reference/metrics>`。
 
 常见问题
 --------

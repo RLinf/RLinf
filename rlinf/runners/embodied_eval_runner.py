@@ -49,6 +49,7 @@ class EmbodiedEvalRunner:
         self.session_server = session_server
         self.session_router = session_router
         self._session_stopped = False
+        self._session_serve_handles: list[Handle] = []
         self.env = env
 
         # Data channels
@@ -95,10 +96,28 @@ class EmbodiedEvalRunner:
                 req_channel=self.session_req_channel,
                 resp_channel=self.session_resp_channel,
             ).wait()
+            self._session_serve_handles = [
+                self.session_server.execute_on(rank).wait_until_stopped()
+                for rank in range(len(self.session_server._workers))
+            ]
         env_handle.wait()
         if self.session_server is not None:
             session_proxy = self.session_server.get_proxy()
             self.env.set_session_proxy(session_proxy).wait()
+
+    def _wait_with_session_server(self, handle: Handle):
+        watched = getattr(self, "_session_serve_handles", None)
+        if not watched:
+            return handle.wait()
+        while not handle.done():
+            for serve_handle in watched:
+                if serve_handle.done():
+                    serve_handle.wait()
+                    raise RuntimeError(
+                        "SessionServerWorker stopped unexpectedly while waiting on environment rollout."
+                    )
+            time.sleep(0.05)
+        return handle.wait()
 
     def evaluate(self):
         if self.session_server is None:
@@ -144,10 +163,11 @@ class EmbodiedEvalRunner:
                 if env_decoupled_mode:
                     self.rollout.stop_evaluate_service().wait()
         else:
-            env_results = self.env.evaluate(
+            env_handle: Handle = self.env.evaluate(
                 input_channel=self.env_channel,
                 rollout_channel=self.rollout_channel,
-            ).wait()
+            )
+            env_results = self._wait_with_session_server(env_handle)
             rollout_metrics = {}
 
         finalized = self.env.execute_on(0).finalize_eval_results(env_results).wait()[0]
@@ -167,6 +187,7 @@ class EmbodiedEvalRunner:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             self._session_stopped = True
+            self._session_serve_handles = []
             steps = [
                 (
                     "env.close_session_proxy",

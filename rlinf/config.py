@@ -1665,10 +1665,12 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
-    if (
-        cfg.rollout.rollout_backend == "sglang"
-        and cfg.rollout.get("sglang") is not None
-    ):
+    if cfg.rollout.rollout_backend == "sglang":
+        if cfg.rollout.get("sglang") is None:
+            raise ValueError(
+                "Embodied SGLang requires a rollout.sglang configuration block, "
+                "got rollout.sglang=None."
+            )
         with open_dict(cfg.rollout.sglang):
             cfg.rollout.sglang.backend_type = cfg.rollout.sglang.get(
                 "backend_type", "server"
@@ -1683,6 +1685,11 @@ def validate_embodied_cfg(cfg):
                 cfg.session_server = {"enable": True}
             elif cfg.session_server.get("enable", None) is None:
                 cfg.session_server.enable = True
+        if not bool(cfg.session_server.enable):
+            raise ValueError(
+                "Embodied SGLang requires session_server.enable=true, got "
+                f"{cfg.session_server.enable!r}."
+            )
         validate_session_server_cfg(cfg)
     only_eval = (
         cfg.runner.get("only_eval", False)

@@ -129,7 +129,6 @@ class SessionServerWorker(Worker):
         self._router_client: Optional[InferenceHTTPClient] = None
         self._backend_clients: list[InferenceHTTPClient] = []
         self._next_backend_index = 0
-        self._global_step = 0
         self._payload_writer: Optional[PayloadWriter] = None
         self._http_server: Optional[Any] = None
         self._http_server_task: Optional[asyncio.Task] = None
@@ -234,10 +233,6 @@ class SessionServerWorker(Worker):
     def min_loaded_version(self) -> Optional[int]:
         """Return the lowest loaded weight version across serving instances."""
         return min(self._loaded_versions) if self._loaded_versions else None
-
-    def set_global_step(self, global_step: int) -> None:
-        """Record the runner's current training step."""
-        self._global_step = int(global_step)
 
     def record_forward(self, elapsed_s: float, count: int = 1) -> None:
         """Accumulate backend HTTP forward count and wall-clock duration."""

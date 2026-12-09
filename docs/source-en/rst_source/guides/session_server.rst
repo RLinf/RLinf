@@ -247,13 +247,13 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - ``sglang``
         - Router backend type (must be ``sglang``).
       * - ``policy``
-        - ``manual``
-        - ``manual`` or ``cache_aware``.
+        - ``manual`` (agentic) / ``round_robin`` (embodied)
+        - ``manual`` or ``cache_aware`` for agentic; ``round_robin``, ``random``, ``manual``, or ``cache_aware`` for embodied.
       * - ``assignment_mode``
         - ``min_load``
         - How ``manual`` picks an engine for a new group.
       * - ``request_timeout_secs``
-        - ``1800``
+        - ``1800`` (agentic) / ``600`` (embodied)
         - Router request timeout (must be ``>=`` every generate timeout).
       * - ``max_idle_secs``
         - ``600``

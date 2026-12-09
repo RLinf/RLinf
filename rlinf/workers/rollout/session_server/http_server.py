@@ -116,7 +116,7 @@ def build_http_server(
                 ),
                 "error": None,
             }
-        except BaseException as exc:
+        except Exception as exc:
             payload = {"actions": None, "error": f"{type(exc).__name__}: {exc}"}
         return Response(
             content=msgpack.packb(payload, use_bin_type=True),
@@ -142,7 +142,7 @@ def build_http_server(
                 "actions": pickle.dumps(actions, protocol=pickle.HIGHEST_PROTOCOL),
                 "error": None,
             }
-        except BaseException as exc:
+        except Exception as exc:
             payload = {"actions": None, "error": f"{type(exc).__name__}: {exc}"}
         return Response(
             content=msgpack.packb(payload, use_bin_type=True),

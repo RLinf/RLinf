@@ -92,16 +92,25 @@ Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision
 
       **4. Launch SFT**
 
-      Run Edge SFT from the repository root with ``examples/sft/config/libero_sft_cosmos3_edge.yaml``:
+      Update the local paths in ``examples/sft/config/libero_sft_cosmos3_edge.yaml``:
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./data/LIBERO_LeRobot_v3
+
+         actor:
+           model:
+             model_path: ./assets/Cosmos3-Edge-DCP-py311
+             tokenizer_path: ./assets/Cosmos3-Edge
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      Run Edge SFT from the repository root:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge \
-           data.train_data_paths=./data/LIBERO_LeRobot_v3 \
-           actor.model.model_path=./assets/Cosmos3-Edge-DCP-py311 \
-           actor.model.tokenizer_path=./assets/Cosmos3-Edge \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3_edge
 
    .. tab-item:: Cosmos3-Nano
 
@@ -143,16 +152,25 @@ Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision
 
       **4. Launch SFT**
 
-      Run Nano SFT from the repository root with ``examples/sft/config/libero_sft_cosmos3.yaml``:
+      Update the local paths in ``examples/sft/config/libero_sft_cosmos3.yaml``:
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./data/LIBERO_LeRobot_v3
+
+         actor:
+           model:
+             model_path: ./assets/Cosmos3-Nano-DCP-py311
+             tokenizer_path: ./assets/Qwen3-VL-8B-Instruct-tokenizer
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      Run Nano SFT from the repository root:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3 \
-           data.train_data_paths=./data/LIBERO_LeRobot_v3 \
-           actor.model.model_path=./assets/Cosmos3-Nano-DCP-py311 \
-           actor.model.tokenizer_path=./assets/Qwen3-VL-8B-Instruct-tokenizer \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/sft/run_vla_sft.sh libero_sft_cosmos3
 
 .. warning::
 
@@ -210,12 +228,12 @@ Running ``install.sh`` clones the validated ``NVIDIA/cosmos-framework`` revision
 Export Checkpoint
 ~~~~~~~~~~~~~~~~~
 
-SFT saves FSDP2 weights to ``results/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. Export them to a ``model_diffusers`` directory before running :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` or :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`:
+SFT saves FSDP2 weights to ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. Export them to a ``model_diffusers`` directory before running :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` or :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`:
 
 .. code-block:: bash
 
    python -m toolkits.cosmos3.convert_checkpoint \
-     --src ./results/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
+     --src ./logs/<timestamp>-libero_sft_cosmos3_edge/libero_sft_cosmos3_edge/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt \
      --base-model-path ./assets/Cosmos3-Edge \
      --out ./assets/cosmos3-edge-policy-liberoall-10k
 
@@ -263,7 +281,7 @@ Full 5,000-step Cosmos3-Nano SFT loss curves on LIBERO:
 
    Cosmos3-Nano SFT ``train/flow_matching_loss_action`` over 5,000 steps on LIBERO.
 
-Run ``tensorboard --logdir ./results`` to monitor loss curves; see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions.
+Run ``tensorboard --logdir ./logs`` to monitor loss curves; see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions.
 
 Troubleshooting
 ---------------

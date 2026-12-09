@@ -119,7 +119,6 @@ jobs:
               - 'examples/embodiment/config/*/**'
               # The SuperMimic CI configs build on this recipe.
               - 'examples/embodiment/config/supermimic*.yaml'
-              - 'examples/embodiment/config/*cosmos3*.yaml'
               - 'examples/diffusion/**'
               - 'examples/reward/**'
               - 'tests/e2e_tests/embodied/**'
@@ -186,6 +185,7 @@ jobs:
               - '.github/workflows/sft-e2e-tests.yml'
               - '.github/scripts/ascend_ci_workspace.sh'
               - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/sglang_adapter.py'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/fastwam/**'
               - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
@@ -220,6 +220,7 @@ jobs:
               - 'toolkits/rlt/**'
               - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'rlinf/models/embodiment/cosmos3/**'
+              - 'examples/embodiment/config/*cosmos3*.yaml'
               - 'rlinf/models/embodiment/sglang_adapter.py'
               - 'rlinf/models/embodiment/dreamzero/sglang_adapter.py'
               - 'rlinf/robotics/**'

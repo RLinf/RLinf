@@ -164,28 +164,35 @@ def _run_sglang_server(
     # metadata discovery hangs.
     with no_proxy_env():
         if server_type == "embodied":
-            _apply_embodied_keep_alive_from_env()
-            from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
-            from sglang.multimodal_gen.runtime.server_args import (
-                ServerArgs,
-                set_global_server_args,
-            )
-
-            server_args_kwargs["master_port"] = dist_port
-            server_args = ServerArgs.from_kwargs(**server_args_kwargs)
-            server_args.scheduler_ports = server_args_kwargs["scheduler_ports"]
-            server_args.scheduler_port = server_args.scheduler_ports[0]
-            set_global_server_args(server_args)
-            if apply_rlinf_patch:
-                from rlinf.hybrid_engines.sglang.common import embodied_scheduler
-
-                dispatch_launch(
-                    server_args,
-                    run_scheduler_process_func=embodied_scheduler.run_scheduler_process,
-                    app_factory=embodied_scheduler.create_app,
+            try:
+                _apply_embodied_keep_alive_from_env()
+                from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
+                from sglang.multimodal_gen.runtime.server_args import (
+                    ServerArgs,
+                    set_global_server_args,
                 )
-            else:
-                dispatch_launch(server_args)
+
+                server_args_kwargs["master_port"] = dist_port
+                server_args = ServerArgs.from_kwargs(**server_args_kwargs)
+                server_args.scheduler_ports = server_args_kwargs["scheduler_ports"]
+                server_args.scheduler_port = server_args.scheduler_ports[0]
+                set_global_server_args(server_args)
+                if apply_rlinf_patch:
+                    from rlinf.hybrid_engines.sglang.common import embodied_scheduler
+
+                    dispatch_launch(
+                        server_args,
+                        run_scheduler_process_func=embodied_scheduler.run_scheduler_process,
+                        app_factory=embodied_scheduler.create_app,
+                    )
+                else:
+                    dispatch_launch(server_args)
+            except Exception as e:  # pragma: no cover — surface to parent
+                try:
+                    ready_pipe.send(repr(e))
+                except Exception:
+                    pass
+                raise
         else:
             if apply_rlinf_patch:
                 # Must precede the launch_server import below: the Patcher
@@ -538,22 +545,27 @@ class SGLangServerProcess:
     def terminate(self) -> None:
         """Terminate the sglang server subprocess (and its process group)."""
         proc = self._server_proc
-        if proc is None:
-            return
-        self._log_info(f"Shutting down sglang server pid={proc.pid}.")
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            proc.terminate()
-        proc.join(timeout=10)
-        if proc.is_alive():  # pragma: no cover — best-effort kill
+        if proc is not None:
+            self._log_info(f"Shutting down sglang server pid={proc.pid}.")
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
-                proc.kill()
-            proc.join(timeout=5)
-        self._server_proc = None
-        self._server_port = None
+                proc.terminate()
+            proc.join(timeout=10)
+            if proc.is_alive():  # pragma: no cover — best-effort kill
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+                proc.join(timeout=5)
+            self._server_proc = None
+            self._server_port = None
+        if self._ready_pipe is not None:
+            try:
+                self._ready_pipe.close()
+            except OSError:
+                pass
+            self._ready_pipe = None
 
 
 def _assert_embodied_sglang_supports_rlinf_patch() -> None:

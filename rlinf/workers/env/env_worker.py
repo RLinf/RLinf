@@ -1445,7 +1445,7 @@ class EnvWorker(Worker):
         """Bind a transport-agnostic :class:`SessionProxy` for session-server rollouts."""
         session_proxy.bind_caller(
             rank=self._rank,
-            node_rank=int(getattr(self, "_node_rank", 0)),
+            node_rank=max(0, int(self._cluster_node_rank)),
         )
         self._session_proxy = session_proxy
 
@@ -1525,7 +1525,12 @@ class EnvWorker(Worker):
                     if self._eval_future is not None and self._eval_future.done():
                         self._eval_future = None
         else:
-            result = await self._evaluate_with_proxy()
+            self._eval_future = asyncio.create_task(self._evaluate_with_proxy())
+            try:
+                result = await asyncio.shield(self._eval_future)
+            finally:
+                if self._eval_future is not None and self._eval_future.done():
+                    self._eval_future = None
         return result
 
     async def _evaluate_with_proxy(self):

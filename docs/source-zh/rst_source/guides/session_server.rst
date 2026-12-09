@@ -247,13 +247,13 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - ``sglang``
         - Router 后端类型（须为 ``sglang``）。
       * - ``policy``
-        - ``manual``
-        - ``manual`` 或 ``cache_aware``。
+        - ``manual``\ （Agentic）/ ``round_robin``\ （具身）
+        - Agentic 支持 ``manual`` 或 ``cache_aware``；具身支持 ``round_robin``、``random``、``manual`` 或 ``cache_aware``。
       * - ``assignment_mode``
         - ``min_load``
         - ``manual`` 为新组选择引擎的策略。
       * - ``request_timeout_secs``
-        - ``1800``
+        - ``1800``\ （Agentic）/ ``600``\ （具身）
         - Router 请求超时（须 ``>=`` 所有 generate 超时）。
       * - ``max_idle_secs``
         - ``600``

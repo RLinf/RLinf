@@ -360,13 +360,19 @@ Before launching GPU servers, verify registration, request encoding, and respons
    actions, info = adapter.decode_response(stub_response, state, mode="eval")
    assert actions.shape == (2, 16, 7)
 
-Then run a small GPU check with fewer parallel environments:
+Then set your local checkpoint path in ``evaluations/libero/your_model_eval_sglang.yaml``:
+
+.. code-block:: yaml
+
+   rollout:
+     model:
+       model_path: ./assets/your-model-diffusers
+
+Run evaluation:
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero your_model_eval_sglang \
-     env.eval.total_num_envs=4 \
-     rollout.model.model_path=./assets/your-model-diffusers
+   bash evaluations/run_eval.sh libero your_model_eval_sglang
 
 Part Two: Cosmos3 and DreamZero Examples
 ----------------------------------------

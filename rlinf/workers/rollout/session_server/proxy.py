@@ -249,10 +249,18 @@ class ChannelSessionProxy(SessionProxy):
         await endpoint.req_channel.put(
             request, key=endpoint.rank, async_op=True
         ).async_wait()
-        response = await asyncio.wait_for(
-            endpoint.resp_channel.get(key=request.req_id, async_op=True).async_wait(),
-            timeout=endpoint.request_timeout_s,
-        )
+        try:
+            response = await asyncio.wait_for(
+                endpoint.resp_channel.get(
+                    key=request.req_id, async_op=True
+                ).async_wait(),
+                timeout=endpoint.request_timeout_s,
+            )
+        finally:
+            if getattr(endpoint.resp_channel, "_local_channel", None) is not None:
+                endpoint.resp_channel.remove_key(request.req_id, async_op=False)
+            else:
+                endpoint.resp_channel.remove_key(request.req_id, async_op=True)
         if not isinstance(response, EmbodiedInferResponse):
             raise TypeError(
                 f"Expected EmbodiedInferResponse for req_id={request.req_id!r}, "

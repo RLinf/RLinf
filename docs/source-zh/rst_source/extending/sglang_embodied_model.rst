@@ -360,13 +360,19 @@ HTTP 收发与重试由 ``SessionServerWorker`` 统一管理。按需实现以�
    actions, info = adapter.decode_response(stub_response, state, mode="eval")
    assert actions.shape == (2, 16, 7)
 
-通过后，调小并行环境数量在 GPU 上跑一次小规模评测：
+通过后，在 ``evaluations/libero/your_model_eval_sglang.yaml`` 中填写本地权重路径：
+
+.. code-block:: yaml
+
+   rollout:
+     model:
+       model_path: ./assets/your-model-diffusers
+
+再启动评测：
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero your_model_eval_sglang \
-     env.eval.total_num_envs=4 \
-     rollout.model.model_path=./assets/your-model-diffusers
+   bash evaluations/run_eval.sh libero your_model_eval_sglang
 
 第二部分：Cosmos3 与 DreamZero 示例
 -----------------------------------

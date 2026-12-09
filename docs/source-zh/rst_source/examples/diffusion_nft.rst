@@ -277,14 +277,21 @@ LIBERO-Spatial（Cosmos3-Edge）
 
       **2. 启动训练**
 
-      在 4 张 NVIDIA A800 / A100 80 GB GPU（``0-3`` 同卡部署）上运行 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``：
+      在 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 中填写本地路径：
+
+      .. code-block:: yaml
+
+         actor:
+           model:
+             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      在 4 张 NVIDIA A800 / A100 80 GB GPU（``0-3`` 同卡部署）上启动训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang \
-           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang
 
       初始化阶段 RLinf 会在每张 rollout GPU 上自动拉起一个 SGLang server，训练结束后自动关闭。
 
@@ -300,14 +307,21 @@ LIBERO-Spatial（Cosmos3-Edge）
 
       **2. 启动训练**
 
-      使用 Hugging Face rollout 后端运行 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``：
+      在 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml`` 中填写本地路径：
+
+      .. code-block:: yaml
+
+         actor:
+           model:
+             model_path: ./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers
+             wan_vae_path: ./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+             action_stats_path: ./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      使用 Hugging Face rollout 后端启动训练：
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_hf \
-           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
-           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
-           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_hf
 
 .. dropdown:: 关键配置与权重导出
 
@@ -335,7 +349,7 @@ LIBERO-Spatial（Cosmos3-Edge）
    .. code-block:: bash
 
       python -m toolkits.cosmos3.convert_checkpoint \
-        --src ./results/libero_spatial_nft_cosmos3_edge_sglang/checkpoints/global_step_50/actor/nft_rollout_state.pt \
+        --src ./logs/<timestamp>-libero_spatial_nft_cosmos3_edge_sglang/libero_spatial_nft_cosmos3_edge_sglang/checkpoints/global_step_50/actor/nft_rollout_state.pt \
         --base-model-path ./assets/Cosmos3-Edge \
         --out ./assets/cosmos3-edge-nft-step50
 

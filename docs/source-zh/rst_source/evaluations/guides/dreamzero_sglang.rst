@@ -69,16 +69,23 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 
       **3. 启动评测**
 
-      在仓库根目录运行 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``：
+      在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中填写权重路径：
+
+      .. code-block:: yaml
+
+         rollout:
+           model:
+             model_path: ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
+
+      在仓库根目录启动评测：
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-           rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
+         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang
 
 .. dropdown:: 生成自定义 ``metadata.json``
 
-   官方权重已包含 ``experiment_cfg/metadata.json``。如果待测权重缺少这个文件，可从 LIBERO 数据集生成并在启动时追加 ``rollout.model.metadata_json_path=./assets/metadata.json``：
+   官方权重已包含 ``experiment_cfg/metadata.json``。如果待测权重缺少这个文件，可从 LIBERO 数据集生成并在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中将 ``rollout.model.metadata_json_path`` 设为 ``./assets/metadata.json``：
 
    .. code-block:: bash
 
@@ -87,7 +94,7 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
         --dataset-root ./data/libero \
         --output-metadata ./assets/metadata.json
 
-.. dropdown:: 关键配置与并行覆盖
+.. dropdown:: 关键配置与并行设置
 
    ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 常用配置项如下：
 
@@ -114,13 +121,14 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
       * - ``session_server.generate_timeout_s`` / ``http_max_retries``
         - 单次 HTTP 请求超时秒数（``600``）与评测阶段重试次数（``5``）。
 
-   例如，每个 SGLang server 使用两卡序列并行，TP 与 CFG 并行度保持为 ``1``：
+   例如，每个 SGLang server 使用两卡序列并行（TP 与 CFG 保持为 ``1``）时，在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中修改：
 
-   .. code-block:: bash
+   .. code-block:: yaml
 
-      bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
-        rollout.sglang.server.sp_degree=2 \
-        rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
+      rollout:
+        sglang:
+          server:
+            sp_degree: 2
 
 评测结果
 --------
