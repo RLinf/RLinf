@@ -136,10 +136,12 @@ DreamZero 监督微调
             hf download Wan-AI/Wan2.1-I2V-14B-480P models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth --local-dir ./Wan2.1-CLIP
             hf download google/umt5-xxl --local-dir ./umt5-xxl
 
-         在 ``examples/sft/config/libero_sft_dreamzero_5b.yaml`` 中设置 ``model_path: null`` 与各 ``*_pretrained_path``：
+         在 ``examples/sft/config/libero_sft_dreamzero_5b.yaml`` 中设置 ``data.train_data_paths``、``model_path: null`` 与各 ``*_pretrained_path``：
 
          .. code-block:: yaml
 
+            data:
+              train_data_paths: ./libero
             actor:
               model:
                 model_path: null
@@ -174,19 +176,29 @@ DreamZero 监督微调
 
       .. dropdown:: 加速 CUDA 上的 WAN2.2 5B SFT
 
-         在 CUDA 上使用 FSDP2 微调 WAN2.2 5B 时，先按 **2. 下载模型与数据** 中 **从头训练（WAN2.2 5B 冷启动）** 配好数据集与冷启动路径（或将 ``actor.model.model_path`` 指向已有权重），再向 ``run_vla_sft.sh`` 传入 Hydra 命令行覆盖参数启用加速选项：
+         在 CUDA 上使用 FSDP2 微调 WAN2.2 5B 时，先按“2. 下载模型与数据”中的“从头训练（WAN2.2 5B 冷启动）”配好数据集与冷启动路径（或将 ``actor.model.model_path`` 指向已有权重），再在 ``examples/sft/config/libero_sft_dreamzero_5b.yaml`` 中加入以下加速配置：
+
+         .. code-block:: yaml
+
+            actor:
+              micro_batch_size: 2
+              global_batch_size: 16
+              model:
+                checkpoint_every_n_blocks: 2
+                sft_prompt_cache_size: 64
+                sft_skip_unused_condition_vae: true
+              optim:
+                fused_adamw: true
+
+         这里将 batch size 设为 2 和 16，为 8 张 80 GB GPU 留出 ``checkpoint_every_n_blocks: 2`` 所需的激活显存余量；换用其他卡数时，保证 ``actor.global_batch_size`` 能被 ``actor.micro_batch_size`` 与 GPU 数量之积整除。
+
+         在仓库根目录启动训练（首次试跑可追加 ``runner.max_steps=12 runner.save_interval=-1``\ ，快速检查指标且不保存 checkpoint）：
 
          .. code-block:: bash
 
-            bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b \
-              actor.micro_batch_size=2 \
-              actor.global_batch_size=16 \
-              actor.model.checkpoint_every_n_blocks=2 \
-              actor.model.sft_prompt_cache_size=64 \
-              actor.model.sft_skip_unused_condition_vae=true \
-              actor.optim.fused_adamw=true
+            bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b
 
-         上述 batch size 适用于 8 张 80 GB GPU；换用其他卡数时，保证 ``actor.global_batch_size`` 能被 ``actor.micro_batch_size`` 与 GPU 数量之积整除。首次试跑可追加 ``runner.max_steps=12 runner.save_interval=-1``\ ，快速验证指标且不保存 checkpoint。在 8 张 A800 GPU 上训练 LIBERO 时，完成编译与缓存预热后，稳态 ``time/step`` 从 1.73 秒降至 1.23 秒（约 1.4 倍加速）。
+         在 8 张 A800 GPU 上训练 LIBERO（PyTorch 2.13.0、CUDA 12.9），完成编译与缓存预热后，稳态 ``time/step`` 从 1.73 秒降至 1.23 秒（约 1.4 倍加速）。
 
          .. list-table::
             :header-rows: 1
@@ -203,12 +215,12 @@ DreamZero 监督微调
               - 每个训练 rank 在 CPU 内存中缓存冻结 T5 文本特征的条数（64 条约占 256 MiB）。所有 rank 缓存预热后能加快重复 prompt 的数据集训练；prompt 很少重复时保持 ``0``。
             * - ``actor.model.sft_skip_unused_condition_vae``
               - ``false``
-              - WAN2.2 模型不拼接首帧潜变量时，SFT 阶段跳过未使用的首帧条件 VAE 编码，CLIP 与训练视频编码保持不变。
+              - WAN2.2 模型配置 ``concat_first_frame_latent: false`` 时，SFT 阶段跳过未使用的首帧条件 VAE 编码，CLIP 与训练视频编码保持不变。
             * - ``actor.optim.fused_adamw``
               - ``false``
-              - 在 CUDA FSDP2 上启用 PyTorch 原生 fused AdamW（须关闭 FSDP CPU offload 与 ``actor.optim.use_fp32_master_params``\ ）。默认 ``install.sh`` 环境安装 PyTorch 2.11.0；如果当前 PyTorch 构建不支持在分片张量上运行 fused AdamW，训练会在启动时报错，此时保持 ``false`` 即可（8 卡 A800 实测环境为 PyTorch 2.13.0 与 CUDA 12.9）。
+              - 在 CUDA FSDP2 上启用 PyTorch 原生 fused AdamW（须将 ``actor.fsdp_config.cpu_offload`` 与 ``actor.optim.use_fp32_master_params`` 保持为 ``false``\ ）。默认的 ``install.sh`` CUDA 环境（PyTorch 2.11.0）支持 fused AdamW；如果自定义或旧版 PyTorch 不支持对 FSDP2 分片参数使用 fused AdamW，启动时会报错，改回 ``false`` 即可。
 
-         使用 ``runner.resume_dir`` 续训会沿用 checkpoint 中保存的优化器配置。需要基于已有模型权重重新启用 fused AdamW 时，保留 ``runner.resume_dir`` 为空即可。
+         使用 ``runner.resume_dir`` 续训会沿用 checkpoint 中保存的优化器配置。需要从已有权重重新开始并启用 fused AdamW 时，将 ``actor.model.model_path`` 设为 checkpoint 目录，同时保持 ``runner.resume_dir`` 为空。
 
    .. tab-item:: 华为昇腾 CANN
       :sync: ascend

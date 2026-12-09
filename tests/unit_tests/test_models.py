@@ -2880,9 +2880,8 @@ def dreamzero_groot_stubs(monkeypatch):
         },
     }
 
-    if importlib.util.find_spec("tianshou") is None:
-        module_defs["tianshou"] = {}
-        module_defs["tianshou.data"] = {"Batch": type("Batch", (), {})}
+    module_defs["tianshou"] = {}
+    module_defs["tianshou.data"] = {"Batch": type("Batch", (), {})}
 
     prior_rlinf_modules = {
         name

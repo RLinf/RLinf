@@ -138,10 +138,12 @@ Reference SFT configs under ``examples/sft/config/``:
             hf download Wan-AI/Wan2.1-I2V-14B-480P models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth --local-dir ./Wan2.1-CLIP
             hf download google/umt5-xxl --local-dir ./umt5-xxl
 
-         Set ``model_path: null`` and each ``*_pretrained_path`` in ``examples/sft/config/libero_sft_dreamzero_5b.yaml``:
+         Set ``data.train_data_paths``, ``model_path: null``, and each ``*_pretrained_path`` in ``examples/sft/config/libero_sft_dreamzero_5b.yaml``:
 
          .. code-block:: yaml
 
+            data:
+              train_data_paths: ./libero
             actor:
               model:
                 model_path: null
@@ -176,19 +178,29 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. dropdown:: Speed Up WAN2.2 5B SFT on CUDA
 
-         For WAN2.2 5B SFT on CUDA with FSDP2, configure the dataset and cold-start paths from **Cold-start from scratch (WAN2.2 5B)** under **2. Download** (or set ``actor.model.model_path`` to a checkpoint), then pass the speedup options as Hydra CLI overrides to ``run_vla_sft.sh``:
+         For WAN2.2 5B SFT on CUDA with FSDP2, configure the dataset and cold-start paths from **Cold-start from scratch (WAN2.2 5B)** under **2. Download** (or set ``actor.model.model_path`` to a checkpoint), then set these tuning options in ``examples/sft/config/libero_sft_dreamzero_5b.yaml``:
+
+         .. code-block:: yaml
+
+            actor:
+              micro_batch_size: 2
+              global_batch_size: 16
+              model:
+                checkpoint_every_n_blocks: 2
+                sft_prompt_cache_size: 64
+                sft_skip_unused_condition_vae: true
+              optim:
+                fused_adamw: true
+
+         Batch sizes of 2 and 16 leave activation memory headroom for ``checkpoint_every_n_blocks: 2`` on eight 80 GB GPUs; for other GPU counts, keep ``actor.global_batch_size`` divisible by ``actor.micro_batch_size`` times the number of GPUs.
+
+         Launch from the repository root (append ``runner.max_steps=12 runner.save_interval=-1`` for a quick check without saving checkpoints):
 
          .. code-block:: bash
 
-            bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b \
-              actor.micro_batch_size=2 \
-              actor.global_batch_size=16 \
-              actor.model.checkpoint_every_n_blocks=2 \
-              actor.model.sft_prompt_cache_size=64 \
-              actor.model.sft_skip_unused_condition_vae=true \
-              actor.optim.fused_adamw=true
+            bash examples/sft/run_vla_sft.sh libero_sft_dreamzero_5b
 
-         The batch sizes above target eight 80 GB GPUs; for other GPU counts, keep ``actor.global_batch_size`` divisible by ``actor.micro_batch_size`` times the number of GPUs. Add ``runner.max_steps=12 runner.save_interval=-1`` for a quick check without saving checkpoints. On 8× A800 GPUs on LIBERO, steady-state ``time/step`` (after compilation and cache warmup) dropped from 1.73 s to 1.23 s/step (~1.4× speedup).
+         For LIBERO on 8× A800 GPUs (PyTorch 2.13.0, CUDA 12.9), steady-state ``time/step`` (after compilation and cache warmup) drops from 1.73 s to 1.23 s (~1.4× speedup).
 
          .. list-table::
             :header-rows: 1
@@ -202,15 +214,15 @@ Reference SFT configs under ``examples/sft/config/``:
               - Under gradient checkpointing, ``2`` checkpoints every second transformer block to trade extra GPU memory for faster backward passes; restore ``1`` if out of memory.
             * - ``actor.model.sft_prompt_cache_size``
               - ``0``
-              - Number of frozen T5 prompt embeddings cached in CPU memory per rank (about 256 MiB for 64 entries). Helps datasets with repeated prompts once all ranks fill their cache; leave ``0`` if prompts rarely repeat.
+              - Number of frozen T5 prompt embeddings cached in CPU memory per rank (about 256 MiB for 64 entries). Helps datasets with repeated prompts once all ranks fill their cache; leave at ``0`` if prompts rarely repeat.
             * - ``actor.model.sft_skip_unused_condition_vae``
               - ``false``
-              - Skips the unused first-frame condition VAE pass during WAN2.2 SFT while keeping CLIP and video encoding active.
+              - When the WAN2.2 model sets ``concat_first_frame_latent: false``, skips the unused first-frame condition VAE pass during SFT while keeping CLIP and video encoding active.
             * - ``actor.optim.fused_adamw``
               - ``false``
-              - Uses PyTorch fused AdamW on CUDA FSDP2 (keep FSDP CPU offload and ``actor.optim.use_fp32_master_params`` disabled). The default ``install.sh`` build uses PyTorch 2.11.0; if your PyTorch build does not support fused AdamW on sharded tensors, training fails at startup and you should keep ``false`` (the 8× A800 run used PyTorch 2.13.0 with CUDA 12.9).
+              - Uses PyTorch fused AdamW on CUDA FSDP2 (keep ``actor.fsdp_config.cpu_offload`` and ``actor.optim.use_fp32_master_params`` set to ``false``). Supported by the default ``install.sh`` CUDA environment (PyTorch 2.11.0); older or custom PyTorch builds without fused DTensor AdamW support raise an error at startup, in which case keep ``false``.
 
-         When resuming with ``runner.resume_dir``, RLinf restores the saved optimizer settings from the checkpoint. To start a fresh fused-AdamW optimizer from existing weights, leave ``runner.resume_dir`` unset.
+         When resuming with ``runner.resume_dir``, RLinf restores the saved optimizer settings from the checkpoint. To start a fresh fused-AdamW optimizer from existing weights, set ``actor.model.model_path`` to the checkpoint directory and leave ``runner.resume_dir`` unset.
 
    .. tab-item:: Huawei Ascend CANN
       :sync: ascend
