@@ -131,9 +131,11 @@ class WrapperStack:
         if mode and not getattr(self.inner.config, "is_dummy", False):
             options: dict[str, Any] = {}
             if mode == "eval_control":
-                options["auto_reset"] = self.cfg.get(
-                    "auto_reset", False
-                ) and not self.cfg.get("ignore_terminations", False)
+                options["wait_for_reset_after_outcome"] = (
+                    self.cfg.get("wait_for_reset_after_outcome", False)
+                    and self.cfg.get("auto_reset", False)
+                    and not self.cfg.get("ignore_terminations", False)
+                )
             self.env = KEYBOARD_MODES[mode](
                 self.env, device=self._keyboard_device(), **options
             )

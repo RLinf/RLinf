@@ -66,6 +66,7 @@ env:
     teleop: none
     # a starts the policy; c/b end the episode and reset before the next start.
     keyboard_reward_wrapper: eval_control
+    wait_for_reset_after_outcome: true  # Ignore remaining chunk actions until reset.
     video_cfg:
       save_video: true
     override_cfg:

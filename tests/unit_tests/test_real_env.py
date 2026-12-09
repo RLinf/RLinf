@@ -1928,13 +1928,16 @@ def test_so101_random_reset_restores_config_after_context_failure(monkeypatch):
     assert inner.config.enable_random_reset is True
 
 
-def test_eval_control_c_sets_success_so_collect_episode_can_flush(monkeypatch):
+@pytest.mark.parametrize("wait_for_reset", [False, True])
+def test_eval_control_c_sets_success_so_collect_episode_can_flush(
+    monkeypatch, wait_for_reset
+):
+    from rlinf.envs.real.wrappers import build_stack
     from rlinf.envs.real.wrappers.episode import session as session_module
-    from rlinf.envs.real.wrappers.episode.eval_control import KeyboardEvalControlWrapper
 
     class FakeListener:
         def __init__(self, device=None):
-            self.batches = [["c"]]
+            self.batches = [[], ["a"], ["c"], ["a"]]
 
         def pop_pressed_keys(self):
             return self.batches.pop(0) if self.batches else []
@@ -1942,15 +1945,19 @@ def test_eval_control_c_sets_success_so_collect_episode_can_flush(monkeypatch):
     monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
 
     class Env(gym.Env):
+        config = SimpleNamespace(is_dummy=False)
+
         def reset(self, seed=None, options=None):
             return {}, {}
 
         def step(self, action):
             return {"pose": 1}, 0.0, False, False, {"intervene_action": action}
 
-    env = KeyboardEvalControlWrapper(Env())
-    env._running = True
-    env._last_obs = {}
+    cfg = {"keyboard_reward_wrapper": "eval_control", "auto_reset": True}
+    if wait_for_reset:
+        cfg["wait_for_reset_after_outcome"] = True
+    env = build_stack(Env(), cfg)
+    env.reset()
     obs, reward, terminated, _, info = env.step(0.75)
     assert obs == {"pose": 1}
     assert info["intervene_action"] == 0.75
@@ -1958,6 +1965,10 @@ def test_eval_control_c_sets_success_so_collect_episode_can_flush(monkeypatch):
     assert info["success"] is True
     assert reward == 1.0
     assert terminated is True
+    assert env.step(0.5)[-1]["eval_event"] == (None if wait_for_reset else "start")
+    assert env.step(0.5)[-1].get("intervene_action") == (
+        None if wait_for_reset else 0.5
+    )
 
 
 def test_eval_control_idle_wait_steps_so_pico_can_move(monkeypatch):
@@ -7351,7 +7362,7 @@ def test_ur_collection_rejects_invalid_actions_without_commanding(
     assert control.commands == []
 
 
-def _ur_keyboard_eval(env, monkeypatch, keys, *, auto_reset=False):
+def _ur_keyboard_eval(env, monkeypatch, keys):
     from rlinf.envs.real.wrappers import build_stack
     from rlinf.envs.real.wrappers.episode import session
 
@@ -7363,7 +7374,8 @@ def _ur_keyboard_eval(env, monkeypatch, keys, *, auto_reset=False):
         {
             "teleop": "none",
             "keyboard_reward_wrapper": "eval_control",
-            "auto_reset": auto_reset,
+            "auto_reset": True,
+            "wait_for_reset_after_outcome": True,
         },
     )
 
@@ -7372,7 +7384,7 @@ def _ur_keyboard_eval(env, monkeypatch, keys, *, auto_reset=False):
 def test_ur_eval_holds_once_at_episode_end(ur_collection_env, monkeypatch, key):
     raw, _ = ur_collection_env
     keys = [["a"], ["a"], [], [key], ["a"], ["a"], []]
-    env = _ur_keyboard_eval(raw, monkeypatch, keys, auto_reset=True)
+    env = _ur_keyboard_eval(raw, monkeypatch, keys)
     send = Mock(wraps=raw.robot.send_action)
     monkeypatch.setattr(raw.robot, "send_action", send)
     step = Mock(wraps=raw.step)

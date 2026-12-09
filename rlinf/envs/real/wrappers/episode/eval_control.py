@@ -38,10 +38,14 @@ class KeyboardEvalControlWrapper(KeyboardSession):
     _last_obs: Any = None
 
     def __init__(
-        self, env: gym.Env, *, device: str | None = None, auto_reset: bool = False
+        self,
+        env: gym.Env,
+        *,
+        device: str | None = None,
+        wait_for_reset_after_outcome: bool = False,
     ) -> None:
         super().__init__(env, device=device)
-        self._auto_reset = auto_reset
+        self._wait_for_reset_after_outcome = wait_for_reset_after_outcome
         self._holding_until_reset = False
 
     def _refresh_observation(self) -> Any:
@@ -134,7 +138,7 @@ class KeyboardEvalControlWrapper(KeyboardSession):
             if callable(hold):
                 hold()
                 obs = self._refresh_observation()
-                self._holding_until_reset = self._auto_reset
+            self._holding_until_reset = self._wait_for_reset_after_outcome
             # Outer pose transforms may modify the returned state in place.
             self._last_obs = deepcopy(obs)
         info["eval_phase"] = "rec" if self._running else "pre"
