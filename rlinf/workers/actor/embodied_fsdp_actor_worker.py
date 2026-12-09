@@ -992,6 +992,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             if self._update_kl_probe is not None:
                 self._update_kl_probe.end_round()
 
+        # put LR scheduler step here
         self.lr_scheduler.step()
         clear_memory()
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
@@ -1264,10 +1265,5 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             else nullcontext(),
             kl_probe.check() if kl_probe is not None else nullcontext(),
         ):
-            metric_data = {
-                "actor/grad_norm": grad_norm,
-                "actor/lr": lr_list[0],
-            }
-            if len(lr_list) > 1:
-                metric_data["critic/lr"] = lr_list[1]
+            metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
             append_to_dict(metrics, metric_data)
