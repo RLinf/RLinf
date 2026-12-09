@@ -4823,7 +4823,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
     )
     from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
-    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
+    from rlinf.hybrid_engines.fsdp.utils import shard_fsdp2
     from rlinf.utils.utils import warmup_optimizer_state
 
     assert Replicate is not None
@@ -4855,7 +4855,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             return base
 
         def build_model_and_opt():
-            model = apply_fsdp2_to_model(
+            model = shard_fsdp2(
                 make_base_model(),
                 {},
                 mesh,
