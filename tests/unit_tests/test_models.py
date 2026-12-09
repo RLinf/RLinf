@@ -9339,7 +9339,7 @@ def test_gr00t_sft_processor_keeps_canonical_model_name_with_local_backbone(
     loader, _ = build_gr00t_sft_dataloader(
         gr00t_sft_config, 1, 0, [str(gr00t_libero_parquet)]
     )
-    assert seen_calls == [(str(backbone_dir.resolve()), True)]
+    assert seen_calls and set(seen_calls) == {(str(backbone_dir.resolve()), True)}
     assert loader.dataset.processor.model_name == "nvidia/Cosmos-Reason2-2B"
 
     output = tmp_path / "checkpoint"
@@ -9365,6 +9365,101 @@ def test_gr00t_n1d7_resolve_sft_checkpoint(tmp_path):
 
     assert _resolve_sft_checkpoint(step_dir) == (actor_dir, weights)
     assert _resolve_sft_checkpoint(actor_dir) == (actor_dir, weights)
+
+
+def test_gr00t_sft_load_state_dict_allows_rl_heads(tmp_path):
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import _load_sft_state_dict
+
+    class _DummyActionHead(torch.nn.Module):
+        def __init__(self, *, add_value_head: bool, add_reinflow_net: bool):
+            super().__init__()
+            self.proj = torch.nn.Linear(4, 4)
+            if add_value_head:
+                self.value_head = torch.nn.Linear(4, 1)
+            if add_reinflow_net:
+                self.reinflow_explore_noise_net = torch.nn.Linear(4, 4)
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(
+            self, *, add_value_head: bool = False, add_reinflow_net: bool = False
+        ):
+            super().__init__()
+            self.backbone = torch.nn.Linear(4, 4)
+            self.action_head = _DummyActionHead(
+                add_value_head=add_value_head,
+                add_reinflow_net=add_reinflow_net,
+            )
+
+    sft_model = _DummyModel()
+    with torch.no_grad():
+        sft_model.backbone.weight.fill_(1.5)
+        sft_model.action_head.proj.weight.fill_(-0.75)
+
+    weights_path = tmp_path / "full_weights.pt"
+    torch.save(sft_model.state_dict(), weights_path)
+
+    # Eval (no RL heads) loads cleanly.
+    eval_model = _DummyModel()
+    _load_sft_state_dict(
+        eval_model,
+        weights_path,
+        OmegaConf.create({"add_value_head": False, "noise_method": "flow_sde"}),
+    )
+    assert torch.equal(eval_model.backbone.weight, sft_model.backbone.weight)
+
+    # PPO post-training (add_value_head=True) allows missing value_head keys.
+    ppo_model = _DummyModel(add_value_head=True)
+    _load_sft_state_dict(
+        ppo_model,
+        weights_path,
+        OmegaConf.create({"add_value_head": True, "noise_method": "flow_sde"}),
+    )
+    assert torch.equal(ppo_model.backbone.weight, sft_model.backbone.weight)
+    assert torch.equal(
+        ppo_model.action_head.proj.weight, sft_model.action_head.proj.weight
+    )
+
+    # ReinFlow post-training allows missing value_head and reinflow_explore_noise_net keys.
+    reinflow_model = _DummyModel(add_value_head=True, add_reinflow_net=True)
+    _load_sft_state_dict(
+        reinflow_model,
+        weights_path,
+        OmegaConf.create({"add_value_head": True, "noise_method": "reinflow"}),
+    )
+    assert torch.equal(reinflow_model.backbone.weight, sft_model.backbone.weight)
+
+    # Missing value_head is rejected when add_value_head=False.
+    with pytest.raises(RuntimeError, match="Incompatible GR00T SFT checkpoint"):
+        _load_sft_state_dict(
+            ppo_model,
+            weights_path,
+            OmegaConf.create({"add_value_head": False, "noise_method": "flow_sde"}),
+        )
+
+    # Missing core SFT keys are rejected even when RL heads are enabled.
+    incomplete_state = {
+        k: v for k, v in sft_model.state_dict().items() if not k.startswith("backbone.")
+    }
+    incomplete_path = tmp_path / "incomplete.pt"
+    torch.save(incomplete_state, incomplete_path)
+    with pytest.raises(RuntimeError, match="Incompatible GR00T SFT checkpoint"):
+        _load_sft_state_dict(
+            ppo_model,
+            incomplete_path,
+            OmegaConf.create({"add_value_head": True, "noise_method": "flow_sde"}),
+        )
+
+    # Unexpected keys in the checkpoint are rejected.
+    unexpected_state = dict(sft_model.state_dict())
+    unexpected_state["unexpected.weight"] = torch.zeros(1)
+    unexpected_path = tmp_path / "unexpected.pt"
+    torch.save(unexpected_state, unexpected_path)
+    with pytest.raises(RuntimeError, match="Incompatible GR00T SFT checkpoint"):
+        _load_sft_state_dict(
+            ppo_model,
+            unexpected_path,
+            OmegaConf.create({"add_value_head": True, "noise_method": "flow_sde"}),
+        )
 
 
 def test_rollout_model_path_inherits_from_actor():

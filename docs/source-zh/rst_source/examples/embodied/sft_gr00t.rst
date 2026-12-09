@@ -83,7 +83,7 @@ GR00T-N1.7 监督微调
 
       **2. 下载模型与数据**
 
-      先在 Hugging Face 接受 `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ 的访问条款并登录 ``hf auth login``，再下载基座权重、backbone 配置与 tokenizer 以及 `Physical Intelligence LIBERO <https://huggingface.co/datasets/physical-intelligence/libero>`_ 数据集：
+      先在 Hugging Face 接受 `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ 的访问条款并运行 ``hf auth login`` 登录，再下载基座权重、backbone 配置与 tokenizer 以及 `Physical Intelligence LIBERO <https://huggingface.co/datasets/physical-intelligence/libero>`_ 数据集：
 
       .. code-block:: bash
 
@@ -92,7 +92,7 @@ GR00T-N1.7 监督微调
          hf download nvidia/Cosmos-Reason2-2B --include '*.json' '*.txt' --local-dir ./checkpoints/Cosmos-Reason2-2B
          hf download physical-intelligence/libero --repo-type dataset --local-dir ./datasets/physical-intelligence-libero
 
-      ``GR00T-N1.7-3B`` 提供预训练权重，``Cosmos-Reason2-2B`` 提供 backbone 配置和 tokenizer。数据集包含 40 个任务、1,693 条轨迹，图像内嵌在 Parquet 文件中；``examples/sft/config/libero_sft_gr00t_n1d7.yaml`` 会筛选 10 个 Spatial 任务，将夹爪动作转为 GR00T 格式，并缓存归一化统计量。
+      数据集包含 40 个任务、1,693 条轨迹，图像内嵌在 Parquet 文件中；``examples/sft/config/libero_sft_gr00t_n1d7.yaml`` 会筛选 10 个 Spatial 任务，将夹爪动作转为 GR00T 格式，并缓存归一化统计量。
 
       **3. 启动训练**
 
@@ -105,7 +105,7 @@ GR00T-N1.7 监督微调
            actor.model.model_path="$PWD/checkpoints/GR00T-N1.7-3B" \
            actor.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 
-      日志与 TensorBoard 事件保存在 ``logs/<timestamp>-libero_sft_gr00t_n1d7/``，checkpoint 按 ``runner.save_interval`` 步数保存在 ``libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``。需要断点续训时，传入 ``runner.resume_dir="$PWD/logs/.../checkpoints/global_step_<N>"`` 并保持数据集、GPU 数量、batch size 与 dataloader worker 数不变（详见 :doc:`../../guides/resume`\ ；数据流重放不保证随机图像增强逐位一致）。
+      启动脚本将日志与 TensorBoard 事件写入 ``logs/<timestamp>-libero_sft_gr00t_n1d7/``，并将 checkpoint 保存在 ``logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``。需要断点续训时，传入 ``runner.resume_dir="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>"`` 并保持数据集、GPU 数量、batch size 与 dataloader worker 数不变（详见 :doc:`../../guides/resume`\ ；数据流重放不保证随机图像增强逐位一致）。
 
       .. dropdown:: 高级配置（可选）
 
@@ -126,7 +126,7 @@ GR00T-N1.7 监督微调
             * - ``actor.optim.total_training_steps``
               - 余弦学习率调度的总步数。
             * - ``data.statistics_path``
-              - 按数据集和任务子集哈希缓存统计量的文件前缀；每个 checkpoint 也会同步保存统计量。
+              - 按数据集与任务子集哈希缓存归一化统计量的文件前缀；每个 checkpoint 也会同步保存统计量。
 
 .. dropdown:: 评测 SFT checkpoint（可选）
 
@@ -135,10 +135,10 @@ GR00T-N1.7 监督微调
    .. code-block:: bash
 
       bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
-        rollout.model.model_path="$PWD/logs/<run_dir>/libero_sft_gr00t_n1d7/checkpoints/global_step_3000" \
+        rollout.model.model_path="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>" \
         rollout.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 
-   ``evaluations/libero/libero_spatial_gr00t_n1d7_eval.yaml`` 默认关闭 value head 并设置 ``env.eval.ignore_terminations=False``，直接从 checkpoint 目录读取 processor、归一化统计量与权重，在 40 个并行环境中完成全部 500 条轨迹评测。
+   ``evaluations/libero/libero_spatial_gr00t_n1d7_eval.yaml`` 关闭 value head 并设置 ``env.eval.ignore_terminations=False``，直接从 checkpoint 目录读取 processor、归一化统计量与权重，在 40 个并行环境中运行全部 500 条轨迹并输出 ``eval/success_once``。
 
 可视化与结果
 ------------
@@ -149,11 +149,11 @@ GR00T-N1.7 监督微调
 
    tensorboard --logdir ./logs
 
-在 8 张 NVIDIA A800、全局 batch size 为 64 的配置下训练 3,000 步后，LIBERO Spatial 实测结果如下：
+在 8 张 NVIDIA A800 上追加 ``actor.global_batch_size=64`` 与 ``runner.max_steps=3000`` 训练 3,000 步前后，LIBERO Spatial 的 500 条轨迹实测结果如下：
 
 .. list-table::
    :header-rows: 1
-   :widths: 38 32 30
+   :widths: 36 36 28
 
    * - 模型
      - 配置
@@ -162,5 +162,5 @@ GR00T-N1.7 监督微调
      - 500 条轨迹
      - ``0/500``\ （0.0%）
    * - SFT（3,000 步）
-     - 8× A800 · GBS 64 · 500 条轨迹
+     - 8× A800 · 全局 batch size 64 · 500 条轨迹
      - ``367/500``\ （73.4%）

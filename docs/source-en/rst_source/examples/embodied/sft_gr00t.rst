@@ -92,7 +92,7 @@ Setup and Run
          hf download nvidia/Cosmos-Reason2-2B --include '*.json' '*.txt' --local-dir ./checkpoints/Cosmos-Reason2-2B
          hf download physical-intelligence/libero --repo-type dataset --local-dir ./datasets/physical-intelligence-libero
 
-      ``GR00T-N1.7-3B`` provides the pretrained weights, while ``Cosmos-Reason2-2B`` provides the backbone configuration and tokenizer. The dataset contains 1,693 episodes across 40 tasks with camera images embedded in Parquet files; ``examples/sft/config/libero_sft_gr00t_n1d7.yaml`` selects the 10 Spatial tasks, converts gripper actions to the GR00T convention, and caches normalization statistics.
+      The dataset contains 1,693 episodes across 40 tasks with camera images embedded in Parquet files; ``examples/sft/config/libero_sft_gr00t_n1d7.yaml`` selects the 10 Spatial tasks, converts gripper actions to the GR00T convention, and caches normalization statistics.
 
       **3. Launch**
 
@@ -105,7 +105,7 @@ Setup and Run
            actor.model.model_path="$PWD/checkpoints/GR00T-N1.7-3B" \
            actor.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 
-      The launcher writes logs and TensorBoard events to ``logs/<timestamp>-libero_sft_gr00t_n1d7/``, and saves checkpoints under ``libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``. To resume training, pass ``runner.resume_dir="$PWD/logs/.../checkpoints/global_step_<N>"`` with the same dataset, GPU allocation, batch sizes, and worker count (see :doc:`../../guides/resume`; stream replay does not reproduce random image augmentations bit for bit).
+      The launcher writes logs and TensorBoard events to ``logs/<timestamp>-libero_sft_gr00t_n1d7/``, and saves checkpoints under ``logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>/``. To resume training, pass ``runner.resume_dir="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>"`` with the same dataset, GPU allocation, batch sizes, and worker count (see :doc:`../../guides/resume`; stream replay does not reproduce random image augmentations bit for bit).
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -126,7 +126,7 @@ Setup and Run
             * - ``actor.optim.total_training_steps``
               - Cosine learning-rate schedule horizon in steps.
             * - ``data.statistics_path``
-              - Stem for hashed per-dataset normalization caches; statistics are also saved in each checkpoint.
+              - File prefix for hashed per-dataset and task-subset normalization caches; statistics are also saved in each checkpoint.
 
 .. dropdown:: Evaluate an SFT checkpoint (optional)
 
@@ -135,10 +135,10 @@ Setup and Run
    .. code-block:: bash
 
       bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
-        rollout.model.model_path="$PWD/logs/<run_dir>/libero_sft_gr00t_n1d7/checkpoints/global_step_3000" \
+        rollout.model.model_path="$PWD/logs/<timestamp>-libero_sft_gr00t_n1d7/libero_sft_gr00t_n1d7/checkpoints/global_step_<N>" \
         rollout.model.backbone_model_path="$PWD/checkpoints/Cosmos-Reason2-2B"
 
-   ``evaluations/libero/libero_spatial_gr00t_n1d7_eval.yaml`` disables the value head, sets ``env.eval.ignore_terminations=False``, and runs all 500 trials across 40 parallel environments.
+   ``evaluations/libero/libero_spatial_gr00t_n1d7_eval.yaml`` disables the value head, sets ``env.eval.ignore_terminations=False``, loads the processor, normalization statistics, and weights directly from the checkpoint directory, and runs all 500 trials across 40 parallel environments, reporting ``eval/success_once``.
 
 Visualization and Results
 -------------------------
@@ -149,11 +149,11 @@ Start TensorBoard to monitor ``train/loss`` and checkpoint progress (metric defi
 
    tensorboard --logdir ./logs
 
-Measured LIBERO Spatial evaluation before and after 3,000 steps of FSDP SFT (8× NVIDIA A800, global batch size 64):
+Measured LIBERO Spatial evaluation before and after 3,000 steps of FSDP SFT on 8× NVIDIA A800 (passing ``actor.global_batch_size=64`` and ``runner.max_steps=3000``):
 
 .. list-table::
    :header-rows: 1
-   :widths: 38 32 30
+   :widths: 36 36 28
 
    * - Model
      - Setup
@@ -162,5 +162,5 @@ Measured LIBERO Spatial evaluation before and after 3,000 steps of FSDP SFT (8×
      - 500 trials
      - ``0/500`` (0.0%)
    * - SFT (step 3,000)
-     - 8× A800 · GBS 64 · 500 trials
+     - 8× A800 · global batch 64 · 500 trials
      - ``367/500`` (73.4%)

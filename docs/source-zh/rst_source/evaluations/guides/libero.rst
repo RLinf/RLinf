@@ -17,7 +17,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
    .. grid-item-card:: 支持模型
       :text-align: center
 
-      OpenPI · OpenVLA-OFT · FastWAM · MolmoAct2 · StarVLA · Evo-1 · π₀-FAST · DreamZero · Cosmos3 · OpenWAM
+      OpenPI · OpenVLA-OFT · FastWAM · MolmoAct2 · StarVLA · Evo-1 · π₀-FAST · DreamZero · Cosmos3 · OpenWAM · GR00T-N1.7
 
    .. grid-item-card:: 配置目录
       :text-align: center
@@ -27,7 +27,7 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
    .. grid-item-card:: 关联训练
       :text-align: center
 
-      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>`
+      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>` · :doc:`GR00T-N1.7 <../../examples/embodied/sft_gr00t>`
 
 安装与运行
 ----------
@@ -307,6 +307,36 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
          每个环境运行 125 个 episode，按预设顺序遍历初始状态。Object 和 Goal 使用相同预算；Long 改用 ``libero_10_openwam_eval``\，并设置 ``env.eval.max_steps_per_rollout_epoch=87500``\。比较不同 checkpoint 时，保持评测配置和初始状态一致。
 
+   .. tab-item:: GR00T-N1.7
+
+      **1. 安装**
+
+      在仓库根目录安装并激活 ``gr00t_n1d7`` 环境（详见 :doc:`../../examples/embodied/sft_gr00t`\ ）：
+
+      .. code-block:: bash
+
+         bash requirements/install.sh embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
+
+      **2. 下载模型与 backbone 配置**
+
+      先在 Hugging Face 接受 `Cosmos-Reason2-2B <https://huggingface.co/nvidia/Cosmos-Reason2-2B>`_ 的访问条款并运行 ``hf auth login`` 登录，再下载 LIBERO Spatial 权重与 backbone 配置：
+
+      .. code-block:: bash
+
+         hf auth login
+         hf download nvidia/GR00T-N1.7-LIBERO --include 'libero_spatial/*' --local-dir ./GR00T-N1.7-LIBERO
+         hf download nvidia/Cosmos-Reason2-2B --include '*.json' '*.txt' --local-dir ./Cosmos-Reason2-2B
+
+      **3. 启动评测（LIBERO-Spatial）**
+
+      .. code-block:: bash
+
+         bash evaluations/run_eval.sh libero libero_spatial_gr00t_n1d7_eval \
+           rollout.model.model_path=./GR00T-N1.7-LIBERO/libero_spatial \
+           rollout.model.backbone_model_path=./Cosmos-Reason2-2B
+
+      如需评测微调后的 SFT checkpoint，将 ``rollout.model.model_path`` 指向对应的 ``global_step_<N>`` 目录（详见 :doc:`GR00T-N1.7 监督微调 <../../examples/embodied/sft_gr00t>`）。默认配置在 40 个并行环境中运行全部 500 条轨迹并输出 ``eval/success_once``。
+
 .. note::
 
    **主机内存与完整套件覆盖：** 单个 LIBERO 环境约占 2 GiB 主机内存，使用 ``total_num_envs=500`` 的配置约需 1 TiB 内存。内存较少时，同步调小 ``env.eval.total_num_envs`` 并调大 ``env.eval.max_steps_per_rollout_epoch``\，通过 ``auto_reset`` 完整覆盖 500 个初始状态（详见 :ref:`评测配置详解 <libero-eval-config>`）。
@@ -408,6 +438,9 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       * - ``libero_10_openwam_eval.yaml``
         - Long（``libero_10``）
         - OpenWAM
+      * - ``libero_spatial_gr00t_n1d7_eval.yaml``
+        - Spatial
+        - GR00T-N1.7
 
 .. _apxinf-backend:
 

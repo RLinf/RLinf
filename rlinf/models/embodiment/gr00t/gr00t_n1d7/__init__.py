@@ -42,6 +42,29 @@ def _resolve_sft_checkpoint(model_path: Path) -> tuple[Path, Path] | None:
     return None
 
 
+def _load_sft_state_dict(
+    model: torch.nn.Module, full_weights_path: Path, rl_head_config: DictConfig
+) -> None:
+    """Load an SFT state dict, allowing only freshly added RL heads to be missing."""
+    state_dict = torch.load(full_weights_path, map_location="cpu")
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    allowed_missing = []
+    if rl_head_config.get("add_value_head", False):
+        allowed_missing.append("action_head.value_head.")
+    if rl_head_config.get("noise_method") == "reinflow":
+        allowed_missing.append("action_head.reinflow_explore_noise_net.")
+    missing = [
+        key
+        for key in incompatible.missing_keys
+        if not any(key.startswith(prefix) for prefix in allowed_missing)
+    ]
+    if missing or incompatible.unexpected_keys:
+        raise RuntimeError(
+            f"Incompatible GR00T SFT checkpoint {full_weights_path}: "
+            f"missing={missing}, unexpected={incompatible.unexpected_keys}"
+        )
+
+
 def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
     from gr00t.configs.model.gr00t_n1d7 import Gr00tN1d7Config
     from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7
@@ -149,7 +172,7 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
                 rl_head_config=cfg.rl_head_config,
                 init_backbone_from_config=(backbone_model_path is not None),
             )
-            model.load_state_dict(torch.load(full_weights_path, map_location="cpu"))
+            _load_sft_state_dict(model, full_weights_path, cfg.rl_head_config)
             model.eval()
         else:
             loaded = GR00T_N1_7_ForRLActionPrediction.from_pretrained(
