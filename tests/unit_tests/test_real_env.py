@@ -6739,6 +6739,7 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     worker = object.__new__(EnvWorker)
     worker.eval_env_list = [base]
     worker.should_stop = False
+    worker._active_proxy_eval_tasks = {}
     worker._logger = logging.getLogger("arx5-cleanup-test")
     worker._stacklevel = 1
 
@@ -7003,6 +7004,7 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
     ]
     worker.should_stop = False
     worker._eval_future = None
+    worker._active_proxy_eval_tasks = {}
     worker._logger = logging.getLogger("eval-close-stages-test")
     worker._stacklevel = 1
 

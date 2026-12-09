@@ -251,7 +251,7 @@ Scalar 定义与 logger 目录结构见 :doc:`训练指标 </rst_source/referenc
 LIBERO-Spatial（Cosmos3-Edge）
 ------------------------------
 
-使用 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 或 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``，在 LIBERO-Spatial 上对 SFT 初始化的 Cosmos3-Edge policy 做 Diffusion-NFT 训练。在 4 张 NVIDIA A800 80 GB GPU 上，**SGLang rollout 后端** 实测收敛趋势与 Hugging Face rollout 后端一致，同时达到 **1.71× rollout 吞吐** 与 **1.55× 端到端单步吞吐**。
+使用 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 或 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``，在 LIBERO-Spatial 上对 SFT 初始化的 Cosmos3-Edge policy 做 Diffusion-NFT 训练。Diffusion-NFT 同时支持\ **SGLang**\ 与\ **Hugging Face**\ 两种 rollout 后端，两者收敛趋势一致，其中 SGLang 后端的采样吞吐显著更高。
 
 .. _cosmos3-sglang-install:
 
@@ -356,7 +356,7 @@ LIBERO-Spatial（Cosmos3-Edge）
 训练结果
 ~~~~~~~~
 
-以下实验在 4 张 NVIDIA A800 80 GB GPU 上实测（64 个并行环境、4 个 rollout epoch、每步 256 条轨迹、``group_size: 8``、微批 16、全局批 1024、``lr: 1.0e-6``，同时开启 FP32 master weights 与 FP32 EMA）。**SGLang rollout 后端** 的收敛趋势与 Hugging Face rollout 后端一致，50 步累计耗时从 **9.59 小时** 缩短至 **6.19 小时**\ （**1.71× rollout 吞吐**、**1.55× 端到端单步吞吐**）：
+以下实验在 4 张 NVIDIA A800 80 GB GPU 上实测（64 个并行环境、4 个 rollout epoch、每步 256 条轨迹、``group_size: 8``、微批 16、全局批 1024、``lr: 1.0e-6``，同时开启 FP32 master weights 与 FP32 EMA）。**SGLang rollout 后端**\ 的收敛趋势与 Hugging Face rollout 后端一致，50 步累计耗时从\ **9.59 小时**\ 缩短至\ **6.19 小时**\ （**1.71× rollout 吞吐**、**1.55× 端到端单步吞吐**）：
 
 .. list-table::
    :header-rows: 1

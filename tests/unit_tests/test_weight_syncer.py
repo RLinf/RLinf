@@ -3583,6 +3583,19 @@ def test_embodied_sglang_process_reports_child_error_and_closes_ready_pipe(monke
     assert set(closed_pipes) == {"parent", "child"}
     assert failing_sp._ready_pipe is None
 
+    # SGLangEngineBackend.shutdown clears _engine and is idempotent.
+    from rlinf.workers.rollout.sglang.backends import SGLangEngineBackend
+
+    shutdown_calls: list[str] = []
+    eng_backend = SGLangEngineBackend.__new__(SGLangEngineBackend)
+    eng_backend._engine = SimpleNamespace(
+        shutdown=lambda: shutdown_calls.append("shutdown")
+    )
+    eng_backend.shutdown()
+    eng_backend.shutdown()
+    assert shutdown_calls == ["shutdown"]
+    assert eng_backend._engine is None
+
 
 def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
     import contextlib

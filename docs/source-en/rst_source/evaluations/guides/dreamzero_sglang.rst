@@ -67,19 +67,12 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
       **3. Launch Evaluation**
 
-      Update the checkpoint path in ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``:
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
-
-      Run evaluation from the repository root:
+      Run evaluation from the repository root, passing your local checkpoint directory via Hydra CLI override:
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang
+         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+           rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 .. dropdown:: Generate Custom ``metadata.json``
 
@@ -109,7 +102,7 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
       * - ``rollout.sglang.server.pipeline_config.cfg_scale``
         - Classifier-free guidance scale (default ``5.0``).
       * - ``rollout.sglang.server.tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
-        - Per-server tensor, sequence, and CFG parallelism. Omit ``rollout.sglang.server.num_gpus``; RLinf derives GPUs per server from ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` automatically.
+        - Per-server tensor, sequence, and CFG parallelism; RLinf automatically derives GPUs per server from ``dp_size * tp_size * sp_degree * cfg_parallel_degree``.
       * - ``rollout.model.model_path``
         - DreamZero Diffusers checkpoint directory loaded by SGLang.
       * - ``rollout.model.metadata_json_path``

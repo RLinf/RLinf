@@ -225,8 +225,8 @@ class InferenceHTTPClient:
 
         The result is unpickled from the response, so arbitrary Python
         objects (e.g. a scheduler state dict) come back intact. Callers
-        must only target servers they trust. Control routes require the
-        per-server token and must run on a protected network.
+        must only target servers they trust. Control routes are served on
+        loopback control URLs behind PeerWhitelistMiddleware.
         """
         resp = await self.async_post("/rlinf/run_task_method", _b64_payload(obj))
         return pickle.loads(base64.b64decode(resp["payload_b64"]))

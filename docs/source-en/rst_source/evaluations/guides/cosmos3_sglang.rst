@@ -4,7 +4,7 @@ Cosmos3 SGLang Evaluation
 Overview
 --------
 
-Evaluate exported Cosmos3-Edge or Cosmos3-Nano ``model_diffusers`` directories on LIBERO-Spatial with the SGLang rollout backend (``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` and ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``), or evaluate Cosmos3-Nano with the Hugging Face rollout backend (``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``). RLinf launches one SGLang server per GPU group across your rollout GPUs, batches parallel environments that share a task prompt, and returns 7-D LIBERO action chunks.
+Evaluate exported Cosmos3-Edge or Cosmos3-Nano ``model_diffusers`` directories on LIBERO-Spatial with the SGLang rollout backend (``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` and ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``), or evaluate Cosmos3-Nano with the Hugging Face rollout backend (``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``). With the SGLang backend, RLinf launches one SGLang server per GPU group across rollout GPUs and batches parallel environments sharing a task prompt; the Hugging Face backend runs in-process on rollout workers, and both return 7-D LIBERO action chunks.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -32,7 +32,7 @@ Evaluate exported Cosmos3-Edge or Cosmos3-Nano ``model_diffusers`` directories o
 Setup and Run
 -------------
 
-Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>`). Because checkpoint export bundles the tokenizer and processor inside ``model_diffusers``, evaluation runs offline. See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and Docker Hub images.
+Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>`); the Hugging Face tab also loads a local ``Wan2.2_VAE.pth`` file. Once local assets are prepared, evaluation runs offline because checkpoint export bundles the tokenizer and processor inside ``model_diffusers``. See :doc:`Installation </rst_source/start/installation>` for regional mirror flags (``--use-mirror`` and ``HF_ENDPOINT``) and Docker Hub images.
 
 .. tab-set::
 
@@ -151,15 +151,15 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
       * - ``rollout.model.num_inference_steps`` / ``num_frames`` / ``size``
         - Diffusion denoising steps and video geometry; must match training.
       * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
-        - Per-server parallelism. Omit ``rollout.sglang.server.num_gpus``; RLinf derives GPUs per server from their product and allocates servers across rollout GPUs automatically.
+        - Per-server parallelism (SGLang tabs); RLinf automatically derives GPUs per server from their product and allocates servers across rollout GPUs.
       * - ``rollout.sglang.server.attention_backend``
-        - Attention kernel (``FA`` by default; switch to ``TORCH_SDPA`` if FlashAttention is unavailable).
+        - Attention kernel (SGLang tabs; ``FA`` by default, switch to ``TORCH_SDPA`` if FlashAttention is unavailable).
       * - ``rollout.sglang.server.batching_max_size``
-        - Maximum parallel environments sharing a task prompt batched into one request (``8`` by default).
+        - Maximum parallel environments sharing a task prompt batched into one request (SGLang tabs; ``8`` by default).
       * - ``rollout.pipeline_stage_num``
-        - Pipeline stages overlapping environment stepping with SGLang inference (``1`` in Edge eval, ``2`` in Nano eval).
+        - Pipeline stages overlapping environment stepping with rollout inference (``1`` in Edge SGLang eval, ``2`` in Nano SGLang and Hugging Face eval).
       * - ``session_server.generate_timeout_s``
-        - Per-request HTTP timeout in seconds (``600``).
+        - Per-request HTTP timeout in seconds (SGLang tabs; ``600``).
       * - ``env.eval.total_num_envs``
         - Total parallel environments across workers (default ``128``).
 
@@ -220,13 +220,13 @@ Troubleshooting
 
    * - Symptom
      - Fix
-   * - SGLang cannot find model components
+   * - SGLang cannot find model components (SGLang tabs)
      - Confirm ``rollout.model.model_path`` points to the ``model_diffusers`` directory containing ``model_index.json``.
    * - Actions look wrong or success rate is near zero
-     - Verify ``action_normalization`` (``quantile_rot``), ``action_stats_path``, ``num_inference_steps``, ``num_frames``, and ``size`` match training.
-   * - First batch hits an HTTP timeout
+     - Verify ``action_normalization`` (``quantile_rot``), ``action_stats_path``, ``num_inference_steps``, ``num_frames``, and ``size`` match training (and ``wan_vae_path`` for the Hugging Face tab).
+   * - First batch hits an HTTP timeout (SGLang tabs)
      - Increase ``session_server.generate_timeout_s`` and ``session_server.http_max_retries``.
-   * - Local requests are intercepted by a proxy
+   * - Local requests are intercepted by a proxy (SGLang tabs)
      - Export ``NO_PROXY=127.0.0.1,localhost`` before launching.
    * - LIBERO rendering fails
      - ``run_eval.sh`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.

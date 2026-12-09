@@ -1470,11 +1470,11 @@ class EnvWorker(Worker):
 
     async def close_session_proxy(self) -> None:
         """Cancel pending proxy RPCs and close any lazily opened proxy clients."""
-        eval_future = getattr(self, "_eval_future", None)
+        eval_future = self._eval_future
         if eval_future is not None and not eval_future.done():
             eval_future.cancel()
             await asyncio.gather(eval_future, return_exceptions=True)
-            if getattr(self, "_eval_future", None) is eval_future:
+            if self._eval_future is eval_future:
                 self._eval_future = None
         await self._cancel_pending_proxy_tasks()
         if self._session_proxy is not None:
@@ -1703,7 +1703,7 @@ class EnvWorker(Worker):
                         task.cancel()
                 await asyncio.gather(*pending_eval.values(), return_exceptions=True)
                 pending_eval.clear()
-            if getattr(self, "_active_proxy_eval_tasks", None) is pending_eval:
+            if self._active_proxy_eval_tasks is pending_eval:
                 self._active_proxy_eval_tasks = {}
 
         if eval_stopped:
@@ -1887,9 +1887,7 @@ class EnvWorker(Worker):
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
-        for task in list(
-            (getattr(self, "_active_proxy_eval_tasks", None) or {}).values()
-        ):
+        for task in list(self._active_proxy_eval_tasks.values()):
             if not task.done():
                 task.cancel()
         try:

@@ -144,7 +144,10 @@ class SGLangEngineBackend(RolloutBackend):
         return RolloutEngineStats(**state)
 
     def shutdown(self) -> None:
-        self.engine.shutdown()
+        engine = self._engine
+        self._engine = None
+        if engine is not None:
+            engine.shutdown()
 
 
 class SGLangServerBackend(RolloutBackend):

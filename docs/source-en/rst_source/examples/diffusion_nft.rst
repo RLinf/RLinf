@@ -292,7 +292,7 @@ For scalar definitions and logger layout, see
 Cosmos3-Edge on LIBERO-Spatial
 ------------------------------
 
-Train a Cosmos3-Edge SFT policy on LIBERO-Spatial with Diffusion-NFT using ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` or ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``. Diffusion-NFT supports the **SGLang rollout backend**, matching the Hugging Face rollout backend in convergence while reaching **1.71×** rollout throughput and **1.55×** end-to-end step throughput on 4× NVIDIA A800 80 GB GPUs.
+Train a Cosmos3-Edge SFT policy on LIBERO-Spatial with Diffusion-NFT using ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` or ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``. Diffusion-NFT supports both the **SGLang** and **Hugging Face** rollout backends with matching convergence and significantly higher rollout throughput under SGLang.
 
 .. _cosmos3-sglang-install:
 

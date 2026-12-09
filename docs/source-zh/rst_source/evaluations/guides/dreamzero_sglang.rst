@@ -67,19 +67,12 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 
       **3. 启动评测**
 
-      在 ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml`` 中填写权重路径：
-
-      .. code-block:: yaml
-
-         rollout:
-           model:
-             model_path: ./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
-
-      在仓库根目录启动评测：
+      在仓库根目录通过 Hydra 命令行参数传入本地权重目录并启动评测：
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang
+         bash evaluations/run_eval.sh libero libero_spatial_dreamzero_eval_sglang \
+           rollout.model.model_path=./assets/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers
 
 .. dropdown:: 生成自定义 ``metadata.json``
 
@@ -109,7 +102,7 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
       * - ``rollout.sglang.server.pipeline_config.cfg_scale``
         - classifier-free guidance 系数（默认 ``5.0``）。
       * - ``rollout.sglang.server.tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
-        - 单实例张量并行、序列并行与 CFG 并行度。省略 ``rollout.sglang.server.num_gpus``，RLinf 按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 自动推导每个 server 占用的 GPU 数。
+        - 单实例张量并行、序列并行与 CFG 并行度；RLinf 自动按 ``dp_size * tp_size * sp_degree * cfg_parallel_degree`` 推导每个 server 占用的 GPU 数。
       * - ``rollout.model.model_path``
         - SGLang 加载的 DreamZero Diffusers checkpoint 目录。
       * - ``rollout.model.metadata_json_path``

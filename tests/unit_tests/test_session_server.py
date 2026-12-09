@@ -3823,8 +3823,10 @@ def test_env_worker_proxy_train_eval_and_prefetch():
         worker._timer_metrics = {}
         worker.worker_timer = lambda *args, **kwargs: contextlib.nullcontext()
         worker._session_proxy = None
+        worker._eval_future = None
         worker._pending_proxy_tasks = {}
         worker._pending_proxy_commits = []
+        worker._active_proxy_eval_tasks = {}
         worker._prefetched_train_bootstrap = None
         worker._trajectory_step = 3
         worker._supplied_actions = {}

@@ -4,7 +4,7 @@ Cosmos3 SGLang 评测
 概览
 ----
 
-使用 SGLang rollout 后端在 LIBERO-Spatial 上评测导出的 Cosmos3-Edge 或 Cosmos3-Nano ``model_diffusers`` 目录（``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 与 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``），或使用 Hugging Face rollout 后端评测 Cosmos3-Nano（``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``）。RLinf 会按并行度在 rollout GPU 上自动拉起 SGLang server，将相同任务指令的并行环境合批推理，并返回 7 维 LIBERO 动作块。
+使用 SGLang rollout 后端在 LIBERO-Spatial 上评测导出的 Cosmos3-Edge 或 Cosmos3-Nano ``model_diffusers`` 目录（``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 与 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``），或使用 Hugging Face rollout 后端评测 Cosmos3-Nano（``evaluations/libero/libero_spatial_cosmos3_nano_eval_hf.yaml``）。使用 SGLang 后端时，RLinf 会按并行度在 rollout GPU 上自动拉起 SGLang server 并合并相同任务指令的并行环境；使用 Hugging Face 后端时直接在 rollout worker 进程内推理，两者均返回 7 维 LIBERO 动作块。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -32,7 +32,7 @@ Cosmos3 SGLang 评测
 安装与运行
 ----------
 
-评测需要 4–8 张 NVIDIA A800 / A100 80 GB GPU 以及导出的 ``model_diffusers`` 目录（见 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）。导出时已将 tokenizer 与 processor 复制到 ``model_diffusers`` 目录内，评测可直接离线运行。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
+评测需要 4–8 张 NVIDIA A800 / A100 80 GB GPU 以及导出的 ``model_diffusers`` 目录（见 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）；Hugging Face Tab 还需准备本地 ``Wan2.2_VAE.pth`` 权重文件。导出时已将 tokenizer 与 processor 复制到 ``model_diffusers`` 目录内，本地资源就绪后即可离线运行评测。国内镜像加速（``--use-mirror``、``HF_ENDPOINT``）与 Docker 镜像见 :doc:`安装 </rst_source/start/installation>`。
 
 .. tab-set::
 
@@ -151,15 +151,15 @@ Cosmos3 SGLang 评测
       * - ``rollout.model.num_inference_steps`` / ``num_frames`` / ``size``
         - 扩散去噪步数与输入视频尺寸，须与训练一致。
       * - ``rollout.sglang.server.dp_size`` / ``tp_size`` / ``sp_degree`` / ``cfg_parallel_degree``
-        - 单实例并行度。省略 ``rollout.sglang.server.num_gpus``，RLinf 按四者乘积自动推导每个 server 占用的 GPU 数，并在 rollout GPU 上切分实例。
+        - 单实例并行度（SGLang Tab）；RLinf 自动按四者乘积推导每个 server 占用的 GPU 数并在 rollout GPU 上切分实例。
       * - ``rollout.sglang.server.attention_backend``
-        - 注意力后端（默认为 ``FA``；未安装 FlashAttention 时改为 ``TORCH_SDPA``）。
+        - 注意力后端（SGLang Tab；默认为 ``FA``，未安装 FlashAttention 时改为 ``TORCH_SDPA``）。
       * - ``rollout.sglang.server.batching_max_size``
-        - 单次请求最多合并多少个相同任务指令的并行环境（默认为 ``8``）。
+        - 单次请求最多合并多少个相同任务指令的并行环境（SGLang Tab；默认为 ``8``）。
       * - ``rollout.pipeline_stage_num``
-        - 重叠环境步进与 SGLang 推理的流水线阶段数（Edge 默认 ``1``，Nano 默认 ``2``）。
+        - 重叠环境步进与 rollout 推理的流水线阶段数（Edge SGLang 默认 ``1``，Nano SGLang 与 Hugging Face 默认 ``2``）。
       * - ``session_server.generate_timeout_s``
-        - 单次 HTTP 请求超时秒数（``600``）。
+        - 单次 HTTP 请求超时秒数（SGLang Tab；``600``）。
       * - ``env.eval.total_num_envs``
         - 全部 worker 上的并行环境总数（默认 ``128``）。
 
@@ -220,13 +220,13 @@ Cosmos3 SGLang 评测
 
    * - 现象
      - 处理
-   * - SGLang 找不到模型组件
+   * - SGLang 找不到模型组件（SGLang Tab）
      - 确认 ``rollout.model.model_path`` 指向包含 ``model_index.json`` 的 ``model_diffusers`` 目录。
    * - 动作异常或成功率接近 0
-     - 核对 ``action_normalization``\ （``quantile_rot``）、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否与训练一致。
-   * - 首批请求 HTTP 超时
+     - 核对 ``action_normalization``\ （``quantile_rot``）、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否与训练一致（Hugging Face Tab 还需核对 ``wan_vae_path``）。
+   * - 首批请求 HTTP 超时（SGLang Tab）
      - 调大 ``session_server.generate_timeout_s`` 与 ``session_server.http_max_retries``。
-   * - 本地请求被代理拦截
+   * - 本地请求被代理拦截（SGLang Tab）
      - 启动前导出 ``NO_PROXY=127.0.0.1,localhost``。
    * - LIBERO 渲染报错
      - ``run_eval.sh`` 默认使用 EGL；无 EGL 时导出 ``MUJOCO_GL=osmesa`` 与 ``PYOPENGL_PLATFORM=osmesa``。
