@@ -4335,8 +4335,8 @@ def test_activation_offload_skips_expanded_subclasses_sparse_and_empty(monkeypat
 
     class _SaveTensorFn(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, x, to_save):
-            ctx.save_for_backward(to_save)
+        def forward(ctx, x, to_save_holder):
+            ctx.save_for_backward(to_save_holder[0])
             return x * 2.0
 
         @staticmethod
@@ -4366,7 +4366,9 @@ def test_activation_offload_skips_expanded_subclasses_sparse_and_empty(monkeypat
             min_bytes=min_bytes,
             pinned_pool=pool,
         ):
-            out = _SaveTensorFn.apply(x, to_save)
+            # Wrap to_save in a tuple so Function.apply() does not query
+            # .sizes() on ragged C++ nested tensors before save_for_backward().
+            out = _SaveTensorFn.apply(x, (to_save,))
         out.sum().backward()
 
     # Broadcast/expanded zero-stride views (both small and large backing storage).
