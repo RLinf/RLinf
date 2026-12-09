@@ -18,7 +18,7 @@ Entrypoints:
 
 * :func:`attach_workers_to_router` — register an existing worker group's
   servers on an existing ``SGLangRouterWorker`` group and return its URL.
-* :func:`launch_sglang_embodied_session_server` — launch the CPU
+* :func:`launch_sglang_session_server` — launch the CPU
   :class:`SessionServerWorker` group and optional ``SGLangRouterWorker``
   group over the rollout nodes.
 * :func:`launch_sglang_router_and_server` — returns the worker-group
@@ -97,7 +97,7 @@ def attach_workers_to_router(
     return router_group.get_router_url().wait()[0]
 
 
-def launch_sglang_embodied_session_server(
+def launch_sglang_session_server(
     cfg: DictConfig,
     cluster: Cluster,
     rollout_placement: PlacementStrategy,
@@ -106,12 +106,17 @@ def launch_sglang_embodied_session_server(
 
     Reads placement and routing settings exclusively from ``cfg.session_server``
     and ``cfg.rollout.router``. When ``session_server.num_servers`` is unset,
-    defaults to one session server per rollout node.
+    defaults to one session server per rollout node. Agentic tasks enable the
+    router by default unless ``rollout.router.enable`` is explicitly ``False``;
+    embodied tasks enable the router only when ``rollout.router.enable`` is
+    ``True``.
     """
+    from rlinf.config import resolve_session_task_type
     from rlinf.workers.rollout.session_server.server_worker import (
         SessionServerWorker,
     )
 
+    task_type = resolve_session_task_type(cfg)
     rollout_placements = rollout_placement.get_placement(cluster)
     rollout_node_ranks = list(
         dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
@@ -160,17 +165,23 @@ def launch_sglang_embodied_session_server(
     )
 
     session_router = None
-    router_enabled = bool(OmegaConf.select(cfg, "rollout.router.enable", default=False))
+    default_router_enable = task_type == "agentic"
+    router_enabled = bool(
+        OmegaConf.select(cfg, "rollout.router.enable", default=default_router_enable)
+    )
     if router_enabled:
         router_cfg = OmegaConf.select(cfg, "rollout.router", default=None)
         router_node_group = OmegaConf.select(
             cfg, "rollout.router.node_group", default=None
         )
+        default_router_group_name = (
+            "SessionServerRouter" if task_type == "agentic" else "SGLangRouterGroup"
+        )
         router_group_name = str(
             OmegaConf.select(
-                cfg, "rollout.router.group_name", default="SGLangRouterGroup"
+                cfg, "rollout.router.group_name", default=default_router_group_name
             )
-            or "SGLangRouterGroup"
+            or default_router_group_name
         )
         router_node_rank = 0 if router_node_group is not None else rollout_node_ranks[0]
         session_router = SGLangRouterWorker.create_group(

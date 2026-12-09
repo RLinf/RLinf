@@ -3398,6 +3398,7 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
         worker._cfg = cfg
         worker._server_index = 0
         worker.task_type = "embodied"
+        worker._agentic_entry = None
         worker._only_eval = False
         worker._loaded_versions = []
         worker._router_client = None
@@ -3716,6 +3717,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         worker._cfg = cfg
         worker._server_index = 0
         worker.task_type = "embodied"
+        worker._agentic_entry = None
         worker._only_eval = True
         worker._loaded_versions = []
         worker._router_client = None
@@ -3818,12 +3820,12 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
     ]
 
 
-def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypatch):
+def test_launch_sglang_session_server_wraps_by_node_group_size(monkeypatch):
     from types import SimpleNamespace
 
     from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
     from rlinf.workers.rollout.sglang.launcher import (
-        launch_sglang_embodied_session_server,
+        launch_sglang_session_server,
     )
 
     groups = {
@@ -3857,6 +3859,7 @@ def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypa
     cfg = OmegaConf.create(
         {
             "cluster": {"num_nodes": 4},
+            "runner": {"task_type": "embodied"},
             "rollout": {"router": {"enable": False}},
             "session_server": {
                 "num_servers": 4,
@@ -3871,12 +3874,83 @@ def test_launch_sglang_embodied_session_server_wraps_by_node_group_size(monkeypa
         ]
     )
 
-    session_server, session_router = launch_sglang_embodied_session_server(
+    session_server, session_router = launch_sglang_session_server(
         cfg, _FakeCluster(), rollout_placement
     )
     assert session_server.worker_group_name == "SessionServer"
     assert session_router is None
     assert [p.cluster_node_rank for p in captured["placements"]] == [2, 2, 3, 3]
+
+
+def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.workers.rollout.session_server.server_worker import SessionServerWorker
+    from rlinf.workers.rollout.sglang.launcher import (
+        launch_sglang_session_server,
+    )
+    from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
+
+    class _FakeCluster:
+        def get_node_group(self, label=None):
+            del label
+            return SimpleNamespace(label="node", node_ranks=[0, 1, 2, 3])
+
+        def get_node_info(self, rank):
+            del rank
+            return SimpleNamespace(num_accelerators=4, accelerator_type="NV_GPU")
+
+    launched: dict = {}
+
+    class _FakeGroupBuilder:
+        def __init__(self, kind):
+            self._kind = kind
+
+        def launch(self, *, cluster, name, placement_strategy):
+            launched[self._kind] = {
+                "name": name,
+                "placements": placement_strategy.get_placement(cluster),
+            }
+            return SimpleNamespace(worker_group_name=name)
+
+    monkeypatch.setattr(
+        SessionServerWorker,
+        "create_group",
+        classmethod(lambda cls, cfg: _FakeGroupBuilder("session_server")),
+    )
+    monkeypatch.setattr(
+        SGLangRouterWorker,
+        "create_group",
+        classmethod(lambda cls, config, router_cfg: _FakeGroupBuilder("router")),
+    )
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 4},
+            "runner": {"task_type": "reasoning"},
+            "rollout": {"router": {"policy": "cache_aware"}},
+            "session_server": {"enable": True, "num_servers": 3},
+        }
+    )
+    rollout_placement = SimpleNamespace(
+        get_placement=lambda cluster: [
+            SimpleNamespace(cluster_node_rank=1),
+            SimpleNamespace(cluster_node_rank=2),
+        ]
+    )
+
+    session_server, session_router = launch_sglang_session_server(
+        cfg, _FakeCluster(), rollout_placement
+    )
+    assert session_server.worker_group_name == "SessionServer"
+    assert session_router is not None
+    assert session_router.worker_group_name == "SessionServerRouter"
+    assert [p.cluster_node_rank for p in launched["session_server"]["placements"]] == [
+        1,
+        1,
+        2,
+    ]
+    assert [p.cluster_node_rank for p in launched["router"]["placements"]] == [1]
 
 
 def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
@@ -3931,6 +4005,7 @@ def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
                 worker._cfg = cfg
                 worker._server_index = rank
                 worker.task_type = "embodied"
+                worker._agentic_entry = None
                 worker._only_eval = True
                 worker._loaded_versions = []
                 worker._router_client = None
@@ -5255,6 +5330,45 @@ class TestMegatronSGLangWeightSync:
         args = sglang_args_worker(sglang_options=options)._build_server_args()
         for name, value in options.items():
             assert args[name] == value
+
+
+def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
+    """Disaggregated non-pipeline actors (e.g. MAFSDPActor) must pass flat target
+    ranks and disable CUDA IPC when syncing weights to rollout."""
+    import inspect
+
+    import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
+
+    monkeypatch.setattr(fsdp_actor_mod, "clear_memory", lambda sync=False: None)
+    FSDPActor = fsdp_actor_mod.FSDPActor
+
+    captured: dict = {}
+    worker = FSDPActor.__new__(FSDPActor)
+    worker._cfg = OmegaConf.create({})
+    worker._rollout_group_name = "RolloutGroup"
+    worker.enable_offload = False
+    worker.is_disaggregated = True
+    worker.is_pipeline = False
+    worker._weight_dst_rank_in_rollout = [(0, 0), (1, 0)]
+    worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
+    worker.send_hf_weights = lambda state_dict, group_name, targets, **kwargs: (
+        captured.update(
+            {
+                "group_name": group_name,
+                "targets": targets,
+                "use_cuda_ipc": kwargs["use_cuda_ipc"],
+                "dtype": kwargs["dtype"],
+            }
+        )
+    )
+
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
+    assert captured == {
+        "group_name": "RolloutGroup",
+        "targets": [(0, 0), (1, 0)],
+        "use_cuda_ipc": False,
+        "dtype": None,
+    }
 
 
 if __name__ == "__main__":

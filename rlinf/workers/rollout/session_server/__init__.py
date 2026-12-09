@@ -16,10 +16,12 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
     from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
     from rlinf.workers.rollout.session_server.proxy import (
         ChannelSessionProxy,
         HttpSessionProxy,
+        SessionDiscardedError,
         SessionEndpointSpec,
         SessionProxy,
     )
@@ -37,9 +39,17 @@ _LAZY_ATTRS = {
         "rlinf.workers.rollout.session_server.server_worker",
         "SessionServerGroup",
     ),
+    "AgenticEntry": (
+        "rlinf.workers.rollout.session_server.agentic_entry",
+        "AgenticEntry",
+    ),
     "EmbodiedEntry": (
         "rlinf.workers.rollout.session_server.embodied_entry",
         "EmbodiedEntry",
+    ),
+    "SessionDiscardedError": (
+        "rlinf.workers.rollout.session_server.proxy",
+        "SessionDiscardedError",
     ),
     "SessionEndpointSpec": (
         "rlinf.workers.rollout.session_server.proxy",
@@ -62,7 +72,9 @@ _LAZY_ATTRS = {
 __all__ = [
     "SessionServerWorker",
     "SessionServerGroup",
+    "AgenticEntry",
     "EmbodiedEntry",
+    "SessionDiscardedError",
     "SessionEndpointSpec",
     "SessionProxy",
     "ChannelSessionProxy",

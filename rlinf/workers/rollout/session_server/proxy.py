@@ -16,14 +16,15 @@
 
 Runners call ``session_server.get_proxy()`` once after starting the session
 server group and pass the returned :class:`SessionProxy` to callers such as
-``EnvWorker``. The proxy hides whether transport goes over RLinf channels
-(:class:`ChannelSessionProxy`, zero-pickle tensor transfer) or HTTP
-(:class:`HttpSessionProxy`).
+``AgentLoopWorker`` and ``EnvWorker``. The proxy hides whether transport goes
+over RLinf channels (:class:`ChannelSessionProxy`, zero-pickle tensor transfer)
+or HTTP (:class:`HttpSessionProxy`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -33,8 +34,21 @@ import torch
 
 from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.scheduler.channel import Channel
+from rlinf.utils.logging import get_logger
+
+logger = get_logger()
+
+# Status the session server answers for calls on a discarded group.
+_DISCARDED_STATUS = 410
+
+# A connection the server had already closed surfaces on the next request as
+# a reset; an idempotent lifecycle call resends over a fresh connection.
+# Non-idempotent calls (create_session, generate) never retry here.
+_CONNECT_RETRY_ATTEMPTS = 3
+_CONNECT_RETRY_INTERVAL_S = 0.5
 
 __all__ = [
+    "SessionDiscardedError",
     "SessionEndpointSpec",
     "EmbodiedInferRequest",
     "EmbodiedInferResponse",
@@ -43,6 +57,18 @@ __all__ = [
     "HttpSessionProxy",
     "build_session_proxy",
 ]
+
+
+class SessionDiscardedError(RuntimeError):
+    """The session server discarded the group this call belongs to.
+
+    Raised from a 410 response so ``AgentLoopWorker`` can convert it into
+    ``GroupDiscarded`` without circular imports.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -109,6 +135,11 @@ class SessionProxy:
     def num_servers(self) -> int:
         return len(self.endpoints)
 
+    @property
+    def keepalive_timeout_s(self) -> float:
+        """Idle connection timeout shorter than the server's keep-alive."""
+        return self.endpoints[0].keepalive_timeout_s
+
     def bind_caller(self, *, rank: int, node_rank: Optional[int] = None) -> None:
         """Bind caller topology for local-node routing preference."""
         self._caller_rank = int(rank)
@@ -133,6 +164,47 @@ class SessionProxy:
             if local:
                 return local[self._caller_rank % len(local)]
         return self.endpoints[self._caller_rank % len(self.endpoints)]
+
+    def session_base_url(self, group_id: int, session_id: str) -> str:
+        """Return the OpenAI-compatible ``.../sessions/{session_id}/v1`` base URL."""
+        raise NotImplementedError
+
+    async def create_session(
+        self, group_id: int, traj_index: int, group_size: int, task_name: str
+    ) -> str:
+        """Open the session of one trajectory; returns its session id."""
+        raise NotImplementedError
+
+    async def generate(
+        self,
+        group_id: int,
+        session_id: str,
+        input_ids: list[int],
+        sampling_params: Optional[dict] = None,
+    ) -> dict:
+        """Run one agentic generate turn; returns the server's response dict."""
+        raise NotImplementedError
+
+    async def close(
+        self,
+        group_id: int,
+        session_id: str,
+        kept_lens: dict[int, int],
+        extra_fields_train: Optional[dict[str, list]] = None,
+        verify_result: Optional[dict] = None,
+        *,
+        is_end: Optional[dict[int, bool]] = None,
+    ) -> None:
+        """Declare a trajectory's verdict; it produces no more tokens."""
+        raise NotImplementedError
+
+    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
+        """Report a trajectory's score; returns whether the group is complete."""
+        raise NotImplementedError
+
+    async def abort(self, group_id: int, reason: str) -> None:
+        """Void the whole group; the session server reports the discard."""
+        raise NotImplementedError
 
     async def embodied_step(
         self,
@@ -276,6 +348,151 @@ class HttpSessionProxy(SessionProxy):
             )
             self._clients[endpoint.rank] = client
         return client
+
+    def session_base_url(self, group_id: int, session_id: str) -> str:
+        """Return the base URL of one session's OpenAI-compatible endpoints."""
+        endpoint = self.select_endpoint(group_id)
+        assert endpoint.http_url is not None
+        return f"{endpoint.http_url.rstrip('/')}/sessions/{session_id}/v1"
+
+    async def create_session(
+        self, group_id: int, traj_index: int, group_size: int, task_name: str
+    ) -> str:
+        resp = await self._checked_post(
+            group_id,
+            "/sessions",
+            {
+                "group_id": group_id,
+                "traj_index": traj_index,
+                "group_size": group_size,
+                "task_name": task_name,
+            },
+        )
+        return resp["session_id"]
+
+    async def generate(
+        self,
+        group_id: int,
+        session_id: str,
+        input_ids: list[int],
+        sampling_params: Optional[dict] = None,
+    ) -> dict:
+        endpoint = self.select_endpoint(group_id)
+        body: dict[str, Any] = {"input_ids": input_ids}
+        if sampling_params is not None:
+            body["sampling_params"] = sampling_params
+        resp = await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/generate",
+            body,
+            timeout_s=endpoint.request_timeout_s,
+        )
+        resp.setdefault("logprobs", None)
+        return resp
+
+    async def close(
+        self,
+        group_id: int,
+        session_id: str,
+        kept_lens: dict[int, int],
+        extra_fields_train: Optional[dict[str, list]] = None,
+        verify_result: Optional[dict] = None,
+        *,
+        is_end: Optional[dict[int, bool]] = None,
+    ) -> None:
+        body: dict[str, Any] = {"kept_lens": kept_lens}
+        if is_end:
+            body["is_end"] = is_end
+        if extra_fields_train:
+            body["verdict"] = {"extra_fields_train": extra_fields_train}
+        if verify_result is not None:
+            body["verify_result"] = verify_result
+        await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/close",
+            body,
+            retry_connect_errors=True,
+        )
+
+    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
+        resp = await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/reward",
+            {"reward": reward},
+            retry_connect_errors=True,
+        )
+        return bool(resp.get("group_complete", False))
+
+    async def abort(self, group_id: int, reason: str) -> None:
+        await self._checked_post(
+            group_id,
+            f"/groups/{group_id}/abort",
+            {"reason": reason},
+            retry_connect_errors=True,
+        )
+
+    async def _checked_post(
+        self,
+        group_id: int,
+        path: str,
+        body: dict,
+        timeout_s: Optional[float] = None,
+        retry_connect_errors: bool = False,
+    ) -> dict:
+        """POST to the group's server and turn a 410 into a discard.
+
+        Lifecycle calls (close, reward, abort) retry when a previously pooled
+        socket resets; create_session and generate never retry so they cannot
+        create duplicate sessions or sample a turn twice.
+        """
+        if not retry_connect_errors:
+            return await self._post_once(group_id, path, body, timeout_s)
+        import aiohttp
+
+        connect_errors = (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError)
+        for attempt in range(_CONNECT_RETRY_ATTEMPTS):
+            try:
+                return await self._post_once(group_id, path, body, timeout_s)
+            except connect_errors as exc:
+                logger.warning(
+                    "POST %s for group %d failed on attempt %d/%d (%r), retrying",
+                    path,
+                    group_id,
+                    attempt + 1,
+                    _CONNECT_RETRY_ATTEMPTS + 1,
+                    exc,
+                )
+                await asyncio.sleep(_CONNECT_RETRY_INTERVAL_S * (attempt + 1))
+        return await self._post_once(group_id, path, body, timeout_s)
+
+    async def _post_once(
+        self,
+        group_id: int,
+        path: str,
+        body: dict,
+        timeout_s: Optional[float],
+    ) -> dict:
+        """One POST, with a 410 turned into a :class:`SessionDiscardedError`."""
+        from rlinf.utils.http_client import HTTPStatusError
+
+        endpoint = self.select_endpoint(group_id)
+        try:
+            return await self._client_for(endpoint).async_post(
+                path, body, timeout_s=timeout_s
+            )
+        except HTTPStatusError as exc:
+            if exc.status == _DISCARDED_STATUS:
+                raise SessionDiscardedError(self._error_message(exc)) from exc
+            raise
+
+    @staticmethod
+    def _error_message(exc: Any) -> str:
+        """The server's ``error`` field out of a 410 body, best effort."""
+        try:
+            message = json.loads(exc.body).get("error")
+        except (ValueError, AttributeError):
+            message = None
+        return str(message) if message else str(exc)
 
     async def embodied_step(
         self,

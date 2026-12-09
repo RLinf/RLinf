@@ -112,8 +112,10 @@ from rlinf.workers.agent.agent_loop import (  # noqa: E402
     MultiAgentLoopOutput,
     MultiAgentLoopWorker,
 )
-from rlinf.workers.agent.session_server_client import (  # noqa: E402
-    SessionServerClient,
+from rlinf.workers.rollout.session_server.agentic_entry import (  # noqa: E402
+    AgenticEntry,
+    _GroupState,
+    _SessionState,
 )
 from rlinf.workers.rollout.session_server.assembly import (  # noqa: E402
     assemble_group_payload,
@@ -143,8 +145,6 @@ from rlinf.workers.rollout.session_server.proxy import (  # noqa: E402
 from rlinf.workers.rollout.session_server.server_worker import (  # noqa: E402
     SessionServerGroup,
     SessionServerWorker,
-    _GroupState,
-    _SessionState,
 )
 from rlinf.workers.rollout.session_server.turns import (  # noqa: E402
     UnderreportedTruncation,
@@ -348,19 +348,10 @@ def _build_env(
         name=f"SessionServer{suffix}",
         placement_strategy=NodePlacementStrategy([0]),
     )
-    # serve() is resident: dispatch it and never wait on the handle.
-    server.serve(mock.url, agent_output, payload_channels)
+    server.init_worker().wait()
+    server.serve(mock.url, agent_output, payload_channels).wait()
     base_url = f"http://{server.get_server_address().wait()[0]}"
-
-    for _ in range(100):
-        try:
-            if requests.get(f"{base_url}/health", timeout=1).status_code == 200:
-                break
-        except requests.RequestException:
-            pass
-        time.sleep(0.1)
-    else:
-        pytest.fail("the session server did not come up")
+    assert requests.get(f"{base_url}/health", timeout=5).status_code == 200
 
     server.set_loaded_versions({0: LOADED_VERSION}).wait()
 
@@ -576,6 +567,28 @@ def payload_group_item(env, group_id, timeout_s=2.0):
     return None
 
 
+def _make_http_proxy(
+    base_urls: list[str],
+    *,
+    request_timeout_s: float = 30.0,
+    keepalive_timeout_s: float = 4.0,
+) -> HttpSessionProxy:
+    """Build an HttpSessionProxy from URLs for unit tests."""
+    return HttpSessionProxy(
+        [
+            SessionEndpointSpec(
+                rank=index,
+                node_rank=0,
+                transport="http",
+                http_url=url,
+                request_timeout_s=request_timeout_s,
+                keepalive_timeout_s=keepalive_timeout_s,
+            )
+            for index, url in enumerate(base_urls)
+        ]
+    )
+
+
 def _make_worker(worker_cls, verify, base_url):
     """A loop worker built without Worker.__init__, set up against the
     session server at ``base_url``.
@@ -601,6 +614,8 @@ def _make_worker(worker_cls, verify, base_url):
     worker.return_logprobs = not cfg.algorithm.recompute_logprobs
     worker.extra_keys_turn = None
     worker.extra_keys_traj = None
+    worker._rank = 0
+    worker._cluster_node_rank = 0
     worker._session_binding = contextvars.ContextVar(
         "rlinf_agent_session_binding", default=None
     )
@@ -610,9 +625,11 @@ def _make_worker(worker_cls, verify, base_url):
         None,
         None,
         None,
-        session_server_urls=[base_url],
-        session_server_generate_timeout_s=30.0,
-        session_server_keepalive_timeout_s=4.0,
+        session_proxy=_make_http_proxy(
+            [base_url],
+            request_timeout_s=30.0,
+            keepalive_timeout_s=4.0,
+        ),
     )
     return worker
 
@@ -682,7 +699,40 @@ class TestSessionServerConfig:
             cfg_dict["reward"] = {"reward_type": reward_type}
         cfg = validate_session_server_cfg(OmegaConf.create(cfg_dict))
         assert cfg.session_server.enable is True
+        assert cfg.rollout.router.enable is True
         assert cfg.rollout.router.policy == "manual"
+
+    def test_agentic_session_server_rejects_channel_transport_and_disabled_router(self):
+        """Agentic configs reject non-HTTP transport and explicitly disabled router
+        at config validation time instead of failing during worker startup."""
+        channel_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "rollout": {
+                    "sglang": {"backend_type": "server"},
+                    "pause_mode": "retract",
+                },
+                "session_server": {"enable": True, "transport": "channel"},
+            }
+        )
+        with pytest.raises(ValueError, match="session_server.transport"):
+            validate_session_server_cfg(channel_cfg)
+
+        disabled_router_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "async_mode": True},
+                "actor": {"training_backend": "fsdp"},
+                "rollout": {
+                    "sglang": {"backend_type": "server"},
+                    "pause_mode": "retract",
+                    "router": {"enable": False},
+                },
+                "session_server": {"enable": True},
+            }
+        )
+        with pytest.raises(ValueError, match="rollout.router.enable"):
+            validate_session_server_cfg(disabled_router_cfg)
 
     def test_enabled_session_server_rejects_unsupported_backend(self):
         """An unsupported actor.training_backend is still rejected."""
@@ -1053,7 +1103,7 @@ class TestAgentLoopSessionTransport:
 
 
 @_requires_session_server_deps
-class TestSessionServerClientRetry:
+class TestHttpSessionProxyRetry:
     """Connection failures on the idempotent lifecycle calls are resent.
 
     A pooled connection the server has just closed surfaces as a reset on
@@ -1078,8 +1128,8 @@ class TestSessionServerClientRetry:
 
     @staticmethod
     def _transport(stub):
-        transport = SessionServerClient(
-            ["http://127.0.0.1:1"], generate_timeout_s=30.0, keepalive_timeout_s=4.0
+        transport = _make_http_proxy(
+            ["http://127.0.0.1:1"], request_timeout_s=30.0, keepalive_timeout_s=4.0
         )
         # The pool of real clients is unused: every call goes to the stub.
         transport._clients[0] = stub
@@ -2343,7 +2393,7 @@ class ChatCompletionsTestLoopWorker(MultiAgentLoopWorker):
         from openai import AsyncOpenAI
 
         client = AsyncOpenAI(
-            base_url=self.session_server_client.session_base_url(
+            base_url=self.session_proxy.session_base_url(
                 binding.group_id, binding.session_id
             ),
             api_key="EMPTY",
@@ -2418,6 +2468,8 @@ class TestChatCompletionsAgentLoop:
                 }
             )
         )
+        worker._rank = 0
+        worker._cluster_node_rank = 0
         worker._session_binding = contextvars.ContextVar(
             "rlinf_agent_session_binding", default=None
         )
@@ -2427,9 +2479,11 @@ class TestChatCompletionsAgentLoop:
             {},
             {},
             None,
-            session_server_urls=[env.base_url],
-            session_server_generate_timeout_s=30.0,
-            session_server_keepalive_timeout_s=4.0,
+            session_proxy=_make_http_proxy(
+                [env.base_url],
+                request_timeout_s=30.0,
+                keepalive_timeout_s=4.0,
+            ),
         )
 
         asyncio.run(
@@ -2496,50 +2550,108 @@ def _minimal_server_cfg(agentic_tokenizer: str):
 
 @_requires_session_server_deps
 class TestStartupFailure:
-    """A server whose chat entry cannot be built fails while starting.
+    """A server whose chat entry cannot be built fails fast in init_worker()."""
 
-    The worker object is driven directly, with the serving task and the
-    waiter in one event loop: in a worker group, a worker method that raises
-    signals the main process, which shuts the cluster down.
-    """
-
-    def test_a_bad_chat_entry_fails_serving(self):
-        """A chat entry that cannot be built ends serving with that error.
-
-        wait_until_serving() raises it, so the runner's liveness monitor ends
-        the run instead of the agent loop waiting for a server that never
-        listened; the cause is the startup error itself.
-        """
+    def test_a_bad_chat_entry_fails_init_worker(self):
+        """An unknown agentic tokenizer family fails immediately in init_worker(),
+        before serve() binds a port or the runner hands out a SessionProxy."""
         if not _chat_model_dir("qwen"):
             pytest.skip("set RLINF_TEST_QWEN25_MODEL_DIR to run the chat tests")
         server = SessionServerWorker.__new__(SessionServerWorker)
         server._cfg = _minimal_server_cfg("no_such_family")
         server._server_index = 0
         server.task_type = "agentic"
-        server._host = "127.0.0.1"
-        server._port = find_available_port()
-        server._chat_template_kwargs = {}
-        server._http_server = SimpleNamespace(started=False)
-        server._http_server_task = None
-        server._serve_error = None
-        server._serve_ended = False
+        server._generate_timeout_s = 600.0
+        server._payload_put_timeout_s = 300.0
+        server._metrics = {
+            "session_server/forward_count": 0,
+            "session_server/forward_time_total_s": 0.0,
+        }
+        server._agentic_entry = None
         server._fatal_error = None
 
-        async def scenario():
-            serving = asyncio.create_task(
-                server.serve("http://127.0.0.1:1", None, [None])
-            )
-            try:
-                with pytest.raises(RuntimeError) as excinfo:
-                    await asyncio.wait_for(server.wait_until_serving(), timeout=30)
-                return excinfo.value
-            finally:
-                await asyncio.gather(serving, return_exceptions=True)
+        with pytest.raises(ValueError, match="no_such_family"):
+            asyncio.run(server.init_worker())
 
-        error = asyncio.run(scenario())
-        assert isinstance(error.__cause__, ValueError)
-        assert server._serve_ended
-        assert server._serve_error is error.__cause__
+    def test_fatal_serving_error_surfaces_in_wait_until_stopped(self):
+        """A fatal serving error recorded while serving wakes wait_until_stopped()
+        and re-raises for both HTTP and channel transports."""
+        for transport in ("http", "channel"):
+            server = SessionServerWorker.__new__(SessionServerWorker)
+            server._server_index = 0
+            server.task_type = "agentic" if transport == "http" else "embodied"
+            server._stopping = False
+            server._serve_error = None
+            server._fatal_error = None
+            server._http_server = None
+            server._http_server_task = None
+            server._channel_server_task = None
+            server.log_error = lambda msg: None
+
+            async def scenario(mode=transport, srv=server):
+                exited = asyncio.Event()
+                if mode == "http":
+
+                    class _FakeHttpServer:
+                        should_exit = False
+
+                    fake_http = _FakeHttpServer()
+                    srv._http_server = fake_http
+
+                    async def _fake_http_loop():
+                        while not fake_http.should_exit:
+                            await asyncio.sleep(0.01)
+                        exited.set()
+
+                    srv._http_server_task = asyncio.create_task(_fake_http_loop())
+                else:
+
+                    async def _fake_channel_loop():
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            exited.set()
+
+                    srv._channel_server_task = asyncio.create_task(_fake_channel_loop())
+
+                watcher = asyncio.create_task(srv.wait_until_stopped())
+                await asyncio.sleep(0.02)
+                assert not watcher.done()
+                srv._fail_serving("payload put", RuntimeError("channel dead"))
+                await asyncio.wait_for(exited.wait(), timeout=5.0)
+                with pytest.raises(RuntimeError, match="payload put failed"):
+                    await asyncio.wait_for(watcher, timeout=5.0)
+
+            asyncio.run(scenario())
+
+    def test_http_startup_failure_clears_http_server_task(self):
+        """If HTTP readiness fails in _start_http_server(), the failed task is
+        cleaned up so stop() does not re-raise and serve() is not wedged."""
+        server = SessionServerWorker.__new__(SessionServerWorker)
+        server._server_index = 0
+        server.task_type = "agentic"
+        server._host = "127.0.0.1"
+        server._port = 1
+        server._http_server = SimpleNamespace(started=False)
+        server._http_server_task = None
+        server._channel_server_task = None
+        server._stopping = False
+        server._serve_ended = False
+        server._serve_error = None
+        server._fatal_error = None
+
+        async def _boom_serve():
+            raise SystemExit(1)
+
+        server._http_server.serve = _boom_serve
+
+        async def scenario():
+            with pytest.raises(RuntimeError, match="stopped serving before accepting"):
+                await server._start_http_server()
+            assert server._http_server_task is None
+            assert isinstance(server._serve_error, RuntimeError)
+
+        asyncio.run(scenario())
 
 
 @_requires_session_server_deps
@@ -2880,7 +2992,7 @@ class TestVoidCleanup:
         """Voiding drops each session's turns, prefix, chat conversation and
         declared verdict state, and the group's verification reference, so a
         discarded group holds no token buffers until its record expires."""
-        worker = SessionServerWorker.__new__(SessionServerWorker)
+        entry = AgenticEntry.__new__(AgenticEntry)
         recorded = []
 
         async def record_discard(group_id, reason):
@@ -2890,10 +3002,10 @@ class TestVoidCleanup:
             async def put(self, *args, **kwargs):
                 return True
 
-        worker._groups = {}
-        worker._metrics = {}
-        worker._report_discard = record_discard
-        worker._payload_writer = _Writer()
+        entry._groups = {}
+        entry._metrics = {}
+        entry._report_discard = record_discard
+        entry._payload_writer = _Writer()
 
         group = _GroupState(group_id=4501, task_name=TASK_NAME, group_size=1)
         session = _SessionState(session_id="sid", group_id=4501, traj_index=0)
@@ -2909,9 +3021,9 @@ class TestVoidCleanup:
         )
         group.sessions[0] = session
         group.verify_result = {"kept_lens": [3]}
-        worker._groups[group.group_id] = group
+        entry._groups[group.group_id] = group
 
-        asyncio.run(worker._void_group(group.group_id, "context_length_exceeded"))
+        asyncio.run(entry._void_group(group.group_id, "context_length_exceeded"))
 
         assert recorded == [(group.group_id, "context_length_exceeded")]
         assert group.discard_reason == "context_length_exceeded"
@@ -3141,9 +3253,11 @@ for pkg in ("fastapi", "uvicorn", "sglang", "sglang_router"):
     sys.modules[pkg] = None
 
 from rlinf.workers.rollout.session_server import (
+    AgenticEntry,
     ChannelSessionProxy,
     EmbodiedEntry,
     HttpSessionProxy,
+    SessionDiscardedError,
     SessionEndpointSpec,
     SessionProxy,
     SessionServerGroup,
@@ -3155,6 +3269,8 @@ from rlinf.workers.rollout.session_server.payload import (
 )
 
 assert SessionServerWorker.create_group.__name__ == "create_group"
+assert AgenticEntry.__name__ == "AgenticEntry"
+assert SessionDiscardedError("x").reason == "x"
 """
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -3259,7 +3375,8 @@ def test_session_server_get_endpoint_spec_returns_channel_names_and_proxy_reconn
     resp_stub = SimpleNamespace(_channel_name="SessionResp")
     worker = SessionServerWorker.__new__(SessionServerWorker)
     worker._server_index = 0
-    worker._node_rank = 0
+    worker._cluster_node_rank = 0
+    worker.task_type = "embodied"
     worker._transport = "channel"
     worker._req_channel = req_stub
     worker._resp_channel = resp_stub
@@ -3480,8 +3597,9 @@ def test_channel_session_proxy_concurrent_rpc_and_error_propagation():
         worker.log_error = lambda msg: None
         worker._cfg = cfg
         worker._server_index = 0
-        worker._node_rank = 0
+        worker._cluster_node_rank = 0
         worker.task_type = "embodied"
+        worker._agentic_entry = None
         worker._only_eval = True
         worker._transport = "channel"
         worker._generate_timeout_s = 10.0
@@ -3623,6 +3741,8 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
 def test_env_worker_proxy_train_eval_and_prefetch():
     import contextlib
+
+    pytest.importorskip("gymnasium")
 
     from rlinf.data.schema.embodied_types import EnvOutput
     from rlinf.scheduler.hardware import AcceleratorType
@@ -3947,8 +4067,9 @@ def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_se
         worker.log_error = lambda msg: None
         worker._cfg = cfg
         worker._server_index = 0
-        worker._node_rank = 0
+        worker._cluster_node_rank = 0
         worker.task_type = "embodied"
+        worker._agentic_entry = None
         worker._only_eval = True
         worker._transport = "channel"
         worker._generate_timeout_s = 10.0
@@ -4088,3 +4209,161 @@ def test_validate_session_server_cfg_embodied_single_source():
     )
     assert router_ok.rollout.router.policy == "round_robin"
     assert router_ok.rollout.router.disable_health_check is True
+
+
+def test_agentic_entry_pure_python_lifecycle_without_fastapi():
+    """AgenticEntry runs the full session lifecycle in pure Python without FastAPI."""
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64},
+            "algorithm": {"group_size": 1},
+            "rollout": {
+                "return_logprobs": True,
+                "router": {"max_idle_secs": 600.0},
+            },
+            "session_server": {
+                "enable": True,
+                "per_task": {},
+                "verify_assembly": False,
+                "chat_template_kwargs": {},
+            },
+        }
+    )
+
+    class _FakeBackendClient:
+        async def async_post(self, path, body, headers=None, timeout_s=None):
+            assert path == "/generate"
+            return {
+                "text": "ok",
+                "output_ids": [10, 11],
+                "meta_info": {
+                    "finish_reason": {"type": "stop"},
+                    "weight_version": 7,
+                    "cached_tokens": 1,
+                    "output_token_logprobs": [[-0.1, 10], [-0.2, 11]],
+                },
+            }
+
+    class _FakeOutputChannel:
+        def __init__(self):
+            self.items = []
+
+        def put(self, item, async_op=False):
+            self.items.append(item)
+            return _FakePutWork()
+
+    class _FakePayloadChannel:
+        name = "SessionPayload-0"
+
+    class _FakePayloadWriter:
+        num_shards = 1
+
+        def __init__(self):
+            self.parts = []
+
+        async def emit_part(self, shard, part):
+            self.parts.append((shard, part))
+            return 16, None
+
+        async def put(self, shard, key, part, await_completion=True, weight=0):
+            self.parts.append((shard, part))
+            return True
+
+        def channel_for(self, shard):
+            return _FakePayloadChannel()
+
+    metrics = {
+        "session_server/forward_count": 0,
+        "session_server/forward_time_total_s": 0.0,
+    }
+    forwards = []
+    entry = AgenticEntry(
+        cfg,
+        rank=0,
+        select_backend_client=lambda routing_key=None: _FakeBackendClient(),
+        get_min_loaded_version=lambda: 7,
+        record_forward=lambda elapsed, count: forwards.append((elapsed, count)),
+        fail_serving=lambda ctx, exc: (_ for _ in ()).throw(exc),
+        metrics=metrics,
+        sampling_params={"max_new_tokens": 8},
+    )
+    out_ch = _FakeOutputChannel()
+    writer = _FakePayloadWriter()
+    entry.bind_runtime(agent_output_channel=out_ch, payload_writer=writer)
+
+    async def scenario():
+        created = await entry.create_session(
+            {"group_id": 42, "traj_index": 0, "group_size": 1, "task_name": "searchr1"}
+        )
+        assert created.status_code == 200
+        sid = created.content["session_id"]
+
+        gen = await entry.generate(sid, {"input_ids": [1, 2, 3]})
+        assert gen.status_code == 200
+        assert gen.content["output_ids"] == [10, 11]
+        assert gen.content["weight_version"] == 7
+
+        closed = await entry.close_session(sid, {"kept_lens": {}})
+        assert closed.status_code == 200
+
+        rewarded = await entry.reward(sid, {"reward": 1.0})
+        assert rewarded.status_code == 200
+        assert rewarded.content == {"group_complete": True}
+
+    asyncio.run(scenario())
+    assert len(forwards) == 1
+    assert len(writer.parts) == 2
+    assert len(out_ch.items) == 1
+    assert out_ch.items[0].group_id == 42
+    assert out_ch.items[0].payload_ref.locator == "channel://SessionPayload-0"
+
+
+def test_agentic_session_server_endpoint_spec_payload_sharding_and_http_proxy():
+    """Verify endpoint timeout/keepalive/node_rank metadata, per-rank payload
+    channel selection, and HttpSessionProxy sticky routing + pickle roundtrip."""
+    import pickle
+
+    worker = SessionServerWorker.__new__(SessionServerWorker)
+    worker._cfg = OmegaConf.create(
+        {
+            "session_server": {
+                "per_task": {
+                    "short": {"generate_timeout_s": 100.0},
+                    "long": {"generate_timeout_s": 900.0},
+                }
+            }
+        }
+    )
+    worker.task_type = "agentic"
+    worker._transport = "http"
+    worker._server_index = 1
+    worker._cluster_node_rank = 3
+    worker._host = "127.0.0.1"
+    worker._port = 8031
+    worker._generate_timeout_s = 600.0
+    worker._payload_put_timeout_s = 120.0
+    worker._keep_alive_s = 6
+
+    spec = worker.get_endpoint_spec()
+    assert spec.rank == 1
+    assert spec.node_rank == 3
+    assert spec.http_url == "http://127.0.0.1:8031"
+    # max(600, 100, 900) + 120 + 30 = 1050.0
+    assert spec.request_timeout_s == 1050.0
+    assert spec.keepalive_timeout_s == 5.0
+
+    # Per-rank nested channel selection vs flat channel list.
+    ch0, ch1, ch2 = object(), object(), object()
+    assert worker._select_payload_channels([[ch0], [ch1, ch2]]) == [ch1, ch2]
+    assert worker._select_payload_channels([ch0, ch1]) == [ch0, ch1]
+
+    proxy = _make_http_proxy(
+        ["http://10.0.0.1:8030", "http://10.0.0.2:8031"],
+        request_timeout_s=spec.request_timeout_s,
+        keepalive_timeout_s=spec.keepalive_timeout_s,
+    )
+    restored = pickle.loads(pickle.dumps(proxy))
+    assert restored.keepalive_timeout_s == 5.0
+    assert restored.session_base_url(0, "s0") == "http://10.0.0.1:8030/sessions/s0/v1"
+    assert restored.session_base_url(1, "s1") == "http://10.0.0.2:8031/sessions/s1/v1"
+    assert restored.session_base_url(2, "s2") == "http://10.0.0.1:8030/sessions/s2/v1"

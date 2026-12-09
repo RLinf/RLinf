@@ -22,32 +22,25 @@ environments that do not install HTTP server extras.
 from __future__ import annotations
 
 import pickle
-from typing import Any, Optional
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-
-def json_response(content: Any, *, status_code: int = 200) -> JSONResponse:
-    """Build a FastAPI JSON response."""
-    return JSONResponse(status_code=status_code, content=content)
+from rlinf.workers.rollout.session_server.agentic_entry import AgenticHttpResponse
 
 
-def raw_response(
-    content: Any,
-    *,
-    status_code: int = 200,
-    media_type: Optional[str] = None,
-    headers: Optional[dict[str, str]] = None,
-) -> Response:
-    """Build a raw FastAPI response (for example SSE streams or msgpack)."""
-    return Response(
-        content=content,
-        status_code=status_code,
-        media_type=media_type,
-        headers=headers,
-    )
+def _to_fastapi_response(response: AgenticHttpResponse) -> Response:
+    """Convert a pure-Python :class:`AgenticHttpResponse` into a FastAPI Response."""
+    if response.is_raw:
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type=response.media_type,
+            headers=response.headers,
+        )
+    return JSONResponse(status_code=response.status_code, content=response.content)
 
 
 def build_http_server(
@@ -63,32 +56,44 @@ def build_http_server(
     @app.post("/sessions")
     async def handle_create_session(raw_request: Request):
         body = await raw_request.json()
-        return await worker._create_session(body)
+        return _to_fastapi_response(
+            await worker._require_agentic_entry().create_session(body)
+        )
 
     @app.post("/sessions/{sid}/generate")
     async def handle_generate(sid: str, raw_request: Request):
         body = await raw_request.json()
-        return await worker._generate(sid, body)
+        return _to_fastapi_response(
+            await worker._require_agentic_entry().generate(sid, body)
+        )
 
     @app.post("/sessions/{sid}/v1/chat/completions")
     async def handle_chat_completions(sid: str, raw_request: Request):
         body = await raw_request.json()
-        return await worker._chat_completions(sid, body)
+        return _to_fastapi_response(
+            await worker._require_agentic_entry().chat_completions(sid, body)
+        )
 
     @app.post("/sessions/{sid}/close")
     async def handle_close(sid: str, raw_request: Request):
         body = await raw_request.json()
-        return await worker._close_session(sid, body)
+        return _to_fastapi_response(
+            await worker._require_agentic_entry().close_session(sid, body)
+        )
 
     @app.post("/sessions/{sid}/reward")
     async def handle_reward(sid: str, raw_request: Request):
         body = await raw_request.json()
-        return await worker._reward(sid, body)
+        return _to_fastapi_response(
+            await worker._require_agentic_entry().reward(sid, body)
+        )
 
     @app.post("/groups/{group_id}/abort")
     async def handle_abort(group_id: int, raw_request: Request):
         body = await raw_request.json()
-        return await worker._abort(group_id, body)
+        return _to_fastapi_response(
+            await worker._require_agentic_entry().abort(group_id, body)
+        )
 
     @app.post("/v1/embodied/step")
     async def handle_embodied_step(raw_request: Request):

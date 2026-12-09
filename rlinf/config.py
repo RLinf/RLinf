@@ -3120,12 +3120,20 @@ _SESSION_SERVER_TASK_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
-def resolve_session_task_type(cfg: DictConfig) -> str:
+def resolve_session_task_type(
+    cfg: DictConfig, *, allow_unknown: bool = False
+) -> Optional[str]:
     """Resolve the session server task family from ``cfg``.
 
+    Args:
+        cfg: Full RLinf config.
+        allow_unknown: When ``True``, return ``None`` instead of raising for
+            configs whose task type does not use the session server.
+
     Raises:
-        ValueError: If ``runner.task_type`` and ``rollout.sglang.serving_mode``
-            do not match a supported session server task family.
+        ValueError: If ``allow_unknown`` is ``False`` and neither
+            ``runner.task_type`` nor ``rollout.sglang.serving_mode`` matches a
+            supported session server task family.
     """
     raw_task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
     serving_mode = str(
@@ -3135,6 +3143,8 @@ def resolve_session_task_type(cfg: DictConfig) -> str:
         return "agentic"
     elif raw_task_type in EMBODIED_SESSION_TASK_TYPES or serving_mode == "embodied":
         return "embodied"
+    elif allow_unknown:
+        return None
     else:
         raise ValueError(
             "Unsupported session server task_type: "
@@ -3211,6 +3221,11 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
 def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
     del only_eval
     _validate_agentic_tokenizer_cfg(cfg)
+    if cfg.session_server.transport != "http":
+        raise ValueError(
+            "session_server.enable currently requires session_server.transport "
+            f"'http' for agentic tasks, found {cfg.session_server.transport!r}."
+        )
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
             "session_server.enable requires runner.async_mode: only the "
@@ -3237,6 +3252,10 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
         if cfg.rollout.get("router", None) is None:
             cfg.rollout.router = {}
         router_cfg = cfg.rollout.router
+        if router_cfg.get("enable", None) is None:
+            router_cfg.enable = True
+        else:
+            router_cfg.enable = bool(router_cfg.enable)
         router_cfg.type = router_cfg.get("type", "sglang")
         router_cfg.policy = router_cfg.get("policy", "manual")
         router_cfg.assignment_mode = router_cfg.get("assignment_mode", "min_load")
@@ -3256,6 +3275,12 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
         )
         router_cfg.log_level = router_cfg.get("log_level", "warn")
 
+    if not cfg.rollout.router.enable:
+        raise ValueError(
+            "session_server.enable requires rollout.router.enable to be true "
+            "for agentic tasks: the session servers forward generates through "
+            "a router so a group's requests stay on one engine."
+        )
     if cfg.rollout.router.type != "sglang":
         raise ValueError(
             f"session_server.enable requires rollout.router.type 'sglang': "
@@ -3350,15 +3375,7 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         return cfg
 
     raw_task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
-    serving_mode = str(
-        OmegaConf.select(cfg, "rollout.sglang.serving_mode", default="") or ""
-    )
-    if raw_task_type in AGENTIC_SESSION_TASK_TYPES:
-        default_task_type = "agentic"
-    elif raw_task_type in EMBODIED_SESSION_TASK_TYPES or serving_mode == "embodied":
-        default_task_type = "embodied"
-    else:
-        default_task_type = raw_task_type
+    default_task_type = resolve_session_task_type(cfg, allow_unknown=True)
     task_defaults = _SESSION_SERVER_TASK_DEFAULTS.get(
         default_task_type,
         {"transport": "http", "num_servers": 1},
