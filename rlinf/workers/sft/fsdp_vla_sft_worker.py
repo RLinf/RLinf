@@ -18,11 +18,11 @@ import torch
 from omegaconf import DictConfig
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from rlinf.config import SupportedModel
 from rlinf.data.datasets.common.epoch import forward_set_epoch
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+from rlinf.workers.sft.registry import get_vla_sft_dataloader_registration
 
 
 class FSDPVlaSftWorker(FSDPSftWorker):
@@ -36,69 +36,16 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         super().init_worker()
 
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
-        model_type = SupportedModel(self.cfg.actor.model.model_type)
-        if model_type == SupportedModel.OPENPI:
-            from rlinf.data.datasets.openpi import (
-                build_openpi_sft_dataloader,
-            )
-
-            return build_openpi_sft_dataloader(
-                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
-            )
-        elif model_type == SupportedModel.LINGBOTVLA:
-            from rlinf.models.embodiment.lingbotvla.sft_builder import (
-                build_lingbot_sft_dataloader,
-            )
-
-            return build_lingbot_sft_dataloader(
-                self.cfg, self._world_size, self._rank, data_paths
-            )
-        elif model_type == SupportedModel.DREAMZERO:
-            from rlinf.data.datasets.dreamzero import (
-                build_dreamzero_sft_dataloader,
-            )
-
-            return build_dreamzero_sft_dataloader(
-                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
-            )
-        elif model_type == SupportedModel.COSMOS3:
-            from rlinf.data.datasets.cosmos3 import (
-                build_cosmos3_sft_dataloader,
-            )
-
-            return build_cosmos3_sft_dataloader(self.cfg, data_paths, eval_dataset)
-        elif model_type == SupportedModel.OPENWAM:
-            from rlinf.data.datasets.openwam import build_openwam_sft_dataloader
-
-            return build_openwam_sft_dataloader(
-                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
-            )
-        elif model_type == SupportedModel.EVO1:
-            from rlinf.models.embodiment.evo1.sft_builder import (
-                build_evo1_sft_dataloader,
-            )
-
-            return build_evo1_sft_dataloader(
-                self.cfg, self._world_size, self._rank, data_paths
-            )
-        elif model_type == SupportedModel.FASTWAM:
-            from rlinf.data.datasets.fastwam import build_fastwam_sft_dataloader
-
-            return build_fastwam_sft_dataloader(
-                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
-            )
-        elif model_type == SupportedModel.CNN_POLICY:
-            from rlinf.data.datasets.image_action_chunks import (
-                build_cnn_sft_dataloader,
-            )
-
-            return build_cnn_sft_dataloader(
-                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
-            )
-        else:
+        model_type = self.cfg.actor.model.model_type
+        registration = get_vla_sft_dataloader_registration(model_type)
+        if registration is None:
             raise KeyError(
-                f"not support such model type {self.cfg.actor.model.model_type} for SFT right now."
+                f"Unsupported model type {model_type!r} for VLA SFT dataloader. "
+                "Register a builder with rlinf.workers.sft.register_vla_sft_dataloader()."
             )
+        return registration.build_dataloader(
+            self.cfg, self._world_size, self._rank, data_paths, eval_dataset
+        )
 
     def get_eval_model_output(self, batch: dict[str, Any]):
         # now the eval is not supported for embodied sft
@@ -177,18 +124,11 @@ class FSDPVlaSftWorker(FSDPSftWorker):
     def get_max_steps_per_epoch(self):
         if self.data_loader is None:
             return 0
-        model_type = SupportedModel(self.cfg.actor.model.model_type)
-        if model_type == SupportedModel.OPENPI:
-            from rlinf.data.datasets.openpi import (
-                get_official_openpi_sft_num_batches,
-                is_official_openpi_sft_dataloader,
+        registration = get_vla_sft_dataloader_registration(
+            self.cfg.actor.model.model_type
+        )
+        if registration is not None and registration.max_steps_per_epoch is not None:
+            return registration.max_steps_per_epoch(
+                self.data_loader, self.gradient_accumulation
             )
-
-            num_batches = (
-                get_official_openpi_sft_num_batches(self.data_loader)
-                if is_official_openpi_sft_dataloader(self.data_loader)
-                else len(self.data_loader)
-            )
-        else:
-            return super().get_max_steps_per_epoch()
-        return max(1, num_batches // self.gradient_accumulation)
+        return super().get_max_steps_per_epoch()

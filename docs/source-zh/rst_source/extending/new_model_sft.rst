@@ -183,7 +183,36 @@
 - ``get_train_model_output(self, batch)``：将张量移动到 ``self.device``，在 ``self.amp_context`` 下前向计算，返回带梯度的标量 ``loss`` 张量和仅含标量数值的 ``step_metrics`` 字典。
 - ``get_eval_model_output(self, batch)``：在 ``torch.no_grad()`` 下推理，返回当前 ``batch`` 中预测正确的样本数（整数）。如果任务不做在线评估（与 ``FSDPVlaSftWorker`` 一致），直接抛出 ``NotImplementedError`` 并将 ``runner.val_check_interval`` 设为 ``-1``。
 
-如果模型属于现有的 VLA 或 VLM 体系，可以直接在 ``FSDPVlaSftWorker``\ （``rlinf/workers/sft/fsdp_vla_sft_worker.py``\ ）或 ``FSDPVlmSftWorker``\ （``rlinf/workers/sft/fsdp_vlm_sft_worker.py``\ ）中增加分支，复用现有启动脚本。需要独立 worker 时，仿照 ``examples/sft/train_vla_sft.py`` 在入口脚本中拉起自定义子类。
+如果模型属于 VLA SFT 体系，无需继承或修改 ``FSDPVlaSftWorker``，直接通过 ``register_vla_sft_dataloader`` 注册 dataloader 构造函数（以及可选的每轮步数计算与配置校验钩子），即可复用现有启动脚本：
+
+.. tab-set::
+
+   .. tab-item:: 外部仓库注册（Out-of-Tree）
+      :sync: ext-out-of-tree
+
+      在 ``RLINF_EXT_MODULE`` 的 ``register()`` 中一并调用 ``register_model`` 与 ``register_vla_sft_dataloader``：
+
+      .. code-block:: python
+
+         from rlinf.models import register_model
+         from rlinf.workers.sft import register_vla_sft_dataloader
+
+
+         def build_my_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset):
+             ...
+             return loader, {"num_samples": len(dataset)}
+
+
+         def register():
+             register_model("my_new_model", build_my_model)
+             register_vla_sft_dataloader("my_new_model", build_my_sft_dataloader)
+
+   .. tab-item:: 主仓库内注册（In-Tree）
+      :sync: ext-in-tree
+
+      在 ``rlinf/workers/sft/registry.py`` 的 ``_register_builtin_vla_sft_dataloaders`` 中注册内置构造器，``FSDPVlaSftWorker`` 与 ``validate_sft_cfg`` 会自动识别。
+
+如果模型属于 VLM 体系，可在 ``FSDPVlmSftWorker`` 中增加分支；需要独立 worker 时，仿照 ``examples/sft/train_vla_sft.py`` 在入口脚本中拉起自定义子类。
 
 3. 配置与启动训练
 -----------------

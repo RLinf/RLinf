@@ -41,7 +41,7 @@
      - ``register_model`` 与 ``BasePolicy``
      - :doc:`具身 RL 模型（FSDP） <new_model_fsdp>`
    * - 接入新的 SFT 监督微调模型与数据集
-     - ``register_model`` 与 ``FSDPSftWorker``
+     - ``register_model`` + ``register_vla_sft_dataloader`` / ``FSDPSftWorker``
      - :doc:`具身 SFT 模型（FSDP） <new_model_sft>`
    * - 为具身模型接入 SGLang Rollout 加速
      - SGLang 具身适配注册表

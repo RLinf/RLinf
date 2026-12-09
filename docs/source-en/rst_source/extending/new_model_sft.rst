@@ -183,7 +183,36 @@ Read the three worker methods in call order:
 - ``get_train_model_output(self, batch)`` moves tensors to ``self.device``, runs the model inside ``self.amp_context``, and returns a scalar ``loss`` tensor with gradients attached plus a ``step_metrics`` dict of detached Python floats or ints.
 - ``get_eval_model_output(self, batch)`` runs inference under ``torch.no_grad()`` and returns the integer number of correct predictions in ``batch``. If your task skips inline evaluation (as ``FSDPVlaSftWorker`` does), raise ``NotImplementedError`` here and set ``runner.val_check_interval: -1``.
 
-If your model fits an existing VLA or VLM pipeline, add a branch in ``FSDPVlaSftWorker`` (``rlinf/workers/sft/fsdp_vla_sft_worker.py``) or ``FSDPVlmSftWorker`` (``rlinf/workers/sft/fsdp_vlm_sft_worker.py``) to reuse their launch scripts unchanged. For a standalone worker class, wire it into an entry script modeled on ``examples/sft/train_vla_sft.py``.
+If your model fits the shared VLA SFT pipeline, reuse ``FSDPVlaSftWorker`` and its launch script without subclassing the worker or editing core files. Register a dataloader builder (and optional epoch-step or config-validation hooks) via ``register_vla_sft_dataloader``:
+
+.. tab-set::
+
+   .. tab-item:: Out-of-Tree (External Repo)
+      :sync: ext-out-of-tree
+
+      Call ``register_vla_sft_dataloader`` alongside ``register_model`` inside your ``RLINF_EXT_MODULE`` ``register()`` hook:
+
+      .. code-block:: python
+
+         from rlinf.models import register_model
+         from rlinf.workers.sft import register_vla_sft_dataloader
+
+
+         def build_my_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset):
+             ...
+             return loader, {"num_samples": len(dataset)}
+
+
+         def register():
+             register_model("my_new_model", build_my_model)
+             register_vla_sft_dataloader("my_new_model", build_my_sft_dataloader)
+
+   .. tab-item:: In-Tree (Inside RLinf)
+      :sync: ext-in-tree
+
+      Register the built-in dataloader builder inside ``_register_builtin_vla_sft_dataloaders`` in ``rlinf/workers/sft/registry.py`` so ``FSDPVlaSftWorker`` and ``validate_sft_cfg`` pick it up automatically.
+
+For VLM SFT pipelines, add a branch in ``FSDPVlmSftWorker``; for a standalone worker class, wire it into an entry script modeled on ``examples/sft/train_vla_sft.py``.
 
 3. Configure and Launch Training
 --------------------------------

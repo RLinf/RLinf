@@ -41,7 +41,7 @@ Which Guide Should I Read?
      - ``register_model`` + ``BasePolicy``
      - :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`
    * - New supervised fine-tuning model & dataset
-     - ``register_model`` + ``FSDPSftWorker``
+     - ``register_model`` + ``register_vla_sft_dataloader`` / ``FSDPSftWorker``
      - :doc:`Embodied SFT Model (FSDP) <new_model_sft>`
    * - New embodied rollout model on SGLang
      - SGLang embodied adapter registry

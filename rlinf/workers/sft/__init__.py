@@ -11,3 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+from rlinf.workers.sft.registry import (
+    VlaSftCfgValidator,
+    VlaSftDataloaderBuilder,
+    VlaSftDataloaderRegistration,
+    VlaSftMaxStepsFn,
+    get_vla_sft_dataloader_registration,
+    register_vla_sft_dataloader,
+)
+
+__all__ = [
+    "VlaSftCfgValidator",
+    "VlaSftDataloaderBuilder",
+    "VlaSftDataloaderRegistration",
+    "VlaSftMaxStepsFn",
+    "get_vla_sft_dataloader_registration",
+    "register_vla_sft_dataloader",
+]

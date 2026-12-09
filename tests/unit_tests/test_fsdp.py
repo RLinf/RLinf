@@ -1352,6 +1352,235 @@ def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
     assert {sample["epoch"] for sample in remaining} == {2}
 
 
+def test_vla_sft_dataloader_registry_registers_builtins_and_overrides(monkeypatch):
+    from rlinf.config import SupportedModel, validate_sft_cfg
+    from rlinf.workers.sft import (
+        VlaSftDataloaderRegistration,
+        get_vla_sft_dataloader_registration,
+        register_vla_sft_dataloader,
+    )
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.workers.sft.registry import _VLA_SFT_DATALOADER_REGISTRY
+
+    saved = dict(_VLA_SFT_DATALOADER_REGISTRY)
+    try:
+        for builtin_model in (
+            SupportedModel.OPENPI,
+            SupportedModel.LINGBOTVLA,
+            SupportedModel.DREAMZERO,
+            SupportedModel.COSMOS3,
+            SupportedModel.OPENWAM,
+            SupportedModel.EVO1,
+            SupportedModel.FASTWAM,
+            SupportedModel.CNN_POLICY,
+        ):
+            reg = get_vla_sft_dataloader_registration(builtin_model)
+            assert isinstance(reg, VlaSftDataloaderRegistration)
+            assert reg.model_type == builtin_model.value
+
+        openpi_reg = get_vla_sft_dataloader_registration("openpi")
+        assert openpi_reg.max_steps_per_epoch is not None
+        assert openpi_reg.validate_cfg is not None
+        assert get_vla_sft_dataloader_registration("dreamzero").validate_cfg is not None
+        assert get_vla_sft_dataloader_registration("cosmos3").validate_cfg is not None
+
+        seen_calls = []
+
+        def _custom_builder(cfg, world_size, rank, data_paths, eval_dataset):
+            seen_calls.append((world_size, rank, data_paths, eval_dataset))
+            return [1, 2, 3, 4, 5, 6], {"num_samples": 6}
+
+        reg = register_vla_sft_dataloader(
+            "custom_vla_unit_test",
+            _custom_builder,
+            max_steps_per_epoch=lambda loader, grad_acc: len(loader) // grad_acc + 7,
+        )
+        assert reg.model_type == "custom_vla_unit_test"
+
+        worker = object.__new__(FSDPVlaSftWorker)
+        worker.cfg = OmegaConf.create(
+            {"actor": {"model": {"model_type": "custom_vla_unit_test"}}}
+        )
+        worker._world_size = 4
+        worker._rank = 2
+        worker.gradient_accumulation = 2
+        loader, data_cfg = worker.build_dataloader("/data/train", eval_dataset=True)
+        assert loader == [1, 2, 3, 4, 5, 6]
+        assert data_cfg == {"num_samples": 6}
+        assert seen_calls == [(4, 2, "/data/train", True)]
+
+        worker.data_loader = loader
+        assert worker.get_max_steps_per_epoch() == 10
+
+        # Without a custom max_steps_per_epoch hook, falls back to base worker calculation.
+        register_vla_sft_dataloader("custom_vla_unit_test", _custom_builder, force=True)
+        assert worker.get_max_steps_per_epoch() == 3
+
+        # Overriding a built-in with force=True replaces all hooks cleanly.
+        register_vla_sft_dataloader("openpi", _custom_builder, force=True)
+        replaced = get_vla_sft_dataloader_registration("openpi")
+        assert replaced.max_steps_per_epoch is None
+        assert replaced.validate_cfg is None
+
+        # OpenPI's built-in short_memory check is no longer triggered after override.
+        cfg = OmegaConf.create(
+            {
+                "runner": {"max_epochs": 1},
+                "actor": {
+                    "global_batch_size": 4,
+                    "micro_batch_size": 2,
+                    "model": {"model_type": "openpi", "openpi": {"short_memory": True}},
+                },
+                "data": {"train_data_paths": "/tmp/train"},
+            }
+        )
+        validate_sft_cfg(cfg)
+
+        worker.cfg = OmegaConf.create(
+            {"actor": {"model": {"model_type": "unregistered_vla_model"}}}
+        )
+        with pytest.raises(KeyError, match="Unsupported model type"):
+            worker.build_dataloader("/data/train")
+
+        with pytest.raises(ValueError, match="already registered"):
+            register_vla_sft_dataloader("custom_vla_unit_test", _custom_builder)
+        with pytest.raises(ValueError, match="non-empty string"):
+            register_vla_sft_dataloader("  ", _custom_builder)
+        with pytest.raises(TypeError, match="build_dataloader must be callable"):
+            register_vla_sft_dataloader("bad_builder", "not_callable")
+        with pytest.raises(TypeError, match="max_steps_per_epoch must be callable"):
+            register_vla_sft_dataloader(
+                "bad_steps", _custom_builder, max_steps_per_epoch=123
+            )
+        with pytest.raises(TypeError, match="validate_cfg must be callable"):
+            register_vla_sft_dataloader(
+                "bad_validator", _custom_builder, validate_cfg=123
+            )
+    finally:
+        _VLA_SFT_DATALOADER_REGISTRY.clear()
+        _VLA_SFT_DATALOADER_REGISTRY.update(saved)
+
+
+def test_vla_sft_dataloader_loads_via_ext_module_and_validates_sft_cfg(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    import rlinf.models as models
+    from rlinf.config import (
+        EMBODIED_MODEL,
+        MODEL_OBS_CONTRACT,
+        SupportedModel,
+        validate_sft_cfg,
+    )
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    from rlinf.workers.sft.registry import _VLA_SFT_DATALOADER_REGISTRY
+
+    ext_mod_name = "test_ext_vla_sft_dataloader_mod"
+    (tmp_path / f"{ext_mod_name}.py").write_text(
+        "\n".join(
+            [
+                "import torch",
+                "from rlinf.models import register_model",
+                "from rlinf.workers.sft import register_vla_sft_dataloader",
+                "",
+                "def _build_model(model_cfg, torch_dtype=None):",
+                "    return torch.nn.Linear(2, 2)",
+                "",
+                "def _build_loader(cfg, world_size, rank, data_paths, eval_dataset):",
+                "    return [0] * 12, {'data_paths': data_paths, 'rank': rank, 'world_size': world_size, 'eval': eval_dataset}",
+                "",
+                "def _max_steps(loader, grad_acc):",
+                "    return max(1, (len(loader) // grad_acc) + 1)",
+                "",
+                "def _validate_cfg(cfg):",
+                "    if not cfg.data.get('ext_required_flag', False):",
+                "        raise ValueError('ext_required_flag must be True')",
+                "    cfg.data.validated_by_ext = True",
+                "",
+                "def register():",
+                "    register_model('ext_vla_sft_model', _build_model, force=True)",
+                "    register_vla_sft_dataloader(",
+                "        'ext_vla_sft_model',",
+                "        _build_loader,",
+                "        max_steps_per_epoch=_max_steps,",
+                "        validate_cfg=_validate_cfg,",
+                "        force=True,",
+                "    )",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    saved_sft = dict(_VLA_SFT_DATALOADER_REGISTRY)
+    saved_models = dict(models._MODEL_REGISTRY)
+    saved_embodied = set(EMBODIED_MODEL)
+    saved_contracts = dict(MODEL_OBS_CONTRACT)
+    saved_supported = dict(SupportedModel.models)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("RLINF_EXT_MODULE", ext_mod_name)
+    try:
+        bad_cfg = OmegaConf.create(
+            {
+                "runner": {"max_epochs": 2},
+                "actor": {
+                    "global_batch_size": 4,
+                    "micro_batch_size": 2,
+                    "model": {"model_type": "ext_vla_sft_model"},
+                },
+                "data": {"train_data_paths": "/tmp/ext_train"},
+            }
+        )
+        with pytest.raises(ValueError, match="ext_required_flag must be True"):
+            validate_sft_cfg(bad_cfg)
+
+        good_cfg = OmegaConf.create(
+            {
+                "runner": {"max_epochs": 2},
+                "actor": {
+                    "global_batch_size": 4,
+                    "micro_batch_size": 2,
+                    "model": {"model_type": "ext_vla_sft_model"},
+                },
+                "data": {
+                    "train_data_paths": "/tmp/ext_train",
+                    "ext_required_flag": True,
+                },
+            }
+        )
+        validated = validate_sft_cfg(good_cfg)
+        assert validated.data.validated_by_ext is True
+
+        worker = object.__new__(FSDPVlaSftWorker)
+        worker.cfg = validated
+        worker._world_size = 2
+        worker._rank = 1
+        worker.gradient_accumulation = 3
+        loader, meta = worker.build_dataloader("/tmp/ext_train", eval_dataset=False)
+        assert len(loader) == 12
+        assert meta == {
+            "data_paths": "/tmp/ext_train",
+            "rank": 1,
+            "world_size": 2,
+            "eval": False,
+        }
+        worker.data_loader = loader
+        assert worker.get_max_steps_per_epoch() == 5
+    finally:
+        sys.modules.pop(ext_mod_name, None)
+        _VLA_SFT_DATALOADER_REGISTRY.clear()
+        _VLA_SFT_DATALOADER_REGISTRY.update(saved_sft)
+        models._MODEL_REGISTRY.clear()
+        models._MODEL_REGISTRY.update(saved_models)
+        EMBODIED_MODEL.clear()
+        EMBODIED_MODEL.update(saved_embodied)
+        MODEL_OBS_CONTRACT.clear()
+        MODEL_OBS_CONTRACT.update(saved_contracts)
+        SupportedModel.models.clear()
+        SupportedModel.models.update(saved_supported)
+
+
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
     """An embodied FSDP actor holding only the state its batch planning reads."""
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
@@ -2605,16 +2834,14 @@ def _make_ema_model_manager(
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
+        None
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None
-    strategy.get_model_state_dict.side_effect = (
-        lambda m, cpu_offload, full_state_dict: {
-            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
-        }
-    )
+    strategy.get_model_state_dict.side_effect = lambda m, cpu_offload, full_state_dict: {
+        k: v.detach().cpu().clone() for k, v in m.state_dict().items()
+    }
     strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
 
     def _fake_save_checkpoint(
