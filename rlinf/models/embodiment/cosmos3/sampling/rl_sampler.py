@@ -24,22 +24,27 @@ import torch
 import torch.nn.functional as F
 
 
-def get_timesteps(num_steps: int, device: torch.device) -> torch.Tensor:
-    """Return the Cosmos denoising grid from noise to data."""
-    return torch.linspace(1.0, 0.0, num_steps + 1, device=device)
-
-
 def sample_mean_var(
-    x_t: torch.Tensor,
-    v_t: torch.Tensor,
-    idx: torch.Tensor,
-    *,
+    actions: torch.Tensor,
+    velocity: torch.Tensor,
+    t: torch.Tensor,
+    next_t: torch.Tensor,
+    rotation_affines: tuple[torch.Tensor, ...],
     noise_level: float,
-    timesteps: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the Flow-SDE mean and standard deviation for each replay step."""
-    t = timesteps[idx].reshape(-1, 1, 1)
-    next_t = timesteps[idx + 1].reshape(-1, 1, 1)
+    """Compute the LIBERO Flow-SDE transition from the native WAM velocity."""
+    t = t.reshape(-1, 1, 1)
+    next_t = next_t.reshape(-1, 1, 1)
+    # WAM predicts rot6d velocity. Convert its implied clean pose to recover
+    # angular velocity in the seven coordinates scored by PPO.
+    rot6d = actions[..., 3:9]
+    rotation = _normalized_axisangle(rot6d, *rotation_affines)
+    clean_rotation = _normalized_axisangle(
+        rot6d - t * velocity[..., 3:9], *rotation_affines
+    )
+    x_t = torch.cat((actions[..., :3], rotation, actions[..., 9:10]), dim=-1)
+    angular_velocity = (rotation - clean_rotation) / t
+    v_t = torch.cat((velocity[..., :3], angular_velocity, velocity[..., 9:10]), dim=-1)
     delta = t - next_t
     noise_prediction = x_t + (1 - t) * v_t
     safe_t = torch.where(t == 1, next_t, t)
@@ -55,9 +60,13 @@ def gaussian_logprob(
     mu: torch.Tensor,
     sigma: torch.Tensor,
     *,
-    mask: torch.Tensor,
+    native_mask: torch.Tensor,
 ) -> torch.Tensor:
     """Score the active coordinates of the sampled LIBERO action."""
+    rotation = (
+        native_mask[..., 3:9].all(dim=-1, keepdim=True).expand_as(native_mask[..., :3])
+    )
+    mask = torch.cat((native_mask[..., :3], rotation, native_mask[..., 9:10]), dim=-1)
     safe_sigma = torch.where(mask, sigma, torch.ones_like(sigma))
     residual = torch.where(mask, sample - mu, torch.zeros_like(sample))
     score = (
@@ -149,25 +158,29 @@ def _rotation_columns(vector: torch.Tensor) -> torch.Tensor:
     return matrix[..., :, :2].transpose(-1, -2).flatten(-2)
 
 
-def to_sde_action(
-    action, rotation_offset, rotation_scale, axisangle_offset, axisangle_scale
+def _normalized_axisangle(
+    rot6d, rotation_offset, rotation_scale, axisangle_offset, axisangle_scale
 ):
-    """Map normalized WAM [xyz,rot6d,gripper,pad] to normalized [xyz,rotvec,gripper]."""
-    raw = action[..., 3:9] * rotation_scale.to(action) + rotation_offset.to(action)
+    """Convert normalized WAM rotation columns to normalized LIBERO axis-angle."""
+    raw = rot6d * rotation_scale.to(rot6d) + rotation_offset.to(rot6d)
     vector = _rotation_vector(_rotation_matrix(raw))
-    rotation = (vector - axisangle_offset.to(action)) / axisangle_scale.to(action)
-    return torch.cat((action[..., :3], rotation, action[..., 9:10]), dim=-1)
+    return (vector - axisangle_offset.to(rot6d)) / axisangle_scale.to(rot6d)
 
 
 def from_sde_action(
-    sample, template, rotation_offset, rotation_scale, axisangle_offset, axisangle_scale
+    sample,
+    action_dim,
+    rotation_offset,
+    rotation_scale,
+    axisangle_offset,
+    axisangle_scale,
 ):
     """Lift a normalized 7D sample to the network latent, with zero padding."""
     vector = sample[..., 3:6] * axisangle_scale.to(sample) + axisangle_offset.to(sample)
     columns = _rotation_columns(vector)
     rotation = (columns - rotation_offset.to(sample)) / rotation_scale.to(sample)
-    padding = sample.new_zeros((*sample.shape[:-1], template.shape[-1] - 10))
-    return torch.cat((sample[..., :3], rotation, sample[..., 6:7], padding), dim=-1)
+    native = torch.cat((sample[..., :3], rotation, sample[..., 6:7]), dim=-1)
+    return F.pad(native, (0, action_dim - 10))
 
 
 @dataclass
@@ -182,14 +195,20 @@ class WAMContext:
     condition_mask: torch.Tensor
     free_mask: torch.Tensor
     vision_counts: tuple[int, ...]
-    vision_shapes: tuple[torch.Size, ...]
     action_shape: torch.Size
     action_offset: int
+    timesteps: torch.Tensor
+
+    def actions(self, state: torch.Tensor) -> torch.Tensor:
+        """Return the native action view of a joint WAM tensor."""
+        return state[:, self.action_offset :].reshape(
+            state.shape[0], *self.action_shape
+        )
 
 
 @torch.no_grad()
 def prepare_context(
-    omni: torch.nn.Module, batch: dict[str, Any], seeds: list[int]
+    omni: torch.nn.Module, batch: dict[str, Any], seeds: list[int], num_steps: int
 ) -> WAMContext:
     """Encode fixed observations using the native Cosmos inference preparation.
 
@@ -209,7 +228,6 @@ def prepare_context(
     batch_size = len(initial)
     action_shape = clean.x0_tokens_action[0].shape
     counts = tuple(clean.num_vision_items_per_sample or [1] * batch_size)
-    vision_shapes = tuple(x.shape for x in clean.x0_tokens_vision)
     # LIBERO uses the same vision/action layout for every sample.
     action_offset = initial[0].numel() - clean.x0_tokens_action[0].numel()
     state = torch.stack(initial).float()
@@ -234,9 +252,9 @@ def prepare_context(
         condition_mask=condition_tensor,
         free_mask=free_mask,
         vision_counts=counts,
-        vision_shapes=vision_shapes,
         action_shape=action_shape,
         action_offset=action_offset,
+        timesteps=torch.linspace(1.0, 0.0, num_steps + 1, device=state.device),
     )
 
 
@@ -244,13 +262,6 @@ def enforce_condition(context: WAMContext, state: torch.Tensor) -> torch.Tensor:
     """Keep observed latents fixed and invalid action coordinates equal to zero."""
     result = state * context.free_mask.to(state.dtype)
     return result + context.condition_mask.to(state.dtype) * context.reference.to(state)
-
-
-def action_latents(context: WAMContext, state: torch.Tensor) -> torch.Tensor:
-    """Return the padded normalized action portion of a flat WAM state."""
-    return state[:, context.action_offset :].reshape(
-        state.shape[0], *context.action_shape
-    )
 
 
 def predict_velocity(
@@ -269,17 +280,15 @@ def predict_velocity(
     times = timestep.to(device=state.device, dtype=torch.float32).reshape(-1)
     times = times.expand(batch_size)
     vision = []
-    actions = []
-    vision_index = 0
-    for i, count in enumerate(context.vision_counts):
+    vision_layout = iter(context.clean.x0_tokens_vision)
+    for row, count in zip(state, context.vision_counts):
         offset = 0
         for _ in range(count):
-            shape = context.vision_shapes[vision_index]
-            size = context.clean.x0_tokens_vision[vision_index].numel()
-            vision.append(state[i, offset : offset + size].reshape(shape))
-            offset += size
-            vision_index += 1
-        actions.append(state[i, offset:].reshape(context.action_shape))
+            item = next(vision_layout)
+            end = offset + item.numel()
+            vision.append(row[offset:end].reshape_as(item))
+            offset = end
+    actions = list(context.actions(state).unbind())
     clean = replace(context.clean, x0_tokens_vision=vision, x0_tokens_action=actions)
     train_steps = float(omni.config.rectified_flow_inference_config.num_train_timesteps)
     packed = omni._pack_input_sequence(
@@ -302,17 +311,19 @@ def predict_velocity(
         video_temporal_causal=None,
         correct_cp_gradients=omni.config.correct_cp_gradients,
     )
-    flat_velocity = []
-    vision_index = 0
-    for i, count in enumerate(context.vision_counts):
-        parts = [
-            output["preds_vision"][j].reshape(-1)
-            for j in range(vision_index, vision_index + count)
-        ]
-        parts.append(output["preds_action"][i].reshape(-1))
-        flat_velocity.append(torch.cat(parts))
-        vision_index += count
-    velocity = torch.stack(flat_velocity).float() * context.free_mask.to(state.dtype)
+    # Packed vision items follow sample order and occupy the same width per sample.
+    vision_velocity = torch.cat([v.reshape(-1) for v in output["preds_vision"]])
+    action_velocity = torch.cat([v.reshape(-1) for v in output["preds_action"]])
+    velocity = (
+        torch.cat(
+            (
+                vision_velocity.reshape(batch_size, -1),
+                action_velocity.reshape(batch_size, -1),
+            ),
+            dim=1,
+        ).float()
+        * context.free_mask
+    )
 
     hidden = output["last_hidden_state"][packed.action.mse_loss_indexes]
     counts = [len(indexes) for indexes in packed.action.noisy_frame_indexes]
