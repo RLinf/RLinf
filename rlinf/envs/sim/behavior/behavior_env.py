@@ -15,6 +15,7 @@
 import gc
 import inspect
 import json
+import math
 import os
 import time
 from typing import ClassVar
@@ -61,6 +62,16 @@ def _preload_numba_llvmlite() -> None:
             pass
 
 
+def _world_aabb(bounds):
+    lo, hi = (value.tolist() for value in bounds)
+    if len(lo) == len(hi) == 3 and all(
+        math.isfinite(a) and math.isfinite(b) and a <= b
+        for a, b in zip(lo, hi, strict=True)
+    ):
+        return {"min": lo, "max": hi}
+    return None
+
+
 @ray.remote(num_cpus=1)
 class BehaviorProcess:
     def __init__(
@@ -105,6 +116,7 @@ class BehaviorProcess:
         )
         if self.batched:
             omni_cfg_dict["env"]["num_envs"] = num_envs
+            self._static_collision_boxes = {}
             self.env = envs.Environment(configs=omni_cfg_dict)
         else:
             # When pipeline stages > 1, each stage independently advances the
@@ -159,6 +171,140 @@ class BehaviorProcess:
 
     def get_activity_name(self):
         return self.instance_loader.activity_name
+
+    def _static_collision_aabbs(self, obj, world_pose):
+        """Return all per-mesh bounds for a rigid static assembly, if available."""
+        signature = [v.tolist() for v in (*world_pose, obj.scale)]
+        cached = self._static_collision_boxes.get(obj)
+        if cached is None or cached[0] != signature:
+            meshes = [
+                mesh
+                for link in obj.links.values()
+                for mesh in link.collision_meshes.values()
+            ]
+            try:
+                boxes = (
+                    [_world_aabb(mesh.aabb) for mesh in meshes]
+                    if len(meshes) > 1
+                    else []
+                )
+            except (AttributeError, RuntimeError, ValueError):
+                boxes = []
+            cached = (signature, boxes if boxes and all(boxes) else None)
+            self._static_collision_boxes[obj] = cached
+        return cached[1]
+
+    def get_scene_state(self, env_idx: int) -> tuple[list, dict]:
+        """Read the observation, BDDL bindings, and geometry at the same scene step.
+
+        Object and part poses use the base frame; bounding boxes use the world
+        frame. Poses use metres and xyzw. OBB extents are full lengths.
+        """
+        from omnigibson.object_states import AABB, Open, ToggledOn
+        from omnigibson.utils.transform_utils import relative_pose_transform
+
+        scene = self.env.scenes[env_idx]
+        task = self.env.task
+        scope = task.object_scopes[env_idx]
+        robot = task.get_agent(self.env, env_idx)
+        base = robot.get_position_orientation()
+
+        def base_pose(world_pose):
+            pos, quat = relative_pose_transform(*world_pose, *base)
+            return [round(x, 5) for x in (*pos.tolist(), *quat.tolist())]
+
+        scoped_names = {getattr(entity, "name", None) for entity in scope.values()}
+        objects = {}
+        for obj in scene.objects:
+            if obj is robot:
+                continue
+            try:
+                world_pose = obj.get_position_orientation()
+                relative_pose = base_pose(world_pose)
+            except (RuntimeError, ValueError):
+                if obj.name not in scoped_names:
+                    raise
+                continue
+            if not all(math.isfinite(x) for x in relative_pose):
+                continue
+            entry = {"category": obj.category, "pose": relative_pose}
+            parts = {
+                name: {
+                    "type": link.meta_link_type,
+                    "pose": base_pose(link.get_position_orientation()),
+                }
+                for name, link in obj.links.items()
+                if link.is_meta_link
+            }
+            states = getattr(obj, "states", {}) or {}
+            if AABB in states:
+                bounds = _world_aabb(states[AABB].get_value())
+                if bounds is not None:
+                    entry["aabb_world"] = bounds
+                    if obj.fixed_base and obj.n_joints == 0:
+                        components = self._static_collision_aabbs(obj, world_pose)
+                        if components:
+                            entry["collision_aabbs_world"] = components
+            # Query the SDK's collision-mesh OBB only for movable task objects.
+            if obj.name in scoped_names and not obj.fixed_base:
+                try:
+                    center, quat, extents, _ = obj.get_base_aligned_bbox()
+                except (AttributeError, RuntimeError, ValueError):
+                    pass  # Some non-rigid or collisionless objects have no OBB.
+                else:
+                    center, quat, extents = (
+                        v.tolist() for v in (center, quat, extents)
+                    )
+                    if all(map(math.isfinite, (*center, *quat))) and all(
+                        0 < length < math.inf for length in extents
+                    ):
+                        entry["obb_world"] = {
+                            "center": center,
+                            "extents": extents,
+                            "orientation": quat,
+                        }
+            if Open in states:
+                entry["open"] = bool(states[Open].get_value())
+            if ToggledOn in states:
+                switch = states[ToggledOn]
+                entry["toggled_on"] = bool(switch.get_value())
+                if switch.marker is not None:
+                    parts["toggle_marker"] = {
+                        "type": "toggle_region",
+                        "pose": base_pose(switch.marker.get_position_orientation()),
+                    }
+            if parts:
+                entry["parts"] = parts
+            objects[obj.name] = entry
+
+        task_objects = []
+        for key in dict.fromkeys((*task.object_instance_to_category, *scope)):
+            entity = scope.get(key)
+            name = getattr(entity, "name", None)
+            if entity is None:
+                status = "unbound"
+            elif entity is robot or name in objects:
+                status = "bound"
+            else:
+                status = "unreadable"
+            task_objects.append(
+                {
+                    "task_key": key,
+                    "object_name": name,
+                    "category": getattr(entity, "category", None),
+                    "status": status,
+                }
+            )
+
+        obs, _ = self.env.get_obs(env_indices=[env_idx])
+        if self.use_legacy_proprio:
+            self._restore_legacy_base_velocity(obs, [env_idx])
+        return obs, {
+            "base_pose_world": [*base[0].tolist(), *base[1].tolist()],
+            "task_objects": task_objects,
+            "objects": objects,
+            "scene_step": int(self.env.episode_steps[env_idx]),
+        }
 
     def _restore_legacy_base_velocity(self, observations, env_indices):
         # The batched SDK reports robot-frame velocity. Legacy RLinf observations end in raw base joint velocities.
@@ -254,9 +400,11 @@ class BehaviorProcess:
             )
         return tuple(zip(*results))
 
-    def reset(self, reset_indices=None, get_obs=True):
+    def reset(
+        self, reset_indices=None, get_obs=True, *, instance_ids: list[int] | None = None
+    ):
         self.instance_loader.prepare_reset(
-            self.env, reset_indices if self.batched else None
+            self.env, reset_indices, instance_ids=instance_ids
         )
         result = self._call_reset(
             reset_indices=reset_indices,
@@ -450,14 +598,25 @@ class BehaviorProcessPool:
             if slice_positions_by_proc[sp]
         ]
 
-    def env_reset_slice(self, global_start: int, num_envs: int):
-        """Reset envs in ``[global_start, global_start + num_envs)``."""
+    def env_reset_slice(
+        self, global_start: int, num_envs: int, *, instance_ids: list[int] | None = None
+    ):
+        """Reset a slice, optionally with one cached instance ID per row."""
+        if instance_ids is not None and len(instance_ids) != num_envs:
+            raise ValueError("Expected one BEHAVIOR instance ID per environment.")
         if num_envs == 0:
             return [], []
         plan = self._slice_plan(global_start, num_envs)
         refs = [
-            self.env_processes[sp].reset.remote(local_rows)
-            for sp, _positions, local_rows in plan
+            self.env_processes[sp].reset.remote(
+                local_rows,
+                instance_ids=(
+                    None
+                    if instance_ids is None
+                    else [instance_ids[p] for p in positions]
+                ),
+            )
+            for sp, positions, local_rows in plan
         ]
 
         shard_results = ray.get(refs)
@@ -625,9 +784,23 @@ class BehaviorEnv(gym.Env):
         self._ensure_pool()
         self._load_tasks_cfg(self.pool.activity_name)
 
-    def env_reset(self):
+    def env_reset(self, *, instance_ids: list[int] | None = None):
         self._ensure_pool()
-        return self.pool.env_reset_slice(self.pool_offset, self.num_envs)
+        return self.pool.env_reset_slice(
+            self.pool_offset, self.num_envs, instance_ids=instance_ids
+        )
+
+    def get_scene_state(self, index: int = 0) -> tuple[dict, dict]:
+        """Read one row of this environment's slice without stepping or resetting."""
+        if not self.batched:
+            raise ValueError("Scene queries require env_type=behavior2026.")
+        if not 0 <= index < self.num_envs:
+            raise IndexError(index)
+        self._ensure_pool()
+        [(shard, _, rows)] = self.pool._slice_plan(self.pool_offset + index, 1)
+        actor = self.pool.env_processes[shard]
+        obs, scene = ray.get(actor.get_scene_state.remote(rows[0]))
+        return self._wrap_obs(obs), scene
 
     def env_chunk_step(self, chunk_actions: torch.Tensor):
         self._ensure_pool()
@@ -684,7 +857,7 @@ class BehaviorEnv(gym.Env):
             "wrist_images": torch.stack(
                 [obs["wrist_images"] for obs in extracted_obs_list], axis=0
             ),  # [N_ENV, N_IMG, H, W, C]
-            "task_descriptions": [self.task_description for _ in range(self.num_envs)],
+            "task_descriptions": [self.task_description] * len(extracted_obs_list),
             "states": torch.stack(
                 [obs["state"] for obs in extracted_obs_list], axis=0
             ),  # [N_ENV, STATE_DIM]
@@ -701,15 +874,16 @@ class BehaviorEnv(gym.Env):
     def _calc_step_reward(self, reward):
         return self.reward_coef * reward
 
-    def reset(self):
+    def reset(self, *, instance_ids: list[int] | None = None):
+        """Reset the slice, optionally selecting one cached instance per row."""
         if self.enable_offload and self.pool is None:
             self._init_env()
-        raw_obs, infos = self.env_reset()
+        raw_obs, infos = self.env_reset(instance_ids=instance_ids)
         self._steps_since_reset = 0
         obs = self._wrap_obs(raw_obs)
         rewards = torch.zeros(self.num_envs, dtype=bool)
-        infos = self._record_metrics(rewards, infos)
         self._reset_metrics()
+        infos = self._record_metrics(rewards, infos)
         return obs, infos
 
     def chunk_step(self, chunk_actions):

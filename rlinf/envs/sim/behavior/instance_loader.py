@@ -399,14 +399,27 @@ class ActivityInstanceLoader:
             activity_instances=activity_instances,
         )
 
-    def prepare_reset(self, vec_env, reset_indices=None) -> None:
+    def prepare_reset(
+        self, vec_env, reset_indices=None, *, instance_ids: list[int] | None = None
+    ) -> None:
         """Apply any reset-time task-instance mutation required by the config.
 
         Args:
             vec_env: Vectorized OmniGibson environment whose child envs should be
                 updated before ``vec_env.reset()``.
+            reset_indices: Local rows to reset, or all rows when omitted.
+            instance_ids: Cached instance IDs in the same order as the selected rows.
         """
         indices = range(vec_env.num_envs) if reset_indices is None else reset_indices
+        if instance_ids is not None:
+            if self.instance_resample_mode == "online":
+                raise ValueError(
+                    "Explicit BEHAVIOR instance IDs require cached instances."
+                )
+            if instance_ids:
+                files = [self._get_activity_instance(i) for i in instance_ids]
+                self._apply_instance_files(vec_env, files, indices)
+            return
         if len(indices) == 0:
             return
         if self.instance_resample_mode == "online":

@@ -845,3 +845,141 @@ def test_behavior_step_limits_are_resolved_by_eval_config_validation(
     if listed:
         assert cfg.env.eval.envs.legacy.max_episode_steps == 4096
         assert cfg.env.eval.envs.legacy.max_steps_per_rollout_epoch == 4096
+
+
+@pytest.fixture
+def behavior_sharded_slice(monkeypatch):
+    from rlinf.envs.sim.behavior import behavior_env as be
+
+    monkeypatch.setattr(be.ray, "get", lambda result: result)
+    monkeypatch.setattr(be.BehaviorEnv, "device", property(lambda _: "cpu"))
+    actor_cls = be.BehaviorProcess.__ray_metadata__.modified_class
+    actors = [actor_cls.__new__(actor_cls) for _ in range(2)]
+    env = be.BehaviorEnv.__new__(be.BehaviorEnv)
+    env.pool = be.BehaviorProcessPool.__new__(be.BehaviorProcessPool)
+    env.pool.num_env_subprocess = 2
+    env.pool.env_processes = [
+        SimpleNamespace(
+            reset=SimpleNamespace(remote=actor.reset),
+            get_scene_state=SimpleNamespace(remote=actor.get_scene_state),
+        )
+        for actor in actors
+    ]
+    env.batched = True
+    env.pool_offset, env.num_envs = 1, 2  # shard 1 row 0, then shard 0 row 1
+    env.task_description = "Turn on the radio."
+    for actor in actors:
+        actor.batched = True
+        actor.use_legacy_proprio = False
+    return env, actors
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_behavior_reset_selects_named_instances_and_clears_metrics(
+    behavior_sharded_slice, batched
+):
+    from rlinf.envs.sim.behavior import instance_loader as il
+
+    env, actors = behavior_sharded_slice
+    files = tuple(il.ActivityInstanceFile(i, str(i), "tro_state") for i in (301, 304))
+    loader = il.BatchedActivityInstanceLoader if batched else il.ActivityInstanceLoader
+    env.batched = batched
+    for actor in actors:
+        actor.batched = batched
+        actor.instance_loader = loader({}, "radio", 301, "disabled", files)
+        actor.instance_loader._load_tro_state_instances = mock.Mock()
+        actor.env = SimpleNamespace(
+            num_envs=2,
+            reset=mock.Mock(
+                return_value=([{}], {"obs_info": [{}]} if batched else [{}])
+            ),
+        )
+    env.enable_offload = env.ignore_terminations = False
+    env.record_metrics = True
+    env.max_episode_steps = torch.tensor(33)
+    env._init_metrics()
+    env.success_once[:] = True
+    env.returns[:] = 1
+    env._wrap_obs = lambda obs: obs
+
+    with pytest.raises(ValueError):
+        env.reset(instance_ids=[301])
+    _, info = env.reset(instance_ids=[301, 304])
+
+    assert info["episode"]["success_once"].tolist() == [False, False]
+    assert info["episode"]["return"].tolist() == [0, 0]
+    for actor, idx, file in zip(actors, (1, 0), reversed(files), strict=True):
+        actor.instance_loader._load_tro_state_instances.assert_called_once_with(
+            actor.env, [file], [idx]
+        )
+        actor.env.reset.assert_called_once_with(get_obs=True, env_indices=[idx])
+
+
+def test_behavior_scene_query_returns_only_selected_row(
+    behavior_sharded_slice, monkeypatch
+):
+    env, actors = behavior_sharded_slice
+    actor = actors[0]  # public index 1 maps to this actor's local row 1
+    types = SimpleNamespace(AABB=object(), Open=object(), ToggledOn=object())
+    monkeypatch.setitem(sys.modules, "omnigibson.object_states", types)
+    monkeypatch.setitem(
+        sys.modules,
+        "omnigibson.utils.transform_utils",
+        SimpleNamespace(
+            relative_pose_transform=lambda pos, quat, origin, _: (pos - origin, quat),
+        ),
+    )
+    quat = torch.tensor([0.0, 0.0, 0.0, 1.0])
+    base, center = torch.tensor([1.0, 2.0, 0.0]), torch.tensor([2.0, 2.0, 0.5])
+    robot = SimpleNamespace(name="agent", get_position_orientation=lambda: (base, quat))
+    marker = SimpleNamespace(get_position_orientation=lambda: (center, quat))
+    switch = SimpleNamespace(get_value=lambda: True, marker=marker)
+    radio = SimpleNamespace(
+        name="radio_1",
+        category="radio",
+        fixed_base=False,
+        links={},
+        get_position_orientation=marker.get_position_orientation,
+        get_base_aligned_bbox=lambda: (center, quat, torch.ones(3), None),
+        states={
+            types.ToggledOn: switch,
+            types.AABB: SimpleNamespace(get_value=lambda: (center - 1, center + 1)),
+        },
+    )
+    cameras = ("zed_link", "left_realsense_link", "right_realsense_link")
+    sensors = {
+        f"{cam}:Camera:0": {"rgb": torch.full((2, 2, 3), i, dtype=torch.uint8)}
+        for i, cam in enumerate(cameras)
+    }
+    raw = {robot.name: {**sensors, "proprio": torch.arange(61)}}
+    actor.env = SimpleNamespace(
+        task=SimpleNamespace(
+            get_agent=lambda sim, idx: robot,
+            object_scopes=[{}, {"radio": radio}],
+            object_instance_to_category={"radio": "radio", "missing": "radio"},
+        ),
+        scenes=[None, SimpleNamespace(objects=[robot, radio])],
+        episode_steps=[7, 42],
+        get_obs=mock.Mock(return_value=([raw], {})),
+    )
+    obs, scene = env.get_scene_state(1)
+
+    actor.env.get_obs.assert_called_once_with(env_indices=[1])
+    assert obs["task_descriptions"] == [env.task_description]
+    torch.testing.assert_close(obs["states"], torch.arange(61)[None])
+    assert obs["main_images"][0, 0, 0, 0].item() == 0
+    assert obs["wrist_images"][0, :, 0, 0, 0].tolist() == [1, 2]
+    assert scene["scene_step"] == 42
+    assert scene["base_pose_world"] == [*base.tolist(), *quat.tolist()]
+    assert {k["task_key"]: k["status"] for k in scene["task_objects"]} == {
+        "radio": "bound",
+        "missing": "unbound",
+    }
+    record = scene["objects"]["radio_1"]
+    assert record["pose"] == [1.0, 0.0, 0.5, *quat.tolist()]
+    assert (
+        record["toggled_on"]
+        and record["parts"]["toggle_marker"]["pose"] == record["pose"]
+    )
+    assert record["obb_world"]["center"] == center.tolist()
+    assert record["aabb_world"]["min"] == (center - 1).tolist()
