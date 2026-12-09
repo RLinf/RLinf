@@ -17,6 +17,7 @@
 import math
 import os
 import threading
+import weakref
 from collections import deque
 from contextlib import nullcontext
 from typing import Any, Callable, ContextManager, Optional
@@ -112,6 +113,7 @@ class _PinnedActivationHandle:
     """Autograd saved-tensor handle backed by a slice of a reusable pinned slab."""
 
     __slots__ = (
+        "__weakref__",
         "_pool",
         "_slab",
         "cpu_view",
@@ -131,6 +133,7 @@ class _PinnedActivationHandle:
         pack_stream: Optional[Any] = None,
         pack_event: Optional[Any] = None,
     ):
+        self._released = True
         self._pool: Optional[PinnedActivationPool] = pool
         self._slab: Optional[_PinnedSlab] = slab
         self.cpu_view: Optional[torch.Tensor] = cpu_view
@@ -385,6 +388,35 @@ class PinnedActivationPool:
             slab.wait_ready()
 
 
+class _ActivationOffloadContext:
+    """Re-entrant context manager wrapping saved_tensors_hooks with dedup cleanup."""
+
+    def __init__(
+        self,
+        hooks: ContextManager,
+        dedup_cache: dict[Any, Any],
+        dedup_lock: threading.RLock,
+    ):
+        self._hooks = hooks
+        self._dedup_cache = dedup_cache
+        self._dedup_lock = dedup_lock
+        self._depth = 0
+
+    def __enter__(self) -> None:
+        self._hooks.__enter__()
+        with self._dedup_lock:
+            self._depth += 1
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        try:
+            return self._hooks.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            with self._dedup_lock:
+                self._depth = max(self._depth - 1, 0)
+                if self._depth == 0:
+                    self._dedup_cache.clear()
+
+
 def activation_cpu_offload_context(
     enabled: bool = True,
     *,
@@ -399,8 +431,11 @@ def activation_cpu_offload_context(
 
     Non-plain ``torch.Tensor`` subclasses (including ``Parameter`` and
     ``DTensor``) and their views (such as ``nn.Linear`` ``weight.t()``),
-    non-strided/empty/expanded views, non-accelerator tensors, and tensors
-    smaller than ``min_bytes`` stay on device. Under FSDP/FSDP2, wrapping
+    non-strided/nested/quantized/empty/expanded views, non-accelerator tensors,
+    and tensors smaller than ``min_bytes`` stay on device. Shared inputs saved
+    multiple times within the same context (e.g., Q/K/V or SwiGLU projections)
+    are deduplicated via weak references cleared on exit so each unique live
+    tensor is copied to host memory once. Under FSDP/FSDP2, wrapping
     gradient-checkpointed blocks is recommended so unsharded parameter tensors
     outside checkpoints are not offloaded.
 
@@ -436,10 +471,45 @@ def activation_cpu_offload_context(
             slab_bytes=pinned_slab_bytes,
         )
 
+    dedup_lock = threading.RLock()
+    dedup_seq = [0]
+    # Maps tensor identity key -> (seq, weakref(tensor), weakref(target), is_pinned).
+    dedup_cache: dict[Any, tuple[int, weakref.ref, weakref.ref, bool]] = {}
+
+    def _cache_packed(
+        key: Any,
+        tensor: torch.Tensor,
+        target: Any,
+        *,
+        is_pinned: bool,
+    ) -> None:
+        with dedup_lock:
+            dedup_seq[0] += 1
+            seq = dedup_seq[0]
+
+        def _evict(_ref: Any) -> None:
+            with dedup_lock:
+                cur = dedup_cache.get(key)
+                if cur is not None and cur[0] == seq:
+                    dedup_cache.pop(key, None)
+
+        entry = (
+            seq,
+            weakref.ref(tensor, _evict),
+            weakref.ref(target, _evict),
+            is_pinned,
+        )
+        with dedup_lock:
+            cur = dedup_cache.get(key)
+            if cur is None or cur[0] < seq:
+                dedup_cache[key] = entry
+
     def _pack(tensor: torch.Tensor):
         if (
             type(tensor) is not torch.Tensor
             or tensor.layout != torch.strided
+            or tensor.is_nested
+            or tensor.is_quantized
             or (tensor._base is not None and type(tensor._base) is not torch.Tensor)
             or Worker.torch_platform is None
             or Worker.torch_device_type is None
@@ -457,6 +527,28 @@ def activation_cpu_offload_context(
             or tensor.untyped_storage().nbytes() < nbytes
         ):
             return False, tensor
+        dedup_key = (
+            tensor.device,
+            tensor.data_ptr(),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.dtype,
+            tensor._version,
+            tensor.is_conj(),
+            tensor.is_neg(),
+        )
+        with dedup_lock:
+            cached = dedup_cache.get(dedup_key)
+        if cached is not None:
+            _, ref_tensor, ref_target, is_pinned = cached
+            if ref_tensor() is not None:
+                target = ref_target()
+                if target is not None:
+                    if is_pinned:
+                        if not target._released:
+                            return True, target
+                    else:
+                        return True, (tensor.device, target)
         if (
             gpu_memory_threshold_bytes > 0
             and Worker.torch_platform.memory_allocated(tensor.device)
@@ -469,28 +561,44 @@ def activation_cpu_offload_context(
                 slab, cpu_view = allocated
                 pack_stream = None
                 pack_event = None
+                async_copy_started = False
+                pack_event_recorded = False
                 try:
                     if _has_accelerator():
                         pack_stream = Worker.torch_platform.current_stream(
                             tensor.device
                         )
-                        tensor.record_stream(pack_stream)
-                        cpu_view.copy_(tensor, non_blocking=True)
                         pack_event = Worker.torch_platform.Event()
+                        tensor.record_stream(pack_stream)
+                        async_copy_started = True
+                        cpu_view.copy_(tensor, non_blocking=True)
                         pack_event.record(pack_stream)
+                        pack_event_recorded = True
                     else:
                         cpu_view.copy_(tensor, non_blocking=False)
+                    handle = _PinnedActivationHandle(
+                        pool=pool,
+                        slab=slab,
+                        cpu_view=cpu_view,
+                        device=tensor.device,
+                        pack_stream=pack_stream,
+                        pack_event=pack_event,
+                    )
                 except BaseException:
-                    pool.release_slab_lease(slab, event=pack_event)
+                    if (
+                        async_copy_started
+                        and not pack_event_recorded
+                        and pack_stream is not None
+                    ):
+                        pack_stream.synchronize()
+                        pool.release_slab_lease(slab, event=None)
+                    else:
+                        pool.release_slab_lease(
+                            slab, event=pack_event if pack_event_recorded else None
+                        )
                     raise
-                return True, _PinnedActivationHandle(
-                    pool=pool,
-                    slab=slab,
-                    cpu_view=cpu_view,
-                    device=tensor.device,
-                    pack_stream=pack_stream,
-                    pack_event=pack_event,
-                )
+                _cache_packed(dedup_key, tensor, handle, is_pinned=True)
+                return True, handle
         cpu_buf = torch.empty(
             tensor.shape,
             dtype=tensor.dtype,
@@ -498,6 +606,7 @@ def activation_cpu_offload_context(
             pin_memory=False,
         )
         cpu_buf.copy_(tensor, non_blocking=False)
+        _cache_packed(dedup_key, tensor, cpu_buf, is_pinned=False)
         return True, (tensor.device, cpu_buf)
 
     def _unpack(packed):
@@ -507,6 +616,10 @@ def activation_cpu_offload_context(
         if isinstance(payload, _PinnedActivationHandle):
             return payload.unpack()
         device, cpu_buf = payload
-        return cpu_buf.to(device, non_blocking=True)
+        return cpu_buf.to(device, non_blocking=False)
 
-    return torch.autograd.graph.saved_tensors_hooks(_pack, _unpack)
+    return _ActivationOffloadContext(
+        torch.autograd.graph.saved_tensors_hooks(_pack, _unpack),
+        dedup_cache,
+        dedup_lock,
+    )

@@ -3550,7 +3550,8 @@ def test_activation_offload_pin_memory_false_and_conflicting_pool_args(monkeypat
         slab_allocator=_cpu_slab_allocator,
     )
 
-    # pin_memory=False must ignore pinned_pool and use pageable CPU memory.
+    # pin_memory=False must ignore pinned_pool and use pageable CPU memory with
+    # synchronous H2D unpack (non_blocking=False).
     x_ref = torch.randn(64, 64, requires_grad=True)
     x_off = x_ref.detach().clone().requires_grad_(True)
     ((x_ref * 2.0) * (x_ref + 1.0)).sum().backward()
@@ -3561,10 +3562,23 @@ def test_activation_offload_pin_memory_false_and_conflicting_pool_args(monkeypat
         pinned_pool=pool,
     ):
         loss = ((x_off * 2.0) * (x_off + 1.0)).sum()
-    loss.backward()
+
+    orig_to = torch.Tensor.to
+    non_blocking_calls: list[bool] = []
+
+    def _spy_to(self, *args, **kwargs):
+        if "non_blocking" in kwargs:
+            non_blocking_calls.append(kwargs["non_blocking"])
+        return orig_to(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "to", _spy_to)
+        loss.backward()
 
     assert pool.alloc_hits == 0
     assert pool.alloc_fallbacks == 0
+    assert non_blocking_calls
+    assert all(nb is False for nb in non_blocking_calls)
     assert torch.equal(x_ref.grad, x_off.grad)
 
     with pytest.raises(ValueError, match="pinned_pool"):
@@ -3615,7 +3629,9 @@ def test_activation_offload_skips_expanded_subclasses_sparse_and_empty(monkeypat
             saved_records.append(
                 (
                     type(saved),
-                    tuple(saved.stride()) if saved.layout == torch.strided else (),
+                    tuple(saved.stride())
+                    if saved.layout == torch.strided and not saved.is_nested
+                    else (),
                 )
             )
             return grad_output * 2.0, None
@@ -3660,10 +3676,20 @@ def test_activation_offload_skips_expanded_subclasses_sparse_and_empty(monkeypat
     _run_save(param_view)
     assert saved_records[-1] == (torch.Tensor, (1, 64))
 
-    # Non-strided (sparse) tensor and zero-size empty tensor.
+    # Non-strided (sparse), strided C++ nested, quantized, and zero-size tensors.
     sparse = torch.zeros(64, 64).to_sparse()
     _run_save(sparse, min_bytes=0)
     assert saved_records[-1] == (torch.Tensor, ())
+
+    nested = torch.nested.nested_tensor(
+        [torch.randn(32, 32), torch.randn(16, 32)], layout=torch.strided
+    )
+    _run_save(nested, min_bytes=0)
+    assert saved_records[-1] == (torch.Tensor, ())
+
+    quantized = torch.quantize_per_tensor(torch.randn(64, 64), 0.1, 0, torch.quint8)
+    _run_save(quantized, min_bytes=0)
+    assert saved_records[-1] == (torch.Tensor, (64, 1))
 
     empty = torch.empty(0, 256)
     _run_save(empty, min_bytes=0)
@@ -3798,6 +3824,216 @@ def test_pinned_handle_locks_read_event_and_skips_redundant_pack_event(monkeypat
     pack_ev_unpacked.synchronize.assert_not_called()
     pack_ev_failed_unpack.synchronize.assert_called_once()
     pack_ev_skipped.synchronize.assert_called_once()
+
+
+def test_activation_offload_pack_exception_releases_lease_cleanly(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp import activation_offload
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=2 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    # 1. Event() allocated before copy_() fails cleanly without calling
+    #    stream.synchronize() and releases the slab lease.
+    fake_stream = MagicMock()
+
+    class _EventAllocFailPlatform:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream(_device):
+            return fake_stream
+
+        @staticmethod
+        def Event():
+            raise RuntimeError("injected event alloc failure")
+
+    monkeypatch.setattr(Worker, "torch_platform", _EventAllocFailPlatform)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    with pytest.raises(RuntimeError, match="injected event alloc failure"):
+        with activation_cpu_offload_context(
+            enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+        ):
+            x = torch.randn(64, 64, requires_grad=True)
+            _ = (x * 2.0) * (x + 1.0)
+    fake_stream.synchronize.assert_not_called()
+    alloc = pool.try_allocate(torch.Size([512, 1024]), torch.float32)
+    assert alloc is not None
+    pool.release_slab_lease(alloc[0])
+
+    # 2. Failure during _PinnedActivationHandle construction inside try:
+    #    must still release the slab lease rather than leaking it.
+    class _CpuTestPlatform:
+        @staticmethod
+        def is_available():
+            return False
+
+    monkeypatch.setattr(Worker, "torch_platform", _CpuTestPlatform)
+
+    def _failing_handle(*_args, **_kwargs):
+        raise RuntimeError("injected handle construction failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(activation_offload, "_PinnedActivationHandle", _failing_handle)
+        with pytest.raises(RuntimeError, match="injected handle construction failure"):
+            with activation_cpu_offload_context(
+                enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+            ):
+                x = torch.randn(64, 64, requires_grad=True)
+                _ = (x * 2.0) * (x + 1.0)
+    alloc2 = pool.try_allocate(torch.Size([512, 1024]), torch.float32)
+    assert alloc2 is not None
+    pool.release_slab_lease(alloc2[0])
+
+
+def test_activation_offload_deduplicates_shared_tensors_per_context(monkeypatch):
+    import gc
+
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    class _CpuTestPlatform:
+        @staticmethod
+        def is_available():
+            return False
+
+    monkeypatch.setattr(Worker, "torch_platform", _CpuTestPlatform)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=4 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+
+    # 1. Shared input across Q/K/V-like projections offloads once with exact grads.
+    q_proj = nn.Linear(128, 128, bias=False)
+    k_proj = nn.Linear(128, 128, bias=False)
+    v_proj = nn.Linear(128, 128, bias=False)
+
+    h_ref = torch.randn(64, 128, requires_grad=True)
+    h_off = h_ref.detach().clone().requires_grad_(True)
+    (q_proj(h_ref) + k_proj(h_ref) + v_proj(h_ref)).pow(2).sum().backward()
+    ref_grads = (
+        h_ref.grad.clone(),
+        q_proj.weight.grad.clone(),
+        k_proj.weight.grad.clone(),
+        v_proj.weight.grad.clone(),
+    )
+    for p in (q_proj.weight, k_proj.weight, v_proj.weight):
+        p.grad = None
+
+    with activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=True,
+        min_bytes=1024,
+        pinned_pool=pool,
+    ):
+        out = q_proj(h_off) + k_proj(h_off) + v_proj(h_off)
+    assert pool.alloc_hits == 1
+    out.pow(2).sum().backward()
+    gc.collect()
+
+    assert torch.equal(ref_grads[0], h_off.grad)
+    assert torch.equal(ref_grads[1], q_proj.weight.grad)
+    assert torch.equal(ref_grads[2], k_proj.weight.grad)
+    assert torch.equal(ref_grads[3], v_proj.weight.grad)
+    assert pool._current_slab is not None
+    assert pool._current_slab.active_leases == 0
+
+    # 2. Different strides (h vs h.t()) and in-place _version bumps do not collide.
+    saved_values: list[torch.Tensor] = []
+
+    class _SaveCloneFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, to_save):
+            ctx.save_for_backward(to_save)
+            return x * 2.0
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            (saved,) = ctx.saved_tensors
+            saved_values.append(saved.clone())
+            return grad_output * 2.0, None
+
+    hits_before = pool.alloc_hits
+    base = torch.ones(64, 64)
+    x1 = torch.randn(4, 4, requires_grad=True)
+    x2 = torch.randn(4, 4, requires_grad=True)
+    x3 = torch.randn(4, 4, requires_grad=True)
+    with activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=True,
+        min_bytes=1024,
+        pinned_pool=pool,
+    ):
+        y1 = _SaveCloneFn.apply(x1, base)
+        y2 = _SaveCloneFn.apply(x2, base.t())
+        base.add_(5.0)
+        y3 = _SaveCloneFn.apply(x3, base)
+    assert pool.alloc_hits - hits_before == 3
+    y3.sum().backward()
+    assert torch.equal(saved_values[-1], torch.full((64, 64), 6.0))
+    del y1, y2, y3
+    gc.collect()
+
+    # 3. Dedup cache holds only weak refs so backward inside the same context
+    #    frees slab leases immediately, and the context object is re-enterable.
+    small_pool = PinnedActivationPool(
+        max_pool_bytes=256 * 1024,
+        slab_bytes=256 * 1024,
+        slab_allocator=_cpu_slab_allocator,
+    )
+    ctx = activation_cpu_offload_context(
+        enabled=True,
+        pin_memory=True,
+        min_bytes=1024,
+        pinned_pool=small_pool,
+    )
+    with ctx:
+        a = torch.full((256, 192), 2.0)  # 192 KiB > half of 256 KiB slab
+        xa = torch.randn(4, 4, requires_grad=True)
+        ya = _SaveCloneFn.apply(xa, a) + _SaveCloneFn.apply(xa, a)
+        assert small_pool.alloc_hits == 1
+        ya.sum().backward()
+        del ya, a
+        gc.collect()
+        assert small_pool._current_slab is not None
+        assert small_pool._current_slab.active_leases == 0
+
+        b = torch.full((256, 192), 3.0)
+        xb = torch.randn(4, 4, requires_grad=True)
+        yb = _SaveCloneFn.apply(xb, b)
+        yb.sum().backward()
+        assert torch.equal(saved_values[-1], torch.full((256, 192), 3.0))
+        del yb, b
+        gc.collect()
+    assert small_pool.alloc_fallbacks == 0
+
+    # Re-entering the same context object starts with a clean cache.
+    with ctx:
+        c = torch.full((64, 64), 7.0)
+        xc = torch.randn(4, 4, requires_grad=True)
+        yc = _SaveCloneFn.apply(xc, c) + _SaveCloneFn.apply(xc, c)
+    yc.sum().backward()
+    assert torch.equal(saved_values[-1], torch.full((64, 64), 7.0))
+    assert small_pool.alloc_hits == 3
+    assert small_pool.alloc_fallbacks == 0
 
 
 class _ActivationOffloadToyBlock(nn.Module):
@@ -3942,4 +4178,55 @@ def test_activation_offload_retain_graph_and_fallback_exactness():
     assert torch.equal(g1, g2)
     assert pool.alloc_hits > 0
     assert pool.alloc_fallbacks > 0
+    pool.clear()
+
+
+def test_activation_offload_post_copy_record_error_syncs_and_releases(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.activation_offload import (
+        PinnedActivationPool,
+        activation_cpu_offload_context,
+    )
+    from rlinf.scheduler import Worker
+
+    if Worker.torch_platform is None or not Worker.torch_platform.is_available():
+        pytest.skip("Accelerator required for device activation offload test")
+
+    real_platform = Worker.torch_platform
+    device = torch.device(Worker.torch_device_type, 0)
+
+    class _FailingRecordEvent:
+        def record(self, _stream):
+            raise RuntimeError("injected event record failure")
+
+    class _FailingRecordPlatform:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream(dev):
+            return real_platform.current_stream(dev)
+
+        @staticmethod
+        def Event():
+            return _FailingRecordEvent()
+
+    pool = PinnedActivationPool(
+        max_pool_bytes=2 * 1024 * 1024,
+        slab_bytes=2 * 1024 * 1024,
+    )
+    monkeypatch.setattr(Worker, "torch_platform", _FailingRecordPlatform)
+
+    with pytest.raises(RuntimeError, match="injected event record failure"):
+        with activation_cpu_offload_context(
+            enabled=True, pin_memory=True, min_bytes=0, pinned_pool=pool
+        ):
+            x = torch.randn(64, 64, device=device, requires_grad=True)
+            _ = (x * 2.0) * (x + 1.0)
+
+    # Stream was synchronized and slab lease released without recording a broken event.
+    alloc = pool.try_allocate(torch.Size([512, 1024]), torch.float32)
+    assert alloc is not None
+    assert not alloc[0].pending_events
+    pool.release_slab_lease(alloc[0])
     pool.clear()
