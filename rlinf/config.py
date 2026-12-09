@@ -1878,7 +1878,7 @@ def validate_embodied_cfg(cfg):
                         "stay in original precision, got "
                         f"{cast_forward_inputs!r}."
                     )
-                if fsdp_cfg.get("strategy", "fsdp") == "fsdp":
+                if str(fsdp_cfg.get("strategy", "fsdp")).strip().lower() == "fsdp":
                     cast_root_forward_inputs = mixed_precision.get(
                         "cast_root_forward_inputs", True
                     )

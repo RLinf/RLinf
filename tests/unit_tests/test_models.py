@@ -265,6 +265,25 @@ def test_dm0_validate_embodied_cfg_rejects_fsdp_input_casting(
         validate_embodied_cfg(cfg)
 
 
+@pytest.mark.parametrize("strategy", ["FSDP", " fsdp "])
+@pytest.mark.parametrize("value", [True, None])
+def test_dm0_validate_embodied_cfg_rejects_mixed_case_fsdp1_root_cast(
+    monkeypatch, strategy, value
+):
+    cfg = _compose_dm0_example_cfg(monkeypatch)
+    OmegaConf.update(cfg, "actor.fsdp_config.strategy", strategy)
+    if value is None:
+        with open_dict(cfg):
+            del cfg.actor.fsdp_config.mixed_precision["cast_root_forward_inputs"]
+    else:
+        OmegaConf.update(
+            cfg, "actor.fsdp_config.mixed_precision.cast_root_forward_inputs", value
+        )
+
+    with pytest.raises(ValueError, match="cast_root_forward_inputs=False"):
+        validate_embodied_cfg(cfg)
+
+
 @pytest.mark.parametrize("joint_logprob", [False, True])
 def test_dm0_fsdp1_rescores_rollout_chains_and_backpropagates(joint_logprob, tmp_path):
     pytest.importorskip("dexbotic")
