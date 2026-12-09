@@ -346,7 +346,7 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     ), f"mtp_loss_scaling_factor must be a finite number, got {scale!r}."
 
 
-def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
+def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None, *, will_offload=True):
     """Normalize rollout options using the actor's already validated model options."""
     SupportedModel(cfg.model.model_type)  # To validate model_type is supported
 
@@ -463,6 +463,17 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     for name, value in defaults.items():
                         if cfg.sglang.get(name) is None:
                             cfg.sglang[name] = value
+            from rlinf.workers.rollout.sglang.server_args import (
+                validate_sglang_config,
+            )
+
+            validate_sglang_config(
+                cfg.sglang,
+                enforce_eager=bool(cfg.get("enforce_eager", False)),
+                sync_mtp=cfg.sync_mtp,
+                is_rl_training=actor_cfg is not None,
+                will_offload=will_offload,
+            )
 
         else:
             if qwen_megatron and load_mtp:
@@ -2732,8 +2743,31 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             ),
         )
 
+        if (
+            OmegaConf.select(cfg, "reward.reward_type", default=None) == "searchr1"
+            and OmegaConf.select(cfg, "critic.use_critic_model", default=False)
+            and cfg.rollout.get("rollout_backend", "sglang") == "sglang"
+        ):
+            if cfg.rollout.get("sglang", None) is None:
+                cfg.rollout.sglang = {}
+            cfg.rollout.sglang.setdefault("backend_type", "server")
+
+        component_placement = OmegaConf.select(
+            cfg, "cluster.component_placement", default=None
+        )
+        clearly_disaggregated = bool(
+            OmegaConf.select(cfg, "runner.async_mode", default=False)
+        ) or (
+            component_placement is not None
+            and "actor" in component_placement
+            and "rollout" in component_placement
+            and component_placement.get("actor") != component_placement.get("rollout")
+        )
         cfg.rollout = validate_rollout_cfg(
-            cfg.rollout, cfg.algorithm, cfg.get("actor", None)
+            cfg.rollout,
+            cfg.algorithm,
+            cfg.get("actor", None),
+            will_offload=not clearly_disaggregated,
         )
     return cfg
 
@@ -3297,6 +3331,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
         )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang.server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
+        )
     try:
         import sglang_router  # noqa: F401
     except ImportError:
@@ -3391,7 +3434,10 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
         _validate_importance_sampling_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
-            cfg.rollout, cfg.algorithm, cfg.get("actor", None)
+            cfg.rollout,
+            cfg.algorithm,
+            cfg.get("actor", None),
+            will_offload=False,
         )
     return cfg
 

@@ -99,6 +99,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: engine        # [engine, server]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -156,6 +157,8 @@ rollout
 
    * - 参数
      - 说明
+   * - ``rollout.sglang.backend_type``
+     - 以进程内引擎（``engine``）或独立 HTTP 子进程（``server``）启动 SGLang。
    * - ``rollout.sglang.attention_backend``
      - 注意力内核后端（``flashinfer`` 或 ``triton``）。
    * - ``rollout.sglang.decode_log_interval``
@@ -164,6 +167,37 @@ rollout
      - 在 SGLang 内启用 ``torch.compile``。
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
+   * - ``rollout.sglang.env``
+     - 注入到 ``server`` 子进程的环境变量，键值须为字符串（YAML 中的数字加引号，如 ``"1"``）。启用 :doc:`session_server` 时，改用 ``session_server.engine_keep_alive_s``，不要设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``。
+   * - ``rollout.sglang.<option>``
+     - 其余 SGLang 原生选项，在 ``engine`` 与 ``server`` 模式下均直接透传，并在 rollout worker 初始化时按已安装的 SGLang 版本校验。
+
+``rollout.sglang`` 调优示例：
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      attention_backend: flashinfer
+      # 投机解码（仅适用于含 NEXTN / MTP draft 头的权重）
+      # speculative_algorithm: NEXTN
+      # speculative_eagle_topk: 1
+      # speculative_num_steps: 3
+      # speculative_num_draft_tokens: 4
+      # speculative_attention_mode: decode
+      # 混合 Mamba 缓存调优（仅适用于混合 Mamba 模型）
+      # max_mamba_cache_size: 160
+      # mamba_scheduler_strategy: extra_buffer
+      # 子进程环境变量（需设置 backend_type: server）
+      # backend_type: server
+      # env:
+      #   SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+不要在此块中设置运行时分配的字段（如 ``host``、``port``、``load_format``），也不要重复配置已在 ``rollout`` 顶层管理的选项（如 TP 并行度、PP 并行度、显存占比或 CUDA 图批大小）。
+
+.. note::
+
+   在 RL 训练中开启投机解码时，SGLang 接受阈值须保持默认或设为 ``1.0``；为保证 rollout 采样无偏，系统会拒绝其他值。仅 Megatron Qwen3.5 开启 ``actor.model.load_mtp: true`` 时会从 actor 同步 draft 权重；其他模型的 draft 权重直接从 checkpoint 加载，并在显存卸载与恢复期间自动保留。
 
 **vLLM 后端（``rollout.vllm``）：**
 
