@@ -37,6 +37,8 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
             action_bound=cfg.get("action_bound", "none"),
             action_low=cfg.get("action_low", None),
             action_high=cfg.get("action_high", None),
+            residual_to_ref=cfg.get("residual_to_ref", False),
+            residual_scale=cfg.get("residual_scale", None),
         )
     elif iql_config is not None:
         model = IQLMLPPolicy(

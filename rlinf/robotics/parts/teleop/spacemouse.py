@@ -22,6 +22,8 @@ from typing import Any, Mapping, Optional
 
 import numpy as np
 
+from rlinf.utils.logging import get_logger
+
 from ...actions import ActionKind
 from ..base import Features, Observation
 from .base import TeleopAction, TeleopDevice
@@ -141,30 +143,72 @@ class SpaceMouse(TeleopDevice):
 class SpaceMouseExpert:
     """Read SpaceMouse motion and button state in a background thread."""
 
+    RECONNECT_INTERVAL: float = 0.5
+
     def __init__(self, device_index: int = 0) -> None:
         import pyspacemouse
 
+        self._pyspacemouse = pyspacemouse
+        self._device_index = device_index
+        self._logger = get_logger()
         self._device = pyspacemouse.open(device_index=device_index)
 
         self.state_lock = threading.Lock()
         self.latest_data: dict = {"action": np.zeros(6), "buttons": [0, 0]}
         self._stop = False
+        self._stop_event = threading.Event()
         self.thread = threading.Thread(target=self._read_spacemouse, daemon=True)
         self.thread.start()
+
+    def _clear_state(self) -> None:
+        with self.state_lock:
+            self.latest_data["action"] = np.zeros(6)
+            self.latest_data["buttons"] = [0, 0]
+
+    def _reopen_device(self) -> Any:
+        while not self._stop:
+            if self._stop_event.wait(self.RECONNECT_INTERVAL):
+                return None
+            try:
+                device = self._pyspacemouse.open(device_index=self._device_index)
+            except Exception:
+                continue
+            if self._stop:
+                try:
+                    device.close()
+                except Exception:
+                    pass
+                return None
+            self._device = device
+            self._logger.info(
+                "SpaceMouse device_index=%s reconnected.", self._device_index
+            )
+            return device
+        return None
 
     def _read_spacemouse(self) -> None:
         while not self._stop:
             device = self._device
             if device is None:
-                return
+                device = self._reopen_device()
+                if device is None:
+                    return
             try:
                 state = device.read()
-            except Exception:
-                # close() releases the HID handle this loop is reading, so a
-                # failure during shutdown is expected. Anything else is not.
+            except Exception as exc:
                 if self._stop:
                     return
-                raise
+                self._logger.warning(
+                    "SpaceMouse read failed (%s); zeroing output and reconnecting.",
+                    exc,
+                )
+                self._clear_state()
+                self._device = None
+                try:
+                    device.close()
+                except Exception:
+                    pass
+                continue
             with self.state_lock:
                 self.latest_data["action"] = np.array(
                     [-state.y, state.x, state.z, -state.roll, -state.pitch, -state.yaw]
@@ -179,11 +223,15 @@ class SpaceMouseExpert:
         taken.
         """
         self._stop = True
+        self._stop_event.set()
         if self.thread.is_alive():
             self.thread.join(timeout=1.0)
         device, self._device = self._device, None
         if device is not None:
-            device.close()
+            try:
+                device.close()
+            except Exception:
+                pass
 
     def get_action(self) -> tuple[np.ndarray, list]:
         """Return the latest motion and button state."""

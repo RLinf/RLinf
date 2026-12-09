@@ -48,6 +48,8 @@ class RLTMLPPolicy(MLPPolicy):
         action_bound: str = "none",
         action_low: Any = None,
         action_high: Any = None,
+        residual_to_ref: bool = False,
+        residual_scale: float | None = None,
     ):
         if not add_q_head:
             raise ValueError(
@@ -94,6 +96,14 @@ class RLTMLPPolicy(MLPPolicy):
             action_low=action_low,
             action_high=action_high,
         )
+        self.residual_to_ref = bool(residual_to_ref)
+        if residual_scale is not None:
+            residual_scale = float(residual_scale)
+            if residual_scale <= 0.0:
+                raise ValueError(
+                    f"residual_scale must be positive, got {residual_scale}."
+                )
+        self.residual_scale = residual_scale
 
     def preprocess_env_obs(self, env_obs: dict[str, Any]) -> dict[str, Any]:
         device = next(self.parameters()).device
@@ -152,6 +162,18 @@ class RLTMLPPolicy(MLPPolicy):
     def _format_chunk_actions(self, actions: torch.Tensor) -> torch.Tensor:
         return actions.reshape(-1, self.chunk_len, self.step_action_dim)
 
+    def _apply_residual(
+        self, raw_mean: torch.Tensor, ref_chunk: torch.Tensor
+    ) -> torch.Tensor:
+        if not self.residual_to_ref:
+            return raw_mean
+        delta = (
+            self.residual_scale * torch.tanh(raw_mean)
+            if self.residual_scale is not None
+            else raw_mean
+        )
+        return ref_chunk + delta
+
     def sac_forward(
         self,
         obs: dict[str, torch.Tensor],
@@ -161,13 +183,17 @@ class RLTMLPPolicy(MLPPolicy):
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         del kwargs
-        actor_state = self._actor_state(
-            obs,
-            apply_reference_dropout=apply_reference_dropout,
-            reference_dropout_prob=float(reference_dropout_prob or 0.0),
+        ref_chunk = self._get_ref_chunk(obs)
+        actor_ref = (
+            self._maybe_drop_reference(ref_chunk, float(reference_dropout_prob or 0.0))
+            if apply_reference_dropout
+            else ref_chunk
+        )
+        actor_state = torch.cat(
+            [actor_ref, self._get_z(obs), self._get_proprio(obs)], dim=-1
         )
         feat = self.backbone(actor_state)
-        action_mean = self.actor_mean(feat)
+        action_mean = self._apply_residual(self.actor_mean(feat), ref_chunk)
         action_std = torch.full_like(action_mean, self.fixed_std)
         probs = Normal(action_mean, action_std)
         raw_action = action_mean if deterministic else probs.rsample()
@@ -226,8 +252,14 @@ class RLTMLPPolicy(MLPPolicy):
         target_actions = self._flatten_batch(
             data["action"] if "action" in data else data["actions"]
         )
-        actor_state = self._actor_state(obs)
-        pred_actions = self.action_bound(self.actor_mean(self.backbone(actor_state)))
+        ref_chunk = self._get_ref_chunk(obs)
+        actor_state = torch.cat(
+            [ref_chunk, self._get_z(obs), self._get_proprio(obs)], dim=-1
+        )
+        action_mean = self._apply_residual(
+            self.actor_mean(self.backbone(actor_state)), ref_chunk
+        )
+        pred_actions = self.action_bound(action_mean)
         return F.mse_loss(pred_actions, target_actions, reduction="none")
 
     @torch.inference_mode()

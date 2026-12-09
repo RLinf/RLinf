@@ -360,7 +360,7 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
         assert worker.replay_buffer.min_env_samples == 0
         plan = worker._plan_updates()
         assert plan.updates == 0
-        assert plan.metrics["prefix/skip_reason"] == 1.0
+        assert plan.metrics["rlt/skip_reason"] == 1.0
 
         worker.update_schedule.schedule_cfg["warmup_min_size"] = 0
         assert worker._plan_updates().updates == 0
@@ -369,7 +369,7 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
         worker.replay_buffer.add_trajectories([_env_trajectory("slow", 2.0)])
         plan = worker._plan_updates()
         assert plan.updates == 2
-        assert plan.metrics["prefix/skip_reason"] == 0.0
+        assert plan.metrics["rlt/skip_reason"] == 0.0
     finally:
         torch.distributed.destroy_process_group()
         worker.replay_buffer.close()

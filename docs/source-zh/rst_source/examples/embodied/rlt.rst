@@ -601,7 +601,7 @@ Replay Buffer 与监控指标
 
 - **Stage 1 SFT**：``vla_loss``\ （OpenPI 动作预测损失）与 ``rlt_loss``\ （RLT token 损失）。
 - **Stage 2 RL**：``env/success_once``、``eval/success_once``、``critic/critic_loss``、``actor/actor_loss``、``actor/bc_loss`` 与 ``train/replay_buffer/size``。
-- **RLT 路由与调度诊断**：``train/replay/actor_switch_rate``、``train/replay/intervention_rate`` 与 ``train/prefix/ready_for_online``。
+- **RLT 路由与调度诊断**：``train/replay/actor_switch_rate``、``train/replay/intervention_rate`` 与 ``train/rlt/ready_for_online``。
 
 实验结果
 --------

@@ -675,7 +675,7 @@ Monitor runs in TensorBoard (``tensorboard --logdir ./logs``); see :doc:`Trainin
 
 - **Stage 1 SFT:** ``vla_loss`` (OpenPI action loss) and ``rlt_loss`` (RLT token loss).
 - **Stage 2 RL:** ``env/success_once``, ``eval/success_once``, ``critic/critic_loss``, ``actor/actor_loss``, ``actor/bc_loss``, and ``train/replay_buffer/size``.
-- **RLT routing & schedule diagnostics:** ``train/replay/actor_switch_rate``, ``train/replay/intervention_rate``, and ``train/prefix/ready_for_online``.
+- **RLT routing & schedule diagnostics:** ``train/replay/actor_switch_rate``, ``train/replay/intervention_rate``, and ``train/rlt/ready_for_online``.
 
 Experimental Results
 --------------------

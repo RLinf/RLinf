@@ -209,13 +209,13 @@ class RLTAlgorithm(ABC):
             return flags.reshape(batch_size, chunk_len)
         return flags.reshape(batch_size, chunk_len, action_dim).any(dim=-1)
 
-    def _bc_metrics(
+    def _bc_components(
         self,
         pi: torch.Tensor,
         actions: torch.Tensor,
         ref_chunk: torch.Tensor,
         intervene_flags: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
         chunk_len, action_dim = self._chunk_shape()
         pi_chunk = self._flatten_chunk(pi).reshape(-1, chunk_len, action_dim)
         action_chunk = self._flatten_chunk(actions).reshape(-1, chunk_len, action_dim)
@@ -241,13 +241,33 @@ class RLTAlgorithm(ABC):
         ) / torch.clamp(torch.sum(human_mask.to(human_error.dtype)), min=1.0)
 
         human_ratio = torch.mean(human_mask.to(torch.float32)).item()
-        return bc_loss, {
-            "bc_loss": bc_loss.detach().item(),
-            "bc_ref_loss": bc_ref.detach().item(),
-            "bc_human_loss": bc_human.detach().item(),
-            "human_mask_ratio": human_ratio,
-            "policy_mask_ratio": 1.0 - human_ratio,
-        }
+        return (
+            bc_loss,
+            bc_ref,
+            bc_human,
+            {
+                "bc_loss": bc_loss.detach().item(),
+                "bc_ref_loss": bc_ref.detach().item(),
+                "bc_human_loss": bc_human.detach().item(),
+                "human_mask_ratio": human_ratio,
+                "policy_mask_ratio": 1.0 - human_ratio,
+            },
+        )
+
+    def _bc_metrics(
+        self,
+        pi: torch.Tensor,
+        actions: torch.Tensor,
+        ref_chunk: torch.Tensor,
+        intervene_flags: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        bc_loss, _, _, metrics = self._bc_components(
+            pi=pi,
+            actions=actions,
+            ref_chunk=ref_chunk,
+            intervene_flags=intervene_flags,
+        )
+        return bc_loss, metrics
 
     def _actor_objective_weights(
         self,
@@ -486,7 +506,7 @@ class RLTAlgorithm(ABC):
         metrics["q_pi"] = qf_pi.mean().item()
 
         ref_chunk = self._ref_chunk(curr_obs)
-        bc_loss, bc_metrics = self._bc_metrics(
+        bc_loss, bc_ref, bc_human, bc_metrics = self._bc_components(
             pi=pi,
             actions=batch["actions"],
             ref_chunk=ref_chunk,
@@ -497,10 +517,25 @@ class RLTAlgorithm(ABC):
         bc_weight, q_weight, weight_metrics = self._actor_objective_weights(
             int(context.update_step)
         )
-        actor_loss = -q_weight * qf_pi.mean() + bc_weight * bc_loss
+        bc_human_weight = self.cfg.algorithm.get("bc_human_weight", None)
+        bc_ref_weight = self.cfg.algorithm.get("bc_ref_weight", None)
+        if bc_human_weight is not None or bc_ref_weight is not None:
+            human_w = (
+                float(bc_human_weight) if bc_human_weight is not None else bc_weight
+            )
+            ref_w = float(bc_ref_weight) if bc_ref_weight is not None else bc_weight
+            weighted_bc = human_w * bc_human + ref_w * bc_ref
+            weight_metrics["bc_human_weight"] = human_w
+            weight_metrics["bc_ref_weight"] = ref_w
+            weight_metrics["weighted_bc_human"] = (human_w * bc_human).detach().item()
+            weight_metrics["weighted_bc_ref"] = (ref_w * bc_ref).detach().item()
+        else:
+            weighted_bc = bc_weight * bc_loss
+
+        actor_loss = -q_weight * qf_pi.mean() + weighted_bc
         metrics.update(weight_metrics)
         metrics["weighted_q"] = (q_weight * qf_pi.mean()).detach().item()
-        metrics["weighted_bc"] = (bc_weight * bc_loss).detach().item()
+        metrics["weighted_bc"] = weighted_bc.detach().item()
         metrics["action_ref_abs_mean"] = (
             (self._flatten_chunk(pi) - self._flatten_chunk(ref_chunk))
             .abs()

@@ -1471,6 +1471,77 @@ def test_rlt_mlp_policy_restored_with_unbounded_default_and_ac_learner():
     with pytest.raises(ValueError, match="requires a deterministic actor"):
         build_rlt_algorithm(cfg_td3)
 
+    # Optional residual_to_ref adds ref_chunk skip connection directly to action_mean.
+    cfg_res = OmegaConf.merge(cfg, {"actor": {"model": {"residual_to_ref": True}}})
+    policy_res = get_model(cfg_res.actor.model)
+    assert policy_res.residual_to_ref is True
+    with torch.no_grad():
+        policy_res.actor_mean.weight.zero_()
+        policy_res.actor_mean.bias.copy_(torch.tensor([0.1, -0.2, 0.3, -0.4]))
+    ref = torch.tensor(
+        [[[1.0, 2.0], [3.0, 4.0], [9.0, 9.0], [9.0, 9.0]]] * 2,
+        dtype=torch.float32,
+    )
+    obs_res = {
+        "z_rl": torch.ones((2, 4)) * 5.0,
+        "proprio": torch.zeros((2, 2)),
+        "ref_chunk": ref,
+    }
+    act_res, _, _ = policy_res.sac_forward(
+        obs_res,
+        apply_reference_dropout=True,
+        reference_dropout_prob=1.0,
+        deterministic=True,
+    )
+    expected_res = torch.tensor([1.1, 1.8, 3.3, 3.6])
+    assert torch.allclose(act_res[0], expected_res, atol=1e-6)
+    sft_loss = policy_res.sft_forward(
+        {"obs": obs_res, "action": expected_res.repeat(2, 1)}
+    )
+    assert torch.allclose(sft_loss, torch.zeros_like(sft_loss), atol=1e-6)
+
+    # Bounded residual_scale caps |act - ref| via residual_scale * tanh(raw_mean).
+    cfg_bounded = OmegaConf.merge(
+        cfg,
+        {"actor": {"model": {"residual_to_ref": True, "residual_scale": 0.2}}},
+    )
+    policy_bounded = get_model(cfg_bounded.actor.model)
+    assert policy_bounded.residual_scale == pytest.approx(0.2)
+    with torch.no_grad():
+        policy_bounded.actor_mean.weight.zero_()
+        policy_bounded.actor_mean.bias.copy_(torch.tensor([10.0, -10.0, 0.0, 5.0]))
+    act_bounded, _, _ = policy_bounded.sac_forward(obs_res, deterministic=True)
+    ref_flat = ref[0, :2].reshape(-1)
+    assert torch.all((act_bounded[0] - ref_flat).abs() <= 0.2 + 1e-6)
+    assert torch.allclose(
+        act_bounded[0] - ref_flat,
+        0.2 * torch.tanh(torch.tensor([10.0, -10.0, 0.0, 5.0])),
+        atol=1e-6,
+    )
+
+    # Split bc_human_weight / bc_ref_weight prevents rare human interventions
+    # from being drowned out by non-intervened reference steps.
+    cfg_split = OmegaConf.merge(
+        cfg,
+        {"algorithm": {"bc_human_weight": 3.0, "bc_ref_weight": 0.35}},
+    )
+    algo_split = build_rlt_algorithm(cfg_split)
+    split_batch = {
+        "curr_obs": obs_res,
+        "actions": torch.tensor(
+            [[2.0, 2.0, 2.0, 2.0], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float32
+        ),
+        "intervene_flags": torch.tensor([[True, False], [False, False]]),
+    }
+    ctx = SimpleNamespace(model=policy_res, target_model=policy_res, update_step=600)
+    _, _, split_metrics = algo_split.actor_loss(ctx, split_batch)
+    assert split_metrics["bc_human_weight"] == pytest.approx(3.0)
+    assert split_metrics["bc_ref_weight"] == pytest.approx(0.35)
+    assert split_metrics["weighted_bc"] == pytest.approx(
+        3.0 * split_metrics["bc_human_loss"] + 0.35 * split_metrics["bc_ref_loss"],
+        rel=1e-4,
+    )
+
 
 def test_flex_rlt_policy_and_package_exports():
     """FlexRLTMLPPolicy builds via model_type='flex_rlt_policy' and exports via flex_rlt pkg."""
