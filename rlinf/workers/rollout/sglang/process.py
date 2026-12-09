@@ -85,7 +85,14 @@ def _apply_embodied_keep_alive_from_env() -> None:
     raw = os.environ.get("SGLANG_TIMEOUT_KEEP_ALIVE")
     if not raw:
         return
-    keep_alive = int(raw)
+    try:
+        keep_alive = int(raw)
+    except ValueError:
+        get_logger().warning(
+            "Ignoring invalid SGLANG_TIMEOUT_KEEP_ALIVE=%r; expected a positive integer.",
+            raw,
+        )
+        return
     if keep_alive <= 0:
         return
 
@@ -426,53 +433,57 @@ class SGLangServerProcess:
 
         self._server_proc = proc
         self._server_port = http_port
-        if self._advertise_host is None:
-            import ray.util
+        try:
+            if self._advertise_host is None:
+                import ray.util
 
-            self._advertise_host = ray.util.get_node_ip_address()
+                self._advertise_host = ray.util.get_node_ip_address()
 
-        if self._node_rank == 0:
-            try:
-                # Readiness is probed from this process; loopback is
-                # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
-                _wait_for_http_health(
-                    host="127.0.0.1",
-                    port=http_port,
-                    is_alive=lambda: self._server_proc.is_alive(),
+            if self._node_rank == 0:
+                try:
+                    # Readiness is probed from this process; loopback is
+                    # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
+                    _wait_for_http_health(
+                        host="127.0.0.1",
+                        port=http_port,
+                        is_alive=lambda: self._server_proc.is_alive(),
+                    )
+                except RuntimeError as e:
+                    # If the child exited, include the error it wrote to the
+                    # pipe (launch_server level only; scheduler tracebacks are
+                    # in this log).
+                    child_failure = self.poll_child_failure()
+                    self._log_error(f"sglang server failed to become healthy: {e!r}")
+                    self.terminate()
+                    if child_failure is not None:
+                        exitcode, child_error = child_failure
+                        raise RuntimeError(
+                            f"{e} Child process exited with code {exitcode}: "
+                            f"{child_error or '<no exception captured>'}. See the "
+                            f"worker log for the child's full traceback."
+                        ) from e
+                    raise
+                self._log_info(f"sglang server ready at {self.get_server_url()}")
+                return
+
+            # Non-entry: launch_server never returns here and readiness is the
+            # entry's /health; only check that the child survived spawn.
+            time.sleep(2.0)
+            if not proc.is_alive():
+                msg = (
+                    f"sglang server subprocess on node_rank {self._node_rank} of "
+                    f"{self._nnodes} exited during spawn; see the worker log."
                 )
-            except RuntimeError as e:
-                # If the child exited, include the error it wrote to the
-                # pipe (launch_server level only; scheduler tracebacks are
-                # in this log).
-                child_failure = self.poll_child_failure()
-                self._log_error(f"sglang server failed to become healthy: {e!r}")
+                self._log_error(msg)
                 self.terminate()
-                if child_failure is not None:
-                    exitcode, child_error = child_failure
-                    raise RuntimeError(
-                        f"{e} Child process exited with code {exitcode}: "
-                        f"{child_error or '<no exception captured>'}. See the "
-                        f"worker log for the child's full traceback."
-                    ) from e
-                raise
-            self._log_info(f"sglang server ready at {self.get_server_url()}")
-            return
-
-        # Non-entry: launch_server never returns here and readiness is the
-        # entry's /health; only check that the child survived spawn.
-        time.sleep(2.0)
-        if not proc.is_alive():
-            msg = (
-                f"sglang server subprocess on node_rank {self._node_rank} of "
-                f"{self._nnodes} exited during spawn; see the worker log."
+                raise RuntimeError(msg)
+            self._log_info(
+                f"sglang server node_rank={self._node_rank}/{self._nnodes} spawned; "
+                f"readiness is delegated to the entry node's /health."
             )
-            self._log_error(msg)
+        except BaseException:
             self.terminate()
-            raise RuntimeError(msg)
-        self._log_info(
-            f"sglang server node_rank={self._node_rank}/{self._nnodes} spawned; "
-            f"readiness is delegated to the entry node's /health."
-        )
+            raise
 
     def is_child_alive(self) -> bool:
         """Whether the sglang server subprocess is still running."""

@@ -15,6 +15,7 @@
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -61,6 +62,7 @@ class EmbodiedRunner:
     session_router = None
     _session_rollout_offload = False
     _session_stopped = False
+    _log_stopped = False
 
     def __init__(
         self,
@@ -93,6 +95,7 @@ class EmbodiedRunner:
         )
         self._session_stopped = False
         self._session_serve_handles: list[Handle] = []
+        self._log_stopped = False
         self.env = env
         self.critic = critic
         self.reward = reward
@@ -233,7 +236,7 @@ class EmbodiedRunner:
             ).wait()
             self._session_serve_handles = [
                 self.session_server.execute_on(rank).wait_until_stopped()
-                for rank in range(len(self.session_server._workers))
+                for rank in range(len(self.session_server.worker_info_list))
             ]
         env_handle.wait()
         if self.session_server is not None:
@@ -277,6 +280,15 @@ class EmbodiedRunner:
             time.sleep(0.05)
         return handle.wait()
 
+    def _offload_rollout_after_step(self) -> None:
+        if sys.exc_info()[0] is None:
+            self.rollout.offload_model().wait()
+            return
+        try:
+            self.rollout.offload_model().wait()
+        except BaseException as exc:
+            self.logger.warning(f"Rollout offload failed during error unwind: {exc!r}")
+
     def evaluate(self):
         if self._session_rollout_offload:
             self.rollout.reload_model().wait()
@@ -298,7 +310,7 @@ class EmbodiedRunner:
             if self._session_rollout_offload and not self.cfg.runner.get(
                 "only_eval", False
             ):
-                self.rollout.offload_model().wait()
+                self._offload_rollout_after_step()
         finalized = (
             self.env.execute_on(0)
             .finalize_eval_results(env_results, step=self.global_step)
@@ -512,7 +524,9 @@ class EmbodiedRunner:
                         session_metrics.get("session_server/forward_time_total_s", 0.0)
                         / forward_count
                     )
-                rollout_metrics.update(session_metrics)
+                rollout_metrics.update(
+                    {f"rollout/{k}": v for k, v in session_metrics.items()}
+                )
         training_metrics = {
             f"train/{k}": v
             for k, v in self._aggregate_numeric_metrics(actor_training_metrics).items()
@@ -580,6 +594,7 @@ class EmbodiedRunner:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             self._session_stopped = True
+            serve_handles = list(getattr(self, "_session_serve_handles", ()))
             self._session_serve_handles = []
             steps = [
                 (
@@ -588,6 +603,13 @@ class EmbodiedRunner:
                 ),
                 ("session_server.stop", lambda: self.session_server.stop().wait()),
             ]
+            for idx, serve_handle in enumerate(serve_handles):
+                steps.append(
+                    (
+                        f"session_server.wait_until_stopped[{idx}]",
+                        serve_handle.wait,
+                    )
+                )
             if self.session_router is not None:
                 steps.append(
                     ("session_router.stop", lambda: self.session_router.stop().wait())
@@ -605,10 +627,12 @@ class EmbodiedRunner:
             self.logger.warning(f"Teardown step metric_logger.finish failed: {exc!r}")
             errors.append(exc)
 
-        self.log_queue.put(None)
-        self.log_queue.join()
-        self.log_thread.join(timeout=1.0)
-        if errors:
+        if not self._log_stopped:
+            self._log_stopped = True
+            self.log_queue.put(None)
+            self.log_queue.join()
+            self.log_thread.join(timeout=1.0)
+        if errors and sys.exc_info()[0] is None:
             raise errors[0]
 
     def _should_profile_step(self, step_idx: int) -> bool:
@@ -701,7 +725,7 @@ class EmbodiedRunner:
                             reward_handle.wait()
                     finally:
                         if self._session_rollout_offload:
-                            self.rollout.offload_model().wait()
+                            self._offload_rollout_after_step()
 
                 # compute advantages and returns.
                 with self.timer("cal_adv_and_returns"):
@@ -804,7 +828,7 @@ class EmbodiedRunner:
                             reward_handle.wait()
                 finally:
                     if self._session_rollout_offload:
-                        self.rollout.offload_model().wait()
+                        self._offload_rollout_after_step()
 
                 env_bootstrap_handle: Handle | None = None
                 if self.overlap_env_bootstrap and _step + 1 < self.max_steps:

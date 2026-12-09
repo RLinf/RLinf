@@ -1,7 +1,7 @@
 具身 Rollout 模型（SGLang）
 ===========================
 
-将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。完成注册后，``SGLangWorker`` 在每个 GPU 组上拉起一个 SGLang server 子进程，``SessionServerWorker`` 在 CPU 侧运行你的 SGLang 适配器，通过 HTTP 交换观测与动作块，不在 session server 中加载模型权重。
+将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。完成注册后，``SGLangWorker`` 在每个 GPU 组上拉起一个 SGLang server 子进程，``SessionServerWorker`` 在 CPU 侧运行你的 SGLang 适配器，通过 Ray channel 与 env worker 交换观测和动作块，并通过 HTTP 向 SGLang server 转发推理请求，不在 session server 中加载模型权重。
 
 全文分为两部分：
 
@@ -39,7 +39,7 @@
      - 设置 ``rollout.rollout_backend: sglang``、``serving_mode: embodied``、``backend_type: server`` 与 ``session_server.enable: true``。
    * - 6. 本地验证
      - 本地 CPU 脚本与小规模评测
-     - 在 CPU 上检查注册、编码与解码，再用 4 个并行环境联调 GPU 评测。
+     - 在 CPU 上检查注册、编码与解码，再运行小规模 GPU 评测。
 
 第一部分：适配新模型
 --------------------

@@ -40,14 +40,12 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
       **1. Install**
 
-      Install LIBERO and DreamZero dependencies, and export ``DREAMZERO_PATH`` if ``RLinf/dreamzero`` is not already in the environment:
+      Install LIBERO and DreamZero dependencies (this also installs ``RLinf/dreamzero`` into ``.venv-dreamzero``):
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git ./RLinf-dreamzero && cd ./RLinf-dreamzero
          bash requirements/install.sh embodied --env libero --model dreamzero --venv .venv-dreamzero && source .venv-dreamzero/bin/activate
-         git clone https://github.com/RLinf/dreamzero.git ../dreamzero
-         export DREAMZERO_PATH="$PWD/../dreamzero"
 
       Install the SGLang branch tracking DreamZero serving (`sgl-project/sglang#30679 <https://github.com/sgl-project/sglang/pull/30679>`_) with the ``diffusion`` extra:
 

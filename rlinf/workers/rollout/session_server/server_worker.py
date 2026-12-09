@@ -283,21 +283,19 @@ class SessionServerWorker(Worker):
         )
 
     def _init_embodied_entry(self) -> None:
-        from rlinf.utils.placement import EmbodiedComponentPlacement
-
-        placement = EmbodiedComponentPlacement(self._cfg, Cluster())
         configured_concurrency = OmegaConf.select(
             self._cfg, "session_server.max_concurrent_requests", default=None
         )
-        default_concurrency = max(
-            2,
-            placement.get_world_size("rollout") * placement.rollout_dp_size * 2,
-        )
-        max_concurrent_requests = (
-            default_concurrency
-            if configured_concurrency is None
-            else int(configured_concurrency)
-        )
+        if configured_concurrency is None:
+            from rlinf.utils.placement import EmbodiedComponentPlacement
+
+            placement = EmbodiedComponentPlacement(self._cfg, Cluster())
+            max_concurrent_requests = max(
+                2,
+                placement.get_world_size("rollout") * placement.rollout_dp_size * 2,
+            )
+        else:
+            max_concurrent_requests = int(configured_concurrency)
         default_retries = 5 if self._only_eval else 0
         http_max_retries = int(
             OmegaConf.select(
@@ -365,8 +363,8 @@ class SessionServerWorker(Worker):
                 keepalive_timeout_s=max(1.0, float(self._keep_alive_s) - 1.0),
             )
         elif self._transport == "channel":
-            req_name = getattr(self._req_channel, "_channel_name", None)
-            resp_name = getattr(self._resp_channel, "_channel_name", None)
+            req_name = getattr(self._req_channel, "name", None)
+            resp_name = getattr(self._resp_channel, "name", None)
             return SessionEndpointSpec(
                 rank=self._server_index,
                 node_rank=node_rank,
@@ -539,25 +537,23 @@ class SessionServerWorker(Worker):
                 ),
                 size_fn=estimate_payload_bytes,
             )
-        if self._transport == "channel":
-            if req_channel is None or resp_channel is None:
-                raise ValueError(
-                    "Embodied channel transport requires req_channel and resp_channel"
-                )
-            if self._channel_server_task is not None:
-                raise RuntimeError("Channel server loop is already running")
-            self._req_channel = req_channel
-            self._resp_channel = resp_channel
-            self._stopping = False
-            self._serve_error = None
-            self._fatal_error = None
-            self._channel_server_task = asyncio.create_task(self._run_channel_loop())
-        elif self._transport == "http":
-            await self._start_http_server()
-        else:
+        if self._transport != "channel":
             raise ValueError(
-                f"Unsupported session_server.transport: {self._transport!r}"
+                "Embodied SessionServerWorker requires transport='channel', "
+                f"got {self._transport!r}"
             )
+        if req_channel is None or resp_channel is None:
+            raise ValueError(
+                "Embodied channel transport requires req_channel and resp_channel"
+            )
+        if self._channel_server_task is not None:
+            raise RuntimeError("Channel server loop is already running")
+        self._req_channel = req_channel
+        self._resp_channel = resp_channel
+        self._stopping = False
+        self._serve_error = None
+        self._fatal_error = None
+        self._channel_server_task = asyncio.create_task(self._run_channel_loop())
 
     async def wait_until_stopped(self) -> None:
         """Wait until the active serving loop exits and surface any fatal error.
@@ -654,9 +650,16 @@ class SessionServerWorker(Worker):
                 req_id=request.req_id,
                 error=f"{type(exc).__name__}: {exc}",
             )
-        await self._resp_channel.put(
-            response, key=request.req_id, async_op=True
-        ).async_wait()
+        resp_key = request.resp_key or request.req_id
+        try:
+            await self._resp_channel.put(
+                response, key=resp_key, async_op=True
+            ).async_wait()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            self._fail_serving(f"response channel put (req_id={request.req_id!r})", exc)
+            raise
 
     async def _handle_embodied_train(
         self,

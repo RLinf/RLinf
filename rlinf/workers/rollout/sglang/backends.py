@@ -415,24 +415,32 @@ class SGLangServerBackend(RolloutBackend):
 
     async def async_shutdown(self) -> None:
         """Close the HTTP session cleanly and terminate the server subprocess."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
-        if self._process is not None:
-            self._process.terminate()
-            self._process = None
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                await client.aclose()
+        finally:
+            if self._process is not None:
+                proc = self._process
+                self._process = None
+                proc.terminate()
 
     def shutdown(self) -> None:
-        if self._client is not None:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._client.aclose())
-            except RuntimeError:
-                asyncio.run(self._client.aclose())
-            self._client = None
-        if self._process is not None:
-            self._process.terminate()
-            self._process = None
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(client.aclose())
+                except RuntimeError:
+                    asyncio.run(client.aclose())
+        finally:
+            if self._process is not None:
+                proc = self._process
+                self._process = None
+                proc.terminate()
 
 
 def make_backend(

@@ -3404,6 +3404,10 @@ def test_embodied_keep_alive_env_forwards_to_uvicorn_config(monkeypatch):
 
     assert captured == [120, 45]
 
+    # Non-integer env values are ignored safely without raising.
+    monkeypatch.setenv("SGLANG_TIMEOUT_KEEP_ALIVE", "not-an-int")
+    _apply_embodied_keep_alive_from_env()
+
 
 def test_embodied_sglang_process_reports_child_error_and_closes_ready_pipe(monkeypatch):
     import sys
@@ -3493,16 +3497,45 @@ def test_embodied_sglang_process_reports_child_error_and_closes_ready_pipe(monke
     assert pipe.closed is True
     assert sp._ready_pipe is None
 
+    # async_shutdown terminates subprocess even when HTTP client aclose raises.
+    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
+
+    terminated: list[str] = []
+
+    class _FailingClient:
+        async def aclose(self):
+            raise RuntimeError("close failed")
+
+    class _RecordingProc:
+        def terminate(self):
+            terminated.append("terminated")
+
+    backend = SGLangServerBackend.__new__(SGLangServerBackend)
+    backend._client = _FailingClient()
+    backend._process = _RecordingProc()
+    with pytest.raises(RuntimeError, match="close failed"):
+        asyncio.run(backend.async_shutdown())
+    assert terminated == ["terminated"]
+    assert backend._process is None
+
 
 def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
+    import contextlib
+
+    from rlinf.scheduler.hardware import AcceleratorType
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
     calls: list[tuple[str, object]] = []
     offloaded_set: set[str] = set()
 
     class _TagBackend:
+        def __init__(self):
+            self.fail_offload = False
+
         async def offload(self, tags=None):
             calls.append(("offload", tags))
+            if self.fail_offload:
+                raise RuntimeError("offload failed mid-way")
             if tags is None:
                 offloaded_set.update({"transformer", "vae"})
             else:
@@ -3512,16 +3545,30 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
         async def onload(self, tags=None):
             calls.append(("onload", tags))
             if tags is None:
+                resumed = sorted(offloaded_set)
                 offloaded_set.clear()
             else:
+                resumed = sorted(tag for tag in tags if tag in offloaded_set)
                 offloaded_set.difference_update(tags)
-            return {"offloaded": sorted(offloaded_set)}
+            return {"resumed": resumed, "offloaded": sorted(offloaded_set)}
+
+        async def sync_weights(self, pause_mode=None):
+            calls.append(("sync_weights", pause_mode))
+            return {"version": 9}
 
     worker = SGLangWorker.__new__(SGLangWorker)
     worker._is_model_instance_entry = True
     worker._backend = _TagBackend()
     worker._is_offloaded = False
     worker._fully_offloaded = False
+    worker.enable_offload = False
+    worker.weight_reload = "sync"
+    worker._pause_mode = None
+    worker._weight_version = 0
+    worker._session_server_enabled = True
+    worker._accelerator_type = AcceleratorType.NO_ACCEL
+    worker._timer_metrics = {}
+    worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
 
     async def _run():
         await worker.offload_model(tags=["transformer"])
@@ -3529,7 +3576,10 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
         await worker.offload_model(tags=["vae"])
         await worker.offload_model()
         assert worker._is_offloaded is True and worker._fully_offloaded is True
-        # Full offload is now idempotent.
+        # Empty partial resume keeps _fully_offloaded=True.
+        await worker.reload_model(tags=["nonexistent"])
+        assert worker._is_offloaded is True and worker._fully_offloaded is True
+        # Full offload is still idempotent.
         await worker.offload_model()
         await worker.reload_model(tags=["transformer"])
         assert worker._is_offloaded is True and worker._fully_offloaded is False
@@ -3537,6 +3587,15 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
         assert worker._is_offloaded is False and worker._fully_offloaded is False
         # Full reload is now idempotent.
         await worker.reload_model()
+
+        # Mid-offload failure latches _is_offloaded=True and sync reloads even with enable_offload=False.
+        worker._backend.fail_offload = True
+        with pytest.raises(RuntimeError, match="offload failed mid-way"):
+            await worker.offload_model()
+        assert worker._is_offloaded is True and worker._fully_offloaded is False
+        worker._backend.fail_offload = False
+        assert await worker.sync_model_from_actor() == 9
+        assert worker._is_offloaded is False
 
         # Non-entry ranks never invoke backend offload/onload.
         worker._is_model_instance_entry = False
@@ -3549,8 +3608,12 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
         ("offload", ["transformer"]),
         ("offload", ["vae"]),
         ("offload", None),
+        ("onload", ["nonexistent"]),
         ("onload", ["transformer"]),
         ("onload", ["vae"]),
+        ("offload", None),
+        ("onload", None),
+        ("sync_weights", None),
     ]
 
 

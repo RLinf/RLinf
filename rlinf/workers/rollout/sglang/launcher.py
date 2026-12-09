@@ -184,17 +184,23 @@ def launch_sglang_session_server(
             or default_router_group_name
         )
         router_node_rank = 0 if router_node_group is not None else rollout_node_ranks[0]
+        default_router_cfg = OmegaConf.create(
+            {
+                "type": "sglang",
+                "policy": "manual" if task_type == "agentic" else "round_robin",
+                "disable_retries": True,
+                "disable_health_check": True,
+                "request_timeout_secs": 1800 if task_type == "agentic" else 600,
+            }
+        )
+        effective_router_cfg = (
+            OmegaConf.merge(default_router_cfg, router_cfg)
+            if router_cfg is not None
+            else default_router_cfg
+        )
         session_router = SGLangRouterWorker.create_group(
             config=cfg,
-            router_cfg=router_cfg
-            if router_cfg is not None
-            else OmegaConf.create(
-                {
-                    "policy": "round_robin",
-                    "disable_retries": True,
-                    "disable_health_check": True,
-                }
-            ),
+            router_cfg=effective_router_cfg,
         ).launch(
             cluster=cluster,
             name=router_group_name,

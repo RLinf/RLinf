@@ -1690,7 +1690,7 @@ def validate_embodied_cfg(cfg):
                 "Embodied SGLang requires session_server.enable=true, got "
                 f"{cfg.session_server.enable!r}."
             )
-        validate_session_server_cfg(cfg)
+    validate_session_server_cfg(cfg)
     only_eval = (
         cfg.runner.get("only_eval", False)
         or cfg.runner.get("task_type") == "embodied_eval"
@@ -3163,6 +3163,11 @@ def resolve_session_task_type(
 
 
 def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
+    if cfg.session_server.transport != "channel":
+        raise ValueError(
+            "session_server.enable requires session_server.transport "
+            f"'channel' for embodied tasks, found {cfg.session_server.transport!r}."
+        )
     if not only_eval and cfg.session_server.http_max_retries != 0:
         raise ValueError(
             "Embodied SGLang training requires session_server.http_max_retries=0, "
@@ -3191,6 +3196,11 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
             router_cfg.log_level = router_cfg.get("log_level", "warn")
 
     if cfg.rollout.router.enable:
+        if cfg.rollout.router.type != "sglang":
+            raise ValueError(
+                f"rollout.router.type must be 'sglang' when "
+                f"rollout.router.enable is true, found {cfg.rollout.router.type!r}."
+            )
         allowed_policies = ("round_robin", "random", "manual", "cache_aware")
         if cfg.rollout.router.policy not in allowed_policies:
             raise ValueError(
@@ -3222,6 +3232,13 @@ def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -
                 f"than rollout.router.pool_idle_timeout_secs "
                 f"({router_pool_idle}) to avoid ECONNRESET on pooled idle "
                 "connections."
+            )
+        try:
+            import sglang_router  # noqa: F401
+        except ImportError:
+            raise ValueError(
+                "rollout.router.type 'sglang' requires the sglang_router "
+                "package; install it in the training environment."
             )
 
 
@@ -3502,6 +3519,12 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "and a value of 1 or less leaves them no keepalive window."
         )
 
+    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
+    if rollout_backend is not None and rollout_backend != "sglang":
+        raise ValueError(
+            f"session_server.enable requires rollout.rollout_backend 'sglang', "
+            f"found {rollout_backend!r}."
+        )
     backend_type = OmegaConf.select(
         cfg, "rollout.sglang.backend_type", default="engine"
     )
@@ -3895,7 +3918,8 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         cfg = validate_searchr1_cfg(cfg)
 
     cfg = validate_async_agent_cfg(cfg)
-    cfg = validate_session_server_cfg(cfg)
+    if cfg.runner.task_type != "embodied":
+        cfg = validate_session_server_cfg(cfg)
     return cfg
 
 

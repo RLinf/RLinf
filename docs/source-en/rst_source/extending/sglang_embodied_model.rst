@@ -1,7 +1,7 @@
 Embodied Rollout Model (SGLang)
 ===============================
 
-Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangWorker`` runs one SGLang server subprocess per GPU group, and ``SessionServerWorker`` runs your SGLang adapter on CPU to exchange observations and action chunks over HTTP without loading model weights inside the session server.
+Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangWorker`` runs one SGLang server subprocess per GPU group, and ``SessionServerWorker`` runs your SGLang adapter on CPU, exchanging observations and action chunks with env workers over Ray channels and forwarding inference requests to the SGLang servers over HTTP without loading model weights inside the session server.
 
 This guide has two parts:
 
@@ -39,7 +39,7 @@ At a Glance
      - Set ``rollout.rollout_backend: sglang``, ``serving_mode: embodied``, ``backend_type: server``, and ``session_server.enable: true``.
    * - 6. Verify locally
      - Standalone CPU script and small eval run
-     - Check registration, request encoding, and response decoding on CPU, then run with 4 parallel environments.
+     - Check registration, request encoding, and response decoding on CPU, then run a small GPU evaluation.
 
 Part One: Adapting a New Model
 ------------------------------

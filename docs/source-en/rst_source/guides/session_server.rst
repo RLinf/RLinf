@@ -19,19 +19,19 @@ When to Use It
    * - **Keep default when**
      - You use a synchronous/evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes.
    * - **What starts**
-     - ``session_server.num_servers`` HTTP servers on rollout nodes, ``payload_shards`` payload channels per server, and one shared SGLang router.
+     - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and one shared SGLang router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
 
 Enable and Launch
 -----------------
 
-Add ``session_server.enable: true`` to an asynchronous agentic config:
+The setup below applies to **agentic** tasks (embodied SGLang runs enable the session server automatically over ``transport: channel``). Add ``session_server.enable: true`` to an asynchronous agentic config:
 
 .. code-block:: yaml
 
    session_server:
      enable: true
 
-Startup config validation requires:
+Startup config validation for agentic tasks requires:
 
 .. list-table::
    :header-rows: 1
@@ -42,7 +42,7 @@ Startup config validation requires:
    * - ``runner.async_mode`` & Actor
      - ``True`` with a Megatron or FSDP actor
    * - ``session_server.transport``
-     - ``http`` (default for agentic tasks; embodied tasks default to ``channel``)
+     - ``http`` (required for agentic tasks; embodied tasks require ``channel``)
    * - ``rollout.router.enable``
      - ``True`` (default for agentic tasks)
    * - ``rollout.sglang.backend_type``

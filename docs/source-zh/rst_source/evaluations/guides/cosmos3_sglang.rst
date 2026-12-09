@@ -94,13 +94,17 @@ Cosmos3 SGLang 评测
 
    .. tab-item:: Cosmos3-Nano（Hugging Face）
 
-      **1. 激活环境**
+      **1. 安装环境与准备资源**
 
-      激活 :doc:`Cosmos3 监督微调 <../../examples/embodied/sft_cosmos3>` 中创建的 ``.venv``：
+      安装原生 Hugging Face Cosmos3 环境并下载 Wan 2.2 VAE 权重（如果已在 :doc:`Cosmos3 监督微调 <../../examples/embodied/sft_cosmos3>` 中建好 ``.venv``，直接执行 ``source .venv/bin/activate`` 即可）：
 
       .. code-block:: bash
 
-         source .venv/bin/activate
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 568478a2632d63556d4910e61c42f125086884aa \
+           --local-dir ./assets/Wan2.2-TI2V-5B
 
       **2. 启动评测**
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import signal
+import sys
 import time
 import typing
 
@@ -98,7 +99,7 @@ class EmbodiedEvalRunner:
             ).wait()
             self._session_serve_handles = [
                 self.session_server.execute_on(rank).wait_until_stopped()
-                for rank in range(len(self.session_server._workers))
+                for rank in range(len(self.session_server.worker_info_list))
             ]
         env_handle.wait()
         if self.session_server is not None:
@@ -187,6 +188,7 @@ class EmbodiedEvalRunner:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
             self._session_stopped = True
+            serve_handles = list(getattr(self, "_session_serve_handles", ()))
             self._session_serve_handles = []
             steps = [
                 (
@@ -195,6 +197,13 @@ class EmbodiedEvalRunner:
                 ),
                 ("session_server.stop", lambda: self.session_server.stop().wait()),
             ]
+            for idx, serve_handle in enumerate(serve_handles):
+                steps.append(
+                    (
+                        f"session_server.wait_until_stopped[{idx}]",
+                        serve_handle.wait,
+                    )
+                )
             if self.session_router is not None:
                 steps.append(
                     ("session_router.stop", lambda: self.session_router.stop().wait())
@@ -211,7 +220,7 @@ class EmbodiedEvalRunner:
         except BaseException as exc:
             self.logger.warning(f"Teardown step metric_logger.finish failed: {exc!r}")
             errors.append(exc)
-        if errors:
+        if errors and sys.exc_info()[0] is None:
             raise errors[0]
 
     def run(self):

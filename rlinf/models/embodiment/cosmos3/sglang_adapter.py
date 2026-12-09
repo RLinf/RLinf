@@ -164,7 +164,9 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             raise ValueError(
                 "Cosmos3 native replay selects the action head by domain_name; leave domain_id unset"
             )
-        if float(model_cfg.action_fps) != float(model_cfg.fps):
+        action_fps = model_cfg.get("action_fps")
+        fps = model_cfg.get("fps")
+        if action_fps is None or fps is None or float(action_fps) != float(fps):
             raise ValueError("Cosmos3 native replay requires action_fps=fps")
         if int(model_cfg.action_dim) != 7 or int(model_cfg.raw_action_dim) != 10:
             raise ValueError(

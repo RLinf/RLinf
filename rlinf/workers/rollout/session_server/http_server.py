@@ -21,7 +21,6 @@ environments that do not install HTTP server extras.
 
 from __future__ import annotations
 
-import pickle
 from typing import Any
 
 import uvicorn
@@ -93,61 +92,6 @@ def build_http_server(
         body = await raw_request.json()
         return _to_fastapi_response(
             await worker._require_agentic_entry().abort(group_id, body)
-        )
-
-    @app.post("/v1/embodied/step")
-    async def handle_embodied_step(raw_request: Request):
-        import msgpack
-
-        body = msgpack.unpackb(await raw_request.body(), raw=False)
-        try:
-            policy_input = pickle.loads(body["policy_input"])
-            actions = await worker._handle_embodied_train(
-                policy_input,
-                stage_id=body.get("stage_id"),
-                routing_key=body.get("routing_key"),
-                caller_rank=body.get("caller_rank"),
-            )
-            payload = {
-                "actions": (
-                    None
-                    if actions is None
-                    else pickle.dumps(actions, protocol=pickle.HIGHEST_PROTOCOL)
-                ),
-                "error": None,
-            }
-        except Exception as exc:
-            payload = {"actions": None, "error": f"{type(exc).__name__}: {exc}"}
-        return Response(
-            content=msgpack.packb(payload, use_bin_type=True),
-            status_code=200,
-            media_type="application/msgpack",
-        )
-
-    @app.post("/v1/embodied/eval")
-    async def handle_embodied_eval(raw_request: Request):
-        import msgpack
-
-        body = msgpack.unpackb(await raw_request.body(), raw=False)
-        try:
-            obs = pickle.loads(body["obs"])
-            actions = await worker._handle_embodied_eval(
-                obs,
-                stage_id=body.get("stage_id"),
-                reset=bool(body.get("reset", False)),
-                routing_key=body.get("routing_key"),
-                caller_rank=body.get("caller_rank"),
-            )
-            payload = {
-                "actions": pickle.dumps(actions, protocol=pickle.HIGHEST_PROTOCOL),
-                "error": None,
-            }
-        except Exception as exc:
-            payload = {"actions": None, "error": f"{type(exc).__name__}: {exc}"}
-        return Response(
-            content=msgpack.packb(payload, use_bin_type=True),
-            status_code=200,
-            media_type="application/msgpack",
         )
 
     @app.get("/health")

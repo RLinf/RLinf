@@ -94,13 +94,17 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
    .. tab-item:: Cosmos3-Nano (Hugging Face)
 
-      **1. Activate Environment**
+      **1. Install and Prepare Assets**
 
-      Activate ``.venv`` created in :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>`:
+      Install the native Hugging Face Cosmos3 environment and download the Wan 2.2 VAE checkpoint (if you already created ``.venv`` in :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>`, skip installation and run ``source .venv/bin/activate``):
 
       .. code-block:: bash
 
-         source .venv/bin/activate
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
+         hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+           --revision 568478a2632d63556d4910e61c42f125086884aa \
+           --local-dir ./assets/Wan2.2-TI2V-5B
 
       **2. Launch Evaluation**
 

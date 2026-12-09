@@ -398,7 +398,12 @@ class SGLangWorker(Worker):
                 f"got {visible_devices}; group rollout placement per instance"
             )
 
-        server_args = OmegaConf.to_container(sglang_cfg.server, resolve=True)
+        raw_server_cfg = sglang_cfg.get("server", None)
+        if raw_server_cfg is None:
+            raise ValueError(
+                "Embodied SGLang requires a rollout.sglang.server configuration block."
+            )
+        server_args = OmegaConf.to_container(raw_server_cfg, resolve=True)
         server_args["num_gpus"] = num_gpus
         needs_rlinf_patch = bool(
             not self.only_eval
@@ -572,20 +577,24 @@ class SGLangWorker(Worker):
         else:
             await self._backend.initialize()
         self.log_info(f"SGLang worker {self._rank} initialized.")
-        if self._server_type == "srt":
-            if self.weight_reload == "sync":
-                if self._cfg_rollout.validate_weight:
-                    await self._validate_weight_at_first()
-                if self._placement.is_collocated:
-                    await self.offload_engine()
-                if self._use_auto_scheduler:
-                    asyncio.create_task(self._scheduler.main_loop())
-            elif self.weight_reload == "cpu":
-                if self._placement.is_collocated:
-                    await self.offload_engine()
-        else:
-            if self.enable_offload and not self.only_eval:
-                await self.offload_model()
+        try:
+            if self._server_type == "srt":
+                if self.weight_reload == "sync":
+                    if self._cfg_rollout.validate_weight:
+                        await self._validate_weight_at_first()
+                    if self._placement.is_collocated:
+                        await self.offload_engine()
+                    if self._use_auto_scheduler:
+                        asyncio.create_task(self._scheduler.main_loop())
+                elif self.weight_reload == "cpu":
+                    if self._placement.is_collocated:
+                        await self.offload_engine()
+            else:
+                if self.enable_offload and not self.only_eval:
+                    await self.offload_model()
+        except BaseException:
+            self._shutdown_backend_quietly()
+            raise
 
     async def _initialize_multi_node_server_backend(self) -> None:
         """Server-backend init with instance-wide readiness signaling.
@@ -691,7 +700,13 @@ class SGLangWorker(Worker):
             or self._fully_offloaded
         ):
             return
-        res = await self._backend.offload(tags=tags)
+        try:
+            res = await self._backend.offload(tags=tags)
+        except BaseException:
+            # Partial offload may already have moved modules before failing.
+            self._is_offloaded = True
+            self._fully_offloaded = False
+            raise
         if tags is None:
             self._is_offloaded = True
             self._fully_offloaded = True
@@ -711,11 +726,16 @@ class SGLangWorker(Worker):
         ):
             return
         res = await self._backend.onload(tags=tags)
-        self._fully_offloaded = False
         if tags is None:
             self._is_offloaded = False
-        elif isinstance(res, dict) and "offloaded" in res:
-            self._is_offloaded = bool(res["offloaded"])
+            self._fully_offloaded = False
+        elif isinstance(res, dict):
+            if "offloaded" in res:
+                self._is_offloaded = bool(res["offloaded"])
+            if not self._is_offloaded or bool(res.get("resumed")):
+                self._fully_offloaded = False
+        else:
+            self._fully_offloaded = False
 
     async def abort_generation(self):
         """Abort the generation."""
@@ -742,7 +762,7 @@ class SGLangWorker(Worker):
             raise RuntimeError("Standalone evaluation has no actor to synchronize")
         if not self._is_model_instance_entry:
             return None
-        if self.enable_offload:
+        if self.enable_offload or self._is_offloaded:
             await self.reload_model()
         result = await self._backend.sync_weights(pause_mode=self._pause_mode)
         if isinstance(result, dict) and "version" in result:

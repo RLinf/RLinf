@@ -25,9 +25,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Optional
 
 import torch
@@ -93,6 +94,7 @@ class EmbodiedInferRequest:
 
     req_id: str
     mode: Literal["train", "eval"]
+    resp_key: Optional[str] = None
     policy_input: Optional[PolicyInput] = None
     obs: Optional[dict[str, Any]] = None
     stage_id: Optional[int] = None
@@ -243,34 +245,102 @@ class ChannelSessionProxy(SessionProxy):
                 raise ValueError(
                     f"ChannelSessionProxy endpoint rank={spec.rank} is missing channels."
                 )
+            if getattr(spec.req_channel, "is_local", False) or getattr(
+                spec.resp_channel, "is_local", False
+            ):
+                raise ValueError(
+                    f"ChannelSessionProxy endpoint rank={spec.rank} requires "
+                    "distributed Ray channels, not LocalChannel."
+                )
+        self._free_slots: list[int] = []
+        self._next_slot: int = 0
+        self._allocated_keys: set[tuple[int, str]] = set()
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "endpoints": self.endpoints,
+            "_caller_rank": self._caller_rank,
+            "_caller_node_rank": self._caller_node_rank,
+            "_caller_bound": self._caller_bound,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.endpoints = state["endpoints"]
+        self._caller_rank = state["_caller_rank"]
+        self._caller_node_rank = state["_caller_node_rank"]
+        self._caller_bound = bool(state.get("_caller_bound", False))
+        self._free_slots = []
+        self._next_slot = 0
+        self._allocated_keys = set()
+
+    def _alloc_slot(self) -> int:
+        slot = self._next_slot
+        self._next_slot += 1
+        return slot
 
     async def _rpc(self, request: EmbodiedInferRequest) -> EmbodiedInferResponse:
         endpoint = self.select_endpoint(request.routing_key)
+        slot: Optional[int] = None
+        if request.resp_key is None:
+            slot = self._free_slots.pop() if self._free_slots else self._alloc_slot()
+            resp_key = f"caller:{self._caller_rank}:{slot}"
+            wire_request = replace(request, resp_key=resp_key)
+        else:
+            resp_key = request.resp_key
+            wire_request = request
+        self._allocated_keys.add((endpoint.rank, resp_key))
         await endpoint.req_channel.put(
-            request, key=endpoint.rank, async_op=True
+            wire_request, key=endpoint.rank, async_op=True
         ).async_wait()
+        matched = False
+        deadline = time.monotonic() + float(endpoint.request_timeout_s)
         try:
-            response = await asyncio.wait_for(
-                endpoint.resp_channel.get(
-                    key=request.req_id, async_op=True
-                ).async_wait(),
-                timeout=endpoint.request_timeout_s,
-            )
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(
+                        f"Timed out waiting for EmbodiedInferResponse "
+                        f"req_id={request.req_id!r}."
+                    )
+                response = await asyncio.wait_for(
+                    endpoint.resp_channel.get(key=resp_key, async_op=True).async_wait(),
+                    timeout=remaining,
+                )
+                if not isinstance(response, EmbodiedInferResponse):
+                    raise TypeError(
+                        f"Expected EmbodiedInferResponse for req_id={request.req_id!r}, "
+                        f"got {type(response).__name__}."
+                    )
+                if response.req_id != request.req_id:
+                    continue
+                matched = True
+                break
         finally:
-            if getattr(endpoint.resp_channel, "_local_channel", None) is not None:
-                endpoint.resp_channel.remove_key(request.req_id, async_op=False)
-            else:
-                endpoint.resp_channel.remove_key(request.req_id, async_op=True)
-        if not isinstance(response, EmbodiedInferResponse):
-            raise TypeError(
-                f"Expected EmbodiedInferResponse for req_id={request.req_id!r}, "
-                f"got {type(response).__name__}."
-            )
+            if not matched:
+                try:
+                    endpoint.resp_channel.remove_key(resp_key, async_op=True)
+                except BaseException:
+                    pass
+            if slot is not None:
+                self._free_slots.append(slot)
         if response.error is not None:
             raise RuntimeError(
                 f"Session server request failed (rank={endpoint.rank}): {response.error}"
             )
         return response
+
+    async def aclose(self) -> None:
+        endpoints_by_rank = {spec.rank: spec for spec in self.endpoints}
+        allocated = list(self._allocated_keys)
+        self._allocated_keys.clear()
+        self._free_slots.clear()
+        for rank, resp_key in allocated:
+            spec = endpoints_by_rank.get(rank)
+            if spec is not None and spec.resp_channel is not None:
+                try:
+                    spec.resp_channel.remove_key(resp_key, async_op=True)
+                except BaseException:
+                    pass
 
     async def embodied_step(
         self,
@@ -501,76 +571,6 @@ class HttpSessionProxy(SessionProxy):
         except (ValueError, AttributeError):
             message = None
         return str(message) if message else str(exc)
-
-    async def embodied_step(
-        self,
-        policy_input: PolicyInput,
-        *,
-        stage_id: Optional[int] = None,
-        routing_key: Optional[int] = None,
-    ) -> Optional[torch.Tensor]:
-        import pickle
-
-        endpoint = self.select_endpoint(routing_key)
-        client = self._client_for(endpoint)
-        response = await client.async_post(
-            "/v1/embodied/step",
-            {
-                "policy_input": pickle.dumps(
-                    policy_input, protocol=pickle.HIGHEST_PROTOCOL
-                ),
-                "stage_id": stage_id,
-                "routing_key": routing_key,
-                "caller_rank": self._bound_caller_rank,
-            },
-            msgpack=True,
-            response_msgpack=True,
-            timeout_s=endpoint.request_timeout_s,
-            max_retries=0,
-        )
-        if response.get("error") is not None:
-            raise RuntimeError(
-                f"Session server HTTP step failed (rank={endpoint.rank}): {response['error']}"
-            )
-        actions_blob = response.get("actions")
-        return None if actions_blob is None else pickle.loads(actions_blob)
-
-    async def embodied_eval(
-        self,
-        obs: dict[str, Any],
-        *,
-        stage_id: Optional[int] = None,
-        reset: bool = False,
-        routing_key: Optional[int] = None,
-    ) -> torch.Tensor:
-        import pickle
-
-        endpoint = self.select_endpoint(routing_key)
-        client = self._client_for(endpoint)
-        response = await client.async_post(
-            "/v1/embodied/eval",
-            {
-                "obs": pickle.dumps(obs, protocol=pickle.HIGHEST_PROTOCOL),
-                "stage_id": stage_id,
-                "reset": reset,
-                "routing_key": routing_key,
-                "caller_rank": self._bound_caller_rank,
-            },
-            msgpack=True,
-            response_msgpack=True,
-            timeout_s=endpoint.request_timeout_s,
-            max_retries=0,
-        )
-        if response.get("error") is not None:
-            raise RuntimeError(
-                f"Session server HTTP eval failed (rank={endpoint.rank}): {response['error']}"
-            )
-        actions_blob = response.get("actions")
-        if actions_blob is None:
-            raise RuntimeError(
-                "Session server returned no actions for HTTP eval request."
-            )
-        return pickle.loads(actions_blob)
 
     async def aclose(self) -> None:
         clients = list(self._clients.values())
