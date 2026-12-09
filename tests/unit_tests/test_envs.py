@@ -874,6 +874,32 @@ def behavior_sharded_slice(monkeypatch):
     return env, actors
 
 
+def test_behavior_final_chunk_only_sends_remaining_actions(behavior_sharded_slice):
+    env, _ = behavior_sharded_slice
+    env.cfg = SimpleNamespace(max_episode_steps=33)
+    env.max_episode_steps = torch.tensor(env.cfg.max_episode_steps)
+    env._fixed_eval = True
+    env._steps_since_reset = 0
+    env.ignore_terminations = env.auto_reset = False
+    env.reward_coef = 1.0
+    env._init_metrics()
+    sent_steps = []
+
+    def step_simulator(actions):
+        count = actions.shape[1]
+        sent_steps.append(count)
+        reward = torch.zeros(env.num_envs)
+        done = torch.zeros(env.num_envs, dtype=torch.bool)
+        step = (None, reward, done, done, [{} for _ in range(env.num_envs)])
+        return tuple([field] * count for field in step)
+
+    env.env_chunk_step = step_simulator
+    actions = torch.zeros(env.num_envs, 32, 23)
+    env.chunk_step(actions)
+    env.chunk_step(actions)
+    assert sent_steps == [32, 1]
+
+
 @pytest.mark.parametrize("batched", [False, True])
 def test_behavior_reset_selects_named_instances_and_clears_metrics(
     behavior_sharded_slice, batched
