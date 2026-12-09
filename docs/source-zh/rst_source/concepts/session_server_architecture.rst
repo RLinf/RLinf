@@ -1,9 +1,9 @@
 Session Server 架构
 ===================
 
-在 RLinf 中，session server 是多轮轨迹的统一数据面：它通过 HTTP（\ ``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``\ ）代理 SGLang Server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
+在 RLinf 中，session server 是多轮 Agent 与具身 SGLang 工作流共用的统一 rollout 数据面。在多轮 Agent 训练中，它通过 HTTP（``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``）代理 SGLang server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
 
-session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套 HTTP 代理与本地 Payload Channel。内置配置（\ ``session_server.enable: true``\ ）当前接入分离式异步 Runner（\ ``runner.async_mode: true``\ ）与 Megatron 或 FSDP Actor，用于多轮文本与工具调用 Agent 训练，下文即按这一端到端流程展开；如需接入其他 Actor 后端、有状态环境或同步/自定义 Runner，请参阅 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套服务组与本地 Payload Channel。多轮 Agent 训练在分离式异步 Runner（``runner.async_mode: true``）与 Megatron 或 FSDP Actor 上使用 HTTP 传输（``session_server.transport: http``），下文即按这一端到端流程展开；具身 SGLang 评测与 RL 训练复用同一套 worker 组并默认走 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。如需接入其他自定义 Runner，见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
 
 端到端架构
 ----------
@@ -88,15 +88,15 @@ Runner 按四个阶段编排 session server 的生命周期：
    * - 阶段
      - 编排职责
    * - **1. 启动进程**
-     - 在 rollout 节点上轮询启动 session server Worker 组，在首个 rollout 节点启动共享 SGLang Router，并为每个 session server 创建本地 Payload Channel。
+     - 在 rollout 节点上轮询启动单个多 rank 的 session server Worker 组；开启路由时，在首个 rollout 节点启动共享 SGLang Router。
    * - **2. 初始化服务**
-     - SGLang Server 就绪后将其地址注册进 Router，启动各 session server 并把服务地址传给 Agent Loop；首次权重同步后下发初始权重版本号，再启动采样。
+     - SGLang server 就绪后初始化 session server 组、按 rank 创建本地 Payload Channel，将推理服务地址注册进 Router 并以非阻塞方式启动服务，再生成与传输方式解耦的 session 代理句柄传给调用方（Agent Loop 或 Env Worker）；首次权重同步后下发初始权重版本号，随后启动采样。
    * - **3. 每步循环**
-     - 将 Payload Channel 传入 Actor 训练，同时监控 session server 服务句柄以便异常退出时及时终止训练；每次权重同步后刷新权重版本号，每步汇总指标。
+     - 将 Payload Channel 传入 Actor 训练，同时按 rank 监控各服务停止句柄，任一 rank 异常退出时立即终止训练；每次权重同步后刷新权重版本号，每步汇总指标。
    * - **4. 清理退出**
-     - 先停止全部 session server 并等待在途请求结束，再停止共享 Router。
+     - 先停止 session server 组并等待在途请求结束，再停止共享 Router。
 
-可参考 Search-R1 入口脚本（\ ``examples/agent/searchr1/train.py``\ ）了解进程启动方式以及内置异步 Runner 的端到端接线。在自定义 Runner 上进入正式训练前，先开启 ``session_server.verify_assembly: true`` 运行数步，确认轨迹逐字段装配与直连路径一致且本地 payload 无堆积。
+可参考 Search-R1（``examples/agent/searchr1/train.py``）与具身训练入口脚本（``examples/embodiment/train_embodied_agent.py``）了解统一 session server 组与可选 Router 的启动接线。在自定义 Runner 上进入正式训练前，先开启 ``session_server.verify_assembly: true`` 运行数步，确认轨迹逐字段装配与直连路径一致且本地 payload 无堆积。
 
 下一步
 ------

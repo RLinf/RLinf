@@ -26,7 +26,7 @@ from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.rollout.utils import (
     get_rollout_backend_worker,
-    launch_embodied_session_server,
+    launch_session_server,
 )
 
 mp.set_start_method("spawn", force=True)
@@ -53,7 +53,7 @@ def main(cfg) -> None:
     rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
         cluster, name=cfg.rollout.group_name, placement_strategy=rollout_placement
     )
-    session_server, session_router = launch_embodied_session_server(
+    session_server, session_router = launch_session_server(
         cfg, cluster, rollout_placement
     )
 

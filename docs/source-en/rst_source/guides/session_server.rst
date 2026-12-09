@@ -3,7 +3,7 @@ Session Server
 
 The session server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the buffer worker on node 0, the session server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
-If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first.
+If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first. For embodied SGLang evaluation and RL (which use ``session_server.transport: channel`` by default), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
 When to Use It
 --------------
@@ -41,6 +41,10 @@ Startup config validation requires:
      - Requirement
    * - ``runner.async_mode`` & Actor
      - ``True`` with a Megatron or FSDP actor
+   * - ``session_server.transport``
+     - ``http`` (default for agentic tasks; embodied tasks default to ``channel``)
+   * - ``rollout.router.enable``
+     - ``True`` (default for agentic tasks)
    * - ``rollout.sglang.backend_type``
      - ``server``
    * - ``rollout.pause_mode``
@@ -184,6 +188,9 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``enable``
         - ``False``
         - Enable the session server data plane.
+      * - ``transport``
+        - ``http`` (agentic) / ``channel`` (embodied)
+        - Caller transport: ``http`` for agentic tasks and ``/v1/chat/completions``; ``channel`` for zero-pickle embodied RPCs.
       * - ``num_servers``
         - ``1``
         - Number of session server workers, placed round-robin over rollout nodes.
@@ -196,6 +203,12 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``generate_timeout_s``
         - ``600``
         - Per-request timeout including weight-sync pauses; exceeding fails the run.
+      * - ``max_concurrent_requests``
+        - ``null``
+        - Optional per-server cap on concurrent in-flight requests (``>= 1`` or ``null`` for unlimited).
+      * - ``http_max_retries`` / ``http_retry_backoff_s``
+        - ``0`` (train) / ``5`` (eval); ``1.0`` s
+        - Retry limit and backoff for embodied backend HTTP calls; RL training keeps ``http_max_retries: 0``.
       * - ``per_task.<task>.generate_timeout_s``
         - ``generate_timeout_s``
         - Per-task override for the generate timeout.
@@ -227,6 +240,12 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Key
         - Default
         - Description
+      * - ``enable``
+        - ``True`` (agentic) / ``False`` (embodied)
+        - Launch the shared SGLang router (must stay ``True`` for agentic session server runs).
+      * - ``type``
+        - ``sglang``
+        - Router backend type (must be ``sglang``).
       * - ``policy``
         - ``manual``
         - ``manual`` or ``cache_aware``.
