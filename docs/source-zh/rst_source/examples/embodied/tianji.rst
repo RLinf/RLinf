@@ -19,10 +19,9 @@
          bash requirements/install.sh embodied --env tianji --install-rlinf
          source .venv/bin/activate
          export TIANJI_SDK_ROOT="$PWD/../tianji-runtime/sdk"
-         python toolkits/realworld_check/tianji_sdk.py install \
-           --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz" \
-           --sdk-root "$TIANJI_SDK_ROOT"
-         python toolkits/realworld_check/tianji_sdk.py check --sdk-root "$TIANJI_SDK_ROOT"
+         python toolkits/realworld_check/check_tianji.py --sdk install \
+           --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz"
+         python toolkits/realworld_check/check_tianji.py --sdk check
          python toolkits/realworld_check/check_tianji.py
 
       更换控制主机后，核对控制器 IP、左右 USB 串口及 V4L2 设备、基座变换、工具偏置与负载。可复制整份配置，检查工具使用 ``--profile 路径``，采集配置使用 ``cluster.node_groups.0.hardware.configs.0.profile_path``。
@@ -67,8 +66,8 @@ PICO 手柄遥操作
       .. code-block:: bash
 
          bash /opt/apps/roboticsservice/runService.sh
-         python toolkits/realworld_check/publish_tianji_pico.py --check-sdk
-         python toolkits/realworld_check/publish_tianji_pico.py
+         python toolkits/realworld_check/check_tianji.py --pico check
+         python toolkits/realworld_check/check_tianji.py --pico publish
 
       用头显客户端连接控制主机并打开 Send。发布器收到双手数据后，在第二个终端查看 30 帧。
 

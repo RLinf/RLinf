@@ -19,10 +19,9 @@ Setup and Run
          bash requirements/install.sh embodied --env tianji --install-rlinf
          source .venv/bin/activate
          export TIANJI_SDK_ROOT="$PWD/../tianji-runtime/sdk"
-         python toolkits/realworld_check/tianji_sdk.py install \
-           --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz" \
-           --sdk-root "$TIANJI_SDK_ROOT"
-         python toolkits/realworld_check/tianji_sdk.py check --sdk-root "$TIANJI_SDK_ROOT"
+         python toolkits/realworld_check/check_tianji.py --sdk install \
+           --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz"
+         python toolkits/realworld_check/check_tianji.py --sdk check
          python toolkits/realworld_check/check_tianji.py
 
       Review the installation profile for the controller IP, left and right serial and V4L2 devices, base transforms, tool offsets, and payload. To use another installation, copy the complete profile and select it with ``--profile`` for the check tool or ``cluster.node_groups.0.hardware.configs.0.profile_path`` for collection.
@@ -67,8 +66,8 @@ Run XRoboToolkit PC Service and the RLinf publisher on the Tianji control host. 
       .. code-block:: bash
 
          bash /opt/apps/roboticsservice/runService.sh
-         python toolkits/realworld_check/publish_tianji_pico.py --check-sdk
-         python toolkits/realworld_check/publish_tianji_pico.py
+         python toolkits/realworld_check/check_tianji.py --pico check
+         python toolkits/realworld_check/check_tianji.py --pico publish
 
       Connect the headset client to the control host and enable Send. Once the publisher receives both hands, inspect 30 frames in the second terminal.
 

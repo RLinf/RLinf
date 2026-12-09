@@ -1,4 +1,4 @@
-# CCS-680 host dependencies. Install the matched native SDK with tianji_sdk.py.
+# CCS-680 host dependencies. Install the matched native SDK with check_tianji.py --sdk install.
 numpy==1.26.4
 scipy
 gymnasium==0.29.1
