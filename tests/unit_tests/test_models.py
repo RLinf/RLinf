@@ -6437,7 +6437,7 @@ def test_lingbotvlav2_rl_trains_the_action_expert_but_not_its_routers():
     )
 
 
-def test_lingbotvlav2_official_trainability_keeps_backbone_in_train_mode(monkeypatch):
+def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode(monkeypatch):
     pytest.importorskip("lingbotvla")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
@@ -6452,16 +6452,16 @@ def test_lingbotvlav2_official_trainability_keeps_backbone_in_train_mode(monkeyp
             self.model.qwenvl_with_expert = torch.nn.Module()
             self.model.qwenvl_with_expert.qwenvl = torch.nn.Linear(2, 2)
 
-    def build_adapter(source):
+    def build_adapter(is_sft):
         adapter = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
         torch.nn.Module.__init__(adapter)
-        adapter.trainability_source = source
+        adapter.is_sft = is_sft
         adapter.vla_model = Policy()
         adapter.train()
         return adapter
 
-    assert build_adapter("official").vla_model.model.qwenvl_with_expert.qwenvl.training
-    assert not build_adapter("rlinf").vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert build_adapter(True).vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not build_adapter(False).vla_model.model.qwenvl_with_expert.qwenvl.training
 
 
 def test_lingbotvlav2_sft_forwards_official_batch(monkeypatch):
@@ -6488,7 +6488,7 @@ def test_lingbotvlav2_sft_forwards_official_batch(monkeypatch):
     torch.nn.Module.__init__(adapter)
     policy = CapturingPolicy()
     adapter.vla_model = policy
-    adapter.trainability_source = "official"
+    adapter.is_sft = True
     adapter.sft_teachers = None
     adapter.log_detailed_sft_metrics = False
     joint_mask = torch.tensor([[[True, False], [True, True]]])
@@ -6745,10 +6745,11 @@ def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
     ):
         cfg = compose(config_name="robotwin_sft_lingbotvlav2")
     OmegaConf.resolve(cfg)
+    assert not cfg.actor.model.get("is_sft", False)
     validate_sft_cfg(cfg)
     validate_fsdp_cfg(cfg.actor)
 
-    assert cfg.actor.model.trainability_source == "official"
+    assert cfg.actor.model.is_sft is True
     assert cfg.actor.model.enable_alignment_heads is True
     assert (cfg.actor.micro_batch_size, cfg.actor.global_batch_size) == (32, 256)
     assert cfg.actor.optim.optimizer == "muon"
@@ -6767,11 +6768,6 @@ def test_lingbotvlav2_sft_config_selects_official_recipe(monkeypatch):
     ]
     assert cfg.actor.optim.total_training_steps == 10000
 
-    cfg.actor.model.trainability_source = "rlinf"
-    with pytest.raises(ValueError, match="trainability_source=official"):
-        validate_sft_cfg(cfg)
-
-    cfg.actor.model.trainability_source = "official"
     cfg.actor.fsdp_config.strategy = "fsdp"
     with pytest.raises(ValueError, match="strategy=fsdp2"):
         validate_sft_cfg(cfg)
@@ -10037,7 +10033,7 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
     adapter = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
     torch.nn.Module.__init__(adapter)
     adapter.moe = make_moe_block()
-    adapter.trainability_source = "official"
+    adapter.is_sft = True
     adapter._moe_load_balance_cfg = {
         "coeff": 0.5,
         "bias_centering": False,
@@ -10052,7 +10048,7 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
     torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.zeros(2))
 
     adapter.moe = make_moe_block()
-    adapter.trainability_source = "rlinf"
+    adapter.is_sft = False
     assert adapter.apply_fsdp2(None, None) is None
     opt_rlinf = torch.optim.SGD([param], lr=1e-3)
     adapter.register_optimizer_hooks(opt_rlinf)

@@ -92,8 +92,6 @@ LingbotVLA 2.0 监督微调
 
       **4. 训练**
 
-      LingBot-VLA V2 的 SFT 入口使用 Official 配方（``actor.model.trainability_source: official``）。
-
       从第 1 步安装的源码目录复制 ``configs/vla/robotwin/robotwin.yaml``，在副本中只修改下面列出的配置项。将示例中的 teacher 路径换成第 2 步下载的文件的绝对路径。
 
       .. code-block:: yaml

@@ -92,8 +92,6 @@ Setup and Run
 
       **4. Train**
 
-      This LingBot-VLA V2 SFT entry point uses the Official recipe (``actor.model.trainability_source: official``).
-
       Copy ``configs/vla/robotwin/robotwin.yaml`` from the source directory you set up in step 1. Update only the keys shown below in the copy. Replace the example teacher paths with the absolute paths to the files from step 2.
 
       .. code-block:: yaml

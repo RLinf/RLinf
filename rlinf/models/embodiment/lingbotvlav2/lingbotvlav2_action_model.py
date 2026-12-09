@@ -240,15 +240,13 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
                 raise ValueError("V2 parallel state must match RLinf data parallelism")
 
         weights = Path(config.model_path).expanduser()
-        self.trainability_source = str(
-            OmegaConf.select(config, "trainability_source", default="rlinf")
-        )
+        self.is_sft = bool(OmegaConf.select(config, "is_sft", default=False))
         values = read_checkpoint_values(
             weights,
             config.lingbotvlav2.training_config_path,
             int(config.num_action_chunks),
         )
-        if self.trainability_source == "official":
+        if self.is_sft:
             recipe = read_v2_training_config(config.lingbotvlav2.training_config_path)
             self._official_recipe = recipe
             train_cfg = recipe["train"]
@@ -263,27 +261,22 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             for key in ("train_expert_only", "freeze_vision_encoder"):
                 values[key] = bool(train_cfg.get(key, False))
         model_config = build_checkpoint_config(values, config.tokenizer_path)
-        if self.trainability_source == "rlinf":
+        if not self.is_sft:
             model_config.train_expert_only = True
             model_config.freeze_vision_encoder = True
-        elif self.trainability_source != "official":
-            raise ValueError(
-                f"Unsupported V2 trainability source: {self.trainability_source!r}"
-            )
         self.enable_alignment_heads = bool(
             OmegaConf.select(config, "enable_alignment_heads", default=True)
         )
         alignment_model_config = deepcopy(model_config)
         if not self.enable_alignment_heads:
             model_config.align_params = {}
-        if self.trainability_source == "rlinf":
+        model_config.use_cache = not self.is_sft
+        if not self.is_sft:
             model_config.attention_implementation = (
                 config.lingbotvlav2.attention_implementation
             )
-        model_config.use_cache = self.trainability_source != "official"
-        # Fixed-grid caches are batch-size dependent; actor micro-batches and
-        # rollout batches need not have the same size.
-        if self.trainability_source == "rlinf":
+            # Fixed-grid caches are batch-size dependent; actor micro-batches and
+            # rollout batches need not have the same size.
             model_config.precompute_grid_thw = False
             model_config.use_qwen3_fixed_grid_cache = False
             model_config.bias_update_speed = 0.0
@@ -304,7 +297,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             and not (weights / "model.safetensors").is_file()
         ):
             raise FileNotFoundError(f"No safetensors checkpoint in {weights}")
-        if self.trainability_source == "official":
+        if self.is_sft:
             # Preserve Foundation precision before checkpoint copy into parameters.
             self.vla_model.to(dtype=torch_dtype)
         load_vla_checkpoint(
@@ -314,13 +307,13 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             alignment_model_config,
             _build_alignment_policy,
         )
-        if self.trainability_source == "rlinf":
+        if not self.is_sft:
             self.vla_model.to(dtype=_COMPUTE_DTYPE)
         # No-grad inference kernels can have different numerical reductions.
         # The source package exposes a common differentiable MoE backend.
         self.vla_model.set_moe_forward_backend("differentiable")
         for name, param in self.vla_model.named_parameters():
-            if self.trainability_source == "rlinf":
+            if not self.is_sft:
                 param.requires_grad_(is_rl_trainable(name))
             if param.requires_grad:
                 # Cast parameters only: buffers such as MoE routing biases must
@@ -373,7 +366,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         self, device_mesh: DeviceMesh, fsdp_config: DictConfig
     ) -> FSDPModule | None:
         """Wrap the Official V2 policy with its upstream FSDP2 boundaries."""
-        if self.trainability_source != "official":
+        if not self.is_sft:
             return None
         from lingbotvla.distributed.torch_parallelize import build_parallelize_model
 
@@ -415,7 +408,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
 
     def register_optimizer_hooks(self, optimizer: Optimizer) -> None:
         """Attach the Official V2 MoE load-balance pre-step hook when enabled."""
-        if self.trainability_source != "official" or self._moe_load_balance_cfg is None:
+        if not self.is_sft or self._moe_load_balance_cfg is None:
             return
         from lingbotvla.models.vla.lingbot_vla.moe_load_balance import (
             build_moe_load_balance_hook,
@@ -433,7 +426,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
 
     def train(self, mode: bool = True):
         super().train(mode)
-        if mode and self.trainability_source == "rlinf":
+        if mode and not self.is_sft:
             self.vla_model.model.qwenvl_with_expert.qwenvl.eval()
         return self
 

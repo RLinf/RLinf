@@ -39,7 +39,6 @@ actor:
   model:
     model_path: /path/to/lingbot-vla-v2-6b
     tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
-    trainability_source: official
     log_detailed_sft_metrics: false
     lingbotvlav2:
       config_path: /path/to/lingbot-vla-v2
