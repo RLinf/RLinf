@@ -145,7 +145,7 @@ def _episode_action_indices(
     )
 
 
-@register_advantage("gae_dynamic")
+@register_advantage("gae_dynamic", dynamic=True, requires_critic=True)
 def compute_gae_dynamic_advantages_and_returns(
     rewards: torch.Tensor,
     values: TokenRows,
@@ -225,7 +225,7 @@ def compute_gae_dynamic_advantages_and_returns(
     return turn_advantages, turn_returns
 
 
-@register_advantage("grpo")
+@register_advantage("grpo", requires_group_baseline=True)
 def compute_grpo_advantages(
     rewards: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -312,7 +312,7 @@ def compute_grpo_turn_advantages(
     """Normalize turn rewards within complete question groups."""
     num_sequence = len(idx_to_traj)
 
-    rewards_flat = rewards.squeeze(-1)
+    rewards_flat = rewards.reshape(-1)
 
     assert rewards_flat.numel() == num_sequence, (
         f"Rewards size mismatch: {rewards_flat.numel()} != {num_sequence}"
@@ -400,7 +400,7 @@ def compute_grpo_turn_advantages(
     return turn_advantages
 
 
-@register_advantage("grpo_dynamic")
+@register_advantage("grpo_dynamic", dynamic=True, requires_group_baseline=True)
 def compute_grpo_dynamic_advantages(
     rewards: torch.Tensor,
     loss_mask: TokenRows,
@@ -431,7 +431,7 @@ def compute_grpo_dynamic_advantages(
        - Future-proof: works when turns have different rewards within same trajectory
 
     Args:
-        rewards: Shape [num_sequence, 1] after preprocessing (num_sequence = total turns)
+        rewards: Shape [num_sequence] or [num_sequence, 1] (num_sequence = total turns)
         loss_mask: Real-length token rows, one per sequence
         group_size: Number of trajectories per question (e.g., 4)
         idx_to_traj: List mapping turn_idx -> global_traj_idx

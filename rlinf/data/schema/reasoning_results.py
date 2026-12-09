@@ -582,27 +582,50 @@ class RolloutResult:
 
         # when do_down_sample is enabled, there might be no valid rewards
         if self.rewards is not None and self.rewards.numel() == 0:
+            device = Worker.torch_device_type
             batch = {
-                "input_ids": torch.zeros(0, dtype=torch.long).cuda(),
-                "attention_mask": torch.zeros(0, dtype=torch.bool).cuda(),
-                "response_mask": torch.zeros(0, dtype=torch.bool).cuda(),
-                "is_end": torch.zeros(0, dtype=torch.bool).cuda(),
-                "position_ids": torch.zeros(0, dtype=torch.long).cuda(),
-                "prompt_lengths": torch.zeros(0, dtype=torch.long).cuda(),
-                "response_lengths": torch.zeros(0, dtype=torch.long).cuda(),
+                "input_ids": torch.zeros(
+                    (0, training_seq_length), dtype=torch.long, device=device
+                ),
+                "attention_mask": torch.zeros(
+                    (0, training_seq_length), dtype=torch.bool, device=device
+                ),
+                "response_mask": torch.zeros(
+                    (0, training_seq_length), dtype=torch.bool, device=device
+                ),
+                "is_end": torch.zeros(0, dtype=torch.bool, device=device),
+                "position_ids": torch.zeros(
+                    (0, training_seq_length), dtype=torch.long, device=device
+                ),
+                "prompt_lengths": torch.zeros(0, dtype=torch.long, device=device),
+                "response_lengths": torch.zeros(0, dtype=torch.long, device=device),
             }
             if self.advantages is not None:
-                batch["advantages"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["advantages"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
             if self.recomputed_logprobs is not None:
                 batch["recomputed_logprobs"] = torch.zeros(
-                    0, dtype=torch.float32
-                ).cuda()
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
             if self.ref_logprobs is not None:
-                batch["ref_logprobs"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["ref_logprobs"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
             if self.rewards is not None:
-                batch["rewards"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["rewards"] = torch.zeros(0, dtype=torch.float32, device=device)
+            if self.values is not None:
+                batch["values"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
+            if self.returns is not None:
+                batch["returns"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
             if self.rollout_logprobs is not None:
-                batch["rollout_logprobs"] = torch.zeros(0, dtype=torch.float32).cuda()
+                batch["rollout_logprobs"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.float32, device=device
+                )
             return batch
 
         prompt_lengths = torch.tensor(self.prompt_lengths)
@@ -824,6 +847,21 @@ class RolloutResult:
 
 
 @dataclass(kw_only=True)
+class PayloadRef:
+    """Where the training data of one finished group lives.
+
+    The session server writes each group's payload parts to a channel and
+    reports this locator with the group's completion metadata; the consumer
+    (actor) gets the payload back with a keyed get on the channel. ``key``
+    is the payload channel key, equal to the group id.
+    """
+
+    # Channel location, "channel://<channel-name>".
+    locator: str
+    key: int
+
+
+@dataclass(kw_only=True)
 class GroupMetadata:
     """Decision-relevant view of one finished query group.
 
@@ -848,6 +886,10 @@ class GroupMetadata:
     # Number of generate calls the group took; one call per sequence,
     # since each turn of a multi-turn rollout is its own sequence.
     num_generate_calls: int
+    # Where the group's training payload is stored, when the producer
+    # keeps the result itself out-of-band (with the session server); None when
+    # the result travels with this metadata.
+    payload_ref: Optional[PayloadRef] = None
 
 
 @dataclass(kw_only=True)
@@ -857,6 +899,21 @@ class DiscardedGroup:
 
     group_id: int
     reason: str
+
+
+@dataclass(kw_only=True)
+class GroupDelivery:
+    """Message the rollout buffer puts on the actor's channel when the
+    session server is enabled.
+
+    The training data itself stays in the payload channel named by
+    ``payload_ref``; the actor fetches it with a keyed get on the group's
+    key before training.
+    """
+
+    group_id: int
+    task_name: Optional[str]
+    payload_ref: PayloadRef
 
 
 @dataclass(kw_only=True)
@@ -1187,6 +1244,7 @@ class DynamicRolloutResult:
                 "response_mask",
                 "recomputed_logprobs",
                 "rollout_logprobs",
+                "ref_logprobs",
                 "advantages",
                 "values",
                 "returns",
@@ -1205,6 +1263,7 @@ class DynamicRolloutResult:
             for key in [
                 "recomputed_logprobs",
                 "rollout_logprobs",
+                "ref_logprobs",
                 "advantages",
                 "values",
                 "returns",

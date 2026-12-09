@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import signal
 import time
 import typing
 
@@ -64,44 +65,83 @@ class EmbodiedEvalRunner:
         # Channel direction convention (names follow the receiver, not the sender):
         #   rollout_channel: env -> rollout  (env sends obs/RTC requests, rollout receives)
         #   env_channel:     rollout -> env  (rollout sends actions/RTC responses, env receives)
-        env_handle: Handle = self.env.evaluate(
-            input_channel=self.env_channel,
-            rollout_channel=self.rollout_channel,
-        )
-        rollout_handle: Handle = self.rollout.evaluate(
-            input_channel=self.rollout_channel,
-            output_channel=self.env_channel,
-        )
-
-        env_results = env_handle.wait()
         env_decoupled_mode = self.cfg.runner.get("enable_decoupled_mode", False)
-        if not env_decoupled_mode:
-            rollout_results = rollout_handle.wait()
-            rollout_metrics_list = [
-                results for results in rollout_results if results is not None
-            ]
-            rollout_metrics = compute_evaluate_metrics(rollout_metrics_list)
-            rollout_metrics.pop("num_trajectories", None)
-        else:
-            rollout_metrics = {}
+        if env_decoupled_mode:
+            # The rollout-side decoupled loop is unbounded, so run it as a
+            # worker-owned service and stop it before returning.
+            self.rollout.ensure_evaluate_service(
+                input_channel=self.rollout_channel,
+                output_channel=self.env_channel,
+            ).wait()
+        try:
+            env_handle: Handle = self.env.evaluate(
+                input_channel=self.env_channel,
+                rollout_channel=self.rollout_channel,
+            )
+            if not env_decoupled_mode:
+                rollout_handle: Handle = self.rollout.evaluate(
+                    input_channel=self.rollout_channel,
+                    output_channel=self.env_channel,
+                )
 
-        env_metrics_list = [results for results in env_results if results is not None]
-        eval_metrics = compute_evaluate_metrics(env_metrics_list)
+                rollout_checked = False
+                while not env_handle.done():
+                    if not rollout_checked and rollout_handle.done():
+                        rollout_handle.wait()
+                        rollout_checked = True
+                    time.sleep(0.05)
+            env_results = env_handle.wait()
+            if not env_decoupled_mode:
+                rollout_results = rollout_handle.wait()
+                rollout_metrics_list = [
+                    results for results in rollout_results if results is not None
+                ]
+                rollout_metrics = compute_evaluate_metrics(rollout_metrics_list)
+                rollout_metrics.pop("num_trajectories", None)
+            else:
+                rollout_metrics = {}
+        finally:
+            if env_decoupled_mode:
+                self.rollout.stop_evaluate_service().wait()
+
+        finalized = self.env.execute_on(0).finalize_eval_results(env_results).wait()[0]
+        if finalized is not None:
+            eval_metrics, out_dir = finalized
+            if out_dir is not None:
+                self.logger.info(f"Wrote evaluation results to {out_dir}")
+        else:
+            env_metrics_list = [
+                results for results in env_results if results is not None
+            ]
+            eval_metrics = compute_evaluate_metrics(env_metrics_list)
         eval_metrics.update(rollout_metrics)
         return eval_metrics
 
     def run(self):
         start_time = time.time()
-        eval_metrics = self.evaluate()
-        eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
-        self.logger.info(eval_metrics)
-        self.metric_logger.log(step=0, data=eval_metrics)
-        print_metrics_table(
-            step=0,
-            total_steps=1,
-            start_time=start_time,
-            metrics=eval_metrics,
-            log_path=self.metric_logger.log_path,
-        )
-
-        self.metric_logger.finish()
+        cooperative = all(self.env.supports_cooperative_stop().wait())
+        try:
+            eval_metrics = self.evaluate()
+            eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
+            self.logger.info(eval_metrics)
+            self.metric_logger.log(step=0, data=eval_metrics)
+            print_metrics_table(
+                step=0,
+                total_steps=1,
+                start_time=start_time,
+                metrics=eval_metrics,
+                log_path=self.metric_logger.log_path,
+            )
+        except KeyboardInterrupt:
+            if not cooperative:
+                raise
+        finally:
+            try:
+                if cooperative:
+                    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+                    try:
+                        self.env.close_eval_envs().wait()
+                    finally:
+                        signal.signal(signal.SIGINT, previous)
+            finally:
+                self.metric_logger.finish()

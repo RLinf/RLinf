@@ -9,6 +9,8 @@ paths:
   - .github/workflows/docker-build.yml
   - .github/workflows/install.yml
   - ".github/workflows/*e2e*.yml"
+  - .github/workflows/scheduler-tests.yml
+  - .github/workflows/unit-tests.yml
   - .github/scripts/**
 ---
 
@@ -49,7 +51,7 @@ paths:
    - An env with no model is a branch in `install_env_only`.
 2. **Dockerfile.** Add a `base-image-embodied-<target>` line if the target needs another base, and a `FROM embodied-common-image AS embodied-<target>-image` stage that runs `install.sh` and sets the default venv in `~/.bashrc`. A stage that installs several venvs chains every `install.sh` call in one `RUN` with `&&`, because uv hardlinks from its cache only within one layer. The new stage is a valid `BUILD_TARGET` with no change to the final stage.
 3. **Docker build CI.** Copy a `build-embodied-*` job in `.github/workflows/docker-build.yml` and change the job id, step name, `BUILD_TARGET`, and tag.
-4. **E2e test.** Add `tests/e2e_tests/embodied/<env>_<algo>_<model>.yaml`, started from a current sibling and following the code skill's config rules ([patterns.md § Configuration](../code/patterns.md#configuration)). Add a job to `.github/workflows/embodied-e2e-tests.yml` that installs the target, runs `tests/e2e_tests/embodied/run.sh <config>` (or `run_async.sh`), and removes `.venv`. Jobs run on `runs-on: embodied`, and none runs `uv cache prune` against the shared cache.
+4. **E2e test.** Add `tests/e2e_tests/embodied/<env>_<algo>_<model>.yaml` (or `tests/e2e_tests/evaluations/<name>.yaml` for standalone eval), started from a current sibling and following the code skill's config rules ([patterns.md § Configuration](../code/patterns.md#configuration)). Point input assets directly at `/workspace/dataset/...`, pin explicit GPU rank(s) (not `all`), write logs under `../results/<name>` with `logger_backends: null`, and keep evaluation workloads small (1–2 envs, 1–2 action chunks). Add a job or step to `.github/workflows/embodied-e2e-tests.yml` (or its sibling `*-tests.yml`) that runs `run.sh <config>` unconditionally with a `timeout-minutes`, uses only `actions/checkout`, and removes `.venv` and `../results` in an `if: always()` `Clean up` step. Jobs run on `runs-on: embodied`, and none runs `uv cache prune` against the shared cache.
 5. **Path filters and docs.** New files go into the path filters of `.github/workflows/ci-tests.yml` ([code](../code/SKILL.md)), and the model or env gets its recipe page and README highlight ([docs](../docs/SKILL.md)).
 
 Run `bash -n requirements/install.sh` after each edit, and the check below before you finish.
@@ -61,11 +63,11 @@ python3 .agents/skills/install/check.py            # files changed against main
 python3 .agents/skills/install/check.py FILE ...
 ```
 
-The line rules report only the lines the change adds to `install.sh`, and the Docker stage rule only the names it adds, so exceptions already on `main` do not repeat; `--all-lines` audits the whole file instead. The rules are heuristics: each hit is a line to review against the conventions. Findings use the shared format of [README.md](../README.md#findings):
+The line rules report only the lines the change adds (to `install.sh`, `tests/e2e_tests/**/*.yaml`, and `.github/workflows/*-tests.yml`), and the Docker stage rule only the names it adds, so exceptions already on `main` do not repeat; `--all-lines` audits whole files instead. The rules are heuristics: each hit is a line to review against the conventions. Findings use the shared format of [README.md](../README.md#findings):
 
 | Rule | Severity | Reports |
 |---|---|---|
-| `install/syntax` | critical | a shell script under `requirements/` that fails `bash -n` |
+| `install/syntax` | critical | a shell script under `requirements/`, `tests/e2e_tests/`, or `.github/scripts/` that fails `bash -n` |
 | `install/sys-deps` | major | a package-manager call in `install.sh` (convention 3) |
 | `install/git-pin` | major | a git dependency neither pinned nor forked into RLinf (convention 4) |
 | `install/core-dep` | major or minor | a `ray` pin (major) or an explicit `torch` pin (minor) (convention 6) |
@@ -73,7 +75,17 @@ The line rules report only the lines the change adds to `install.sh`, and the Do
 | `install/clone` | minor | a raw `git clone` (convention 1) |
 | `install/docker-stage` | major | a model or env added to `SUPPORTED_*` with no `--model` or `--env` install in the Dockerfile (convention 7) |
 | `install/docker-layers` | major | a changed Docker stage that calls `install.sh` from more than one `RUN` |
-| `install/e2e-wiring` | major | a new e2e config that no workflow runs |
+| `install/e2e-wiring` | major | a new e2e config that no test workflow (or workflow-invoked sibling `*.sh`) runs |
+| `install/e2e-path` | major | a placeholder (`/path/to/...`, `TODO`) or non-CI absolute path outside `/workspace/` in an e2e YAML |
+| `install/e2e-log-path` | major or minor | an e2e `log_path`/`log_dir` outside `../results`, `/workspace/results`, or `/tmp/`, or an external logger (`wandb`/`swanlab`) (major); `logger_backends: []` instead of `null` (minor) |
+| `install/e2e-placement` | major | unpinned `all` GPU placement in an `embodied/` or `evaluations/` e2e YAML |
+| `install/e2e-workload` | minor | an oversized CI evaluation workload (> 2 epochs, > 2 action chunks or > 64 steps, or > 4 envs with > 32 steps) |
+| `install/ci-step-gate` | major | conditional `if:` on a test job/step (other than `always()` on Clean up), `vars.*`/`secrets.*` usage, or `continue-on-error: true` |
+| `install/ci-workflow-action` | major | a `uses:` action other than `actions/checkout` in a test workflow (e.g. `actions/upload-artifact`) |
+| `install/ci-cleanup` | major | a self-hosted job missing an `if: always()` `.venv` Clean up step, `uv cache prune`, or an e2e config log dir left uncleaned by the job |
+| `install/ci-timeout` | major | a test step (`tests/e2e_tests/` or `pytest`) with no `timeout-minutes` on the step or job |
+| `install/ci-runner-call` | major | a missing e2e runner script or config, CLI path overrides (`checkpoint_dir=...`, `model_path=...`), or manual `test -d`/`test -f` path guards in an e2e step |
+| `install/ci-shell-pattern` | minor | `set -u` / `set -euo pipefail` in an e2e test step |
 
 Some hits are sanctioned: a `torch` pin installed from `~` inside `pushd ~ … popd`, a clone that a later `git checkout <hash>` in the same function pins, a multi-repo build such as the Franka catkin workspace, and an edit to a cloned repo's `pyproject.toml` after `cd` into it. Keep such a line and say why in the PR.
 
