@@ -309,12 +309,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
-                data = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    data["critic/lr"] = lr_list[1]
+                data = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, data)
         # put LR scheduler step here
         self.lr_scheduler.step()

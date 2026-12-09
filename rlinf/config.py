@@ -17,9 +17,10 @@ import importlib.util
 import logging
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import asdict
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
@@ -119,6 +120,7 @@ SupportedModel.DEXBOTIC_DM0 = SupportedModel.register("dexbotic_dm0", force=True
 SupportedModel.DREAMZERO = SupportedModel.register("dreamzero", force=True)
 SupportedModel.FASTWAM = SupportedModel.register("fastwam", force=True)
 SupportedModel.COSMOS3 = SupportedModel.register("cosmos3", force=True)
+SupportedModel.OPENWAM = SupportedModel.register("openwam", force=True)
 SupportedModel.CNN_POLICY = SupportedModel.register("cnn_policy", force=True)
 SupportedModel.FLOW_POLICY = SupportedModel.register("flow_policy", force=True)
 SupportedModel.CMA_POLICY = SupportedModel.register("cma", force=True)
@@ -180,6 +182,7 @@ EMBODIED_MODEL = set(
         SupportedModel.DREAMZERO,
         SupportedModel.FASTWAM,
         SupportedModel.COSMOS3,
+        SupportedModel.OPENWAM,
         SupportedModel.CNN_POLICY,
         SupportedModel.FLOW_POLICY,
         SupportedModel.CMA_POLICY,
@@ -214,6 +217,7 @@ SUPPORTED_TASK_TYPE = [
     "offline",
 ]
 SUPPORTED_TRAINING_BACKENDS = ["megatron", "fsdp"]
+
 __all__ = ["build_config"]
 
 
@@ -647,6 +651,43 @@ def validate_fp32_master_adamw_config(
         )
 
 
+def validate_muon_config(
+    *,
+    strategy: str,
+    use_fp32_master_params: bool = False,
+    cpu_offload: bool = False,
+    exclude_patterns: Any = None,
+) -> None:
+    """Validate FSDP settings supported by the hybrid Muon optimizer."""
+    strategy = str(strategy).lower()
+    if strategy != "fsdp2":
+        raise ValueError(
+            "optim.optimizer='muon' requires fsdp_config.strategy='fsdp2', "
+            f"got {strategy!r}."
+        )
+    if use_fp32_master_params:
+        raise ValueError(
+            "optim.optimizer='muon' does not support use_fp32_master_params=true."
+        )
+    if cpu_offload:
+        raise ValueError(
+            "optim.optimizer='muon' does not support fsdp_config.cpu_offload=true."
+        )
+    if exclude_patterns is not None:
+        if isinstance(exclude_patterns, (str, bytes)) or not isinstance(
+            exclude_patterns, Sequence
+        ):
+            raise ValueError(
+                "optim.muon_exclude_patterns must be a sequence of strings, "
+                f"got {type(exclude_patterns).__name__} {exclude_patterns!r}."
+            )
+        if not all(isinstance(pattern, str) for pattern in exclude_patterns):
+            raise ValueError(
+                "optim.muon_exclude_patterns entries must be strings, "
+                f"got {list(exclude_patterns)!r}."
+            )
+
+
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
@@ -789,7 +830,26 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                     "for its FP32 modules."
                 )
 
-        if cfg.get("optim", {}).get("use_fp32_master_params", False):
+        optim_cfg = cfg.get("optim", None) or {}
+        raw_optimizer = optim_cfg.get("optimizer", None)
+        optimizer_name = (
+            "adamw" if raw_optimizer is None else str(raw_optimizer).lower()
+        )
+        if optimizer_name not in ("adam", "adamw", "muon"):
+            raise ValueError(
+                f"Unsupported optim.optimizer {raw_optimizer!r}; "
+                "expected 'adam', 'adamw', or 'muon'."
+            )
+        if optimizer_name == "muon":
+            validate_muon_config(
+                strategy=cfg.fsdp_config.strategy,
+                use_fp32_master_params=bool(
+                    optim_cfg.get("use_fp32_master_params", False)
+                ),
+                cpu_offload=bool(cfg.fsdp_config.cpu_offload),
+                exclude_patterns=optim_cfg.get("muon_exclude_patterns", None),
+            )
+        elif optim_cfg.get("use_fp32_master_params", False):
             validate_fp32_master_adamw_config(
                 strategy=cfg.fsdp_config.strategy,
                 sharding_strategy=cfg.fsdp_config.sharding_strategy,
@@ -1299,6 +1359,43 @@ def validate_weight_sync_overlap_cfg(cfg):
     )
 
 
+def validate_openwam_eval_cfg(cfg: DictConfig) -> None:
+    """Validate chunk lengths and every LIBERO evaluation configuration."""
+    model_cfg = cfg.rollout.model
+    horizon = OmegaConf.select(model_cfg, "openwam.inference_horizon", default=None)
+    chunk = (
+        int(horizon)
+        if horizon is not None
+        else int(OmegaConf.select(model_cfg, "num_frames", default=49)) - 1
+    )
+    num_action_chunks = int(model_cfg.num_action_chunks)
+    if chunk <= 0 or num_action_chunks <= 0:
+        raise ValueError(
+            "OpenWAM requires a positive generated chunk length and "
+            f"num_action_chunks; got chunk={chunk}, num_action_chunks={num_action_chunks}."
+        )
+    if num_action_chunks != chunk:
+        raise ValueError(
+            "OpenWAM executes one generated chunk per step: set "
+            f"rollout.model.num_action_chunks={chunk} to match "
+            "rollout.model.openwam.inference_horizon (or num_frames - 1 when the "
+            f"horizon is null); got num_action_chunks={num_action_chunks}."
+        )
+    for path, env_cfg in EnvLayout.env_cfgs(
+        cfg.env.get("eval", None), "env.eval"
+    ).items():
+        if env_cfg.env_type != "libero":
+            raise ValueError(
+                f"OpenWAM evaluation supports LIBERO; got {path}.env_type={env_cfg.env_type!r}."
+            )
+        max_steps = env_cfg.get("max_steps_per_rollout_epoch", None)
+        if max_steps is not None and int(max_steps) % num_action_chunks != 0:
+            raise ValueError(
+                f"{path}.max_steps_per_rollout_epoch must be a multiple of "
+                f"rollout.model.num_action_chunks ({num_action_chunks}); got {max_steps}."
+            )
+
+
 def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     """Require per-step observations when online LeRobot collection is enabled.
 
@@ -1777,6 +1874,15 @@ def validate_embodied_cfg(cfg):
         f"Supported embodied models: {sorted([x.value for x in EMBODIED_MODEL])}; "
         f"supported diffusion models: {sorted([x.value for x in DIFFUSION_MODELS])}."
     )
+    if model_type == SupportedModel.OPENWAM:
+        if not only_eval:
+            raise ValueError(
+                "OpenWAM supports supervised fine-tuning (runner.task_type=sft) and "
+                "evaluation (runner.task_type=embodied_eval or runner.only_eval=True) "
+                "only; RL training with the OpenWAM policy is not implemented."
+            )
+        validate_openwam_eval_cfg(cfg)
+
     _validate_rollout_precision_cfg(cfg, model_type, only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     validate_model_envs(cfg, model_cfg)
