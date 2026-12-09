@@ -47,6 +47,7 @@ That launches ManiSkill3 PPO MLP training on one GPU. Next, read the [RLinf Walk
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports full-parameter OpenWAM SFT on LIBERO with FSDP2. Doc: [OpenWAM SFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_openwam.html).
 - [2026/12] 🔥 RLinf supports DiffusionART for OpenPI π₀ on LIBERO with natural-anchor and state-cluster grouping. With natural-anchor grouping at round 50, single-task Object 0 reaches 99.3% ± 1.2% and 8 of 10 LIBERO Spatial tasks reach 86.0%–100.0%; on joint ten-task Spatial training at round 200, natural anchor reaches 74.0% (peak 75.0%) and state clusters reach 72.6% (peak 77.6%). Doc: [DiffusionART on LIBERO](https://rlinf.readthedocs.io/en/latest/rst_source/examples/diffusion_art.html#diffusion-art-libero).
 - [2026/12] 🔥 RLinf supports PPO training on RoboDojo and RoboLab with OpenPI π₀.₅. Docs: [RoboDojo](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robodojo.html), [RoboLab](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/robolab.html).
 - [2026/12] 🔥 RLinf supports SFT and real-robot evaluation for dual-arm ARX X5 with OpenPI π₀.₅: training on 20-D dual-arm TCP rotation-6D actions (action horizon 20), and PICO-scored evaluation on a single workstation or a two-node Ray cluster. Doc: [ARX X5](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/arx5.html).
@@ -246,6 +247,7 @@ RLinf supports supervised fine-tuning (SFT), simulation RL, and real-world RL. T
           </li>
           <li><b>WAM</b>
             <ul style="margin-left: 0; padding-left: 16px;">
+              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_openwam.html">OpenWAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_fastwam.html">FastWAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_cosmos3.html">Cosmos3</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_dreamzero.html">DreamZero</a> ✅</li>
