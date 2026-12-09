@@ -38,6 +38,7 @@ from .catalog import (
     resolve_recipe_any_mode,
 )
 from .doctor import render_doctor
+from .env import handle_env, register_env_subparser
 from .installer import (
     build_install_plan,
     execute_install_plan,
@@ -152,6 +153,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Virtual environment directory (default: .venv).",
     )
     install_parser.add_argument(
+        "--dir",
+        dest="install_dir",
+        help="Unified RLinf root directory (places training venv at <dir>/venv).",
+    )
+    install_parser.add_argument(
         "--platform",
         help="Hardware platform (nvidia, amd, ascend, musa, kunlun, biren, metax).",
     )
@@ -235,6 +241,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip installing the rlinf shell hook into your shell rc file.",
     )
+
+    # rlinf env
+    register_env_subparser(subparsers)
 
     # rlinf use
     use_parser = subparsers.add_parser(
@@ -580,13 +589,21 @@ def _handle_install(
         stream.flush()
         return 0
 
+    if args.install_dir is not None and args.venv is not None:
+        raise ValueError("Cannot pass both '--dir' and '--venv' to 'rlinf install'.")
+    resolved_venv = (
+        str(Path(args.install_dir) / "venv")
+        if args.install_dir is not None
+        else args.venv
+    )
+
     plan = build_install_plan(
         root,
         target=args.target,
         model=args.model,
         env=args.env,
         engine=args.engine,
-        venv=args.venv,
+        venv=resolved_venv,
         platform=args.platform,
         python_version=args.python_version,
         torch_version=args.torch_version,
@@ -837,6 +854,14 @@ def main(
     try:
         if args.command == "install":
             return _handle_install(args, overrides, repo_root=repo_root, stream=out)
+        if args.command == "env":
+            return handle_env(
+                args,
+                raw_env_args=raw_args[1:],
+                repo_root=repo_root,
+                stream=out,
+                err_stream=err,
+            )
         if args.command == "use":
             try:
                 resolved_root = find_repo_root(repo_root)
