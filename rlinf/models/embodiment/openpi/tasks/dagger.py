@@ -19,7 +19,7 @@ from typing import Any, Literal, Sequence
 import numpy as np
 import torch
 
-from rlinf.models.embodiment.base_policy import DAggerTrainingMixin, ForwardType
+from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.modules.model import Observation
 from rlinf.models.embodiment.openpi.pi0 import Pi0
@@ -27,7 +27,7 @@ from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.transforms.env import repack_env_obs
 
 
-class Pi0DAgger(EnvIO, Pi0, DAggerTrainingMixin):
+class Pi0DAgger(EnvIO, Pi0):
     """Imitation: Euler rollout + SFT loss on expert-relabeled chunks."""
 
     def __init__(
