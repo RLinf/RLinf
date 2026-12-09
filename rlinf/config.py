@@ -1820,6 +1820,10 @@ def validate_embodied_cfg(cfg):
             _validate_psi0_train_cfg(cfg, model_cfg, only_eval)
 
     if model_type == SupportedModel.LINGBOTVLAV2:
+        if model_cfg.get("is_sft", False) or cfg.rollout.model.get("is_sft", False):
+            raise ValueError(
+                "Expected is_sft=false for LingBot-VLA V2 PPO and evaluation."
+            )
         # V2 always computes in bf16; only the FSDP actor stores fp32 weights,
         # because the rollout has no FSDP cast to bring them back to bf16.
         rollout_precision = cfg.rollout.model.get("precision", model_cfg.precision)
@@ -2715,64 +2719,11 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
         elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
-            for key in (
-                "model_path",
-                "tokenizer_path",
-                "lingbotvlav2.config_path",
-                "lingbotvlav2.training_config_path",
-            ):
-                value = OmegaConf.select(cfg.actor.model, key, default=None)
-                if not value:
-                    raise ValueError(
-                        f"LingBot-VLA V2 SFT requires a non-empty actor.model.{key}, "
-                        f"got {value!r}."
-                    )
-            precision = cfg.actor.model.get("precision")
-            if precision != "fp32":
-                raise ValueError(
-                    "LingBot-VLA V2 SFT requires actor.model.precision=fp32, "
-                    f"got {precision!r}."
-                )
-            fsdp_cfg = cfg.actor.get("fsdp_config", {})
-            strategy = fsdp_cfg.get("strategy")
-            if strategy != "fsdp2":
-                raise ValueError(
-                    "LingBot-VLA V2 SFT requires actor.fsdp_config.strategy=fsdp2, "
-                    f"got {strategy!r}."
-                )
-            sharding_strategy = fsdp_cfg.get("sharding_strategy", "full_shard")
-            if sharding_strategy != "full_shard":
-                raise ValueError(
-                    "LingBot-VLA V2 SFT requires "
-                    f"actor.fsdp_config.sharding_strategy=full_shard, got {sharding_strategy!r}."
-                )
-            if fsdp_cfg.get("gradient_checkpointing", False):
-                raise ValueError(
-                    "LingBot-VLA V2 SFT configures gradient checkpointing via "
-                    "train.enable_gradient_checkpointing in "
-                    "actor.model.lingbotvlav2.training_config_path; "
-                    "keep actor.fsdp_config.gradient_checkpointing=false."
-                )
-            if fsdp_cfg.get("cpu_offload", False):
-                raise ValueError(
-                    "LingBot-VLA V2 SFT does not support actor.fsdp_config.cpu_offload=true."
-                )
-            if fsdp_cfg.get("amp_autocast", {}).get("enabled", False):
-                raise ValueError(
-                    "LingBot-VLA V2 SFT manages mixed precision in "
-                    "training_config_path; keep actor.fsdp_config.amp_autocast.enabled=false."
-                )
-            mp_cfg = fsdp_cfg.get("mixed_precision", {})
-            for mp_key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
-                if mp_cfg.get(mp_key) is not None:
-                    raise ValueError(
-                        "LingBot-VLA V2 SFT manages mixed precision in "
-                        "training_config_path; keep "
-                        f"actor.fsdp_config.mixed_precision.{mp_key}=null, "
-                        f"got {mp_cfg.get(mp_key)!r}."
-                    )
-            with open_dict(cfg.actor.model):
-                cfg.actor.model.is_sft = True
+            from rlinf.models.embodiment.lingbotvlav2.utils import (
+                validate_lingbotvlav2_sft_cfg,
+            )
+
+            validate_lingbotvlav2_sft_cfg(cfg)
 
         _validate_steam_ensemble_cfg(cfg.actor)
 

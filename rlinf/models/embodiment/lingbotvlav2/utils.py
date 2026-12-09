@@ -26,7 +26,7 @@ from typing import Any, Callable, Optional
 
 import torch
 import yaml
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from torch import nn
 
 _DEFAULT_IMAGE_SIZE = 256
@@ -143,10 +143,11 @@ def load_vla_checkpoint(
         )
 
     allowed = allowed_extra_keys_fn()
-    if unexpected != allowed:
+    extra = unexpected - allowed
+    if extra:
         raise RuntimeError(
             "Unexpected checkpoint keys outside the disabled alignment heads: "
-            f"extra={sorted(unexpected)} allowed={sorted(allowed)}"
+            f"extra={sorted(extra)} allowed={sorted(allowed)}"
         )
 
 
@@ -184,12 +185,112 @@ def validate_model_config(
         raise ValueError("V2 LoRA is not supported")
 
 
-def init_vla_parallel_state() -> None:
+def validate_lingbotvlav2_sft_cfg(cfg: DictConfig) -> None:
+    """Validate LingBot-VLA V2 SFT config and mark the model config for SFT."""
+    from rlinf.config import torch_dtype_from_precision
+
+    model_cfg = cfg.actor.model
+    for key in (
+        "model_path",
+        "tokenizer_path",
+        "lingbotvlav2.config_path",
+        "lingbotvlav2.training_config_path",
+    ):
+        value = OmegaConf.select(model_cfg, key, default=None)
+        if not value:
+            raise ValueError(
+                f"LingBot-VLA V2 SFT requires a non-empty actor.model.{key}, "
+                f"got {value!r}."
+            )
+    if model_cfg.get("is_lora", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.model.is_lora=true."
+        )
+    precision = model_cfg.get("precision")
+    try:
+        precision_dtype = torch_dtype_from_precision(precision)
+    except (AssertionError, TypeError, ValueError):
+        precision_dtype = None
+    if precision_dtype != torch.float32:
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires actor.model.precision=fp32, "
+            f"got {precision!r}."
+        )
+
+    data_cfg = cfg.get("data") or {}
+    if data_cfg.get("train_data_paths") is None:
+        raise ValueError("LingBot-VLA V2 SFT requires data.train_data_paths to be set.")
+    if data_cfg.get("val_data_paths") is not None:
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support data.val_data_paths; keep it null."
+        )
+    if cfg.actor.get("enable_offload", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.enable_offload=true."
+        )
+
+    fsdp_cfg = cfg.actor.get("fsdp_config") or {}
+    raw_strategy = fsdp_cfg.get("strategy")
+    strategy = raw_strategy.lower() if isinstance(raw_strategy, str) else raw_strategy
+    if strategy != "fsdp2":
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires actor.fsdp_config.strategy=fsdp2, "
+            f"got {raw_strategy!r}."
+        )
+    raw_sharding = fsdp_cfg.get("sharding_strategy", "full_shard")
+    sharding_strategy = (
+        raw_sharding.strip().lower().replace("-", "_")
+        if isinstance(raw_sharding, str)
+        else raw_sharding
+    )
+    if sharding_strategy != "full_shard":
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires "
+            f"actor.fsdp_config.sharding_strategy=full_shard, got {raw_sharding!r}."
+        )
+    if fsdp_cfg.get("gradient_checkpointing", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT configures gradient checkpointing via "
+            "train.enable_gradient_checkpointing in "
+            "actor.model.lingbotvlav2.training_config_path; "
+            "keep actor.fsdp_config.gradient_checkpointing=false."
+        )
+    if fsdp_cfg.get("cpu_offload", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.fsdp_config.cpu_offload=true."
+        )
+    amp_cfg = fsdp_cfg.get("amp_autocast") or {}
+    if amp_cfg.get("enabled", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT manages mixed precision in "
+            "training_config_path; keep actor.fsdp_config.amp_autocast.enabled=false."
+        )
+    grad_scaler_cfg = fsdp_cfg.get("grad_scaler") or {}
+    if grad_scaler_cfg.get("enabled", False):
+        raise ValueError(
+            "LingBot-VLA V2 SFT does not support actor.fsdp_config.grad_scaler.enabled=true."
+        )
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    for mp_key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
+        if mp_cfg.get(mp_key) is not None:
+            raise ValueError(
+                "LingBot-VLA V2 SFT manages mixed precision in "
+                "training_config_path; keep "
+                f"actor.fsdp_config.mixed_precision.{mp_key}=null, "
+                f"got {mp_cfg.get(mp_key)!r}."
+            )
+    with open_dict(cfg.actor.model):
+        cfg.actor.model.is_sft = True
+
+
+def init_vla_parallel_state(world_size: int | None = None) -> None:
     """Align upstream V2 data-parallel state with RLinf's active process group."""
     # Rollout and standalone evaluation workers have no process group.
     # Actors initialize theirs before constructing the model.
-    if not torch.distributed.is_initialized():
-        return
+    if world_size is None:
+        if not torch.distributed.is_initialized():
+            return
+        world_size = torch.distributed.get_world_size()
     from lingbotvla.distributed.parallel_state import (
         get_parallel_state,
         init_parallel_state,
@@ -199,12 +300,11 @@ def init_vla_parallel_state() -> None:
 
     # RLinf owns the process group and parameter sharding. The native
     # MoE runtime still needs a matching topology to disable EP/TP.
-    world_size = torch.distributed.get_world_size()
     init_parallel_state(
         dp_size=world_size,
         dp_shard_size=world_size,
         dp_mode="fsdp2",
-        device_type=Worker.torch_device_type,
+        device_type=Worker.torch_device_type or "cpu",
     )
     state = get_parallel_state()
     if (
@@ -256,6 +356,12 @@ def build_vla_policy(
         vla_model.to(dtype=pre_load_dtype)
 
     def _disabled_alignment_keys() -> set[str]:
+        if not full_model_config.align_params:
+            raise RuntimeError(
+                "Checkpoint contains unexpected keys while enable_alignment_heads=false "
+                "and train.align_params is empty in training_config_path; declare the "
+                "checkpoint's align_params in training_config_path or verify the checkpoint."
+            )
         from accelerate import init_empty_weights
 
         with init_empty_weights():

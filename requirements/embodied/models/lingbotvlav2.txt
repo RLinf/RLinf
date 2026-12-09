@@ -15,6 +15,8 @@ jsonlines
 blobfile
 transforms3d
 termcolor
+# av 16.x conflicts with lerobot==0.4.4 (<16); install_robotwin_env installs av unpinned.
+av==15.0.0
 h5py
 pandas
 timm

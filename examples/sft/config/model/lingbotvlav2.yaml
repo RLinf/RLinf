@@ -3,5 +3,4 @@ precision: fp32
 num_action_chunks: 50
 action_dim: 14
 is_lora: false
-add_value_head: false
 enable_alignment_heads: true

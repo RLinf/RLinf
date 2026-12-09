@@ -27,9 +27,9 @@ Overview
    .. grid-item-card:: Hardware
       :text-align: center
 
-      1 node · 8 GPUs
+      1 node · 8 GPUs (80 GB)
 
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · LingbotVLA 2.0 environment · Foundation Base, Qwen3-VL, and MoGe-2 weights · RoboTwin HDF5 demonstrations (steps below).
+**Prerequisites:** :doc:`Installation </rst_source/start/installation>` · LingbotVLA 2.0 environment (with source at ``./.venv/lingbot-vla-v2``) · Foundation Base, Qwen3-VL, and MoGe-2 weights · RoboTwin HDF5 demonstrations · RoboTwin repo and scene assets for Step 5 evaluation.
 
 Tasks
 ~~~~~
@@ -58,11 +58,11 @@ Setup and Run
 
       **1. Install**
 
-      Follow :doc:`installation </rst_source/start/installation>` and the installation step in :doc:`LingbotVLA 2.0 <lingbotvlav2>` to prepare and activate the ``lingbotvlav2`` environment. It includes the LeRobot v3 and ``utils3d`` dependencies required for SFT.
+      Follow :doc:`installation </rst_source/start/installation>` and the installation step in :doc:`LingbotVLA 2.0 <lingbotvlav2>` to prepare and activate the ``lingbotvlav2`` environment. The installer clones the upstream source to ``./.venv/lingbot-vla-v2`` and installs the LeRobot v3 and ``utils3d`` dependencies required for SFT.
 
       **2. Download**
 
-      Download the Foundation Base, tokenizer, and MoGe-2 weights.
+      Download the Foundation Base, tokenizer, and MoGe-2 weights:
 
       .. code-block:: bash
 
@@ -74,23 +74,28 @@ Setup and Run
 
       **3. Prepare the Data**
 
-      Download ``aloha-agilex_clean_50.zip`` from the `RoboTwin Click Bell dataset release <https://huggingface.co/datasets/TianxingChen/RoboTwin2.0/tree/main/dataset/click_bell>`__ and extract it under ``./click_bell``. The extracted dataset contains ``data/episode<i>.hdf5`` and ``instructions/episode<i>.json``.
+      Download and extract the `RoboTwin Click Bell demonstrations <https://huggingface.co/datasets/TianxingChen/RoboTwin2.0/tree/main/dataset/click_bell>`__ (containing ``data/episode<i>.hdf5`` and ``instructions/episode<i>.json``), convert them to LeRobot v3 format, and write a dataset manifest:
 
       .. code-block:: bash
 
+         hf download TianxingChen/RoboTwin2.0 dataset/click_bell/aloha-agilex_clean_50.zip --repo-type dataset --local-dir ./click_bell
+         unzip -q ./click_bell/dataset/click_bell/aloha-agilex_clean_50.zip -d ./click_bell
          PYTHONPATH="$PWD" python toolkits/lerobot/convert_robotwin_to_lerobot.py \
            --raw-root ./click_bell/aloha-agilex_clean_50 \
            --output-root ./robotwin_lerobot/click_bell_clean_50
+         printf 'robotwin %s\n' "$PWD/robotwin_lerobot/click_bell_clean_50" > ./robotwin_train.txt
 
-      The converter reports the number of episodes and frames written. Create ``robotwin_train.txt`` with one ``robot_name dataset_path`` entry per dataset:
-
-      .. code-block:: text
-
-         robotwin /path/to/robotwin_lerobot/click_bell_clean_50
+      The converter reports the number of episodes and frames written. Each line in ``robotwin_train.txt`` pairs a robot name with its LeRobot dataset path.
 
       **4. Train**
 
-      Copy ``configs/vla/robotwin/robotwin.yaml`` from the source directory you set up in step 1. Update only the keys shown below in the copy. Replace the example teacher paths with the absolute paths to the files from step 2.
+      Copy the upstream RoboTwin training config from ``./.venv/lingbot-vla-v2``:
+
+      .. code-block:: bash
+
+         cp ./.venv/lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml ./robotwin.yaml
+
+      In ``./robotwin.yaml``, update only the keys below so the teacher paths point to the absolute paths downloaded in step 2:
 
       .. code-block:: yaml
 
@@ -107,56 +112,57 @@ Setup and Run
                ckpt_path: /path/to/lingbot-vla-v2-6b/dino_video/teacher_step_10000.pth
                config_path: /path/to/lingbot-vla-v2-6b/dino_video/config.yaml
 
-      Set these paths in ``examples/sft/config/robotwin_sft_lingbotvlav2.yaml``. Use the source directory from step 1 for ``config_path`` and point ``training_config_path`` to the edited copy of ``robotwin.yaml``.
+      Your copied ``./robotwin.yaml`` controls the attention backend, gradient checkpointing, and robot mapping directory; each manifest entry loads its robot YAML and normalization stats from that directory by name.
 
-      .. code-block:: yaml
-
-         actor:
-           model:
-             model_path: /path/to/lingbot-vla-v2-6b
-             tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
-             lingbotvlav2:
-               config_path: /path/to/lingbot-vla-v2
-               training_config_path: /path/to/your/robotwin.yaml
-         data:
-           train_data_paths: /path/to/robotwin_train.txt
-
-      The training config controls the attention backend, gradient checkpointing, and robot mapping directory. Each manifest entry loads its robot YAML and normalization stats from that directory by name.
-
-      The example uses Muon on one node with 8 GPUs, 32 samples per GPU, a global batch size of 256, and a 10,000-update scheduler.
+      Launch 8-GPU full-parameter SFT with Muon (32 samples per GPU, global batch size 256, 10,000 updates):
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_sft_lingbotvlav2
+         bash examples/sft/run_vla_sft.sh robotwin_sft_lingbotvlav2 \
+           actor.model.model_path=./lingbot-vla-v2-6b \
+           actor.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
+           actor.model.lingbotvlav2.training_config_path=./robotwin.yaml \
+           data.train_data_paths=./robotwin_train.txt \
+           runner.logger.log_path=./logs/lingbotvlav2-sft
 
-      The launcher writes logs under ``logs/<timestamp>-robotwin_sft_lingbotvlav2/`` and checkpoints under its ``robotwin_sft_lingbotvlav2/checkpoints/`` subdirectory. Track ``train/l1_loss`` in TensorBoard. See :doc:`Training metrics <../../reference/metrics>` for the metric list.
-
-      To resume, set ``runner.resume_dir`` to the saved ``global_step_N`` directory. Keep the entire checkpoint, including ``actor/data.pt`` and ``actor/rng.pt``, and use the same training config and GPU count.
-
-      If you enable ``data.image_augment`` in the training config, set RLinf's ``data.num_workers`` to 0 from the start to support resume.
+      Checkpoints are written under ``./logs/lingbotvlav2-sft/robotwin_sft_lingbotvlav2/checkpoints/``. Monitor ``train/loss`` and ``train/l1_loss`` with ``tensorboard --logdir ./logs --port 6006`` (see :doc:`Training metrics <../../reference/metrics>`).
 
       **5. Evaluate**
 
-      Evaluation uses GPU 0 for rollout and GPU 1 for RoboTwin. Set ``ROBOTWIN_PATH`` to your existing checkout if it is outside the RLinf repository. In ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml``, fill in ``rollout.model`` with your model, tokenizer, robot config, normalization stats, and the same edited ``robotwin.yaml`` copy used in step 4 so the alignment heads match the saved SFT checkpoint.
+      Evaluation runs on 2 GPUs (GPU 0 for rollout, GPU 1 for RoboTwin) with 2 default environments and reports ``eval/success_once`` (with videos saved under ``../results/video/eval``).
 
-      Set ``SFT_CHECKPOINT_DIR`` to the absolute path of your ``global_step_N`` directory and pass the saved full weights file:
+      Keep ``rollout.model.model_path`` pointed at the Foundation Base (``./lingbot-vla-v2-6b``) and pass the same ``./robotwin.yaml`` copy from step 4 so the alignment heads match; pass the trained weights via ``runner.ckpt_path``:
 
       .. code-block:: bash
 
          export ROBOTWIN_PATH="${ROBOTWIN_PATH:-$PWD/RoboTwin}"
          export ROBOTWIN_ASSETS_PATH="$ROBOTWIN_PATH"
+         export SFT_CHECKPOINT_DIR="$PWD/logs/lingbotvlav2-sft/robotwin_sft_lingbotvlav2/checkpoints/global_step_10000"
          bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval \
-           runner.ckpt_path="${SFT_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
+           runner.ckpt_path="${SFT_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt" \
+           rollout.model.model_path=./lingbot-vla-v2-6b \
+           rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
+           rollout.model.lingbotvlav2.training_config_path=./robotwin.yaml
 
-      .. dropdown:: Attention backend notes
+      See the :doc:`RoboTwin evaluation guide <../../evaluations/guides/robotwin>` for seed coverage, placement, and video options.
 
-         SFT uses ``flex_cached`` to process the full sequence in one pass, whereas evaluation reuses the prefix KV cache and uses ``eager`` because the key sequence is longer than the query sequence. This matches the upstream RoboTwin `training config <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/configs/vla/robotwin/robotwin.yaml#L36>`__ and `deployment policy <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/deploy/lingbot_vla_v2_policy.py#L289-L290>`__.
+      .. dropdown:: Advanced configuration (optional)
+
+         - **Resume training**: set ``runner.resume_dir`` to a saved ``global_step_N`` directory, keep the full checkpoint (including ``actor/data.pt`` and ``actor/rng.pt``), and use the same ``./robotwin.yaml`` and GPU count (see :doc:`Checkpoint resume <../../guides/resume>`).
+         - **Attention backend**: SFT trains with ``flex_cached`` over the full sequence, while PPO and evaluation decode with ``eager`` over the cached prefix.
+         - **Next steps**: continue RL post-training with :doc:`LingbotVLA 2.0 RL <lingbotvlav2>`.
+
+         .. warning::
+
+            If you enable ``data.image_augment`` in ``./robotwin.yaml``, set RLinf's ``data.num_workers=0`` from the start of training so checkpoint resume remains deterministic.
 
 Visualization and Results
 -------------------------
 
-In a controlled Click Alarmclock comparison, upstream LingbotVLA 2.0 and RLinf each ran 10,000 full-parameter updates at global batch size 256. The mean absolute difference between per-update action losses was 0.000293. Over the last 1,000 updates, mean action loss was 0.006710 for upstream LingbotVLA 2.0 and 0.006748 for RLinf.
+Launch TensorBoard with ``tensorboard --logdir ./logs --port 6006`` to track ``train/l1_loss`` (action loss) and ``train/loss`` (total loss).
+
+As a parity reference on RoboTwin Click Alarmclock (10,000 full-parameter updates, global batch size 256), upstream LingbotVLA 2.0 and RLinf matched closely: the mean absolute difference across per-update ``train/l1_loss`` was 0.000293, and the final 1,000-step mean was 0.006710 (upstream) vs. 0.006748 (RLinf).
 
 `View the 10,000-step action and total loss curves <https://github.com/user-attachments/assets/9bd526bf-bf38-4d35-a573-1f63d34b652f>`__.
 
-Offline CUDA replay of both Step 10000 checkpoints across four recorded RoboTwin episodes using the upstream evaluator measured an action MAE of 0.00451 over 399 valid frames.
+Offline CUDA replay of both Step 10000 checkpoints across four recorded RoboTwin episodes measured an action MAE of 0.00451 over 399 valid frames.

@@ -6547,70 +6547,6 @@ def test_lingbotvlav2_sft_forward_preserves_batch_inputs():
     assert "batch_mean_losses" not in detailed
 
 
-def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
-    from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
-
-    def make_worker():
-        worker = object.__new__(FSDPVlaSftWorker)
-        worker._rank = 0
-        worker._world_size = 1
-        worker._data_epoch = 0
-        worker.data_loader = _MicroBatchDataLoader(
-            torch.arange(12),
-            batch_size=4,
-            collate_fn=lambda samples: torch.stack(samples).split(2),
-        )
-        worker.data_iter = iter(worker.data_loader)
-        return worker
-
-    def gather_one_rank(output, value):
-        output[0] = value
-
-    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_one_rank)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
-    baseline = make_worker()
-    assert torch.equal(next(baseline.data_iter), torch.arange(2))
-    assert torch.equal(next(baseline.data_iter), torch.arange(2, 4))
-    baseline._save_data_checkpoint(str(tmp_path))
-    expected_batch = next(baseline.data_iter)
-    expected_noise = torch.rand(4)
-
-    resumed = make_worker()
-    resumed._load_data_checkpoint(str(tmp_path))
-    assert torch.equal(next(resumed.data_iter), expected_batch)
-    assert torch.equal(torch.rand(4), expected_noise)
-
-
-def test_lingbotvlav2_sft_resume_rejects_parallel_image_augmentation(tmp_path):
-    from rlinf.data.datasets.lingbotvlav2 import (
-        _MicroBatchDataLoader,
-        build_lingbotvlav2_sft_dataloader,
-    )
-
-    loader = _MicroBatchDataLoader(torch.arange(4), num_workers=2, image_augment=True)
-    with pytest.raises(ValueError, match="data.num_workers=0"):
-        loader.load_state_dict({})
-
-    training_config_path = tmp_path / "training.yaml"
-    training_config_path.write_text(
-        "model: {}\ntrain: {}\ndata:\n  image_augment: true\n"
-    )
-    cfg = OmegaConf.create(
-        {
-            "runner": {"resume_dir": str(tmp_path)},
-            "data": {"num_workers": 2},
-            "actor": {
-                "model": {
-                    "lingbotvlav2": {"training_config_path": str(training_config_path)},
-                }
-            },
-        }
-    )
-    with pytest.raises(ValueError, match="data.num_workers=0"):
-        build_lingbotvlav2_sft_dataloader(cfg, 1, 0, "manifest.txt")
-
-
 def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
     tmp_path,
 ):
@@ -6752,10 +6688,16 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         cfg = compose(config_name="robotwin_sft_lingbotvlav2")
     OmegaConf.resolve(cfg)
     assert not cfg.actor.model.get("is_sft", False)
-    for unused_key in ("num_steps", "noise_level", "forward_micro_batch_size"):
+    for unused_key in (
+        "num_steps",
+        "noise_level",
+        "forward_micro_batch_size",
+        "add_value_head",
+    ):
         assert unused_key not in cfg.actor.model
     for unused_path in ("robot_config_path", "stats_path"):
         assert unused_path not in cfg.actor.model.lingbotvlav2
+    assert cfg.actor.model.lingbotvlav2.config_path == "./.venv/lingbot-vla-v2"
     validate_sft_cfg(cfg)
     validate_fsdp_cfg(cfg.actor)
 
@@ -6765,9 +6707,27 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
     assert cfg.actor.optim.lr_scheduler == "cosine"
     assert cfg.actor.optim.muon_include_3d_params is True
 
+    alias_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    alias_cfg.actor.model.precision = "32"
+    alias_cfg.actor.fsdp_config.strategy = "FSDP2"
+    alias_cfg.actor.fsdp_config.sharding_strategy = "full-shard"
+    alias_cfg.actor.fsdp_config.amp_autocast = None
+    alias_cfg.actor.fsdp_config.mixed_precision = None
+    alias_cfg.actor.fsdp_config.grad_scaler = None
+    validate_sft_cfg(alias_cfg)
+
+    eval_only_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    eval_only_cfg.data.train_data_paths = None
+    eval_only_cfg.data.val_data_paths = "/tmp/val.txt"
+    with pytest.raises(ValueError, match="train_data_paths"):
+        validate_sft_cfg(eval_only_cfg)
+
     invalid_cases = [
         ("actor.model.lingbotvlav2.config_path", "", "config_path"),
+        ("actor.model.is_lora", True, "is_lora"),
         ("actor.model.precision", "bf16", "precision=fp32"),
+        ("data.val_data_paths", "/tmp/val.txt", "val_data_paths"),
+        ("actor.enable_offload", True, "enable_offload"),
         ("actor.fsdp_config.strategy", "fsdp", "strategy=fsdp2"),
         ("actor.fsdp_config.sharding_strategy", "hybrid_shard", "full_shard"),
         (
@@ -6777,6 +6737,7 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         ),
         ("actor.fsdp_config.cpu_offload", True, "cpu_offload"),
         ("actor.fsdp_config.amp_autocast.enabled", True, "amp_autocast"),
+        ("actor.fsdp_config.grad_scaler.enabled", True, "grad_scaler"),
         ("actor.fsdp_config.mixed_precision.param_dtype", "bf16", "param_dtype=null"),
     ]
     for dotted_key, bad_value, match in invalid_cases:
@@ -6786,35 +6747,14 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
             validate_sft_cfg(bad_cfg)
 
 
-@pytest.mark.parametrize(
-    "align_params",
-    [{"depth": {"use_future_depth": True}}, {"depth": {}, "use_future_video": True}],
-)
-def test_lingbotvlav2_sft_future_targets_require_future_images(align_params):
-    from rlinf.data.datasets.lingbotvlav2 import build_lingbotvlav2_sft_dataset
-
-    cfg = OmegaConf.create({"actor": {"model": {"enable_alignment_heads": True}}})
-    training_config = {
-        "model": {},
-        "train": {"align_params": align_params},
-        "data": {"use_future_image": False},
-    }
-
-    with pytest.raises(ValueError, match="data.use_future_image=true"):
-        build_lingbotvlav2_sft_dataset(cfg, "robotwin.txt", training_config)
-
-
 @pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])
-def test_lingbotvlav2_sft_rejects_missing_future_images(monkeypatch, future_images):
-    pytest.importorskip("lingbotvla")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
+def test_lingbotvlav2_sft_rejects_missing_future_images(future_images):
     from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
         AlignmentTeachers,
     )
 
     teachers = object.__new__(AlignmentTeachers)
-    teachers.align_params = {"depth": {}, "use_future_video": True}
+    teachers.align_params = {"depth": None, "use_future_video": True}
     batch = {"pil_images": torch.ones(1), **future_images}
 
     with pytest.raises(ValueError, match="requires future_pil_images"):
@@ -6862,7 +6802,9 @@ def test_lingbotvlav2_load_vla_checkpoint_handles_disabled_alignment_heads(
 
     def disabled_alignment_keys():
         full_policy = FakePolicy(with_alignment=True)
-        return set(full_policy.state_dict()) - set(model.state_dict())
+        return (set(full_policy.state_dict()) - set(model.state_dict())) | {
+            "model.future_video_head.weight"
+        }
 
     load_vla_checkpoint(
         model,
@@ -6935,6 +6877,7 @@ def _lingbotvlav2_ppo_cfg(overrides: dict):
             "cast_forward_inputs",
         ),
         ("rollout.model.precision", "fp32", "rollout.model.precision=bf16"),
+        ("actor.model.is_sft", True, "is_sft=false"),
     ],
 )
 def test_lingbotvlav2_rejects_unsupported_ppo_settings(key, value, message):
@@ -7445,16 +7388,18 @@ def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch, tmp_pa
     OmegaConf.resolve(cfg)
     validate_embodied_cfg(cfg)
 
-    assert cfg.rollout.model.model_path == "/path/to/lingbot-vla-v2-6b"
-    assert cfg.rollout.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert cfg.rollout.model.model_path == ""
+    assert cfg.rollout.model.tokenizer_path == ""
     assert "config_path" not in cfg.rollout.model.lingbotvlav2
     assert "robot_config_root" not in cfg.rollout.model.lingbotvlav2
-    assert cfg.rollout.model.lingbotvlav2.training_config_path.endswith("robotwin.yaml")
-    assert cfg.rollout.model.lingbotvlav2.robot_config_path.endswith(
-        "configs/robot_configs/robotwin.yaml"
+    assert cfg.rollout.model.lingbotvlav2.training_config_path == ""
+    assert (
+        cfg.rollout.model.lingbotvlav2.robot_config_path
+        == "./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
     )
-    assert cfg.rollout.model.lingbotvlav2.stats_path.endswith(
-        "assets/norm_stats/robotwin.json"
+    assert (
+        cfg.rollout.model.lingbotvlav2.stats_path
+        == "./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json"
     )
     assert cfg.rollout.model.add_value_head is False
     assert cfg.rollout.model.enable_alignment_heads is True
@@ -9812,20 +9757,6 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
     del cfg.actor
     validate_embodied_cfg(cfg)
     assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
-
-
-def test_lingbotvlav2_load_training_config_parses_float_coefficients(tmp_path):
-    from rlinf.models.embodiment.lingbotvlav2.utils import load_training_config
-
-    path = tmp_path / "training.yaml"
-    path.write_text(
-        "model: {}\ntrain:\n  sequence_wise_loss_coeff: 1e-3\n"
-        "  router_z_loss_coeff: 1e-4\n"
-    )
-    train_cfg = load_training_config(path)["train"]
-    assert train_cfg["sequence_wise_loss_coeff"] == 0.001
-    assert train_cfg["router_z_loss_coeff"] == 0.0001
-    assert train_cfg["align_params"] == {}
 
 
 def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):

@@ -61,8 +61,9 @@ class AlignmentTeachers:
         )
 
         self.align_params = align_params
-        self.depth_models = build_depth_model(align_params)
-        if use_compile:
+        depth_cfg = align_params.get("depth") or {}
+        self.depth_models = build_depth_model(align_params) if depth_cfg else None
+        if self.depth_models is not None and use_compile:
             self.depth_models = tuple(
                 torch.compile(model) for model in self.depth_models
             )
@@ -76,16 +77,11 @@ class AlignmentTeachers:
         self, batch: dict[str, Any], device: torch.device, device_type: str
     ) -> dict[str, Any]:
         """Return the batch augmented with depth and future-video teacher targets."""
-        from lingbotvla.models.vla.vision_models.module_utils import (
-            get_depth_target,
-            get_video_target,
-        )
-
         batch = dict(batch)
         pil_images = batch.pop("pil_images").to(device)
-        depth_cfg = self.align_params.get("depth", {})
-        use_future_depth = depth_cfg.get("use_future_depth", False)
-        use_future_video = self.align_params.get("use_future_video", False)
+        depth_cfg = self.align_params.get("depth") or {}
+        use_future_depth = bool(depth_cfg.get("use_future_depth", False))
+        use_future_video = bool(self.align_params.get("use_future_video", False))
         future_pil_images = None
         if use_future_depth or use_future_video:
             future_pil_images = batch.pop("future_pil_images", None)
@@ -97,21 +93,28 @@ class AlignmentTeachers:
         effective_fps = batch.pop("future_video_effective_fps", None)
         if isinstance(effective_fps, torch.Tensor):
             effective_fps = effective_fps.to(device)
+
+        from lingbotvla.models.vla.vision_models.module_utils import (
+            get_depth_target,
+            get_video_target,
+        )
+
         with (
             torch.no_grad(),
             torch.autocast(device_type, dtype=torch.bfloat16),
         ):
-            batch["depth_targets"], _ = get_depth_target(
-                self.align_params["depth"]["model_type"],
-                self.depth_models,
-                pil_images,
-            )
-            if use_future_depth:
-                batch["future_depth_targets"], _ = get_depth_target(
-                    self.align_params["depth"]["model_type"],
+            if depth_cfg:
+                batch["depth_targets"], _ = get_depth_target(
+                    depth_cfg["model_type"],
                     self.depth_models,
-                    future_pil_images,
+                    pil_images,
                 )
+                if use_future_depth:
+                    batch["future_depth_targets"], _ = get_depth_target(
+                        depth_cfg["model_type"],
+                        self.depth_models,
+                        future_pil_images,
+                    )
             if use_future_video:
                 video_targets = get_video_target(
                     self.video_teacher,
@@ -238,7 +241,8 @@ class LingbotVLAV2SftModel(nn.Module, BasePolicy):
             and training_config["data"].get("use_future_image", False),
         )
         if train_cfg["use_compile"]:
-            vla_model = torch.compile(vla_model)
+            # Compile in-place so self.vla_model stays an FSDPModule without _orig_mod keys.
+            vla_model.compile()
         self.vla_model = vla_model
         # Outer adapter holds no parameters; inner shards follow train.enable_full_shard.
         return fully_shard(self, mesh=device_mesh, reshard_after_forward=False)

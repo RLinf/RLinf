@@ -25,7 +25,7 @@ generations use different backbones and install into separate environments.
       :link-type: doc
 
       Qwen3-VL-based model with a mixture-of-experts action expert: PPO on
-      RoboTwin ``click_bell``.
+      RoboTwin ``click_bell`` (see also :doc:`SFT <sft_lingbotvlav2>`).
 
 .. toctree::
    :hidden:

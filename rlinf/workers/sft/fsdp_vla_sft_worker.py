@@ -59,12 +59,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             )
 
             return build_lingbotvlav2_sft_dataloader(
-                self.cfg,
-                self._world_size,
-                self._rank,
-                data_paths,
-                eval_dataset=eval_dataset,
-                device_type=self.torch_device_type,
+                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
             )
         elif model_type == SupportedModel.DREAMZERO:
             from rlinf.data.datasets.dreamzero import (

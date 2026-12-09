@@ -176,13 +176,13 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
            rollout.model.lingbotvlav2.robot_config_path=./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml \
            rollout.model.lingbotvlav2.stats_path=./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
 
-      默认使用 2 张 GPU（``rollout: 0``、``env: 1``）。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境（详见 :doc:`../../examples/embodied/lingbotvlav2`）。
+      默认使用 2 张 GPU（``rollout: 0``、``env: 1``）与 ``total_num_envs: 2``。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境（详见 :doc:`../../examples/embodied/lingbotvlav2`）。
 
       评测 SFT checkpoint，请参阅 :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`。
 
 .. note::
 
-   **显存与种子覆盖**\ 。固定 reset 状态时，评测只覆盖部分任务种子。LingbotVLA 2.0 的两套评测配置默认各用 2 个环境。显存不足时可调小 ``env.eval.total_num_envs``\ 。覆盖全部种子的方法见 :ref:`评测配置详解 <robotwin-eval-config>`。
+   **显存与全种子覆盖：** 默认配置使用 ``total_num_envs: 128`` 与 ``use_fixed_reset_state_ids: True``，每轮约覆盖 150–320 条任务种子中的 128 条。内存或显存受限时可调小 ``env.eval.total_num_envs``\ （或开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True``）；如需覆盖全部种子，将 ``use_fixed_reset_state_ids`` 设为 ``False`` 并配合 ``auto_reset: True`` 与更大的 ``max_steps_per_rollout_epoch``\ （详见 :ref:`评测配置详解 <robotwin-eval-config>`）。
 
 在 AMD ROCm 上安装需加 ``--platform amd``，并在任务配置中设 ``planner_backend: mplib``\ （详见 :ref:`在不同硬件后端上运行 <robotwin-hardware>`）。``run_eval.sh`` 会将 ``ROBOTWIN_PATH`` 加入 ``PYTHONPATH``，``env.eval.assets_path`` 指向 ``assets/`` 的父目录。RLinf 默认使用 ``0.01 m`` 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视角裁掉夹爪手指（可通过 ``env.eval.camera_near`` 修改，设为 ``null`` 沿用 RoboTwin 默认 ``0.1 m``）。
 
@@ -217,7 +217,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0（PPO）
+        - LingbotVLA 2.0（官方权重 / PPO）
       * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
         - ``click_bell``
         - LingbotVLA 2.0（SFT）
@@ -228,7 +228,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
 .. dropdown:: 评测配置详解
 
-   RoboTwin 从 ``eval_seeds.json`` 的预筛选种子中抽取评测场景，并汇总 ``eval/success_once``\ 。文件覆盖 22 个任务，每个任务有 150–320 条种子。启动时先打乱种子，再分给各 worker。
+   RoboTwin 从 ``eval_seeds.json`` 的预筛选种子中抽取评测场景，并汇总 ``eval/success_once``\ 。文件覆盖 22 个任务，每个任务有 150–320 条种子。启动时先打乱种子，再无重叠地分给各 env worker。
 
    固定 reset 状态时，覆盖的种子数由 ``env.eval.total_num_envs`` 决定。将 ``use_fixed_reset_state_ids`` 设为 ``False`` 后，``auto_reset`` 会切换到后续种子。
 

@@ -3109,32 +3109,6 @@ def test_lerobot_frame_owns_observation_and_image_conversion():
     assert output["segment_id"].item() == 3
 
 
-def test_robotwin_converter_writes_rgb_frames(monkeypatch):
-    cv2 = pytest.importorskip("cv2")
-    pytest.importorskip("h5py")
-    pytest.importorskip("lerobot")
-
-    script = (
-        Path(__file__).resolve().parents[2]
-        / "toolkits/lerobot/convert_robotwin_to_lerobot.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "robotwin_lerobot_converter_test", script
-    )
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-
-    red_bgr = np.zeros((4, 4, 3), dtype=np.uint8)
-    red_bgr[..., 2] = 255
-    encoded_ok, encoded = cv2.imencode(".png", red_bgr)
-    assert encoded_ok, "OpenCV failed to encode the synthetic RGB frame"
-
-    image = module.decode_frame(encoded.tobytes())
-
-    assert tuple(image[0, 0]) == (255, 0, 0)
-
-
 def test_robotwin_converter_cli_writes_hwc_lerobot_dataset(tmp_path):
     cv2 = pytest.importorskip("cv2")
     h5py = pytest.importorskip("h5py")
@@ -3174,6 +3148,25 @@ def test_robotwin_converter_cli_writes_hwc_lerobot_dataset(tmp_path):
     env["PYTHONPATH"] = os.pathsep.join(
         filter(None, [str(root), env.get("PYTHONPATH")])
     )
+    missing_output = tmp_path / "should_not_exist"
+    bad_run = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--raw-root",
+            str(tmp_path / "missing_raw"),
+            "--output-root",
+            str(missing_output),
+        ],
+        cwd=root,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_run.returncode != 0
+    assert not missing_output.exists()
+
     result = subprocess.run(
         [
             sys.executable,
@@ -3206,6 +3199,101 @@ def test_robotwin_converter_cli_writes_hwc_lerobot_dataset(tmp_path):
     assert tuple(image.shape) == (3, 480, 640)
     assert image[0, 240, 320] > 0.8
     assert image[1:, 240, 320].max() < 0.2
+
+
+def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
+    from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class _SplitCollator:
+        num_micro_batch = 2
+
+        def __call__(self, samples):
+            return torch.stack(samples).split(2)
+
+    def make_worker():
+        worker = object.__new__(FSDPVlaSftWorker)
+        worker._rank = 0
+        worker._world_size = 1
+        worker._data_epoch = 0
+        worker.data_loader = _MicroBatchDataLoader(
+            torch.arange(12),
+            batch_size=4,
+            collate_fn=_SplitCollator(),
+        )
+        worker.data_iter = iter(worker.data_loader)
+        return worker
+
+    def gather_one_rank(output, value):
+        output[0] = value
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_one_rank)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    baseline = make_worker()
+    assert len(baseline.data_loader) == 6
+    assert torch.equal(next(baseline.data_iter), torch.arange(2))
+    assert torch.equal(next(baseline.data_iter), torch.arange(2, 4))
+    baseline._save_data_checkpoint(str(tmp_path))
+    expected_batch = next(baseline.data_iter)
+    expected_noise = torch.rand(4)
+
+    resumed = make_worker()
+    resumed._load_data_checkpoint(str(tmp_path))
+    assert torch.equal(next(resumed.data_iter), expected_batch)
+    assert torch.equal(torch.rand(4), expected_noise)
+
+
+def test_lingbotvlav2_sft_dataloader_validation(tmp_path):
+    from rlinf.data.datasets.lingbotvlav2 import (
+        _MicroBatchDataLoader,
+        build_lingbotvlav2_sft_dataloader,
+    )
+
+    loader = _MicroBatchDataLoader(torch.arange(4), num_workers=2, image_augment=True)
+    with pytest.raises(ValueError, match="data.num_workers=0"):
+        loader.load_state_dict({})
+
+    training_config_path = tmp_path / "training.yaml"
+    training_config_path.write_text(
+        "model: {}\ntrain: {}\ndata:\n  image_augment: true\n"
+    )
+    cfg = OmegaConf.create(
+        {
+            "runner": {"resume_dir": str(tmp_path)},
+            "data": {"num_workers": 2},
+            "actor": {
+                "model": {
+                    "lingbotvlav2": {"training_config_path": str(training_config_path)},
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="training data only"):
+        build_lingbotvlav2_sft_dataloader(cfg, 1, 0, "manifest.txt", eval_dataset=True)
+    with pytest.raises(ValueError, match="data.num_workers=0"):
+        build_lingbotvlav2_sft_dataloader(cfg, 1, 0, "manifest.txt")
+
+
+@pytest.mark.parametrize(
+    "align_params",
+    [
+        {"depth": {"use_future_depth": True}},
+        {"depth": {}, "use_future_video": True},
+        {"depth": None, "use_future_video": True},
+    ],
+)
+def test_lingbotvlav2_sft_future_targets_require_future_images(align_params):
+    from rlinf.data.datasets.lingbotvlav2 import build_lingbotvlav2_sft_dataset
+
+    cfg = OmegaConf.create({"actor": {"model": {"enable_alignment_heads": True}}})
+    training_config = {
+        "model": {},
+        "train": {"align_params": align_params},
+        "data": {"use_future_image": False},
+    }
+
+    with pytest.raises(ValueError, match="data.use_future_image=true"):
+        build_lingbotvlav2_sft_dataset(cfg, "robotwin.txt", training_config)
 
 
 def test_offline_lerobot_export_reuses_canonical_frame_conversion():

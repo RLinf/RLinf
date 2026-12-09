@@ -69,13 +69,9 @@ rollout:
   rollout_backend: huggingface
   enable_offload: false
   pipeline_stage_num: 1
+  # SFT checkpoints omit the value head and retain alignment heads (model default).
   model:
-    model_path: /path/to/lingbot-vla-v2-6b
-    tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
     add_value_head: false
-    enable_alignment_heads: true
     lingbotvlav2:
-      # Must match the edited training config used during SFT.
-      training_config_path: /path/to/your/robotwin.yaml
-      robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-      stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
+      robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+      stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json

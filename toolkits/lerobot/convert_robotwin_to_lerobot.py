@@ -142,8 +142,7 @@ def convert_episode(dataset: LeRobotDataset, hdf5_path: Path) -> int:
 
 def main() -> None:
     args = parse_args()
-    dataset = create_dataset(args.output_root.resolve())
-    total_episodes = total_frames = 0
+    episodes_by_root: list[tuple[Path, list[Path]]] = []
     for raw_root in args.raw_root:
         raw_root = raw_root.resolve()
         episodes = sorted(
@@ -152,6 +151,11 @@ def main() -> None:
         )
         if not episodes:
             raise FileNotFoundError(f"No episode*.hdf5 under {raw_root / 'data'}")
+        episodes_by_root.append((raw_root, episodes))
+
+    dataset = create_dataset(args.output_root.resolve())
+    total_episodes = total_frames = 0
+    for raw_root, episodes in episodes_by_root:
         for episode in episodes:
             total_frames += convert_episode(dataset, episode)
         total_episodes += len(episodes)

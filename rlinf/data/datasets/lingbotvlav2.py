@@ -17,19 +17,30 @@
 from __future__ import annotations
 
 import os
+import random
 from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
 
+import numpy as np
+import torch
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from rlinf.models import resolve_model_path
 from rlinf.models.embodiment.lingbotvlav2.utils import (
+    init_vla_parallel_state,
     load_training_config,
     read_checkpoint_metadata,
     resolve_image_size,
 )
+
+
+def _seed_worker(_worker_id: int) -> None:
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
 
 
 def _to_namespace(value: Any) -> Any:
@@ -82,7 +93,8 @@ def build_lingbotvlav2_sft_dataset(
     merged_model_cfg["align_params"] = align_params
     data_config = dict(training_config["data"])
     if align_params:
-        use_future_targets = align_params.get("depth", {}).get(
+        depth_cfg = align_params.get("depth") or {}
+        use_future_targets = depth_cfg.get(
             "use_future_depth", False
         ) or align_params.get("use_future_video", False)
         if use_future_targets and not data_config.get("use_future_image", False):
@@ -118,8 +130,9 @@ def build_lingbotvlav2_sft_dataset(
     merged_model_cfg["tokenizer_path"] = str(model_cfg.tokenizer_path)
     merged_model_cfg["return_image_grid_thw"] = True
 
+    model_path = resolve_model_path(str(model_cfg.model_path))
     checkpoint_meta = read_checkpoint_metadata(
-        model_cfg.model_path, training_config_path, int(model_cfg.num_action_chunks)
+        model_path, training_config_path, int(model_cfg.num_action_chunks)
     )
     policy_config = build_checkpoint_config(
         {**checkpoint_meta, **merged_model_cfg}, model_cfg.tokenizer_path
@@ -186,7 +199,6 @@ def build_lingbotvlav2_sft_dataloader(
     rank: int,
     data_paths: Any,
     eval_dataset: bool = False,
-    device_type: str = "cuda",
 ) -> tuple[StatefulDataLoader, dict[str, int]]:
     """Build the LingBot-VLA V2 SFT ``StatefulDataLoader`` yielding micro-batches."""
     if eval_dataset:
@@ -215,15 +227,9 @@ def build_lingbotvlav2_sft_dataloader(
         MakeMicroBatchCollator,
         VLADataCollatorWithPacking,
     )
-    from lingbotvla.distributed.parallel_state import init_parallel_state
     from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
-    init_parallel_state(
-        dp_size=world_size,
-        dp_shard_size=world_size,
-        dp_mode="fsdp2",
-        device_type=device_type,
-    )
+    init_vla_parallel_state(world_size=world_size)
     dataset = build_lingbotvlav2_sft_dataset(cfg, data_paths, training_config)
     if len(dataset) < cfg.actor.global_batch_size:
         raise ValueError(
@@ -234,6 +240,8 @@ def build_lingbotvlav2_sft_dataloader(
     sampler = StatefulDistributedSampler(
         dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=cfg.actor.seed
     )
+    generator = torch.Generator()
+    generator.manual_seed(int(cfg.actor.seed) + int(rank))
     loader = _MicroBatchDataLoader(
         dataset,
         batch_size=local_batch_size,
@@ -248,6 +256,8 @@ def build_lingbotvlav2_sft_dataloader(
         prefetch_factor=(
             training_config["data"].get("prefetch_factor", 4) if num_workers else None
         ),
+        worker_init_fn=_seed_worker if num_workers else None,
+        generator=generator,
         image_augment=image_augment,
     )
     return loader, {"num_samples": len(dataset)}
