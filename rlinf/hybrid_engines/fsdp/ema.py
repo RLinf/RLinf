@@ -27,8 +27,8 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.checkpoint.stateful import Stateful
 
+from rlinf.hybrid_engines.fsdp.checkpoint import save_model_state_dict
 from rlinf.hybrid_engines.fsdp.utils import to_local_if_dtensor
-from rlinf.scheduler import Worker
 
 
 class _EmaModelState(Stateful):
@@ -249,10 +249,7 @@ class FSDPEMA:
                     raw_weights_path = os.path.join(sd_save_path, "raw_full_weights.pt")
                     if os.path.exists(full_weights_path):
                         os.replace(full_weights_path, raw_weights_path)
-                    if Worker.torch_device_type == "npu":
-                        strategy.save_npu_weight(ema_state_dict, full_weights_path)
-                    else:
-                        torch.save(ema_state_dict, full_weights_path)
+                    save_model_state_dict(ema_state_dict, full_weights_path)
                 if distributed:
                     torch.distributed.barrier()
 

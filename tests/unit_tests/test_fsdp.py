@@ -1225,6 +1225,246 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
     assert (after != before).all()
 
 
+class _CheckpointModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.actor = nn.Linear(2, 2)
+        self.value_head = nn.Linear(2, 2)
+        self.frozen = nn.Parameter(torch.ones(2), requires_grad=False)
+
+    def forward(self, x):
+        return self.actor(x) + self.value_head(x) + self.frozen
+
+
+@pytest.fixture
+def cpu_checkpoint_manager(single_rank_env, monkeypatch):
+    """Build real FSDP managers with the accelerator boundary adapted to CPU."""
+    from types import SimpleNamespace
+
+    from torch.distributed.fsdp import FullyShardedDataParallel, ShardingStrategy
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            set_device=torch.cpu.set_device,
+            current_device=torch.cpu.current_device,
+            synchronize=torch.cpu.synchronize,
+            ipc_collect=lambda: None,
+            empty_cache=lambda: None,
+            is_available=lambda: False,
+        ),
+    )
+
+    def wrap_cpu(self, model, device_mesh):
+        return FullyShardedDataParallel(
+            model,
+            device_id=torch.device("cpu"),
+            device_mesh=device_mesh,
+            sharding_strategy=ShardingStrategy.NO_SHARD,
+            use_orig_params=True,
+        )
+
+    monkeypatch.setattr(FSDPStrategy, "wrap_model", wrap_cpu)
+    dist.init_process_group("gloo")
+
+    class CheckpointManager(FSDPModelManager):
+        def model_provider_func(self):
+            return _CheckpointModel()
+
+    def create(critic_warmup_steps: int = 2):
+        manager = CheckpointManager(
+            OmegaConf.create(
+                {
+                    "model": {"precision": "fp32", "add_value_head": True},
+                    "optim": {
+                        "lr": 0.01,
+                        "value_lr": 0.02,
+                        "adam_beta1": 0.9,
+                        "adam_beta2": 0.99,
+                        "clip_grad": 1.0,
+                        "critic_warmup_steps": critic_warmup_steps,
+                        "lr_scheduler": "torch_cosine",
+                        "total_training_steps": 8,
+                    },
+                    "fsdp_config": {
+                        "strategy": "fsdp",
+                        "amp_autocast": {"enabled": False},
+                        "grad_scaler": {"enabled": False},
+                        "save_full_model_weights": False,
+                    },
+                }
+            ),
+            world_size=1,
+            rank=0,
+        )
+        manager.setup_model_and_optimizer()
+        return manager
+
+    return create
+
+
+def _checkpoint_optimizer_step(manager):
+    batch = torch.tensor([[1.0, -2.0], [0.5, 3.0]])
+    manager.optimizer.zero_grad(set_to_none=True)
+    manager.model(batch).square().mean().backward()
+    manager.optimizer_step()
+    manager.lr_scheduler.step()
+
+
+def _assert_checkpoint_training_state(continuous, resumed):
+    warmup_active = continuous.optimizer_warmup.optimizer_steps < 2
+    assert (
+        resumed.optimizer_warmup.optimizer_steps
+        == continuous.optimizer_warmup.optimizer_steps
+    )
+    assert resumed.optimizer_warmup.active == warmup_active
+    assert len(resumed.optimizer.param_groups) == (1 if warmup_active else 2)
+    assert all(
+        param.requires_grad == (not warmup_active)
+        for param in resumed.model.actor.parameters()
+    )
+    assert resumed.model.value_head.weight.requires_grad
+    assert not resumed.model.frozen.requires_grad
+    torch.testing.assert_close(
+        continuous.model.state_dict(), resumed.model.state_dict(), rtol=0, atol=0
+    )
+    continuous_optim = continuous.optimizer.state_dict()
+    resumed_optim = resumed.optimizer.state_dict()
+    torch.testing.assert_close(
+        continuous_optim["state"], resumed_optim["state"], rtol=0, atol=0
+    )
+    assert continuous_optim["param_groups"] == resumed_optim["param_groups"]
+    assert continuous.lr_scheduler.state_dict() == resumed.lr_scheduler.state_dict()
+
+
+@pytest.mark.parametrize("saved_steps", [1, 2, 3], ids=["during", "boundary", "after"])
+def test_resume_critic_warmup(cpu_checkpoint_manager, tmp_path, saved_steps):
+    continuous = cpu_checkpoint_manager()
+    resumed = cpu_checkpoint_manager()
+    checkpoint_path = str(tmp_path / "checkpoint")
+    for _ in range(saved_steps):
+        _checkpoint_optimizer_step(continuous)
+    continuous.save_checkpoint(checkpoint_path)
+    resumed.load_checkpoint(checkpoint_path)
+
+    _assert_checkpoint_training_state(continuous, resumed)
+    _checkpoint_optimizer_step(continuous)
+    _checkpoint_optimizer_step(resumed)
+    _assert_checkpoint_training_state(continuous, resumed)
+
+
+def test_resume_critic_warmup_warns_when_saved_steps_override_config(
+    cpu_checkpoint_manager, tmp_path, caplog
+):
+    continuous = cpu_checkpoint_manager(critic_warmup_steps=2)
+    resumed = cpu_checkpoint_manager(critic_warmup_steps=0)
+    checkpoint_path = str(tmp_path / "checkpoint")
+    _checkpoint_optimizer_step(continuous)
+    continuous.save_checkpoint(checkpoint_path)
+
+    with caplog.at_level(logging.WARNING):
+        resumed.load_checkpoint(checkpoint_path)
+
+    assert resumed.optimizer_warmup.steps == 2
+    assert resumed.optimizer_warmup.optimizer_steps == 1
+    assert "saved critic_warmup_steps=2 (configured value 0 ignored" in caplog.text
+    _assert_checkpoint_training_state(continuous, resumed)
+
+
+def test_resume_legacy_checkpoint(cpu_checkpoint_manager, tmp_path, caplog):
+    from rlinf.hybrid_engines.fsdp.checkpoint import Checkpoint
+
+    continuous = cpu_checkpoint_manager()
+    resumed = cpu_checkpoint_manager()
+    for _ in range(3):
+        _checkpoint_optimizer_step(continuous)
+    checkpoint_path = str(tmp_path / "legacy")
+    Checkpoint(checkpoint_path, continuous._strategy.get_fsdp_version()).save(
+        continuous.model,
+        continuous.optimizer,
+        continuous.lr_scheduler,
+        save_full_model_weights=False,
+    )
+
+    resumed.load_checkpoint(checkpoint_path)
+
+    assert resumed.optimizer_warmup.optimizer_steps == 0
+    assert len(resumed.optimizer.param_groups) == 1
+    assert not resumed.model.actor.weight.requires_grad
+    torch.testing.assert_close(
+        continuous.model.state_dict(), resumed.model.state_dict()
+    )
+    assert "actor optimizer state" in caplog.text.lower()
+    assert "may be skipped" in caplog.text.lower()
+
+
+def test_local_shard_checkpoint_round_trip(cpu_checkpoint_manager, tmp_path):
+    from rlinf.hybrid_engines.fsdp.checkpoint import Checkpoint
+    from rlinf.hybrid_engines.fsdp.utils import FSDPVersion
+
+    continuous = cpu_checkpoint_manager()
+    resumed = cpu_checkpoint_manager()
+    for _ in range(3):
+        _checkpoint_optimizer_step(continuous)
+
+    checkpoint_path = tmp_path / "local_shard"
+    fsdp_version = continuous._strategy.get_fsdp_version()
+    progress = {
+        "optimizer_steps": continuous.optimizer_warmup.optimizer_steps,
+        "critic_warmup_steps": continuous.optimizer_warmup.steps,
+    }
+    Checkpoint(
+        str(checkpoint_path),
+        fsdp_version,
+        checkpoint_format="local_shard",
+    ).save(
+        continuous.model,
+        continuous.optimizer,
+        continuous.lr_scheduler,
+        save_full_model_weights=False,
+        optimizer_progress=progress,
+    )
+
+    assert (
+        checkpoint_path / "local_shard_checkpoint" / "checkpoint_rank_0.pt"
+    ).is_file()
+    assert not (checkpoint_path / "dcp_checkpoint").exists()
+
+    loader = Checkpoint(
+        str(checkpoint_path),
+        fsdp_version,
+        checkpoint_format="local_shard",
+    )
+    saved_progress = loader.read_optimizer_progress()
+    assert saved_progress == progress
+    if resumed.optimizer_warmup.restore(
+        resumed.model,
+        optimizer_steps=saved_progress["optimizer_steps"],
+        steps=saved_progress["critic_warmup_steps"],
+    ):
+        resumed.optimizer = resumed.build_optimizer(resumed.model)
+        resumed.lr_scheduler = resumed.build_lr_scheduler(
+            optimizer=resumed.optimizer, optim_config=resumed._cfg.optim
+        )
+    loader.load(resumed.model, resumed.optimizer, resumed.lr_scheduler)
+
+    _assert_checkpoint_training_state(continuous, resumed)
+    _checkpoint_optimizer_step(continuous)
+    _checkpoint_optimizer_step(resumed)
+    _assert_checkpoint_training_state(continuous, resumed)
+
+    with pytest.raises(ValueError, match="FSDP version mismatch"):
+        Checkpoint(
+            str(checkpoint_path),
+            FSDPVersion.FSDP2,
+            checkpoint_format="local_shard",
+        ).load(resumed.model, resumed.optimizer, resumed.lr_scheduler)
+
+
 # --- OpenWAM SFT worker reuse ----------------------------------------------
 
 
@@ -2575,6 +2815,8 @@ def _make_ema_model_manager(
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.optimizer_warmup import OptimizerWarmup
+    from rlinf.hybrid_engines.fsdp.utils import FSDPVersion
 
     cfg = OmegaConf.create(
         {
@@ -2595,15 +2837,15 @@ def _make_ema_model_manager(
     mgr.optimizer = torch.optim.SGD(
         [p for p in model.parameters() if p.requires_grad], lr=0.1
     )
-    mgr.lr_scheduler = MagicMock()
+    mgr.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(mgr.optimizer, lambda _: 1.0)
     mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
-    mgr.optimizer_steps = 0
-    mgr.critic_warmup_steps = 0
+    mgr.optimizer_warmup = OptimizerWarmup(0)
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
 
     strategy = MagicMock()
+    strategy.get_fsdp_version.return_value = FSDPVersion.FSDP
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
     strategy.onload_param_and_grad.side_effect = (
         lambda m, device, onload_grad=False: None
@@ -2615,24 +2857,27 @@ def _make_ema_model_manager(
             k: v.detach().cpu().clone() for k, v in m.state_dict().items()
         }
     )
-    strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
-
-    def _fake_save_checkpoint(
-        m, opt, sched, save_path, save_full_model_weights=True, **kwargs
-    ):
-        if save_full_model_weights:
-            sd_dir = os.path.join(save_path, "model_state_dict")
-            os.makedirs(sd_dir, exist_ok=True)
-            torch.save(m.state_dict(), os.path.join(sd_dir, "full_weights.pt"))
-
-    strategy.save_checkpoint.side_effect = _fake_save_checkpoint
-    strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None
     mgr._strategy = strategy
     return mgr
 
 
-def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+def test_fsdp_ema_update_offload_and_checkpoint(single_rank_env, tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            synchronize=torch.cpu.synchronize,
+            ipc_collect=lambda: None,
+            empty_cache=lambda: None,
+            is_available=lambda: False,
+        ),
+    )
+    dist.init_process_group("gloo")
 
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
@@ -2679,26 +2924,53 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     torch.testing.assert_close(saved_ema_full["0.weight"], expected_ema_w0)
     torch.testing.assert_close(saved_raw_full["0.weight"], live_w0)
 
-    # NPU path delegates full_weights save to strategy.save_npu_weight.
+    # NPU path saves full weights with zipfile serialization through Checkpoint helper.
     npu_ckpt = tmp_path / "ckpt_npu"
-    monkeypatch.setattr(Worker, "torch_device_type", "npu")
-    mgr.save_checkpoint(str(npu_ckpt))
-    assert mgr._strategy.save_npu_weight.called
+    zipfile_calls: list[tuple[str, bool | None]] = []
+    real_torch_save = torch.save
 
-    # load_checkpoint restores exact EMA weights without mutating live weights.
+    def _recording_save(obj, f, *args, **kwargs):
+        if isinstance(f, (str, os.PathLike)):
+            zipfile_calls.append(
+                (os.fspath(f), kwargs.get("_use_new_zipfile_serialization"))
+            )
+        return real_torch_save(obj, f, *args, **kwargs)
+
+    monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    monkeypatch.setattr(torch, "save", _recording_save)
+    mgr.save_checkpoint(str(npu_ckpt))
+    monkeypatch.setattr(torch, "save", real_torch_save)
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    npu_full_path = str(npu_ckpt / "model_state_dict" / "full_weights.pt")
+    npu_full_calls = [flag for path, flag in zipfile_calls if path == npu_full_path]
+    assert npu_full_calls == [True, True]
+    saved_npu_ema = torch.load(npu_full_path, weights_only=True)
+    torch.testing.assert_close(saved_npu_ema["0.weight"], expected_ema_w0)
+
+    # ema.load_checkpoint restores exact EMA weights without mutating live weights.
+    with torch.no_grad():
+        model[0].weight.fill_(99.0)
+        mgr.ema.params["0.weight"].zero_()
+    mgr.ema.load_checkpoint(model, str(ckpt_dir))
+    torch.testing.assert_close(model[0].weight, torch.full_like(model[0].weight, 99.0))
+    torch.testing.assert_close(mgr.ema.params["0.weight"], expected_ema_w0)
+
+    # Full load_checkpoint restores both live weights and EMA weights.
     with torch.no_grad():
         model[0].weight.fill_(99.0)
         mgr.ema.params["0.weight"].zero_()
     mgr.is_weight_offloaded = False
     mgr.load_checkpoint(str(ckpt_dir))
-    torch.testing.assert_close(model[0].weight, torch.full_like(model[0].weight, 99.0))
+    torch.testing.assert_close(model[0].weight, live_w0)
     torch.testing.assert_close(mgr.ema.params["0.weight"], expected_ema_w0)
 
-    # Missing EMA dir falls back cleanly to re-initializing from live model.
-    mgr.load_checkpoint(str(tmp_path / "no_ema_here"))
-    torch.testing.assert_close(
-        mgr.ema.params["0.weight"], torch.full_like(model[0].weight, 99.0)
-    )
+    # Missing EMA dir falls back cleanly to re-initializing from restored live model.
+    shutil.rmtree(ckpt_dir / "ema_checkpoint")
+    with torch.no_grad():
+        mgr.ema.params["0.weight"].zero_()
+    mgr.load_checkpoint(str(ckpt_dir))
+    torch.testing.assert_close(mgr.ema.params["0.weight"], live_w0)
 
 
 def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w0):
@@ -3030,14 +3302,15 @@ def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
         def forward(self, **kwargs):
             return {"logprobs": self.w}
 
+    from rlinf.hybrid_engines.fsdp.optimizer_warmup import OptimizerWarmup
+
     actor = object.__new__(EmbodiedFSDPActor)
     actor.device = torch.device("cpu")
     actor.amp_context = nullcontext()
     actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
     actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
     actor.gradient_accumulation = 1
-    actor.optimizer_steps = 0
-    actor.critic_warmup_steps = 0
+    actor.optimizer_warmup = OptimizerWarmup(0)
     actor.enable_sft_co_train = False
     actor.model = _TinyEmbodiedPolicy()
     actor.cfg = OmegaConf.create(
@@ -3277,9 +3550,9 @@ def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkey
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions
 
+    from rlinf.hybrid_engines.fsdp.checkpoint import _TrainingState
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
-    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
     from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, get_lr_scheduler
     from rlinf.utils.utils import warmup_optimizer_state
 
@@ -3339,8 +3612,8 @@ def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkey
     assert adam_opt.param_groups[0]["lr"] == pytest.approx(5e-3)
 
     opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
-    # Verify Checkpoint also materializes generator iterables without exhausting them.
-    gen_ckpt = Checkpoint(
+    # Verify _TrainingState also materializes generator iterables without exhausting them.
+    gen_ckpt = _TrainingState(
         model=model,
         optimizers=(opt for opt in (muon_opt, adam_opt)),
         lr_schedulers=scheduler,
@@ -3350,7 +3623,7 @@ def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkey
     )
     assert gen_ckpt.optimizers == [muon_opt, adam_opt]
 
-    ckpt = Checkpoint(
+    ckpt = _TrainingState(
         model=model,
         optimizers=composite,
         lr_schedulers=scheduler,
@@ -3514,6 +3787,7 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+    from rlinf.hybrid_engines.fsdp.optimizer_warmup import OptimizerWarmup
 
     class SmallPolicy(torch.nn.Module):
         lr_multipliers = {"special_proj": 0.5}
@@ -3537,7 +3811,7 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
     def make_mgr(optim_cfg, fsdp_cfg):
         mgr = object.__new__(FSDPModelManager)
         mgr._logger = MagicMock()
-        mgr.store_requires_grad_param_name = []
+        mgr.optimizer_warmup = OptimizerWarmup(0)
         mgr._cfg = OmegaConf.create({"optim": optim_cfg, "fsdp_config": fsdp_cfg})
         return mgr
 
@@ -3574,7 +3848,9 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
         },
         {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
     )
-    critic_opt = mgr.build_optimizer(model, enable_critic_warmup=True)
+    mgr.optimizer_warmup = OptimizerWarmup(1)
+    mgr.optimizer_warmup.apply(model)
+    critic_opt = mgr.build_optimizer(model)
     assert isinstance(critic_opt, torch.optim.AdamW)
     # Critic-only warmup must not register actor optimizer hooks or log critic/lr.
     assert model.hook_registrations == 0
@@ -3583,7 +3859,9 @@ def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
         "actor/lr": 0.0,
     }
 
-    full_opt = mgr.build_optimizer(model, enable_critic_warmup=False)
+    mgr.optimizer_warmup.optimizer_steps = 1
+    mgr.optimizer_warmup.apply(model)
+    full_opt = mgr.build_optimizer(model)
     assert isinstance(full_opt, CompositeOptimizer)
     assert model.hook_registrations == 1
     assert model.hook_steps == 0
@@ -3700,6 +3978,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
         OffloadPolicy,
         Replicate,
     )
+    from rlinf.hybrid_engines.fsdp.checkpoint import Checkpoint
     from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
     from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
@@ -3792,13 +4071,13 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             strategy.offload_optimizer(opt)
             strategy.onload_optimizer(opt, torch.device("cpu"))
 
-            strategy.save_checkpoint(
-                model, opt, sched, ckpt_dir, save_full_model_weights=False
+            Checkpoint(ckpt_dir, strategy.get_fsdp_version()).save(
+                model, opt, sched, save_full_model_weights=False
             )
 
             resumed_model, resumed_opt, resumed_sched = build_model_and_opt()
-            strategy.load_checkpoint(
-                resumed_model, resumed_opt, resumed_sched, ckpt_dir
+            Checkpoint(ckpt_dir, strategy.get_fsdp_version()).load(
+                resumed_model, resumed_opt, resumed_sched
             )
 
             for step in range(2, 4):
@@ -3835,7 +4114,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
                 )
         elif mode == "reshard_load":
             model, opt, sched = build_model_and_opt()
-            strategy.load_checkpoint(model, opt, sched, ckpt_dir)
+            Checkpoint(ckpt_dir, strategy.get_fsdp_version()).load(model, opt, sched)
             muon_sub = opt.optimizers[0]
             w0 = muon_sub.param_groups[0]["params"][0]
             assert muon_sub.state[w0]["momentum_buffer"].full_tensor().norm() > 0
