@@ -3731,7 +3731,9 @@ install_env_only() {
             install_yam_env
             ;;
         tianji)
-            uv pip install -r "$SCRIPT_DIR/embodied/envs/tianji.txt"
+            # Resolve the embodied OpenCV wheel against the Tianji NumPy ABI.
+            install_lerobot -r "$SCRIPT_DIR/embodied/envs/tianji.txt" opencv-python
+            use_opencv_headless_wheel
             ;;
         polaris)
             install_polaris_env

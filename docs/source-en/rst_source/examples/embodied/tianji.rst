@@ -16,10 +16,8 @@ Setup and Run
 
       .. code-block:: bash
 
-         uv venv --python 3.11 .venv
+         bash requirements/install.sh embodied --env tianji --install-rlinf
          source .venv/bin/activate
-         uv pip install -r requirements/embodied/envs/tianji-cpu.txt
-         uv pip install --no-deps -e .
          export TIANJI_SDK_ROOT="$PWD/../tianji-runtime/sdk"
          python toolkits/realworld_check/tianji_sdk.py install \
            --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz" \
@@ -103,6 +101,8 @@ Evaluate Pi0 across Two Hosts
 -----------------------------
 
 Use one GPU host for inference and one Tianji control host for the environment. Check out the same RLinf revision on both hosts. Activate the OpenPI environment on the GPU host and the Tianji environment on the control host.
+
+Before starting the cluster, check that both hosts use the same Python major and minor versions and the same Ray version. If the GPU host already runs Ray 2.60.1, match it on the control host with ``uv pip install "ray[default]==2.60.1"``.
 
 Start a dedicated Ray cluster. Use the GPU host as rank 0 and the control host as rank 1. Run each command on its respective host.
 

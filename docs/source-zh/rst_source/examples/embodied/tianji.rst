@@ -16,10 +16,8 @@
 
       .. code-block:: bash
 
-         uv venv --python 3.11 .venv
+         bash requirements/install.sh embodied --env tianji --install-rlinf
          source .venv/bin/activate
-         uv pip install -r requirements/embodied/envs/tianji-cpu.txt
-         uv pip install --no-deps -e .
          export TIANJI_SDK_ROOT="$PWD/../tianji-runtime/sdk"
          python toolkits/realworld_check/tianji_sdk.py install \
            --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz" \
@@ -103,6 +101,8 @@ PICO 手柄遥操作
 -----------------
 
 GPU 主机负责推理，天机控制机负责环境。两台机器检出同一个 RLinf 版本，在 GPU 主机激活 OpenPI 环境，在控制机激活天机环境。
+
+启动集群前，确认两端的 Python 主版本号、次版本号以及 Ray 版本号一致。如果 GPU 主机已使用 Ray 2.60.1，在控制机执行 ``uv pip install "ray[default]==2.60.1"`` 对齐版本。
 
 启动专用的 Ray 集群。GPU 主机的 rank 为 0，控制机的 rank 为 1。下面两条命令分别在对应主机执行。
 

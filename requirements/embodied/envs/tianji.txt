@@ -1,8 +1,8 @@
 # CCS-680 host dependencies. Install the matched native SDK with tianji_sdk.py.
-# OpenCV comes from the embodied extra (or the CPU host's headless wheel).
-numpy
+numpy==1.26.4
 scipy
-gymnasium
+gymnasium==0.29.1
+opencv-python-headless>=4.9
 pyserial>=3.5
 pyzmq
 mujoco==3.16.0
