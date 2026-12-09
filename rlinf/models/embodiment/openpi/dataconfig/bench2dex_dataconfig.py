@@ -47,6 +47,10 @@ class Bench2DexDataConfig(DataConfigFactory):
         if base.norm_stats is None:
             raise ValueError("Bench2Dex requires the checkpoint's norm_stats.json")
         for key in ("state", "actions"):
+            if key not in base.norm_stats:
+                raise ValueError(
+                    f"Bench2Dex norm_stats.json is missing required key {key!r}"
+                )
             stats = base.norm_stats[key]
             if len(stats.mean) not in (self.action_dim, model_config.action_dim):
                 raise ValueError(
@@ -68,8 +72,13 @@ class Bench2DexDataConfig(DataConfigFactory):
                 ],
             ],
         )
+        # Expose empty norm_stats (not None) because Bench2DexNormalize/Unnormalize
+        # in data_transforms already own normalization: an empty dict makes
+        # external Normalize/Unnormalize passes a no-op without triggering
+        # checkpoint fallback reloads in callers that treat None as missing.
         return dataclasses.replace(
             base,
+            norm_stats={},
             use_quantile_norm=True,
             data_transforms=transforms.Group(
                 inputs=[

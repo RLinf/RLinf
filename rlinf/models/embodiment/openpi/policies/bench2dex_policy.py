@@ -107,7 +107,7 @@ class Bench2DexInputs(transforms.DataTransformFn):
             if frame.shape[0] == 3 and frame.shape[-1] != 3:
                 frame = frame.transpose(1, 2, 0)
             if np.issubdtype(frame.dtype, np.floating):
-                frame = (255 * frame).astype(np.uint8)
+                frame = np.clip(255.0 * frame, 0.0, 255.0).astype(np.uint8)
             images[key] = frame
         result = {
             "image": images,

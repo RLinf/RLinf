@@ -280,8 +280,15 @@ class Bench2DexVectorEnv(BaseVectorEnv):
                 f"environment, got env_ids={ids}, reset_state_ids={reset_state_ids}"
             )
         self._assert_id(ids)
-        for env_id, state_id in zip(ids, states, strict=True):
-            self.workers[env_id].send(None, reset_state_id=int(state_id), **kwargs)
+        seed = kwargs.get("seed")
+        if isinstance(seed, list):
+            if len(seed) != len(ids):
+                raise ValueError(f"Expected {len(ids)} reset seeds, got {len(seed)}.")
+            reset_kwargs = [{**kwargs, "seed": s} for s in seed]
+        else:
+            reset_kwargs = [kwargs] * len(ids)
+        for env_id, state_id, env_kwargs in zip(ids, states, reset_kwargs, strict=True):
+            self.workers[env_id].send(None, reset_state_id=int(state_id), **env_kwargs)
         results = [self.workers[env_id].recv() for env_id in ids]
         return (
             np.array([result[0] for result in results], dtype=object),

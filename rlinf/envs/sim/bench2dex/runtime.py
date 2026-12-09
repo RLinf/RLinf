@@ -42,7 +42,6 @@ from .evaluation import (
     configure_profile,
     normalize_profile,
 )
-from .rewards import StageCompletionReward
 from .spec import (
     Bench2DexEpisode,
     Bench2DexSpec,
@@ -61,6 +60,10 @@ def launch_bench2dex_app(
     os.environ.setdefault("ACCEPT_EULA", "Y")
     os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
     os.environ["DEX2BENCH_DATASET_ROOT"] = str(spec.assets_path / "dex2bench_dataset")
+    output_dir = config.get("output_dir")
+    resolved_output_dir = (
+        Path(output_dir).expanduser().resolve() if output_dir else None
+    )
     # Upstream uses top-level packages and relative resources inside this child.
     sys.path.insert(0, str(spec.source_path))
     os.chdir(spec.source_path)
@@ -69,10 +72,8 @@ def launch_bench2dex_app(
     from isaaclab.app import AppLauncher
     from utils.isaac_rendering import configure_headless_camera_parity_experience
 
-    if config.get("output_dir"):
-        kit_root = (
-            Path(config["output_dir"]).expanduser().resolve() / "kit" / str(shard)
-        )
+    if resolved_output_dir is not None:
+        kit_root = resolved_output_dir / "kit" / str(shard)
         kit_root.mkdir(parents=True, exist_ok=True)
         temp_kit_root = None
     else:
@@ -119,6 +120,14 @@ def make_bench2dex_runtime(
     config: dict, seed: int, shard: int, shards: int
 ) -> Bench2DexRuntime:
     """Launch an application and its independent scene runtime."""
+    config = dict(config)
+    tactile_cfg = config.get("tactile")
+    if isinstance(tactile_cfg, dict) and tactile_cfg.get("sensor_map_dir"):
+        tactile_cfg = dict(tactile_cfg)
+        tactile_cfg["sensor_map_dir"] = str(
+            Path(tactile_cfg["sensor_map_dir"]).expanduser().resolve()
+        )
+        config["tactile"] = tactile_cfg
     spec = Bench2DexSpec.from_config(config)
     episodes = load_episodes(config)
     app, kit_root = launch_bench2dex_app(config, spec, shard)
@@ -392,31 +401,10 @@ class Bench2DexRuntime:
         self.control_steps = self.physics_steps = 0
         self.success_once = self.terminated = self.truncated = False
         self.episode_return = 0.0
-        self.episode_success_reward = self.episode_stage_reward = 0.0
-        self._pending_stage_reward = 0.0
-        self._stage_reward = self._reward_stage_tracker = None
+        self.episode_success_reward = 0.0
         self.success_reward_coef = float(self.config.get("success_reward_coef", 1.0))
         if not math.isfinite(self.success_reward_coef) or self.success_reward_coef < 0:
             raise ValueError("Expected a finite nonnegative success_reward_coef")
-        self.complete_stage_rewards_on_success = self.config.get(
-            "complete_stage_rewards_on_success", False
-        )
-        if not isinstance(self.complete_stage_rewards_on_success, bool):
-            raise ValueError("Expected boolean complete_stage_rewards_on_success")
-        stage_bonus = float(self.config.get("stage_reward_coef", 0.0))
-        if stage_bonus != 0.0:
-            from benchmark.stage_tracker import StageTracker
-
-            stages = self.task["metrics"].get("stages", [])
-            self._stage_reward = StageCompletionReward(
-                [str(stage["id"]) for stage in stages],
-                bonus=stage_bonus,
-            )
-            self._reward_stage_tracker = StageTracker(stages, dt=self.spec.physics_dt)
-            initial = self._reward_stage_tracker.update(
-                self._read_object_states(), sim_step=0
-            )
-            self._stage_reward.reset(initial.current_completed)
         self._last_transition = None
 
     def _set_action(self, action) -> dict:
@@ -473,32 +461,15 @@ class Bench2DexRuntime:
             joint_limits=self.joint_limits,
             joint_command=command,
         )
-        if self._stage_reward is not None:
-            stage_snapshot = self._reward_stage_tracker.update(
-                states, sim_step=self.physics_steps
-            )
-            self._pending_stage_reward += self._stage_reward.update(
-                stage_snapshot.current_completed
-            )
         self.physics_steps += 1
 
     def _finish_action(self, observation: dict | None) -> tuple:
         self.control_steps += 1
         success = bool(self.metrics.success)
         first_success = success and not self.success_once
-        success_reward = float(first_success) * self.success_reward_coef
-        stage_reward = self._pending_stage_reward
-        self._pending_stage_reward = 0.0
-        if (
-            first_success
-            and self.complete_stage_rewards_on_success
-            and self._stage_reward is not None
-        ):
-            stage_reward += self._stage_reward.complete()
-        reward = success_reward + stage_reward
+        reward = float(first_success) * self.success_reward_coef
         self.success_once |= success
-        self.episode_success_reward += success_reward
-        self.episode_stage_reward += stage_reward
+        self.episode_success_reward += reward
         self.episode_return += reward
         self.terminated = self.early_stop and success
         self.truncated = (
@@ -522,10 +493,6 @@ class Bench2DexRuntime:
             )
             info["metrics"].update(
                 success_reward_return=self.episode_success_reward,
-                stage_reward_return=self.episode_stage_reward,
-                stage_reward_count=(
-                    self._stage_reward.awarded_count if self._stage_reward else 0
-                ),
             )
 
         self._last_transition = (
@@ -615,7 +582,6 @@ class Bench2DexRuntime:
             "success_once": self.success_once,
             "episode_return": self.episode_return,
             "success_reward_return": self.episode_success_reward,
-            "stage_reward_return": self.episode_stage_reward,
         }
 
     def reset(

@@ -36,10 +36,7 @@ init_params:
   output_dir: null
   policy_name: null
   early_stop: true
-  stage_reward_coef: 0.0
   success_reward_coef: 1.0
-  # Settle unpaid stage bonuses only on the first stable success.
-  complete_stage_rewards_on_success: false
   device: cuda:0
   physics_dt: 0.0166666
   control_decimation: 3

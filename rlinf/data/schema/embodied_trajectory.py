@@ -47,6 +47,7 @@ from rlinf.data.schema.embodied_types import (
     TrajectoryKey,
     TrajectoryPart,
     TrajectoryStep,
+    resolve_bootstrap_type,
 )
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.channel import (
@@ -474,15 +475,14 @@ class AccumulatorOutput(TrajectoryOutput):
     ) -> None:
         """Resolve and retain one joined chunk without inspecting its fields."""
         spec = self._geometry.spec(chunk.key.env_rank)
-        bootstrap_type = self._cfg.algorithm.get("bootstrap_type", "standard")
-        previous_dones = None
-        if bootstrap_type == "standard_non_reset" and not spec.cfg.auto_reset:
-            previous = (
-                chunk.env.initial_transition
-                if chunk.key.chunk_id == 0
-                else accumulator.steps[-1]
-            )
-            previous_dones = previous.dones if previous is not None else None
+        bootstrap_type = resolve_bootstrap_type(
+            self._cfg.algorithm, auto_reset=spec.cfg.auto_reset
+        )
+        previous_dones = (
+            None
+            if spec.cfg.auto_reset or bootstrap_type == "none"
+            else accumulator.previous_dones_for(chunk)
+        )
         rewards = chunk.env.compute_rewards(
             env_reward_weight=self._env_reward_weight,
             reward_weight=self._reward_weight,
@@ -792,6 +792,17 @@ class TrajectoryAccumulator:
     def append(self, step: TrajectoryStep) -> None:
         """Append one already-resolved trajectory step."""
         self.steps.append(step)
+
+    def previous_dones_for(self, chunk: JoinedChunk) -> torch.Tensor | None:
+        """Return the done flags immediately preceding ``chunk`` in this epoch."""
+        if chunk.key.chunk_id == 0:
+            initial = chunk.env.initial_transition
+            return initial.dones if initial is not None else None
+        if not self.steps:
+            raise ValueError(
+                f"Expected chunk 0 before chunk {chunk.key.chunk_id} for {chunk.key}."
+            )
+        return self.steps[-1].dones
 
     def assign_history_rewards(
         self,

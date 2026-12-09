@@ -87,11 +87,24 @@ class Bench2DexEnv(gym.Env):
         self._observations = [None] * num_envs
         self._infos = [None] * num_envs
         self.results = None
+        self.is_eval = bool(cfg.get("is_eval", False))
+        self._episodes_per_round = num_envs * int(cfg.get("rollout_epoch", 1))
+        self._eval_round = 0
+        self._round_episodes_completed = 0
         params = OmegaConf.to_container(cfg.init_params, resolve=True)
+        if params.get("output_dir"):
+            params["output_dir"] = str(
+                Path(params["output_dir"]).expanduser().resolve()
+            )
+        tactile_cfg = params.get("tactile")
+        if isinstance(tactile_cfg, dict) and tactile_cfg.get("sensor_map_dir"):
+            tactile_cfg["sensor_map_dir"] = str(
+                Path(tactile_cfg["sensor_map_dir"]).expanduser().resolve()
+            )
+        start_episode = int(params.get("start_episode", 1))
         num_groups = num_envs // self.group_size
-        self._next_reset_state_id = (
-            int(params.get("start_episode", 1)) - 1 + seed_offset * num_groups
-        )
+        self._initial_reset_state_id = start_episode - 1 + seed_offset * num_groups
+        self._next_reset_state_id = self._initial_reset_state_id
         self._reset_state_stride = total_num_processes * num_groups
         self.reset_state_ids = None
         self.update_reset_state_ids()
@@ -114,6 +127,10 @@ class Bench2DexEnv(gym.Env):
         )
         self.env = None
         self._closed = False
+        self._initial_episode_indices = [
+            start_episode - 1 + seed_offset * num_envs + env_id
+            for env_id in range(num_envs)
+        ]
         self._episode_indices = None
         self._env_fns = [
             partial(
@@ -127,7 +144,7 @@ class Bench2DexEnv(gym.Env):
         ]
         if not cfg.get("enable_offload", False):
             self._start_envs()
-        if cfg.get("is_eval", False) and params.get("output_dir"):
+        if self.is_eval and params.get("output_dir"):
             try:
                 if not params.get("policy_name"):
                     raise ValueError(
@@ -139,12 +156,10 @@ class Bench2DexEnv(gym.Env):
                 channel = {"cov_only": "cov", "inv_only": "inv"}.get(profile, profile)
                 self._results_args = (
                     spec.source_path,
-                    Path(params["output_dir"]).expanduser().resolve(),
+                    Path(params["output_dir"]),
                     f"{params['policy_name']}:{channel}",
                     f"{seed_offset:06d}" if total_num_processes > 1 else None,
                 )
-                self._episodes_per_round = num_envs * int(cfg.get("rollout_epoch", 1))
-                self._eval_round = 0
                 self.results = self._make_results()
             except BaseException:
                 self.close()
@@ -288,12 +303,18 @@ class Bench2DexEnv(gym.Env):
             raise ValueError(
                 f"Expected unique env_ids in [0,{self.num_envs}), got {ids}"
             )
-        if (
-            self.results is not None
-            and len(self.results.results) >= self._episodes_per_round
-        ):
+        if self.is_eval and self._round_episodes_completed >= self._episodes_per_round:
+            self._round_episodes_completed = 0
             self._eval_round += 1
-            self.results = self._make_results()
+            if self.results is not None:
+                self.results = self._make_results()
+            self._episode_indices = list(self._initial_episode_indices)
+            if self.env is not None:
+                for env_id, episode_index in enumerate(self._episode_indices):
+                    self.env.set_env_attr("episode_index", episode_index, id=env_id)
+            if self.use_fixed_reset_state_ids:
+                self._next_reset_state_id = self._initial_reset_state_id
+                self.update_reset_state_ids()
         if reset_state_ids is None and self.use_fixed_reset_state_ids:
             reset_state_ids = self.reset_state_ids[ids]
         self._start_envs()
@@ -376,15 +397,14 @@ class Bench2DexEnv(gym.Env):
                     info["metrics"] = dict(
                         info["metrics"], policy_query_count=int(self.policy_queries[i])
                     )
-                if (
-                    self.results is not None
-                    and not self._episode_recorded[i]
-                    and (term or trunc)
-                ):
-                    self.results.append(
-                        info, int(self.policy_queries[i]), self.query_at_success[i]
-                    )
+                if not self._episode_recorded[i] and (term or trunc):
+                    if self.results is not None:
+                        self.results.append(
+                            info, int(self.policy_queries[i]), self.query_at_success[i]
+                        )
                     self._episode_recorded[i] = True
+                    if self.is_eval:
+                        self._round_episodes_completed += 1
             if not self.skip_intermediate_renders or t == count - 1:
                 observations.append(self._batch_obs(all_ids))
             info = self._wrap_info(all_ids)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bench2Dex evaluation, scene lifecycle, rewards and recipe contracts."""
+"""Bench2Dex evaluation, scene lifecycle, and recipe contracts."""
 
 import json
 import subprocess
@@ -31,7 +31,6 @@ from evaluations.bench2dex.run_all_channels import (
     plan_batches,
 )
 from rlinf.envs.sim.bench2dex.evaluation import configure_profile, normalize_profile
-from rlinf.envs.sim.bench2dex.rewards import StageCompletionReward
 
 
 def test_runtime_releases_contact_reader_before_scene_teardown(monkeypatch):
@@ -440,7 +439,7 @@ def cpu_env_factory(monkeypatch, bench2dex_params):
 
     monkeypatch.setattr(bench2dex_env, "make_bench2dex_runtime", _CPURuntime)
 
-    def create(*, fixed_ids=False, lazy=True):
+    def create(*, fixed_ids=False, lazy=True, is_eval=False, rollout_epoch=1):
         cfg = OmegaConf.create(
             {
                 "seed": 123,
@@ -449,6 +448,8 @@ def cpu_env_factory(monkeypatch, bench2dex_params):
                 "use_fixed_reset_state_ids": fixed_ids,
                 "enable_offload": lazy,
                 "skip_intermediate_renders": True,
+                "is_eval": is_eval,
+                "rollout_epoch": rollout_epoch,
                 "init_params": bench2dex_params,
             }
         )
@@ -680,39 +681,14 @@ def test_environment_offload_config_contract(bench2dex_params, key, value):
 
 
 @pytest.fixture
-def runtime_factory(monkeypatch):
-    import sys
-    from types import ModuleType
-
+def runtime_factory():
     from rlinf.envs.sim.bench2dex.runtime import Bench2DexRuntime
 
-    class ExternalStageTracker:
-        def __init__(self, stages, *, dt):
-            self.stage_ids = [stage["id"] for stage in stages]
-
-        def update(self, states, *, sim_step):
-            return SimpleNamespace(
-                current_completed={sid: states[sid] for sid in self.stage_ids}
-            )
-
-    benchmark = ModuleType("benchmark")
-    benchmark.__path__ = []
-    stage_module = ModuleType("benchmark.stage_tracker")
-    stage_module.StageTracker = ExternalStageTracker
-    monkeypatch.setitem(sys.modules, "benchmark", benchmark)
-    monkeypatch.setitem(sys.modules, "benchmark.stage_tracker", stage_module)
-
-    def create(*, stages=("place",), initial=(), bonus=0.1, complete=False):
-        states = dict.fromkeys(stages, False)
-        states.update(dict.fromkeys(initial, True))
+    def create(*, success_reward_coef=0.2):
         observations = []
         runtime = object.__new__(Bench2DexRuntime)
-        runtime.config = {
-            "stage_reward_coef": bonus,
-            "success_reward_coef": 0.2,
-            "complete_stage_rewards_on_success": complete,
-        }
-        runtime.task = {"metrics": {"stages": [{"id": sid} for sid in stages]}}
+        runtime.config = {"success_reward_coef": success_reward_coef}
+        runtime.task = {"metrics": {}}
         runtime.spec = SimpleNamespace(
             physics_dt=0.1, control_decimation=1, max_control_steps=30
         )
@@ -728,7 +704,7 @@ def runtime_factory(monkeypatch):
 
         runtime._advance_physics = lambda: None
         runtime._set_action = lambda action: {}
-        runtime._read_object_states = lambda: states
+        runtime._read_object_states = lambda: {}
         runtime._read_robot_state = lambda: {}
         runtime._observe = observe
         runtime._info = lambda: {"episode_return": runtime.episode_return}
@@ -738,27 +714,20 @@ def runtime_factory(monkeypatch):
             finalize=lambda **kwargs: _MetricsResult(),
         )
         runtime._reset_episode_counters()
-        return runtime, states, observations
+        return runtime, observations
 
     return create
 
 
 @pytest.mark.parametrize("capture_intermediate", [False, True])
-@pytest.mark.parametrize("stage_bonus", [0.0, 0.1])
-def test_runtime_stage_rewards_preserve_chunk_and_camera_semantics(
-    runtime_factory, capture_intermediate, stage_bonus
-):
-    runtime, states, observations = runtime_factory(bonus=stage_bonus)
-    states["place"] = True
+def test_runtime_chunk_and_camera_semantics(runtime_factory, capture_intermediate):
+    runtime, observations = runtime_factory()
     transitions = runtime.chunk_step(
         np.zeros((20, 1)), capture_intermediate_observations=capture_intermediate
     )
     assert len(transitions) == 20
-    assert [item[1] for item in transitions] == pytest.approx(
-        [stage_bonus] + [0.0] * 19
-    )
+    assert [item[1] for item in transitions] == [0.0] * 20
     assert len(observations) == (20 if capture_intermediate else 1)
-    assert runtime.episode_stage_reward == pytest.approx(stage_bonus)
     assert runtime.episode_success_reward == 0.0
 
     runtime.metrics.success = True
@@ -766,82 +735,8 @@ def test_runtime_stage_rewards_preserve_chunk_and_camera_semantics(
     assert final[1] == pytest.approx(0.2)
     assert final[2] is True
     assert final[4]["metrics"]["success_reward_return"] == pytest.approx(0.2)
-    assert final[4]["metrics"]["stage_reward_return"] == pytest.approx(stage_bonus)
-    assert final[4]["metrics"]["stage_reward_count"] == int(stage_bonus > 0)
-    assert runtime.episode_return == pytest.approx(0.2 + stage_bonus)
+    assert runtime.episode_return == pytest.approx(0.2)
     assert runtime.step(np.zeros(1))[1] == 0.0
-
-
-@pytest.mark.parametrize("complete", [False, True])
-@pytest.mark.parametrize("initial_count", [0, 2, 4])
-def test_runtime_success_pays_unfinished_stages_only_when_enabled(
-    runtime_factory, initial_count, complete
-):
-    stages = ("phillips", "flat", "wrench", "drill")
-    runtime, states, _ = runtime_factory(
-        stages=stages, initial=stages[:initial_count], bonus=0.2, complete=complete
-    )
-    if initial_count < len(stages):
-        states[stages[initial_count]] = True
-    runtime.metrics.success = True
-
-    first = runtime.step(np.zeros(1))
-    expected_stage = 0.8 if complete else 0.2 * (initial_count < len(stages))
-    assert first[1] == pytest.approx(0.2 + expected_stage)
-    assert first[2] is True
-    assert runtime.success_once is True
-    assert runtime.episode_success_reward == pytest.approx(0.2)
-    assert runtime.episode_stage_reward == pytest.approx(expected_stage)
-    assert runtime.step(np.zeros(1))[1] == 0.0
-
-
-def test_stage_reward_is_immediate_and_cannot_be_farmed():
-    reward = StageCompletionReward(["place"], bonus=0.1)
-    assert reward.update({"place": False}) == 0.0
-    assert reward.update({"place": True}) == pytest.approx(0.1)
-    assert reward.update({"place": False}) == 0.0
-    assert reward.update({"place": True}) == 0.0
-    assert reward.total_reward == pytest.approx(0.1)
-    assert reward.awarded_count == 1
-
-
-def test_stage_reward_reset_excludes_initial_completion():
-    reward = StageCompletionReward(["a", "b"], bonus=0.1)
-    reward.reset({"a": True})
-    assert reward.update({"a": True, "b": True}) == pytest.approx(0.1)
-    assert reward.awarded_count == 1
-    reward.reset()
-    assert reward.total_reward == 0.0
-    assert reward.awarded_count == 0
-    assert reward.update({"a": True, "b": True}) == pytest.approx(0.2)
-
-
-@pytest.mark.parametrize("bonus", [-1.0, float("nan"), float("inf")])
-def test_stage_reward_rejects_invalid_configuration(bonus):
-    with pytest.raises(ValueError):
-        StageCompletionReward(["place"], bonus=bonus)
-
-
-@pytest.mark.parametrize("stage_ids", [[], ["place", "place"]])
-def test_stage_reward_rejects_invalid_stage_ids(stage_ids):
-    with pytest.raises(ValueError):
-        StageCompletionReward(stage_ids, bonus=0.1)
-
-
-@pytest.mark.parametrize("initial_count", range(5))
-def test_success_completes_stage_budget_once(initial_count):
-    stages = ("phillips", "flat", "wrench", "drill")
-    reward = StageCompletionReward(stages, bonus=0.2)
-    initial = {sid: index < initial_count for index, sid in enumerate(stages)}
-    reward.reset(initial)
-    assert reward.total_reward == 0.0
-    earned = reward.update(dict.fromkeys(stages, True))
-    assert earned == pytest.approx((4 - initial_count) * 0.2)
-    assert earned + reward.complete() + 0.2 == pytest.approx(1.0)
-    assert reward.awarded_count == 4
-    assert reward.total_reward == pytest.approx(0.8)
-    assert reward.complete() == 0.0
-    assert reward.update(dict.fromkeys(stages, True)) == 0.0
 
 
 @pytest.fixture
@@ -952,7 +847,6 @@ def test_bench2dex_recipes(
         assert env.auto_reset is False
         assert env.max_episode_steps == budget
         assert env.max_steps_per_rollout_epoch == slots
-        assert env.init_params.stage_reward_coef == 0
         assert env.init_params.success_reward_coef == 1
     if only_eval:
         assert "noise_rng" not in model.openpi
@@ -1531,3 +1425,288 @@ def test_openpi_install_env_ios_forwards_runtime_config_for_bench2dex(
     assert captured["use_model_path_assets"] is False
     assert captured["data_kwargs"] == {"norm_stats_path": str(stats_path)}
     assert registered["task_a"] == ("pi05_bench2dex", 23, ["in_t"], ["out_t"])
+
+
+def test_launch_bench2dex_app_resolves_relative_output_dir_before_chdir(
+    monkeypatch, tmp_path
+):
+    import os
+    from types import ModuleType, SimpleNamespace
+
+    from rlinf.envs.sim.bench2dex.runtime import launch_bench2dex_app
+
+    caller_dir = tmp_path / "caller"
+    source_dir = tmp_path / "bench2dex_src"
+    isaacsim_root = tmp_path / "isaacsim"
+    caller_dir.mkdir()
+    source_dir.mkdir()
+    (isaacsim_root / "kit").mkdir(parents=True)
+
+    captured = {}
+
+    class FakeApp:
+        def __init__(self, args):
+            self.app = SimpleNamespace()
+            captured["kit_args"] = args.kit_args
+            captured["cwd_at_launch"] = Path.cwd()
+
+    isaaclab_mod = ModuleType("isaaclab")
+    isaaclab_app_mod = ModuleType("isaaclab.app")
+    isaaclab_app_mod.AppLauncher = FakeApp
+    utils_mod = ModuleType("utils")
+    utils_render_mod = ModuleType("utils.isaac_rendering")
+    utils_render_mod.configure_headless_camera_parity_experience = (
+        lambda *args, **kwargs: None
+    )
+    monkeypatch.setitem(sys.modules, "isaaclab", isaaclab_mod)
+    monkeypatch.setitem(sys.modules, "isaaclab.app", isaaclab_app_mod)
+    monkeypatch.setitem(sys.modules, "utils", utils_mod)
+    monkeypatch.setitem(sys.modules, "utils.isaac_rendering", utils_render_mod)
+    monkeypatch.setattr(
+        "rlinf.envs.sim.bench2dex.runtime.importlib.util.find_spec",
+        lambda name: SimpleNamespace(submodule_search_locations=[str(isaacsim_root)]),
+    )
+    monkeypatch.chdir(caller_dir)
+    cwd = os.getcwd()
+    try:
+        spec = SimpleNamespace(source_path=source_dir, assets_path=tmp_path / "assets")
+        _, kit_root = launch_bench2dex_app(
+            {"output_dir": "relative_out"}, spec, shard=2
+        )
+        assert kit_root is None
+    finally:
+        os.chdir(cwd)
+
+    expected_kit = (caller_dir / "relative_out" / "kit" / "2").resolve()
+    assert expected_kit.is_dir()
+    assert not (source_dir / "relative_out").exists()
+    assert captured["kit_args"] == f"--portable-root {expected_kit}"
+    assert captured["cwd_at_launch"] == source_dir.resolve()
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("fixed_ids", [False, True])
+def test_eval_rounds_reset_episode_sequence_across_checkpoints(
+    cpu_env_factory, lazy, fixed_ids
+):
+    import torch
+
+    env = cpu_env_factory(fixed_ids=fixed_ids, lazy=lazy, is_eval=True, rollout_epoch=2)
+    try:
+        round0 = []
+        for _ in range(2):
+            _, info = env.reset()
+            round0.append((info["episode_index"], info["seed"]))
+            env.chunk_step(torch.zeros((2, 1, 1)))
+            env.update_reset_state_ids()
+        if lazy:
+            env.offload()
+
+        round1 = []
+        for _ in range(2):
+            _, info = env.reset()
+            round1.append((info["episode_index"], info["seed"]))
+            env.chunk_step(torch.zeros((2, 1, 1)))
+            env.update_reset_state_ids()
+
+        expected = (
+            [([1, 1], [123, 123]), ([2, 2], [124, 124])]
+            if fixed_ids
+            else [([1, 2], [123, 124]), ([3, 4], [125, 126])]
+        )
+        assert round0 == expected
+        assert round1 == expected
+    finally:
+        env.close()
+
+
+def test_bench2dex_vector_env_reset_slices_seed_list_with_reset_state_ids():
+    from rlinf.envs.sim.bench2dex.venv import Bench2DexVectorEnv
+
+    sent = []
+
+    class _FakeWorker:
+        def __init__(self, idx):
+            self.idx = idx
+            self.is_closed = False
+
+        def send(self, action, **kwargs):
+            sent.append((self.idx, action, kwargs))
+
+        def recv(self):
+            return ({"obs": self.idx}, {"idx": self.idx})
+
+    venv = object.__new__(Bench2DexVectorEnv)
+    venv.is_closed = False
+    venv.is_async = False
+    venv.env_num = 2
+    venv.workers = [_FakeWorker(0), _FakeWorker(1)]
+
+    obs, infos = venv.reset(id=[0, 1], reset_state_ids=[10, 20], seed=[100, 200])
+    assert len(obs) == 2
+    assert infos == [{"idx": 0}, {"idx": 1}]
+    assert sent == [
+        (0, None, {"reset_state_id": 10, "seed": 100}),
+        (1, None, {"reset_state_id": 20, "seed": 200}),
+    ]
+    with pytest.raises(ValueError, match="Expected 2 reset seeds"):
+        venv.reset(id=[0, 1], reset_state_ids=[10, 20], seed=[100])
+
+
+def test_validate_bench2dex_env_cfg_uses_per_env_model_profile(bench2dex_params):
+    from omegaconf import OmegaConf
+
+    from rlinf.envs.sim.bench2dex.spec import validate_bench2dex_env_cfg
+
+    params = dict(
+        bench2dex_params,
+        cameras={
+            "main": "cam_stereo_left",
+            "extra": ["cam_stereo_right"],
+            "wrist": ["cam_wrist_left", "cam_wrist_right"],
+        },
+    )
+    cfg = OmegaConf.create(
+        {
+            "runner": {},
+            "rollout": {"pipeline_stage_num": 1},
+            "algorithm": {
+                "group_size": 4,
+                "adv_type": "gae",
+                "loss_type": "actor_critic",
+                "reward_type": "chunk_level",
+                "logprob_type": "chunk_level",
+            },
+            "env": {
+                "train": {
+                    "envs": {
+                        "bench_a": {
+                            "env_type": "bench2dex",
+                            "total_num_envs": 2,
+                            "group_size": 1,
+                            "auto_reset": False,
+                            "max_episode_steps": 2,
+                            "max_steps_per_rollout_epoch": 2,
+                            "init_params": params,
+                        }
+                    }
+                }
+            },
+        }
+    )
+    model = OmegaConf.create(
+        {
+            "action_dim": 7,
+            "num_action_chunks": 2,
+            "model_type": "openpi",
+            "openpi": {
+                "config_name": "pi05_libero",
+                "model_action_dim": 32,
+                "action_horizon": 10,
+                "image_keys": [
+                    "base_0_rgb",
+                    "base_1_rgb",
+                    "left_wrist_0_rgb",
+                    "right_wrist_0_rgb",
+                ],
+            },
+            "envs": {
+                "bench_a": {
+                    "config_name": "pi05_bench2dex",
+                    "action_dim": 1,
+                }
+            },
+        }
+    )
+    env_cfg = cfg.env.train.envs.bench_a
+    validate_bench2dex_env_cfg(
+        cfg, env_cfg, model, 1, "train", actor_world_size=1, env_name="bench_a"
+    )
+    model.envs.bench_a.action_dim = 5
+    with pytest.raises(ValueError, match="model declares 5"):
+        validate_bench2dex_env_cfg(
+            cfg, env_cfg, model, 1, "train", actor_world_size=1, env_name="bench_a"
+        )
+    model.envs.bench_a.action_dim = 1
+    model.envs.bench_a.config_name = "pi05_libero"
+    with pytest.raises(ValueError, match="config_name=pi05_bench2dex"):
+        validate_bench2dex_env_cfg(
+            cfg, env_cfg, model, 1, "train", actor_world_size=1, env_name="bench_a"
+        )
+
+
+def test_inv_cov_channel_does_not_require_anchor_dir(
+    compose_bench2dex_recipe, monkeypatch, tmp_path
+):
+    from evaluations.bench2dex import run_all_channels
+
+    command = channel_command(
+        Path("/repo"),
+        "example",
+        "inv_cov",
+        2,
+        1,
+        Path("/output"),
+        None,
+        123,
+        456,
+        "unseen",
+        [],
+        num_envs=1,
+        num_gpus=1,
+    )
+    assert "env.eval.init_params.anchor_dir=null" in command
+    cfg = compose_bench2dex_recipe(
+        "evaluations/bench2dex",
+        "bench2dex_task64_openpi_pi05_eval",
+        overrides=[value for value in command if "=" in value],
+    )
+    assert cfg.env.eval.init_params.anchor_dir is None
+
+    with pytest.raises(ValueError, match="requires an official replay anchor_dir"):
+        channel_command(
+            Path("/repo"),
+            "example",
+            "none",
+            2,
+            1,
+            Path("/output"),
+            None,
+            123,
+            456,
+            "unseen",
+            [],
+        )
+
+    called = {}
+
+    def fake_evaluate_channel(repo, args, channel, output, env, overrides, source):
+        called["channel"] = channel
+        called["anchor_dir"] = args.anchor_dir
+        return (
+            "ok",
+            {
+                "metadata": {"n_episodes": 2, "successes": 1},
+                "core_metrics": {"completion": {"success_rate": 0.5}},
+            },
+        )
+
+    monkeypatch.delenv("BENCH2DEX_ANCHOR_DIR", raising=False)
+    monkeypatch.setenv("BENCH2DEX_PATH", str(tmp_path))
+    monkeypatch.setattr(run_all_channels, "evaluate_channel", fake_evaluate_channel)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_all_channels",
+            "bench2dex_task64_openpi_pi05_eval",
+            "--channels",
+            "inv_cov",
+            "--num-episodes",
+            "2",
+            "--output-root",
+            str(tmp_path / "out"),
+        ],
+    )
+    run_all_channels.main()
+    assert called == {"channel": "inv_cov", "anchor_dir": None}

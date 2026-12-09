@@ -53,7 +53,7 @@ algorithm:
   huber_delta: 10.0
   gamma: 0.99
   gae_lambda: 0.95
-  bootstrap_type: standard_non_reset
+  bootstrap_type: standard
   filter_rewards: false
   rewards_lower_bound: 0.1
   rewards_upper_bound: 0.9

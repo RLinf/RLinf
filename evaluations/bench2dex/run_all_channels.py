@@ -38,7 +38,7 @@ def channel_command(
     episodes: int,
     start: int,
     output: Path,
-    anchor_dir: Path,
+    anchor_dir: Path | None,
     seed: int,
     inv_cov_seed: int,
     split: str,
@@ -57,6 +57,10 @@ def channel_command(
             f"Expected num_envs divisible by num_gpus, got {num_envs}, {num_gpus}"
         )
     profile = normalize_profile(channel)
+    if profile != "inv_cov" and anchor_dir is None:
+        raise ValueError(
+            f"Bench2Dex channel {channel!r} requires an official replay anchor_dir"
+        )
     return [
         "bash",
         str(repo / "evaluations/run_eval.sh"),
@@ -78,7 +82,7 @@ def channel_command(
         f"env.eval.init_params.output_dir={output}",
         "env.eval.init_params.episode_manifest=null",
         "env.eval.init_params.anchor_hdf5=null",
-        f"env.eval.init_params.anchor_dir={anchor_dir}",
+        f"env.eval.init_params.anchor_dir={'null' if anchor_dir is None else anchor_dir}",
     ]
 
 
@@ -185,7 +189,7 @@ def evaluate_channel(
             count,
             start,
             directory,
-            args.anchor_dir.resolve(),
+            args.anchor_dir.resolve() if args.anchor_dir is not None else None,
             args.seed,
             args.inv_cov_seed,
             args.generalization_split,
@@ -257,10 +261,13 @@ def main() -> None:
         parser.error(
             "num-episodes and num-envs must be positive; episodes-per-process nonnegative"
         )
-    if args.anchor_dir is None or not args.anchor_dir.is_dir():
+    needs_anchor_dir = any(channel != "inv_cov" for channel in channels)
+    if needs_anchor_dir and (args.anchor_dir is None or not args.anchor_dir.is_dir()):
         parser.error(
             "Set --anchor-dir or BENCH2DEX_ANCHOR_DIR to the official replay anchor directory"
         )
+    if args.anchor_dir is not None and not args.anchor_dir.is_dir():
+        parser.error(f"Bench2Dex anchor directory does not exist: {args.anchor_dir}")
     source = os.environ.get("BENCH2DEX_PATH")
     if not source:
         parser.error("Set BENCH2DEX_PATH to the Bench2Dex checkout")

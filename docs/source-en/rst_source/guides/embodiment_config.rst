@@ -121,9 +121,10 @@ algorithm
      - How to aggregate token losses (e.g., ``token-mean``).
    * - ``algorithm.bootstrap_type``
      - How to bootstrap values at episode boundaries: ``standard`` bootstraps
-       only on truncation when ``auto_reset`` is enabled; ``standard_non_reset``
-       also bootstraps the first truncation chunk when ``auto_reset`` is
-       disabled; ``always`` bootstraps on truncation or termination.
+       only on truncation; ``always`` bootstraps on truncation or termination;
+       ``none`` disables boundary bootstrapping. When omitted, PPO defaults to
+       ``standard`` when ``auto_reset`` is enabled and ``none`` when
+       ``auto_reset`` is disabled.
    * - ``algorithm.kl_beta``
      - Weight of the KL penalty added to rewards.
    * - ``algorithm.entropy_bonus``

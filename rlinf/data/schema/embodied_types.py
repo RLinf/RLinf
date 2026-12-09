@@ -31,6 +31,7 @@ always use ``B`` as their leading batch dimension during transport.
 
 import copy
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeAlias
 
@@ -43,6 +44,31 @@ from rlinf.utils.nested_dict_process import (
     split_dict,
     stack_list_of_dict_tensor,
 )
+
+VALID_BOOTSTRAP_TYPES = ("none", "standard", "always")
+
+
+def resolve_bootstrap_type(
+    algorithm_cfg: Mapping[str, Any], *, auto_reset: bool
+) -> str:
+    """Resolve the boundary bootstrap policy while preserving historical defaults.
+
+    When ``algorithm.bootstrap_type`` is omitted or ``None``, ``auto_reset=True``
+    defaults to ``"standard"`` and ``auto_reset=False`` defaults to ``"none"``,
+    preserving legacy behavior for existing non-reset recipes. An explicit value
+    (``"none"``, ``"standard"``, or ``"always"``) applies uniformly regardless of
+    ``auto_reset``.
+    """
+    raw = algorithm_cfg.get("bootstrap_type", None)
+    if raw is None:
+        return "standard" if auto_reset else "none"
+    if not isinstance(raw, str) or raw not in VALID_BOOTSTRAP_TYPES:
+        raise ValueError(
+            f"Unsupported bootstrap_type={raw!r}; expected one of "
+            f"{VALID_BOOTSTRAP_TYPES}."
+        )
+    return raw
+
 
 # Source identity carried through the trajectory pipeline.
 
@@ -264,6 +290,52 @@ class EnvTransition:
             ),
         )
 
+    def _bootstrap_targets(
+        self,
+        *,
+        auto_reset: bool,
+        bootstrap_type: str,
+        previous_dones: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return ``(env_mask, step_indices)`` for entries receiving bootstrap values."""
+        if bootstrap_type not in VALID_BOOTSTRAP_TYPES:
+            raise ValueError(
+                f"Unsupported bootstrap_type={bootstrap_type!r}; expected one of "
+                f"{VALID_BOOTSTRAP_TYPES}."
+            )
+        if bootstrap_type == "none" or self.dones is None:
+            return None
+
+        terminal = self.truncations if bootstrap_type == "standard" else self.dones
+        if terminal is None:
+            return None
+
+        if auto_reset:
+            mask = terminal[:, -1]
+            if bootstrap_type == "standard" and self.terminations is not None:
+                mask = mask & ~self.terminations[:, -1]
+            if not mask.any():
+                return None
+            indices = torch.full(
+                (mask.shape[0],),
+                self.dones.shape[1] - 1,
+                dtype=torch.long,
+                device=mask.device,
+            )
+            return mask, indices
+
+        # Non-reset environments retain done flags in later padding chunks;
+        # bootstrap only the first terminal sub-step of each newly finished episode.
+        indices = self.dones.long().argmax(dim=-1)
+        mask = self.dones.any(dim=-1) & terminal.gather(1, indices[:, None]).squeeze(1)
+        if bootstrap_type == "standard" and self.terminations is not None:
+            mask = mask & ~self.terminations.gather(1, indices[:, None]).squeeze(1)
+        if previous_dones is not None:
+            mask = mask & ~previous_dones.any(dim=-1)
+        if not mask.any():
+            return None
+        return mask, indices
+
     def compute_rewards(
         self,
         *,
@@ -279,9 +351,9 @@ class EnvTransition:
         """Build the reward tensor consumed by trajectory training.
 
         Reward-model scores are weighted into environment rewards first, and the
-        sum is multiplied by the env's ``reward_scale``. Auto-reset truncations
-        then receive the configured bootstrap value, which the critic already
-        predicts in scaled units.
+        sum is multiplied by the env's ``reward_scale``. Eligible episode
+        boundaries (controlled by ``bootstrap_type``: ``"none"``, ``"standard"``,
+        or ``"always"``) then receive the scaled critic bootstrap value.
 
         The result has independent storage for later in-place reward updates.
         """
@@ -297,38 +369,19 @@ class EnvTransition:
             rewards = rewards.clone()
         if reward_scale != 1.0:
             rewards = rewards * reward_scale
-        if bootstrap_values is None or self.dones is None:
+        if bootstrap_values is None:
             return rewards
 
-        terminal = (
-            self.truncations
-            if bootstrap_type in ("standard", "standard_non_reset")
-            else self.dones
+        target = self._bootstrap_targets(
+            auto_reset=auto_reset,
+            bootstrap_type=bootstrap_type,
+            previous_dones=previous_dones,
         )
-        if not auto_reset:
-            if bootstrap_type != "standard_non_reset" or terminal is None:
-                return rewards
-            # Non-reset environments retain done flags in later padding chunks.
-            indices = self.dones.long().argmax(dim=-1)
-            mask = self.dones.any(dim=-1) & terminal.gather(
-                1, indices[:, None]
-            ).squeeze(1)
-            if self.terminations is not None:
-                mask &= ~self.terminations.gather(1, indices[:, None]).squeeze(1)
-            if previous_dones is not None:
-                mask &= ~previous_dones[:, -1]
+        if target is not None:
+            mask, indices = target
             rewards[mask, indices[mask]] += gamma * bootstrap_values[mask].reshape(
                 -1
             ).to(rewards.dtype)
-            return rewards
-
-        if terminal is None or not terminal[:, -1].any():
-            return rewards
-
-        mask = terminal[:, -1]
-        rewards[mask, -1] += gamma * bootstrap_values[mask].reshape(-1).to(
-            rewards.dtype
-        )
         return rewards
 
     def assign_history_rewards(

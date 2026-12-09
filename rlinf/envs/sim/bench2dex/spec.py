@@ -216,8 +216,15 @@ def validate_bench2dex_env_cfg(
     split: str,
     *,
     actor_world_size: int | None,
+    env_name: str | None = None,
 ) -> None:
     """Validate model and simulator geometry before workers start."""
+    model_envs = model_cfg.get("envs", None)
+    env_model_cfg = (
+        model_envs.get(env_name, None)
+        if env_name is not None and model_envs is not None
+        else None
+    )
     spec = Bench2DexSpec.from_config(
         OmegaConf.to_container(env_cfg.init_params, resolve=True),
         fallback_control_steps=env_cfg.get("max_episode_steps"),
@@ -276,12 +283,20 @@ def validate_bench2dex_env_cfg(
                 "reward models require skip_intermediate_renders=false"
             )
     if split == "train":
-        group_size = int(env_cfg.get("group_size", 1))
-        if group_size != int(cfg.algorithm.group_size) or group_size < 1:
-            raise ValueError(
-                "Expected positive matching Bench2Dex env/algorithm "
-                f"group_size, got {group_size}/{cfg.algorithm.group_size}"
-            )
+        if env_name is None:
+            group_size = int(env_cfg.get("group_size", 1))
+            if group_size != int(cfg.algorithm.group_size) or group_size < 1:
+                raise ValueError(
+                    "Expected positive matching Bench2Dex env/algorithm "
+                    f"group_size, got {group_size}/{cfg.algorithm.group_size}"
+                )
+        else:
+            group_size = int(env_cfg.get("group_size", cfg.algorithm.group_size))
+            if group_size < 1:
+                raise ValueError(
+                    f"Expected positive Bench2Dex group_size for env {env_name!r}, "
+                    f"got {group_size}"
+                )
         if group_size > 1:
             if not env_cfg.use_fixed_reset_state_ids or env_cfg.auto_reset:
                 raise ValueError(
@@ -310,9 +325,14 @@ def validate_bench2dex_env_cfg(
             raise ValueError(
                 "Bench2Dex GRPO rollout must cover the task control-step budget"
             )
-    if int(model_cfg.action_dim) != spec.action_dim:
+    effective_action_dim = int(
+        env_model_cfg.get("action_dim", model_cfg.action_dim)
+        if env_model_cfg is not None
+        else model_cfg.action_dim
+    )
+    if effective_action_dim != spec.action_dim:
         raise ValueError(
-            f"{spec.robot_key} needs {spec.action_dim} active joint coordinates, model declares {model_cfg.action_dim}"
+            f"{spec.robot_key} needs {spec.action_dim} active joint coordinates, model declares {effective_action_dim}"
         )
     if env_cfg.get("max_episode_steps") is None:
         raise ValueError("env.max_episode_steps must be set for Bench2Dex")
@@ -350,7 +370,12 @@ def validate_bench2dex_env_cfg(
                 f"Expected Bench2Dex execution chunk <= action_horizon "
                 f"{horizon}, got {chunk_length}"
             )
-        if model_cfg.openpi.config_name != "pi05_bench2dex":
+        effective_config_name = (
+            env_model_cfg.get("config_name", model_cfg.openpi.config_name)
+            if env_model_cfg is not None
+            else model_cfg.openpi.config_name
+        )
+        if effective_config_name != "pi05_bench2dex":
             raise ValueError("Bench2Dex OpenPI requires config_name=pi05_bench2dex")
         if int(model_cfg.openpi.model_action_dim) < spec.action_dim:
             raise ValueError(

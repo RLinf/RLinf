@@ -1483,36 +1483,76 @@ def test_infer_obs_batch_size_raises_when_unbatched():
         infer_obs_batch_size({"obs": {}})
 
 
+@pytest.mark.parametrize(
+    ("algorithm_cfg", "auto_reset", "expected"),
+    [
+        ({}, True, "standard"),
+        ({}, False, "none"),
+        ({"bootstrap_type": None}, True, "standard"),
+        ({"bootstrap_type": None}, False, "none"),
+        ({"bootstrap_type": "none"}, True, "none"),
+        ({"bootstrap_type": "none"}, False, "none"),
+        ({"bootstrap_type": "standard"}, True, "standard"),
+        ({"bootstrap_type": "standard"}, False, "standard"),
+        ({"bootstrap_type": "always"}, True, "always"),
+        ({"bootstrap_type": "always"}, False, "always"),
+    ],
+)
+def test_resolve_bootstrap_type_preserves_legacy_defaults(
+    algorithm_cfg, auto_reset, expected
+):
+    from rlinf.data.schema.embodied_types import resolve_bootstrap_type
+
+    assert resolve_bootstrap_type(algorithm_cfg, auto_reset=auto_reset) == expected
+
+
+@pytest.mark.parametrize("invalid", ["standard_non_reset", "invalid", 123])
+def test_resolve_bootstrap_type_rejects_unknown_values(invalid):
+    from rlinf.data.schema.embodied_types import resolve_bootstrap_type
+
+    with pytest.raises(ValueError, match="Unsupported bootstrap_type"):
+        resolve_bootstrap_type({"bootstrap_type": invalid}, auto_reset=False)
+
+
 @pytest.mark.parametrize("auto_reset", [False, True])
 @pytest.mark.parametrize("has_value", [False, True])
-@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
-def test_standard_bootstrap_preserves_terminal_and_nonterminal_rewards(
+@pytest.mark.parametrize("bootstrap_type", ["none", "standard", "always"])
+def test_bootstrap_rewards_preserve_terminal_and_nonterminal_semantics(
     auto_reset, has_value, bootstrap_type
 ):
     transition = EnvTransition(
-        rewards=torch.ones(3, 2),
-        dones=torch.tensor([[False, True], [False, True], [False, False]]),
-        truncations=torch.tensor([[False, True], [False, False], [False, False]]),
-        terminations=torch.tensor([[False, False], [False, True], [False, False]]),
+        rewards=torch.ones(4, 2),
+        dones=torch.tensor(
+            [[False, True], [False, True], [False, False], [False, True]]
+        ),
+        truncations=torch.tensor(
+            [[False, True], [False, False], [False, False], [False, True]]
+        ),
+        terminations=torch.tensor(
+            [[False, False], [False, True], [False, False], [False, True]]
+        ),
     )
     rewards = transition.compute_rewards(
-        bootstrap_values=torch.full((3, 1), 4.0) if has_value else None,
+        bootstrap_values=torch.full((4, 1), 4.0) if has_value else None,
         env_reward_weight=1.0,
         reward_weight=1.0,
         reward_scale=1.0,
         auto_reset=auto_reset,
         bootstrap_type=bootstrap_type,
         gamma=0.5,
-        previous_dones=torch.zeros(3, 2, dtype=torch.bool),
+        previous_dones=torch.zeros(4, 2, dtype=torch.bool),
     )
-    expected = torch.ones(3, 2)
-    if has_value and (auto_reset or bootstrap_type == "standard_non_reset"):
-        expected[0, -1] = 3.0
+    expected = torch.ones(4, 2)
+    if has_value:
+        if bootstrap_type == "standard":
+            expected[0, -1] = 3.0
+        elif bootstrap_type == "always":
+            expected[0, -1] = expected[1, -1] = expected[3, -1] = 3.0
     assert torch.equal(rewards, expected)
-    assert torch.equal(transition.rewards, torch.ones(3, 2))
+    assert torch.equal(transition.rewards, torch.ones(4, 2))
 
 
-@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
+@pytest.mark.parametrize("bootstrap_type", ["none", "standard", "always"])
 def test_nonreset_bootstrap_uses_first_terminal_action_and_skips_padding(
     bootstrap_type,
 ):
@@ -1537,8 +1577,9 @@ def test_nonreset_bootstrap_uses_first_terminal_action_and_skips_padding(
             ]
         ),
     )
+    # Row 2 had an earlier mid-chunk done without carrying True to the last slot.
     previous = torch.zeros(4, 4, dtype=torch.bool)
-    previous[2] = True
+    previous[2, 1] = True
     rewards = transition.compute_rewards(
         bootstrap_values=torch.tensor([[4.0], [6.0], [8.0], [10.0]]),
         env_reward_weight=1.0,
@@ -1550,9 +1591,29 @@ def test_nonreset_bootstrap_uses_first_terminal_action_and_skips_padding(
         previous_dones=previous,
     )
     expected = torch.zeros(4, 4)
-    if bootstrap_type == "standard_non_reset":
+    if bootstrap_type in ("standard", "always"):
         expected[0, 1], expected[1, 0] = 2.0, 3.0
+    if bootstrap_type == "always":
+        expected[3, 1] = 5.0
     assert torch.equal(rewards, expected)
+
+
+def test_compute_rewards_rejects_unknown_bootstrap_type():
+    transition = EnvTransition(
+        rewards=torch.ones(1, 2),
+        dones=torch.tensor([[False, True]]),
+        truncations=torch.tensor([[False, True]]),
+    )
+    with pytest.raises(ValueError, match="Unsupported bootstrap_type"):
+        transition.compute_rewards(
+            bootstrap_values=torch.tensor([[4.0]]),
+            env_reward_weight=1.0,
+            reward_weight=1.0,
+            reward_scale=1.0,
+            auto_reset=False,
+            bootstrap_type="standard_non_reset",
+            gamma=0.5,
+        )
 
 
 def test_env_output_composes_one_transition_object():
@@ -2624,10 +2685,11 @@ def test_rollout_materializes_each_epoch_boundary_and_final_value_in_order():
     )
 
 
-@pytest.mark.parametrize("bootstrap_type", ["standard", "standard_non_reset"])
+@pytest.mark.parametrize("bootstrap_type", [None, "none", "standard", "always"])
 def test_nonreset_collector_bootstraps_once_per_episode_after_reset(bootstrap_type):
+    algorithm = {} if bootstrap_type is None else {"bootstrap_type": bootstrap_type}
     cfg = _config(
-        algorithm={"bootstrap_type": bootstrap_type},
+        algorithm=algorithm,
         env={
             "train": {
                 "auto_reset": False,
@@ -2651,11 +2713,28 @@ def test_nonreset_collector_bootstraps_once_per_episode_after_reset(bootstrap_ty
             env.bootstrap_values = torch.tensor([[4.0 if chunk == 1 else 9.0]])
             outputs.extend(_collect(collector, _policy(key), env))
     [(_, trajectory)] = outputs
-    terminal_reward = 4.0 if bootstrap_type == "standard_non_reset" else 2.0
+    terminal_reward = 4.0 if bootstrap_type in ("standard", "always") else 2.0
     assert torch.equal(
         trajectory.rewards[:, 0, 0],
         torch.tensor([1.0, terminal_reward, 0.0, 1.0, terminal_reward, 0.0]),
     )
+
+
+def test_nonreset_collector_rejects_missing_preceding_chunk():
+    cfg = _config(
+        algorithm={"bootstrap_type": "standard"},
+        env={
+            "train": {
+                "auto_reset": False,
+                "rollout_epoch": 1,
+                "max_steps_per_rollout_epoch": 2,
+            }
+        },
+    )
+    collector = _make(cfg)
+    key = TrajectoryKey(3, 0, 0, 0, 1)
+    with pytest.raises(ValueError, match="Expected chunk 0 before chunk 1"):
+        _collect(collector, _policy(key), _env_part(key))
 
 
 def test_rollout_omits_policy_statistics_when_collection_is_disabled():
@@ -2715,7 +2794,7 @@ def test_history_reward_assignment_matches_main_across_chunks():
 
 def test_bench2dex_history_reward_assignment_includes_timeout_bootstrap():
     cfg = _config(
-        algorithm={"bootstrap_type": "standard_non_reset"},
+        algorithm={"bootstrap_type": "standard"},
         env={
             "train": {
                 "auto_reset": False,

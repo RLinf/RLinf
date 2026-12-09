@@ -186,17 +186,25 @@ def build_openpi_transforms(
     data_config = train_config.data.create(
         train_config.assets_dirs, upstream_model_config
     )
-    norm_stats = select_openpi_norm_stats(
-        data_config.norm_stats,
-        norm_stats_path=norm_stats_path_from_data_kwargs(data_kwargs),
+    has_input_normalizer = any(
+        isinstance(transform, transforms.Normalize)
+        for transform in data_config.data_transforms.inputs
     )
-
+    has_output_normalizer = any(
+        isinstance(transform, transforms.Unnormalize)
+        for transform in data_config.data_transforms.outputs
+    )
+    norm_stats = (
+        None
+        if has_input_normalizer and has_output_normalizer
+        else select_openpi_norm_stats(
+            data_config.norm_stats,
+            norm_stats_path=norm_stats_path_from_data_kwargs(data_kwargs),
+        )
+    )
     input_normalizers = (
         []
-        if any(
-            isinstance(transform, transforms.Normalize)
-            for transform in data_config.data_transforms.inputs
-        )
+        if has_input_normalizer
         else [
             transforms.Normalize(
                 norm_stats, use_quantiles=data_config.use_quantile_norm
@@ -205,10 +213,7 @@ def build_openpi_transforms(
     )
     output_normalizers = (
         []
-        if any(
-            isinstance(transform, transforms.Unnormalize)
-            for transform in data_config.data_transforms.outputs
-        )
+        if has_output_normalizer
         else [
             transforms.Unnormalize(
                 norm_stats, use_quantiles=data_config.use_quantile_norm

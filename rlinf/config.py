@@ -1737,6 +1737,17 @@ def validate_openpi_rl_cfg(
 
     if model_cfg.openpi.get("task", "sft") != "rl":
         return
+    actor_step_range = model_cfg.openpi.get("stochastic_step_range")
+    has_rollout_step_range = False
+    if rollout_override is not None:
+        rollout_openpi = rollout_override.get("openpi", None)
+        if rollout_openpi is not None and "stochastic_step_range" in rollout_openpi:
+            has_rollout_step_range = (
+                OmegaConf.is_config(rollout_openpi)
+                and OmegaConf.is_interpolation(rollout_openpi, "stochastic_step_range")
+            ) or rollout_openpi.get("stochastic_step_range") is not None
+    if actor_step_range is None and not has_rollout_step_range:
+        return
     # Deep-copy model_cfg to preserve its root parent for interpolations like
     # ${actor.model.num_steps}, while clearing struct mode so rollout-only keys
     # can be merged and compared instead of raising ConfigKeyError.
@@ -1843,12 +1854,15 @@ def validate_embodied_cfg(cfg):
         if not only_eval:
             build_prefix_off_policy_algorithm(cfg)
     if model_type == SupportedModel.OPENPI:
-        validate_openpi_rl_cfg(
-            model_cfg,
+        rollout_cfg = cfg.get("rollout", None)
+        rollout_override = (
             None
-            if only_eval or cfg.rollout.get("rollout_backend") == "phyai"
-            else cfg.rollout.model,
+            if only_eval
+            or rollout_cfg is None
+            or rollout_cfg.get("rollout_backend") == "phyai"
+            else rollout_cfg.get("model", None)
         )
+        validate_openpi_rl_cfg(model_cfg, rollout_override)
         if only_eval and model_cfg.openpi.get("short_memory", False):
             eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
             for env_path, env_cfg in eval_env_cfgs.items():
@@ -2460,6 +2474,7 @@ def validate_embodied_cfg(cfg):
                         if only_eval
                         else component_placement.get_world_size("actor")
                     ),
+                    env_name=spec.name,
                 )
 
     if enable_eval:

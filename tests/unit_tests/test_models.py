@@ -1914,6 +1914,143 @@ def test_openpi_rl_validation_preserves_root_interpolations_under_struct_mode():
         validate_openpi_rl_cfg(root_cfg.actor.model, mismatch_rollout)
 
 
+def test_openpi_rl_validation_skips_deepcopy_when_stochastic_step_range_unset(
+    monkeypatch,
+):
+    import rlinf.config as rlinf_config
+
+    def fail_deepcopy(_obj):
+        raise AssertionError("deepcopy should not be called when step range is unset")
+
+    monkeypatch.setattr(rlinf_config.copy, "deepcopy", fail_deepcopy)
+    actor_cfg = OmegaConf.create(
+        {"num_steps": 10, "openpi": {"task": "rl", "noise_method": "flow_sde"}}
+    )
+    rollout_cfg = OmegaConf.create({"precision": "bf16"})
+    OmegaConf.set_struct(actor_cfg, True)
+    OmegaConf.set_struct(rollout_cfg, True)
+    rlinf_config.validate_openpi_rl_cfg(actor_cfg, rollout_cfg)
+    rlinf_config.validate_openpi_rl_cfg(actor_cfg, None)
+
+
+def test_validate_embodied_cfg_handles_missing_rollout_model_for_openpi(monkeypatch):
+    import rlinf.config as rlinf_config
+
+    class _ReachedValidation(Exception):
+        pass
+
+    captured = {}
+
+    def spy_validate_openpi_rl_cfg(model_cfg, rollout_override=None):
+        captured["model_cfg"] = model_cfg
+        captured["rollout_override"] = rollout_override
+        raise _ReachedValidation
+
+    monkeypatch.setattr(
+        rlinf_config, "validate_openpi_rl_cfg", spy_validate_openpi_rl_cfg
+    )
+    cfg = OmegaConf.create(
+        {
+            "runner": {"only_eval": False},
+            "rollout": {},
+            "actor": {
+                "model": {
+                    "model_type": "openpi",
+                    "num_steps": 10,
+                    "openpi": {"task": "rl"},
+                }
+            },
+            "algorithm": {},
+            "env": {},
+        }
+    )
+    OmegaConf.set_struct(cfg, True)
+    with pytest.raises(_ReachedValidation):
+        rlinf_config.validate_embodied_cfg(cfg)
+    assert captured["rollout_override"] is None
+
+
+def test_bench2dex_inputs_clips_out_of_range_float_images():
+    pytest.importorskip("openpi")
+    from rlinf.models.embodiment.openpi.policies.bench2dex_policy import Bench2DexInputs
+
+    inputs = Bench2DexInputs(action_dim=2, model_action_dim=2)
+    frame = np.array([[[-0.2, 0.5, 1.3]]], dtype=np.float32)
+    packed = inputs(
+        {
+            "observation/image": frame,
+            "observation/extra_view_image": frame[None, ...],
+            "observation/wrist_image": np.stack([frame, frame], axis=0),
+            "observation/state": np.zeros(2, dtype=np.float32),
+        }
+    )
+    for image in packed["image"].values():
+        assert image.dtype == np.uint8
+        assert image[0, 0].tolist() == [0, 127, 255]
+
+
+def test_bench2dex_dataconfig_clears_top_level_norm_stats_and_validates_keys(
+    tmp_path,
+):
+    pytest.importorskip("openpi")
+    from openpi import transforms
+    from openpi.models import pi0_config
+    from openpi.shared import normalize
+    from openpi.training.config import AssetsConfig
+
+    from rlinf.models.embodiment.openpi.dataconfig.bench2dex_dataconfig import (
+        Bench2DexDataConfig,
+    )
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.transforms.pipeline import (
+        build_openpi_transforms,
+    )
+
+    stats_dir = tmp_path / "assets" / "dex2bench"
+    stats_dir.mkdir(parents=True)
+    stat = normalize.NormStats(
+        mean=np.zeros(2),
+        std=np.ones(2),
+        q01=np.array([-1.0, -2.0]),
+        q99=np.array([1.0, 2.0]),
+    )
+    normalize.save(stats_dir, {"state": stat})
+    upstream_model = pi0_config.Pi0Config(pi05=True, action_dim=4, action_horizon=2)
+    factory = Bench2DexDataConfig(
+        repo_id="bench2dex",
+        action_dim=2,
+        assets=AssetsConfig(assets_dir=str(tmp_path), asset_id="assets/dex2bench"),
+    )
+    with pytest.raises(ValueError, match="missing required key 'actions'"):
+        factory.create(tmp_path, upstream_model)
+
+    normalize.save(stats_dir, {"state": stat, "actions": stat})
+    data_cfg = factory.create(tmp_path, upstream_model)
+    assert data_cfg.norm_stats == {}
+    # An external Normalize(data_cfg.norm_stats) must be a no-op so state is not normalized twice.
+    noop = transforms.Normalize(data_cfg.norm_stats, use_quantiles=True)
+    sample = {"state": np.array([0.5, 1.0], dtype=np.float32)}
+    np.testing.assert_allclose(noop(sample)["state"], sample["state"])
+
+    runtime_cfg = Pi0Config(
+        pi05=True,
+        action_dim=4,
+        action_horizon=2,
+        max_token_len=48,
+        discrete_state_input=True,
+    )
+    in_t, out_t = build_openpi_transforms(
+        "",
+        "pi05_bench2dex",
+        data_kwargs={"norm_stats_path": str(stats_dir / "norm_stats.json")},
+        runtime_model_config=runtime_cfg,
+        action_env_dim=2,
+        use_model_path_assets=False,
+    )
+    assert sum(isinstance(t, transforms.Normalize) for t in in_t) == 1
+    assert sum(isinstance(t, transforms.Unnormalize) for t in out_t) == 1
+
+
 @pytest.fixture
 def siglip_with_history():
     torch.manual_seed(0)
