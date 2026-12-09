@@ -170,7 +170,7 @@ class SpaceMouseExpert:
                 )  # Express SpaceMouse axes in the robot base frame.
                 self.latest_data["buttons"] = state.buttons
             # HID reads are nonblocking; yield outside the state lock between polls.
-            time.sleep(0.005)
+            time.sleep(0.001)
 
     def close(self) -> None:
         """Stop the read loop and release the HID handle.

@@ -2047,7 +2047,7 @@ def test_spacemouse_yields_between_polls_without_holding_the_state_lock(monkeypa
 
         monkeypatch.setattr(spacemouse, "time", SimpleNamespace(sleep=pause))
         reader._read_spacemouse()
-        assert waits == [0.005]
+        assert waits == [0.001]
         assert reader.get_action()[1] == [0, 0]
         reader._device.close()
 
