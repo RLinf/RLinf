@@ -312,7 +312,7 @@ Call Flow
 Image Inputs (Optional)
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-In multi-turn visual agent RL, mismatched image preprocessing between SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training causes pixel or placeholder-token drift. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront and shares the same CPU image preprocessing and per-image cache as SGLang rollout. This aligns rollout and training inputs without re-encoding earlier images on each turn (Qwen3.5 with SGLang rollout and Megatron-Bridge only; not supported with FSDP or Session Server).
+In multi-turn visual agent RL, mismatched image preprocessing between SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training causes pixel or placeholder-token drift. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront, runs the same CPU image preprocessing as SGLang rollout, and caches each preprocessed image. This aligns rollout and training inputs without re-encoding earlier images on each turn (Qwen3.5 with SGLang rollout and Megatron-Bridge only; not supported with FSDP or Session Server).
 
 .. dropdown:: Enable multimodal alignment in MultiAgentLoopWorker
 
@@ -367,7 +367,7 @@ In multi-turn visual agent RL, mismatched image preprocessing between SGLang rol
 
    .. warning::
 
-      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]``.
+      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]`` (for example ``{str(tid): -100}``).
 
    Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``):
 

@@ -82,11 +82,7 @@ class MultiModalTurnState:
             "<|image_pad|>",
             "<|vision_end|>",
         ):
-            get_vocab = getattr(self.tokenizer, "get_vocab", None)
-            if callable(get_vocab):
-                vocab = get_vocab()
-                if isinstance(vocab, dict):
-                    video_pad_id = vocab.get("<|video_pad|>")
+            video_pad_id = self.tokenizer.convert_tokens_to_ids("<|video_pad|>")
         if (
             isinstance(video_pad_id, int)
             and not isinstance(video_pad_id, bool)

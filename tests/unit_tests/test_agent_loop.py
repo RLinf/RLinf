@@ -118,9 +118,19 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
                 "image_grid_thw": grid,
             }
 
+    token_map = {
+        "<|vision_start|>": 101,
+        "<|image_pad|>": 102,
+        "<|vision_end|>": 103,
+        "<|video_pad|>": 104,
+    }
     tokenizer = SimpleNamespace(
         unk_token_id=None,
-        convert_tokens_to_ids=lambda tokens: [101, 102, 103],
+        convert_tokens_to_ids=lambda tokens: (
+            token_map.get(tokens)
+            if isinstance(tokens, str)
+            else [token_map.get(tok) for tok in tokens]
+        ),
         encode=lambda text, add_special_tokens=False: [ord(ch) for ch in text],
     )
     processor = SimpleNamespace(
@@ -210,7 +220,10 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
         with pytest.raises(ValueError, match="vision markers"):
             MultiModalTurnState(bad_tok, [1, 2])
 
-    # Literal visual special tokens fail fast across init, append, and record_turn.
+    # Literal visual special tokens fail fast across init, append, and record_turn,
+    # including <|video_pad|> resolved directly via tokenizer when video_token_id is omitted.
+    with pytest.raises(ValueError, match="Literal visual special token"):
+        MultiModalTurnState(processor, [1, 104])
     strict_proc = SimpleNamespace(
         tokenizer=tokenizer,
         image_processor=_FakeImageProcessor(),
@@ -281,8 +294,19 @@ def test_multimodal_turn_state_pre_expands_caches_and_emits_token_types():
 
 
 def test_create_multimodal_turn_state_prefers_actor_precision():
+    token_map = {
+        "<|vision_start|>": 101,
+        "<|image_pad|>": 102,
+        "<|vision_end|>": 103,
+        "<|video_pad|>": 104,
+    }
     tokenizer = SimpleNamespace(
-        unk_token_id=None, convert_tokens_to_ids=lambda _t: [101, 102, 103]
+        unk_token_id=None,
+        convert_tokens_to_ids=lambda tokens: (
+            token_map.get(tokens)
+            if isinstance(tokens, str)
+            else [token_map.get(tok) for tok in tokens]
+        ),
     )
     worker = _make_worker()
     worker.__dict__["processor"] = SimpleNamespace(tokenizer=tokenizer)

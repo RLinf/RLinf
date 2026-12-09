@@ -319,6 +319,7 @@ else:
                         miss_images.append(raw_im)
 
             miss_native = None
+            uncacheable_keys: set[bytes] = set()
             if miss_images:
                 token = _ALIGNED_CPU_PREPROCESS.set(True)
                 try:
@@ -342,6 +343,7 @@ else:
                         new_cached.append((key, cacheable))
                         resolved[key] = _clone_mm_item(cacheable)
                     else:
+                        uncacheable_keys.add(key)
                         resolved[key] = raw_item
                 if new_cached:
                     with lock:
@@ -362,7 +364,38 @@ else:
             if template is None:
                 assert miss_native is not None
                 template = _build_template_output(miss_native)
-            native = _replace_fields(template, mm_items=[resolved[key] for key in keys])
+            items_for_request = [resolved[key] for key in keys]
+            if uncacheable_keys:
+                extra_positions: list[int] = []
+                seen_uncacheable: set[bytes] = set()
+                for idx, key in enumerate(keys):
+                    if key in uncacheable_keys:
+                        if key in seen_uncacheable:
+                            extra_positions.append(idx)
+                        else:
+                            seen_uncacheable.add(key)
+                if extra_positions:
+                    token = _ALIGNED_CPU_PREPROCESS.set(True)
+                    try:
+                        extra_native = await super().process_mm_data_async(
+                            [image_data[idx] for idx in extra_positions],
+                            self._tokenizer.decode(markers * len(extra_positions)),
+                            request_obj,
+                            **forward_kwargs,
+                        )
+                    finally:
+                        _ALIGNED_CPU_PREPROCESS.reset(token)
+                    if len(extra_native.mm_items) != len(extra_positions):
+                        raise ValueError(
+                            "Processed image count mismatch: prompt has "
+                            f"{len(extra_positions)} duplicate uncacheable spans, "
+                            f"SGLang produced {len(extra_native.mm_items)} mm_items."
+                        )
+                    for idx, extra_item in zip(
+                        extra_positions, extra_native.mm_items, strict=True
+                    ):
+                        items_for_request[idx] = extra_item
+            native = _replace_fields(template, mm_items=items_for_request)
             return self._place_images(input_text, validated, native)
 
         def _place_images(self, ids, spans, native):

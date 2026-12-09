@@ -493,6 +493,40 @@ def test_aligned_qwen_vl_processor_offline_and_cross_version_structs(monkeypatch
         asyncio.run(processor.process_mm_data_async([b"img"], ids, req)).input_ids
         == ids
     )
+    # Duplicate inline images returning uncacheable handles must not alias one ProxyFeature.
+    dup_ids = [1, 2, 2, 2, 2, 3, 10, 1, 2, 2, 2, 2, 3, 11]
+    dup_req = SimpleNamespace(
+        video_data=None,
+        audio_data=None,
+        rid="dup",
+        sampling_params={"custom_params": {IMAGE_SPANS_PARAM: [[1, 5], [8, 12]]}},
+    )
+
+    async def _fresh_proxy_native(_self, image_data, *_args, **_kw):
+        return StructNative(
+            input_ids=[1, 2, 2, 2, 2, 3] * len(image_data),
+            mm_items=[
+                StructItem(
+                    [(1, 4)],
+                    ProxyFeature(),
+                    torch.tensor([[1, 4, 4]]),
+                    model_specific_data=dict(cached_meta),
+                )
+                for _ in image_data
+            ],
+        )
+
+    monkeypatch.setattr(
+        QwenVLImageProcessor, "process_mm_data_async", _fresh_proxy_native
+    )
+    dup_out = asyncio.run(
+        processor.process_mm_data_async([b"same", b"same"], dup_ids, dup_req)
+    )
+    assert len(dup_out.mm_items) == 2
+    assert dup_out.mm_items[0].feature is not dup_out.mm_items[1].feature
+    assert [it.offsets for it in dup_out.mm_items] == [[(1, 4)], [(8, 11)]]
+    assert len(processor._aligned_item_cache) == 0
+
     with pytest.raises(ValueError, match="one explicit image span per image"):
         asyncio.run(processor.process_mm_data_async([b"img1", b"img2"], ids, req))
     with pytest.raises(ValueError, match="token-ID prompt"):
