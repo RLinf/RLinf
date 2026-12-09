@@ -2836,8 +2836,13 @@ class TestMegatronModelConfig:
         "checkpoint_type,mbridge,mtp_options,error",
         [
             ("qwen3_5", True, {}, None),
-            ("qwen3_5", True, {"load_mtp": False}, None),
-            ("qwen3_5", True, {"load_mtp": True, "mtp_loss_scaling_factor": 0.2}, None),
+            (
+                "qwen3_5",
+                True,
+                {"load_mtp": False, "mtp_loss_scaling_factor": 0.2},
+                None,
+            ),
+            ("qwen3_5", True, {"load_mtp": True}, "Dedicated critic models.*load_mtp"),
             ("qwen3_5", False, {}, "mbridge=True"),
             ("qwen3_5", True, {"load_mtp": "false"}, "load_mtp"),
             (
@@ -3017,6 +3022,71 @@ class TestMegatronModelConfig:
         with pytest.raises(AssertionError, match="model_type must match"):
             validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    @pytest.mark.placement
+    def test_megatron_reasoning_auto_resolves_rollout_actor_critic_model_type(
+        self, tmp_path
+    ):
+        from pathlib import Path
+
+        from hydra import compose, initialize_config_dir
+        from omegaconf import open_dict
+        from transformers import Qwen3_5Config
+
+        from rlinf.config import validate_cfg
+
+        ckpt_dir = tmp_path / "Qwen3.8-27B"
+        hf = Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
+        hf.text_config.vocab_size = 1024
+        hf.save_pretrained(ckpt_dir)
+
+        cfg_dir = (
+            Path(__file__).resolve().parents[2]
+            / "tests/parity_tests/qwen35_image_alignment"
+        )
+        with initialize_config_dir(version_base=None, config_dir=str(cfg_dir)):
+            cfg = compose(
+                config_name="image_alignment",
+                overrides=[f"rollout.model.model_path={ckpt_dir}"],
+            )
+            omitted_cfg = compose(
+                config_name="image_alignment",
+                overrides=[f"rollout.model.model_path={ckpt_dir}"],
+            )
+            bad_cfg = compose(
+                config_name="image_alignment",
+                overrides=[
+                    f"rollout.model.model_path={ckpt_dir}",
+                    "rollout.model.model_type=qwen3_8",
+                ],
+            )
+
+        assert cfg.rollout.model.model_type is None
+        assert cfg.actor.model.model_type is None
+        assert cfg.critic.model.model_type is None
+
+        validated = validate_cfg(cfg)
+        assert (
+            validated.rollout.model.model_type
+            == validated.actor.model.model_type
+            == validated.critic.model.model_type
+            == "qwen3_5"
+        )
+
+        with open_dict(omitted_cfg):
+            del omitted_cfg.rollout.model["model_type"]
+            del omitted_cfg.actor.model["model_type"]
+            del omitted_cfg.critic.model["model_type"]
+        validated_omitted = validate_cfg(omitted_cfg)
+        assert (
+            validated_omitted.rollout.model.model_type
+            == validated_omitted.actor.model.model_type
+            == validated_omitted.critic.model.model_type
+            == "qwen3_5"
+        )
+
+        with pytest.raises(AssertionError, match="omit model_type to auto-detect"):
+            validate_cfg(bad_cfg)
+
     @pytest.mark.parametrize(
         "load_mtp,scale,valid",
         [
@@ -3062,6 +3132,36 @@ class TestMegatronModelConfig:
                 AssertionError, match="load_mtp|mtp_loss_scaling_factor"
             ):
                 validate_megatron_cfg(cfg)
+
+    def test_build_transformer_config_converts_string_attention_backend(
+        self, monkeypatch
+    ):
+        from megatron.core.model_parallel_config import ModelParallelConfig
+        from megatron.core.transformer.enums import AttnBackend
+        from omegaconf import OmegaConf
+
+        import rlinf.config as cfg_mod
+
+        monkeypatch.setattr(
+            cfg_mod, "_build_model_parallel_config", lambda cfg: ModelParallelConfig()
+        )
+
+        def make_cfg(backend):
+            return OmegaConf.create(
+                {
+                    "num_layers": 2,
+                    "hidden_size": 16,
+                    "num_attention_heads": 2,
+                    "ffn_hidden_size": 32,
+                    "activation": "swiglu",
+                    "attention_backend": backend,
+                }
+            )
+
+        tf_cfg = cfg_mod.build_transformer_config(make_cfg("flash"))
+        assert tf_cfg.attention_backend is AttnBackend.flash
+        with pytest.raises(ValueError, match="Unknown Megatron attention backend"):
+            cfg_mod.build_transformer_config(make_cfg("not_a_backend"))
 
 
 def test_policy_loss_spec_and_case_insensitive_lookup():
@@ -4252,3 +4352,522 @@ def test_safe_normalize_handles_single_valid_element():
     expected_std = multi_values[multi_mask].std()
     expected = (multi_values - 3.0) / (expected_std + 1e-5)
     torch.testing.assert_close(normalized_multi, expected)
+
+
+def test_materialize_multimodal_inputs_and_dense_token_inputs():
+    from rlinf.utils.multimodal import (
+        build_mm_token_type_ids,
+        dense_token_inputs,
+        materialize_multimodal_inputs,
+    )
+
+    img_a = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    img_b = torch.arange(8, 16, dtype=torch.float32).reshape(4, 2)
+    grid = torch.tensor([[1, 2, 2]])
+    mm_a = {
+        "pixel_values": img_a,
+        "image_grid_thw": grid,
+        "mm_token_type_ids": torch.tensor([0, 1, 0], dtype=torch.uint8),
+    }
+    mm_ab = {
+        "pixel_values": [img_a, img_b],
+        "image_grid_thw": torch.cat([grid, grid]),
+        "mm_token_type_ids": torch.tensor([0, 1, 0, 1], dtype=torch.uint8),
+    }
+
+    for rows, mm_rows, exp_px, exp_types in [
+        (
+            [torch.tensor([1, 2]), torch.tensor([10, 11, 12, 13])],
+            [None, mm_a],
+            img_a,
+            [[0, 0, 0, 0], [0, 1, 0, 0]],
+        ),
+        (
+            [torch.tensor([20, 21, 22, 23]), torch.tensor([5, 6])],
+            [mm_ab, None],
+            torch.cat([img_a, img_b]),
+            [[0, 1, 0, 1], [0, 0, 0, 0]],
+        ),
+        ([torch.tensor([7, 8, 9])], [None], None, [[0, 0, 0]]),
+    ]:
+        dense = dense_token_inputs({"input_ids": rows, "multi_modal_inputs": mm_rows})
+        res = materialize_multimodal_inputs(
+            dense["multi_modal_inputs"],
+            "cpu",
+            input_ids=dense["input_ids"],
+            attention_mask=dense["attention_mask"],
+            aligned_mode=True,
+        )
+        assert res["mm_token_type_ids"].tolist() == exp_types
+        if exp_px is None:
+            assert "pixel_values" not in res
+        else:
+            assert torch.equal(res["pixel_values"], exp_px)
+
+    with pytest.raises(ValueError, match="requires both input_ids and attention_mask"):
+        materialize_multimodal_inputs([], "cpu", aligned_mode=True)
+    with pytest.raises(ValueError, match="align_multimodal_inputs=True"):
+        materialize_multimodal_inputs([mm_a], "cpu", aligned_mode=False)
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        materialize_multimodal_inputs(
+            [{"pixel_values": torch.ones(1), "image_grid_thw": torch.ones(1, 3)}],
+            "cpu",
+            input_ids=torch.tensor([[1, 2]]),
+            attention_mask=torch.ones(1, 2),
+            aligned_mode=True,
+        )
+    with pytest.raises(ValueError, match="must be 1D"):
+        materialize_multimodal_inputs(
+            [
+                {
+                    "pixel_values": img_a,
+                    "image_grid_thw": grid,
+                    "mm_token_type_ids": torch.zeros((1, 2), dtype=torch.uint8),
+                }
+            ],
+            "cpu",
+            input_ids=torch.tensor([[1, 2]]),
+            attention_mask=torch.ones(1, 2),
+            aligned_mode=True,
+        )
+    with pytest.raises(ValueError, match="strictly inside sequence length"):
+        build_mm_token_type_ids(4, [[0, 2]])
+
+    # Non-aligned collation preserves video-only and mixed image/video keys.
+    vid = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    vid_grid = torch.tensor([[2, 2, 2]])
+    ts = torch.tensor([1.0])
+    vid_only = materialize_multimodal_inputs(
+        [None, {"pixel_values_videos": vid, "video_grid_thw": vid_grid}],
+        "cpu",
+        aligned_mode=False,
+    )
+    assert set(vid_only) == {"pixel_values_videos", "video_grid_thw"}
+    assert torch.equal(vid_only["pixel_values_videos"], vid)
+    assert torch.equal(vid_only["video_grid_thw"], vid_grid)
+
+    mixed = materialize_multimodal_inputs(
+        [
+            {"pixel_values": img_a, "image_grid_thw": grid},
+            {
+                "pixel_values": img_b,
+                "image_grid_thw": grid,
+                "pixel_values_videos": vid,
+                "video_grid_thw": vid_grid,
+                "second_per_grid_ts": ts,
+            },
+        ],
+        "cpu",
+        aligned_mode=False,
+    )
+    assert set(mixed) == {
+        "pixel_values",
+        "image_grid_thw",
+        "pixel_values_videos",
+        "video_grid_thw",
+        "second_per_grid_ts",
+    }
+    assert torch.equal(mixed["pixel_values"], torch.cat([img_a, img_b], dim=0))
+    assert torch.equal(mixed["pixel_values_videos"], vid)
+    assert torch.equal(mixed["second_per_grid_ts"], ts)
+
+
+def test_process_single_image_cache_precision_and_cpu_device():
+    import io
+
+    from PIL import Image
+
+    from rlinf.utils.multimodal import process_single_image
+
+    class FakeImageProc:
+        patch_size, merge_size = 14, 2
+
+        def __init__(self, longest=100000):
+            self.size = {"shortest_edge": 56 * 56, "longest_edge": longest}
+            self.calls = []
+
+        def preprocess(self, images, **kwargs):
+            return self(images, **kwargs)
+
+        def __call__(self, images, **kwargs):
+            self.calls.append((images[0].size, kwargs))
+            grid = (
+                [[1, 2, 2]] if kwargs["size"]["longest_edge"] < 50000 else [[1, 4, 4]]
+            )
+            rows = grid[0][1] * grid[0][2]
+            return {
+                "pixel_values": (
+                    torch.arange(rows * 16, dtype=torch.float32) / 255.0
+                ).reshape(rows, 16),
+                "image_grid_thw": torch.tensor(grid),
+            }
+
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 100), "red").save(buf, format="PNG")
+    raw, ip, cache = buf.getvalue(), FakeImageProc(), {}
+
+    px1, grid1, ntok1 = process_single_image(
+        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=4
+    )
+    px2, _, _ = process_single_image(
+        raw, ip, dtype=torch.float16, cache=cache, cache_max_items=4
+    )
+    assert px1.dtype == torch.float16 and px1 is px2 and len(ip.calls) == 1
+    assert ip.calls[0][1]["device"] == "cpu"
+    assert ip.calls[0][1]["size"] == {"shortest_edge": 56 * 56, "longest_edge": 100000}
+    assert ntok1 == 4 and grid1.tolist() == [[1, 4, 4]]
+
+    # Changing pixel policy on a shared cache must miss instead of returning stale tensors.
+    ip_small = FakeImageProc(longest=10000)
+    px3, grid3, ntok3 = process_single_image(
+        raw, ip_small, dtype=torch.float16, cache=cache, cache_max_items=4
+    )
+    assert px3 is not px1 and ntok3 == 1 and grid3.tolist() == [[1, 2, 2]]
+    assert len(ip_small.calls) == 1 and len(cache) == 2
+
+    class DegenerateImageProc(FakeImageProc):
+        def __call__(self, images, **kwargs):
+            return {
+                "pixel_values": torch.zeros((1, 16)),
+                "image_grid_thw": torch.tensor([[1, 1, 1]]),
+            }
+
+    with pytest.raises(ValueError, match="non-positive token count"):
+        process_single_image(raw, DegenerateImageProc())
+
+
+def test_process_single_image_threadsafe_lru_eviction():
+    import hashlib
+    import io
+    from collections import OrderedDict
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image
+
+    from rlinf.utils.multimodal import process_single_image
+
+    class FakeImageProc:
+        patch_size, merge_size = 14, 2
+        size = {"shortest_edge": 56 * 56, "longest_edge": 100000}
+
+        def __call__(self, images, **kwargs):
+            return {
+                "pixel_values": torch.ones((4, 8), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            }
+
+    def png_bytes(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    img_a = png_bytes((10, 0, 0))
+    img_b = png_bytes((0, 20, 0))
+    img_c = png_bytes((0, 0, 30))
+    ip = FakeImageProc()
+    for cache_cls in (OrderedDict, dict):
+        cache = cache_cls()
+        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
+        process_single_image(img_b, ip, cache=cache, cache_max_items=2)
+        # Touching A refreshes its recency so inserting C must evict B, not A.
+        process_single_image(img_a, ip, cache=cache, cache_max_items=2)
+        process_single_image(img_c, ip, cache=cache, cache_max_items=2)
+        keys_hex = [k[0] for k in cache]
+        assert hashlib.sha256(img_a).hexdigest() in keys_hex
+        assert hashlib.sha256(img_b).hexdigest() not in keys_hex
+        assert hashlib.sha256(img_c).hexdigest() in keys_hex
+
+    # Multi-threaded stress test: 16 threads contending on eviction must never raise.
+    pool_imgs = [
+        png_bytes((i * 11 % 255, i * 23 % 255, i * 37 % 255)) for i in range(24)
+    ]
+    shared_cache: OrderedDict = OrderedDict()
+
+    def _hammer(tid: int) -> None:
+        for step in range(64):
+            raw = pool_imgs[(tid * 7 + step) % len(pool_imgs)]
+            px, grid, ntok = process_single_image(
+                raw, ip, dtype=torch.bfloat16, cache=shared_cache, cache_max_items=8
+            )
+            assert (
+                px.dtype == torch.bfloat16
+                and ntok == 1
+                and grid.tolist() == [[1, 2, 2]]
+            )
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for fut in [pool.submit(_hammer, tid) for tid in range(16)]:
+            fut.result()
+    assert len(shared_cache) <= 8
+
+
+def test_validate_multimodal_learner_cfg(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf import config as config_mod
+    from rlinf.config import (
+        rollout_aligns_multimodal_inputs,
+        validate_cfg,
+        validate_multimodal_learner_cfg,
+        validate_multimodal_model_arch,
+        validate_reasoning_eval_cfg,
+        validate_rollout_cfg,
+    )
+
+    assert rollout_aligns_multimodal_inputs(OmegaConf.create({})) is False
+    base = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {"actor,critic,rollout": "0-1"}},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "session_server": {"enable": False},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"align_multimodal_inputs": True},
+            },
+            "actor": {
+                "training_backend": "megatron",
+                "model": {
+                    "pipeline_model_parallel_size": 2,
+                    "context_parallel_size": 2,
+                },
+                "megatron": {"mbridge": True},
+            },
+            "critic": {"use_critic_model": False, "training_backend": "fsdp"},
+        }
+    )
+    critic_ok = {
+        "critic.use_critic_model": True,
+        "critic.training_backend": "megatron",
+        "critic.model.pipeline_model_parallel_size": 2,
+        "critic.megatron.mbridge": True,
+    }
+    for updates, error in [
+        ({"rollout.sglang.align_multimodal_inputs": False}, None),
+        (critic_ok, None),
+        ({"runner.task_type": "reasoning_eval", "actor": None}, None),
+        ({"runner.only_eval": True, "actor": None}, None),
+        ({"rollout.rollout_backend": "vllm"}, "rollout_backend='sglang'"),
+        (
+            {"runner.task_type": "embodied", "actor.training_backend": "fsdp"},
+            "requires actor to use Megatron",
+        ),
+        ({"actor.megatron.mbridge": False}, "megatron.mbridge=True"),
+        (
+            {"agentloop.is_dynamic_rollout_batch": False},
+            "is_dynamic_rollout_batch=True",
+        ),
+        ({"session_server.enable": True}, "session_server.enable=True"),
+        ({"critic.use_critic_model": True}, "requires critic to use Megatron"),
+        (
+            {"actor.optim.overlap_grad_reduce": True},
+            "actor.optim.overlap_grad_reduce=True",
+        ),
+        (
+            {
+                "actor.optim.overlap_grad_reduce": True,
+                "actor.model.freeze_vision_model": True,
+            },
+            "actor.optim.overlap_grad_reduce=True",
+        ),
+        (
+            {
+                "actor.optim.overlap_grad_reduce": True,
+                "actor.model.freeze_vision_model": True,
+                "actor.model.freeze_vision_projection": True,
+            },
+            None,
+        ),
+        (
+            {**critic_ok, "critic.optim.overlap_grad_reduce": True},
+            "critic.optim.overlap_grad_reduce=True",
+        ),
+        (
+            {
+                "cluster.component_placement": {
+                    "actor,rollout": "0-1",
+                    "inference": "2-3",
+                }
+            },
+            "dedicated inference placement",
+        ),
+    ]:
+        cfg = base.copy()
+        for key, val in updates.items():
+            OmegaConf.update(cfg, key, val, force_add=True)
+        if error:
+            with pytest.raises(ValueError, match=error):
+                validate_multimodal_learner_cfg(cfg)
+        else:
+            validate_multimodal_learner_cfg(cfg)
+
+    validate_multimodal_model_arch(
+        base,
+        SimpleNamespace(architectures=["Qwen3_5ForConditionalGeneration"]),
+    )
+    for bad_arch in (
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen2_5_VLForConditionalGeneration",
+    ):
+        with pytest.raises(ValueError, match="only supports architectures"):
+            validate_multimodal_model_arch(
+                base,
+                SimpleNamespace(architectures=[bad_arch]),
+            )
+    disabled_cfg = base.copy()
+    OmegaConf.update(
+        disabled_cfg, "rollout.sglang.align_multimodal_inputs", False, force_add=True
+    )
+    validate_multimodal_model_arch(
+        disabled_cfg,
+        SimpleNamespace(architectures=["Qwen2_5_VLForConditionalGeneration"]),
+    )
+
+    # reasoning_eval without actor resolves Qwen3.5 model_type and rejects unsupported arch.
+    import json
+
+    q35_dir = tmp_path / "qwen35-eval"
+    q35_dir.mkdir()
+    (q35_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen2",
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+            }
+        )
+    )
+    eval_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning_eval", "seq_length": 512},
+            "data": {"max_prompt_length": 256},
+            "algorithm": {"recompute_logprobs": False},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "return_logprobs": False,
+                "model": {"model_type": None, "model_path": str(q35_dir)},
+                "sglang": {"align_multimodal_inputs": True},
+            },
+        }
+    )
+    validate_multimodal_learner_cfg(eval_cfg)
+    validated_eval = validate_reasoning_eval_cfg(eval_cfg)
+    assert validated_eval.rollout.model.model_type == "qwen3_5"
+
+    bad_dir = tmp_path / "qwen2-eval"
+    bad_dir.mkdir()
+    (bad_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen2",
+                "architectures": ["Qwen2ForCausalLM"],
+            }
+        )
+    )
+    bad_eval_cfg = eval_cfg.copy()
+    OmegaConf.update(bad_eval_cfg, "rollout.model.model_path", str(bad_dir))
+    OmegaConf.update(bad_eval_cfg, "rollout.model.model_type", None)
+    with pytest.raises(ValueError, match="only supports architectures"):
+        validate_reasoning_eval_cfg(bad_eval_cfg)
+
+    # task_type="reasoning" with only_eval=True and FSDP actor must still check arch.
+    monkeypatch.setattr(config_mod, "Cluster", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(config_mod, "load_user_extension_module", lambda: None)
+    fsdp_eval_cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 1, "component_placement": {"rollout": "0"}},
+            "runner": {
+                "task_type": "reasoning",
+                "only_eval": True,
+                "seq_length": 512,
+                "logger": {"log_path": str(tmp_path), "experiment_name": "exp"},
+            },
+            "data": {"max_prompt_length": 256},
+            "algorithm": {"recompute_logprobs": False},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "actor": {"training_backend": "fsdp"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "return_logprobs": False,
+                "model": {"model_type": None, "model_path": str(bad_dir)},
+                "sglang": {"align_multimodal_inputs": True},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="only supports architectures"):
+        validate_cfg(fsdp_eval_cfg)
+
+    # reasoning_eval through validate_cfg should load rollout HF config only once.
+    from transformers import AutoConfig
+
+    load_calls: list[str] = []
+    orig_from_pretrained = AutoConfig.from_pretrained
+
+    def _counting_from_pretrained(path, *args, **kwargs):
+        load_calls.append(str(path))
+        return orig_from_pretrained(path, *args, **kwargs)
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", _counting_from_pretrained)
+    reasoning_eval_full_cfg = OmegaConf.create(
+        {
+            "cluster": {"num_nodes": 1, "component_placement": {"rollout": "0"}},
+            "runner": {
+                "task_type": "reasoning_eval",
+                "seq_length": 512,
+                "logger": {"log_path": str(tmp_path), "experiment_name": "exp"},
+            },
+            "data": {"max_prompt_length": 256},
+            "algorithm": {"recompute_logprobs": False},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "return_logprobs": False,
+                "model": {"model_type": None, "model_path": str(q35_dir)},
+                "sglang": {"align_multimodal_inputs": True},
+            },
+        }
+    )
+    validated_reasoning_eval = validate_cfg(reasoning_eval_full_cfg)
+    assert validated_reasoning_eval.rollout.model.model_type == "qwen3_5"
+    assert load_calls == [str(q35_dir)]
+
+    rollout_cfg = OmegaConf.create(
+        {
+            "rollout_backend": "sglang",
+            "return_logprobs": False,
+            "model": {"model_type": "qwen3_5", "model_path": "/m"},
+            "sglang": {"serving_mode": "worker_http", "align_multimodal_inputs": True},
+        }
+    )
+    with pytest.raises(ValueError, match="default SGLang rollout worker"):
+        validate_rollout_cfg(
+            rollout_cfg, OmegaConf.create({"recompute_logprobs": False})
+        )
+
+
+def test_http_client_generate_body_encodes_bytes_and_nested_lists():
+    import base64
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    raw_a, raw_b, raw_c = (
+        b"\x89PNG-a",
+        bytearray(b"\xff\xd8-b"),
+        memoryview(b"\x89PNG-c"),
+    )
+    body = InferenceHTTPClient._generate_body(
+        prompt=None,
+        input_ids=[1, 2],
+        sampling_params={"temperature": 0},
+        return_logprob=True,
+        image_data=(raw_a, (raw_b, raw_c, "already-encoded")),
+    )
+    assert body["image_data"] == [
+        base64.b64encode(raw_a).decode("ascii"),
+        [
+            base64.b64encode(raw_b).decode("ascii"),
+            base64.b64encode(bytes(raw_c)).decode("ascii"),
+            "already-encoded",
+        ],
+    ]

@@ -45,6 +45,7 @@ class DynamicActorBatch(TypedDict, total=False):
     rewards: torch.Tensor
     is_end: torch.Tensor
     idx_to_traj: list[int]
+    multi_modal_inputs: list[dict | None]
 
 
 def pad_actor_batch_rows(
@@ -55,8 +56,11 @@ def pad_actor_batch_rows(
 ) -> DynamicActorBatch:
     """Align DP row counts to a multiple of the minibatch/microbatch schedule.
 
-    Every column shares the divisible row count before splitting. Added rows
-    have one attention token and no loss tokens. Input columns are not changed.
+    Every column shares the divisible row count before splitting. Text-only
+    batches pad with one-token zero-loss rows. Batches containing images clone
+    a real image row's model inputs (and zero all loss/target columns) so
+    padding-only microbatches still execute the vision tower across FSDP/DP
+    ranks without contributing to the loss. Input columns are not mutated.
     """
     batch = {
         key: value.copy() if isinstance(value, list) else value
@@ -68,15 +72,38 @@ def pad_actor_batch_rows(
     )
     target = (count.item() + divisor - 1) // divisor * divisor
     missing = target - len(batch["input_ids"])
+    if missing == 0:
+        return batch
+    image_row = next(
+        (i for i, mm in enumerate(batch.get("multi_modal_inputs") or []) if mm),
+        None,
+    )
     for key, value in batch.items():
         if key == "idx_to_traj":
             value.extend([0] * missing)
+        elif key == "multi_modal_inputs":
+            value.extend(
+                [
+                    None if image_row is None else dict(value[image_row])
+                    for _ in range(missing)
+                ]
+            )
         elif isinstance(value, list):
             for _ in range(missing):
-                row = value[0].new_zeros((1, *value[0].shape[1:]))
-                if key == "attention_mask":
-                    row.fill_(True)
+                if image_row is None:
+                    row = value[0].new_zeros((1, *value[0].shape[1:]))
+                    if key == "attention_mask":
+                        row.fill_(True)
+                elif key in ("input_ids", "attention_mask", "position_ids"):
+                    row = value[image_row].clone()
+                else:
+                    row = torch.zeros_like(value[image_row])
                 value.append(row)
+        elif key == "prompt_lengths" and image_row is not None:
+            row_len = len(batch["input_ids"][image_row])
+            batch[key] = torch.cat(
+                (value, value.new_full((missing, *value.shape[1:]), row_len))
+            )
         else:
             batch[key] = torch.cat(
                 (value, value.new_zeros((missing, *value.shape[1:])))

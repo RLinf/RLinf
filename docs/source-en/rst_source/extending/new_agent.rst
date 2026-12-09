@@ -307,6 +307,77 @@ Call Flow
 
 4. **Hand-off:** After ``post_process()``, the completed group is packed and written to the output channel for Reward and Actor workers.
 
+.. _passing-image-inputs:
+
+Image Inputs (Optional)
+~~~~~~~~~~~~~~~~~~~~~~~
+
+In multi-turn visual agent RL, mismatched image preprocessing between SGLang rollout and :doc:`Megatron-Bridge <mbridge>` training causes pixel or placeholder-token drift. ``MultiAgentLoopWorker`` expands image-placeholder tokens upfront, runs the same CPU image preprocessing as SGLang rollout, and caches each preprocessed image. This aligns rollout and training inputs without re-encoding earlier images on each turn (Qwen3.5 with SGLang rollout and Megatron-Bridge only; not supported with FSDP or Session Server).
+
+.. dropdown:: Enable multimodal alignment in MultiAgentLoopWorker
+
+   Enable ``rollout.sglang.align_multimodal_inputs: True`` and ``agentloop.is_dynamic_rollout_batch: True`` in your YAML config, then manage text and PNG/JPEG images with ``self.create_multimodal_turn_state(prompt_ids)`` inside ``run_one_query()``:
+
+   .. code-block:: python
+
+      from rlinf.workers.agent.agent_loop import (
+          MultiAgentLoopOutput,
+          MultiAgentLoopWorker,
+      )
+
+
+      class VisionAgentLoopWorker(MultiAgentLoopWorker):
+          async def reset_env(self, **kwargs):
+              # Return initial (png_or_jpeg_bytes | None, obs_text).
+              raise NotImplementedError
+
+          async def step_env(self, turn: int, result: dict, **kwargs):
+              # Step with model output and return (next_image_bytes | None, next_obs_text, done, reward).
+              raise NotImplementedError
+
+          async def run_one_query(
+              self, prompt_ids: list[int], **kwargs
+          ) -> MultiAgentLoopOutput:
+              state = self.create_multimodal_turn_state(prompt_ids)
+              rows = []
+              max_turns = int(self.cfg.agentloop.get("max_turns", 3))
+              sampling_params = {"max_new_tokens": 256}
+              image_bytes, obs_text = await self.reset_env(**kwargs)
+
+              for turn in range(max_turns):
+                  if image_bytes is not None:
+                      await state.append_image_async(image_bytes)
+                  if obs_text:
+                      state.append_text(obs_text)  # or state.append_tokens(token_ids)
+                  result = await self.generate(
+                      state.prompt_ids,
+                      sampling_params=sampling_params,
+                      **state.generate_kwargs(),
+                  )
+                  image_bytes, obs_text, done, reward = await self.step_env(
+                      turn, result, **kwargs
+                  )
+                  is_last = done or turn == max_turns - 1
+                  rows.append(
+                      state.record_turn(result, reward_score=reward, is_end=is_last)
+                  )
+                  if is_last:
+                      break
+              return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+   .. warning::
+
+      Megatron-Bridge training rejects literal ``<|image_pad|>``, ``<|video_pad|>``, or stray ``<|vision_start|>`` tokens outside real images. Strip them from tool or environment text before appending to the prompt, and suppress them in model outputs via ``sampling_params["logit_bias"]`` (mapping each disallowed token ID string to a negative bias, for example ``{str(token_id): -100}``).
+
+   Before a full run, verify rollout-training image alignment against a local Qwen3.5 checkpoint directory (for example, ``./Qwen3.5-4B``):
+
+   .. code-block:: bash
+
+      CUDA_VISIBLE_DEVICES=0,1 bash tests/parity_tests/qwen35_image_alignment/run.sh \
+          rollout.model.model_path=./Qwen3.5-4B
+
+   With two GPUs (``CUDA_VISIBLE_DEVICES=0,1``), the script runs both SGLang rollout checks and Megatron-Bridge Actor/Critic updates. With one GPU (``CUDA_VISIBLE_DEVICES=0``), it runs SGLang rollout checks only and skips Actor/Critic updates. Both modes exit ``0`` on success.
+
 4. Configure and Launch
 -----------------------
 

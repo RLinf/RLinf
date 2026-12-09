@@ -307,6 +307,77 @@ HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/se
 
 4. **收尾并输出：** 调用 ``post_process()`` 完成收尾，整组汇总后写入输出通道，交给下游 Reward 与 Actor 更新参数。
 
+.. _passing-image-inputs:
+
+图像输入（可选）
+~~~~~~~~~~~~~~~~
+
+多轮视觉 Agent RL 中，如果 SGLang rollout 和 :doc:`Megatron-Bridge <mbridge>` 训练的图像预处理不一致，像素或图像占位 token 就会出现偏差。``MultiAgentLoopWorker`` 会提前展开图像占位 token，与 SGLang 共用同一套 CPU 图像预处理逻辑，并缓存每张图像的预处理结果。这样既能让 rollout 与训练输入保持一致，又避免后续轮次重复编码历史图像（仅支持 Qwen3.5 的 SGLang rollout 与 Megatron-Bridge 后端，不支持 FSDP 和 Session Server）。
+
+.. dropdown:: 在 MultiAgentLoopWorker 中开启多模态对齐
+
+   在 YAML 配置中开启 ``rollout.sglang.align_multimodal_inputs: True`` 和 ``agentloop.is_dynamic_rollout_batch: True``，并在 ``run_one_query()`` 中使用 ``self.create_multimodal_turn_state(prompt_ids)`` 管理文本和 PNG/JPEG 图像：
+
+   .. code-block:: python
+
+      from rlinf.workers.agent.agent_loop import (
+          MultiAgentLoopOutput,
+          MultiAgentLoopWorker,
+      )
+
+
+      class VisionAgentLoopWorker(MultiAgentLoopWorker):
+          async def reset_env(self, **kwargs):
+              # 替换为你的环境初始化逻辑，返回初始 (png_or_jpeg_bytes | None, obs_text)。
+              raise NotImplementedError
+
+          async def step_env(self, turn: int, result: dict, **kwargs):
+              # 根据模型输出推进环境，返回 (next_image_bytes | None, next_obs_text, done, reward)。
+              raise NotImplementedError
+
+          async def run_one_query(
+              self, prompt_ids: list[int], **kwargs
+          ) -> MultiAgentLoopOutput:
+              state = self.create_multimodal_turn_state(prompt_ids)
+              rows = []
+              max_turns = int(self.cfg.agentloop.get("max_turns", 3))
+              sampling_params = {"max_new_tokens": 256}
+              image_bytes, obs_text = await self.reset_env(**kwargs)
+
+              for turn in range(max_turns):
+                  if image_bytes is not None:
+                      await state.append_image_async(image_bytes)
+                  if obs_text:
+                      state.append_text(obs_text)  # 或使用 state.append_tokens(token_ids)
+                  result = await self.generate(
+                      state.prompt_ids,
+                      sampling_params=sampling_params,
+                      **state.generate_kwargs(),
+                  )
+                  image_bytes, obs_text, done, reward = await self.step_env(
+                      turn, result, **kwargs
+                  )
+                  is_last = done or turn == max_turns - 1
+                  rows.append(
+                      state.record_turn(result, reward_score=reward, is_end=is_last)
+                  )
+                  if is_last:
+                      break
+              return MultiAgentLoopOutput(single_turn_outputs=rows)
+
+   .. warning::
+
+      Megatron-Bridge 训练会拒绝真实图像区间外出现的 ``<|image_pad|>``、``<|video_pad|>`` 或多余的 ``<|vision_start|>``。追加工具或环境文本前先过滤这几个 token，并在 ``sampling_params["logit_bias"]`` 中屏蔽它们（键为禁用 token ID 字符串、值为负偏置，例如 ``{str(token_id): -100}``），防止模型自行生成。
+
+   正式训练前，用本地 Qwen3.5 checkpoint 目录（例如 ``./Qwen3.5-4B``）验证 rollout 与训练的图像对齐：
+
+   .. code-block:: bash
+
+      CUDA_VISIBLE_DEVICES=0,1 bash tests/parity_tests/qwen35_image_alignment/run.sh \
+          rollout.model.model_path=./Qwen3.5-4B
+
+   使用两张 GPU（如 ``CUDA_VISIBLE_DEVICES=0,1``）时，脚本会运行 SGLang rollout 检查和 Megatron-Bridge Actor/Critic 更新；仅使用单张 GPU（如 ``CUDA_VISIBLE_DEVICES=0``）时，只运行 SGLang rollout 检查并跳过 Actor/Critic 更新。两种模式成功均返回退出码 ``0``。
+
 4. 配置与启动
 -------------
 

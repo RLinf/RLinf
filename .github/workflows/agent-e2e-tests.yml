@@ -671,7 +671,7 @@ jobs:
           RLINF_CPU_TEST_XML_DIR="$(mktemp -d)"
           export RLINF_CPU_TEST_XML_DIR
           trap 'rm -rf "$RLINF_CPU_TEST_XML_DIR"' EXIT
-          for suite in test_ma_megatron_actor test_ckpt_convertor; do
+          for suite in test_ma_megatron_actor test_ckpt_convertor test_sglang test_agent_loop; do
             python -m pytest "tests/unit_tests/${suite}.py" -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/${suite}.xml"
           done
           python -m pytest \
@@ -686,7 +686,7 @@ jobs:
           from pathlib import Path
           import xml.etree.ElementTree as ET
           report_dir = Path(os.environ["RLINF_CPU_TEST_XML_DIR"])
-          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_model_config", "test_sglang_sync"):
+          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_sglang", "test_agent_loop", "test_model_config", "test_sglang_sync"):
               root = ET.parse(report_dir / f"{name}.xml").getroot()
               skipped = sum(int(suite.get("skipped", 0)) for suite in root.iter("testsuite"))
               assert skipped == 0, f"{name}: expected no skipped tests, got {skipped}"
