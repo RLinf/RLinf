@@ -21,7 +21,6 @@ Setup and Run
          export TIANJI_SDK_ROOT="$PWD/../tianji-runtime/sdk"
          python toolkits/realworld_check/check_tianji.py --sdk install \
            --archive "$PWD/../tianji-runtime/ccs680-sdk-linux-x86_64.tar.gz"
-         python toolkits/realworld_check/check_tianji.py --sdk check
          python toolkits/realworld_check/check_tianji.py
 
       Review the installation profile for the controller IP, left and right serial and V4L2 devices, base transforms, tool offsets, and payload. To use another installation, copy the complete profile and select it with ``--profile`` for the check tool or ``cluster.node_groups.0.hardware.configs.0.profile_path`` for collection.
@@ -61,15 +60,14 @@ Run XRoboToolkit PC Service and the RLinf publisher on the Tianji control host. 
 
    .. tab-item:: Connect the headset
 
-      The standalone project uses `PC Service 1.0.0 <https://github.com/XR-Robotics/XRoboToolkit-PC-Service/releases/tag/v1.0.0>`_ and the `PICO client 1.1.1 <https://github.com/XR-Robotics/XRoboToolkit-Unity-Client/releases/tag/v1.1.1>`_. The headset must be able to reach the control host. In the first terminal, start the installed service and the publisher. If the service is already running, run just the two Python commands.
+      The standalone project uses `PC Service 1.0.0 <https://github.com/XR-Robotics/XRoboToolkit-PC-Service/releases/tag/v1.0.0>`_ and the `PICO client 1.1.1 <https://github.com/XR-Robotics/XRoboToolkit-Unity-Client/releases/tag/v1.1.1>`_. The headset must be able to reach the control host. In the first terminal, start the installed service and the publisher. If the service is already running, start the publisher in that terminal.
 
       .. code-block:: bash
 
          bash /opt/apps/roboticsservice/runService.sh
-         python toolkits/realworld_check/check_tianji.py --pico check
          python toolkits/realworld_check/check_tianji.py --pico publish
 
-      Connect the headset client to the control host and enable Send. Once the publisher receives both hands, inspect 30 frames in the second terminal.
+      Connect the headset client to the control host and enable Send. In the second terminal, check that 30 frames arrive with data from both hands.
 
       .. code-block:: bash
 
