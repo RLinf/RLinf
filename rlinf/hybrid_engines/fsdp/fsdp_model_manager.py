@@ -40,8 +40,11 @@ from rlinf.hybrid_engines.fsdp import (
     FSDPModule,
 )
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
     build_adamw,
+    group_params_by_lr,
+    unwrap_optimizers,
     validate_adam_mixed_precision,
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
@@ -70,6 +73,8 @@ class FSDPModelManager:
     """
     FSDP Model Manager for RL training
     """
+
+    _critic_param_group_idx: int | None = None
 
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
@@ -104,6 +109,7 @@ class FSDPModelManager:
         ) and self._cfg.model.get("add_value_head", False):
             self.critic_warmup_steps = self._cfg.optim.critic_warmup_steps
         self.store_requires_grad_param_name = []
+        self._critic_param_group_idx = None
 
         if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
@@ -525,6 +531,19 @@ class FSDPModelManager:
 
         return grad_norm, lr_list
 
+    def build_optimizer_step_metrics(
+        self, grad_norm: float, lr_list: list[float]
+    ) -> dict[str, float]:
+        """Build actor (and optional critic) logging metrics for an optimizer step."""
+        metrics: dict[str, float] = {
+            "actor/grad_norm": grad_norm,
+            "actor/lr": lr_list[0],
+        }
+        critic_idx = self._critic_param_group_idx
+        if critic_idx is not None and critic_idx < len(lr_list):
+            metrics["critic/lr"] = lr_list[critic_idx]
+        return metrics
+
     def build_lr_scheduler(
         self, optimizer: Optimizer, optim_config: DictConfig, last_epoch: int = -1
     ) -> LRScheduler:
@@ -573,8 +592,7 @@ class FSDPModelManager:
         model: Union[nn.Module, FSDPModule, FSDP],
         enable_critic_warmup: bool = False,
     ) -> Optimizer:
-        """
-        Build the optimizer based on the configuration, currently only support Adam optimizer.
+        """Build the configured optimizer (``adam``/``adamw`` or ``muon``) and attach model hooks.
 
         Args:
             model: The model to optimize, can be nn.Module, FSDPModule (used in FSDP2) or FSDP.
@@ -583,7 +601,14 @@ class FSDPModelManager:
         Returns:
             Optimizer: The constructed optimizer.
         """
-        betas = (self._cfg.optim.adam_beta1, self._cfg.optim.adam_beta2)
+        raw_optimizer = self._cfg.optim.get("optimizer", None)
+        optimizer_type = (
+            "adamw" if raw_optimizer is None else str(raw_optimizer).lower()
+        )
+        betas = (
+            self._cfg.optim.get("adam_beta1", 0.9),
+            self._cfg.optim.get("adam_beta2", 0.999),
+        )
         adam_eps = self._cfg.optim.get("adam_eps", 1e-8)
         weight_decay = self._cfg.optim.get("weight_decay", 1e-2)
 
@@ -613,48 +638,11 @@ class FSDPModelManager:
                         actor_params_names.append(name)
 
         lr_multipliers = getattr(model, "lr_multipliers", None)
-
-        param_groups = []
-        if lr_multipliers:
-            base_lr = self._cfg.optim.lr
-            grouped: dict[float, list] = {}
-            for name, param in zip(actor_params_names, params_actor):
-                mult = 1.0
-                for pattern, value in lr_multipliers.items():
-                    if pattern in name:
-                        mult = float(value)
-                        break
-                grouped.setdefault(base_lr * mult, []).append(param)
-            for lr_value, params in sorted(grouped.items()):
-                param_groups.append({"params": params, "lr": lr_value, "betas": betas})
-            self._logger.info(
-                f"[FSDP] Applied lr_multipliers={dict(lr_multipliers)} -> "
-                f"{len(param_groups)} actor param group(s): "
-                f"{sorted(grouped.keys())}"
-            )
-        elif len(params_actor) > 0:
-            param_groups.append(
-                {
-                    "params": params_actor,
-                    "lr": self._cfg.optim.lr,
-                    "betas": betas,
-                }
-            )
-        if len(params_critic) > 0:
-            param_groups.append(
-                {
-                    "params": params_critic,
-                    "lr": self._cfg.optim.value_lr,
-                    "betas": betas,
-                }
-            )
-
-        use_fp32_master_params = self._cfg.optim.get("use_fp32_master_params", False)
-        validate_adam_mixed_precision(
-            model, use_fp32_master_params=use_fp32_master_params
+        use_fp32_master_params = bool(
+            self._cfg.optim.get("use_fp32_master_params", False)
         )
 
-        all_params = [p for group in param_groups for p in group["params"]]
+        all_params = [*params_actor, *params_critic]
         has_scalar_params = any(p.dim() == 0 for p in all_params)
         cuda_available = (
             Worker.torch_device_type == "cuda" and Worker.torch_platform.is_available()
@@ -663,7 +651,7 @@ class FSDPModelManager:
         can_fuse_adamw = (
             not use_fp32_master_params and cuda_available and not has_scalar_params
         )
-        fused_adamw = self._cfg.optim.get("fused_adamw", False)
+        fused_adamw = bool(self._cfg.optim.get("fused_adamw", False))
         if fused_adamw and (
             not can_fuse_adamw or not isinstance(model, FSDPModule) or cpu_offload
         ):
@@ -687,25 +675,97 @@ class FSDPModelManager:
                 f"failed: {'; '.join(failures)}."
             )
         # Keep the existing automatic choice for NO_SHARD configurations.
+        # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
+        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
         use_fused_adamw = fused_adamw or (
             can_fuse_adamw
             and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
             == "no_shard"
         )
-        optimizer = build_adamw(
-            param_groups,
-            eps=adam_eps,
-            weight_decay=weight_decay,
-            use_fp32_master_params=use_fp32_master_params,
-            fused=use_fused_adamw,
+
+        if optimizer_type in ("adam", "adamw"):
+            validate_adam_mixed_precision(
+                model, use_fp32_master_params=use_fp32_master_params
+            )
+            param_groups = group_params_by_lr(
+                list(zip(actor_params_names, params_actor)),
+                self._cfg.optim.lr,
+                dict(lr_multipliers) if lr_multipliers else None,
+                extra_group_kwargs={"betas": betas},
+            )
+            if lr_multipliers and param_groups:
+                self._logger.info(
+                    f"[FSDP] Applied lr_multipliers={dict(lr_multipliers)} -> "
+                    f"{len(param_groups)} actor param group(s): "
+                    f"{[g['lr'] for g in param_groups]}"
+                )
+            if len(params_critic) > 0:
+                param_groups.append(
+                    {
+                        "params": params_critic,
+                        "lr": self._cfg.optim.value_lr,
+                        "betas": betas,
+                        "role": "critic",
+                    }
+                )
+            optimizer = build_adamw(
+                param_groups,
+                eps=adam_eps,
+                weight_decay=weight_decay,
+                use_fp32_master_params=use_fp32_master_params,
+                fused=use_fused_adamw,
+            )
+            if fused_adamw and not all(g.get("fused") for g in optimizer.param_groups):
+                raise RuntimeError("This PyTorch build does not support fused AdamW.")
+        elif optimizer_type == "muon":
+            optimizer = build_muon(
+                list(zip(actor_params_names, params_actor)),
+                lr=self._cfg.optim.lr,
+                weight_decay=weight_decay,
+                betas=betas,
+                adam_eps=adam_eps,
+                momentum=self._cfg.optim.get("momentum", 0.95),
+                nesterov=self._cfg.optim.get("nesterov", True),
+                ns_steps=int(self._cfg.optim.get("ns_steps", 5)),
+                muon_eps=float(self._cfg.optim.get("muon_eps", 1e-7)),
+                adjust_lr_fn=str(
+                    self._cfg.optim.get("adjust_lr_fn", "match_rms_adamw")
+                ),
+                exclude_patterns=self._cfg.optim.get("muon_exclude_patterns", None),
+                include_3d_params=bool(
+                    self._cfg.optim.get("muon_include_3d_params", False)
+                ),
+                lr_multipliers=dict(lr_multipliers) if lr_multipliers else None,
+                critic_params=params_critic,
+                value_lr=self._cfg.optim.value_lr if params_critic else None,
+                fused_adamw=use_fused_adamw,
+                require_muon_params=bool(params_actor),
+            )
+            if fused_adamw and not all(
+                g.get("fused")
+                for opt in unwrap_optimizers(optimizer)
+                if isinstance(opt, torch.optim.AdamW)
+                for g in opt.param_groups
+            ):
+                raise RuntimeError("This PyTorch build does not support fused AdamW.")
+        else:
+            raise ValueError(
+                f"Unsupported optim.optimizer {raw_optimizer!r}; "
+                "expected 'adam', 'adamw', or 'muon'."
+            )
+
+        self._critic_param_group_idx = (
+            len(optimizer.param_groups) - 1 if params_actor and params_critic else None
         )
-        if fused_adamw and not all(g.get("fused") for g in optimizer.param_groups):
-            raise RuntimeError("This PyTorch build does not support fused AdamW.")
 
         # run optimizer empty step to initialize optimizer.state
         # to avoid KeyError during get_state_dict/set_state_dict
         # in save/load_checkpoint calls
         warmup_optimizer_state(optimizer)
+        # Register model hooks after warmup and only on the full optimizer so
+        # empty or critic-only warmup steps never trigger them.
+        if not enable_critic_warmup and hasattr(model, "register_optimizer_hooks"):
+            model.register_optimizer_hooks(optimizer)
         return optimizer
 
     @staticmethod
