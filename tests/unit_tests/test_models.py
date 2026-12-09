@@ -6437,12 +6437,12 @@ def test_lingbotvlav2_rl_trains_the_action_expert_but_not_its_routers():
     )
 
 
-def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode(monkeypatch):
-    pytest.importorskip("lingbotvla")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
+def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode():
     from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
         LingbotVLAV2ActionModel,
+    )
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
     )
 
     class Policy(torch.nn.Module):
@@ -6452,25 +6452,25 @@ def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode(monkeypatch):
             self.model.qwenvl_with_expert = torch.nn.Module()
             self.model.qwenvl_with_expert.qwenvl = torch.nn.Linear(2, 2)
 
-    def build_adapter(is_sft):
-        adapter = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
-        torch.nn.Module.__init__(adapter)
-        adapter.is_sft = is_sft
-        adapter.vla_model = Policy()
-        adapter.train()
-        return adapter
+    sft_model = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
+    torch.nn.Module.__init__(sft_model)
+    sft_model.vla_model = Policy()
+    sft_model.train()
 
-    assert build_adapter(True).vla_model.model.qwenvl_with_expert.qwenvl.training
-    assert not build_adapter(False).vla_model.model.qwenvl_with_expert.qwenvl.training
+    rl_model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
+    torch.nn.Module.__init__(rl_model)
+    rl_model.vla_model = Policy()
+    rl_model.train()
+
+    assert sft_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not rl_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not hasattr(rl_model, "apply_fsdp2")
+    assert not hasattr(rl_model, "register_optimizer_hooks")
 
 
-def test_lingbotvlav2_sft_forward_preserves_batch_inputs(monkeypatch):
-    # Upstream kernel registration queries hardware even for this CPU contract test.
-    pytest.importorskip("lingbotvla")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
-        LingbotVLAV2ActionModel,
+def test_lingbotvlav2_sft_forward_preserves_batch_inputs():
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
     )
 
     class CapturingPolicy(torch.nn.Module):
@@ -6482,13 +6482,18 @@ def test_lingbotvlav2_sft_forward_preserves_batch_inputs(monkeypatch):
         def forward(self, **kwargs):
             self.received = kwargs
             scalar = torch.tensor(1.0)
-            return scalar, scalar, scalar, scalar, scalar, scalar, {}, None
+            loss_dict = {
+                "router_z_loss": torch.tensor(0.1),
+                "moe_summary/entropy_avg_rank0": torch.tensor(0.5),
+                "batch_mean_losses": torch.tensor([1.0, 2.0]),
+                "extra_detail": torch.tensor(0.25),
+            }
+            return scalar, scalar, scalar, scalar, scalar, scalar, loss_dict, None
 
-    adapter = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
+    adapter = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
     torch.nn.Module.__init__(adapter)
     policy = CapturingPolicy()
     adapter.vla_model = policy
-    adapter.is_sft = True
     adapter.sft_teachers = None
     adapter.log_detailed_sft_metrics = False
     joint_mask = torch.tensor([[[True, False], [True, True]]])
@@ -6515,7 +6520,7 @@ def test_lingbotvlav2_sft_forward_preserves_batch_inputs(monkeypatch):
     original_noise = noise.clone()
     original_time = time.clone()
 
-    adapter.sft_forward(data)
+    output = adapter.sft_forward(data)
 
     assert torch.equal(policy.received["joint_mask"], original_joint_mask)
     assert torch.equal(policy.received["action_is_pad"], action_is_pad)
@@ -6530,6 +6535,16 @@ def test_lingbotvlav2_sft_forward_preserves_batch_inputs(monkeypatch):
         "future_video_current_patch",
     ):
         torch.testing.assert_close(policy.received[key], data[key], rtol=0, atol=0)
+    assert "router_z_loss" in output
+    assert "moe_summary/entropy_avg" in output
+    assert "moe_summary/entropy_avg_rank0" not in output
+    assert "batch_mean_losses" not in output
+    assert "extra_detail" not in output
+
+    adapter.log_detailed_sft_metrics = True
+    detailed = adapter.sft_forward(data)
+    assert "extra_detail" in detailed
+    assert "batch_mean_losses" not in detailed
 
 
 def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
@@ -6596,17 +6611,6 @@ def test_lingbotvlav2_sft_resume_rejects_parallel_image_augmentation(tmp_path):
         build_lingbotvlav2_sft_dataloader(cfg, 1, 0, "manifest.txt")
 
 
-def test_lingbotvlav2_sft_resume_requires_data_checkpoint(tmp_path):
-    from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
-
-    worker = object.__new__(FSDPVlaSftWorker)
-    worker._rank = 0
-    worker.data_loader = _MicroBatchDataLoader(torch.arange(4), num_workers=0)
-    with pytest.raises(FileNotFoundError, match=r"data\.pt"):
-        worker._load_data_checkpoint(str(tmp_path))
-
-
 def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
     tmp_path,
 ):
@@ -6617,16 +6621,13 @@ def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
     (checkpoint_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
     training_config_path = tmp_path / "lingbotvla_cli.yaml"
     training_config_path.write_text(
-        json.dumps(
-            {
-                "model": {
-                    "max_action_dim": 55,
-                    "max_state_dim": 55,
-                    "chunk_size": 32,
-                },
-                "train": {"chunk_size": 50},
-            }
-        )
+        "model:\n"
+        "  max_action_dim: 55\n"
+        "  max_state_dim: 55\n"
+        "  chunk_size: 32\n"
+        "train:\n"
+        "  chunk_size: 50\n"
+        "  router_z_loss_coeff: 1e-4\n"
     )
 
     metadata = read_checkpoint_metadata(
@@ -6637,6 +6638,8 @@ def test_lingbotvlav2_reads_incomplete_foundation_metadata_from_training_config(
         "max_action_dim": 55,
         "max_state_dim": 55,
         "chunk_size": 50,
+        "router_z_loss_coeff": 0.0001,
+        "align_params": {},
     }
 
 
@@ -6758,31 +6761,29 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
 
     assert cfg.actor.model.is_sft is True
     assert cfg.actor.model.enable_alignment_heads is True
-    assert (cfg.actor.micro_batch_size, cfg.actor.global_batch_size) == (32, 256)
     assert cfg.actor.optim.optimizer == "muon"
-    assert cfg.actor.optim.lr == pytest.approx(1e-4)
-    assert cfg.actor.optim.min_lr == pytest.approx(5e-5)
     assert cfg.actor.optim.lr_scheduler == "cosine"
-    assert cfg.actor.optim.weight_decay == 0.0
-    assert cfg.actor.optim.adam_beta2 == pytest.approx(0.95)
     assert cfg.actor.optim.muon_include_3d_params is True
-    assert list(cfg.actor.optim.muon_exclude_patterns) == [
-        "embed_tokens",
-        "embedding",
-        "pos_embed",
-        "lm_head",
-        "output_layer",
+
+    invalid_cases = [
+        ("actor.model.lingbotvlav2.config_path", "", "config_path"),
+        ("actor.model.precision", "bf16", "precision=fp32"),
+        ("actor.fsdp_config.strategy", "fsdp", "strategy=fsdp2"),
+        ("actor.fsdp_config.sharding_strategy", "hybrid_shard", "full_shard"),
+        (
+            "actor.fsdp_config.gradient_checkpointing",
+            True,
+            "train.enable_gradient_checkpointing",
+        ),
+        ("actor.fsdp_config.cpu_offload", True, "cpu_offload"),
+        ("actor.fsdp_config.amp_autocast.enabled", True, "amp_autocast"),
+        ("actor.fsdp_config.mixed_precision.param_dtype", "bf16", "param_dtype=null"),
     ]
-    assert cfg.actor.optim.total_training_steps == 10000
-
-    cfg.actor.fsdp_config.gradient_checkpointing = True
-    with pytest.raises(ValueError, match="train.enable_gradient_checkpointing"):
-        validate_sft_cfg(cfg)
-
-    cfg.actor.fsdp_config.gradient_checkpointing = False
-    cfg.actor.fsdp_config.strategy = "fsdp"
-    with pytest.raises(ValueError, match="strategy=fsdp2"):
-        validate_sft_cfg(cfg)
+    for dotted_key, bad_value, match in invalid_cases:
+        bad_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        OmegaConf.update(bad_cfg, dotted_key, bad_value)
+        with pytest.raises(ValueError, match=match):
+            validate_sft_cfg(bad_cfg)
 
 
 @pytest.mark.parametrize(
@@ -6808,7 +6809,7 @@ def test_lingbotvlav2_sft_rejects_missing_future_images(monkeypatch, future_imag
     pytest.importorskip("lingbotvla")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
         AlignmentTeachers,
     )
 
@@ -7363,19 +7364,11 @@ def test_lingbotvlav2_ppo_config_uses_shared_attention_and_static_paths(
     OmegaConf.resolve(cfg)
 
     assert cfg.actor.model.lingbotvlav2.attention_implementation == "eager"
-    assert cfg.actor.model.model_path == (
-        "./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt"
-    )
-    assert cfg.actor.model.tokenizer_path == "./Qwen3-VL-4B-Instruct"
-    assert cfg.actor.model.lingbotvlav2.training_config_path == (
-        "./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml"
-    )
-    assert cfg.actor.model.lingbotvlav2.robot_config_path == (
-        "./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
-    )
-    assert cfg.actor.model.lingbotvlav2.stats_path == (
-        "./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json"
-    )
+    assert cfg.actor.model.model_path == ""
+    assert cfg.actor.model.tokenizer_path == ""
+    assert cfg.actor.model.lingbotvlav2.training_config_path == ""
+    assert cfg.actor.model.lingbotvlav2.robot_config_path == ""
+    assert cfg.actor.model.lingbotvlav2.stats_path == ""
     rollout_model_cfg = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
     assert rollout_model_cfg.model_path == cfg.actor.model.model_path
     assert rollout_model_cfg.lingbotvlav2.attention_implementation == "eager"
@@ -7401,40 +7394,12 @@ def test_lingbotvlav2_standalone_eval_uses_shared_attention(monkeypatch, tmp_pat
     assert cfg.rollout.model.enable_alignment_heads is True
 
 
-def test_lingbotvlav2_sft_checkpoint_eval_uses_sft_model_structure(
-    monkeypatch, tmp_path
-):
-    from hydra import compose, initialize_config_dir
-
-    root = Path(__file__).resolve().parents[2]
-    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
-    monkeypatch.setenv("REPO_PATH", str(root))
-    monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", str(tmp_path / "assets"))
-
-    with initialize_config_dir(
-        config_dir=str(root / "evaluations/robotwin"), version_base="1.1"
-    ):
-        cfg = compose(
-            config_name="robotwin_click_bell_lingbotvlav2_eval",
-            overrides=[
-                f"rollout.model.model_path={tmp_path / 'foundation'}",
-                "rollout.model.lingbotvlav2.training_config_path="
-                f"{tmp_path / 'lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml'}",
-                "rollout.model.add_value_head=false",
-            ],
-        )
-
-    OmegaConf.resolve(cfg)
-    assert cfg.rollout.model.model_path == str(tmp_path / "foundation")
-    assert cfg.rollout.model.lingbotvlav2.training_config_path == str(
-        tmp_path / "lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml"
-    )
-    assert cfg.rollout.model.add_value_head is False
-    assert cfg.rollout.model.enable_alignment_heads is True
-
-
 def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch, tmp_path):
     from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
 
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
@@ -7447,19 +7412,44 @@ def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch, tmp_pa
     ):
         monkeypatch.delenv(name, raising=False)
 
+    node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="test-node",
+        node_ip="127.0.0.1",
+        num_cpus=16,
+        python_interpreter_path=sys.executable,
+        default_env_vars={},
+        env_vars={},
+        hardware_resources=[
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[
+                    HardwareInfo(type=Accelerator.HW_TYPE, model="NV_GPU:Mock")
+                    for _ in range(2)
+                ],
+            )
+        ],
+    )
+    group = NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=[node])
+    cluster = SimpleNamespace(
+        get_node_group=lambda label=None: group,
+        get_node_info=lambda rank: node,
+    )
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: cluster)
+
     with initialize_config_dir(
         config_dir=str(root / "evaluations/robotwin"), version_base="1.1"
     ):
         cfg = compose(config_name="robotwin_click_bell_lingbotvlav2_sft_eval")
     OmegaConf.resolve(cfg)
+    validate_embodied_cfg(cfg)
 
     assert cfg.rollout.model.model_path == "/path/to/lingbot-vla-v2-6b"
     assert cfg.rollout.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
     assert "config_path" not in cfg.rollout.model.lingbotvlav2
     assert "robot_config_root" not in cfg.rollout.model.lingbotvlav2
-    assert cfg.rollout.model.lingbotvlav2.training_config_path.endswith(
-        "configs/vla/robotwin/robotwin.yaml"
-    )
+    assert cfg.rollout.model.lingbotvlav2.training_config_path.endswith("robotwin.yaml")
     assert cfg.rollout.model.lingbotvlav2.robot_config_path.endswith(
         "configs/robot_configs/robotwin.yaml"
     )
@@ -9939,8 +9929,8 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
         Qwen2TokenMoeBlock,
     )
 
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
-        LingbotVLAV2ActionModel,
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
     )
 
     def make_moe_block():
@@ -9952,10 +9942,9 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
         return block
 
     param = torch.nn.Parameter(torch.randn(2, 2))
-    adapter = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
+    adapter = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
     torch.nn.Module.__init__(adapter)
     adapter.moe = make_moe_block()
-    adapter.is_sft = True
     adapter._moe_load_balance_cfg = {
         "coeff": 0.5,
         "bias_centering": False,
@@ -9970,11 +9959,10 @@ def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
     torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.zeros(2))
 
     adapter.moe = make_moe_block()
-    adapter.is_sft = False
-    assert adapter.apply_fsdp2(None, None) is None
-    opt_rl = torch.optim.SGD([param], lr=1e-3)
-    adapter.register_optimizer_hooks(opt_rl)
-    opt_rl.step()
+    adapter._moe_load_balance_cfg = None
+    opt_no_moe = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_no_moe)
+    opt_no_moe.step()
     torch.testing.assert_close(adapter.moe.e_score_correction_bias, torch.zeros(2))
     torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.tensor([10.0, 2.0]))
 

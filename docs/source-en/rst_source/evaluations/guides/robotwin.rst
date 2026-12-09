@@ -217,7 +217,10 @@ On AMD ROCm, install with ``--platform amd`` and set ``planner_backend: mplib`` 
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0
+        - LingbotVLA 2.0 (PPO)
+      * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
+        - ``click_bell``
+        - LingbotVLA 2.0 (SFT)
 
    If ``evaluations/robotwin/<config>.yaml`` does not exist, ``run_eval.sh`` falls back to ``examples/embodiment/config/`` only for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). The bundled ``eval_seeds.json`` covers **22 tasks**; to evaluate a training-only config, adapt it per :doc:`../reference/configuration`.
 

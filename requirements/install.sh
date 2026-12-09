@@ -3292,6 +3292,8 @@ install_lingbot_vla_v2_model() {
     uv pip install -r "$SCRIPT_DIR/embodied/models/lingbotvlav2.txt"
     # Keep the training stack while installing the LeRobot v3 dataset API.
     uv pip install --no-config --no-deps "datasets==4.1.1" "lerobot==0.4.4"
+    # Depth teacher (MoGe-2) dependency for LingBot-VLA V2 SFT.
+    uv pip install "utils3d @ git+${GITHUB_PREFIX}https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183"
     install_flash_attn
 }
 

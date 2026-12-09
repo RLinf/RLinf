@@ -1,6 +1,7 @@
 model_type: lingbotvlav2
-model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
-tokenizer_path: ./Qwen3-VL-4B-Instruct
+# Fill in paths for the model and its assets before running.
+model_path: ""
+tokenizer_path: ""
 # Storage dtype of the trainable weights. Rollout and eval use bf16; the PPO
 # actor overrides this to fp32. Compute is bf16 in both.
 precision: bf16
@@ -18,7 +19,7 @@ value_head:
   hidden_sizes: [512, 128]
   activation: relu
 lingbotvlav2:
-  training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
-  robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-  stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+  training_config_path: ""
+  robot_config_path: ""
+  stats_path: ""
   attention_implementation: eager

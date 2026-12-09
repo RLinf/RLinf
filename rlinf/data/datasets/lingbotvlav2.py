@@ -82,7 +82,7 @@ def build_lingbotvlav2_sft_dataset(
     merged_model_cfg["align_params"] = align_params
     data_config = dict(training_config["data"])
     if align_params:
-        use_future_targets = align_params["depth"].get(
+        use_future_targets = align_params.get("depth", {}).get(
             "use_future_depth", False
         ) or align_params.get("use_future_video", False)
         if use_future_targets and not data_config.get("use_future_image", False):
@@ -103,6 +103,14 @@ def build_lingbotvlav2_sft_dataset(
     apply_lingbot_qwen3_vl_patch()
 
     lingbotvlav2_cfg = model_cfg.lingbotvlav2
+    if not lingbotvlav2_cfg.get("config_path"):
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires a non-empty actor.model.lingbotvlav2.config_path."
+        )
+    if not lingbotvlav2_cfg.get("training_config_path"):
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires a non-empty actor.model.lingbotvlav2.training_config_path."
+        )
     config_path = str(Path(lingbotvlav2_cfg.config_path).expanduser().resolve())
     training_config_path = (
         Path(lingbotvlav2_cfg.training_config_path).expanduser().resolve()
@@ -184,9 +192,12 @@ def build_lingbotvlav2_sft_dataloader(
     if eval_dataset:
         raise ValueError("LingBot-VLA V2 SFT expects training data only")
 
-    training_config = load_training_config(
-        cfg.actor.model.lingbotvlav2.training_config_path
-    )
+    training_config_path = cfg.actor.model.lingbotvlav2.get("training_config_path")
+    if not training_config_path:
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires a non-empty actor.model.lingbotvlav2.training_config_path."
+        )
+    training_config = load_training_config(training_config_path)
     num_workers = int(cfg.data.num_workers)
     image_augment = bool(training_config["data"].get("image_augment", False))
     if (

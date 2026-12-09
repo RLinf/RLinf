@@ -217,7 +217,10 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0
+        - LingbotVLA 2.0（PPO）
+      * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
+        - ``click_bell``
+        - LingbotVLA 2.0（SFT）
 
    若 ``evaluations/robotwin/<config>.yaml`` 不存在，``run_eval.sh`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置生效。内置 ``eval_seeds.json`` 覆盖 **22 个任务**，若要评测纯训练配置请按 :doc:`../reference/configuration` 改写为评测 YAML。
 

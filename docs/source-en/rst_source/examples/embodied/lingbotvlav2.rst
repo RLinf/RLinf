@@ -47,7 +47,7 @@ Train LingbotVLA 2.0 with PPO on the RoboTwin 2.0 ``click_bell`` task.
 
       1 node · 4 GPUs (48 GB)
 
-| **You'll do:** install (native) → clone RoboTwin + assets → download checkpoints → PPO → watch ``env/success_once``.
+| **You'll do:** install (native) → clone RoboTwin + assets → download checkpoints → fill in the model paths → PPO → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the RoboTwin repo and assets · the LingbotVLA 2.0 and Qwen3-VL checkpoints (steps below).
 
 Tasks
@@ -130,7 +130,18 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
          * - Model defaults (shared with eval)
            - ``examples/embodiment/config/model/lingbotvlav2.yaml``
 
-      Start PPO from the RLinf repository root. The shared model config uses the download paths above and the default source folder. For custom locations, set the paths in the shared YAML or pass Hydra overrides such as ``actor.model.model_path``.
+      Fill in the empty paths in ``examples/embodiment/config/model/lingbotvlav2.yaml`` (shared by training and standalone evaluation; startup reports any path left empty):
+
+      .. code-block:: yaml
+
+         model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+         tokenizer_path: ./Qwen3-VL-4B-Instruct
+         lingbotvlav2:
+           training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+           robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+           stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+      Export the RoboTwin paths, then start PPO training:
 
       .. code-block:: bash
 

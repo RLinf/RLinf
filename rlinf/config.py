@@ -2715,12 +2715,36 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
         elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
+            for key in (
+                "model_path",
+                "tokenizer_path",
+                "lingbotvlav2.config_path",
+                "lingbotvlav2.training_config_path",
+            ):
+                value = OmegaConf.select(cfg.actor.model, key, default=None)
+                if not value:
+                    raise ValueError(
+                        f"LingBot-VLA V2 SFT requires a non-empty actor.model.{key}, "
+                        f"got {value!r}."
+                    )
+            precision = cfg.actor.model.get("precision")
+            if precision != "fp32":
+                raise ValueError(
+                    "LingBot-VLA V2 SFT requires actor.model.precision=fp32, "
+                    f"got {precision!r}."
+                )
             fsdp_cfg = cfg.actor.get("fsdp_config", {})
             strategy = fsdp_cfg.get("strategy")
             if strategy != "fsdp2":
                 raise ValueError(
                     "LingBot-VLA V2 SFT requires actor.fsdp_config.strategy=fsdp2, "
                     f"got {strategy!r}."
+                )
+            sharding_strategy = fsdp_cfg.get("sharding_strategy", "full_shard")
+            if sharding_strategy != "full_shard":
+                raise ValueError(
+                    "LingBot-VLA V2 SFT requires "
+                    f"actor.fsdp_config.sharding_strategy=full_shard, got {sharding_strategy!r}."
                 )
             if fsdp_cfg.get("gradient_checkpointing", False):
                 raise ValueError(
@@ -2729,6 +2753,24 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
                     "actor.model.lingbotvlav2.training_config_path; "
                     "keep actor.fsdp_config.gradient_checkpointing=false."
                 )
+            if fsdp_cfg.get("cpu_offload", False):
+                raise ValueError(
+                    "LingBot-VLA V2 SFT does not support actor.fsdp_config.cpu_offload=true."
+                )
+            if fsdp_cfg.get("amp_autocast", {}).get("enabled", False):
+                raise ValueError(
+                    "LingBot-VLA V2 SFT manages mixed precision in "
+                    "training_config_path; keep actor.fsdp_config.amp_autocast.enabled=false."
+                )
+            mp_cfg = fsdp_cfg.get("mixed_precision", {})
+            for mp_key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
+                if mp_cfg.get(mp_key) is not None:
+                    raise ValueError(
+                        "LingBot-VLA V2 SFT manages mixed precision in "
+                        "training_config_path; keep "
+                        f"actor.fsdp_config.mixed_precision.{mp_key}=null, "
+                        f"got {mp_cfg.get(mp_key)!r}."
+                    )
             with open_dict(cfg.actor.model):
                 cfg.actor.model.is_sft = True
 

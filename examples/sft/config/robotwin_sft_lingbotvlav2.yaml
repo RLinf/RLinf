@@ -42,7 +42,7 @@ actor:
     log_detailed_sft_metrics: false
     lingbotvlav2:
       config_path: /path/to/lingbot-vla-v2
-      training_config_path: /path/to/lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml
+      training_config_path: /path/to/your/robotwin.yaml
   micro_batch_size: 32
   global_batch_size: 256
   seed: 42

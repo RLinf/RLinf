@@ -39,7 +39,7 @@ LingbotVLA 2.0 强化学习
 
       1 节点 · 4 GPU（48 GB）
 
-| **你将完成：** 原生安装 → 克隆 RoboTwin 与资产 → 下载检查点 → PPO → 观察 ``env/success_once``。
+| **你将完成：** 原生安装 → 克隆 RoboTwin 与资产 → 下载检查点 → 填写模型路径 → PPO → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · RoboTwin 仓库与资产 · LingbotVLA 2.0 与 Qwen3-VL 检查点（见下文步骤）。
 
 任务
@@ -122,7 +122,18 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
          * - 模型默认配置（与评测共用）
            - ``examples/embodiment/config/model/lingbotvlav2.yaml``
 
-      从 RLinf 仓库根目录启动 PPO。共享配置使用上面的下载路径和默认源码目录。文件放在其他位置时，可修改共享配置或用 ``actor.model.model_path`` 等 Hydra 参数覆盖。
+      在 ``examples/embodiment/config/model/lingbotvlav2.yaml`` 中填写空白的路径字段（训练与独立评测共用，任何路径留空时启动会报错并提示字段名）：
+
+      .. code-block:: yaml
+
+         model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+         tokenizer_path: ./Qwen3-VL-4B-Instruct
+         lingbotvlav2:
+           training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+           robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+           stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+      先导出 RoboTwin 路径，再启动 PPO 训练：
 
       .. code-block:: bash
 

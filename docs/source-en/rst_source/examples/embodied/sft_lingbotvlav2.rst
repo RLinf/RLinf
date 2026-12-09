@@ -29,6 +29,8 @@ Overview
 
       1 node · 8 GPUs
 
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · LingbotVLA 2.0 environment · Foundation Base, Qwen3-VL, and MoGe-2 weights · RoboTwin HDF5 demonstrations (steps below).
+
 Tasks
 ~~~~~
 
@@ -56,11 +58,7 @@ Setup and Run
 
       **1. Install**
 
-      Follow :doc:`installation </rst_source/start/installation>` and the installation step in :doc:`LingbotVLA 2.0 <lingbotvlav2>` to prepare and activate its environment. Install the depth teacher's extra dependency from the RLinf repository root.
-
-      .. code-block:: bash
-
-         uv pip install "utils3d @ git+https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183"
+      Follow :doc:`installation </rst_source/start/installation>` and the installation step in :doc:`LingbotVLA 2.0 <lingbotvlav2>` to prepare and activate the ``lingbotvlav2`` environment. It includes the LeRobot v3 and ``utils3d`` dependencies required for SFT.
 
       **2. Download**
 
@@ -123,7 +121,7 @@ Setup and Run
          data:
            train_data_paths: /path/to/robotwin_train.txt
 
-      The upstream recipe selects the training attention backend, gradient checkpointing, and robot mapping directory. Each manifest entry loads its robot YAML and normalization stats from that directory by name.
+      The training config controls the attention backend, gradient checkpointing, and robot mapping directory. Each manifest entry loads its robot YAML and normalization stats from that directory by name.
 
       The example uses Muon on one node with 8 GPUs, 32 samples per GPU, a global batch size of 256, and a 10,000-update scheduler.
 
@@ -133,19 +131,15 @@ Setup and Run
 
       The launcher writes logs under ``logs/<timestamp>-robotwin_sft_lingbotvlav2/`` and checkpoints under its ``robotwin_sft_lingbotvlav2/checkpoints/`` subdirectory. Track ``train/l1_loss`` in TensorBoard. See :doc:`Training metrics <../../reference/metrics>` for the metric list.
 
-      To resume, set ``runner.resume_dir`` to the saved ``global_step_N`` directory. Keep the entire checkpoint, including ``actor/data.pt`` and ``actor/rng.pt``, and use the same training configuration and GPU count.
+      To resume, set ``runner.resume_dir`` to the saved ``global_step_N`` directory. Keep the entire checkpoint, including ``actor/data.pt`` and ``actor/rng.pt``, and use the same training config and GPU count.
 
-      If you enable ``data.image_augment`` in the upstream recipe, set RLinf’s ``data.num_workers`` to 0 from the start to support resume.
+      If you enable ``data.image_augment`` in the training config, set RLinf's ``data.num_workers`` to 0 from the start to support resume.
 
       **5. Evaluate**
 
-      SFT uses ``flex_cached`` to process the full sequence in one pass. Evaluation reuses the prefix KV cache, which makes the key sequence longer than the query sequence. It uses ``eager`` because the current ``flex_cached`` mask assumes equal lengths.
+      Evaluation uses GPU 0 for rollout and GPU 1 for RoboTwin. Set ``ROBOTWIN_PATH`` to your existing checkout if it is outside the RLinf repository. In ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml``, fill in ``rollout.model`` with your model, tokenizer, robot config, normalization stats, and the same edited ``robotwin.yaml`` copy used in step 4 so the alignment heads match the saved SFT checkpoint.
 
-      The upstream RoboTwin workflow makes the same backend choices in its `SFT recipe <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/configs/vla/robotwin/robotwin.yaml#L36>`__ and `deployment policy <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/deploy/lingbot_vla_v2_policy.py#L289-L290>`__.
-
-      Evaluation uses GPU 0 for rollout and GPU 1 for RoboTwin. Set ``ROBOTWIN_PATH`` to your existing checkout if it is outside the RLinf repository. Set the model, tokenizer, training config, robot config, and normalization stats paths under ``rollout.model`` in ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_sft_eval.yaml``.
-
-      Keep the alignment heads enabled to match the SFT checkpoint. Set ``SFT_CHECKPOINT_DIR`` to the absolute path of your ``global_step_N`` directory. Pass the full weights file saved by RLinf.
+      Set ``SFT_CHECKPOINT_DIR`` to the absolute path of your ``global_step_N`` directory and pass the saved full weights file:
 
       .. code-block:: bash
 
@@ -154,11 +148,15 @@ Setup and Run
          bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_sft_eval \
            runner.ckpt_path="${SFT_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
 
+      .. dropdown:: Attention backend notes
+
+         SFT uses ``flex_cached`` to process the full sequence in one pass, whereas evaluation reuses the prefix KV cache and uses ``eager`` because the key sequence is longer than the query sequence. This matches the upstream RoboTwin `training config <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/configs/vla/robotwin/robotwin.yaml#L36>`__ and `deployment policy <https://github.com/robbyant/lingbot-vla-v2/blob/be969b8fd117fb70550c5d4bf4bc328211b5b1b6/deploy/lingbot_vla_v2_policy.py#L289-L290>`__.
+
 Visualization and Results
 -------------------------
 
-A controlled Click Alarmclock run used the rev05 experimental implementation for RLinf. Official and RLinf each ran 10,000 full-parameter updates at global batch size 256. The mean absolute difference between per-update action losses was 0.000293. Over the last 1,000 updates, mean action loss was 0.006710 for Official and 0.006748 for RLinf.
+In a controlled Click Alarmclock comparison, upstream LingbotVLA 2.0 and RLinf each ran 10,000 full-parameter updates at global batch size 256. The mean absolute difference between per-update action losses was 0.000293. Over the last 1,000 updates, mean action loss was 0.006710 for upstream LingbotVLA 2.0 and 0.006748 for RLinf.
 
 `View the 10,000-step action and total loss curves <https://github.com/user-attachments/assets/9bd526bf-bf38-4d35-a573-1f63d34b652f>`__.
 
-Offline CUDA replay of the same run used both Step 10000 checkpoints and four recorded RoboTwin episodes with the Official evaluator. The action MAE between checkpoints was 0.00451 over 399 valid frames.
+Offline CUDA replay of both Step 10000 checkpoints across four recorded RoboTwin episodes using the upstream evaluator measured an action MAE of 0.00451 over 399 valid frames.

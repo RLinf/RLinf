@@ -75,6 +75,7 @@ rollout:
     add_value_head: false
     enable_alignment_heads: true
     lingbotvlav2:
-      training_config_path: /path/to/lingbot-vla-v2/configs/vla/robotwin/robotwin.yaml
+      # Must match the edited training config used during SFT.
+      training_config_path: /path/to/your/robotwin.yaml
       robot_config_path: /path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
       stats_path: /path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json
