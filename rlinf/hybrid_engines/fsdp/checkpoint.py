@@ -40,7 +40,7 @@ def save_model_state_dict(state_dict: dict, weights_path: Path | str) -> None:
     if Worker.torch_device_type == "npu":
         state_dict = {
             key: value.cpu()
-            if isinstance(value, torch.Tensor) and getattr(value, "is_npu", False)
+            if isinstance(value, torch.Tensor) and value.device.type == "npu"
             else value
             for key, value in state_dict.items()
         }

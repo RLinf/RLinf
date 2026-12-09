@@ -402,9 +402,7 @@ class FSDPModelManager:
         checkpoint = Checkpoint(load_path, self._strategy.get_fsdp_version())
         progress = checkpoint.read_optimizer_progress()
         warmup = self.optimizer_warmup
-        is_rank_0 = (
-            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-        )
+        is_rank_0 = torch.distributed.get_rank() == 0
         if progress is None:
             if warmup.active and is_rank_0:
                 self._logger.warning(
