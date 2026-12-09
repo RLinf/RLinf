@@ -58,19 +58,14 @@ class TianjiPicoConfig:
             raise ValueError(
                 "Tianji PICO scale, timeout and motion limits must be positive and finite."
             )
-        if not 0 < self.grip_threshold < 1:
-            raise ValueError("Expected a Grip threshold between 0 and 1.")
         if not 0 <= self.gripper_closed_m < self.gripper_open_m <= 0.150:
             raise ValueError("Tianji PICO expects 0 <= closed < open <= 0.150 m.")
-        buttons = self.gripper_toggle_buttons
-        if buttons is not None and (
-            len(buttons) != 2
-            or any(b not in (None, "A", "B", "X", "Y") for b in buttons)
-            or (buttons[0] is not None and buttons[0] == buttons[1])
-        ):
-            raise ValueError(
-                "Expected distinct left and right PICO face buttons or null."
-            )
+        if self.gripper_toggle_buttons is not None:
+            left, right = self.gripper_toggle_buttons
+            if left is not None and left == right:
+                raise ValueError(
+                    "The two Tianji grippers need distinct toggle buttons."
+                )
         if not (0 <= self.trigger_deadzone < 1 and 0 <= self.thumbstick_deadzone < 1):
             raise ValueError(
                 "Tianji PICO trigger and stick deadzones must lie in [0, 1)."
@@ -314,10 +309,8 @@ class TianjiPicoMapper:
         self, packet: Mapping[str, Any] | None, hold: np.ndarray, dt: float
     ) -> tuple[np.ndarray, bool]:
         """Return a manual target from one fresh packet and the latest measured hold."""
-        target = _vector(hold, 14).copy().reshape(2, 7)
-        if not np.isfinite(dt) or dt < 0:
-            raise ValueError("Expected nonnegative finite elapsed time")
-        if packet is None or packet.get("stream_epoch") != self._epoch:
+        target = np.array(hold, dtype=np.float64, copy=True).reshape(2, 7)
+        if packet is None or packet["stream_epoch"] != self._epoch:
             self.reset()
         if packet is None:
             return target.astype(np.float32).ravel(), False
@@ -329,7 +322,7 @@ class TianjiPicoMapper:
             return target.astype(np.float32).ravel(), False
         # The headset can release and re-grip between environment steps. The
         # subscriber counts these edges while ingesting the faster XR stream.
-        both_released = packet.get("both_released_seq")
+        both_released = packet["both_released_seq"]
         if (
             self._last_both_released is not None
             and both_released != self._last_both_released
@@ -339,8 +332,8 @@ class TianjiPicoMapper:
                 hand.anchor = None
                 hand.arm_armed = True
         self._last_both_released = both_released
-        releases = packet.get("release_seq")
-        if releases is not None and self._last_releases is not None:
+        releases = packet["release_seq"]
+        if self._last_releases is not None:
             for hand, previous, latest in zip(
                 self._hands, self._last_releases, releases, strict=True
             ):
@@ -381,35 +374,24 @@ class TianjiPicoWrapper(gym.Wrapper):
         self._last_step = time.monotonic()
         self.pico_reader = _TianjiPicoReader(cfg)
 
-    def _tracked_epoch(self) -> int | None:
-        packet = self.pico_reader.get_packet()
-        if packet is None:
-            return None
-        try:
-            _head_yaw(packet["headset_pose"])
-            for side in ("left", "right"):
-                _controller(packet, side)
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return None
-        return packet["stream_epoch"]
-
-    def pico_ready(self) -> bool:
-        """Check for a fresh tracked headset and both hands before starting collection."""
-        return self._tracked_epoch() is not None
-
     def poll_episode_buttons(self) -> tuple[int | None, list[str]]:
         """Read edges from one tracked stream, dropping taps that span a reconnect."""
         before = self.pico_reader.get_packet()
         events = self.pico_reader.pop_button_presses()
-        epoch = self._tracked_epoch()
-        if before is None or epoch is None or before["stream_epoch"] != epoch:
+        after = self.pico_reader.get_packet()
+        if (
+            before is None
+            or after is None
+            or before["stream_epoch"] != after["stream_epoch"]
+        ):
             return None, []
-        return epoch, events
-
-    def pop_button_presses(self) -> list[str]:
-        """Drain rising edges from the same live stream used for motion."""
-        events = self.pico_reader.pop_button_presses()
-        return events if self.pico_reader.get_packet() is not None else []
+        try:
+            _head_yaw(after["headset_pose"])
+            for side in ("left", "right"):
+                _controller(after, side)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None, []
+        return after["stream_epoch"], events
 
     def reset(self, **kwargs: Any) -> tuple[dict, dict]:
         """Drop both clutch anchors and any latched jaw movement between episodes."""

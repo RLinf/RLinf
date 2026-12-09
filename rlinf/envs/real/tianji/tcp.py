@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -36,7 +35,6 @@ _IMAGE_SHAPE = (240, 320, 3)
 _GRIPPERS = [6, 13]
 _MAX_APERTURE_M = 0.150
 _POLICY_GRIPPER_MARGIN_M = 0.005
-_LOG = logging.getLogger(__name__)
 
 
 def prepare_tianji_action(
@@ -44,13 +42,9 @@ def prepare_tianji_action(
 ) -> np.ndarray:
     """Validate one physical target and bound small policy overshoot at the jaw stops."""
     target = np.asarray(action, dtype=np.float32)
-    if target.shape != (14,):
-        raise ValueError(f"Tianji action requires shape (14,), got {target.shape}.")
-    invalid = np.flatnonzero(~np.isfinite(target))
-    if invalid.size:
+    if target.shape != (14,) or not np.isfinite(target).all():
         raise ValueError(
-            f"Tianji action has non-finite values at indices {invalid.tolist()}: "
-            f"{target[invalid].tolist()}."
+            f"Expected one finite 14-dimensional Tianji action, got {target}."
         )
     apertures = target[_GRIPPERS]
     margin = _POLICY_GRIPPER_MARGIN_M if allow_gripper_overshoot else 0.0
@@ -92,7 +86,6 @@ class TianjiTCPEnv(gym.Env):
     ):
         super().__init__()
         self.config = TianjiTCPEnvConfig(**override_cfg)
-        self._logged_gripper_clip = False
         self._tracking: tuple[bool, bool] | None = None
         if (
             not np.isfinite(self.config.step_frequency)
@@ -112,14 +105,12 @@ class TianjiTCPEnv(gym.Env):
         )
         self._acted_since_reset = False
         if self._verify_policy_reset and (
-            not hardware.startup_front_model
-            or hardware.collection_start_tcp is None
+            hardware.collection_start_tcp is None
             or hardware.front_gripper_aperture_m is None
-            or not np.isfinite(hardware.post_front_reset_delay_s)
             or hardware.post_front_reset_delay_s < 3.0
         ):
             raise ValueError(
-                "Real Tianji policy evaluation requires startup_front_model, collection_start_tcp, "
+                "Real Tianji policy evaluation requires collection_start_tcp, "
                 "front_gripper_aperture_m and post_front_reset_delay_s >= 3"
             )
         self.robot = None
@@ -200,10 +191,6 @@ class TianjiTCPEnv(gym.Env):
         options = dict(cfg.get("tianji_episode", {}))
         if not options.pop("enabled", False):
             return ()
-        from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
-
-        if resolve_teleop_devices(cfg, supported=self.TELEOP) != ["pico"]:
-            raise ValueError("Tianji PICO episode control requires teleop: pico.")
         from .pico_episode import TianjiPicoEpisode
 
         return (
@@ -238,7 +225,6 @@ class TianjiTCPEnv(gym.Env):
     ) -> tuple[dict, dict]:
         """Start verified policy episodes at the collection pose, or sample a preview."""
         super().reset(seed=seed)
-        self._logged_gripper_clip = False
         if self._verify_policy_reset:
             if self._acted_since_reset:
                 self.station.return_to_front()
@@ -287,14 +273,6 @@ class TianjiTCPEnv(gym.Env):
             ),
         )
         requested_grippers = requested[_GRIPPERS]
-        clipped = np.any(target[_GRIPPERS] != requested_grippers)
-        if clipped and not self._logged_gripper_clip:
-            _LOG.info(
-                "Tianji bounded policy gripper targets (left/right, mm): %s -> %s",
-                requested_grippers * 1000,
-                target[_GRIPPERS] * 1000,
-            )
-            self._logged_gripper_clip = True
         start = time.monotonic()
         rejects = {}
         if self.station is None:
@@ -314,7 +292,7 @@ class TianjiTCPEnv(gym.Env):
             )
         obs, info = self._unpack(self._snapshot())
         info["accepted_action"] = accepted
-        if clipped:
+        if np.any(target[_GRIPPERS] != requested_grippers):
             info["requested_gripper_apertures"] = requested_grippers
         if rejects:
             info["ik_rejections"] = rejects
