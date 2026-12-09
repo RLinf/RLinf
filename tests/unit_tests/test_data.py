@@ -3300,6 +3300,43 @@ def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
                 )
 
 
+@pytest.mark.parametrize(
+    "per_step_obs", [True, False], ids=["all-observations", "last-observation"]
+)
+def test_collector_ignores_done_for_an_env_with_no_executed_actions(
+    tmp_path, per_step_obs
+):
+    actions = np.ones((2, 2, 1))
+    valid = np.array([[False, False], [True, True]])
+    end_info = {
+        "valid_action_mask": valid,
+        "final_observation": actions[:, -1],
+        "final_info": {},
+    }
+    observations = [actions[:, 0], actions[:, 1]] if per_step_obs else [actions[:, 1]]
+    infos = [{}, end_info] if per_step_obs else [end_info]
+    env = SimpleNamespace(
+        chunk_step=lambda _: (
+            observations,
+            actions[:, :, 0],
+            ~valid,
+            np.zeros_like(valid),
+            infos,
+        ),
+    )
+    collector = CollectEpisode(env, str(tmp_path), num_envs=2)
+    try:
+        collector.chunk_step(actions)
+        assert collector._episode_ids == [0, 0]
+        assert collector._pending_obs[0] is None
+        assert [len(buf["actions"]) for buf in collector._buffers] == [
+            0,
+            len(observations),
+        ]
+    finally:
+        collector.close()
+
+
 def test_offline_lerobot_export_reuses_canonical_frame_conversion():
     collector = object.__new__(CollectEpisode)
     collector.num_envs = 1
