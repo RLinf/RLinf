@@ -58,12 +58,6 @@ if TYPE_CHECKING:
 
 
 class EmbodiedRunner:
-    session_server = None
-    session_router = None
-    _session_rollout_offload = False
-    _session_stopped = False
-    _log_stopped = False
-
     def __init__(
         self,
         cfg: DictConfig,
@@ -120,12 +114,16 @@ class EmbodiedRunner:
         )
 
         # Data channels
-        self.env_channel = Channel.create("Env")
-        self.rollout_channel = Channel.create("Rollout")
         if self.session_server is None:
+            self.env_channel = Channel.create("Env")
+            self.rollout_channel = Channel.create("Rollout")
             self.session_req_channel = None
             self.session_resp_channel = None
         else:
+            self.env_channel = (
+                Channel.create("Env") if self.reward is not None else None
+            )
+            self.rollout_channel = None
             self.session_req_channel = Channel.create("SessionReq")
             self.session_resp_channel = Channel.create("SessionResp")
         # Trajectory assembly runs on the channel worker, so neither the env
@@ -223,25 +221,21 @@ class EmbodiedRunner:
             session_handle.wait()
         if self.session_server is not None:
             from rlinf.workers.rollout.sglang.launcher import (
-                connect_embodied_session_server,
+                start_embodied_session_server,
             )
 
-            connect_embodied_session_server(
-                self.session_server, self.rollout, self.session_router
-            )
-            self.session_server.serve(
+            self._session_serve_handles = start_embodied_session_server(
+                session_server=self.session_server,
+                rollout_group=self.rollout,
+                env_group=self.env,
+                env_init_handle=env_handle,
                 req_channel=self.session_req_channel,
                 resp_channel=self.session_resp_channel,
+                session_router=self.session_router,
                 actor_channel=self.actor_channel,
-            ).wait()
-            self._session_serve_handles = [
-                self.session_server.execute_on(rank).wait_until_stopped()
-                for rank in range(len(self.session_server.worker_info_list))
-            ]
-        env_handle.wait()
-        if self.session_server is not None:
-            session_proxy = self.session_server.get_proxy()
-            self.env.set_session_proxy(session_proxy).wait()
+            )
+        else:
+            env_handle.wait()
         self.actor.init_worker().wait()
 
         resume_dir = self.cfg.runner.get("resume_dir", None)
@@ -267,18 +261,9 @@ class EmbodiedRunner:
             ).wait()
 
     def _wait_with_session_server(self, handle: Handle):
-        watched = getattr(self, "_session_serve_handles", None)
-        if not watched:
-            return handle.wait()
-        while not handle.done():
-            for serve_handle in watched:
-                if serve_handle.done():
-                    serve_handle.wait()
-                    raise RuntimeError(
-                        "SessionServerWorker stopped unexpectedly while waiting on environment rollout."
-                    )
-            time.sleep(0.05)
-        return handle.wait()
+        from rlinf.workers.rollout.sglang.launcher import wait_with_session_server
+
+        return wait_with_session_server(handle, self._session_serve_handles)
 
     def _offload_rollout_after_step(self) -> None:
         if sys.exc_info()[0] is None:
@@ -593,34 +578,23 @@ class EmbodiedRunner:
     def _finish_run(self) -> None:
         errors: list[BaseException] = []
         if self.session_server is not None and not self._session_stopped:
+            from rlinf.workers.rollout.sglang.launcher import (
+                stop_embodied_session_server,
+            )
+
             self._session_stopped = True
-            serve_handles = list(getattr(self, "_session_serve_handles", ()))
+            serve_handles = list(self._session_serve_handles)
             self._session_serve_handles = []
-            steps = [
-                (
-                    "env.close_session_proxy",
-                    lambda: self.env.close_session_proxy().wait(),
-                ),
-                ("session_server.stop", lambda: self.session_server.stop().wait()),
-            ]
-            for idx, serve_handle in enumerate(serve_handles):
-                steps.append(
-                    (
-                        f"session_server.wait_until_stopped[{idx}]",
-                        serve_handle.wait,
-                    )
+            errors.extend(
+                stop_embodied_session_server(
+                    env_group=self.env,
+                    session_server=self.session_server,
+                    session_router=self.session_router,
+                    rollout_group=self.rollout,
+                    serve_handles=serve_handles,
+                    logger=self.logger,
                 )
-            if self.session_router is not None:
-                steps.append(
-                    ("session_router.stop", lambda: self.session_router.stop().wait())
-                )
-            steps.append(("rollout.stop", lambda: self.rollout.stop().wait()))
-            for label, action in steps:
-                try:
-                    action()
-                except BaseException as exc:
-                    self.logger.warning(f"Teardown step {label} failed: {exc!r}")
-                    errors.append(exc)
+            )
         try:
             self.metric_logger.finish()
         except BaseException as exc:

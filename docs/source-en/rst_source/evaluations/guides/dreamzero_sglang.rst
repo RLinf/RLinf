@@ -40,7 +40,7 @@ DreamZero SGLang evaluation requires CUDA 13.0 or later and 1–8× NVIDIA 80 GB
 
       **1. Install**
 
-      Install LIBERO and DreamZero dependencies (this also installs ``RLinf/dreamzero`` into ``.venv-dreamzero``):
+      Install LIBERO and DreamZero dependencies (this also installs ``dreamzero0/dreamzero`` into ``.venv-dreamzero``):
 
       .. code-block:: bash
 

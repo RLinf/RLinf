@@ -263,7 +263,7 @@ Measured LIBERO SFT results on NVIDIA A800 80 GB GPUs:
      - 10,000 (4–8 GPUs, GBS 256)
      - Exported ``model_diffusers`` directory reaches **83.4%** held-out ``eval/success_once`` over 500 LIBERO-Spatial trajectories.
 
-During training on 8× A800 80 GB GPUs, Cosmos3-Nano's loss drops sharply over the 500-step warmup and converges by 5,000 steps to ``train/loss`` ≈ 1.5, ``train/flow_matching_loss_action`` < 0.05, and ``train/flow_matching_loss_vision`` ≈ 0.10. Trained for 10,000 steps, Cosmos3-Edge reaches **83.4%** held-out ``eval/success_once`` across 500 LIBERO-Spatial trajectories and provides the starting checkpoint for :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`.
+Cosmos3-Nano's loss drops sharply during the 500-step warmup before converging by 5,000 steps; the 10,000-step Cosmos3-Edge checkpoint provides the starting model for :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`.
 
 Full 5,000-step Cosmos3-Nano SFT loss curves on LIBERO:
 

@@ -17,7 +17,7 @@
 Runners call ``session_server.get_proxy()`` once after starting the session
 server group and pass the returned :class:`SessionProxy` to callers such as
 ``AgentLoopWorker`` and ``EnvWorker``. The proxy hides whether transport goes
-over RLinf channels (:class:`ChannelSessionProxy`, zero-pickle tensor transfer)
+over RLinf channels (:class:`ChannelSessionProxy`, direct tensor transfer)
 or HTTP (:class:`HttpSessionProxy`).
 """
 
@@ -255,6 +255,7 @@ class ChannelSessionProxy(SessionProxy):
         self._free_slots: list[int] = []
         self._next_slot: int = 0
         self._allocated_keys: set[tuple[int, str]] = set()
+        self._pending_remove_works: list[Any] = []
 
     def __getstate__(self) -> dict[str, Any]:
         return {
@@ -272,29 +273,50 @@ class ChannelSessionProxy(SessionProxy):
         self._free_slots = []
         self._next_slot = 0
         self._allocated_keys = set()
+        self._pending_remove_works = []
 
     def _alloc_slot(self) -> int:
         slot = self._next_slot
         self._next_slot += 1
         return slot
 
+    def _record_remove_work(self, work: Any) -> None:
+        self._pending_remove_works = [
+            pending
+            for pending in self._pending_remove_works
+            if not (callable(getattr(pending, "done", None)) and pending.done())
+        ]
+        if work is not None:
+            self._pending_remove_works.append(work)
+
     async def _rpc(self, request: EmbodiedInferRequest) -> EmbodiedInferResponse:
         endpoint = self.select_endpoint(request.routing_key)
         slot: Optional[int] = None
-        if request.resp_key is None:
-            slot = self._free_slots.pop() if self._free_slots else self._alloc_slot()
-            resp_key = f"caller:{self._caller_rank}:{slot}"
-            wire_request = replace(request, resp_key=resp_key)
-        else:
-            resp_key = request.resp_key
-            wire_request = request
-        self._allocated_keys.add((endpoint.rank, resp_key))
-        await endpoint.req_channel.put(
-            wire_request, key=endpoint.rank, async_op=True
-        ).async_wait()
+        resp_key: Optional[str] = None
         matched = False
         deadline = time.monotonic() + float(endpoint.request_timeout_s)
         try:
+            if request.resp_key is None:
+                slot = (
+                    self._free_slots.pop() if self._free_slots else self._alloc_slot()
+                )
+                resp_key = f"caller:{self._caller_rank}:{slot}"
+                wire_request = replace(request, resp_key=resp_key)
+            else:
+                resp_key = request.resp_key
+                wire_request = request
+            self._allocated_keys.add((endpoint.rank, resp_key))
+            put_remaining = deadline - time.monotonic()
+            if put_remaining <= 0:
+                raise asyncio.TimeoutError(
+                    f"Timed out sending EmbodiedInferRequest req_id={request.req_id!r}."
+                )
+            await asyncio.wait_for(
+                endpoint.req_channel.put(
+                    wire_request, key=endpoint.rank, async_op=True
+                ).async_wait(),
+                timeout=put_remaining,
+            )
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -316,13 +338,18 @@ class ChannelSessionProxy(SessionProxy):
                 matched = True
                 break
         finally:
-            if not matched:
+            if matched:
+                if slot is not None:
+                    self._free_slots.append(slot)
+            elif resp_key is not None:
+                # Retire timed-out or cancelled slots instead of returning them
+                # to _free_slots so an in-flight remove_key or late reply never
+                # collides with a subsequent RPC's response queue.
                 try:
-                    endpoint.resp_channel.remove_key(resp_key, async_op=True)
+                    work = endpoint.resp_channel.remove_key(resp_key, async_op=True)
+                    self._record_remove_work(work)
                 except BaseException:
                     pass
-            if slot is not None:
-                self._free_slots.append(slot)
         if response.error is not None:
             raise RuntimeError(
                 f"Session server request failed (rank={endpoint.rank}): {response.error}"
@@ -331,6 +358,8 @@ class ChannelSessionProxy(SessionProxy):
 
     async def aclose(self) -> None:
         endpoints_by_rank = {spec.rank: spec for spec in self.endpoints}
+        pending_works = list(self._pending_remove_works)
+        self._pending_remove_works.clear()
         allocated = list(self._allocated_keys)
         self._allocated_keys.clear()
         self._free_slots.clear()
@@ -338,9 +367,16 @@ class ChannelSessionProxy(SessionProxy):
             spec = endpoints_by_rank.get(rank)
             if spec is not None and spec.resp_channel is not None:
                 try:
-                    spec.resp_channel.remove_key(resp_key, async_op=True)
+                    work = spec.resp_channel.remove_key(resp_key, async_op=True)
+                    if work is not None:
+                        pending_works.append(work)
                 except BaseException:
                     pass
+        awaitables = [
+            work.async_wait() for work in pending_works if hasattr(work, "async_wait")
+        ]
+        if awaitables:
+            await asyncio.gather(*awaitables, return_exceptions=True)
 
     async def embodied_step(
         self,

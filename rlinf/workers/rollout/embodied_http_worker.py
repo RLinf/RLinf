@@ -57,7 +57,7 @@ class EmbodiedRolloutRouterWorker(Worker):
 
         self._validate_eval_config(config)
         eval_env_cfg = config.env.get("eval", None)
-        self.num_pipeline_stages = int(config.rollout.pipeline_stage_num)
+        self.num_pipeline_stages = int(self.cfg_rollout.pipeline_stage_num)
         total_eval = int(eval_env_cfg.total_num_envs) if eval_env_cfg else 0
         self.eval_batch_size = (
             total_eval // self.num_pipeline_stages
@@ -105,7 +105,7 @@ class EmbodiedRolloutRouterWorker(Worker):
 
         self._init_http_server()
         self.http_client = InferenceHTTPClient(self.http_server_url)
-        http_cfg = self.cfg.rollout.get(self.http_config_key, {})
+        http_cfg = self.cfg_rollout.get(self.http_config_key, {})
         self._http_timeout_s = float(
             http_cfg.get("http_timeout_s", http_cfg.get("timeout_s", 120.0))
         )

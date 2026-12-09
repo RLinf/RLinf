@@ -40,7 +40,7 @@ DreamZero SGLang 评测需要 CUDA 13.0 及以上版本和 1–8 张 NVIDIA 80 G
 
       **1. 安装环境**
 
-      安装 LIBERO 与 DreamZero 依赖（脚本会自动将 ``RLinf/dreamzero`` 安装到 ``.venv-dreamzero`` 中）：
+      安装 LIBERO 与 DreamZero 依赖（脚本会自动将 ``dreamzero0/dreamzero`` 安装到 ``.venv-dreamzero`` 中）：
 
       .. code-block:: bash
 

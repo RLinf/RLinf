@@ -263,7 +263,7 @@ SFT 将 FSDP2 权重保存在 ``logs/<timestamp>-<config>/<experiment_name>/chec
      - 10,000（4–8 卡，GBS 256）
      - 导出的 ``model_diffusers`` 目录在 500 条 LIBERO-Spatial 独立评测轨迹上 ``eval/success_once`` 达到 **83.4%**。
 
-在 8 张 A800 80 GB GPU 上训练时，Cosmos3-Nano 的损失在 500 步 warmup 期间快速下降，5,000 步收敛至 ``train/loss`` 约 1.5、``train/flow_matching_loss_action`` 低于 0.05、``train/flow_matching_loss_vision`` 约 0.10。Cosmos3-Edge 训练 10,000 步后，在 500 条 LIBERO-Spatial 独立评测轨迹上 ``eval/success_once`` 达到 **83.4%**，可直接作为 :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 的初始权重。
+Cosmos3-Nano 的训练损失在 500 步 warmup 期间快速下降并在 5,000 步收敛；10,000 步的 Cosmos3-Edge 导出权重可直接作为 :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>` 的初始权重。
 
 Cosmos3-Nano 在 LIBERO 上完整的 5,000 步 SFT 损失曲线：
 

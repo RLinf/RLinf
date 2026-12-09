@@ -3536,14 +3536,18 @@ def test_embodied_entry_train_emits_parts_and_runs_bootstrap_only_when_required(
 
 
 def test_payload_writer_tensor_bytes_backpressure_and_flush_fail_fast():
+    import numpy as np
+
     source = TrajectorySource(key=TrajectoryKey(0, 0, 0, 0, 0), size=2)
     big_tensor = torch.zeros(2, 1024, dtype=torch.float32)  # 8192 bytes
+    big_array = np.zeros((2, 1024), dtype=np.float32)  # 8192 bytes
+    assert estimate_payload_bytes({"arr": big_array}) >= 8192
     part = PolicyPart(
         sources=[source],
-        obs={"img": big_tensor},
+        obs={"img": big_tensor, "arr": big_array},
         external_actions=torch.zeros(2, 1),
     )
-    assert estimate_payload_bytes(part) >= 8192
+    assert estimate_payload_bytes(part) >= 16384
 
     async def run_backpressure():
         ch = _MemoryChannel()
@@ -3719,6 +3723,7 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         runner = runner_cls.__new__(runner_cls)
         runner._session_stopped = False
+        runner._session_serve_handles = []
         runner.logger = SimpleNamespace(warning=lambda msg: None)
         runner.env = SimpleNamespace(
             close_session_proxy=lambda: (
@@ -3738,6 +3743,7 @@ def test_session_server_and_runners_isolate_teardown_errors():
             finish=lambda: events.append("metric_logger.finish")
         )
         if runner_cls is EmbodiedRunner:
+            runner._log_stopped = False
             runner.log_queue = SimpleNamespace(
                 put=lambda item: events.append("log_queue.put"),
                 join=lambda: None,
@@ -4163,9 +4169,13 @@ def test_multi_env_worker_caller_rank_isolates_backend_sharding_and_dreamzero_se
 def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
     from types import ModuleType
 
+    from rlinf.config import validate_embodied_cfg, validate_refl_cfg
+
     monkeypatch.setitem(sys.modules, "sglang_router", ModuleType("sglang_router"))
 
-    def _base_cfg(*, only_eval: bool = False, extra_ss=None, router=None):
+    def _base_cfg(
+        *, only_eval: bool = False, extra_ss=None, router=None, backend="sglang"
+    ):
         return OmegaConf.create(
             {
                 "runner": {
@@ -4173,6 +4183,7 @@ def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
                     "only_eval": only_eval,
                 },
                 "rollout": {
+                    "rollout_backend": backend,
                     "sglang": {"backend_type": "server"},
                     "router": router if router is not None else {"enable": False},
                 },
@@ -4193,21 +4204,63 @@ def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
     assert eval_cfg.session_server.transport == "channel"
     assert eval_cfg.session_server.http_max_retries == 5
 
-    # Embodied training rejects non-zero http_max_retries.
+    # Explicit null numeric fields fall back to defaults instead of raising TypeError.
+    null_cfg = validate_session_server_cfg(
+        _base_cfg(
+            only_eval=True,
+            extra_ss={
+                "keep_alive_s": None,
+                "generate_timeout_s": None,
+                "engine_keep_alive_s": None,
+                "http_max_retries": None,
+                "http_retry_backoff_s": None,
+                "max_concurrent_requests": None,
+                "max_pending_payload_bytes": None,
+                "payload_put_timeout_s": None,
+            },
+            router={
+                "enable": True,
+                "pool_idle_timeout_secs": None,
+                "request_timeout_secs": None,
+            },
+        )
+    )
+    assert null_cfg.session_server.keep_alive_s == 5
+    assert null_cfg.session_server.engine_keep_alive_s == 120
+    assert null_cfg.session_server.http_max_retries == 5
+    assert null_cfg.rollout.router.request_timeout_secs == 600
+
+    # Non-numeric / boolean values raise ValueError naming the key.
+    with pytest.raises(ValueError, match="session_server.keep_alive_s"):
+        validate_session_server_cfg(_base_cfg(extra_ss={"keep_alive_s": True}))
+    with pytest.raises(ValueError, match="session_server.generate_timeout_s"):
+        validate_session_server_cfg(_base_cfg(extra_ss={"generate_timeout_s": "fast"}))
+
+    # Embodied training rejects non-zero http_max_retries and non-channel transport.
     with pytest.raises(ValueError, match="http_max_retries=0"):
         validate_session_server_cfg(_base_cfg(extra_ss={"http_max_retries": 2}))
-
-    # transport="http" enforces keep_alive_s > 1; channel mode does not.
-    with pytest.raises(ValueError, match="keep_alive_s must be > 1"):
-        validate_session_server_cfg(
-            _base_cfg(extra_ss={"transport": "http", "keep_alive_s": 1})
-        )
-    channel_ka1 = validate_session_server_cfg(
-        _base_cfg(extra_ss={"transport": "channel", "keep_alive_s": 1})
-    )
-    assert channel_ka1.session_server.keep_alive_s == 1
+    with pytest.raises(ValueError, match="transport 'channel'"):
+        validate_session_server_cfg(_base_cfg(extra_ss={"transport": "http"}))
 
     # Router validation runs only when rollout.router.enable is true.
+    router_cfg = validate_session_server_cfg(
+        _base_cfg(
+            extra_ss={"generate_timeout_s": 600},
+            router={"enable": True},
+        )
+    )
+    assert router_cfg.session_server.engine_keep_alive_s == 120
+    assert router_cfg.rollout.router.policy == "round_robin"
+    assert router_cfg.rollout.router.disable_health_check is True
+    assert router_cfg.rollout.router.disable_retries is True
+    assert router_cfg.rollout.router.request_timeout_secs == 600
+
+    with pytest.raises(ValueError, match="rollout.router.type"):
+        validate_session_server_cfg(_base_cfg(router={"enable": True, "type": "other"}))
+    with pytest.raises(ValueError, match="rollout.rollout_backend 'sglang'"):
+        validate_session_server_cfg(
+            _base_cfg(backend="huggingface", router={"enable": True})
+        )
     with pytest.raises(ValueError, match="disable_health_check"):
         validate_session_server_cfg(
             _base_cfg(router={"enable": True, "disable_health_check": False})
@@ -4219,14 +4272,73 @@ def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
                 router={"enable": True, "pool_idle_timeout_secs": 50},
             )
         )
-    router_ok = validate_session_server_cfg(
-        _base_cfg(
-            extra_ss={"engine_keep_alive_s": 120},
-            router={"enable": True, "pool_idle_timeout_secs": 50},
+    with pytest.raises(ValueError, match="request_timeout_secs"):
+        validate_session_server_cfg(
+            _base_cfg(
+                extra_ss={"generate_timeout_s": 600},
+                router={"enable": True, "request_timeout_secs": 300},
+            )
         )
+    with pytest.raises(ValueError, match="router.policy"):
+        validate_session_server_cfg(
+            _base_cfg(router={"enable": True, "policy": "power_of_two"})
+        )
+
+    # embodied_eval + huggingface + session_server.enable=true must be rejected.
+    bad_eval_hf = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied_eval", "only_eval": True},
+            "rollout": {
+                "rollout_backend": "huggingface",
+                "sglang": {"backend_type": "server"},
+                "model": {"model_type": "cosmos3"},
+            },
+            "session_server": {"enable": True},
+        }
     )
-    assert router_ok.rollout.router.policy == "round_robin"
-    assert router_ok.rollout.router.disable_health_check is True
+    with pytest.raises(ValueError, match="rollout.rollout_backend 'sglang'"):
+        validate_embodied_cfg(bad_eval_hf)
+
+    # ReFL rejects non-HuggingFace rollout backends.
+    with pytest.raises(ValueError, match="rollout_backend='huggingface'"):
+        validate_refl_cfg(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied", "only_eval": False},
+                    "algorithm": {"loss_type": "refl"},
+                    "rollout": {"rollout_backend": "sglang"},
+                }
+            )
+        )
+
+    # Missing sglang_router package is rejected when embodied router is enabled.
+    monkeypatch.setitem(sys.modules, "sglang_router", None)
+    with pytest.raises(ValueError, match="sglang_router"):
+        validate_session_server_cfg(_base_cfg(router={"enable": True}))
+
+    # validate_embodied_cfg must not silently bypass session_server/sglang validation.
+    with pytest.raises(ValueError, match="rollout.sglang"):
+        validate_embodied_cfg(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied", "only_eval": False},
+                    "rollout": {"rollout_backend": "sglang"},
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="session_server.enable=true"):
+        validate_embodied_cfg(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied", "only_eval": False},
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "sglang": {"backend_type": "server"},
+                    },
+                    "session_server": {"enable": False},
+                }
+            )
+        )
 
 
 def test_agentic_entry_pure_python_lifecycle_without_fastapi():
@@ -4622,6 +4734,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     runner._rollout_data_worker = runner.session_server
     runner._session_rollout_offload = True
     runner._session_stopped = False
+    runner._log_stopped = False
     runner._session_serve_handles = []
     runner.env = _Env()
     runner.env.worker_group_name = "EnvGroup"
@@ -4731,116 +4844,57 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     ]
 
 
-def test_validate_embodied_sglang_router_cfg(monkeypatch):
-    from types import ModuleType
+def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
+    monkeypatch,
+):
+    from rlinf.runners import embodied_runner as er_mod
+    from rlinf.runners.embodied_runner import EmbodiedRunner
 
-    from rlinf.config import (
-        validate_embodied_cfg,
-        validate_session_server_cfg,
+    created_channels: list[str] = []
+
+    class _FakeChannel:
+        @staticmethod
+        def create(name: str):
+            created_channels.append(name)
+            return SimpleNamespace(name=name)
+
+    monkeypatch.setattr(er_mod, "Channel", _FakeChannel)
+    monkeypatch.setattr(
+        er_mod,
+        "MetricLogger",
+        lambda cfg: SimpleNamespace(finish=lambda: None),
     )
-
-    monkeypatch.setitem(sys.modules, "sglang_router", ModuleType("sglang_router"))
 
     cfg = OmegaConf.create(
         {
-            "runner": {"task_type": "embodied", "only_eval": False},
-            "rollout": {
-                "rollout_backend": "sglang",
-                "sglang": {"backend_type": "server"},
-                "router": {"enable": True},
+            "cluster": {},
+            "env": {},
+            "runner": {
+                "max_epochs": 1,
+                "max_steps": 1,
+                "only_eval": False,
+                "val_check_interval": -1,
+                "save_interval": -1,
+                "resume_dir": None,
+                "weight_sync_interval": 1,
+                "logger": {"log_path": "/tmp/rlinf-test-log"},
             },
-            "session_server": {
-                "enable": True,
-                "generate_timeout_s": 600,
-            },
+            "algorithm": {"rollout_epoch": 1},
+            "rollout": {"pipeline_stage_num": 1, "enable_offload": False},
         }
     )
-    validate_session_server_cfg(cfg)
-    assert cfg.session_server.transport == "channel"
-    assert cfg.session_server.engine_keep_alive_s == 120
-    assert cfg.rollout.router.policy == "round_robin"
-    assert cfg.rollout.router.disable_health_check is True
-    assert cfg.rollout.router.disable_retries is True
-    assert cfg.rollout.router.request_timeout_secs == 600
-
-    bad_transport = OmegaConf.merge(cfg, {"session_server": {"transport": "http"}})
-    with pytest.raises(ValueError, match="transport 'channel'"):
-        validate_session_server_cfg(bad_transport)
-
-    bad_router_type = OmegaConf.merge(cfg, {"rollout": {"router": {"type": "other"}}})
-    with pytest.raises(ValueError, match="rollout.router.type"):
-        validate_session_server_cfg(bad_router_type)
-
-    bad_backend = OmegaConf.merge(cfg, {"rollout": {"rollout_backend": "huggingface"}})
-    with pytest.raises(ValueError, match="rollout.rollout_backend 'sglang'"):
-        validate_session_server_cfg(bad_backend)
-
-    bad_health = OmegaConf.merge(
-        cfg, {"rollout": {"router": {"disable_health_check": False}}}
+    runner = EmbodiedRunner(
+        cfg=cfg,
+        actor=SimpleNamespace(worker_group_name="Actor"),
+        rollout=SimpleNamespace(worker_group_name="Rollout"),
+        env=SimpleNamespace(worker_group_name="Env"),
+        session_server=SimpleNamespace(worker_group_name="SessionServer"),
     )
-    with pytest.raises(ValueError, match="disable_health_check"):
-        validate_session_server_cfg(bad_health)
-
-    bad_keep_alive = OmegaConf.merge(
-        cfg, {"session_server": {"engine_keep_alive_s": 50}}
-    )
-    with pytest.raises(ValueError, match="engine_keep_alive_s"):
-        validate_session_server_cfg(bad_keep_alive)
-
-    bad_timeout = OmegaConf.merge(
-        cfg, {"rollout": {"router": {"request_timeout_secs": 300}}}
-    )
-    with pytest.raises(ValueError, match="request_timeout_secs"):
-        validate_session_server_cfg(bad_timeout)
-
-    bad_policy = OmegaConf.merge(
-        cfg, {"rollout": {"router": {"policy": "power_of_two"}}}
-    )
-    with pytest.raises(ValueError, match="router.policy"):
-        validate_session_server_cfg(bad_policy)
-
-    # embodied_eval + huggingface + session_server.enable=true must be rejected.
-    bad_eval_hf = OmegaConf.create(
-        {
-            "runner": {"task_type": "embodied_eval", "only_eval": True},
-            "rollout": {
-                "rollout_backend": "huggingface",
-                "sglang": {"backend_type": "server"},
-                "model": {"model_type": "cosmos3"},
-            },
-            "session_server": {"enable": True},
-        }
-    )
-    with pytest.raises(ValueError, match="rollout.rollout_backend 'sglang'"):
-        validate_embodied_cfg(bad_eval_hf)
-
-    # Missing sglang_router package is rejected when embodied router is enabled.
-    monkeypatch.setitem(sys.modules, "sglang_router", None)
-    with pytest.raises(ValueError, match="sglang_router"):
-        validate_session_server_cfg(cfg)
-
-    # validate_embodied_cfg must not silently bypass session_server/sglang validation.
-    missing_sglang = OmegaConf.create(
-        {
-            "runner": {"task_type": "embodied", "only_eval": False},
-            "rollout": {"rollout_backend": "sglang"},
-        }
-    )
-    with pytest.raises(ValueError, match="rollout.sglang"):
-        validate_embodied_cfg(missing_sglang)
-
-    disabled_session = OmegaConf.create(
-        {
-            "runner": {"task_type": "embodied", "only_eval": False},
-            "rollout": {
-                "rollout_backend": "sglang",
-                "sglang": {"backend_type": "server"},
-            },
-            "session_server": {"enable": False},
-        }
-    )
-    with pytest.raises(ValueError, match="session_server.enable=true"):
-        validate_embodied_cfg(disabled_session)
+    assert runner.env_channel is None
+    assert runner.rollout_channel is None
+    assert created_channels == ["SessionReq", "SessionResp"]
+    runner.log_queue.put(None)
+    runner.log_thread.join(timeout=1.0)
 
 
 def test_http_server_has_no_embodied_pickle_routes_and_embodied_rejects_http():
@@ -4945,13 +4999,26 @@ def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
         await responder2
         assert torch.equal(out2, torch.zeros((1, 2)))
 
-        # Timeout invokes remove_key and isolates cleanup errors without masking TimeoutError.
-        def _failing_remove_key(key="default_queue", async_op=False):
+        # Timeout invokes remove_key, retires the timed-out slot (so a delayed
+        # async remove_key cannot collide with the next RPC's slot), and isolates
+        # cleanup errors without masking TimeoutError.
+        delayed_gate = asyncio.Event()
+        delayed_awaited: list[str] = []
+
+        def _delayed_remove_key(key="default_queue", async_op=False):
             resp_ch.removed_keys.append(key)
-            raise RuntimeError("cleanup boom")
+            assert async_op is True
+
+            async def _async_wait():
+                await delayed_gate.wait()
+                resp_ch._queues.pop(key, None)
+                delayed_awaited.append(key)
+                return 0
+
+            return SimpleNamespace(wait=lambda: 0, async_wait=_async_wait)
 
         orig_remove_key = resp_ch.remove_key
-        resp_ch.remove_key = _failing_remove_key
+        resp_ch.remove_key = _delayed_remove_key
         with pytest.raises(asyncio.TimeoutError):
             await proxy._rpc(
                 EmbodiedInferRequest(
@@ -4959,9 +5026,49 @@ def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
                 )
             )
         assert resp_ch.removed_keys[-1] == "caller:2:0"
+        # Drain the timed-out request from req_ch before running the next RPC.
+        stale_req = await req_ch.get(key=0, async_op=True).async_wait()
+        assert stale_req.req_id == "req-timeout"
+
+        # Next RPC allocates a fresh slot ("caller:2:1") so releasing the delayed
+        # remove_key("caller:2:0") mid-flight does not stall it.
+        async def _responder_next():
+            req = await req_ch.get(key=0, async_op=True).async_wait()
+            seen_keys.append(req.resp_key)
+            delayed_gate.set()
+            await asyncio.sleep(0)
+            await resp_ch.put(
+                EmbodiedInferResponse(
+                    req_id=req.req_id, actions=torch.full((1, 2), 3.0)
+                ),
+                key=req.resp_key,
+                async_op=True,
+            ).async_wait()
+
+        responder_next = asyncio.create_task(_responder_next())
+        out_next = await proxy.embodied_eval({"ids": torch.tensor([1])})
+        await responder_next
+        assert seen_keys[-1] == "caller:2:1"
+        assert torch.equal(out_next, torch.full((1, 2), 3.0))
+
+        # Failing remove_key during timeout cleanup does not mask TimeoutError.
+        def _failing_remove_key(key="default_queue", async_op=False):
+            resp_ch.removed_keys.append(key)
+            raise RuntimeError("cleanup boom")
+
+        resp_ch.remove_key = _failing_remove_key
+        with pytest.raises(asyncio.TimeoutError):
+            await proxy._rpc(
+                EmbodiedInferRequest(
+                    req_id="req-timeout-2", mode="eval", obs={"ids": torch.tensor([1])}
+                )
+            )
+        assert resp_ch.removed_keys[-1] == "caller:2:1"
         resp_ch.remove_key = orig_remove_key
 
+        # aclose() awaits both pending delayed remove_key handles and final cleanup.
         await proxy.aclose()
+        assert "caller:2:0" in delayed_awaited
         assert resp_ch._queues == {}
 
         # Server-side resp_channel.put failure triggers _fail_serving().
@@ -5254,18 +5361,34 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
         "create_group",
         classmethod(lambda cls, cfg: _FakeGroupBuilder("session_server")),
     )
+    captured_router_cfg: dict = {}
+
+    def _capture_router_group(cls, config, router_cfg):
+        del cls, config
+        captured_router_cfg["router_cfg"] = router_cfg
+        return _FakeGroupBuilder("router")
+
     monkeypatch.setattr(
         SGLangRouterWorker,
         "create_group",
-        classmethod(lambda cls, config, router_cfg: _FakeGroupBuilder("router")),
+        classmethod(_capture_router_group),
     )
 
     cfg = OmegaConf.create(
         {
             "cluster": {"num_nodes": 4},
             "runner": {"task_type": "reasoning"},
-            "rollout": {"router": {"policy": "cache_aware"}},
-            "session_server": {"enable": True, "num_servers": 3},
+            "rollout": {
+                "router": {
+                    "policy": "cache_aware",
+                    "request_timeout_secs": "${session_server.generate_timeout_s}",
+                }
+            },
+            "session_server": {
+                "enable": True,
+                "num_servers": 3,
+                "generate_timeout_s": 420,
+            },
         }
     )
     rollout_placement = SimpleNamespace(
@@ -5281,12 +5404,102 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
     assert session_server.worker_group_name == "SessionServer"
     assert session_router is not None
     assert session_router.worker_group_name == "SessionServerRouter"
+    assert captured_router_cfg["router_cfg"].request_timeout_secs == 420
     assert [p.cluster_node_rank for p in launched["session_server"]["placements"]] == [
         1,
         1,
         2,
     ]
     assert [p.cluster_node_rank for p in launched["router"]["placements"]] == [1]
+
+    # Precondition checks run before mutating worker state, and stop() clears _http_server.
+    async def _check_worker_lifecycle_and_http_retry():
+        from rlinf.utils.http_client import InferenceHTTPClient
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker.task_type = "embodied"
+        worker._embodied_entry = object()
+        worker._agentic_entry = None
+        worker._transport = "channel"
+        worker._channel_server_task = None
+        worker._http_server_task = None
+        worker._http_server = None
+        worker._payload_writer = None
+        worker._router_client = None
+        worker._backend_clients = []
+        worker._active_tasks = set()
+        worker._stopping = False
+        worker._fatal_error = None
+        worker._serve_error = None
+        worker._serve_ended = False
+        worker.log_error = lambda msg: None
+        with pytest.raises(ValueError, match="req_channel and resp_channel"):
+            await worker.serve(actor_channel=_MemoryChannel())
+        assert worker._payload_writer is None
+
+        fake_http = SimpleNamespace(should_exit=False)
+        worker._http_server = fake_http
+        await worker.stop()
+        assert fake_http.should_exit is True
+        assert worker._http_server is None
+
+        # Retryable 503 releases the response context before sleeping.
+        ctx_events: list[str] = []
+
+        class _Resp:
+            def __init__(self, status: int, body: dict):
+                self.status = status
+                self._body = body
+
+            async def __aenter__(self):
+                ctx_events.append(f"enter:{self.status}")
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                ctx_events.append(f"exit:{self.status}")
+                return False
+
+            async def read(self):
+                return b"busy"
+
+            async def json(self):
+                return self._body
+
+        responses = [_Resp(503, {}), _Resp(200, {"ok": True})]
+
+        class _FakeSession:
+            closed = False
+
+            def post(self, url, **kwargs):
+                del url, kwargs
+                return responses.pop(0)
+
+            async def close(self):
+                self.closed = True
+
+        orig_sleep = asyncio.sleep
+
+        async def _record_sleep(delay):
+            ctx_events.append(f"sleep:{delay}")
+            await orig_sleep(0)
+
+        client = InferenceHTTPClient("http://127.0.0.1:1")
+        client._session = _FakeSession()
+        monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+        result = await client.async_post(
+            "/test", {}, max_retries=1, retry_backoff_s=0.1
+        )
+        assert result == {"ok": True}
+        assert ctx_events == [
+            "enter:503",
+            "exit:503",
+            "sleep:0.1",
+            "enter:200",
+            "exit:200",
+        ]
+        await client.aclose()
+
+    asyncio.run(_check_worker_lifecycle_and_http_retry())
 
 
 def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
@@ -5531,5 +5744,108 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
             await worker._run_interact_once(None, None, None, cooperative_yield=False)
         assert sibling_cancelled is True
         assert worker._pending_proxy_commits == []
+
+        # _recv_actions keeps stage_num==1 RPC registered in _pending_proxy_tasks
+        # until await completes, so close_session_proxy() can cancel it (F50).
+        train_rpc_started = asyncio.Event()
+        train_rpc_cancelled = False
+
+        async def _hanging_train_rpc():
+            nonlocal train_rpc_cancelled
+            train_rpc_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                train_rpc_cancelled = True
+                raise
+
+        worker._session_proxy = _HangingProxy()
+        worker.stage_num = 1
+        worker._pending_proxy_tasks = {
+            ("train", 0): asyncio.create_task(_hanging_train_rpc())
+        }
+        recv_task = asyncio.create_task(
+            worker._recv_actions(None, stage_id=0, mode="train")
+        )
+        await train_rpc_started.wait()
+        assert ("train", 0) in worker._pending_proxy_tasks
+        await worker.close_session_proxy()
+        with pytest.raises(asyncio.CancelledError):
+            await recv_task
+        assert train_rpc_cancelled is True
+        assert worker._pending_proxy_tasks == {}
+
+        # _evaluate_with_proxy returns {} on cooperative KeyboardInterrupt (e.g.
+        # ARX5StopRequested) and re-checks should_stop after env_evaluate_step (F33).
+        class _StopInterrupt(KeyboardInterrupt):
+            pass
+
+        class _InterruptResetEnv:
+            supports_cooperative_stop = True
+
+            def reset(self):
+                worker.should_stop = True
+                raise _StopInterrupt("operator stop")
+
+        worker.should_stop = False
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 2
+        worker._session_proxy = _HangingProxy()
+        worker.eval_env_list = [_InterruptResetEnv()]
+        assert await worker.evaluate() == {}
+
+        eval_rpc_calls = 0
+        finish_rollout_calls = 0
+
+        class _StepStopProxy:
+            async def embodied_eval(self, obs, *, stage_id=0, reset=False):
+                nonlocal eval_rpc_calls
+                del obs, stage_id, reset
+                eval_rpc_calls += 1
+                return torch.zeros((1, 4))
+
+            async def aclose(self):
+                return None
+
+        class _StepStopEnv:
+            supports_cooperative_stop = True
+
+            def reset(self):
+                return {"state": torch.zeros(1, 2)}, {}
+
+            def chunk_step(self, actions):
+                del actions
+                worker.should_stop = True
+                return (
+                    {"state": torch.zeros(1, 2)},
+                    torch.zeros(1),
+                    torch.zeros(1, dtype=torch.bool),
+                    torch.zeros(1, dtype=torch.bool),
+                    {},
+                )
+
+        def _step_and_stop(raw_actions, stage_id):
+            del raw_actions, stage_id
+            worker.should_stop = True
+            return (
+                EnvOutput(obs={"state": torch.zeros(1, 2)}),
+                {},
+            )
+
+        def _count_finish_rollout(mode="train"):
+            nonlocal finish_rollout_calls
+            del mode
+            finish_rollout_calls += 1
+
+        worker.should_stop = False
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 2
+        worker._session_proxy = _StepStopProxy()
+        worker.eval_env_list = [_StepStopEnv()]
+        worker.env_evaluate_step = _step_and_stop
+        worker.finish_rollout = _count_finish_rollout
+        assert await worker.evaluate() == {}
+        assert eval_rpc_calls == 1
+        assert finish_rollout_calls == 0
 
     asyncio.run(_run())

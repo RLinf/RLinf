@@ -17,7 +17,7 @@ Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为�
    * - **适用场景**
      - 同组轨迹共享长前缀、每组数据量大（如长上下文或大组规模）、node 0 内存紧张，或 Agent 直接调用 OpenAI chat completions 接口。
    * - **保持默认**
-     - 使用同步或评测 Runner、需要 ``pause_mode: drain``，或小规模训练不希望额外部署服务进程。
+     - Agentic 任务使用同步或评测 Runner、需要 ``pause_mode: drain``，或小规模训练不希望额外部署服务进程时保持关闭；具身 SGLang 训练与评测默认通过 ``transport: channel`` 自动启用。
    * - **启动组件**
      - Agentic 任务在 rollout 节点上启动 HTTP session server、每个服务对应的 payload channel 以及 1 个共享 SGLang Router；具身 SGLang 任务通过 Ray channel（``transport: channel``，不启动 HTTP 服务）运行 session server，Router 按需启用。
 
@@ -280,7 +280,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - 维度
         - 限制说明
       * - Runner 与后端
-        - 仅支持异步 Runner、Megatron 或 FSDP Actor 与 SGLang Server 后端；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+        - Agentic 任务仅支持异步 Runner、Megatron 或 FSDP Actor 与 SGLang Server 后端（具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中）；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
       * - 流式输出
         - 不支持逐 token 流式返回：``stream: true`` 时整轮结果以单个 chunk 返回，随后发送 ``[DONE]``。
       * - Chat 参数

@@ -46,6 +46,8 @@ Cosmos3 SGLang 评测
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # 可选：开启后会跳过下载仓库中的 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. 启动评测**
@@ -67,13 +69,17 @@ Cosmos3 SGLang 评测
 
    .. tab-item:: Cosmos3-Nano（SGLang）
 
-      **1. 激活环境**
+      **1. 安装环境**
 
-      激活上一步创建的 ``.venv-sglang``：
+      创建 ``.venv-sglang`` 并克隆 ``cosmos-framework`` 获取动作统计文件（如已建好 ``.venv-sglang``，直接执行 ``source .venv-sglang/bin/activate`` 激活即可）：
 
       .. code-block:: bash
 
-         source .venv-sglang/bin/activate
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # 可选：开启后会跳过下载仓库中的 Git LFS 演示媒体大文件（assets/、*.mp4、*.png 等，本地仅保留 LFS 指针文件）以加快克隆；评测仅需读取 JSON 动作统计文件，不受影响
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. 启动评测**
 
@@ -103,7 +109,7 @@ Cosmos3 SGLang 评测
          unset PYTHONPATH
          bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
          hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --revision 568478a2632d63556d4910e61c42f125086884aa \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
            --local-dir ./assets/Wan2.2-TI2V-5B
 
       **2. 启动评测**
@@ -201,7 +207,7 @@ Cosmos3 SGLang 评测
      - 2
      - **3.33×**
 
-将相同任务指令的并行环境合批推理（``batching_max_size: 8``），并通过 2 阶段流水线重叠 CPU 环境步进与 GPU 扩散去噪（``pipeline_stage_num: 2``），可在保持评测成功率不变的前提下，相对单条推理（``batching_max_size: 1``）在 32 个并行环境（128 条轨迹）达到 **1.80×** 吞吐，在 8 卡 128 个并行环境（500 条轨迹）达到 **3.33×** 吞吐。
+将相同任务指令的并行环境合批推理并重叠 CPU 环境步进与 GPU 扩散去噪，评测成功率保持不变；在 32 个并行环境（128 条轨迹）下，``batching_max_size: 8`` 与 ``pipeline_stage_num: 2`` 的相对吞吐为 **1.80×**。
 
 在 YAML 中设置 ``env.eval.video_cfg.save_video: true`` 可将评测视频保存到 ``<log_path>/video/eval``。LIBERO 轨迹计数规则见 :ref:`LIBERO 评测配置 <libero-eval-config>`，指标定义见 :doc:`../reference/results`。
 

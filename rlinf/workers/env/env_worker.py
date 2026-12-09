@@ -1303,13 +1303,18 @@ class EnvWorker(Worker):
                 decoupled_mode=self.env_decoupled_mode,
             ).async_wait()
         else:
-            task = self._pending_proxy_tasks.pop((mode, stage_id), None)
+            key = (mode, stage_id)
+            task = self._pending_proxy_tasks.get(key)
             if task is None:
                 raise RuntimeError(
                     f"Expected pending {mode} proxy task for stage_id={stage_id}, "
                     f"found keys {sorted(self._pending_proxy_tasks)}."
                 )
-            actions = await task
+            try:
+                actions = await task
+            finally:
+                if self._pending_proxy_tasks.get(key) is task:
+                    self._pending_proxy_tasks.pop(key, None)
         return actions
 
     @Worker.timer("run_interact_once")
@@ -1646,6 +1651,9 @@ class EnvWorker(Worker):
                             env_output, env_info = self.env_evaluate_step(
                                 raw_chunk_actions, stage_id
                             )
+                        if self.should_stop:
+                            eval_stopped = True
+                            break
 
                         for key, value in env_info.items():
                             eval_metrics[key].append(value)
@@ -1684,6 +1692,10 @@ class EnvWorker(Worker):
                     pending_eval.clear()
 
                 self.finish_rollout(mode="eval")
+        except KeyboardInterrupt:
+            if not self.should_stop:
+                raise
+            eval_stopped = True
         finally:
             if pending_eval:
                 for task in pending_eval.values():

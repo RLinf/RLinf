@@ -19,7 +19,7 @@ A single :class:`SessionServerWorker` class mediates between callers
 (a shared :class:`SGLangRouterWorker` or direct server URLs):
 
 - Transport is selectable per workflow: HTTP via lazy FastAPI + uvicorn
-  (``http_server.py``) or zero-pickle RLinf channels (:class:`ChannelSessionProxy`).
+  (``http_server.py``) or RLinf channels (:class:`ChannelSessionProxy`).
 - Domain/protocol logic is delegated symmetrically to pure-Python plugins:
   :class:`AgenticEntry` (with :class:`ChatCompletions`) for agentic LLM
   workflows and :class:`EmbodiedEntry` for embodied SGLang models.
@@ -96,33 +96,32 @@ class SessionServerWorker(Worker):
             raise ValueError(
                 f"Unsupported session server task_type: {self.task_type!r}"
             )
+
+        def _select_or_default(path: str, default: Any) -> Any:
+            val = OmegaConf.select(cfg, path, default=None)
+            return default if val is None else val
+
         self._transport = str(
-            OmegaConf.select(cfg, "session_server.transport", default=default_transport)
+            _select_or_default("session_server.transport", default_transport)
             or default_transport
         )
-        self._host = str(
-            OmegaConf.select(cfg, "session_server.host", default="0.0.0.0")
-        )
+        self._host = str(_select_or_default("session_server.host", "0.0.0.0"))
         self._port = (
-            int(OmegaConf.select(cfg, "session_server.port", default=8030))
-            + self._server_index
+            int(_select_or_default("session_server.port", 8030)) + self._server_index
         )
         self._payload_put_timeout_s = float(
-            OmegaConf.select(cfg, "session_server.payload_put_timeout_s", default=300.0)
+            _select_or_default("session_server.payload_put_timeout_s", 300.0)
         )
         self._max_pending_payload_bytes = int(
-            OmegaConf.select(
-                cfg,
+            _select_or_default(
                 "session_server.max_pending_payload_bytes",
-                default=512 * 1024 * 1024,
+                512 * 1024 * 1024,
             )
         )
         self._generate_timeout_s = float(
-            OmegaConf.select(cfg, "session_server.generate_timeout_s", default=600.0)
+            _select_or_default("session_server.generate_timeout_s", 600.0)
         )
-        self._keep_alive_s = int(
-            OmegaConf.select(cfg, "session_server.keep_alive_s", default=5)
-        )
+        self._keep_alive_s = int(_select_or_default("session_server.keep_alive_s", 5))
 
         # Shared backend pool, weight-version tracking, and lifecycle state.
         self._loaded_versions: list[int] = []
@@ -297,16 +296,14 @@ class SessionServerWorker(Worker):
         else:
             max_concurrent_requests = int(configured_concurrency)
         default_retries = 5 if self._only_eval else 0
-        http_max_retries = int(
-            OmegaConf.select(
-                self._cfg, "session_server.http_max_retries", default=default_retries
-            )
+        raw_retries = OmegaConf.select(
+            self._cfg, "session_server.http_max_retries", default=None
         )
-        http_retry_backoff_s = float(
-            OmegaConf.select(
-                self._cfg, "session_server.http_retry_backoff_s", default=1.0
-            )
+        http_max_retries = default_retries if raw_retries is None else int(raw_retries)
+        raw_backoff = OmegaConf.select(
+            self._cfg, "session_server.http_retry_backoff_s", default=None
         )
+        http_retry_backoff_s = 1.0 if raw_backoff is None else float(raw_backoff)
         self._embodied_entry = EmbodiedEntry(
             self._cfg,
             rank=self._server_index,
@@ -383,8 +380,11 @@ class SessionServerWorker(Worker):
     def _setup_http_routes(self) -> None:
         from rlinf.workers.rollout.session_server.http_server import build_http_server
 
+        if self._agentic_entry is None:
+            raise RuntimeError("AgenticEntry is not initialized")
         self._http_server = build_http_server(
-            self,
+            self._agentic_entry,
+            server_index=self._server_index,
             host=self._host,
             port=self._port,
             keep_alive_s=self._keep_alive_s,
@@ -405,6 +405,10 @@ class SessionServerWorker(Worker):
             await self._wait_until_serving()
         except BaseException:
             self._http_server_task = None
+            http_server = self._http_server
+            self._http_server = None
+            if http_server is not None:
+                http_server.should_exit = True
             if not http_task.done():
                 http_task.cancel()
             await asyncio.gather(http_task, return_exceptions=True)
@@ -489,6 +493,8 @@ class SessionServerWorker(Worker):
                 f"Agentic SessionServerWorker currently supports transport='http', "
                 f"got {self._transport!r}"
             )
+        if self._http_server_task is not None:
+            raise RuntimeError("HTTP server is already running")
         if (
             router_url is None
             and self._router_client is None
@@ -502,18 +508,27 @@ class SessionServerWorker(Worker):
             await self.set_backend_endpoints(
                 router_url=router_url, keepalive_timeout=4.0
             )
-        self._payload_writer = PayloadWriter(
+        writer = PayloadWriter(
             my_payload_channels,
             max_pending_bytes=self._max_pending_payload_bytes,
             put_timeout_s=self._payload_put_timeout_s,
             on_write_failure=self._agentic_entry.note_write_failure,
             on_peer_failure=lambda exc: self._fail_serving("payload put", exc),
         )
+        self._payload_writer = writer
         self._agentic_entry.bind_runtime(
             agent_output_channel=agent_output_channel,
-            payload_writer=self._payload_writer,
+            payload_writer=writer,
         )
-        await self._start_http_server()
+        try:
+            await self._start_http_server()
+        except BaseException:
+            self._payload_writer = None
+            try:
+                await writer.aclose()
+            except BaseException:
+                pass
+            raise
 
     async def _start_embodied_serving(
         self,
@@ -526,17 +541,6 @@ class SessionServerWorker(Worker):
             raise RuntimeError(
                 "Call init_worker() before serve() on embodied SessionServerWorker"
             )
-        if actor_channel is not None:
-            self._payload_writer = PayloadWriter(
-                [actor_channel],
-                max_pending_bytes=self._max_pending_payload_bytes,
-                put_timeout_s=self._payload_put_timeout_s,
-                on_write_failure=self._note_embodied_write_failure,
-                on_peer_failure=lambda exc: self._fail_serving(
-                    "actor payload put", exc
-                ),
-                size_fn=estimate_payload_bytes,
-            )
         if self._transport != "channel":
             raise ValueError(
                 "Embodied SessionServerWorker requires transport='channel', "
@@ -548,6 +552,17 @@ class SessionServerWorker(Worker):
             )
         if self._channel_server_task is not None:
             raise RuntimeError("Channel server loop is already running")
+        if actor_channel is not None:
+            self._payload_writer = PayloadWriter(
+                [actor_channel],
+                max_pending_bytes=self._max_pending_payload_bytes,
+                put_timeout_s=self._payload_put_timeout_s,
+                on_write_failure=self._note_embodied_write_failure,
+                on_peer_failure=lambda exc: self._fail_serving(
+                    "actor payload put", exc
+                ),
+                size_fn=estimate_payload_bytes,
+            )
         self._req_channel = req_channel
         self._resp_channel = resp_channel
         self._stopping = False
@@ -585,11 +600,6 @@ class SessionServerWorker(Worker):
             f"embodied payload write (key={write_key!r})",
             RuntimeError("payload write failed or timed out"),
         )
-
-    def _require_agentic_entry(self) -> AgenticEntry:
-        if self._agentic_entry is None:
-            raise RuntimeError("AgenticEntry is not initialized")
-        return self._agentic_entry
 
     async def _run_channel_loop(self) -> None:
         assert self._req_channel is not None
@@ -757,13 +767,16 @@ class SessionServerWorker(Worker):
                         first_error = exc
             self._active_tasks.clear()
 
-        if self._http_server_task is not None:
+        if self._http_server_task is not None or self._http_server is not None:
             http_task = self._http_server_task
+            http_server = self._http_server
             self._http_server_task = None
+            self._http_server = None
             try:
-                if self._http_server is not None:
-                    self._http_server.should_exit = True
-                await http_task
+                if http_server is not None:
+                    http_server.should_exit = True
+                if http_task is not None:
+                    await http_task
             except BaseException as exc:
                 self.log_error(f"Failed stopping HTTP server: {exc!r}")
                 if first_error is None:

@@ -1723,6 +1723,7 @@ def _make_runner(runner_cls, actor: _Actor, rollout: _Rollout, no_wait: bool = F
     runner.rollout = rollout
     runner.logger = logging.getLogger("test_async_weight_sync")
     runner.sync_weight_no_wait = no_wait
+    runner.session_server = None
     runner._pending_rollout_weight_sync = None
     runner._weight_sync_request_total = 0
     runner._weight_sync_coalesced_total = 0
@@ -3024,7 +3025,9 @@ def test_sglang_srt_sync_waits_before_load_and_handles_cache(monkeypatch, pause_
         return True
 
     monkeypatch.setattr(
-        Worker.torch_platform, "synchronize", lambda: events.append("synchronize")
+        Worker,
+        "torch_platform",
+        SimpleNamespace(synchronize=lambda: events.append("synchronize")),
     )
     model.load_weights = load_weights
     scheduler = Scheduler.__new__(Scheduler)
@@ -3257,12 +3260,14 @@ def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
     sync_calls = []
     empty_cache_calls = []
     monkeypatch.setattr(
-        Worker.torch_platform,
-        "current_stream",
-        lambda: SimpleNamespace(synchronize=lambda: sync_calls.append("sync")),
-    )
-    monkeypatch.setattr(
-        Worker.torch_platform, "empty_cache", lambda: empty_cache_calls.append("cache")
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(
+                synchronize=lambda: sync_calls.append("sync")
+            ),
+            empty_cache=lambda: empty_cache_calls.append("cache"),
+        ),
     )
     first, second = MovableModule(), MovableModule()
     scheduler = Scheduler.__new__(Scheduler)
@@ -3316,6 +3321,18 @@ def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
             scheduler.resume_memory_occupation()
             with pytest.raises(ValueError, match="Unknown embodied offload tag"):
                 scheduler.release_memory_occupation(tags=["missing"])
+            with pytest.raises(ValueError, match="non-empty"):
+                scheduler.release_memory_occupation(tags=[])
+            with pytest.raises(ValueError, match="Unknown embodied offload tag"):
+                scheduler.resume_memory_occupation(tags=["missing"])
+            with pytest.raises(ValueError, match="non-empty"):
+                scheduler.resume_memory_occupation(tags=[])
+            scheduler.release_memory_occupation(tags=["first"])
+            with pytest.raises(ValueError, match="Unknown embodied offload tag"):
+                scheduler.resume_memory_occupation(tags=["missing"])
+            with pytest.raises(ValueError, match="non-empty"):
+                scheduler.resume_memory_occupation(tags=[])
+            scheduler.resume_memory_occupation(tags=["first"])
             assert scheduler._weights_ready and not scheduler._sync_failed
         assert not scheduler._is_offloaded
         assert first.weight.device.type == second.weight.device.type == "meta"
@@ -3518,6 +3535,54 @@ def test_embodied_sglang_process_reports_child_error_and_closes_ready_pipe(monke
     assert terminated == ["terminated"]
     assert backend._process is None
 
+    # SGLangServerProcess.start closes both pipe ends when proc.start() fails.
+    import rlinf.workers.rollout.sglang.process as proc_mod
+
+    closed_pipes: list[str] = []
+
+    class _PipeEnd:
+        def __init__(self, name: str):
+            self.name = name
+
+        def close(self):
+            closed_pipes.append(self.name)
+
+    class _FailingProc:
+        def start(self):
+            raise OSError("spawn failed")
+
+    class _FakeCtx:
+        def Pipe(self, duplex=False):
+            del duplex
+            return _PipeEnd("parent"), _PipeEnd("child")
+
+        def Process(self, *args, **kwargs):
+            del args, kwargs
+            return _FailingProc()
+
+    from packaging.version import parse as parse_version
+
+    import rlinf.workers.rollout.sglang as sglang_pkg
+
+    monkeypatch.setattr(sglang_pkg, "package_version", parse_version("0.5.19"))
+    monkeypatch.setattr(proc_mod.mp, "get_context", lambda method: _FakeCtx())
+    monkeypatch.setattr(proc_mod, "_pin_bundled_cudart", lambda: None)
+    monkeypatch.setattr(
+        proc_mod,
+        "_assert_embodied_sglang_supports_rlinf_patch",
+        lambda: None,
+    )
+    failing_sp = proc_mod.SGLangServerProcess(
+        server_args_kwargs={"model_path": "/tmp/m", "num_gpus": 1},
+        acquire_free_port=lambda max_port_num=None: 30001,
+        server_type="embodied",
+        apply_rlinf_patch=False,
+    )
+    with pytest.raises(OSError, match="spawn failed"):
+        failing_sp.start()
+    assert set(closed_pipes) == {"parent", "child"}
+    assert failing_sp._ready_pipe is None
+
 
 def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
     import contextlib
@@ -3531,12 +3596,14 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
     class _TagBackend:
         def __init__(self):
             self.fail_offload = False
+            self.fail_onload = False
+            self.async_shutdown_called = False
 
         async def offload(self, tags=None):
             calls.append(("offload", tags))
             if self.fail_offload:
                 raise RuntimeError("offload failed mid-way")
-            if tags is None:
+            if tags is None or "weights" in tags:
                 offloaded_set.update({"transformer", "vae"})
             else:
                 offloaded_set.update(tags)
@@ -3544,7 +3611,9 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
 
         async def onload(self, tags=None):
             calls.append(("onload", tags))
-            if tags is None:
+            if self.fail_onload:
+                raise RuntimeError("onload failed mid-way")
+            if tags is None or "weights" in tags:
                 resumed = sorted(offloaded_set)
                 offloaded_set.clear()
             else:
@@ -3556,9 +3625,13 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
             calls.append(("sync_weights", pause_mode))
             return {"version": 9}
 
+        async def async_shutdown(self):
+            self.async_shutdown_called = True
+
     worker = SGLangWorker.__new__(SGLangWorker)
     worker._is_model_instance_entry = True
-    worker._backend = _TagBackend()
+    backend = _TagBackend()
+    worker._backend = backend
     worker._is_offloaded = False
     worker._fully_offloaded = False
     worker.enable_offload = False
@@ -3569,6 +3642,7 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
     worker._accelerator_type = AcceleratorType.NO_ACCEL
     worker._timer_metrics = {}
     worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
+    worker.log_warning = lambda msg: None
 
     async def _run():
         await worker.offload_model(tags=["transformer"])
@@ -3576,11 +3650,19 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
         await worker.offload_model(tags=["vae"])
         await worker.offload_model()
         assert worker._is_offloaded is True and worker._fully_offloaded is True
-        # Empty partial resume keeps _fully_offloaded=True.
-        await worker.reload_model(tags=["nonexistent"])
+        # Partial resume of an already-resident module keeps _fully_offloaded=True.
+        await worker.reload_model(tags=["cpu_only"])
         assert worker._is_offloaded is True and worker._fully_offloaded is True
         # Full offload is still idempotent.
         await worker.offload_model()
+        # Mid-reload failure clears _fully_offloaded so subsequent offload is not skipped.
+        backend.fail_onload = True
+        with pytest.raises(RuntimeError, match="onload failed mid-way"):
+            await worker.reload_model()
+        assert worker._is_offloaded is True and worker._fully_offloaded is False
+        backend.fail_onload = False
+        await worker.offload_model()
+        assert worker._fully_offloaded is True
         await worker.reload_model(tags=["transformer"])
         assert worker._is_offloaded is True and worker._fully_offloaded is False
         await worker.reload_model(tags=["vae"])
@@ -3589,11 +3671,11 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
         await worker.reload_model()
 
         # Mid-offload failure latches _is_offloaded=True and sync reloads even with enable_offload=False.
-        worker._backend.fail_offload = True
+        backend.fail_offload = True
         with pytest.raises(RuntimeError, match="offload failed mid-way"):
             await worker.offload_model()
         assert worker._is_offloaded is True and worker._fully_offloaded is False
-        worker._backend.fail_offload = False
+        backend.fail_offload = False
         assert await worker.sync_model_from_actor() == 9
         assert worker._is_offloaded is False
 
@@ -3603,12 +3685,19 @@ def test_sglang_worker_partial_tag_offload_and_non_entry_guard():
         worker._is_offloaded = True
         await worker.reload_model()
 
+        # _shutdown_backend_quietly awaits async_shutdown and clears _backend.
+        await worker._shutdown_backend_quietly()
+        assert backend.async_shutdown_called is True
+        assert worker._backend is None
+
     asyncio.run(_run())
     assert calls == [
         ("offload", ["transformer"]),
         ("offload", ["vae"]),
         ("offload", None),
-        ("onload", ["nonexistent"]),
+        ("onload", ["cpu_only"]),
+        ("onload", None),
+        ("offload", None),
         ("onload", ["transformer"]),
         ("onload", ["vae"]),
         ("offload", None),

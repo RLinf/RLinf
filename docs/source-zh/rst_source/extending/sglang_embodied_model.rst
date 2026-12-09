@@ -1,16 +1,7 @@
 具身 Rollout 模型（SGLang）
 ===========================
 
-将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。完成注册后，``SGLangWorker`` 在每个 GPU 组上拉起一个 SGLang server 子进程，``SessionServerWorker`` 在 CPU 侧运行你的 SGLang 适配器，通过 Ray channel 与 env worker 交换观测和动作块，并通过 HTTP 向 SGLang server 转发推理请求，不在 session server 中加载模型权重。
-
-全文分为两部分：
-
-- 第一部分介绍整体架构、接口契约以及接入任意新模型的步骤。
-- 第二部分以仓内已实现的 Cosmos3 与 DreamZero 为例，对照说明代码与 YAML 配置。
-
-.. note::
-
-   本文面向 **SGLang rollout 后端**\ （涵盖评测与 RL rollout）。如需接入 FSDP actor 或 SFT 模型，见 :doc:`使用 FSDP 添加新模型 <new_model_fsdp>` 与 :doc:`添加新的 SFT 模型 <new_model_sft>`。
+将已适配 SGLang Diffusion 的具身 policy 接入 RLinf 的评测与 RL rollout 流程。``SGLangWorker`` 在每个 GPU 组上拉起一个 SGLang server，``SessionServerWorker`` 在 CPU 侧通过 Ray channel 运行适配器且不加载模型权重。如需接入 FSDP actor 或 SFT 模型，见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 与 :doc:`具身 SFT 模型（FSDP） <new_model_sft>`。
 
 接入速览
 --------
@@ -360,15 +351,7 @@ HTTP 收发与重试由 ``SessionServerWorker`` 统一管理。按需实现以�
    actions, info = adapter.decode_response(stub_response, state, mode="eval")
    assert actions.shape == (2, 16, 7)
 
-通过后，在 ``evaluations/libero/your_model_eval_sglang.yaml`` 中填写本地权重路径：
-
-.. code-block:: yaml
-
-   rollout:
-     model:
-       model_path: ./assets/your-model-diffusers
-
-再启动评测：
+通过后，更新 ``evaluations/libero/your_model_eval_sglang.yaml`` 中的 ``rollout.model.model_path`` 并启动评测：
 
 .. code-block:: bash
 
@@ -377,62 +360,23 @@ HTTP 收发与重试由 ``SessionServerWorker`` 统一管理。按需实现以�
 第二部分：Cosmos3 与 DreamZero 示例
 -----------------------------------
 
-RLinf 内置了两套 SGLang 适配器，覆盖评测与 RL rollout：
-
-.. list-table::
-   :header-rows: 1
-   :widths: 44 56
-
-   * - 文件
-     - 作用
-   * - ``rlinf/config.py``
-     - 在 ``SupportedModel`` 与 ``EMBODIED_MODEL`` 中注册 ``cosmos3`` 和 ``dreamzero``。
-   * - ``rlinf/models/embodiment/cosmos3/sglang_adapter.py``
-     - ``Cosmos3SGLangAdapter``，覆盖评测与 Diffusion-NFT RL rollout。
-   * - ``rlinf/models/embodiment/dreamzero/sglang_adapter.py``
-     - ``DreamZeroSGLangAdapter``，覆盖带单实例会话缓存的评测。
-   * - ``rlinf/models/embodiment/sglang_adapter.py``
-     - 注册表（``register_sglang_adapter`` / ``get_sglang_adapter_cls``），按需注册两套适配器。
-   * - ``examples/embodiment/config/model/cosmos3.yaml``\ （及 ``cosmos3_edge.yaml``、``cosmos3_nano.yaml``）
-     - Cosmos3 公共默认值与 Edge / Nano 模型配置。
-   * - ``examples/embodiment/config/model/dreamzero_5b.yaml``
-     - DreamZero WAN2.2-5B 模型配置。
-   * - ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` 与 ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``
-     - Cosmos3-Edge 与 Cosmos3-Nano 的 LIBERO-Spatial SGLang 评测配置。
-   * - ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``
-     - Cosmos3-Edge 的 SGLang Diffusion-NFT RL 训练配置（含 ``patch_syncer``）。
-   * - ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``
-     - DreamZero WAN2.2-5B 的 LIBERO-Spatial SGLang 评测配置。
-
-代码适配
-~~~~~~~~
+RLinf 在 ``rlinf/models/embodiment/sglang_adapter.py`` 中按需注册了两套内置 SGLang 适配器（并在 ``rlinf/config.py`` 中注册了 ``cosmos3`` 与 ``dreamzero``）：
 
 .. list-table::
    :header-rows: 1
    :widths: 24 38 38
 
-   * - 适配器
+   * - 适配器与文件
      - 评测路径
      - RL Rollout 与权重同步
-   * - ``Cosmos3SGLangAdapter``
-     - 开启路由（``supports_router = True``），覆写 ``request_groups`` 按 prompt 和 ``batching_max_size`` 合批并行环境，并用动作统计文件将 10 维 rot6d 预测转为 7 维 LIBERO 动作。
-     - 开启 RL rollout（``supports_training = True``）经 ``/rollout/generate`` 采样，并通过 ``map_weight_name`` 与 ``create_weight_target`` 返回 ``SGLangWeightTarget`` 支持在线权重同步。
-   * - ``DreamZeroSGLangAdapter``
-     - 关闭路由（``supports_router = False``），让每个 server 在回合内保持各槽位 KV 缓存，经 msgpack 请求 ``/v1/actions/generations``，并在 CPU 侧按 ``metadata_json_path`` 做归一化。
+   * - ``Cosmos3SGLangAdapter``\ （``rlinf/models/embodiment/cosmos3/sglang_adapter.py``；配置 ``examples/embodiment/config/model/cosmos3*.yaml``、``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``、``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``）
+     - 开启路由（``supports_router = True``），覆写 ``request_groups`` 按 prompt 和 ``batching_max_size`` 合批并行环境，并用 ``libero_native_frame_wise_relative_rot6d.json`` 将 10 维 rot6d 预测转为 7 维 LIBERO 动作。
+     - 开启 RL rollout（``supports_training = True``）经 ``/rollout/generate`` 采样，实现 ``map_weight_name`` / ``create_weight_target``，并配合 ``weight_syncer/patch_syncer`` 与 ``session_server.http_max_retries: 0`` 在线同步权重。
+   * - ``DreamZeroSGLangAdapter``\ （``rlinf/models/embodiment/dreamzero/sglang_adapter.py``；配置 ``examples/embodiment/config/model/dreamzero_5b.yaml``、``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``）
+     - 关闭路由（``supports_router = False``），让每个 server 在回合内保持各槽位 KV 缓存，经 msgpack 请求 ``/v1/actions/generations``，并在 CPU 侧按 ``experiment_cfg/metadata.json`` 做归一化。
      - 仅支持评测（``supports_training = False``）。
 
-YAML 配置
-~~~~~~~~~
-
-两套模型均遵循步骤五中的 server 与 session server 配置约束，并省略 ``rollout.sglang.server.num_gpus``：
-
-- **Cosmos3 评测与 RL**：将模型路径指向导出的 ``model_diffusers`` 目录，动作统计文件指向 ``libero_native_frame_wise_relative_rot6d.json``。在 ``libero_spatial_nft_cosmos3_edge_sglang.yaml`` 中，``weight_syncer/patch_syncer`` 在第 0 步后按增量同步权重，同时保持 ``session_server.http_max_retries: 0``。
-- **DreamZero 评测**：将模型路径指向 ``RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers``\ （内含 ``experiment_cfg/metadata.json``），并按显存与卡数调整 ``tp_size``、``sp_degree`` 或 ``cfg_parallel_degree``。
-
-运行评测与 RL 训练
-~~~~~~~~~~~~~~~~~~
-
-完整安装步骤、启动命令与实测结果见：
+两套模型均遵循步骤五中的 server 与 session server 配置约束，并省略 ``rollout.sglang.server.num_gpus``。完整安装步骤、启动命令与实测结果见：
 
 - Cosmos3 评测：:doc:`../evaluations/guides/cosmos3_sglang`
 - Cosmos3 Diffusion-NFT 训练：:ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-nft-cosmos3>`
@@ -463,6 +407,6 @@ YAML 配置
 相关文档
 --------
 
-- :doc:`使用 FSDP 添加新模型 <new_model_fsdp>`：为 RL 训练添加 FSDP actor policy。
-- :doc:`添加新的 SFT 模型 <new_model_sft>`：添加 SFT 模型与数据加载器。
-- :doc:`Worker Placement 策略 <../concepts/placement>`：配置 env、rollout 与 actor worker 的 GPU 分配。
+- :doc:`具身 RL 模型（FSDP） <new_model_fsdp>`：为 RL 训练添加 FSDP actor policy。
+- :doc:`具身 SFT 模型（FSDP） <new_model_sft>`：添加 SFT 模型与数据加载器。
+- :doc:`Placement <../concepts/placement>`：配置 env、rollout 与 actor worker 的 GPU 分配。

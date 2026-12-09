@@ -410,29 +410,36 @@ class SGLangServerProcess:
         ctx = mp.get_context("spawn")
         parent_pipe, child_pipe = ctx.Pipe(duplex=False)
         self._ready_pipe = parent_pipe
-        proc = ctx.Process(
-            target=_run_sglang_server,
-            args=(
-                self._server_type,
-                server_kwargs,
-                dist_port,
-                child_pipe,
-            ),
-            kwargs={
-                "apply_rlinf_patch": self._apply_rlinf_patch,
-                "dist_init_addr": self._dist_init_addr,
-                "extra_env": self._extra_env,
-                "parent_pid": os.getpid(),
-            },
-            daemon=False,
-        )
-        proc.start()
+        try:
+            proc = ctx.Process(
+                target=_run_sglang_server,
+                args=(
+                    self._server_type,
+                    server_kwargs,
+                    dist_port,
+                    child_pipe,
+                ),
+                kwargs={
+                    "apply_rlinf_patch": self._apply_rlinf_patch,
+                    "dist_init_addr": self._dist_init_addr,
+                    "extra_env": self._extra_env,
+                    "parent_pid": os.getpid(),
+                },
+                daemon=False,
+            )
+            proc.start()
+            self._server_proc = proc
+            self._server_port = http_port
+        except BaseException:
+            try:
+                child_pipe.close()
+            except OSError:
+                pass
+            self.terminate()
+            raise
         # We hand the write end to the child; close ours so the read end
         # signals EOF if the child dies before sending anything.
         child_pipe.close()
-
-        self._server_proc = proc
-        self._server_port = http_port
         try:
             if self._advertise_host is None:
                 import ray.util

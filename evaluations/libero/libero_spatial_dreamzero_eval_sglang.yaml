@@ -58,10 +58,6 @@ rollout:
   rollout_backend: "sglang"
   enable_offload: False
   pipeline_stage_num: 1
-  return_logprobs: false
-  sampling_params:
-    do_sample: false
-    max_new_tokens: 1
 
   router:
     enable: false

@@ -440,8 +440,9 @@ class SGLangWorker(Worker):
 
         self.log_info(f"Stopping SGLang worker {self._rank} ...")
         if self._backend is not None:
-            await self._backend.async_shutdown()
+            backend = self._backend
             self._backend = None
+            await backend.async_shutdown()
         self._is_offloaded = False
         self._fully_offloaded = False
         self.log_info(f"SGLang worker {self._rank} stopped.")
@@ -593,7 +594,7 @@ class SGLangWorker(Worker):
                 if self.enable_offload and not self.only_eval:
                     await self.offload_model()
         except BaseException:
-            self._shutdown_backend_quietly()
+            await self._shutdown_backend_quietly()
             raise
 
     async def _initialize_multi_node_server_backend(self) -> None:
@@ -632,7 +633,7 @@ class SGLangWorker(Worker):
                     self, self._placement, ready=True, timeout_s=300.0
                 )
             except BaseException:
-                self._shutdown_backend_quietly()
+                await self._shutdown_backend_quietly()
                 raise
             return
         await self._backend.initialize()
@@ -644,13 +645,17 @@ class SGLangWorker(Worker):
                 poll_child_failure=self._backend.poll_server_process_failure,
             )
         except BaseException:
-            self._shutdown_backend_quietly()
+            await self._shutdown_backend_quietly()
             raise
 
-    def _shutdown_backend_quietly(self) -> None:
+    async def _shutdown_backend_quietly(self) -> None:
         """Shut the backend down without masking the in-flight error."""
+        if self._backend is None:
+            return
+        backend = self._backend
+        self._backend = None
         try:
-            self._backend.shutdown()
+            await backend.async_shutdown()
         except Exception:
             self.log_warning(
                 "Backend shutdown after an initialization failure raised; "
@@ -707,7 +712,7 @@ class SGLangWorker(Worker):
             self._is_offloaded = True
             self._fully_offloaded = False
             raise
-        if tags is None:
+        if tags is None or "weights" in tags:
             self._is_offloaded = True
             self._fully_offloaded = True
         else:
@@ -725,8 +730,14 @@ class SGLangWorker(Worker):
             or not self._is_offloaded
         ):
             return
-        res = await self._backend.onload(tags=tags)
-        if tags is None:
+        try:
+            res = await self._backend.onload(tags=tags)
+        except BaseException:
+            # Partial reload may already have restored some modules to GPU.
+            self._is_offloaded = True
+            self._fully_offloaded = False
+            raise
+        if tags is None or "weights" in tags:
             self._is_offloaded = False
             self._fully_offloaded = False
         elif isinstance(res, dict):

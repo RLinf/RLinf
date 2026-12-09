@@ -6956,6 +6956,10 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
             return self._value
 
     runner = object.__new__(EmbodiedEvalRunner)
+    runner.session_server = None
+    runner.session_router = None
+    runner._session_stopped = False
+    runner._session_serve_handles = []
     runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
     runner.metric_logger = SimpleNamespace(
         log_path=str(tmp_path),

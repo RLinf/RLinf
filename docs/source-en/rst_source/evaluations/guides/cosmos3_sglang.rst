@@ -46,6 +46,8 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
          unset PYTHONPATH
          bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # Optional: enable GIT_LFS_SKIP_SMUDGE=1 to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep them as LFS pointer files for a faster clone; evaluation only reads the JSON action stats
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
          git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. Launch Evaluation**
@@ -67,13 +69,17 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
 
    .. tab-item:: Cosmos3-Nano (SGLang)
 
-      **1. Activate Environment**
+      **1. Install**
 
-      Activate ``.venv-sglang`` from the Cosmos3-Edge (SGLang) tab:
+      Create ``.venv-sglang`` and clone ``cosmos-framework`` for the action statistics file (if you already built ``.venv-sglang``, activate it directly with ``source .venv-sglang/bin/activate``):
 
       .. code-block:: bash
 
-         source .venv-sglang/bin/activate
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+         # Optional: enable GIT_LFS_SKIP_SMUDGE=1 to skip downloading Git LFS demo media (assets/, *.mp4, *.png) and keep them as LFS pointer files for a faster clone; evaluation only reads the JSON action stats
+         # GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
+         git clone https://github.com/NVIDIA/cosmos-framework.git ./.venv-sglang/cosmos-framework
 
       **2. Launch Evaluation**
 
@@ -103,7 +109,7 @@ Evaluation uses 4–8× NVIDIA A800 / A100 80 GB GPUs and an exported ``model_di
          unset PYTHONPATH
          bash requirements/install.sh embodied --model cosmos3 --env libero && source .venv/bin/activate
          hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
-           --revision 568478a2632d63556d4910e61c42f125086884aa \
+           --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e \
            --local-dir ./assets/Wan2.2-TI2V-5B
 
       **2. Launch Evaluation**
@@ -201,7 +207,7 @@ SGLang batching and pipeline throughput speedup on 500 LIBERO-Spatial trajectori
      - 2
      - **3.33×**
 
-Grouping parallel environments with identical prompts (``batching_max_size: 8``) and overlapping CPU simulation stepping with GPU denoising (``pipeline_stage_num: 2``) preserves evaluation accuracy while increasing throughput to **1.80×** at 32 parallel environments (128 trajectories) and **3.33×** at 128 parallel environments (500 trajectories on 8 GPUs) relative to unbatched inference (``batching_max_size: 1``).
+Grouping parallel environments with identical prompts and overlapping CPU simulation stepping with GPU denoising preserves evaluation accuracy (with 32 parallel environments over 128 trajectories, ``batching_max_size: 8`` and ``pipeline_stage_num: 2`` reach **1.80×** relative throughput).
 
 Set ``env.eval.video_cfg.save_video: true`` to save evaluation videos under ``<log_path>/video/eval``. See :ref:`LIBERO evaluation configuration <libero-eval-config>` for trajectory counting rules and :doc:`../reference/results` for metric definitions.
 

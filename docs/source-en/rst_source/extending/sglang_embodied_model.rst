@@ -1,16 +1,7 @@
 Embodied Rollout Model (SGLang)
 ===============================
 
-Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. Once registered, ``SGLangWorker`` runs one SGLang server subprocess per GPU group, and ``SessionServerWorker`` runs your SGLang adapter on CPU, exchanging observations and action chunks with env workers over Ray channels and forwarding inference requests to the SGLang servers over HTTP without loading model weights inside the session server.
-
-This guide has two parts:
-
-- Part One explains the architecture, interfaces, and steps for adding any model.
-- Part Two walks through the built-in Cosmos3 and DreamZero adapters and configs.
-
-.. note::
-
-   This page covers the **SGLang rollout backend** for evaluation and RL rollout. For FSDP actor or SFT model registration, see :doc:`Adding a New Model with FSDP <new_model_fsdp>` and :doc:`Adding a New SFT Model <new_model_sft>`.
+Integrate an embodied policy served by SGLang Diffusion into RLinf's evaluation and RL rollout path. ``SGLangWorker`` runs one SGLang server per GPU group, and ``SessionServerWorker`` runs your SGLang adapter on CPU over Ray channels without loading model weights. For FSDP actor or SFT model registration, see :doc:`Embodied RL Model (FSDP) <new_model_fsdp>` and :doc:`Embodied SFT Model (FSDP) <new_model_sft>`.
 
 At a Glance
 -----------
@@ -360,15 +351,7 @@ Before launching GPU servers, verify registration, request encoding, and respons
    actions, info = adapter.decode_response(stub_response, state, mode="eval")
    assert actions.shape == (2, 16, 7)
 
-Then set your local checkpoint path in ``evaluations/libero/your_model_eval_sglang.yaml``:
-
-.. code-block:: yaml
-
-   rollout:
-     model:
-       model_path: ./assets/your-model-diffusers
-
-Run evaluation:
+Then update ``rollout.model.model_path`` in ``evaluations/libero/your_model_eval_sglang.yaml`` and run evaluation:
 
 .. code-block:: bash
 
@@ -377,62 +360,23 @@ Run evaluation:
 Part Two: Cosmos3 and DreamZero Examples
 ----------------------------------------
 
-RLinf ships two built-in SGLang adapters covering both evaluation and RL rollout:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 44 56
-
-   * - File
-     - Role
-   * - ``rlinf/config.py``
-     - Registers ``cosmos3`` and ``dreamzero`` in ``SupportedModel`` and ``EMBODIED_MODEL``.
-   * - ``rlinf/models/embodiment/cosmos3/sglang_adapter.py``
-     - ``Cosmos3SGLangAdapter`` for evaluation and Diffusion-NFT RL rollout.
-   * - ``rlinf/models/embodiment/dreamzero/sglang_adapter.py``
-     - ``DreamZeroSGLangAdapter`` for evaluation with per-slot session caching.
-   * - ``rlinf/models/embodiment/sglang_adapter.py``
-     - Registry (``register_sglang_adapter`` / ``get_sglang_adapter_cls``) registering both adapters lazily.
-   * - ``examples/embodiment/config/model/cosmos3.yaml`` (and ``cosmos3_edge.yaml``, ``cosmos3_nano.yaml``)
-     - Shared Cosmos3 defaults and Edge / Nano model variants.
-   * - ``examples/embodiment/config/model/dreamzero_5b.yaml``
-     - DreamZero WAN2.2-5B model defaults.
-   * - ``evaluations/libero/libero_spatial_cosmos3_edge_eval_sglang.yaml`` and ``evaluations/libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``
-     - Cosmos3-Edge and Cosmos3-Nano LIBERO-Spatial SGLang evaluation configs.
-   * - ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``
-     - Cosmos3-Edge Diffusion-NFT RL training config with SGLang rollout and ``patch_syncer``.
-   * - ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``
-     - DreamZero WAN2.2-5B LIBERO-Spatial SGLang evaluation config.
-
-Code Adaptation
-~~~~~~~~~~~~~~~
+RLinf ships two built-in SGLang adapters registered lazily in ``rlinf/models/embodiment/sglang_adapter.py`` (with ``cosmos3`` and ``dreamzero`` registered in ``rlinf/config.py``):
 
 .. list-table::
    :header-rows: 1
    :widths: 24 38 38
 
-   * - Adapter
+   * - Adapter & Files
      - Evaluation Path
      - RL Rollout and Weight Sync
-   * - ``Cosmos3SGLangAdapter``
-     - Enables routing (``supports_router = True``), overrides ``request_groups`` to batch parallel environments by prompt up to ``batching_max_size``, and converts 10-D rot6d predictions to 7-D LIBERO actions using the action statistics file.
-     - Enables RL rollout (``supports_training = True``) on ``/rollout/generate``, and implements ``map_weight_name`` and ``create_weight_target`` returning an ``SGLangWeightTarget`` for live weight sync.
-   * - ``DreamZeroSGLangAdapter``
-     - Disables routing (``supports_router = False``) so each server preserves per-slot KV caches across episode steps, sends msgpack payloads to ``/v1/actions/generations``, and normalizes actions on CPU via ``metadata_json_path``.
+   * - ``Cosmos3SGLangAdapter`` (``rlinf/models/embodiment/cosmos3/sglang_adapter.py``; configs ``examples/embodiment/config/model/cosmos3*.yaml``, ``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``, ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``)
+     - Enables routing (``supports_router = True``), overrides ``request_groups`` to batch parallel environments by prompt up to ``batching_max_size``, and converts 10-D rot6d predictions to 7-D LIBERO actions using ``libero_native_frame_wise_relative_rot6d.json``.
+     - Enables RL rollout (``supports_training = True``) on ``/rollout/generate``, implements ``map_weight_name`` / ``create_weight_target``, and syncs updates via ``weight_syncer/patch_syncer`` with ``session_server.http_max_retries: 0``.
+   * - ``DreamZeroSGLangAdapter`` (``rlinf/models/embodiment/dreamzero/sglang_adapter.py``; configs ``examples/embodiment/config/model/dreamzero_5b.yaml``, ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``)
+     - Disables routing (``supports_router = False``) so each server preserves per-slot KV caches across episode steps, sends msgpack payloads to ``/v1/actions/generations``, and normalizes actions on CPU via ``experiment_cfg/metadata.json``.
      - Evaluation-only (``supports_training = False``).
 
-YAML Configuration
-~~~~~~~~~~~~~~~~~~
-
-Both models follow the server and session-server rules from Step 5 and omit ``rollout.sglang.server.num_gpus``:
-
-- **Cosmos3 evaluation and RL**: Point model path to an exported ``model_diffusers`` directory and action stats to ``libero_native_frame_wise_relative_rot6d.json``. In ``libero_spatial_nft_cosmos3_edge_sglang.yaml``, ``weight_syncer/patch_syncer`` syncs actor updates incrementally after step 0 while keeping ``session_server.http_max_retries: 0``.
-- **DreamZero evaluation**: Point model path to ``RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Diffusers`` (which bundles ``experiment_cfg/metadata.json``) and adjust ``tp_size``, ``sp_degree``, or ``cfg_parallel_degree`` as needed.
-
-Run Evaluation and RL Training
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-For complete environment setup, commands, and benchmark results:
+Both models follow the server and session-server rules from Step 5 and omit ``rollout.sglang.server.num_gpus``. For complete environment setup, commands, and benchmark results:
 
 - Cosmos3 evaluation: :doc:`../evaluations/guides/cosmos3_sglang`
 - Cosmos3 Diffusion-NFT RL training: :ref:`Cosmos3-Edge on LIBERO-Spatial <diffusion-nft-cosmos3>`
@@ -463,6 +407,6 @@ Troubleshooting
 Related Docs
 ------------
 
-- :doc:`Adding a New Model with FSDP <new_model_fsdp>` — add an FSDP actor policy for RL training.
-- :doc:`Adding a New SFT Model <new_model_sft>` — add a model and dataloader for SFT.
-- :doc:`Worker Placement Strategy <../concepts/placement>` — configure GPU allocation across env, rollout, and actor workers.
+- :doc:`Embodied RL Model (FSDP) <new_model_fsdp>` — add an FSDP actor policy for RL training.
+- :doc:`Embodied SFT Model (FSDP) <new_model_sft>` — add a model and dataloader for SFT.
+- :doc:`Placement <../concepts/placement>` — configure GPU allocation across env, rollout, and actor workers.
