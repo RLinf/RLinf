@@ -190,10 +190,13 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Enable the session server data plane.
       * - ``transport``
         - ``http`` (agentic) / ``channel`` (embodied)
-        - Caller transport: ``http`` for agentic tasks and ``/v1/chat/completions``; ``channel`` for zero-pickle embodied RPCs.
+        - Caller transport: ``http`` (required for agentic tasks and ``/v1/chat/completions``); ``channel`` (required for embodied tasks).
       * - ``num_servers``
-        - ``1``
-        - Number of session server workers, placed round-robin over rollout nodes.
+        - ``1`` (agentic) / ``null`` (embodied)
+        - Number of session servers placed round-robin over rollout nodes; ``null`` launches one server per rollout node.
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting session server placement.
       * - ``payload_shards``
         - ``1``
         - Payload channel processes per server; raise if payload writes become CPU-bound.
@@ -205,7 +208,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Per-request timeout including weight-sync pauses; exceeding fails the run.
       * - ``max_concurrent_requests``
         - ``null``
-        - Optional per-server cap on concurrent in-flight requests (``>= 1`` or ``null`` for unlimited).
+        - Optional per-server cap on concurrent in-flight requests (``>= 1``). With ``null``, agentic tasks are unlimited and embodied tasks auto-derive a limit from the rollout worker count and data-parallel size (at least 2).
       * - ``http_max_retries`` / ``http_retry_backoff_s``
         - ``0`` (train) / ``5`` (eval); ``1.0`` s
         - Retry limit and backoff for embodied backend HTTP calls; RL training keeps ``http_max_retries: 0``.
@@ -246,6 +249,9 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``type``
         - ``sglang``
         - Router backend type (must be ``sglang``).
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting router placement.
       * - ``policy``
         - ``manual`` (agentic) / ``round_robin`` (embodied)
         - ``manual`` or ``cache_aware`` for agentic; ``round_robin``, ``random``, ``manual``, or ``cache_aware`` for embodied.

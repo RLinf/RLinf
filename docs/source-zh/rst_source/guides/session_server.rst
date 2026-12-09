@@ -190,10 +190,13 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 开启 session server 数据面。
       * - ``transport``
         - ``http``\ （Agentic）/ ``channel``\ （具身）
-        - 调用方传输方式：Agentic 与 ``/v1/chat/completions`` 使用 ``http``；具身任务默认使用 ``channel``。
+        - 调用方传输方式：Agentic 与 ``/v1/chat/completions`` 须使用 ``http``；具身任务须使用 ``channel``。
       * - ``num_servers``
-        - ``1``
-        - session server 数量，按轮询分布到各 rollout 节点。
+        - ``1``\ （Agentic）/ ``null``\ （具身）
+        - session server 实例数量，按轮询分布到各 rollout 节点；设为 ``null`` 时每个 rollout 节点启动 1 个实例。
+      * - ``node_group``
+        - ``null``
+        - 可选的 Ray node group 名称，用于限定 session server 的节点放置范围。
       * - ``payload_shards``
         - ``1``
         - 每个 server 的 payload channel 进程数；写入出现 CPU 瓶颈时调大。
@@ -205,7 +208,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 单次转发超时（含权重同步暂停）；超时终止训练。
       * - ``max_concurrent_requests``
         - ``null``
-        - 可选的单 server 在途请求并发上限（``>= 1`` 或 ``null`` 表示不限）。
+        - 可选的单 server 在途请求并发上限（``>= 1``）。设为 ``null`` 时，Agentic 任务不限制并发，具身任务按 rollout worker 数量与数据并行度自动计算（至少为 2）。
       * - ``http_max_retries`` / ``http_retry_backoff_s``
         - ``0``\ （训练）/ ``5``\ （评测）；``1.0`` 秒
         - 具身后端 HTTP 请求的重试次数与退避间隔；RL 训练保持 ``http_max_retries: 0``。
@@ -246,6 +249,9 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
       * - ``type``
         - ``sglang``
         - Router 后端类型（须为 ``sglang``）。
+      * - ``node_group``
+        - ``null``
+        - 可选的 Ray node group 名称，用于限定 Router 的节点放置范围。
       * - ``policy``
         - ``manual``\ （Agentic）/ ``round_robin``\ （具身）
         - Agentic 支持 ``manual`` 或 ``cache_aware``；具身支持 ``round_robin``、``random``、``manual`` 或 ``cache_aware``。

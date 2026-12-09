@@ -3,13 +3,13 @@
 
 RLinf 支持两种 Agent 接入方式：在框架内编写白盒 Agent，或直接通过 API 接入已有的黑盒 Agent。两条路径都复用 Runner、Rollout Buffer 与 session server，无需修改分布式运行时（架构见 :doc:`Session Server 架构 <../../concepts/session_server_architecture>`）。
 
-.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/agent_extension_overview_zh.svg
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/agent_extension_overview_v2_zh.svg
    :align: center
    :width: 100%
    :class: no-dark-invert
-   :alt: 沿用 RLinf 三层架构展开新 Agent 接入层：左侧高亮白盒与黑盒两种自定义路径，其余控制面、数据面与训练层保持内置折叠
+   :alt: 与 Session Server 架构一致的三平面布局：紫色高亮自定义 Agent 层（白盒与黑盒路径），内置 Rollout Buffer、session server、SGLang Router 与推理服务及 Actor 组件保持中性灰色弱化
 
-   自定义白盒与黑盒 Agent 在 RLinf 三层运行时中的接入位置。
+   自定义白盒与黑盒 Agent 在 RLinf 三平面运行时中的接入位置。
 
 选择接入路径
 ------------
