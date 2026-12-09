@@ -48,7 +48,7 @@ class KeyboardListener:
         self.state_lock = threading.Lock()
         self.latest_data = {"key": None}
         # Queue press edges so short taps are not lost between polls.
-        self._press_events: deque[tuple[float, str]] = deque()
+        self._press_events: deque[str] = deque()
         self.device = self._open_keyboard_device()
 
         self.listener = threading.Thread(
@@ -223,7 +223,7 @@ class KeyboardListener:
             # Enqueue the initial press only, not key-repeat events.
             with self.state_lock:
                 self.latest_data["key"] = key
-                self._press_events.append((event.timestamp(), key))
+                self._press_events.append(key)
         elif event.value == 2:
             with self.state_lock:
                 self.latest_data["key"] = key
@@ -255,19 +255,15 @@ class KeyboardListener:
         with self.state_lock:
             return self.latest_data["key"]
 
-    def pop_pressed_keys(self, *, since: float | None = None) -> list[str]:
+    def pop_pressed_keys(self) -> list[str]:
         """Return and clear key presses recorded since the previous call.
 
-        Set ``since`` to discard presses that occurred at or before that Unix
-        timestamp, even if the reader delivered them late.
+        Key-repeat events are omitted. The operation is thread-safe and
+        non-blocking.
         """
         with self.state_lock:
             if not self._press_events:
                 return []
-            pressed = [
-                key
-                for timestamp, key in self._press_events
-                if since is None or timestamp > since
-            ]
+            pressed = list(self._press_events)
             self._press_events.clear()
             return pressed

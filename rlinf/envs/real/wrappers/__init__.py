@@ -129,7 +129,14 @@ class WrapperStack:
         """Let an operator score the episode from the keyboard."""
         mode = self.cfg.get("keyboard_reward_wrapper", None)
         if mode and not getattr(self.inner.config, "is_dummy", False):
-            self.env = KEYBOARD_MODES[mode](self.env, device=self._keyboard_device())
+            options: dict[str, Any] = {}
+            if mode == "eval_control":
+                options["auto_reset"] = self.cfg.get(
+                    "auto_reset", False
+                ) and not self.cfg.get("ignore_terminations", False)
+            self.env = KEYBOARD_MODES[mode](
+                self.env, device=self._keyboard_device(), **options
+            )
 
     def _apply_episode(self) -> None:
         """Apply environment-specific episode-control wrappers."""

@@ -16,9 +16,7 @@
 
 import copy
 import time
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any, Optional
 
 import cv2
@@ -138,40 +136,6 @@ class URCollectionEnvConfig:
                 str(serial): list(region)
                 for serial, region in self.camera_crop_regions.items()
             }
-
-
-class _URKeyboardEval(gym.Wrapper):
-    """Start from a fresh scene and hold the terminal pose until automatic reset."""
-
-    def __init__(self, env: gym.Env, *, reset_on_outcome: bool) -> None:
-        super().__init__(env)
-        self._reset_on_outcome = reset_on_outcome
-        self._terminal_obs = None
-
-    def reset(self, **kwargs: Any) -> tuple[dict, dict]:
-        _, info = self.env.reset(**kwargs)
-        self._terminal_obs = None
-        return self.unwrapped.observe(), info
-
-    def step(self, action: np.ndarray) -> tuple[Any, float, bool, bool, dict[str, Any]]:
-        if self._terminal_obs is not None:
-            # The runner still calls step for the remaining actions in this chunk.
-            obs = self._terminal_obs
-            reward, terminated, truncated = 0.0, False, False
-            info = {"eval_phase": "pre", "eval_event": None, "eval_result": None}
-        else:
-            obs, reward, terminated, truncated, info = self.env.step(action)
-            if terminated and info.get("eval_result") in ("success", "failure"):
-                self.unwrapped.hold_measured_pose()
-                obs = self.unwrapped.observe()
-                if self._reset_on_outcome:
-                    self._terminal_obs = obs
-            elif info.get("eval_event") == "start":
-                obs = self.unwrapped.observe()
-        if self._terminal_obs is not None:
-            # Outer pose transforms replace state fields in the returned observation.
-            obs = {**obs, "state": obs["state"].copy()}
-        return obs, reward, terminated, truncated, info
 
 
 class URCollectionEnv(gym.Env):
@@ -313,20 +277,6 @@ class URCollectionEnv(gym.Env):
         if self._with_gripper:
             parts += (ActionPart("end_effector", 1, ActionKind.GRIPPER),)
         return parts
-
-    def episode_wrappers(
-        self, cfg: Mapping[str, Any]
-    ) -> tuple[Callable[[gym.Env], gym.Env], ...]:
-        """Refresh the start observation and hold the arm at keyboard evaluation end."""
-        if (
-            not self.config.is_dummy
-            and cfg.get("keyboard_reward_wrapper") == "eval_control"
-        ):
-            reset_on_outcome = cfg.get("auto_reset", False) and not cfg.get(
-                "ignore_terminations", False
-            )
-            return (partial(_URKeyboardEval, reset_on_outcome=reset_on_outcome),)
-        return ()
 
     def hold_measured_pose(self) -> None:
         """Replace an outstanding motion target with the current TCP pose."""

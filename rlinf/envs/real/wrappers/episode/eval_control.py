@@ -20,12 +20,11 @@ so the outer ``auto_reset`` can return the robot home.
 """
 
 import time
-from collections.abc import Iterator
+from copy import deepcopy
 from typing import Any, Optional, SupportsFloat
 
+import gymnasium as gym
 from gymnasium.core import ActType, ObsType
-
-from rlinf.utils.nested_dict_process import copy_dict_tensor
 
 from .session import KeyboardSession
 
@@ -37,16 +36,27 @@ class KeyboardEvalControlWrapper(KeyboardSession):
     WAIT_HEARTBEAT_S = 10.0
     _running = False
     _last_obs: Any = None
-    _pending_outcome: str | None = None
+
+    def __init__(
+        self, env: gym.Env, *, device: str | None = None, auto_reset: bool = False
+    ) -> None:
+        super().__init__(env, device=device)
+        self._auto_reset = auto_reset
+        self._holding_until_reset = False
+
+    def _refresh_observation(self) -> Any:
+        observe = getattr(self.env.unwrapped, "observe", None)
+        if callable(observe):
+            self._last_obs = observe()
+        return self._last_obs
 
     def reset(
         self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None
     ) -> tuple[Any, dict[str, Any]]:
         # Reset first, then wait for explicit operator confirmation.
         obs, info = self.env.reset(seed=seed, options=options)
-        # The device timestamps key presses before the listener thread queues them.
-        homed_at = time.time()
-        self._last_press.clear()
+        self.drain()
+        self._holding_until_reset = False
         self._last_obs = obs
         # Emit a heartbeat while the homed robot waits for the start signal.
         if self._hold_fn() is not None:
@@ -69,56 +79,67 @@ class KeyboardEvalControlWrapper(KeyboardSession):
             if now - last_heartbeat >= self.WAIT_HEARTBEAT_S:
                 last_heartbeat = now
                 self.log("Still waiting for USB-keyboard 'a' to start the rollout...")
-            if self._start_rollout(
-                iter(self.listener.pop_pressed_keys(since=homed_at))
-            ):
-                self.log("Key 'a' pressed; starting rollout.")
-                return self._observation(), info
+            for key in self.listener.pop_pressed_keys():
+                if key == "a":
+                    self._reset_inner_counters()
+                    self._running = True
+                    self.log("Key 'a' pressed; starting rollout.")
+                    return self._refresh_observation(), info
 
     def step(
         self, action: ActType
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        if self._holding_until_reset:
+            return self._idle_response(event=None)
         if not self._running:
             # Same as the reset wait: keep Pico live until 'a'.
             self._idle_env_step(self._last_obs, {})
-            started = self._start_rollout(self.presses())
-            return self._idle_response(event="start" if started else None)
+            for key in self.presses():
+                if key == "a":
+                    self._reset_inner_counters()
+                    self._running = True
+                    self._refresh_observation()
+                    return self._idle_response(event="start")
+            return self._idle_response(event=None)
 
-        key = self._pending_outcome or self._outcome_key(self.presses())
-        info = {}
-        if key is None:
-            self._last_obs, reward, _, _, info = self.env.step(action)
-            key = self._outcome_key(self.presses())
-            if key is None:
-                info.update(eval_phase="rec", eval_result=None)
-                return self._observation(), reward, False, False, info
+        # Forward policy actions until the operator reports an outcome.
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        self._last_obs = obs
 
-        success = key == "c"
-        result = "success" if success else "failure"
-        self._running = False
-        self._pending_outcome = None
-        info.update(success=success, eval_phase="pre", eval_result=result)
-        self.log("Key '%s': %s.", key, result)
-        return self._observation(), float(success), True, False, info
+        terminated = False
+        truncated = False
 
-    def _start_rollout(self, keys: Iterator[str]) -> bool:
-        """Consume the start press and retain any outcome that follows it."""
-        if "a" not in keys:
-            return False
-        self._pending_outcome = self._outcome_key(keys)
-        self._reset_inner_counters()
-        self._running = True
-        return True
+        result: str | None = None
+        for key in self.presses():
+            if key == "c":
+                terminated = True
+                reward = 1.0
+                result = "success"
+                # CollectEpisode(only_success=True) keys off info["success"].
+                info["success"] = True
+                self._running = False
+                self.log("Key 'c': success.")
+                break
+            if key == "b":
+                terminated = True
+                reward = 0.0
+                result = "failure"
+                info["success"] = False
+                self._running = False
+                self.log("Key 'b': failure.")
+                break
 
-    @staticmethod
-    def _outcome_key(keys: Iterator[str]) -> str | None:
-        return next((key for key in keys if key in ("b", "c")), None)
-
-    def _observation(self) -> Any:
-        # Outer pose wrappers replace state fields in place; keep the cached raw pose.
-        if isinstance(self._last_obs, dict):
-            return copy_dict_tensor(self._last_obs)
-        return self._last_obs
+        if terminated:
+            hold = getattr(self.env.unwrapped, "hold_measured_pose", None)
+            if callable(hold):
+                hold()
+                obs = self._refresh_observation()
+                self._holding_until_reset = self._auto_reset
+            # Outer pose transforms may modify the returned state in place.
+            self._last_obs = deepcopy(obs)
+        info["eval_phase"] = "rec" if self._running else "pre"
+        info["eval_result"] = result
+        return obs, reward, terminated, truncated, info
 
     def _hold_fn(self) -> Any:
         env = self.env
@@ -166,4 +187,4 @@ class KeyboardEvalControlWrapper(KeyboardSession):
         self, event: str | None
     ) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         info = {"eval_phase": "pre", "eval_event": event, "eval_result": None}
-        return self._observation(), 0.0, False, False, info
+        return deepcopy(self._last_obs), 0.0, False, False, info
