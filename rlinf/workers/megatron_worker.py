@@ -41,7 +41,10 @@ from rlinf.data.schema.reasoning_results import (
 from rlinf.hybrid_engines.megatron.megatron_model_manager import (
     MegatronModelManager,
 )
-from rlinf.hybrid_engines.megatron.utils import collect_mtp_loss
+from rlinf.hybrid_engines.megatron.utils import (
+    collect_mtp_loss,
+    prepare_ragged_model_inputs,
+)
 from rlinf.scheduler import Channel, Worker
 from rlinf.scheduler.dynamic_scheduler.utils import (
     get_scheduler_channel,
@@ -1436,6 +1439,33 @@ class MegatronWorker(MegatronModelManager, Worker):
 
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
+
+    def ragged_model_inputs(
+        self, batch: DynamicActorBatch, model: torch.nn.Module, rows: list[torch.Tensor]
+    ) -> dict:
+        """Prepare ragged forward inputs for text-only or multimodal microbatches."""
+        if "multi_modal_inputs" in batch:
+            from rlinf.config import rollout_aligns_multimodal_inputs
+
+            if not rollout_aligns_multimodal_inputs(self.cfg):
+                raise ValueError(
+                    f"Received multi_modal_inputs on {self.role} with "
+                    "rollout.sglang.align_multimodal_inputs disabled."
+                )
+            from rlinf.hybrid_engines.megatron.multimodal_inputs import (
+                ragged_multimodal_inputs,
+            )
+
+            return ragged_multimodal_inputs(batch, model, rows, aligned_mode=True)
+        input_ids, attention_mask, position_ids, packed_params = (
+            prepare_ragged_model_inputs(rows, model)
+        )
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "packed_seq_params": packed_params,
+        }
 
     def _receive_rollout_result(
         self, channel: Channel

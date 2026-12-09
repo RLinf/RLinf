@@ -36,6 +36,8 @@ jobs:
           export RLINF_TEST_GLM47_MODEL_DIR=/workspace/dataset/GLM-4.7-Flash-8L
           status=0
           pytest tests/unit_tests/test_session_server.py tests/unit_tests/test_agentic_tokenizer.py tests/unit_tests/test_peer_whitelist.py || status=$?
+          # Run SGLang multimodal processor & worker unit tests in the agentic env.
+          pytest tests/unit_tests/test_sglang.py || status=$?
           ray stop
           exit $status
 
@@ -718,6 +720,17 @@ jobs:
           export CUDA_DEVICE_MAX_CONNECTIONS=1
           bash tests/e2e_tests/reasoning/run.sh glm47-flash-grpo-mbridge-sgl
           rm -rf /workspace/results/glm47-flash-megatron-mbridge/
+
+      - name: Check Qwen3-VL multimodal image alignment with SGLang and Megatron-Bridge
+        timeout-minutes: 20
+        run: |
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/agent/qwen35_image_alignment/run.sh image_alignment \
+            rollout.model.model_type=qwen3_vl \
+            actor.model.model_type=qwen3_vl \
+            critic.model.model_type=qwen3_vl \
+            cluster.component_placement.actor=0-1
 
       - name: Clean up
         if: always()

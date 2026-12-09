@@ -1,0 +1,225 @@
+# InSync EB-ALFRED multi-turn planner GRPO with turn-level credit (lambda = 0.5, set by the pool).
+# Data: jsonl rows {"prompt": "state <i>", "answer": "<i>"}; the answer is a state index of InSync's RL buffer and the
+# pool renders every prompt, so the prompt column is only a placeholder.
+defaults:
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor,rollout,reward: 4-7
+
+runner:
+  task_type: reasoning
+  logger:
+    log_path: ${runner.output_dir}/${runner.experiment_name}
+    project_name: rlinf
+    experiment_name: ${runner.experiment_name}
+    logger_backends: ["tensorboard"]
+
+  max_epochs: 25
+  max_steps: 11
+
+  val_check_interval: -1 # validation would roll out on the same environment pool
+  save_interval: 100
+
+  seq_length: 9472 # 8192 prompt + InSync's 1280 response tokens
+
+  enable_dynamic_batch_size: False # packing leaks Gated DeltaNet state across sequences (#2045)
+
+  resume_dir: null
+  experiment_name: grpo-qwen3.5-4b-insync-mt
+  output_dir: ../results
+
+algorithm:
+  group_size: 8
+  n_minibatches: 1 # one optimizer update per step over all turn rows
+  training_batch_size_per_gpu: 1
+  rollout_batch_size_per_gpu: null
+  logprob_forward_micro_batch_size: 1
+  val_rollout_batch_size_per_gpu: 4
+
+  recompute_logprobs: False # one update per step: the rollout logprobs are the old logprobs
+  shuffle_rollout: False
+
+  loss_type: actor
+  loss_agg_func: "seq-mean-token-mean"
+  kl_beta: 0.0
+  kl_penalty_type: low_var_kl
+  ratio_clip_eps: 0.2
+  entropy_bonus: 0.0
+  calculate_entropy: True
+  clip_ratio_c: null
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+
+  adv_type: insync_turn
+  normalize_advantages: False
+  early_stop_imp_ratio: 5.0
+  use_valid_token_scale: False
+
+  sampling_params:
+    do_sample: True
+    temperature: 1
+    top_k: 1000000
+    top_p: 1.0
+    repetition_penalty: 1.0
+    max_new_tokens: ${subtract:${runner.seq_length}, ${data.max_prompt_length}}
+    min_new_tokens: 1
+
+data:
+  type: math
+  max_prompt_length: 8192
+  filter_prompt_by_length: False
+  rollout_batch_size: 8
+  val_rollout_batch_size: null
+  num_workers: 1
+  prompt_key: prompt
+  answer_key: answer
+  apply_chat_template: False
+  shuffle: True
+  validation_shuffle: True
+  seed: 41
+  train_data_paths: ["/path/to/train.jsonl"]
+
+agentloop:
+  group_name: "AgentLoopGroup"
+  pool_url: http://localhost:18765 # InSync environment pool started with --session-workers
+  print_outputs: False
+  is_dynamic_rollout_batch: True
+
+rollout:
+  group_name: "RolloutGroup"
+  gpu_memory_utilization: 0.6
+
+  model:
+    model_path: /path/to/model
+    model_type: qwen3_5
+    precision: bf16
+    trust_remote_code: True
+  enforce_eager: False
+  distributed_executor_backend: mp
+  disable_log_stats: False
+  detokenize: False
+  padding: null
+  eos: null
+  return_logprobs: ${not:${algorithm.recompute_logprobs}}
+
+  rollout_backend: sglang
+  seed: 1234
+
+  sglang:
+    attention_backend: triton
+    decode_log_interval: 500000
+    use_torch_compile: False
+    torch_compile_max_bs: 128
+
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 1
+
+  validate_weight: True
+  validate_weight_first_sync: True
+  validate_save_dir: null
+  print_outputs: False
+
+  max_running_requests: 64
+  cuda_graph_max_bs: 128
+
+reward:
+  group_name: "RewardGroup"
+  use_reward_model: False
+  reward_type: insync # unused: the agent loop takes rewards from the pool's /close
+  reward_scale: 1.0
+
+  tokenizer:
+    tokenizer_model: ${actor.tokenizer.tokenizer_model}
+    use_fast: ${actor.tokenizer.use_fast}
+    trust_remote_code: ${actor.tokenizer.trust_remote_code}
+    padding_side: ${actor.tokenizer.padding_side}
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: fsdp
+  enable_dp_load_balance: False
+  calculate_flops: False
+  seed: 42
+
+  enable_offload: True
+  sync_precision: ${rollout.model.precision}
+
+  global_batch_size: ${int_div:${multiply:${algorithm.group_size}, ${data.rollout_batch_size}}, ${algorithm.n_minibatches}}
+  micro_batch_size: ${algorithm.logprob_forward_micro_batch_size}
+
+  model:
+    model_type: ${rollout.model.model_type}
+    model_path: ${rollout.model.model_path}
+    precision: fp32
+    is_lora: False
+    seq_length: ${runner.seq_length}
+    encoder_seq_length: ${runner.seq_length}
+    variable_seq_lengths: False
+
+  optim:
+    optimizer: adam
+    lr: 1.0e-06
+    lr_scheduler: constant
+    total_training_steps: 10
+    lr_warmup_steps_ratio: 0.0
+    adam_beta1: 0.9
+    adam_beta2: 0.98
+    adam_eps: 1.0e-08
+    min_lr: 0.0
+    weight_decay: 0.01
+    clip_grad: 1.0
+
+  tokenizer:
+    tokenizer_model: ${rollout.model.model_path}
+    use_fast: False
+    trust_remote_code: True
+    padding_side: right
+
+  fsdp_config:
+    strategy: fsdp2
+    sharding_strategy: full_shard
+    gradient_checkpointing: True
+    gradient_checkpointing_use_reentrant: False
+    cpu_offload: False
+    offload_pin_memory: False
+    reshard_after_forward: True
+    enable_gradient_accumulation: True
+    forward_prefetch: True
+    limit_all_gathers: False
+    backward_prefetch: pre
+    use_orig_params: False
+    use_liger_kernel: False
+    fsdp_size: -1
+    wrappers: {}
+    mixed_precision_policies: {}
+    mixed_precision_rules: {}
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: bf16
+    amp_autocast:
+      enabled: False
+      precision: bf16
+    grad_scaler:
+      enabled: False
+
+inference:
+  model_type: ${rollout.model.model_type}
+  group_name: "InferenceGroup"
+  load_from_actor: True
+  fsdp_config: ${actor.fsdp_config}
+  model:
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    sequence_parallel: False
+
+critic:
+  use_critic_model: False

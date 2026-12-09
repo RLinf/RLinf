@@ -45,6 +45,7 @@ class DynamicActorBatch(TypedDict, total=False):
     rewards: torch.Tensor
     is_end: torch.Tensor
     idx_to_traj: list[int]
+    multi_modal_inputs: list[dict | None]
 
 
 def pad_actor_batch_rows(
@@ -56,7 +57,10 @@ def pad_actor_batch_rows(
     """Align DP row counts to a multiple of the minibatch/microbatch schedule.
 
     Every column shares the divisible row count before splitting. Added rows
-    have one attention token and no loss tokens. Input columns are not changed.
+    have no loss tokens: one attention token, or, when the batch carries
+    images, a copy of an image row's inputs so that every micro-batch runs the
+    vision tower (FSDP ranks must issue the same collectives). Input columns
+    are not changed.
     """
     batch = {
         key: value.copy() if isinstance(value, list) else value
@@ -68,14 +72,25 @@ def pad_actor_batch_rows(
     )
     target = (count.item() + divisor - 1) // divisor * divisor
     missing = target - len(batch["input_ids"])
+    image_row = next(
+        (i for i, mm in enumerate(batch.get("multi_modal_inputs") or []) if mm),
+        None,
+    )
     for key, value in batch.items():
         if key == "idx_to_traj":
             value.extend([0] * missing)
+        elif key == "multi_modal_inputs":
+            value.extend([None if image_row is None else value[image_row]] * missing)
         elif isinstance(value, list):
             for _ in range(missing):
-                row = value[0].new_zeros((1, *value[0].shape[1:]))
-                if key == "attention_mask":
-                    row.fill_(True)
+                if image_row is None:
+                    row = value[0].new_zeros((1, *value[0].shape[1:]))
+                    if key == "attention_mask":
+                        row.fill_(True)
+                elif key in ("input_ids", "attention_mask", "position_ids"):
+                    row = value[image_row].clone()
+                else:
+                    row = torch.zeros_like(value[image_row])
                 value.append(row)
         else:
             batch[key] = torch.cat(
