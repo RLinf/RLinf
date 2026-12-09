@@ -14,6 +14,7 @@
 
 import asyncio
 import queue
+import threading
 import time
 
 import torch
@@ -25,22 +26,33 @@ from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPoli
 
 class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
     should_stop = False
-    _receiver_future = None
-    _recv_queue = None
 
     async def recv_rollout_trajectories(self, input_channel):
-        if self.should_stop or input_channel is None:
+        if self.enable_online_lerobot:
+            if (
+                getattr(self, "_recv_lerobot_thread", None) is None
+                or not self._recv_lerobot_thread.is_alive()
+            ):
+                if input_channel is not None:
+                    self._recv_lerobot_thread = threading.Thread(
+                        target=self._recv_lerobot_thread_main,
+                        args=(input_channel,),
+                        daemon=True,
+                    )
+                    self._recv_lerobot_thread.start()
             return
-        if self._receiver_future is None:
-            if self.enable_online_lerobot:
-                receive = self._recv_lerobot_thread_main
-            else:
-                self._recv_queue = queue.Queue()
-                receive = self._recv_rollout_thread_main
-            self._receiver_future = asyncio.get_running_loop().run_in_executor(
-                None, receive, input_channel
+        if getattr(self, "_recv_queue", None) is None:
+            self._recv_queue = queue.Queue()
+        if (
+            getattr(self, "_recv_rollout_thread", None) is None
+            or not self._recv_rollout_thread.is_alive()
+        ):
+            self._recv_rollout_thread = threading.Thread(
+                target=self._recv_rollout_thread_main,
+                args=(input_channel,),
+                daemon=True,
             )
-        await asyncio.shield(self._receiver_future)
+            self._recv_rollout_thread.start()
 
     def _recv_lerobot_thread_main(self, input_channel):
         """Background thread: receive episode batches from EnvWorker.
@@ -50,28 +62,22 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         ``algorithm.dagger.online_lerobot.finalize_interval`` and are not part of training
         readiness.
         """
-        try:
-            while not self.should_stop:
-                received_any = self._recv_lerobot_episodes_from_channel(input_channel)
-                if self.dataset.is_ready():
-                    self._ensure_lerobot_loader()
-                if not received_any:
-                    time.sleep(0.1)
-        finally:
-            self._archive_pending_lerobot_episodes()
+        while not self.should_stop:
+            received_any = self._recv_lerobot_episodes_from_channel(input_channel)
+            if self.dataset.is_ready():
+                self._ensure_lerobot_loader()
+            if not received_any:
+                time.sleep(0.1)
 
     def _recv_rollout_thread_main(self, input_channel):
         split_num = self._rollout_geometry.shards_per_actor()
         while not self.should_stop:
-            try:
-                for _ in range(split_num):
-                    trajectory = input_channel.get_nowait()
-                    self._recv_queue.put(trajectory)
-            except asyncio.QueueEmpty:
-                time.sleep(0.1)
+            for _ in range(split_num):
+                trajectory = input_channel.get()
+                self._recv_queue.put(trajectory)
 
     def _drain_received_trajectories(self, max_trajectories: int | None = None):
-        if self._recv_queue is None:
+        if getattr(self, "_recv_queue", None) is None:
             return
 
         recv_list = []
@@ -84,11 +90,19 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
                     break
             except queue.Empty:
                 break
-        if recv_list:
-            self.recv_buffer_rollout_trajectories(recv_list)
+        if not recv_list:
+            return
+
+        intervene_traj_list = []
+        for traj in recv_list:
+            intervene_trajs = traj.extract_intervene_traj(mode="all")
+            if intervene_trajs is not None:
+                intervene_traj_list.extend(intervene_trajs)
+        if intervene_traj_list:
+            self.replay_buffer.add_trajectories(intervene_traj_list)
 
     async def _wait_for_replay_buffer_ready(self, min_buffer_size: int):
-        while not self.should_stop:
+        while True:
             self._drain_received_trajectories(
                 max_trajectories=self.cfg.actor.get("recv_drain_max_trajectories", 1024)
             )
@@ -99,8 +113,6 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
     @Worker.timer("run_training")
     async def run_training(self):
         """Run async DAgger updates with replay-buffer samples."""
-        if self.should_stop:
-            return {}
         if self.cfg.actor.get("enable_offload", False):
             self.load_param_and_grad(self.device)
             self.load_optimizer(self.device)
@@ -110,8 +122,6 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
                 "min_buffer_size", 100
             )
             await self._wait_for_replay_buffer_ready(min_buffer_size)
-            if self.should_stop:
-                return {}
         elif self._skip_lerobot_training():
             return {}
 
@@ -133,6 +143,8 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
             await asyncio.sleep(0)
             metrics_data = self.update_one_epoch()
             append_to_dict(metrics, metrics_data)
+            if not metrics_data.get("dagger/update_skipped", False):
+                self.update_step += 1
 
         self.torch_platform.synchronize()
         torch.distributed.barrier()
@@ -141,7 +153,9 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
 
     async def stop(self):
         self.should_stop = True
-        if self._receiver_future is not None:
-            await asyncio.shield(self._receiver_future)
-        elif self.enable_online_lerobot:
-            await asyncio.to_thread(self._archive_pending_lerobot_episodes)
+        recv_thread = getattr(self, "_recv_rollout_thread", None)
+        if recv_thread is not None and recv_thread.is_alive():
+            await asyncio.to_thread(recv_thread.join, 5)
+        lerobot_thread = getattr(self, "_recv_lerobot_thread", None)
+        if lerobot_thread is not None and lerobot_thread.is_alive():
+            await asyncio.to_thread(lerobot_thread.join, 5)

@@ -40,8 +40,6 @@ if TYPE_CHECKING:
 
 
 class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
-    _is_dagger = False
-
     def __init__(
         self,
         cfg: DictConfig,
@@ -52,7 +50,6 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         critic=None,
     ):
         super().__init__(cfg, actor, rollout, env, reward, critic)
-        self._is_dagger = cfg.algorithm.loss_type == "embodied_dagger"
 
         # Data channels
         self.env_metric_channel = Channel.create("EnvMetric")
@@ -136,8 +133,6 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         self.env.set_global_step(self.global_step).wait()
         # Rollout must start from the actor's exact initial/resumed weights, so
         # this first sync always blocks even when overlap is enabled.
-        if self._is_dagger:
-            self.actor.set_global_step(self.global_step).wait()
         self.update_rollout_weights()
 
         env_handle: Handle = self.env.interact(
@@ -181,8 +176,6 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
                 if not skip_step:
                     self.global_step += 1
                     if self.global_step % self.weight_sync_interval == 0:
-                        if self._is_dagger:
-                            self.actor.set_global_step(self.global_step).wait()
                         self.update_rollout_weights(no_wait=self.sync_weight_no_wait)
 
                     training_metrics = {
@@ -305,5 +298,3 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         env_handle.wait()
         rollout_handle.wait()
         actor_handle.wait()
-        if self._is_dagger:
-            self._finish_run()

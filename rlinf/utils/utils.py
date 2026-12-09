@@ -117,26 +117,29 @@ def normalize_device(device: torch.device | str | None) -> torch.device:
 
 
 def collect_param_names_need_sync(module: torch.nn.Module) -> list[str]:
-    """Collect serialized trainable parameter and persistent buffer names for sync."""
-    trainable_ids = {id(param) for param in module.parameters() if param.requires_grad}
-    persistent_buffer_ids = set()
-    for submodule in module.modules():
-        for name, buffer in submodule.named_buffers(recurse=False):
-            if name not in submodule._non_persistent_buffers_set:
-                persistent_buffer_ids.add(id(buffer))
-
-    # Checkpoint wrappers can serialize different names from named_parameters().
-    # Keep every serialized alias of tied weights and persistent buffers.
-    state = module.state_dict(keep_vars=True)
-    trainable_names = [
-        name for name, tensor in state.items() if id(tensor) in trainable_ids
-    ]
-    buffer_names = [
+    """Collect trainable parameters and persistent buffers for selective sync."""
+    trainable_param_names = [
         name
-        for name, tensor in state.items()
-        if id(tensor) in persistent_buffer_ids and id(tensor) not in trainable_ids
+        for name, param in module.named_parameters(remove_duplicate=False)
+        if param.requires_grad
     ]
-    return trainable_names + buffer_names
+
+    persistent_buffer_names: list[str] = []
+    for module_name, submodule in module.named_modules(remove_duplicate=False):
+        non_persistent_buffers = getattr(
+            submodule, "_non_persistent_buffers_set", set()
+        )
+        for buffer_name, _ in submodule.named_buffers(
+            recurse=False, remove_duplicate=False
+        ):
+            if buffer_name in non_persistent_buffers:
+                continue
+            full_name = (
+                buffer_name if not module_name else f"{module_name}.{buffer_name}"
+            )
+            persistent_buffer_names.append(full_name)
+
+    return trainable_param_names + persistent_buffer_names
 
 
 def tensors_record_stream(
