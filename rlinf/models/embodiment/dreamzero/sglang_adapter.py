@@ -131,12 +131,22 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
         if mode != "eval":
             raise NotImplementedError("DreamZero sglang adapter supports eval only.")
         try:
-            values = resp["data"][0]["action"]["values"]
-        except (KeyError, IndexError) as exc:
+            data = resp["data"]
+            if not data:
+                raise IndexError("empty data list")
+            items = [
+                torch.as_tensor(entry["action"]["values"], dtype=torch.float32)
+                for entry in data
+            ]
+        except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(
-                f"DreamZero action response missing data[0].action.values: {resp}"
+                f"DreamZero action response missing data[*].action.values: {resp}"
             ) from exc
-        act = self._unapply(torch.as_tensor(values, dtype=torch.float32), converted_obs)
+        if len(items) == 1 and items[0].ndim == 3:
+            normalized_action = items[0]
+        else:
+            normalized_action = torch.stack(items, dim=0)
+        act = self._unapply(normalized_action, converted_obs)
         actions = torch.as_tensor(
             self._actions_from_unapply(act).astype(np.float32, copy=False),
             dtype=torch.float32,
