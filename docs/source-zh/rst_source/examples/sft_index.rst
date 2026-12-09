@@ -6,13 +6,13 @@ SFT 与模仿学习
 .. grid:: 1 2 3 3
    :gutter: 3
 
-   .. grid-item-card:: Cosmos3 监督微调与 NFT 训练
+   .. grid-item-card:: Cosmos3 监督微调
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3-architecture.png
       :img-alt: Cosmos3 架构
       :link: embodied/sft_cosmos3
       :link-type: doc
 
-      Cosmos3-Nano / Cosmos3-Edge 的 LIBERO SFT 与 SGLang Diffusion-NFT 训练。
+      在 NVIDIA Cosmos3-Edge 与 Cosmos3-Nano（OmniMoT）上训练 LIBERO 动作 policy SFT。
 
    .. grid-item-card:: DAgger
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dagger.jpg

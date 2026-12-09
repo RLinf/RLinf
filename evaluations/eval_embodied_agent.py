@@ -57,14 +57,13 @@ def main(cfg) -> None:
         cfg, cluster, rollout_placement
     )
 
-    # RTC rollout and environment workers share a separate request protocol.
+    # Create env worker group
+    env_placement = component_placement.get_strategy("env")
     env_worker_cls = EnvWorker
     if cfg.runner.get("rtc", {}).get("enabled", False):
         from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
 
         env_worker_cls = RTCEnvWorker
-    # Create env worker group
-    env_placement = component_placement.get_strategy("env")
     env_group = env_worker_cls.create_group(cfg).launch(
         cluster, name=cfg.env.group_name, placement_strategy=env_placement
     )

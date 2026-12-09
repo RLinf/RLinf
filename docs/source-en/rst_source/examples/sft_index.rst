@@ -6,13 +6,13 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
 .. grid:: 1 2 3 3
    :gutter: 3
 
-   .. grid-item-card:: Cosmos3 SFT and NFT Training
+   .. grid-item-card:: Cosmos3 SFT
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3-architecture.png
       :img-alt: Cosmos3 architecture
       :link: embodied/sft_cosmos3
       :link-type: doc
 
-      LIBERO SFT for Cosmos3-Nano / Cosmos3-Edge and Diffusion-NFT RL with SGLang rollout.
+      Run LIBERO action-policy SFT on NVIDIA Cosmos3-Edge and Cosmos3-Nano (OmniMoT).
 
    .. grid-item-card:: DAgger
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dagger.jpg

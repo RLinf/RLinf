@@ -9,6 +9,8 @@ Diffusion-NFT
 
 使用 Diffusion-NFT 微调 SD3 或 Wan2.2，改善图像和视频中的文字渲染。训练对同一 prompt 的候选做 OCR 评分，再用相对奖励更新模型。完成 :doc:`共用准备步骤 <video_models>` 后，选择下方配置启动训练，并检查 reward 和生成样本。
 
+使用 SGLang rollout 后端训练 Cosmos3-Edge 具身机器人 policy，见 :ref:`LIBERO-Spatial（Cosmos3-Edge） <diffusion-nft-cosmos3>`。
+
 概览
 ----
 
@@ -20,7 +22,7 @@ Diffusion-NFT
    .. grid-item-card:: 模型
       :text-align: center
 
-      SD3 / Wan2.2
+      SD3 / Wan2.2 / Cosmos3-Edge
 
    .. grid-item-card:: 算法
       :text-align: center
@@ -30,12 +32,12 @@ Diffusion-NFT
    .. grid-item-card:: 输出
       :text-align: center
 
-      图像 / 视频
+      图像 / 视频 / 机器人动作
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      SD3.5 Medium：1–8 张 GPU；Wan2.2 TI2V 5B：4–8 张 80 GB GPU
+      SD3.5：1–8 张 GPU；Wan2.2：4–8 张 80 GB GPU；Cosmos3-Edge：4 张 80 GB GPU
 
 | **操作流程：** 选择配置 → 启动训练 → 检查 OCR reward 和生成样本。
 | **前置条件：** :doc:`共用安装、模型与数据集准备 <video_models>` · SD3.5 Medium（BF16 + LoRA）需要 1–8 张 GPU，Wan2.2 TI2V 5B 需要 4–8 张 80 GB GPU（A800/A100/H100）。
@@ -43,7 +45,7 @@ Diffusion-NFT
 任务
 ~~~~
 
-配置覆盖图像 OCR 与保留逐帧奖励的视频 OCR。
+配置覆盖图像 OCR、逐帧视频 OCR 与 LIBERO-Spatial 具身 policy 训练。
 
 .. list-table::
    :header-rows: 1
@@ -65,6 +67,14 @@ Diffusion-NFT
      - ``wan22_ti2v_5b_nft_video_ocr``
      - 视频
      - 对视频帧计算 OCR 分数
+   * - Cosmos3-Edge
+     - ``libero_spatial_nft_cosmos3_edge_sglang``
+     - 16 步动作块
+     - LIBERO-Spatial 回合成功奖励（SGLang rollout 后端）
+   * - Cosmos3-Edge
+     - ``libero_spatial_nft_cosmos3_edge_hf``
+     - 16 步动作块
+     - LIBERO-Spatial 回合成功奖励（Hugging Face rollout 后端）
 
 观测与动作
 ~~~~~~~~~~
@@ -235,3 +245,164 @@ Diffusion-NFT
    tensorboard --host 0.0.0.0 --logdir logs/
 
 Scalar 定义与 logger 目录结构见 :doc:`训练指标 </rst_source/reference/metrics>`。
+
+.. _diffusion-nft-cosmos3:
+
+LIBERO-Spatial（Cosmos3-Edge）
+------------------------------
+
+使用 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml`` 或 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``，在 LIBERO-Spatial 上对 SFT 初始化的 Cosmos3-Edge policy 做 Diffusion-NFT 训练。在 4 张 NVIDIA A800 80 GB GPU 上，**SGLang rollout 后端** 实测收敛趋势与 Hugging Face rollout 后端一致，同时达到 **1.71× rollout 吞吐** 与 **1.55× 端到端单步吞吐**。
+
+.. _cosmos3-sglang-install:
+
+安装与运行
+~~~~~~~~~~
+
+开始前先准备好 SFT 导出的 Cosmos3-Edge ``model_diffusers`` 目录（见 :doc:`Cosmos3 监督微调 <embodied/sft_cosmos3>` 中的 :ref:`导出 Checkpoint <cosmos3-checkpoint-conversion>`）与 ``Wan2.2_VAE.pth``。
+
+执行 ``install.sh`` 会将已验证版本的 NVIDIA/cosmos-framework（内含动作统计文件 ``libero_native_frame_wise_relative_rot6d.json``）克隆到 ``.venv-sglang/cosmos-framework``。如需复用本地目录，可在安装前导出 ``COSMOS_FRAMEWORK_PATH`` 或 ``SGLANG_COSMOS3_PATH``。
+
+.. tab-set::
+
+   .. tab-item:: SGLang Rollout
+
+      **1. 安装环境**
+
+      在 ``.venv-sglang`` 中安装 LIBERO、含 Cosmos3 动作采样扩展的 SGLang 0.5.19 以及 ``cosmos-framework``：
+
+      .. code-block:: bash
+
+         unset PYTHONPATH
+         bash requirements/install.sh embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+
+      **2. 启动训练**
+
+      在 4 张 NVIDIA A800 / A100 80 GB GPU（``0-3`` 同卡部署）上运行 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_sglang \
+           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           actor.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      初始化阶段 RLinf 会在每张 rollout GPU 上自动拉起一个 SGLang server，训练结束后自动关闭。
+
+   .. tab-item:: Hugging Face Rollout
+
+      **1. 激活环境**
+
+      复用 :doc:`Cosmos3 监督微调 <embodied/sft_cosmos3>` 中创建的 ``.venv``：
+
+      .. code-block:: bash
+
+         source .venv/bin/activate
+
+      **2. 启动训练**
+
+      使用 Hugging Face rollout 后端运行 ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_hf.yaml``：
+
+      .. code-block:: bash
+
+         bash examples/embodiment/run_embodiment.sh libero_spatial_nft_cosmos3_edge_hf \
+           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           actor.model.action_stats_path=./.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+.. dropdown:: 关键配置与权重导出
+
+   Cosmos3-Edge Diffusion-NFT 常用配置项如下：
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 38 62
+
+      * - 配置项
+        - 说明
+      * - ``actor.model.checkpoint_format``
+        - 设为 ``diffusers``，直接加载导出的 ``model_diffusers`` 目录与已训练动作头。
+      * - ``actor.optim.use_fp32_master_params`` / ``algorithm.nft_ema_fp32``
+        - 保持均为 ``true``，前反向保持 BF16 计算，同时用 FP32 累积 ``lr: 1.0e-6`` 的小步更新与 EMA 权重。
+      * - ``weight_syncer/patch_syncer``
+        - 开启增量权重同步；要求 ``tp_size: 1`` 且 ``dit_cpu_offload: false``\ （使用 ``tp_size > 1`` 时从 ``defaults`` 中移除，改用全量同步）。
+      * - ``rollout.enable_offload`` / ``actor.enable_offload``
+        - 同卡显存紧张时开启，在 rollout 与 actor 阶段之间自动卸载权重。
+      * - ``session_server.http_max_retries``
+        - RL 训练保持为 ``0``，避免请求重试时重新采样动作。
+
+   训练结束后，将滞后 NFT EMA 权重（``nft_rollout_state.pt``）或 actor 在线权重（``full_weights.pt``）导出为 ``model_diffusers`` 目录用于评测（导出这两个文件都不要加 ``--use-ema-weights``）：
+
+   .. code-block:: bash
+
+      python -m toolkits.cosmos3.convert_checkpoint \
+        --src ./results/libero_spatial_nft_cosmos3_edge_sglang/checkpoints/global_step_50/actor/nft_rollout_state.pt \
+        --base-model-path ./assets/Cosmos3-Edge \
+        --out ./assets/cosmos3-edge-nft-step50
+
+训练结果
+~~~~~~~~
+
+以下实验在 4 张 NVIDIA A800 80 GB GPU 上实测（64 个并行环境、4 个 rollout epoch、每步 256 条轨迹、``group_size: 8``、微批 16、全局批 1024、``lr: 1.0e-6``，同时开启 FP32 master weights 与 FP32 EMA）。**SGLang rollout 后端** 的收敛趋势与 Hugging Face rollout 后端一致，50 步累计耗时从 **9.59 小时** 缩短至 **6.19 小时**\ （**1.71× rollout 吞吐**、**1.55× 端到端单步吞吐**）：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 18 18 28
+
+   * - 指标
+     - 初始 / 第 1 步
+     - 第 50 步
+     - 第 41–50 步均值
+   * - 训练采样 ``env/success_once``
+     - 79.30%
+     - 96.48%
+     - 95.82%
+   * - 训练采样 ``env/return``
+     - 3.9648
+     - 4.8242
+     - 4.7910
+   * - 独立评测 LIBERO-Spatial ``eval/success_once``\ （500 条轨迹）
+     - 83.4%（SFT）
+     - **98.0%**\ （NFT EMA）
+     - —
+
+下图对比了同时开启两项 FP32 选项的 SGLang 与 Hugging Face rollout 后端，以及分别关闭 FP32 master weights 或 FP32 EMA 的两组 SGLang 消融实验。浅线为每步原始成功率，粗线为最近 5 步移动平均。
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3/nft_50step_step_success.png
+   :width: 100%
+   :align: center
+   :alt: SGLang、Hugging Face 与两组 FP32 消融实验的训练成功率随步数变化曲线。
+
+   训练采样成功率随训练步数的变化（前 50 步）。同时开启两项 FP32 选项时，SGLang 与 Hugging Face 收敛趋势一致。
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/cosmos3/nft_50step_time_success.png
+   :width: 100%
+   :align: center
+   :alt: SGLang、Hugging Face 与两组 FP32 消融实验的训练成功率随时间变化曲线。
+
+   训练采样成功率随累计训练时间的变化（SGLang 6.19 小时对比 Hugging Face 9.59 小时）。
+
+常见问题
+~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 38 62
+
+   * - 现象
+     - 处理
+   * - 80 GB GPU 同卡运行报 OOM
+     - 在 YAML 中开启 ``rollout.enable_offload: true`` 与 ``actor.enable_offload: true``。
+   * - 报 ``sglang version 0.0.0.dev... is not supported``
+     - 执行 ``SETUPTOOLS_SCM_PRETEND_VERSION=0.5.19 SGLANG_BUILD_RUST_EXTS=none uv pip install --no-deps --no-build-isolation -e .venv-sglang/sglang-cosmos3/python`` 重装。
+   * - ``tp_size > 1`` 时权重同步失败
+     - 从 ``defaults`` 中移除 ``weight_syncer/patch_syncer``，改用全量同步。
+   * - 动作异常或成功率接近 0
+     - 核对 ``action_normalization``\ （``quantile_rot``）、``action_stats_path``、``num_inference_steps``、``num_frames`` 与 ``size`` 是否与 SFT 一致。
+
+相关文档
+~~~~~~~~
+
+- :doc:`Cosmos3 监督微调 <embodied/sft_cosmos3>`：训练初始 Cosmos3-Edge SFT 权重并导出 ``model_diffusers`` 目录。
+- :doc:`Cosmos3 SGLang 评测 <../evaluations/guides/cosmos3_sglang>`：在 500 条 LIBERO-Spatial 轨迹上评测导出的 ``model_diffusers`` 目录。
+- :doc:`训练指标 <../reference/metrics>`：查看 ``env/``、``train/`` 与 ``time/`` 指标定义。
+- :doc:`Worker Placement 策略 <../concepts/placement>`：调整 actor、env 与 rollout worker 的 GPU 分配。
