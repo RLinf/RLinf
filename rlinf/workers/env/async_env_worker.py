@@ -16,6 +16,7 @@ import asyncio
 
 from omegaconf.omegaconf import DictConfig
 
+from rlinf.envs import SupportedEnvType
 from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel, Worker
 from rlinf.workers.env.env_worker import EnvWorker
@@ -28,6 +29,7 @@ class AsyncEnvWorker(EnvWorker):
         self._env_future: asyncio.Future | None = None
         self._train_stop_task: asyncio.Task | None = None
         self._train_stop_requested: bool = False
+        self._envs_ready: bool = False
         assert not (self.train_enable_offload or self.eval_enable_offload), (
             "Offload not supported in AsyncEnvWorker"
         )
@@ -37,6 +39,29 @@ class AsyncEnvWorker(EnvWorker):
             get_env_attr(env, "supports_cooperative_stop", False)
             for env in self.env_list
         )
+
+    def cooperative_stop_targets(self) -> tuple[bool, bool]:
+        """Return ``(train, eval)`` cooperative-stop flags for this worker.
+
+        Before ``_setup_envs()`` builds env instances, falls back to whether
+        each enabled env assignment is a real-world env so simulators never
+        block interrupt cleanup under ``SIG_IGN``.
+        """
+        if self._envs_ready:
+            return self._can_stop_train(), self.supports_cooperative_stop()
+        train = (
+            self.enable_train
+            and self.train_assignment is not None
+            and SupportedEnvType(self.train_assignment.cfg.env_type)
+            is SupportedEnvType.REAL
+        )
+        eval_ = (
+            self.enable_eval
+            and self.eval_assignment is not None
+            and SupportedEnvType(self.eval_assignment.cfg.env_type)
+            is SupportedEnvType.REAL
+        )
+        return train, eval_
 
     def _call_stoppable(self, func, args, kwargs):
         try:
@@ -59,12 +84,20 @@ class AsyncEnvWorker(EnvWorker):
                 self._env_future = None
 
     async def init_worker(self):
-        if self._train_stop_requested:
+        await self._sync_setup_barrier(async_op=True).async_wait()
+        if self._train_stop_requested or self.should_stop:
             return
         self._setup_envs()
+        self._envs_ready = True
         await asyncio.sleep(0)
         if self._train_stop_requested or self._train_stop_task is not None:
             await self.close_train_envs()
+            if self.should_stop and self.supports_cooperative_stop():
+                await self.close_eval_envs()
+            return
+        if self.should_stop:
+            if self.supports_cooperative_stop():
+                await self.close_eval_envs()
             return
         try:
             await self._call_train_env(self._init_env)
@@ -135,8 +168,10 @@ class AsyncEnvWorker(EnvWorker):
             }
             metric_channel.put(metrics, async_op=True)
 
-    async def close_train_envs(self) -> bool:
+    async def close_train_envs(self) -> bool | None:
         self._train_stop_requested = True
+        if not self.env_list:
+            return None
         if not self._can_stop_train():
             return False
         await self.stop()

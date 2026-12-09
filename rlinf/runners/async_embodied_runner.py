@@ -128,19 +128,45 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         eval_metrics = compute_evaluate_metrics(eval_metrics_list)
         return eval_metrics
 
-    def _close_train_envs_safely(self, *, stop_workers: bool = False) -> bool:
+    def _cooperative_stop_targets(self) -> tuple[bool, bool]:
+        targets = self.env.cooperative_stop_targets().wait()
+        return any(train for train, _ in targets), any(eval_ for _, eval_ in targets)
+
+    def _close_envs_safely(
+        self,
+        *,
+        close_train: bool,
+        close_eval: bool = False,
+        stop_workers: bool = False,
+    ) -> bool:
+        if not close_train and not close_eval:
+            return False
         on_main = threading.current_thread() is threading.main_thread()
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN) if on_main else None
+        cooperative = True
+        closed_any = False
         try:
-            try:
-                results = self.env.close_train_envs().wait()
-                cooperative = bool(results) and all(results)
-            except Exception:
-                self.logger.exception("Failed to close training environments.")
-                return False
+            if close_train:
+                try:
+                    results = self.env.close_train_envs().wait()
+                    closed_any = closed_any or any(r is True for r in results)
+                    if not results or any(r is False for r in results):
+                        cooperative = False
+                except Exception:
+                    self.logger.exception("Failed to close training environments.")
+                    cooperative = False
+            if close_eval:
+                try:
+                    self.env.close_eval_envs().wait()
+                    if not close_train:
+                        closed_any = True
+                except Exception:
+                    self.logger.exception("Failed to close evaluation environments.")
+                    cooperative = False
         finally:
             if on_main:
                 signal.signal(signal.SIGINT, previous)
+        cooperative = cooperative and closed_any
         if cooperative:
             if stop_workers:
                 for worker in (self.rollout, self.actor, self.reward):
@@ -158,10 +184,14 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         return cooperative
 
     def init_workers(self):
+        close_train, close_eval = self._cooperative_stop_targets()
         try:
             super().init_workers()
         except (KeyboardInterrupt, Exception) as exc:
-            cooperative = self._close_train_envs_safely()
+            cooperative = self._close_envs_safely(
+                close_train=close_train,
+                close_eval=close_eval,
+            )
             if cooperative and isinstance(exc, KeyboardInterrupt):
                 self.logger.info(
                     "Initialization interrupted; training environments closed."
@@ -170,15 +200,20 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             raise
 
     def run(self):
+        close_train, close_eval = self._cooperative_stop_targets()
         try:
-            self._run()
+            self._run(close_eval=close_eval)
         except (KeyboardInterrupt, Exception) as exc:
-            cooperative = self._close_train_envs_safely(stop_workers=True)
+            cooperative = self._close_envs_safely(
+                close_train=close_train,
+                close_eval=close_eval,
+                stop_workers=True,
+            )
             if not cooperative or not isinstance(exc, KeyboardInterrupt):
                 raise
             self.logger.info("Training interrupted; training environments closed.")
 
-    def _run(self):
+    def _run(self, *, close_eval: bool = False):
         start_step = self.global_step
         start_time = time.time()
         self.rollout.set_global_step(self.global_step).wait()
@@ -342,6 +377,8 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         self.drain_pending_rollout_weight_sync()
 
         self.env.stop().wait()
+        if close_eval:
+            self.env.close_eval_envs().wait()
         self.rollout.stop().wait()
         self.actor.stop().wait()
         if self.reward is not None:

@@ -257,18 +257,21 @@ class EnvWorker(Worker):
         """Set the trajectory step used to correlate distributed events."""
         self._trajectory_step = global_step
 
+    def _sync_setup_barrier(self, *, async_op: bool = False):
+        # Ensure all env workers finish module import before creating envs
+        # (required by real-world envs that initialize ROS nodes).
+        return self.broadcast(
+            True,
+            groups=[(self._group_name, list(range(self._world_size)))],
+            async_op=async_op,
+        )
+
     def init_worker(self):
+        self._sync_setup_barrier()
         self._setup_envs()
         self._init_env()
 
     def _setup_envs(self):
-        # This is a barrier to ensure all envs' initial setup upon import is done
-        # Essential for RealWorld env to ensure initial ROS node setup is done
-        self.broadcast(
-            True,
-            groups=[(self._group_name, list(range(self._world_size)))],
-        )
-
         self.update_env_cfg()
 
         if self.enable_train:
@@ -1017,7 +1020,7 @@ class EnvWorker(Worker):
             decoupled_mode=self.env_decoupled_mode,
         )
 
-    def _publish_step(
+    async def _publish_step(
         self,
         rollout_channel: Channel,
         env_output: EnvOutput,
@@ -1027,8 +1030,6 @@ class EnvWorker(Worker):
         epoch_id: int,
         chunk_id: int,
         stage_id: int,
-        *,
-        policy_input: PolicyInput | None = None,
     ) -> EnvPart | None:
         """Publish one environment outcome and schedule its next model input."""
         # The policy and environment halves of a chunk share this identity.
@@ -1060,18 +1061,18 @@ class EnvWorker(Worker):
                 stage_id,
                 chunk_id + 1,
             )
-        if policy_input is None:
-            continue_smooth = self.smooth_intervene.on_chunk_done(
-                stage_id, env_output.intervene_flags, env_output.dones
+        continue_smooth = self.smooth_intervene.on_chunk_done(
+            stage_id, env_output.intervene_flags, env_output.dones
+        )
+        if continue_smooth and not is_last:
+            policy_input = await self._call_train_env(
+                self.smooth_intervene.build_external_policy_input,
+                stage_id,
+                env=self.env_list[stage_id],
+                obs=self._train_policy_obs(env_output, env_output.obs),
             )
-            if continue_smooth and not is_last:
-                policy_input = self.smooth_intervene.build_external_policy_input(
-                    stage_id,
-                    env=self.env_list[stage_id],
-                    obs=self._train_policy_obs(env_output, env_output.obs),
-                )
-            else:
-                policy_input = self._build_policy_input(env_output)
+        else:
+            policy_input = self._build_policy_input(env_output)
         # Piggyback the completed transition on the next policy request so
         # Rollout remains the Actor channel's only producer.
         env_part = EnvPart(
@@ -1365,24 +1366,7 @@ class EnvWorker(Worker):
                                 reward_model_output.detach().float().reshape(-1).cpu()
                             )
 
-                    next_policy_input = None
-                    if self.smooth_intervene.enabled:
-                        is_last = chunk_step_idx == self.n_train_chunk_steps - 1
-                        continue_smooth = self.smooth_intervene.on_chunk_done(
-                            stage_id,
-                            env_output.intervene_flags,
-                            env_output.dones,
-                        )
-                        if continue_smooth and not is_last:
-                            next_policy_input = await self._call_train_env(
-                                self.smooth_intervene.build_external_policy_input,
-                                stage_id,
-                                env=self.env_list[stage_id],
-                                obs=self._train_policy_obs(env_output, env_output.obs),
-                            )
-                        else:
-                            next_policy_input = self._build_policy_input(env_output)
-                    self._publish_step(
+                    await self._publish_step(
                         rollout_channel,
                         env_output,
                         initial_transitions[stage_id],
@@ -1391,7 +1375,6 @@ class EnvWorker(Worker):
                         epoch,
                         chunk_step_idx,
                         stage_id,
-                        policy_input=next_policy_input,
                     )
                     if (
                         get_env_attr(self.env_list[stage_id], "insert_delay_metrics")

@@ -3970,8 +3970,8 @@ def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
         )
         runner.update_rollout_weights = Mock(side_effect=_StopRun)
         if runner_cls is AsyncEmbodiedRunner:
-            runner.env.close_train_envs = Mock(
-                return_value=SimpleNamespace(wait=Mock(return_value=[False]))
+            runner.env.cooperative_stop_targets = Mock(
+                return_value=SimpleNamespace(wait=Mock(return_value=[(False, False)]))
             )
         with pytest.raises(_StopRun):
             runner.run()
@@ -4382,6 +4382,7 @@ def test_async_runner_preserves_errors_and_masks_interrupts(phase, error_type, c
     )
     runner.env = SimpleNamespace(
         init_worker=Mock(),
+        cooperative_stop_targets=lambda: SimpleNamespace(wait=lambda: [(True, False)]),
         close_train_envs=lambda: SimpleNamespace(wait=close),
     )
     failed_handle = SimpleNamespace(wait=Mock(side_effect=original))
@@ -4434,22 +4435,93 @@ def test_async_runner_close_requires_all_ranks_and_works_off_main_thread():
     runner.env = SimpleNamespace(
         close_train_envs=lambda: SimpleNamespace(wait=lambda: [True, False])
     )
-    assert not runner._close_train_envs_safely(stop_workers=True)
+    assert not runner._close_envs_safely(close_train=True, stop_workers=True)
     runner.rollout.stop.assert_not_called()
     runner.metric_logger.finish.assert_not_called()
+
+    # Rank-asymmetric early stop (one rank closed hardware, another stopped
+    # before creating envs) still counts as cooperative.
+    runner.env = SimpleNamespace(
+        close_train_envs=lambda: SimpleNamespace(wait=lambda: [True, None])
+    )
+    assert runner._close_envs_safely(close_train=True)
+    runner.metric_logger.finish.assert_called_once()
+    runner.metric_logger.finish.reset_mock()
 
     runner.env = SimpleNamespace(
         close_train_envs=lambda: SimpleNamespace(wait=lambda: [True, True])
     )
     results = []
     worker_thread = threading.Thread(
-        target=lambda: results.append(runner._close_train_envs_safely())
+        target=lambda: results.append(runner._close_envs_safely(close_train=True))
     )
     worker_thread.start()
     worker_thread.join(timeout=2)
     assert not worker_thread.is_alive()
     assert results == [True]
     runner.metric_logger.finish.assert_called_once()
+
+
+def test_async_runner_skips_non_cooperative_close_and_closes_eval_envs():
+    previous = signal.getsignal(signal.SIGINT)
+    for phase in ("init_workers", "run"):
+        runner = object.__new__(AsyncEmbodiedRunner)
+        runner.global_step = 0
+        runner.logger = Mock()
+        runner.metric_logger = SimpleNamespace(finish=Mock())
+        runner.env = SimpleNamespace(
+            init_worker=Mock(),
+            cooperative_stop_targets=lambda: SimpleNamespace(
+                wait=lambda: [(False, False)]
+            ),
+            close_train_envs=Mock(),
+            close_eval_envs=Mock(),
+        )
+        failed = SimpleNamespace(wait=Mock(side_effect=KeyboardInterrupt("stop")))
+        runner.reward = None
+        runner.rollout = SimpleNamespace(
+            init_worker=Mock(return_value=failed),
+            set_global_step=Mock(return_value=failed),
+            stop=Mock(),
+        )
+        runner.actor = SimpleNamespace(stop=Mock())
+        with pytest.raises(KeyboardInterrupt, match="stop"):
+            getattr(runner, phase)()
+        runner.env.close_train_envs.assert_not_called()
+        runner.env.close_eval_envs.assert_not_called()
+        assert signal.getsignal(signal.SIGINT) == previous
+
+    # Cooperative eval envs are closed under SIG_IGN on interrupt and on exit.
+    eval_closed_sigint = []
+    runner = object.__new__(AsyncEmbodiedRunner)
+    runner.global_step = 0
+    runner.max_steps = 0
+    runner.logger = Mock()
+    runner.metric_logger = SimpleNamespace(finish=Mock())
+    runner.reward = None
+    runner.env_channel = runner.rollout_channel = runner.reward_channel = None
+    runner.actor_channel = runner.env_metric_channel = runner.rollout_metric_channel = (
+        None
+    )
+    runner.update_rollout_weights = Mock(side_effect=KeyboardInterrupt("eval stop"))
+    runner.drain_pending_rollout_weight_sync = Mock()
+    noop = SimpleNamespace(wait=Mock())
+    runner.rollout = SimpleNamespace(
+        set_global_step=Mock(return_value=noop),
+        stop=Mock(return_value=noop),
+    )
+    runner.actor = SimpleNamespace(stop=Mock(return_value=noop))
+    runner.env = SimpleNamespace(
+        set_global_step=Mock(return_value=noop),
+        cooperative_stop_targets=lambda: SimpleNamespace(wait=lambda: [(True, True)]),
+        close_train_envs=lambda: SimpleNamespace(wait=lambda: [True]),
+        close_eval_envs=lambda: SimpleNamespace(
+            wait=lambda: eval_closed_sigint.append(signal.getsignal(signal.SIGINT))
+        ),
+    )
+    runner.run()
+    assert eval_closed_sigint == [signal.SIG_IGN]
+    assert signal.getsignal(signal.SIGINT) == previous
 
 
 def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
@@ -4481,8 +4553,10 @@ def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
         worker = object.__new__(AsyncEnvWorker)
         worker._interact_task = worker._env_future = worker._train_stop_task = None
         worker._train_stop_requested = False
+        worker.should_stop = False
+        worker._envs_ready = False
         worker._group_name, worker._world_size = "test", 1
-        worker.broadcast = Mock()
+        worker.broadcast = Mock(return_value=SimpleNamespace(async_wait=AsyncMock()))
         worker.cfg = OmegaConf.create({})
         worker.use_reward_model = False
         worker.enable_train, worker.enable_eval = True, False
@@ -4667,9 +4741,12 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
         worker = object.__new__(AsyncEnvWorker)
         worker._interact_task = worker._env_future = worker._train_stop_task = None
         worker._train_stop_requested = False
+        worker.should_stop = False
+        worker._envs_ready = False
         worker.env_list = []
+        worker.eval_env_list = []
         worker._group_name, worker._world_size = "test", 1
-        worker.broadcast = Mock()
+        worker.broadcast = Mock(return_value=SimpleNamespace(async_wait=AsyncMock()))
         worker.cfg = OmegaConf.create({})
         worker.use_reward_model = False
         worker.enable_train, worker.enable_eval = True, False
@@ -4693,8 +4770,9 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
         worker._setup_env_and_wrappers = Mock(side_effect=setup_envs)
 
         if timing == "before_init":
-            assert not await worker.close_train_envs()
+            assert await worker.close_train_envs() is None
             await worker.init_worker()
+            worker.broadcast.assert_called_once()
             worker._setup_env_and_wrappers.assert_not_called()
             assert not device.reset_called
             assert device.closed == 0
@@ -4704,6 +4782,60 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
             assert await queued_close
             assert not device.reset_called
             assert device.closed == 1
+
+    asyncio.run(run())
+
+
+def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
+    async def run():
+        entered = 0
+        both_entered = asyncio.Event()
+
+        async def barrier_wait():
+            nonlocal entered
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=1.0)
+
+        def make_worker(env_type: str):
+            worker = object.__new__(AsyncEnvWorker)
+            worker._interact_task = worker._env_future = worker._train_stop_task = None
+            worker._train_stop_requested = False
+            worker.should_stop = False
+            worker._envs_ready = False
+            worker.env_list = []
+            worker.eval_env_list = []
+            worker._group_name, worker._world_size = "env", 2
+            worker.broadcast = Mock(
+                side_effect=lambda *a, **kw: SimpleNamespace(async_wait=barrier_wait)
+            )
+            worker.cfg = OmegaConf.create({})
+            worker.use_reward_model = False
+            worker.enable_train, worker.enable_eval = True, False
+            worker.stage_num = worker.train_num_envs_per_stage = 1
+            worker.train_assignment = SimpleNamespace(
+                cfg=OmegaConf.create({"env_type": env_type, "auto_reset": False})
+            )
+            worker.eval_assignment = None
+            worker.train_enable_offload = False
+            worker.reward_mode = "none"
+            worker.last_obs_list, worker.last_intervened_info_list = [], []
+            worker._setup_env_and_wrappers = Mock(return_value=[])
+            worker.log_info = Mock()
+            return worker
+
+        sim_worker = make_worker("maniskill")
+        assert sim_worker.cooperative_stop_targets() == (False, False)
+
+        rank0, rank1 = make_worker("real"), make_worker("real")
+        assert rank0.cooperative_stop_targets() == (True, False)
+        assert await rank0.close_train_envs() is None
+        await asyncio.gather(rank0.init_worker(), rank1.init_worker())
+        rank0._setup_env_and_wrappers.assert_not_called()
+        rank1._setup_env_and_wrappers.assert_called_once()
+        # Non-cooperative real env reports (False, False) once setup finishes.
+        assert rank1.cooperative_stop_targets() == (False, False)
 
     asyncio.run(run())
 
@@ -4836,7 +4968,9 @@ def test_env_runs_its_own_actions_after_intervention_continues():
     )
     hold_chunk = torch.tensor([[[1.0, 2.0], [1.0, 2.0]]])
 
-    env._publish_step(Mock(), env_output, EnvTransition(), None, {}, 0, 0, 0)
+    asyncio.run(
+        env._publish_step(Mock(), env_output, EnvTransition(), None, {}, 0, 0, 0)
+    )
 
     send = env.send_to.call_args.kwargs
     policy_input = send["data"]
@@ -4890,7 +5024,9 @@ def test_env_sends_terminal_observation_only_as_a_boundary_override():
         terminal_obs,
     )
 
-    env._publish_step(Mock(), env_output, EnvTransition(), None, None, 0, 0, 0)
+    asyncio.run(
+        env._publish_step(Mock(), env_output, EnvTransition(), None, None, 0, 0, 0)
+    )
 
     policy_input = env._send_policy_input.call_args.args[1]
     assert torch.equal(policy_input.obs["states"], reset_obs)
@@ -5727,15 +5863,17 @@ def test_decoupled_final_completion_sends_final_on_step_route():
     env.send_to = Mock()
     env_output = EnvOutput(obs={"states": torch.zeros(1, 4)})
 
-    completion = env._publish_step(
-        rollout_channel=Mock(),
-        env_output=env_output,
-        initial_transition=EnvTransition(),
-        reward_model_output=None,
-        chunk_step_data=None,
-        epoch_id=0,
-        chunk_id=0,
-        stage_id=0,
+    completion = asyncio.run(
+        env._publish_step(
+            rollout_channel=Mock(),
+            env_output=env_output,
+            initial_transition=EnvTransition(),
+            reward_model_output=None,
+            chunk_step_data=None,
+            epoch_id=0,
+            chunk_id=0,
+            stage_id=0,
+        )
     )
 
     assert completion is None
@@ -5814,7 +5952,7 @@ def test_env_closes_reward_stream_with_final_chunk():
         )
     )
     env.get_reward_model_output = Mock(return_value=torch.zeros(1, 1))
-    env._publish_step = Mock()
+    env._publish_step = AsyncMock()
     env.record_env_metrics = Mock()
     env.store_last_obs_and_intervened_info = Mock()
     env.finish_rollout = Mock()

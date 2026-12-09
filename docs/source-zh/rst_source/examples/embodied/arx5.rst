@@ -67,6 +67,25 @@ ARX X5
 
 启动 RLinf 前，按 `ARX5_beta 说明 <https://github.com/ARXroboticsX/ARX5_beta/blob/main/readme-CN.md>`_ 运行 ``ARX_CAN_doctor``，将左右臂分别映射为 ``can1`` 与 ``can3`` 并拉起两路 CAN 接口。
 
+.. dropdown:: 双节点 Ray 集群启动（双机评估与 DAgger 共用）
+
+   单机采集或单机评估无需执行此步骤。双机评估与在线 DAgger 默认使用双节点（``cluster.num_nodes: 2``\ ：rank 0 为 GPU 主机，rank 1 为控制主机），两台主机使用相同版本的 RLinf，激活 ``.venv`` 后在控制主机将 ``ARX5_beta`` 加入 ``PYTHONPATH``\ ，替换示例 IP 与 SDK 路径再启动 Ray：
+
+   .. code-block:: bash
+
+      # GPU 主机（rank 0）
+      source .venv/bin/activate
+      export RLINF_NODE_RANK=0
+      ray start --head --port=6379 --node-ip-address=192.168.1.10
+
+      # 控制主机（rank 1）
+      source .venv/bin/activate
+      export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+      export RLINF_NODE_RANK=1
+      ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+
+   在 GPU 主机执行 ``ray status`` 确认两个节点在线（多网卡配置见 :doc:`../../guides/multi_node`\ ）。
+
 安装与运行
 ----------
 
@@ -202,7 +221,7 @@ ARX X5
 
       单机评估需要同时具备标签页 3 的 ``--env arx5 --model openpi`` 环境，并将 ``ARX5_beta`` 加入 ``PYTHONPATH``\ 。
 
-      如果按标签页 1 与标签页 3 分两台主机部署，在评估 YAML 中设置 ``cluster.num_nodes: 2``\ ，并将 ``arx5`` 节点组（``node_ranks: 1``\ ）与硬件配置（``node_rank: 1``\ ）改到 rank 1（详见 :doc:`../../guides/realworld_robot`\ ），再按标签页 5 启动 2 节点 Ray 集群并在 GPU 主机执行下方评估命令。
+      如果按标签页 1 与标签页 3 分两台主机部署，先在评估 YAML 中设置 ``cluster.num_nodes: 2``\ ，并将 ``arx5`` 节点组（``node_ranks: 1``\ ）与硬件配置（``node_rank: 1``\ ）改到 rank 1（详见 :doc:`../../guides/realworld_robot`\ ）。随后按上方“双节点 Ray 集群启动”拉起集群，再在 GPU 主机执行下方评估命令。
 
       将 ``ARX5_SFT_CHECKPOINT`` 指向目标 checkpoint（将 ``global_step_30000`` 替换为要评估的步数），保持 ``ARX5_NORM_STATS`` 与 ``ARX5_TASK_DESCRIPTION`` 与训练一致后启动评估：
 
@@ -219,26 +238,9 @@ ARX X5
 
       从已验证的 SFT checkpoint 开始，让模型执行任务，用 PICO 接管并纠正动作，再用成功回合中的人工接管片段训练模型。
 
-      **1. 启动 2 节点 Ray 集群**
+      **1. 启动双节点 Ray 集群**
 
-      DAgger 默认使用 2 节点（``cluster.num_nodes: 2``\ ：rank 0 为 GPU 主机，rank 1 为控制主机）。两台主机使用相同版本的 RLinf，分别按标签页 1 和 3 安装控制主机与 GPU 主机的环境。默认用一张 GPU 同时训练和推理，推荐 80 GB 显存；控制主机连接双臂、相机与 PICO，不需要 GPU。
-
-      两台主机激活 ``.venv``\ ，控制主机将 ``ARX5_beta`` 加入 ``PYTHONPATH``\ ，替换示例 IP 与 SDK 路径后启动 Ray：
-
-      .. code-block:: bash
-
-         # GPU 主机（rank 0）
-         source .venv/bin/activate
-         export RLINF_NODE_RANK=0
-         ray start --head --port=6379 --node-ip-address=192.168.1.10
-
-         # 控制主机（rank 1）
-         source .venv/bin/activate
-         export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
-         export RLINF_NODE_RANK=1
-         ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
-
-      在 GPU 主机执行 ``ray status`` 确认两个节点在线（多网卡配置见 :doc:`../../guides/multi_node`\ ）。
+      DAgger 默认使用双节点（``cluster.num_nodes: 2``\ ：rank 0 为安装了 ``--env arx5 --model openpi`` 的 GPU 主机，rank 1 为安装了 ``--env arx5`` 的控制主机）。默认用一张 GPU 同时训练和推理，推荐 80 GB 显存；控制主机连接双臂、相机与 PICO，不需要 GPU。按上方“双节点 Ray 集群启动”拉起集群，并执行 ``ray status`` 确认两个节点在线。
 
       **2. 配置并启动 DAgger**
 
@@ -259,13 +261,18 @@ ARX X5
 
       按 **X** 标记成功，按 **A** 标记失败。每个回合结束后，双臂复位并等待再次按 **B**\ 。按 Ctrl+C 停止，等待双臂回位再退出。
 
+      启动脚本自动创建 ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` 作为 ``<log_dir>``\ 。如果用 ``RLINF_LOG_DIR`` 指定目录，每轮实验需使用不同目录。在 GPU 主机查看：
+
+      - 已收到的回合：``<log_dir>/online_lerobot/``\ 。
+      - checkpoint：``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt``\ （可在标签页 4 中将其设为 ``ARX5_SFT_CHECKPOINT`` 用于评估）。
+
       .. warning::
 
-         已完成回合每采集 1,000 步回传一轮，按 **X** 或等待再次按 **B** 时不会立即回传，回传期间控制可能短暂暂停。按 Ctrl+C 退出前，先确认所需回合已写入 ``online_lerobot``\ ，尚未回传的回合可能丢失。
+         已完成回合每采集 1,000 步回传一轮，按 **X** 或等待再次按 **B** 时不会立即回传，回传期间控制可能短暂暂停。按 Ctrl+C 退出前，先确认所需回合已写入 ``<log_dir>/online_lerobot/``\ ，尚未回传的回合可能丢失。
 
       .. dropdown:: 持续接管与样本过滤
 
-         默认开启持续接管（``env.train.smooth_intervene: true``\ ），需保持 ``runner.enable_decoupled_mode: false``\ 。接管持续到动作块末尾时，会跳过下一次模型推理。左右手切换时，让两个握持键短暂重叠；两手都松开后再次接管，可能需要等待模型返回动作。
+         默认开启持续接管（``env.train.smooth_intervene: true``\ ），需保持 ``runner.enable_decoupled_mode: false``\ 。接管持续到动作块末尾时，会跳过下一次模型推理。左右手切换接管时，先按住另一侧手柄的握持键，再松开原手柄（短暂同时按住）；两手都松开后再接管，可能需要等待模型返回动作。
 
          默认只保留成功且至少包含 20 步人工接管的回合，训练只使用非 padding 帧全部由人工接管的动作块。
 
@@ -288,11 +295,6 @@ ARX X5
             * - ``runner.weight_sync_interval`` / ``runner.save_interval``
               - 每 20 个训练步同步权重并保存 checkpoint
 
-      启动脚本自动创建 ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` 作为 ``<log_dir>``\ 。如果用 ``RLINF_LOG_DIR`` 指定目录，每轮实验需使用不同目录。在 GPU 主机查看：
-
-      - 已收到的回合：``<log_dir>/online_lerobot/``\ 。
-      - checkpoint：``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt``\ 。
-
 结果与常见问题
 --------------
 
@@ -311,6 +313,6 @@ DAgger 可查看 ``train/dagger/actor_loss`` 和 ``train/lerobot_dataset/logical
    * - 报错找不到 ``bimanual`` 模块
      - 在启动采集或评估前（以及控制主机执行 ``ray start`` 前）导出 ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"``。
    * - 录制画面倒置或侧偏
-     - 在 ``collect_data_dual_arx5.yaml`` 中为对应视角设置顺时针 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）。
+     - 在对应配置文件（如 ``collect_data_dual_arx5.yaml`` 或 ``realworld_dual_arx5_dagger_openpi.yaml``\ ）中为该视角设置顺时针 ``camera_rotations``\ （``0`` / ``90`` / ``180`` / ``270``）。
    * - CAN 接口打开失败或机械臂无响应
      - 重新运行 ``ARX5_beta`` 的 ``ARX_CAN_doctor``，确认 ``can1`` 与 ``can3`` 已启动且与配置中的 ``left_can_port`` / ``right_can_port`` 一致。

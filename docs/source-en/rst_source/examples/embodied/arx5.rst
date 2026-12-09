@@ -67,6 +67,25 @@ Connect both ARX X5 arms through dedicated CAN adapters, plug in the overhead an
 
 Follow the `ARX5_beta instructions <https://github.com/ARXroboticsX/ARX5_beta/blob/main/readme.md>`_ to run ``ARX_CAN_doctor``, map the left and right arms to ``can1`` and ``can3``, and bring both CAN interfaces up before launching RLinf.
 
+.. dropdown:: Two-node Ray cluster setup (two-host evaluation and DAgger)
+
+   Skip this block for single-workstation collection or evaluation. For two-host evaluation or online DAgger (``cluster.num_nodes: 2``, rank 0 GPU host, rank 1 robot host), use the same RLinf revision on both hosts, activate ``.venv`` on both, export ``ARX5_beta`` on ``PYTHONPATH`` on the robot host, replace the example IPs and SDK path, and start Ray:
+
+   .. code-block:: bash
+
+      # GPU host (rank 0)
+      source .venv/bin/activate
+      export RLINF_NODE_RANK=0
+      ray start --head --port=6379 --node-ip-address=192.168.1.10
+
+      # Robot host (rank 1)
+      source .venv/bin/activate
+      export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
+      export RLINF_NODE_RANK=1
+      ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
+
+   Confirm ``ray status`` on the GPU host lists both nodes before launching (see :doc:`../../guides/multi_node` for multi-NIC settings).
+
 Setup and Run
 -------------
 
@@ -202,7 +221,7 @@ Setup and Run
 
       Single-workstation runs require the ``--env arx5 --model openpi`` environment from Tab 3 with ``ARX5_beta`` on ``PYTHONPATH``.
 
-      For two-host evaluation (Tabs 1 and 3), set ``cluster.num_nodes: 2`` and move the ``arx5`` node group (``node_ranks: 1``) and hardware config (``node_rank: 1``) to rank 1 in the eval YAML (see :doc:`../../guides/realworld_robot`), then start the two-node Ray cluster shown in Tab 5 and launch from the GPU host.
+      For two-host evaluation (Tabs 1 and 3), set ``cluster.num_nodes: 2`` and move the ``arx5`` node group (``node_ranks: 1``) and hardware config (``node_rank: 1``) to rank 1 in the eval YAML (see :doc:`../../guides/realworld_robot`). Start the two-node Ray cluster from the dropdown above, then launch from the GPU host.
 
       Point ``ARX5_SFT_CHECKPOINT`` to the checkpoint step you want to evaluate (replace ``global_step_30000`` with your chosen step), match ``ARX5_NORM_STATS`` and ``ARX5_TASK_DESCRIPTION`` to training, and launch:
 
@@ -221,24 +240,7 @@ Setup and Run
 
       **1. Start the two-node Ray cluster**
 
-      DAgger defaults to ``cluster.num_nodes: 2`` (rank 0 GPU host, rank 1 robot host). Use the same RLinf revision on both hosts, with the robot environment from Tab 1 and the GPU environment from Tab 3. The default placement uses one GPU for training and inference (80 GB GPU memory recommended); the robot host connects the arms, cameras, and PICO and needs no GPU.
-
-      Activate ``.venv`` on both hosts, export ``ARX5_beta`` on ``PYTHONPATH`` on the robot host, replace the example IPs and SDK path, and start Ray:
-
-      .. code-block:: bash
-
-         # GPU host (rank 0)
-         source .venv/bin/activate
-         export RLINF_NODE_RANK=0
-         ray start --head --port=6379 --node-ip-address=192.168.1.10
-
-         # Robot host (rank 1)
-         source .venv/bin/activate
-         export PYTHONPATH="$HOME/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
-         export RLINF_NODE_RANK=1
-         ray start --address=192.168.1.10:6379 --node-ip-address=192.168.1.20
-
-      Confirm ``ray status`` on the GPU host lists both nodes before launching (see :doc:`../../guides/multi_node` for multi-NIC settings).
+      DAgger defaults to ``cluster.num_nodes: 2`` (rank 0 GPU host with ``--env arx5 --model openpi``, rank 1 robot host with ``--env arx5``). The default placement uses one GPU for training and inference (80 GB GPU memory recommended); the robot host connects the arms, cameras, and PICO and needs no GPU. Start the two-node Ray cluster from the dropdown above and confirm ``ray status`` lists both nodes.
 
       **2. Configure and launch DAgger**
 
@@ -259,13 +261,18 @@ Setup and Run
 
       Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Press Ctrl+C to stop and wait for both arms to park before exiting.
 
+      The launcher creates ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` as ``<log_dir>``. If you override it with ``RLINF_LOG_DIR``, choose a separate directory for each run. On the GPU host, find:
+
+      - Received episodes: ``<log_dir>/online_lerobot/``.
+      - Checkpoints: ``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt`` (evaluate any saved checkpoint by setting ``ARX5_SFT_CHECKPOINT`` in Tab 4).
+
       .. warning::
 
-         Completed episodes flush every 1,000 action steps rather than immediately after **X** or while waiting for **B**, and flushing can briefly pause arm control. Before pressing Ctrl+C, confirm the episodes you need appear in ``online_lerobot``; unflushed episodes may be lost.
+         Completed episodes flush every 1,000 action steps rather than immediately after **X** or while waiting for **B**, and flushing can briefly pause arm control. Before pressing Ctrl+C, confirm the episodes you need appear in ``<log_dir>/online_lerobot/``; unflushed episodes may be lost.
 
       .. dropdown:: Smooth intervention and episode filtering
 
-         Smooth intervention is enabled by default with ``env.train.smooth_intervene: true`` and requires ``runner.enable_decoupled_mode: false``. Holding intervention across action chunks skips the next model inference. Briefly overlap the grip buttons when switching hands; taking over after releasing both can wait for a policy response.
+         Smooth intervention is enabled by default with ``env.train.smooth_intervene: true`` and requires ``runner.enable_decoupled_mode: false``. Keeping the grip button held through the end of an action chunk skips the next model inference. Briefly overlap the grip buttons when switching hands; taking over after releasing both can wait for a policy response.
 
          By default, only successful episodes with at least 20 human-intervened steps are retained, and training uses action chunks whose non-padding frames are all human-intervened.
 
@@ -288,11 +295,6 @@ Setup and Run
             * - ``runner.weight_sync_interval`` / ``runner.save_interval``
               - Sync weights and save a checkpoint every 20 training steps
 
-      The launcher creates ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` as ``<log_dir>``. If you override it with ``RLINF_LOG_DIR``, choose a separate directory for each run. On the GPU host, find:
-
-      - Received episodes: ``<log_dir>/online_lerobot/``.
-      - Checkpoints: ``<log_dir>/realworld-dual-arx5-dagger-openpi/checkpoints/global_step_<step>/actor/model_state_dict/full_weights.pt``.
-
 Results and Troubleshooting
 ---------------------------
 
@@ -311,6 +313,6 @@ For DAgger, check ``train/dagger/actor_loss`` and ``train/lerobot_dataset/logica
    * - ``ModuleNotFoundError: No module named 'bimanual'``
      - Export ``PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"`` before launching collection or evaluation (and before ``ray start`` on the robot host).
    * - Camera view appears rotated or upside down
-     - Set clockwise ``camera_rotations`` (``0`` / ``90`` / ``180`` / ``270``) for that view in ``collect_data_dual_arx5.yaml``.
+     - Set clockwise ``camera_rotations`` (``0`` / ``90`` / ``180`` / ``270``) for that view in your active YAML config (for example, ``collect_data_dual_arx5.yaml`` or ``realworld_dual_arx5_dagger_openpi.yaml``).
    * - CAN interface fails to open or arms stay unresponsive
      - Re-run ``ARX_CAN_doctor`` from ``ARX5_beta`` and verify ``can1`` and ``can3`` are up and match ``left_can_port`` / ``right_can_port``.
