@@ -180,6 +180,14 @@ class RealWorldEnv(gym.Env):
         self.env.close()
         self._closed = True
 
+    @property
+    def teleop_owns_step_action(self) -> bool:
+        """Whether every station's teleop wrapper replaces the entire input on every step."""
+        try:
+            return all(self.env.call("get_wrapper_attr", "teleop_owns_step_action"))
+        except AttributeError:
+            return False
+
     def get_hold_actions(
         self, fallback_actions: np.ndarray | None = None
     ) -> np.ndarray:

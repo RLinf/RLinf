@@ -39,6 +39,7 @@ import os
 import signal
 import threading
 import time
+from contextlib import ExitStack
 
 import hydra
 import numpy as np
@@ -78,27 +79,27 @@ class DataCollector(Worker):
         self.manual_episode_control_only = bool(
             override_cfg.get("manual_episode_control_only", False)
         )
-        self.env = RealWorldEnv(
+        dc_cfg = cfg.env.eval.get("data_collection")
+        fps = dc_cfg.get("fps") if dc_cfg else None
+        self._target_step_period = 1.0 / float(fps) if fps else None
+
+        with ExitStack() as rollback:
+            self.env = self._build_env(cfg, rollback)
+            self.action_dim = int(self.env.action_space.shape[-1])
+            self.replay_buffer = self._build_replay_buffer(cfg)
+            rollback.pop_all()
+
+    def _build_env(self, cfg, rollback):
+        """Create the real env and attach episode export when configured."""
+        env = RealWorldEnv(
             cfg.env.eval,
             num_envs=1,
             seed_offset=0,
             total_num_processes=1,
             worker_info=self.worker_info,
         )
-        # The real environment can already be holding the arms at this point.
-        try:
-            self._configure_episode_export(cfg)
-            self.action_dim = int(self.env.action_space.shape[-1])
-            self.replay_buffer = self._build_replay_buffer(cfg)
-            dc_cfg = cfg.env.eval.get("data_collection")
-            fps = dc_cfg.get("fps") if dc_cfg else None
-            self._target_step_period = 1.0 / float(fps) if fps else None
-        except BaseException:
-            self._close_resources()
-            raise
-
-    def _configure_episode_export(self, cfg):
-        """Wrap the owned environment when episode export is configured."""
+        # Close whichever layer owns the station if collector initialization fails.
+        rollback.callback(lambda: env.close())
         dc_cfg = cfg.env.eval.get("data_collection")
         episode_format = self._episode_export_format()
         if (
@@ -107,12 +108,12 @@ class DataCollector(Worker):
             or episode_format is None
         ):
             self._preexisting_success = 0
-            return
+            return env
 
         from rlinf.envs.wrappers import CollectEpisode
 
-        self.env = CollectEpisode(
-            self.env,
+        env = CollectEpisode(
+            env,
             save_dir=self._save_root(cfg),
             export_format=episode_format,
             robot_type=dc_cfg.get("robot_type", "panda"),
@@ -123,7 +124,7 @@ class DataCollector(Worker):
             streaming=bool(dc_cfg.get("streaming", False)),
             pickle_action_key=dc_cfg.get("pickle_action_key"),
         )
-        preexisting_episodes = int(getattr(self.env, "preexisting_episode_count", 0))
+        preexisting_episodes = int(getattr(env, "preexisting_episode_count", 0))
         # A resumed LeRobot shard may include failed episodes. Count old
         # episodes toward the success target only when the earlier run
         # saved successes exclusively; streaming saves every outcome.
@@ -138,6 +139,7 @@ class DataCollector(Worker):
                 f"{self._preexisting_success} count toward the "
                 f"{self.num_data_episodes}-success target"
             )
+        return env
 
     def _data_collection_cfg(self, cfg):
         eval_cfg = getattr(cfg.env, "eval", None)
@@ -381,11 +383,13 @@ class DataCollector(Worker):
         replay_rollout, replay_obs = self._start_replay_rollout(obs)
 
         hold_actions = get_env_attr(self.env, "get_hold_actions")
+        if get_env_attr(self.env, "teleop_owns_step_action", False):
+            hold_actions = None
         while (
             success_cnt < self.num_data_episodes and not self._stop_requested.is_set()
         ):
             iter_start = time.perf_counter()
-            # Absolute environments supply a measured hold; delta environments idle at zero.
+            # An exclusive teleop wrapper replaces the placeholder before stepping the robot.
             action = (
                 hold_actions()
                 if hold_actions is not None
