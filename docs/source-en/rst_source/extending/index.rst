@@ -23,7 +23,7 @@ Which Guide Should I Read?
      - ``AcceleratorManager`` + ``install.sh --platform``
      - :doc:`Accelerator Backend <new_accelerator>`
    * - New physics simulator
-     - ``register_env`` / ``get_env_cls``
+     - ``register_env`` + ``gym.Env``
      - :doc:`Simulator Env <new_env>`
    * - New sensor, arm, or physical robot
      - Local part → robot tree → remote placement

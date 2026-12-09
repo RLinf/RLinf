@@ -207,49 +207,26 @@ Register your ``env_type`` so Hydra accepts it in configs and RLinf loads option
    .. tab-item:: In-Tree (Inside RLinf)
       :sync: ext-in-tree
 
-      Add a ``SupportedEnvType`` member and a lazy-import branch in ``get_env_cls`` inside ``rlinf/envs/__init__.py``:
+      Register the environment in ``_register_builtin_envs`` inside ``rlinf/envs/__init__.py`` with a lazy loader and optional action formatter (add any shared helper to ``rlinf/envs/action_utils.py``):
 
       .. code-block:: python
 
-         SupportedEnvType.POINT_REACH = SupportedEnvType.register(
-             "point_reach", force=True
-         )
+         def _load_point_reach(_env_cfg):
+             from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+             return PointReachEnv
 
 
-         def get_env_cls(env_type: str, env_cfg=None):
-             ...
-             elif env_type == SupportedEnvType.POINT_REACH:
-                 from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
-
-                 return PointReachEnv
-
-      If your simulator needs rescaling, gripper binarization, or coordinate remapping, add a branch in ``prepare_actions()`` inside ``rlinf/envs/action_utils.py``:
-
-      .. code-block:: python
-
-         def prepare_actions_for_point_reach(raw_chunk_actions, action_scale: float):
+         def _prepare_point_reach(*, raw_chunk_actions, action_scale=1.0, **_kwargs):
              return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
 
 
-         def prepare_actions(
-             raw_chunk_actions,
-             env_type: str,
-             model_type: str,
-             num_action_chunks,
-             action_dim,
-             action_scale: float = 1.0,
-             policy: str = "widowx_bridge",
-             wm_env_type=None,
-             env_cfg=None,
-         ):
-             ...
-             elif env_type == SupportedEnvType.POINT_REACH:
-                 chunk_actions = prepare_actions_for_point_reach(
-                     raw_chunk_actions=raw_chunk_actions,
-                     action_scale=action_scale,
-                 )
-             ...
-             return chunk_actions
+         SupportedEnvType.POINT_REACH = register_env(
+             "point_reach",
+             _load_point_reach,
+             prepare_actions=_prepare_point_reach,
+             force=True,
+         )
 
 4. Add a Hydra Configuration Preset
 -----------------------------------

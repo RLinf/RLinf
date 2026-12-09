@@ -29,7 +29,7 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType, get_env_spec
+from rlinf.envs import SupportedEnvType, get_env_registration
 from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
@@ -2456,62 +2456,17 @@ def validate_embodied_cfg(cfg):
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
         eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
-        terminal_offload_envs = {
-            SupportedEnvType.ROBODOJO,
-            SupportedEnvType.ROBOLAB,
-        }
-        for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
-            env_spec = get_env_spec(env_type)
-            if env_spec is not None:
-                if not env_spec.supports_offload:
-                    assert not env_cfg.get("enable_offload", False), (
-                        f"{env_path}.enable_offload must be false for {env_type.value}; "
-                        "this environment is registered with supports_offload=False."
-                    )
-            elif env_type in terminal_offload_envs:
-                assert not env_cfg.get("enable_offload", False), (
-                    f"{env_path}.enable_offload must be false for {env_type.value}; "
-                    "its Isaac simulator lifecycle does not support suspend/resume."
-                )
-        for env_cfg in eval_env_cfgs.values():
-            if SupportedEnvType(env_cfg.env_type) == SupportedEnvType.MANISKILL:
-                with open_dict(env_cfg):
-                    env_cfg._reconfigure_on_full_reset = (
-                        env_cfg.use_fixed_reset_state_ids
-                    )
-
-        def get_robot_control_mode(robot: str):
-            if robot == "panda-qpos":
-                return "pd_joint_delta_pos"
-            elif robot == "panda-ee-dpos":
-                return "pd_ee_delta_pos"
-            elif robot == "panda-ee-target-dpos":  # for GSEnv
-                return "pd_ee_target_delta_pose"
-            elif "google_robot_static" in robot:
-                return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
-            elif "widowx" in robot:
-                return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
-            elif "panda" in robot:
-                return "pd_ee_body_target_delta_pose_real_root_frame"
-            else:
-                raise NotImplementedError(f"Robot {robot} not supported")
-
         env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
         for env_path, env_cfg in env_cfgs.items():
             env_type = SupportedEnvType(env_cfg.env_type)
-            if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = get_robot_control_mode(
-                    model_cfg.policy_setup
+            registration = get_env_registration(env_type)
+            if registration is not None and not registration.supports_offload:
+                assert not env_cfg.get("enable_offload", False), (
+                    f"{env_path}.enable_offload must be false for {env_type.value}; "
+                    "this environment does not support offload suspend/resume."
                 )
-            elif env_type == SupportedEnvType.BEHAVIOR:
-                assert env_cfg.base_config_name == "r1pro_behavior", (
-                    f"Only r1pro_behavior is supported for omnigibson, got "
-                    f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
-                )
-            env_spec = get_env_spec(env_type)
-            if env_spec is not None and env_spec.validate_cfg is not None:
-                env_spec.validate_cfg(cfg, env_path, env_cfg)
+            if registration is not None and registration.validate_cfg is not None:
+                registration.validate_cfg(cfg, env_path, env_cfg)
 
     if model_type == SupportedModel.SUPERMIMIC:
         from rlinf.algorithms.supermimic.validate import (

@@ -23,7 +23,7 @@
      - ``AcceleratorManager`` 与 ``install.sh --platform``
      - :doc:`新增加速卡后端 <new_accelerator>`
    * - 接入新的物理模拟器
-     - ``register_env`` / ``get_env_cls``
+     - ``register_env`` 与 ``gym.Env``
      - :doc:`仿真 Env <new_env>`
    * - 接入新的传感器、机械臂或真机硬件
      - 单部件本地验证 → 组合整机 → 远程 Placement

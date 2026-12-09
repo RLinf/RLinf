@@ -18,6 +18,8 @@ import dataclasses
 import warnings
 from typing import Any, Callable, ClassVar, Optional
 
+from omegaconf import open_dict
+
 from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 
 # Must run before any simulator is imported, in worker processes and in the
@@ -150,41 +152,13 @@ class SupportedEnvType:
         return obj
 
 
-SupportedEnvType.MANISKILL = SupportedEnvType.register("maniskill", force=True)
-SupportedEnvType.MANISKILL_RLT = SupportedEnvType.register("maniskill_rlt", force=True)
-SupportedEnvType.LIBERO = SupportedEnvType.register("libero", force=True)
-SupportedEnvType.ROBOTWIN = SupportedEnvType.register("robotwin", force=True)
-SupportedEnvType.ROBODOJO = SupportedEnvType.register("robodojo", force=True)
-SupportedEnvType.ISAACLAB = SupportedEnvType.register("isaaclab", force=True)
-SupportedEnvType.METAWORLD = SupportedEnvType.register("metaworld", force=True)
-SupportedEnvType.BEHAVIOR = SupportedEnvType.register("behavior", force=True)
-SupportedEnvType.CALVIN = SupportedEnvType.register("calvin", force=True)
-SupportedEnvType.ROBOCASA = SupportedEnvType.register("robocasa", force=True)
-SupportedEnvType.ROBOCASA365 = SupportedEnvType.register("robocasa365", force=True)
-SupportedEnvType.REAL = SupportedEnvType.register("real", force=True)
-SupportedEnvType.FRANKASIM = SupportedEnvType.register("frankasim", force=True)
-SupportedEnvType.HABITAT = SupportedEnvType.register("habitat", force=True)
-SupportedEnvType.WORLD_MODEL = SupportedEnvType.register("world_model", force=True)
-SupportedEnvType.GENESIS = SupportedEnvType.register("genesis", force=True)
-SupportedEnvType.EMBODICHAIN = SupportedEnvType.register("embodichain", force=True)
-SupportedEnvType.ROBOVERSE = SupportedEnvType.register("roboverse", force=True)
-SupportedEnvType.GENIESIM = SupportedEnvType.register("geniesim", force=True)
-SupportedEnvType.D4RL = SupportedEnvType.register("d4rl", force=True)
-SupportedEnvType.MUJOCO_WARP = SupportedEnvType.register("mujoco_warp", force=True)
-SupportedEnvType.DIFFUSION = SupportedEnvType.register("diffusion", force=True)
-SupportedEnvType.POLARIS = SupportedEnvType.register("polaris", force=True)
-SupportedEnvType.DEXJOCO = SupportedEnvType.register("dexjoco", force=True)
-SupportedEnvType.ROBOLAB = SupportedEnvType.register("robolab", force=True)
-SupportedEnvType.SIMPLE = SupportedEnvType.register("simple", force=True)
-SupportedEnvType.G1_MIMIC = SupportedEnvType.register("g1_mimic", force=True)
-
 EnvClassLoader = Callable[[Any], type]
 EnvActionPreparer = Callable[..., Any]
 EnvCfgValidator = Callable[[Any, str, Any], None]
 
 
 @dataclasses.dataclass(frozen=True)
-class EnvSpec:
+class EnvRegistration:
     """Declarative metadata and hooks for a registered environment type.
 
     Attributes:
@@ -203,7 +177,7 @@ class EnvSpec:
     supports_offload: bool = True
 
 
-_ENV_REGISTRY: dict[str, EnvSpec] = {}
+_ENV_REGISTRY: dict[str, EnvRegistration] = {}
 
 
 def register_env(
@@ -217,9 +191,14 @@ def register_env(
 ) -> SupportedEnvType:
     """Register an environment class or lazy loader for ``env_type``.
 
-    Call this at module import time or from the ``register()`` hook of
+    Built-in simulators and out-of-tree extensions share this registry. Call it
+    at module import time or from the ``register()`` hook of
     ``RLINF_EXT_MODULE`` so every Ray worker process registers the same
     environment before validating configs or creating env workers.
+
+    Passing ``force=True`` replaces the entire :class:`EnvRegistration` entry
+    for ``env_type`` (loader, ``prepare_actions``, ``validate_cfg``, and
+    ``supports_offload``).
 
     Args:
         env_type: Non-empty environment type name matched against
@@ -227,11 +206,11 @@ def register_env(
         env_cls_or_loader: Either a ``gym.Env`` subclass or a lazy loader
             callable ``loader(env_cfg) -> env_cls`` so optional simulator
             dependencies are imported only when selected.
-        prepare_actions: Optional callable overriding action formatting in
+        prepare_actions: Optional callable formatting policy actions in
             ``rlinf.envs.action_utils.prepare_actions``. Receives keyword
             arguments ``raw_chunk_actions``, ``model_type``,
             ``num_action_chunks``, ``action_dim``, ``action_scale``,
-            ``policy``, and ``env_cfg``.
+            ``policy``, ``wm_env_type``, and ``env_cfg``.
         validate_cfg: Optional callable invoked by ``validate_embodied_cfg``
             with ``(cfg, env_path, env_cfg)`` for each matching train or eval
             environment config.
@@ -239,7 +218,7 @@ def register_env(
             environment. Set ``False`` for simulators that cannot suspend and
             resume.
         force: When ``True``, replace an existing built-in or previously
-            registered environment type.
+            registered environment entry.
 
     Returns:
         The singleton :class:`SupportedEnvType` instance for ``env_type``.
@@ -291,7 +270,7 @@ def register_env(
         loader = env_cls_or_loader
 
     env_kind = SupportedEnvType.register(env_type, force=force)
-    _ENV_REGISTRY[env_type] = EnvSpec(
+    _ENV_REGISTRY[env_type] = EnvRegistration(
         env_type=env_type,
         loader=loader,
         prepare_actions=prepare_actions,
@@ -301,12 +280,10 @@ def register_env(
     return env_kind
 
 
-def get_env_spec(env_type: str | SupportedEnvType) -> Optional[EnvSpec]:
-    """Return the :class:`EnvSpec` registered for ``env_type``, or ``None``.
-
-    Built-in environments that are not overridden through :func:`register_env`
-    return ``None``.
-    """
+def get_env_registration(
+    env_type: str | SupportedEnvType,
+) -> Optional[EnvRegistration]:
+    """Return the :class:`EnvRegistration` registered for ``env_type``, or ``None``."""
     key = env_type.value if isinstance(env_type, SupportedEnvType) else env_type
     if not isinstance(key, str):
         return None
@@ -316,53 +293,98 @@ def get_env_spec(env_type: str | SupportedEnvType) -> Optional[EnvSpec]:
 def get_env_cls(env_type: str | SupportedEnvType, env_cfg: Any = None) -> type:
     """Resolve the environment class for ``env_type``.
 
-    Loads ``RLINF_EXT_MODULE`` when set, checks environments registered through
-    :func:`register_env`, and falls back to RLinf's built-in simulators.
+    Loads ``RLINF_EXT_MODULE`` when set and resolves the environment class from
+    the unified registry populated by :func:`register_env`.
 
     Args:
         env_type: Environment type name (for example ``"maniskill"`` or
             ``"libero"``) or :class:`SupportedEnvType` instance.
-        env_cfg: Optional environment configuration forwarded to registered
-            loaders and config-dependent built-in environments (such as
+        env_cfg: Optional environment configuration forwarded to the registered
+            loader (required by config-dependent loaders such as
             ``"maniskill"``, ``"isaaclab"``, and ``"g1_mimic"``).
 
     Returns:
         Environment class corresponding to ``env_type``.
     """
     _load_extension_module()
-    env_type = SupportedEnvType(env_type)
-    env_spec = _ENV_REGISTRY.get(env_type.value)
-    if env_spec is not None:
-        return env_spec.loader(env_cfg)
+    resolved_type = SupportedEnvType(env_type)
+    registration = _ENV_REGISTRY.get(resolved_type.value)
+    if registration is None:
+        raise NotImplementedError(f"Environment type {resolved_type} not implemented")
+    return registration.loader(env_cfg)
 
-    if env_type == SupportedEnvType.MANISKILL:
+
+def _get_maniskill_control_mode(robot: str) -> str:
+    if robot == "panda-qpos":
+        return "pd_joint_delta_pos"
+    elif robot == "panda-ee-dpos":
+        return "pd_ee_delta_pos"
+    elif robot == "panda-ee-target-dpos":  # for GSEnv
+        return "pd_ee_target_delta_pose"
+    elif "google_robot_static" in robot:
+        return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
+    elif "widowx" in robot:
+        return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
+    elif "panda" in robot:
+        return "pd_ee_body_target_delta_pose_real_root_frame"
+    else:
+        raise NotImplementedError(f"Robot {robot} not supported")
+
+
+def _validate_maniskill_cfg(cfg: Any, env_path: str, env_cfg: Any) -> None:
+    only_eval = (
+        cfg.runner.get("only_eval", False)
+        or cfg.runner.get("task_type") == "embodied_eval"
+    )
+    model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
+    if env_path.startswith("env.eval"):
+        with open_dict(env_cfg):
+            env_cfg._reconfigure_on_full_reset = env_cfg.use_fixed_reset_state_ids
+    env_cfg.init_params.control_mode = _get_maniskill_control_mode(
+        model_cfg.policy_setup
+    )
+
+
+def _validate_behavior_cfg(_cfg: Any, env_path: str, env_cfg: Any) -> None:
+    assert env_cfg.base_config_name == "r1pro_behavior", (
+        f"Only r1pro_behavior is supported for omnigibson, got "
+        f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
+    )
+
+
+def _register_builtin_envs() -> None:
+    def _load_maniskill(env_cfg: Any) -> type:
         if env_cfg.get("enable_offload", False):
             from rlinf.envs.sim.maniskill.maniskill_offload_env import (
                 ManiskillOffloadEnv,
             )
 
             return ManiskillOffloadEnv
-        else:
-            from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
+        from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 
-            return ManiskillEnv
-    elif env_type == SupportedEnvType.MANISKILL_RLT:
+        return ManiskillEnv
+
+    def _load_maniskill_rlt(_env_cfg: Any) -> type:
         from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
 
         return ManiskillRLTEnv
-    elif env_type == SupportedEnvType.LIBERO:
+
+    def _load_libero(_env_cfg: Any) -> type:
         from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
         return LiberoEnv
-    elif env_type == SupportedEnvType.ROBOTWIN:
+
+    def _load_robotwin(_env_cfg: Any) -> type:
         from rlinf.envs.sim.robotwin.robotwin_env import RoboTwinEnv
 
         return RoboTwinEnv
-    elif env_type == SupportedEnvType.ROBODOJO:
+
+    def _load_robodojo(_env_cfg: Any) -> type:
         from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
 
         return RoboDojoEnv
-    elif env_type == SupportedEnvType.ISAACLAB:
+
+    def _load_isaaclab(env_cfg: Any) -> type:
         from rlinf.envs.sim.isaaclab import REGISTER_ISAACLAB_ENVS
 
         if env_cfg is None:
@@ -370,94 +392,114 @@ def get_env_cls(env_type: str | SupportedEnvType, env_cfg: Any = None) -> type:
                 "env_cfg is required for isaaclab environment type. "
                 "Please provide env_cfg.init_params.id to select the task."
             )
-
         task_id = env_cfg.init_params.id
         assert task_id in REGISTER_ISAACLAB_ENVS, (
             f"Task type {task_id} has not been registered! "
             f"Available tasks: {list(REGISTER_ISAACLAB_ENVS.keys())}"
         )
         return REGISTER_ISAACLAB_ENVS[task_id]
-    elif env_type == SupportedEnvType.METAWORLD:
+
+    def _load_metaworld(_env_cfg: Any) -> type:
         from rlinf.envs.sim.metaworld.metaworld_env import MetaWorldEnv
 
         return MetaWorldEnv
-    elif env_type == SupportedEnvType.BEHAVIOR:
+
+    def _load_behavior(_env_cfg: Any) -> type:
         from rlinf.envs.sim.behavior.behavior_env import BehaviorEnv
 
         return BehaviorEnv
-    elif env_type == SupportedEnvType.CALVIN:
+
+    def _load_calvin(_env_cfg: Any) -> type:
         from rlinf.envs.sim.calvin.calvin_gym_env import CalvinEnv
 
         return CalvinEnv
-    elif env_type == SupportedEnvType.ROBOCASA:
+
+    def _load_robocasa(_env_cfg: Any) -> type:
         from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
 
         return RobocasaEnv
-    elif env_type == SupportedEnvType.ROBOCASA365:
+
+    def _load_robocasa365(_env_cfg: Any) -> type:
         from rlinf.envs.sim.robocasa365.robocasa365_env import Robocasa365Env
 
         return Robocasa365Env
-    elif env_type == SupportedEnvType.REAL:
+
+    def _load_real(_env_cfg: Any) -> type:
         from rlinf.envs.real import RealWorldEnv
 
         return RealWorldEnv
-    elif env_type == SupportedEnvType.WORLD_MODEL:
+
+    def _load_world_model(_env_cfg: Any) -> type:
         from rlinf.envs.sim.world_model import WorldModelEnv
 
         return WorldModelEnv
-    elif env_type == SupportedEnvType.HABITAT:
+
+    def _load_habitat(_env_cfg: Any) -> type:
         from rlinf.envs.sim.habitat.habitat_env import HabitatEnv
 
         return HabitatEnv
-    elif env_type == SupportedEnvType.FRANKASIM:
+
+    def _load_frankasim(_env_cfg: Any) -> type:
         from rlinf.envs.sim.frankasim.frankasim_env import FrankaSimEnv
 
         return FrankaSimEnv
-    elif env_type == SupportedEnvType.GENESIS:
+
+    def _load_genesis(_env_cfg: Any) -> type:
         from rlinf.envs.sim.genesis.genesis_env import GenesisEnv
 
         return GenesisEnv
-    elif env_type == SupportedEnvType.EMBODICHAIN:
+
+    def _load_embodichain(_env_cfg: Any) -> type:
         from rlinf.envs.sim.embodichain.embodichain_env import EmbodiChainEnv
 
         return EmbodiChainEnv
-    elif env_type == SupportedEnvType.ROBOVERSE:
+
+    def _load_roboverse(_env_cfg: Any) -> type:
         from rlinf.envs.sim.roboverse.roboverse_env import RoboVerseEnv
 
         return RoboVerseEnv
-    elif env_type == SupportedEnvType.GENIESIM:
+
+    def _load_geniesim(_env_cfg: Any) -> type:
         from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv
 
         return GenieSimEnv
-    elif env_type == SupportedEnvType.D4RL:
+
+    def _load_d4rl(_env_cfg: Any) -> type:
         from rlinf.envs.sim.d4rl.d4rl_env import D4RLEnv
 
         return D4RLEnv
-    elif env_type == SupportedEnvType.MUJOCO_WARP:
+
+    def _load_mujoco_warp(_env_cfg: Any) -> type:
         from rlinf.envs.sim.mujoco_warp.mujoco_warp_env import MujocoWarpEnv
 
         return MujocoWarpEnv
-    elif env_type == SupportedEnvType.DIFFUSION:
+
+    def _load_diffusion(_env_cfg: Any) -> type:
         from rlinf.envs.sim.diffusion.generation_env import GenerationEnv
 
         return GenerationEnv
-    elif env_type == SupportedEnvType.POLARIS:
+
+    def _load_polaris(_env_cfg: Any) -> type:
         from rlinf.envs.sim.polaris.polaris_env import PolarisEnv
 
         return PolarisEnv
-    elif env_type == SupportedEnvType.DEXJOCO:
+
+    def _load_dexjoco(_env_cfg: Any) -> type:
         from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
 
         return DexJoCoEnv
-    elif env_type == SupportedEnvType.ROBOLAB:
+
+    def _load_robolab(_env_cfg: Any) -> type:
         from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
 
         return RoboLabEnv
-    elif env_type == SupportedEnvType.SIMPLE:
+
+    def _load_simple(_env_cfg: Any) -> type:
         from rlinf.envs.sim.simple.simple_env import SimpleEnv
 
         return SimpleEnv
-    elif env_type == SupportedEnvType.G1_MIMIC:
+
+    def _load_g1_mimic(env_cfg: Any) -> type:
         if env_cfg is not None and env_cfg.get("eval_tasks", None):
             from rlinf.envs.sim.g1_mimic.g1_mimic_eval_env import G1MimicEvalEnv
 
@@ -465,5 +507,259 @@ def get_env_cls(env_type: str | SupportedEnvType, env_cfg: Any = None) -> type:
         from rlinf.envs.sim.g1_mimic.g1_mimic_env import G1MimicEnv
 
         return G1MimicEnv
-    else:
-        raise NotImplementedError(f"Environment type {env_type} not implemented")
+
+    def _prepare_maniskill(
+        *,
+        raw_chunk_actions: Any,
+        num_action_chunks: Any,
+        action_dim: Any,
+        action_scale: float,
+        policy: str,
+        **_kwargs: Any,
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_maniskill
+
+        return prepare_actions_for_maniskill(
+            raw_chunk_actions=raw_chunk_actions,
+            num_action_chunks=num_action_chunks,
+            action_dim=action_dim,
+            action_scale=action_scale,
+            policy=policy,
+        )
+
+    def _prepare_libero(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_libero
+
+        return prepare_actions_for_libero(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_world_model(
+        *,
+        raw_chunk_actions: Any,
+        model_type: str,
+        wm_env_type: Any = None,
+        **_kwargs: Any,
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_libero
+
+        if wm_env_type == "libero":
+            return prepare_actions_for_libero(
+                raw_chunk_actions=raw_chunk_actions, model_type=model_type
+            )
+        if wm_env_type == "robotwin":
+            return raw_chunk_actions
+        raise NotImplementedError(f"Env type {wm_env_type} not implemented")
+
+    def _prepare_metaworld(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_metaworld
+
+        return prepare_actions_for_metaworld(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_calvin(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_calvin
+
+        return prepare_actions_for_calvin(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_isaaclab(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_isaaclab
+
+        return prepare_actions_for_isaaclab(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_robocasa365(
+        *,
+        raw_chunk_actions: Any,
+        action_dim: Any,
+        model_type: str,
+        env_cfg: Any = None,
+        **_kwargs: Any,
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_robocasa
+
+        return prepare_actions_for_robocasa(
+            raw_chunk_actions=raw_chunk_actions,
+            action_dim=action_dim,
+            model_type=model_type,
+            env_cfg=env_cfg,
+        )
+
+    def _prepare_robocasa(
+        *, raw_chunk_actions: Any, action_dim: Any, policy: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_robocasa
+
+        return prepare_actions_for_robocasa(
+            raw_chunk_actions=raw_chunk_actions,
+            action_dim=action_dim,
+            action_space=policy,
+        )
+
+    def _prepare_genesis(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_genesis
+
+        return prepare_actions_for_genesis(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_frankasim(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_mujoco
+
+        return prepare_actions_for_mujoco(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_d4rl(
+        *, raw_chunk_actions: Any, action_dim: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_d4rl
+
+        return prepare_actions_for_d4rl(
+            raw_chunk_actions=raw_chunk_actions,
+            action_dim=action_dim,
+            model_type=model_type,
+        )
+
+    def _prepare_roboverse(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_roboverse
+
+        return prepare_actions_for_roboverse(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_polaris(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_polaris
+
+        return prepare_actions_for_polaris(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_dexjoco(*, raw_chunk_actions: Any, **_kwargs: Any) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_dexjoco
+
+        return prepare_actions_for_dexjoco(raw_chunk_actions=raw_chunk_actions)
+
+    def _prepare_robolab(
+        *, raw_chunk_actions: Any, model_type: str, **_kwargs: Any
+    ) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_robolab
+
+        return prepare_actions_for_robolab(
+            raw_chunk_actions=raw_chunk_actions, model_type=model_type
+        )
+
+    def _prepare_simple(*, raw_chunk_actions: Any, **_kwargs: Any) -> Any:
+        from rlinf.envs.action_utils import prepare_actions_for_simple
+
+        return prepare_actions_for_simple(raw_chunk_actions)
+
+    SupportedEnvType.MANISKILL = register_env(
+        "maniskill",
+        _load_maniskill,
+        prepare_actions=_prepare_maniskill,
+        validate_cfg=_validate_maniskill_cfg,
+        force=True,
+    )
+    SupportedEnvType.MANISKILL_RLT = register_env(
+        "maniskill_rlt",
+        _load_maniskill_rlt,
+        prepare_actions=_prepare_maniskill,
+        force=True,
+    )
+    SupportedEnvType.LIBERO = register_env(
+        "libero", _load_libero, prepare_actions=_prepare_libero, force=True
+    )
+    SupportedEnvType.ROBOTWIN = register_env("robotwin", _load_robotwin, force=True)
+    SupportedEnvType.ROBODOJO = register_env(
+        "robodojo", _load_robodojo, supports_offload=False, force=True
+    )
+    SupportedEnvType.ISAACLAB = register_env(
+        "isaaclab", _load_isaaclab, prepare_actions=_prepare_isaaclab, force=True
+    )
+    SupportedEnvType.METAWORLD = register_env(
+        "metaworld", _load_metaworld, prepare_actions=_prepare_metaworld, force=True
+    )
+    SupportedEnvType.BEHAVIOR = register_env(
+        "behavior", _load_behavior, validate_cfg=_validate_behavior_cfg, force=True
+    )
+    SupportedEnvType.CALVIN = register_env(
+        "calvin", _load_calvin, prepare_actions=_prepare_calvin, force=True
+    )
+    SupportedEnvType.ROBOCASA = register_env(
+        "robocasa", _load_robocasa, prepare_actions=_prepare_robocasa, force=True
+    )
+    SupportedEnvType.ROBOCASA365 = register_env(
+        "robocasa365",
+        _load_robocasa365,
+        prepare_actions=_prepare_robocasa365,
+        force=True,
+    )
+    SupportedEnvType.REAL = register_env("real", _load_real, force=True)
+    SupportedEnvType.FRANKASIM = register_env(
+        "frankasim", _load_frankasim, prepare_actions=_prepare_frankasim, force=True
+    )
+    SupportedEnvType.HABITAT = register_env("habitat", _load_habitat, force=True)
+    SupportedEnvType.WORLD_MODEL = register_env(
+        "world_model",
+        _load_world_model,
+        prepare_actions=_prepare_world_model,
+        force=True,
+    )
+    SupportedEnvType.GENESIS = register_env(
+        "genesis", _load_genesis, prepare_actions=_prepare_genesis, force=True
+    )
+    SupportedEnvType.EMBODICHAIN = register_env(
+        "embodichain", _load_embodichain, force=True
+    )
+    SupportedEnvType.ROBOVERSE = register_env(
+        "roboverse", _load_roboverse, prepare_actions=_prepare_roboverse, force=True
+    )
+    SupportedEnvType.GENIESIM = register_env("geniesim", _load_geniesim, force=True)
+    SupportedEnvType.D4RL = register_env(
+        "d4rl", _load_d4rl, prepare_actions=_prepare_d4rl, force=True
+    )
+    SupportedEnvType.MUJOCO_WARP = register_env(
+        "mujoco_warp", _load_mujoco_warp, force=True
+    )
+    SupportedEnvType.DIFFUSION = register_env("diffusion", _load_diffusion, force=True)
+    SupportedEnvType.POLARIS = register_env(
+        "polaris", _load_polaris, prepare_actions=_prepare_polaris, force=True
+    )
+    SupportedEnvType.DEXJOCO = register_env(
+        "dexjoco", _load_dexjoco, prepare_actions=_prepare_dexjoco, force=True
+    )
+    SupportedEnvType.ROBOLAB = register_env(
+        "robolab",
+        _load_robolab,
+        prepare_actions=_prepare_robolab,
+        supports_offload=False,
+        force=True,
+    )
+    SupportedEnvType.SIMPLE = register_env(
+        "simple", _load_simple, prepare_actions=_prepare_simple, force=True
+    )
+    SupportedEnvType.G1_MIMIC = register_env("g1_mimic", _load_g1_mimic, force=True)
+
+
+_register_builtin_envs()

@@ -207,49 +207,26 @@
    .. tab-item:: 主仓库内注册（In-Tree）
       :sync: ext-in-tree
 
-      在 ``rlinf/envs/__init__.py`` 中为 ``SupportedEnvType`` 添加新成员，并在 ``get_env_cls`` 中加入延迟导入分支：
+      在 ``rlinf/envs/__init__.py`` 的 ``_register_builtin_envs`` 中用 ``register_env`` 注册延迟加载函数与可选动作转换函数（通用动作转换辅助函数可放在 ``rlinf/envs/action_utils.py``\ ）：
 
       .. code-block:: python
 
-         SupportedEnvType.POINT_REACH = SupportedEnvType.register(
-             "point_reach", force=True
-         )
+         def _load_point_reach(_env_cfg):
+             from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+             return PointReachEnv
 
 
-         def get_env_cls(env_type: str, env_cfg=None):
-             ...
-             elif env_type == SupportedEnvType.POINT_REACH:
-                 from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
-
-                 return PointReachEnv
-
-      如果仿真器需要动作缩放、夹爪二值化或坐标映射，在 ``rlinf/envs/action_utils.py`` 的 ``prepare_actions()`` 中补充对应分支：
-
-      .. code-block:: python
-
-         def prepare_actions_for_point_reach(raw_chunk_actions, action_scale: float):
+         def _prepare_point_reach(*, raw_chunk_actions, action_scale=1.0, **_kwargs):
              return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
 
 
-         def prepare_actions(
-             raw_chunk_actions,
-             env_type: str,
-             model_type: str,
-             num_action_chunks,
-             action_dim,
-             action_scale: float = 1.0,
-             policy: str = "widowx_bridge",
-             wm_env_type=None,
-             env_cfg=None,
-         ):
-             ...
-             elif env_type == SupportedEnvType.POINT_REACH:
-                 chunk_actions = prepare_actions_for_point_reach(
-                     raw_chunk_actions=raw_chunk_actions,
-                     action_scale=action_scale,
-                 )
-             ...
-             return chunk_actions
+         SupportedEnvType.POINT_REACH = register_env(
+             "point_reach",
+             _load_point_reach,
+             prepare_actions=_prepare_point_reach,
+             force=True,
+         )
 
 4. 添加 Hydra 配置预设
 ----------------------

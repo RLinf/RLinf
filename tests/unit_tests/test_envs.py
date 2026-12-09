@@ -1333,12 +1333,21 @@ def test_supported_env_type_preserves_builtin_identity_aliases_and_pickle():
     import dataclasses
     import pickle
 
-    from rlinf.envs import SupportedEnvType
+    from rlinf.envs import EnvRegistration, SupportedEnvType, get_env_registration
 
     for member in list(SupportedEnvType.envs.values()):
         assert SupportedEnvType(member.value) is member
         assert SupportedEnvType(member) is member
         assert pickle.loads(pickle.dumps(member)) is member
+        reg = get_env_registration(member)
+        assert isinstance(reg, EnvRegistration)
+        assert reg.env_type == member.value
+
+    assert get_env_registration("robodojo").supports_offload is False
+    assert get_env_registration("robolab").supports_offload is False
+    assert get_env_registration("libero").supports_offload is True
+    assert get_env_registration("maniskill").validate_cfg is not None
+    assert get_env_registration("behavior").validate_cfg is not None
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         SupportedEnvType.LIBERO.value = "other"
@@ -1364,7 +1373,7 @@ def test_register_env_class_lazy_loader_and_override():
         _ENV_REGISTRY,
         SupportedEnvType,
         get_env_cls,
-        get_env_spec,
+        get_env_registration,
         register_env,
     )
 
@@ -1387,14 +1396,14 @@ def test_register_env_class_lazy_loader_and_override():
 
     direct_name = "test_direct_registered_env"
     lazy_name = "test_lazy_registered_env"
-    prev_libero_spec = _ENV_REGISTRY.get("libero")
+    prev_libero_reg = _ENV_REGISTRY["libero"]
 
     try:
         token = register_env(direct_name, _DirectEnv)
         assert token is SupportedEnvType(direct_name)
         assert token.value == direct_name
         assert get_env_cls(direct_name) is _DirectEnv
-        assert get_env_spec(direct_name).env_type == direct_name
+        assert get_env_registration(direct_name).env_type == direct_name
 
         # Duplicate registration without force=True fails for custom and built-in envs.
         with pytest.raises(ValueError, match="already registered"):
@@ -1434,23 +1443,21 @@ def test_register_env_class_lazy_loader_and_override():
         )
         assert len(loader_calls) == 2
 
-        # force=True replaces the spec while preserving SupportedEnvType identity.
+        # force=True replaces the registration while preserving SupportedEnvType identity.
         replaced = register_env(direct_name, _AltEnv, force=True)
         assert replaced is token
         assert get_env_cls(direct_name) is _AltEnv
 
-        # force=True can also override a built-in env without importing its simulator.
+        # force=True replaces a built-in entry cleanly (class, hooks, and capabilities).
         libero_token = register_env("libero", _DirectEnv, force=True)
         assert libero_token is SupportedEnvType.LIBERO
         assert get_env_cls("libero") is _DirectEnv
+        assert get_env_registration("libero").prepare_actions is None
     finally:
         for name in (direct_name, lazy_name):
             _ENV_REGISTRY.pop(name, None)
             SupportedEnvType.envs.pop(name, None)
-        if prev_libero_spec is None:
-            _ENV_REGISTRY.pop("libero", None)
-        else:
-            _ENV_REGISTRY["libero"] = prev_libero_spec
+        _ENV_REGISTRY["libero"] = prev_libero_reg
 
 
 def test_register_env_prepare_actions_hook_and_passthrough():
@@ -1470,6 +1477,7 @@ def test_register_env_prepare_actions_hook_and_passthrough():
         action_dim,
         action_scale,
         policy,
+        wm_env_type,
         env_cfg,
     ):
         captured.update(
@@ -1480,6 +1488,7 @@ def test_register_env_prepare_actions_hook_and_passthrough():
                 "action_dim": action_dim,
                 "action_scale": action_scale,
                 "policy": policy,
+                "wm_env_type": wm_env_type,
                 "env_cfg": env_cfg,
             }
         )
@@ -1487,7 +1496,7 @@ def test_register_env_prepare_actions_hook_and_passthrough():
 
     passthrough_name = "test_passthrough_env"
     hook_name = "test_custom_actions_env"
-    prev_simple_spec = _ENV_REGISTRY.get("simple")
+    prev_simple_reg = _ENV_REGISTRY["simple"]
 
     try:
         register_env(passthrough_name, _DummyEnv)
@@ -1522,27 +1531,60 @@ def test_register_env_prepare_actions_hook_and_passthrough():
             "action_dim": 2,
             "action_scale": 2.5,
             "policy": "custom_policy",
+            "wm_env_type": None,
             "env_cfg": env_cfg,
         }
 
-        # Overriding a built-in env without prepare_actions preserves built-in formatting.
-        register_env("simple", _DummyEnv, force=True)
+        # Built-in simple validates shape through the unified registry; a force=True
+        # override replaces the built-in entry (including prepare_actions).
+        raw_2d = np.zeros((2, 3), dtype=np.float32)
         with pytest.raises(ValueError, match=r"SIMPLE expects actions shaped"):
             prepare_actions(
-                raw_chunk_actions=np.zeros((2, 3), dtype=np.float32),
+                raw_chunk_actions=raw_2d,
                 env_type="simple",
                 model_type="openpi",
                 num_action_chunks=1,
                 action_dim=3,
             )
+        register_env("simple", _DummyEnv, force=True)
+        assert (
+            prepare_actions(
+                raw_chunk_actions=raw_2d,
+                env_type="simple",
+                model_type="openpi",
+                num_action_chunks=1,
+                action_dim=3,
+            )
+            is raw_2d
+        )
+
+        # Built-in world_model forwards wm_env_type cleanly.
+        wm_raw = np.ones((1, 2, 7), dtype=np.float32)
+        assert (
+            prepare_actions(
+                raw_chunk_actions=wm_raw,
+                env_type="world_model",
+                model_type="openpi",
+                num_action_chunks=2,
+                action_dim=7,
+                wm_env_type="robotwin",
+            )
+            is wm_raw
+        )
+        with pytest.raises(NotImplementedError, match="Env type unknown_wm"):
+            prepare_actions(
+                raw_chunk_actions=wm_raw,
+                env_type="world_model",
+                model_type="openpi",
+                num_action_chunks=2,
+                action_dim=7,
+                wm_env_type="unknown_wm",
+            )
     finally:
         for name in (passthrough_name, hook_name):
             _ENV_REGISTRY.pop(name, None)
             SupportedEnvType.envs.pop(name, None)
-        if prev_simple_spec is None:
-            _ENV_REGISTRY.pop("simple", None)
-        else:
-            _ENV_REGISTRY["simple"] = prev_simple_spec
+        _ENV_REGISTRY["simple"] = prev_simple_reg
 
 
 def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
@@ -1591,7 +1633,22 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
     )
     monkeypatch.setattr(config_module, "validate_fsdp_cfg", lambda actor: actor)
 
-    def _make_cfg(*, enable_offload: bool = False, dt: float = 0.02):
+    def _make_cfg(
+        *,
+        target_env: str = env_name,
+        enable_offload: bool = False,
+        dt: float = 0.02,
+        extra_env: dict[str, Any] | None = None,
+    ):
+        train_env = _env(
+            target_env,
+            2,
+            max_episode_steps=8,
+            max_steps_per_rollout_epoch=8,
+            enable_offload=enable_offload,
+            dt=dt,
+            **(extra_env or {}),
+        )
         return OmegaConf.create(
             {
                 "runner": {
@@ -1605,6 +1662,7 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
                     "micro_batch_size": 1,
                     "model": {
                         "model_type": "openvla",
+                        "policy_setup": "panda-qpos",
                         "add_value_head": True,
                         "action_dim": 7,
                         "num_action_chunks": 1,
@@ -1616,16 +1674,7 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
                     "model": {"model_type": "openvla"},
                     "sampling_params": {"max_new_tokens": 8},
                 },
-                "env": {
-                    "train": _env(
-                        env_name,
-                        2,
-                        max_episode_steps=8,
-                        max_steps_per_rollout_epoch=8,
-                        enable_offload=enable_offload,
-                        dt=dt,
-                    ),
-                },
+                "env": {"train": train_env},
                 "algorithm": {
                     "loss_type": "actor_critic",
                     "adv_type": "gae",
@@ -1641,6 +1690,9 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
             }
         )
 
+    prev_maniskill_reg = _ENV_REGISTRY["maniskill"]
+    prev_robodojo_reg = _ENV_REGISTRY["robodojo"]
+
     try:
         # validate_embodied_cfg loads RLINF_EXT_MODULE and invokes env hooks.
         validate_embodied_cfg(_make_cfg(enable_offload=False, dt=0.02))
@@ -1653,6 +1705,31 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
 
         with pytest.raises(AssertionError, match=r"Expected positive env\.train\.dt"):
             validate_embodied_cfg(_make_cfg(enable_offload=False, dt=-0.1))
+
+        # Built-in maniskill validation runs through the unified registry, and a
+        # force=True override replaces both built-in config hooks and offload rules.
+        ms_cfg = _make_cfg(
+            target_env="maniskill",
+            extra_env={"init_params": {"control_mode": None}},
+        )
+        validate_embodied_cfg(ms_cfg)
+        assert ms_cfg.env.train.init_params.control_mode == "pd_joint_delta_pos"
+
+        register_env("maniskill", _ExtSimEnv, force=True)
+        ms_override_cfg = _make_cfg(
+            target_env="maniskill",
+            extra_env={"init_params": {"control_mode": "custom_mode"}},
+        )
+        validate_embodied_cfg(ms_override_cfg)
+        assert ms_override_cfg.env.train.init_params.control_mode == "custom_mode"
+
+        # Built-in robodojo rejects offload; overriding with supports_offload=True replaces it.
+        with pytest.raises(
+            AssertionError, match=r"enable_offload must be false for robodojo"
+        ):
+            validate_embodied_cfg(_make_cfg(target_env="robodojo", enable_offload=True))
+        register_env("robodojo", _ExtSimEnv, supports_offload=True, force=True)
+        validate_embodied_cfg(_make_cfg(target_env="robodojo", enable_offload=True))
 
         # EnvWorker resolves the registered env through real get_env_cls.
         mode_cfg = OmegaConf.create(_env(env_name, 4, dt=0.02))
@@ -1669,3 +1746,5 @@ def test_register_env_via_ext_module_validate_cfg_and_env_worker(monkeypatch):
     finally:
         _ENV_REGISTRY.pop(env_name, None)
         SupportedEnvType.envs.pop(env_name, None)
+        _ENV_REGISTRY["maniskill"] = prev_maniskill_reg
+        _ENV_REGISTRY["robodojo"] = prev_robodojo_reg
