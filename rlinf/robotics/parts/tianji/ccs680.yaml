@@ -1,0 +1,148 @@
+# CCS-680 site calibration. TCP offsets use mm/deg and base transforms use metres.
+# Configure the USB port paths for each installation.
+robot_ip: 192.168.1.190
+arm_control_mode: joint_impedance
+control_hz: 50.0
+ready_timeout: 10.0
+das_stale_timeout: 0.5
+nsp_mode: enabled
+nsp_search:
+  extra_candidates: 4
+  angle_step_deg: 3.0
+  candidate_limit_multipliers:
+  - 1.0
+  - 2.0
+  - 3.0
+  max_joint_speed_rad_s: null
+  max_joint_acceleration_rad_s2: null
+  limit_transition_s: 0.2
+  nsp_acceleration_smoothing_s: 0.06
+  max_nsp_jerk_deg_s3: 600.0
+  axis_xy_m:
+  - 0.0
+  - 0.0
+max_joint_step_rad: 0.3
+tools_mm_deg:
+  left:
+  - 0.0
+  - -10.0
+  - 0.0
+  - 90.0
+  - -90.0
+  - 0.0
+  right:
+  - 0.0
+  - 10.0
+  - 0.0
+  - -90.0
+  - -90.0
+  - 0.0
+tool_dynamics:
+  left:
+  - 0.781
+  - 4.691
+  - -34.036
+  - 84.135
+  - 0.001
+  - 0.0
+  - 0.0
+  - 0.016
+  - 0.0
+  - 0.002
+  right:
+  - 0.759
+  - -0.776
+  - 29.685
+  - 101.05
+  - 0.007
+  - 0.0
+  - 0.0
+  - 0.006
+  - 0.0
+  - 0.001
+world_from_arm_base:
+  left:
+  - - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 0.0
+    - 1.0
+    - 0.047
+  - - 0.0
+    - -1.0
+    - 0.0
+    - -0.06
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+  right:
+  - - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 0.0
+    - -1.0
+    - -0.047
+  - - 0.0
+    - 1.0
+    - 0.0
+    - -0.06
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+left_k:
+- 12
+- 12
+- 12
+- 10.0
+- 4.0
+- 4.0
+- 4.0
+left_d:
+- 0.4
+- 0.4
+- 0.4
+- 0.4
+- 0.2
+- 0.2
+- 0.2
+right_k:
+- 12
+- 12
+- 12
+- 10.0
+- 4.0
+- 4.0
+- 4.0
+right_d:
+- 0.4
+- 0.4
+- 0.4
+- 0.4
+- 0.2
+- 0.2
+- 0.2
+joint_velocity_ratio: 10
+joint_acceleration_ratio: 10
+fingers:
+  left:
+    serial_port: /dev/serial/by-path/pci-0000:00:14.0-usb-0:7.1.3:1.0-port0
+    camera_device: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:7.1.4:1.0-video-index0
+    closed_distance_m: 0.01
+    open_distance_m: 0.151
+    startup_distance_m: 0.05
+    camera_fps: 30
+    camera_resolution: 320x240
+  right:
+    serial_port: /dev/serial/by-path/pci-0000:00:14.0-usb-0:7.3.3:1.0-port0
+    camera_device: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:7.3.4:1.0-video-index0
+    closed_distance_m: 0.01
+    open_distance_m: 0.151
+    startup_distance_m: 0.05
+    camera_fps: 30
+    camera_resolution: 320x240

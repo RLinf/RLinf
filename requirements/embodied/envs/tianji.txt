@@ -1,0 +1,8 @@
+# CCS-680 Python dependencies. Supply TIANJI_SDK_ARCHIVE to install the private SDK.
+# OpenCV comes from the embodied extra (or the CPU host's headless wheel).
+numpy
+scipy
+gymnasium
+pyserial>=3.5
+pyzmq
+mujoco==3.16.0

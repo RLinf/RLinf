@@ -1,0 +1,72 @@
+# @package _global_
+
+tianji_node_env:
+  nuc:
+    - node_ranks: 1
+      python_interpreter_path: ${oc.env:TIANJI_NUC_PYTHON}
+      env_vars:
+        - PYTHONPATH: ${oc.env:TIANJI_NUC_REPO}
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    rollout: {node_group: gpu, placement: 0}
+    env: {node_group: tianji, placement: 0}
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  max_epochs: 1
+  max_steps: 1
+  val_check_interval: -1
+  logger:
+    log_path: ./results/tianji_pi0_eval
+    project_name: rlinf
+    experiment_name: tianji_pi0_eval
+    logger_backends: []
+
+env:
+  group_name: TianjiEnvGroup
+  enable_offload: false
+  eval:
+    rollout_epoch: 1
+    # Longest recording: 402 steps. Finish the final four-action chunk.
+    max_episode_steps: 404
+    max_steps_per_rollout_epoch: 404
+    teleop: none
+    override_cfg:
+      is_dummy: true
+      require_collection_start: true
+      allow_gripper_overshoot: true
+      step_frequency: 30.0
+      task_description: Put the black tape in the bowl.
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  enable_offload: false
+  pipeline_stage_num: 1
+  recompute_logprobs: false
+  collect_transitions: false
+  collect_prev_infos: false
+  model:
+    model_path: ${oc.env:TIANJI_PI0_MODEL_PATH}
+    precision: bf16
+    pi05: false
+    action_dim: 14
+    num_action_chunks: 4
+    num_steps: 5
+    rewrite_chunk_gripper: false
+    openpi:
+      task: eval
+      config_name: pi0_libero
+      torch_compile: false
+      embed_dtype: bf16
+      num_images_in_input: 3
+      action_horizon: 50
+      detach_critic_input: true
+    openpi_data:
+      wrist_image_key: extra_view_image
+      extra_delta_transform: false
+      output_action_dim: 14
+      norm_stats_path: ${oc.env:TIANJI_PI0_NORM_STATS}

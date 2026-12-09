@@ -32,6 +32,9 @@ class ActionKind(enum.Enum):
     CARTESIAN_POSE = "cartesian_pose"
     """Absolute end-effector pose as position plus rot6d rotation."""
 
+    CARTESIAN_POSE_RPY = "cartesian_pose_rpy"
+    """Absolute end-effector pose as world XYZ (metres) and XYZ Euler angles (radians)."""
+
     JOINT_POSITION = "joint_position"
     """Absolute joint angles, in radians."""
 

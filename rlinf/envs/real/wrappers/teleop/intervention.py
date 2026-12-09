@@ -147,10 +147,14 @@ class TeleopIntervention(gym.Wrapper):
         else:
             applied, overridden = action, False
 
-        obs, reward, terminated, truncated, info = self.env.step(applied)
+        step_kwargs = {
+            key: sample.info[key]
+            for key in getattr(self.env.unwrapped, "TELEOP_STEP_KEYS", ())
+        }
+        obs, reward, terminated, truncated, info = self.env.step(applied, **step_kwargs)
 
         if overridden:
-            info["intervene_action"] = applied
+            info.setdefault("intervene_action", applied)
             if self.mark_flag:
                 info["intervene_flag"] = np.ones(1)
         info.update(sample.info)
