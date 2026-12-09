@@ -68,6 +68,8 @@ _FIRST_CLASS_OWNERS: dict[str, str] = {
 }
 
 _SESSION_MANAGED_ENV_KEY: str = "SGLANG_TIMEOUT_KEEP_ALIVE"
+_MEDIA_REQUEST_TIMEOUT_ENV_KEY: str = "REQUEST_TIMEOUT"
+_DEFAULT_SESSION_MEDIA_REQUEST_TIMEOUT_S: str = "30"
 
 _UNBIASED_SPECULATIVE_THRESHOLD_KEYS: tuple[str, ...] = (
     "speculative_accept_threshold_single",
@@ -331,6 +333,12 @@ def resolve_extra_env(
                 "engine_keep_alive_s is required when session_server_enabled is true."
             )
         resolved_env[_SESSION_MANAGED_ENV_KEY] = str(engine_keep_alive_s)
+        # SGLang's get_image_bytes() defaults REQUEST_TIMEOUT to 3 s, which can
+        # time out on a rare /media/<sha256> fallback fetch if the session
+        # server is briefly busy parsing a large response or running GC.
+        resolved_env.setdefault(
+            _MEDIA_REQUEST_TIMEOUT_ENV_KEY, _DEFAULT_SESSION_MEDIA_REQUEST_TIMEOUT_S
+        )
     return resolved_env or None
 
 

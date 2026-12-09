@@ -351,6 +351,13 @@ class TestSessionServerStatelessMediaUrls:
             r2 = await worker._generate(sid, {"text": "+U1", "image_data": [b64_c]})
             assert r2.status_code == 200
 
+            # Turn 2 repeats an already-seen frame (A) alongside a brand-new frame.
+            # Frame A should reuse its /media/<sha256> URL rather than resending base64.
+            r3 = await worker._generate(
+                sid, {"text": "+U2", "image_data": [b64_a, b64_b]}
+            )
+            assert r3.status_code == 200
+
             # HTTP GET /media/{digest} returns exact raw bytes with safe headers.
             media_resp = worker._get_media(dig_a)
             assert media_resp.status_code == 200
@@ -368,10 +375,12 @@ class TestSessionServerStatelessMediaUrls:
                 f"http://127.0.0.1:8030/media/{dig_a}",
                 f"http://127.0.0.1:8030/media/{dig_b}",
                 f"http://127.0.0.1:8030/media/{dig_c}",
+                f"http://127.0.0.1:8030/media/{dig_a}",
+                f"http://127.0.0.1:8030/media/{dig_b}",
             ]
 
             await worker._close_session(
-                sid, {"kept_lens": {0: 1, 1: 1}, "is_end": {1: True}}
+                sid, {"kept_lens": {0: 1, 1: 1, 2: 1}, "is_end": {2: True}}
             )
             assert worker._get_media(dig_a).status_code == 404
             metrics_after = await worker.get_metrics()
@@ -379,7 +388,7 @@ class TestSessionServerStatelessMediaUrls:
 
         asyncio.run(_run())
 
-        assert len(calls) == 2
+        assert len(calls) == 3
         assert all(path == "/generate" for path, _, _ in calls)
         assert calls[0][2]["X-SMG-Routing-Key"] == "5"
         assert "session_params" not in calls[0][1]
@@ -387,19 +396,27 @@ class TestSessionServerStatelessMediaUrls:
         assert calls[0][1]["sampling_params"]["skip_special_tokens"] is False
         assert calls[0][1]["sampling_params"]["spaces_between_special_tokens"] is False
         assert calls[0][1]["text"] == "SYS+U0"
-        assert calls[0][1]["image_data"] == [
-            f"http://127.0.0.1:8030/media/{dig_a}",
-            f"http://127.0.0.1:8030/media/{dig_b}",
-        ]
+        # Turn 0 sends brand-new frames inline (zero reverse HTTP GET callback).
+        assert calls[0][1]["image_data"] == [b64_a, b64_b]
         assert calls[1][1]["text"] == "SYS+U0A0+U1"
+        # Turn 1 sends prior turns as /media/<sha256> URLs and the new frame inline.
         assert calls[1][1]["image_data"] == [
             f"http://127.0.0.1:8030/media/{dig_a}",
             f"http://127.0.0.1:8030/media/{dig_b}",
+            b64_c,
+        ]
+        # Turn 2 reuses /media/<sha256> URLs for frames already seen on earlier turns.
+        assert calls[2][1]["image_data"] == [
+            f"http://127.0.0.1:8030/media/{dig_a}",
+            f"http://127.0.0.1:8030/media/{dig_b}",
             f"http://127.0.0.1:8030/media/{dig_c}",
+            f"http://127.0.0.1:8030/media/{dig_a}",
+            f"http://127.0.0.1:8030/media/{dig_b}",
         ]
         # Actor training payload parts retain original base64 unchanged.
         assert emitted_parts[0].image_data == [b64_a, b64_b]
         assert emitted_parts[1].image_data == [b64_c]
+        assert emitted_parts[2].image_data == [b64_a, b64_b]
 
     def test_fastapi_media_route_roundtrip(self):
         from fastapi.testclient import TestClient
@@ -581,6 +598,80 @@ class TestSessionServerStatelessMediaUrls:
             )
             with pytest.raises(ValueError, match=removed_key):
                 validate_session_server_cfg(cfg)
+
+    def test_vlm_agent_loop_converts_transient_5xx_to_group_discarded(self):
+        from rlinf.agents.embodied.protocol import (
+            LIBERO_SCHEMA,
+            cameras_for_schema,
+            chat_template_kwargs,
+        )
+        from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
+        from rlinf.agents.tool_call.schema import ToolChannelResponse
+        from rlinf.utils.http_client import HTTPStatusError
+        from rlinf.workers.agent.agent_loop import GroupDiscarded
+        from rlinf.workers.agent.session_server_client import SessionBinding
+
+        class _DummyTokenizer:
+            eos_token_id = 2
+
+        class _DummyProcessor:
+            tokenizer = _DummyTokenizer()
+
+            def apply_chat_template(self, messages, **_kwargs):
+                return f"PROMPT({len(messages)})"
+
+        def _make_agent(status_code: int):
+            agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+            agent._schema = LIBERO_SCHEMA
+            agent._cameras = cameras_for_schema(LIBERO_SCHEMA)
+            agent._reasoning_effort = "medium"
+            agent._template_kwargs = chat_template_kwargs("medium")
+            agent._response_budget = 1024
+            agent._max_turns = 4
+            agent._max_turn_new_tokens = 128
+            agent._tokens_per_image_estimate = 16
+            agent._enable_milestone_verifier = False
+            agent._processor = _DummyProcessor()
+            agent.tokenizer = _DummyTokenizer()
+            agent.log_warning = lambda _msg: None
+
+            async def _fake_call_env_tool(_sid, tool_name, *_args, **_kwargs):
+                del _sid, _args, _kwargs
+                if tool_name == "session_start":
+                    return ToolChannelResponse(
+                        success=True,
+                        result={
+                            "instruction": "pick bowl",
+                            "state": {},
+                            "image_data": [_b64(_PNG_A), _b64(_PNG_B)],
+                        },
+                    )
+                return ToolChannelResponse(success=True, result={})
+
+            class _FailingClient:
+                async def generate_multimodal(self, *args, **kwargs):
+                    del args, kwargs
+                    raise HTTPStatusError(
+                        f"POST /sessions/s0/generate failed with HTTP {status_code}",
+                        status_code,
+                        f"upstream {status_code}",
+                    )
+
+            agent._call_env_tool = _fake_call_env_tool
+            agent.session_server_client = _FailingClient()
+            return agent
+
+        binding = SessionBinding(group_id=12, traj_index=0, session_id="s0")
+
+        # 500 and 503 become GroupDiscarded so only this group is dropped.
+        for code in (500, 503):
+            with pytest.raises(GroupDiscarded, match=f"generate_http_{code}"):
+                asyncio.run(_make_agent(code).run_session_trajectory(binding, [], {}))
+
+        # 4xx client/protocol errors still raise loudly.
+        with pytest.raises(HTTPStatusError) as exc_info:
+            asyncio.run(_make_agent(400).run_session_trajectory(binding, [], {}))
+        assert exc_info.value.status == 400
 
 
 @pytest.mark.skipif(not _HAS_SGLANG, reason="requires sglang")

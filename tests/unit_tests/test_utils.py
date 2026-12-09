@@ -2854,6 +2854,19 @@ class TestSGLangServerArgsConfig:
         ) == {
             "SGLANG_MM_PRECOMPUTE_HASH": "1",
             "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+            "REQUEST_TIMEOUT": "30",
+        }
+        custom_timeout_cfg = OmegaConf.create(
+            {
+                "backend_type": "server",
+                "env": {"REQUEST_TIMEOUT": "60"},
+            }
+        )
+        assert resolve_extra_env(
+            custom_timeout_cfg, session_server_enabled=True, engine_keep_alive_s=120
+        ) == {
+            "REQUEST_TIMEOUT": "60",
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
         }
         assert resolve_extra_env(OmegaConf.create({"backend_type": "server"})) is None
 

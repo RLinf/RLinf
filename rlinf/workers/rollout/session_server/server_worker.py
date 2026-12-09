@@ -898,14 +898,26 @@ class SessionServerWorker(Worker):
             )
             if use_media_urls and images_for_turn:
                 try:
-                    engine_turn_images = media_store.put_images(
+                    media_urls = media_store.put_images(
                         self._media_owner_key(session),
                         images_for_turn,
                         base_url=self._get_media_base_url(),
                     )
                 except ValueError as exc:
                     return None, (400, f"invalid image_data: {exc}")
-                history_images = engine_turn_images
+                history_images = media_urls
+                # Send brand-new frames inline so SGLang populates its
+                # mm_preprocess_cache directly without making a reverse HTTP
+                # GET callback to this SessionServer; reuse the /media/<sha256>
+                # URL when a frame already appeared on an earlier turn. Prior
+                # turns in session.all_image_data stay as compact /media URLs
+                # resolved in O(1) from mm_preprocess_cache (falling back to
+                # HTTP GET only on rare LRU eviction or cross-replica migration).
+                seen_urls = set(session.all_image_data)
+                engine_turn_images = [
+                    url if url in seen_urls else raw
+                    for raw, url in zip(images_for_turn, media_urls)
+                ]
             else:
                 engine_turn_images = images_for_turn
             send_text = session.committed_text + delta_text

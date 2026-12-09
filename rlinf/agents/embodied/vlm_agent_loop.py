@@ -38,6 +38,7 @@ from rlinf.agents.embodied.protocol import (
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
 from rlinf.data.multimodal_episode import render_incremental_user_delta
 from rlinf.envs.sim.libero.milestone_verifier import compute_milestone_episode_reward
+from rlinf.utils.http_client import HTTPStatusError
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
     GroupDiscarded,
@@ -285,6 +286,16 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     )
                 except SessionDiscardedError as exc:
                     raise GroupDiscarded(exc.reason) from exc
+                except HTTPStatusError as exc:
+                    if exc.status >= 500:
+                        self.log_warning(
+                            f"Discarding group {binding.group_id} "
+                            f"(traj {binding.traj_index}, turn {turn_index}) after "
+                            f"transient generate HTTP {exc.status}: "
+                            f"{str(exc.body)[:200]}"
+                        )
+                        raise GroupDiscarded(f"generate_http_{exc.status}") from exc
+                    raise
 
                 output_ids = list(gen_resp["output_ids"])
                 finish_reason = gen_resp.get("finish_reason") or {}
