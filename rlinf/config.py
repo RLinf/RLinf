@@ -2714,6 +2714,19 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             )
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
+        elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
+            source = cfg.actor.model.get("trainability_source")
+            if source != "official":
+                raise ValueError(
+                    "LingBot-VLA V2 SFT requires actor.model.trainability_source=official, "
+                    f"got {source!r}."
+                )
+            strategy = cfg.actor.get("fsdp_config", {}).get("strategy")
+            if strategy != "fsdp2":
+                raise ValueError(
+                    "LingBot-VLA V2 SFT requires actor.fsdp_config.strategy=fsdp2, "
+                    f"got {strategy!r}."
+                )
 
         _validate_steam_ensemble_cfg(cfg.actor)
 

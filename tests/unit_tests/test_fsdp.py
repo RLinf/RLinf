@@ -3859,3 +3859,52 @@ def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
         nprocs=1,
         join=True,
     )
+
+
+def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.strategy import fsdp2 as fsdp2_mod
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "cpu_offload": False,
+                "reshard_after_forward": True,
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                },
+            }
+        }
+    )
+    strategy = FSDP2Strategy(cfg=cfg, world_size=1)
+    sentinel_mesh = object()
+
+    class CustomWrappedModel(torch.nn.Module):
+        def __init__(self, return_self: bool):
+            super().__init__()
+            self.return_self = return_self
+            self.seen_args = None
+
+        def apply_fsdp2(self, device_mesh, fsdp_config):
+            self.seen_args = (device_mesh, fsdp_config)
+            return self if self.return_self else None
+
+    fallback_calls = []
+
+    def fake_apply_fsdp2(module, **kwargs):
+        fallback_calls.append(module)
+        return module
+
+    monkeypatch.setattr(fsdp2_mod, "apply_fsdp2_to_model", fake_apply_fsdp2)
+
+    custom = CustomWrappedModel(return_self=True)
+    assert strategy.wrap_model(custom, sentinel_mesh) is custom
+    assert custom.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == []
+
+    passthrough = CustomWrappedModel(return_self=False)
+    assert strategy.wrap_model(passthrough, sentinel_mesh) is passthrough
+    assert passthrough.seen_args == (sentinel_mesh, cfg.fsdp_config)
+    assert fallback_calls == [passthrough]

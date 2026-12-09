@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""SFT dataloader for LingBot-VLA 2.0."""
+
+from __future__ import annotations
+
 import os
 from contextlib import contextmanager
 from itertools import chain
@@ -19,13 +23,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
 
-import torch
 import yaml
-from torch import nn
-from torch.distributed.device_mesh import DeviceMesh
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 from rlinf.models.embodiment.lingbotvlav2.utils import (
     read_checkpoint_values,
     read_v2_training_config,
@@ -101,7 +101,6 @@ def build_lingbot_v2_sft_dataset(
     cfg: Any, data_paths: Any, training_config: dict[str, Any]
 ):
     """Build the V2 dataset with the recipe's auxiliary training inputs."""
-
     model_cfg = cfg.actor.model
     training_model_config = {**training_config["model"], **training_config["train"]}
     align_params = training_model_config["align_params"]
@@ -193,6 +192,10 @@ def build_lingbot_v2_sft_dataset(
 
 
 class _OfficialMicroBatchLoader(StatefulDataLoader):
+    def __init__(self, *args: Any, image_augment: bool = False, **kwargs: Any) -> None:
+        self._image_augment = bool(image_augment)
+        super().__init__(*args, **kwargs)
+
     def __iter__(self) -> Iterator[dict[str, Any]]:
         # Create the native iterator before checkpoint restore resets the RNG.
         return chain.from_iterable(super().__iter__())
@@ -200,26 +203,48 @@ class _OfficialMicroBatchLoader(StatefulDataLoader):
     def __len__(self) -> int:
         return super().__len__() * self.collate_fn.num_micro_batch
 
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        if self._image_augment and self.num_workers:
+            raise ValueError(
+                "Official V2 SFT resume with data.image_augment enabled requires "
+                "data.num_workers=0 from the start of training."
+            )
+        super().load_state_dict(state_dict)
 
-def build_official_sft_dataloader(
+
+def build_lingbotvlav2_sft_dataloader(
     cfg: Any,
     world_size: int,
     rank: int,
     data_paths: Any,
-    recipe: dict[str, Any],
-    device_type: str,
+    eval_dataset: bool = False,
+    device_type: str = "cuda",
 ) -> tuple[StatefulDataLoader, dict[str, int]]:
-    """Expose the upstream collated micro-batches to the shared SFT loop."""
+    """Build the LingBot-VLA V2 SFT ``StatefulDataLoader`` yielding micro-batches."""
+    if eval_dataset:
+        raise ValueError("LingBot-VLA V2 SFT expects training data only")
+
+    recipe = read_v2_training_config(cfg.actor.model.lingbotvlav2.training_config_path)
+    workers = int(cfg.data.num_workers)
+    image_augment = bool(recipe["data"].get("image_augment", False))
+    if (
+        cfg.get("runner", {}).get("resume_dir") is not None
+        and image_augment
+        and workers
+    ):
+        raise ValueError(
+            "Official V2 SFT resume with data.image_augment enabled requires "
+            "data.num_workers=0 from the start of training."
+        )
+
     from lingbotvla.data import (
         CollatePipeline,
         MakeMicroBatchCollator,
         VLADataCollatorWithPacking,
     )
     from lingbotvla.distributed.parallel_state import init_parallel_state
-    from lingbotvla.utils.helper import set_seed
     from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
-    set_seed(cfg.actor.seed)
     init_parallel_state(
         dp_size=world_size,
         dp_shard_size=world_size,
@@ -236,7 +261,6 @@ def build_official_sft_dataloader(
     sampler = StatefulDistributedSampler(
         dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=cfg.actor.seed
     )
-    workers = int(cfg.data.num_workers)
     loader = _OfficialMicroBatchLoader(
         dataset,
         batch_size=local_batch,
@@ -249,120 +273,6 @@ def build_official_sft_dataloader(
         drop_last=True,
         pin_memory=True,
         prefetch_factor=recipe["data"].get("prefetch_factor", 4) if workers else None,
+        image_augment=image_augment,
     )
     return loader, {"num_samples": len(dataset)}
-
-
-class V2OfficialFSDP2Strategy(FSDP2Strategy):
-    """Wrap the native V2 policy with its upstream FSDP2 ownership boundaries."""
-
-    def wrap_model(self, model: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
-        """Wrap the policy and its RLinf adapter on the supplied device mesh."""
-        from lingbotvla.distributed.torch_parallelize import build_parallelize_model
-
-        from rlinf.hybrid_engines.fsdp import fully_shard
-
-        recipe = read_v2_training_config(
-            self.cfg.model.lingbotvlav2.training_config_path
-        )
-        train = recipe["train"]
-        native = model.vla_model
-        align = native.config.align_params
-        if align:
-            model.sft_teachers = V2SftTeachers(align, train["use_compile"])
-        native = build_parallelize_model(
-            native,
-            enable_full_shard=train["enable_full_shard"],
-            enable_mixed_precision=train.get("enable_mixed_precision", True),
-            enable_fp32=train["enable_fp32"],
-            enable_gradient_checkpointing=train["enable_gradient_checkpointing"],
-            basic_modules=native._no_split_modules,
-            enable_reentrant=train.get("enable_reentrant", False),
-            enable_forward_prefetch=train.get("enable_forward_prefetch", False),
-            fsdp_llm_blocks=False,
-            ignore_norm=False,
-            use_depth_align=bool(align),
-            split_fused_experts_from_decoder_fsdp=train.get(
-                "split_fused_experts_from_decoder_fsdp", False
-            ),
-            vlm_fsdp=train["vlm_fsdp"],
-            use_future_image=bool(align)
-            and recipe["data"].get("use_future_image", False),
-        )
-        if train["use_compile"]:
-            native = torch.compile(native)
-        model.vla_model = native
-        return fully_shard(model, mesh=device_mesh, reshard_after_forward=False)
-
-
-class V2SftTeachers:
-    """Build the frozen teachers and prepare targets for the V2 policy."""
-
-    def __init__(self, align: dict[str, Any], use_compile: bool):
-        from lingbotvla.models.vla.vision_models.module_utils import (
-            build_depth_model,
-            build_video_model,
-        )
-
-        self.align = align
-        self.depth_models = build_depth_model(align)
-        if use_compile:
-            self.depth_models = tuple(torch.compile(m) for m in self.depth_models)
-        if align.get("use_future_video", False):
-            self.video_teacher = build_video_model(align["video"])
-
-    def add_targets(
-        self, batch: dict[str, Any], device: torch.device, device_type: str
-    ) -> dict[str, Any]:
-        """Return the batch with the targets requested by the recipe."""
-        from lingbotvla.models.vla.vision_models.module_utils import (
-            get_depth_target,
-            get_video_target,
-        )
-
-        batch = dict(batch)
-        current = batch.pop("pil_images").to(device)
-        use_future_depth = self.align["depth"].get("use_future_depth", False)
-        use_future_video = self.align.get("use_future_video", False)
-        future = None
-        if use_future_depth or use_future_video:
-            future = batch.pop("future_pil_images", None)
-            if future is None:
-                raise ValueError(
-                    "Future alignment requires future_pil_images in the batch."
-                )
-            future = future.to(device)
-        fps = batch.pop("future_video_effective_fps", None)
-        if isinstance(fps, torch.Tensor):
-            fps = fps.to(device)
-        with (
-            torch.no_grad(),
-            torch.autocast(device_type, dtype=torch.bfloat16),
-        ):
-            batch["depth_targets"], _ = get_depth_target(
-                self.align["depth"]["model_type"], self.depth_models, current
-            )
-            if use_future_depth:
-                batch["future_depth_targets"], _ = get_depth_target(
-                    self.align["depth"]["model_type"], self.depth_models, future
-                )
-            if use_future_video:
-                video = get_video_target(
-                    self.video_teacher,
-                    current,
-                    future,
-                    self.align["video"],
-                    effective_fps=fps,
-                )
-                if isinstance(video, dict):
-                    batch["future_video_targets"] = video["patch"]
-                    batch["future_video_cls_targets"] = video.get("cls")
-                    batch["future_video_current_patch"] = video.get("current_patch")
-                elif isinstance(video, tuple):
-                    (
-                        batch["future_video_targets"],
-                        batch["future_video_cls_targets"],
-                    ) = video
-                else:
-                    batch["future_video_targets"] = video
-        return batch

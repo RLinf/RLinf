@@ -17,7 +17,7 @@
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -40,9 +40,11 @@ from lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla import (
     apply_lingbot_qwen3_vl_patch,
 )
 from omegaconf import DictConfig, OmegaConf
+from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
 from torch.utils._pytree import tree_map
 
+from rlinf.hybrid_engines.fsdp import FSDPModule
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.lingbotvlav2.utils import (
     build_official_lr_multipliers,
@@ -59,8 +61,78 @@ from rlinf.utils.logging import get_logger
 
 from .checkpoint_allowlist import load_vla_checkpoint
 
-if TYPE_CHECKING:
-    from .sft_builder import V2SftTeachers
+
+class V2SftTeachers:
+    """Build the frozen teachers and prepare targets for the V2 policy."""
+
+    def __init__(self, align: dict[str, Any], use_compile: bool):
+        from lingbotvla.models.vla.vision_models.module_utils import (
+            build_depth_model,
+            build_video_model,
+        )
+
+        self.align = align
+        self.depth_models = build_depth_model(align)
+        if use_compile:
+            self.depth_models = tuple(torch.compile(m) for m in self.depth_models)
+        if align.get("use_future_video", False):
+            self.video_teacher = build_video_model(align["video"])
+
+    def add_targets(
+        self, batch: dict[str, Any], device: torch.device, device_type: str
+    ) -> dict[str, Any]:
+        """Return the batch with the targets requested by the recipe."""
+        from lingbotvla.models.vla.vision_models.module_utils import (
+            get_depth_target,
+            get_video_target,
+        )
+
+        batch = dict(batch)
+        current = batch.pop("pil_images").to(device)
+        use_future_depth = self.align["depth"].get("use_future_depth", False)
+        use_future_video = self.align.get("use_future_video", False)
+        future = None
+        if use_future_depth or use_future_video:
+            future = batch.pop("future_pil_images", None)
+            if future is None:
+                raise ValueError(
+                    "Future alignment requires future_pil_images in the batch."
+                )
+            future = future.to(device)
+        fps = batch.pop("future_video_effective_fps", None)
+        if isinstance(fps, torch.Tensor):
+            fps = fps.to(device)
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type, dtype=torch.bfloat16),
+        ):
+            batch["depth_targets"], _ = get_depth_target(
+                self.align["depth"]["model_type"], self.depth_models, current
+            )
+            if use_future_depth:
+                batch["future_depth_targets"], _ = get_depth_target(
+                    self.align["depth"]["model_type"], self.depth_models, future
+                )
+            if use_future_video:
+                video = get_video_target(
+                    self.video_teacher,
+                    current,
+                    future,
+                    self.align["video"],
+                    effective_fps=fps,
+                )
+                if isinstance(video, dict):
+                    batch["future_video_targets"] = video["patch"]
+                    batch["future_video_cls_targets"] = video.get("cls")
+                    batch["future_video_current_patch"] = video.get("current_patch")
+                elif isinstance(video, tuple):
+                    (
+                        batch["future_video_targets"],
+                        batch["future_video_cls_targets"],
+                    ) = video
+                else:
+                    batch["future_video_targets"] = video
+        return batch
 
 
 # Rollout and actor both compute in bf16. ``torch_dtype`` only sets how the
@@ -122,6 +194,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         self.sft_teachers: V2SftTeachers | None = None
         self.lr_multipliers: dict[str, float] = {}
         self._moe_load_balance_cfg: dict[str, Any] | None = None
+        self._official_recipe: dict[str, Any] | None = None
         if torch_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(
                 "Expected model.precision bf16 (rollout) or fp32 (actor), "
@@ -177,6 +250,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         )
         if self.trainability_source == "official":
             recipe = read_v2_training_config(config.lingbotvlav2.training_config_path)
+            self._official_recipe = recipe
             train_cfg = recipe["train"]
             self.lr_multipliers = build_official_lr_multipliers(train_cfg)
             if train_cfg.get("use_moe", False):
@@ -294,6 +368,50 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             self.horizon,
             self.latent_dim,
         )
+
+    def apply_fsdp2(
+        self, device_mesh: DeviceMesh, fsdp_config: DictConfig
+    ) -> FSDPModule | None:
+        """Wrap the Official V2 policy with its upstream FSDP2 boundaries."""
+        if self.trainability_source != "official":
+            return None
+        from lingbotvla.distributed.torch_parallelize import build_parallelize_model
+
+        from rlinf.hybrid_engines.fsdp import fully_shard
+
+        recipe = (
+            self._official_recipe
+            if self._official_recipe is not None
+            else read_v2_training_config(self.config.lingbotvlav2.training_config_path)
+        )
+        train = recipe["train"]
+        native = self.vla_model
+        align = native.config.align_params
+        if align:
+            self.sft_teachers = V2SftTeachers(align, train["use_compile"])
+        native = build_parallelize_model(
+            native,
+            enable_full_shard=train["enable_full_shard"],
+            enable_mixed_precision=train.get("enable_mixed_precision", True),
+            enable_fp32=train["enable_fp32"],
+            enable_gradient_checkpointing=train["enable_gradient_checkpointing"],
+            basic_modules=native._no_split_modules,
+            enable_reentrant=train.get("enable_reentrant", False),
+            enable_forward_prefetch=train.get("enable_forward_prefetch", False),
+            fsdp_llm_blocks=False,
+            ignore_norm=False,
+            use_depth_align=bool(align),
+            split_fused_experts_from_decoder_fsdp=train.get(
+                "split_fused_experts_from_decoder_fsdp", False
+            ),
+            vlm_fsdp=train["vlm_fsdp"],
+            use_future_image=bool(align)
+            and recipe["data"].get("use_future_image", False),
+        )
+        if train["use_compile"]:
+            native = torch.compile(native)
+        self.vla_model = native
+        return fully_shard(self, mesh=device_mesh, reshard_after_forward=False)
 
     def register_optimizer_hooks(self, optimizer: Optimizer) -> None:
         """Attach the Official V2 MoE load-balance pre-step hook when enabled."""
