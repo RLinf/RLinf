@@ -39,7 +39,6 @@ import os
 import signal
 import threading
 import time
-from contextlib import ExitStack
 
 import hydra
 import numpy as np
@@ -79,17 +78,16 @@ class DataCollector(Worker):
         self.manual_episode_control_only = bool(
             override_cfg.get("manual_episode_control_only", False)
         )
+        self.env = self._build_env(cfg)
+        # Read from the wrapped action space so GripperCloseEnv / dual-arm all just work.
+        self.action_dim = int(self.env.action_space.shape[-1])
+        self.replay_buffer = self._build_replay_buffer(cfg)
+
         dc_cfg = cfg.env.eval.get("data_collection")
         fps = dc_cfg.get("fps") if dc_cfg else None
         self._target_step_period = 1.0 / float(fps) if fps else None
 
-        with ExitStack() as rollback:
-            self.env = self._build_env(cfg, rollback)
-            self.action_dim = int(self.env.action_space.shape[-1])
-            self.replay_buffer = self._build_replay_buffer(cfg)
-            rollback.pop_all()
-
-    def _build_env(self, cfg, rollback):
+    def _build_env(self, cfg):
         """Create the real env and attach episode export when configured."""
         env = RealWorldEnv(
             cfg.env.eval,
@@ -98,8 +96,6 @@ class DataCollector(Worker):
             total_num_processes=1,
             worker_info=self.worker_info,
         )
-        # Close whichever layer owns the station if collector initialization fails.
-        rollback.callback(lambda: env.close())
         dc_cfg = cfg.env.eval.get("data_collection")
         episode_format = self._episode_export_format()
         if (
@@ -122,7 +118,6 @@ class DataCollector(Worker):
             finalize_interval=dc_cfg.get("finalize_interval", 100),
             resume=bool(dc_cfg.get("resume", False)),
             streaming=bool(dc_cfg.get("streaming", False)),
-            pickle_action_key=dc_cfg.get("pickle_action_key"),
         )
         preexisting_episodes = int(getattr(env, "preexisting_episode_count", 0))
         # A resumed LeRobot shard may include failed episodes. Count old
@@ -382,19 +377,12 @@ class DataCollector(Worker):
         )
         replay_rollout, replay_obs = self._start_replay_rollout(obs)
 
-        hold_actions = get_env_attr(self.env, "get_hold_actions")
-        if get_env_attr(self.env, "teleop_owns_step_action", False):
-            hold_actions = None
         while (
             success_cnt < self.num_data_episodes and not self._stop_requested.is_set()
         ):
             iter_start = time.perf_counter()
-            # An exclusive teleop wrapper replaces the placeholder before stepping the robot.
-            action = (
-                hold_actions()
-                if hold_actions is not None
-                else np.zeros((1, self.action_dim))
-            )
+            # Teleop wrapper overrides this via info["intervene_action"].
+            action = np.zeros((1, self.action_dim))
             next_obs, reward, terminated, truncated, info = self.env.step(action)
             kb_event, kb_phase, record_reset, pre_record = self._recording_signals(info)
             if kb_event:
@@ -490,9 +478,6 @@ class DataCollector(Worker):
     version_base="1.1", config_path="config", config_name="realworld_collect_data"
 )
 def main(cfg):
-    preflight = cfg.runner.get("local_startup_check")
-    if preflight:
-        hydra.utils.get_method(preflight)(cfg)
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ComponentPlacement(cfg, cluster)
     env_placement = component_placement.get_strategy("env")

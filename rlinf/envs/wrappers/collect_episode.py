@@ -141,8 +141,6 @@ class CollectEpisode(gym.Wrapper):
         save_dir: Parent directory for collected episode data. Pickle episodes
             are written under ``save_dir/pickle_episode``, and LeRobot shards
             under ``save_dir/lerobot_dataset``.
-        pickle_action_key: Per-step info field with the executed action for pickle episodes.
-            The default records the action passed into the environment.
         rank: Worker rank for file naming in distributed settings. Defaults to 0.
         num_envs: Number of parallel environments. Defaults to 1.
         show_goal_site: Whether to show goal visualization in renders.
@@ -188,7 +186,6 @@ class CollectEpisode(gym.Wrapper):
         finalize_interval: int = 100,
         resume: bool = False,
         streaming: bool = False,
-        pickle_action_key: str | None = None,
     ):
         if isinstance(env, gym.Env):
             super().__init__(env)
@@ -212,9 +209,6 @@ class CollectEpisode(gym.Wrapper):
         self.num_envs = num_envs
         self.show_goal_site = show_goal_site
         self.export_format = export_format
-        self.pickle_action_key = (
-            pickle_action_key if export_format == "pickle_episode" else None
-        )
         self.robot_type = robot_type
         self.fps = fps
         self.only_success = only_success
@@ -577,12 +571,7 @@ class CollectEpisode(gym.Wrapper):
             else:
                 buf = self._buffers[env_idx]
                 buf["observations"].append(env_obs)
-                recorded_action = (
-                    self._copy(env_info[self.pickle_action_key])
-                    if self.pickle_action_key is not None
-                    else self._slice_copy(action, env_idx)
-                )
-                buf["actions"].append(recorded_action)
+                buf["actions"].append(self._slice_copy(action, env_idx))
                 buf["rewards"].append(self._slice_copy(reward, env_idx))
                 buf["terminated"].append(self._slice_copy(terminated, env_idx))
                 buf["truncated"].append(self._slice_copy(truncated, env_idx))

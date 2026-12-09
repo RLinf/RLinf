@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -199,105 +198,6 @@ class NativeArm:
             "low_speed": feedback.low_speed,
             "physical_feedback": physical,
         }
-
-    def prepare_collection_idle(self, confirm_release: Callable[[], bool]) -> bool:
-        """Check a passive session and release a verified stationary hold once."""
-        sdk = self._connected_sdk()
-        config = self._config
-        if self._owns_mode or not (
-            config.enable_hardware is True
-            and config.confirmed_estop is True
-            and config.confirmed_joint_mapping is True
-            and config.confirmed_robot_model == "CCS-680"
-        ):
-            raise PermissionError(
-                "Idle preflight requires an exclusive, confirmed CCS-680 session"
-            )
-
-        def check(feedback: ArmFeedback, physical: tuple, expected: tuple) -> bool:
-            max_speed = float(np.rad2deg(np.max(np.abs(feedback.dq_rad_s))))
-            still = all(feedback.low_speed) and max_speed <= 1.0
-            if (
-                feedback.arm_state != expected
-                or any(feedback.error_code)
-                or not all(physical)
-                or not np.all(np.isfinite(feedback.q_rad))
-                or not np.isfinite(max_speed)
-                or (expected == (3, 3) and not still)
-            ):
-                raise RuntimeError(
-                    f"Tianji preflight stopped: states={feedback.arm_state}, "
-                    f"errors={feedback.error_code}, physical={physical}, "
-                    f"low_speed={feedback.low_speed}, max_speed={max_speed:.2f} deg/s"
-                )
-            return still
-
-        def wait_for_idle_rest(feedback: ArmFeedback, physical: tuple) -> None:
-            deadline = time.monotonic() + min(3.0, self._timeout)
-            quiet_since = None
-            frames = (-1, -1)
-            while True:
-                now = time.monotonic()
-                if not check(feedback, physical, (0, 0)):
-                    quiet_since = None
-                elif all(
-                    a != b for a, b in zip(feedback.frame_serial, frames, strict=True)
-                ):
-                    if quiet_since is None:
-                        quiet_since = now
-                        start_q = feedback.q_rad.copy()
-                    elif np.max(np.abs(feedback.q_rad - start_q)) > np.deg2rad(0.25):
-                        quiet_since = now
-                        start_q = feedback.q_rad.copy()
-                    elif now - quiet_since >= 0.25:
-                        return
-                    frames = feedback.frame_serial
-                if now >= deadline:
-                    speed = np.rad2deg(np.max(np.abs(feedback.dq_rad_s)))
-                    raise TimeoutError(
-                        f"Tianji idle feedback did not settle; max_speed={speed:.2f} deg/s"
-                    )
-                time.sleep(0.02)
-                feedback, physical = self._sample()
-
-        feedback, physical = self._wait_advancing()
-        if feedback.arm_state == (0, 0):
-            wait_for_idle_rest(feedback, physical)
-            return False
-
-        check(feedback, physical, (3, 3))
-        sdk.wait_for_startup_feedback(min(self._timeout, 1.0), require_impedance=True)
-        if not confirm_release():
-            raise RuntimeError("Tianji hold release cancelled; collection stopped")
-
-        reference = feedback.q_rad.copy()
-        frames = self._frames
-        started = time.monotonic()
-        while True:
-            feedback, physical = self._sample()
-            check(feedback, physical, (3, 3))
-            if np.max(np.abs(feedback.q_rad - reference)) > np.deg2rad(0.25):
-                raise RuntimeError(
-                    "Tianji joints moved during the hold check; release cancelled"
-                )
-            if time.monotonic() - started >= 0.5:
-                if any(
-                    a == b for a, b in zip(feedback.frame_serial, frames, strict=True)
-                ):
-                    raise RuntimeError(
-                        "Tianji preflight requires fresh feedback on both arms"
-                    )
-                break
-            time.sleep(0.02)
-        sdk.wait_for_startup_feedback(min(self._timeout, 1.0), require_impedance=True)
-        feedback, physical = self._sample()
-        check(feedback, physical, (3, 3))
-        if np.max(np.abs(feedback.q_rad - reference)) > np.deg2rad(0.25):
-            raise RuntimeError("Tianji joints moved before release; collection stopped")
-        sdk.set_idle()
-        feedback, physical = self._wait_advancing()
-        wait_for_idle_rest(feedback, physical)
-        return True
 
     def stationary_idle_joints(self) -> np.ndarray:
         """Read the joint angles after both idle arms have settled."""

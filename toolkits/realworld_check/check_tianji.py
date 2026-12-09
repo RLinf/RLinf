@@ -18,86 +18,17 @@ import argparse
 import json
 import os
 import signal
-import sys
 import time
 from pathlib import Path
 from types import FrameType
-
-from omegaconf import DictConfig
 
 from rlinf.robotics.parts.claims import DeviceClaim
 from rlinf.robotics.parts.tianji.arm import NativeArm
 from rlinf.robotics.parts.tianji.device import (
     TianjiDevice,
     load_profile,
-    require_das_devices,
     require_sdk_port,
 )
-
-
-def prepare_local_collection(cfg: DictConfig) -> None:
-    """Verify the local real Tianji controller before the Ray driver starts."""
-    if cfg.env.eval.override_cfg.is_dummy:
-        return
-    placement = cfg.cluster.component_placement.env
-    groups = [g for g in cfg.cluster.node_groups if g.label == placement.node_group]
-    if (
-        cfg.cluster.num_nodes != 1
-        or len(groups) != 1
-        or groups[0].node_ranks != 0
-        or groups[0].hardware.type != "Tianji"
-        or len(groups[0].hardware.configs) != 1
-    ):
-        raise ValueError(
-            "Tianji local preflight requires a single local Tianji station"
-        )
-    hw = groups[0].hardware.configs[0]
-    if hw.node_rank != 0 or not (
-        hw.enable_hardware is True
-        and hw.confirmed_estop is True
-        and hw.confirmed_joint_mapping is True
-        and hw.confirmed_robot_model == "CCS-680"
-    ):
-        raise PermissionError("Tianji preflight requires the confirmed local CCS-680")
-    device = TianjiDevice(
-        hw.runtime_dir,
-        hw.profile_path,
-        hw.enable_hardware,
-        hw.confirmed_estop,
-        hw.confirmed_joint_mapping,
-        hw.confirmed_robot_model,
-    )
-    if not device.runtime_dir:
-        raise ValueError("Set TIANJI_SDK_ROOT or runtime_dir for the station")
-
-    def confirm_release() -> bool:
-        if not sys.stdin.isatty():
-            raise RuntimeError(
-                "双臂仍在持位。请在 NUC 的交互终端运行采集命令，确认后才能解除持位。"
-            )
-        answer = input(
-            "双臂仍在持位，退出持位会解除支撑。请确认双臂静止、无悬吊负载、"
-            "工作区无人、急停可用且无其他控制端。确认后输入 IDLE 并回车，其他输入取消："
-        )
-        return answer.strip() == "IDLE"
-
-    with DeviceClaim(
-        f"tianji:{device.profile['robot_ip']}", "Tianji collection preflight"
-    ):
-        require_sdk_port()
-        require_das_devices(device.profile)
-        arm = NativeArm(str(Path(device.runtime_dir) / "arm_sdk"), device.profile)
-        try:
-            arm.open()
-            released = arm.prepare_collection_idle(confirm_release)
-            print(
-                "双臂已退出持位，已读回空闲。"
-                if released
-                else "双臂已空闲，启动预检通过。",
-                flush=True,
-            )
-        finally:
-            arm.close()
 
 
 def main() -> None:

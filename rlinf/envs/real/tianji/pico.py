@@ -307,8 +307,6 @@ class TianjiPicoMapper:
 class TianjiPicoWrapper(gym.Wrapper):
     """Drive a native Tianji environment with one shared dual-hand PICO stream."""
 
-    teleop_owns_step_action = True
-
     def __init__(self, env: gym.Env, *, config: Mapping[str, Any]) -> None:
         super().__init__(env)
         cfg = TianjiPicoConfig(**config)

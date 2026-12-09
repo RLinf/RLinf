@@ -43,7 +43,6 @@ runner:
     project_name: rlinf
     experiment_name: tianji_pico
     logger_backends: []
-  local_startup_check: toolkits.realworld_check.check_tianji.prepare_local_collection
   num_data_episodes: 20
   record_task_description: false
 
@@ -104,4 +103,3 @@ env:
       only_success: true
       robot_type: tianji
       fps: ${env.eval.override_cfg.step_frequency}
-      pickle_action_key: accepted_action
