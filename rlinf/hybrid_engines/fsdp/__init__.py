@@ -17,9 +17,9 @@ import torch
 from packaging import version
 
 try:
-    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor import DTensor, Replicate
 except ImportError:
-    from torch.distributed._tensor import DTensor  # noqa: F401
+    from torch.distributed._tensor import DTensor, Replicate  # noqa: F401
 
 if version.parse(torch.__version__) >= version.parse("2.6.0"):
     from torch.distributed.fsdp import (
