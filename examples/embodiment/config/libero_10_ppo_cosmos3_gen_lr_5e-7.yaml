@@ -94,7 +94,7 @@ env:
 
 rollout:
   group_name: RolloutGroup
-  generation_backend: huggingface
+  rollout_backend: huggingface
   recompute_logprobs: false
   collect_prev_infos: true
   collect_final_values: true
@@ -109,15 +109,6 @@ rollout:
 
 actor:
   group_name: ActorGroup
-  model:
-    is_lora: true
-    lora_rank: 16
-    lora_target_scope: cosmos3_moe_gen
-    lr_multipliers:
-      moe_gen: 5
-    keys_to_select:
-      # All 28 generation blocks and the final generation norm.
-      - moe_gen
   training_backend: fsdp
   micro_batch_size: 128
   global_batch_size: 2048
@@ -155,7 +146,6 @@ actor:
 weight_syncer:
   bucket:
     bucket_dtype: bf16
-    validate_keys: true
 
 reward:
   use_reward_model: false

@@ -3,13 +3,9 @@
 # Source this file from the PPO checkout; no dependencies or weights are installed.
 _wam_ppo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 _wam_ppo_venv="${COSMOS3_PPO_VENV:-/mnt/public/rhy/cosmos_dagger/RLinf/.venv}"
-if [[ ! -f "$_wam_ppo_venv/bin/activate" ]]; then
-    printf 'WAM PPO environment not found: %s\n' "$_wam_ppo_venv" >&2
-    return 1
-fi
 # The shared venv activation hook overwrites GLVND's vendor list.
 _wam_ppo_egl_vendors="${__EGL_VENDOR_LIBRARY_FILENAMES:-}"
-source "$_wam_ppo_venv/bin/activate"
+source "$_wam_ppo_venv/bin/activate" || return 1
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-12.4}"
 export PATH="$VIRTUAL_ENV/bin:$CUDA_HOME/bin:$VIRTUAL_ENV/system-libs/usr/bin:$VIRTUAL_ENV/system-libs/bin:$PATH"
@@ -17,45 +13,37 @@ export PYTHONPATH="$_wam_ppo_root"
 export LD_LIBRARY_PATH="$VIRTUAL_ENV/system-libs/usr/lib/x86_64-linux-gnu:$VIRTUAL_ENV/system-libs/lib/x86_64-linux-gnu:$VIRTUAL_ENV/system-libs/usr/lib:$VIRTUAL_ENV/system-libs/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export __EGL_VENDOR_LIBRARY_FILENAMES="${_wam_ppo_egl_vendors:-$VIRTUAL_ENV/system-libs/usr/share/glvnd/egl_vendor.d/10_nvidia.json:$VIRTUAL_ENV/system-libs/usr/share/glvnd/egl_vendor.d/50_mesa.json}"
 unset _wam_ppo_egl_vendors
-# Probe the job container before Ray spawns LIBERO. PyOpenGL selects a platform
-# at import time, so EGL and the software fallback need separate processes.
-if [[ ${MUJOCO_GL:-egl} != osmesa ]] && MUJOCO_GL=egl PYOPENGL_PLATFORM=egl "$VIRTUAL_ENV/bin/python" - <<'PY'
+# Ray captures the renderer when it starts. Use OSMesa when a worker's GPU
+# has no usable NVIDIA EGL display.
+if [[ ${MUJOCO_GL:-egl} != osmesa ]] && MUJOCO_GL=egl PYOPENGL_PLATFORM=egl "$VIRTUAL_ENV/bin/python" - <<'EGL'
 import os
-import sys
 
-try:
-    from mujoco.egl import create_initialized_egl_device_display, egl_ext
-    from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
-    from torch.cuda import device_count
+from mujoco.egl import create_initialized_egl_device_display, egl_ext
+from torch.cuda import device_count
 
-    gpu_ids = NvidiaGPUManager.get_visible_devices() or range(device_count())
-    if not gpu_ids:
-        raise RuntimeError("no visible CUDA devices")
-    for gpu in gpu_ids:
-        # Use the same CUDA-to-EGL mapping as the environment workers.
-        index = NvidiaGPUManager.get_egl_device_id(gpu)
-        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(gpu if index is None else index)
-        display = create_initialized_egl_device_display()
-        if not display:
-            raise RuntimeError(f"cannot initialize an EGL display for CUDA device {gpu}")
-        try:
-            if egl_ext.eglQueryString(display, egl_ext.EGL_VENDOR) != b"NVIDIA":
-                raise RuntimeError(f"no NVIDIA EGL display for CUDA device {gpu}")
-        finally:
-            egl_ext.eglTerminate(display)
-except Exception as exc:
-    sys.exit(f"[Cosmos3 PPO] GPU rendering unavailable: {exc}")
-PY
+from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
+
+devices = NvidiaGPUManager.get_visible_devices() or range(device_count())
+for device in devices:
+    index = NvidiaGPUManager.get_egl_device_id(device)
+    os.environ["MUJOCO_EGL_DEVICE_ID"] = str(device if index is None else index)
+    display = create_initialized_egl_device_display()
+    if not display:
+        raise SystemExit(1)
+    vendor = egl_ext.eglQueryString(display, egl_ext.EGL_VENDOR)
+    egl_ext.eglTerminate(display)
+    if vendor != b"NVIDIA":
+        raise SystemExit(1)
+raise SystemExit(0 if devices else 1)
+EGL
 then
-    export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl
-    printf '[Cosmos3 PPO] LIBERO renderer: NVIDIA EGL\n'
+    export MUJOCO_GL=egl
 else
     unset MUJOCO_EGL_DEVICE_ID EGL_DEVICE_ID
-    export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa
-    # LIBERO already runs one simulator per process.
+    export MUJOCO_GL=osmesa
     export LP_NUM_THREADS="${LP_NUM_THREADS:-1}"
-    printf '[Cosmos3 PPO] LIBERO renderer: OSMesa (CPU)\n'
 fi
+export PYOPENGL_PLATFORM="$MUJOCO_GL"
 export ROBOT_PLATFORM=LIBERO
 export LIBERO_CONFIG_PATH="$VIRTUAL_ENV/libero_config"
 export LIBERO_ASSET_PATH=/mnt/public/rhy/WAM_create/third_party/LIBERO/libero/libero/assets
