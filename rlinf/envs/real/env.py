@@ -368,6 +368,12 @@ class RealWorldEnv(gym.Env):
         obs = self._wrap_obs(raw_obs)
         step_reward = self._calc_step_reward(_reward)
         success_current_step = np.isclose(step_reward, 1.0)
+        if "success" in infos:
+            # A task that reports success explicitly is believed even when its
+            # reward is shaped (dense rewards never reach 1.0).
+            reported = np.asarray(infos["success"], dtype=bool)
+            reported &= np.asarray(infos.get("_success", True), dtype=bool)
+            success_current_step = success_current_step | reported
         intervene_flag = np.zeros(self.num_envs, dtype=bool)
         if "intervene_action" in infos:
             for env_id in range(self.num_envs):

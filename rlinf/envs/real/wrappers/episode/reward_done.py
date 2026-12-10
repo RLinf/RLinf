@@ -36,6 +36,8 @@ class BaseKeyboardRewardDoneWrapper(KeyboardSession):
         last_intervened, updated_reward, updated_terminated = self.reward_terminated()
         if last_intervened or self.reward_mode == "always_replace":
             reward = updated_reward
+            # The operator's rating replaces the task's, success included.
+            info["success"] = float(reward) == 1.0
         return observation, reward, updated_terminated, truncated, info
 
     def reward_terminated(

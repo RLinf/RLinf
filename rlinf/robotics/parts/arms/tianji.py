@@ -33,6 +33,7 @@ goal that is still running.
 """
 
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -68,7 +69,25 @@ TIANJI_MAX_JOINT_VELOCITY = 3.1416
 #: ``action_msgs/GoalStatus`` codes a goal result reports.
 _STATUS_SUCCEEDED = 4
 _STATUS_CANCELED = 5
-_STATUS_ABORTED = 6
+
+
+_ROS_NAME_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def canonical_ros_name(name: str) -> str:
+    """Return ``name`` as the absolute ROS name a root-namespace node resolves.
+
+    ``a/b``, ``/a/b`` and ``//a/b/`` all name ``/a/b``. Private (``~``) and
+    substitution (``{}``) names are refused; they resolve per node, so two
+    arms would not agree on what they name.
+    """
+    tokens = [token for token in str(name).split("/") if token]
+    if not tokens or not all(_ROS_NAME_TOKEN.fullmatch(t) for t in tokens):
+        raise ValueError(
+            f"{name!r} is not a ROS name made of letters, digits, and '_' "
+            "separated by '/'."
+        )
+    return "/" + "/".join(tokens)
 
 
 def tianji_joint_names(side: str) -> tuple[str, ...]:
@@ -141,6 +160,10 @@ class TianjiROS2Arm(BaseArm):
     #: How long disconnecting waits to confirm running goals were canceled.
     TEARDOWN_CONFIRM_TIMEOUT: ClassVar[float] = 5.0
 
+    #: Further wait, after :attr:`TEARDOWN_CONFIRM_TIMEOUT`, for goals still
+    #: unanswered or unconfirmed; only this node can still cancel them.
+    TEARDOWN_GRACE_PERIOD: ClassVar[float] = 30.0
+
     #: Settings ``declare`` forwards to the constructor.
     _SETTINGS: ClassVar[tuple[str, ...]] = (
         "side",
@@ -181,7 +204,8 @@ class TianjiROS2Arm(BaseArm):
             )
         self._speed = min(float(speed), TIANJI_MAX_JOINT_VELOCITY)
         self._step_goal_time = float(step_goal_time)
-        self._trajectory_action = (
+        # Canonical, so two spellings of one action share one claim.
+        self._trajectory_action = canonical_ros_name(
             trajectory_action or f"/{side}_arm_controller/follow_joint_trajectory"
         )
         self._joint_states_topic = joint_states_topic
@@ -193,6 +217,9 @@ class TianjiROS2Arm(BaseArm):
         self._latest_lock = threading.Lock()
         self._latest: Optional[tuple[np.ndarray, np.ndarray]] = None
         self._latest_stamp: Optional[float] = None
+        self._warned_malformed = False
+        #: Settling reads only joint states received after this instant.
+        self._settle_after = 0.0
 
         self._goal_lock = threading.Lock()
         #: Goal counter; a response or result from an older goal than the
@@ -269,12 +296,17 @@ class TianjiROS2Arm(BaseArm):
         try:
             from control_msgs.action import FollowJointTrajectory
             from rclpy.action import ActionClient
+            from rclpy.qos import qos_profile_sensor_data
             from sensor_msgs.msg import JointState
 
             self._goal_cls = FollowJointTrajectory
             node = self._session.open()
+            # Best effort accepts both reliable and best-effort publishers.
             node.create_subscription(
-                JointState, self._joint_states_topic, self._on_joint_states, 10
+                JointState,
+                self._joint_states_topic,
+                self._on_joint_states,
+                qos_profile_sensor_data,
             )
             self._action = ActionClient(
                 node, FollowJointTrajectory, self._trajectory_action
@@ -295,7 +327,11 @@ class TianjiROS2Arm(BaseArm):
         return self._session.node
 
     def _release(self, device: Any) -> None:
-        """Cancel running goals, then tear the node down; also unwinds a failed open."""
+        """Cancel running goals, then tear the node down; also unwinds a failed open.
+
+        The node and the claim are released only once every goal is stopped,
+        or the grace period ends, since only this node can still cancel them.
+        """
         try:
             # Cancel before the executor that carries the cancel stops.
             self._cancel_goals()
@@ -321,13 +357,32 @@ class TianjiROS2Arm(BaseArm):
         if not all(name in index for name in self._joint_names):
             return
         rows = [index[name] for name in self._joint_names]
-        positions = np.array([msg.position[i] for i in rows], dtype=float)
-        # A driver may leave velocity empty.
-        velocities = (
-            np.array([msg.velocity[i] for i in rows], dtype=float)
-            if len(msg.velocity)
-            else np.zeros(self.DOF)
-        )
+        # JointState arrays are empty or as long as ``name``; anything else,
+        # or a non-finite reading, is dropped and ages the feed into a fault.
+        count = len(msg.name)
+        malformed = len(msg.position) != count or len(msg.velocity) not in (0, count)
+        if not malformed:
+            positions = np.array([msg.position[i] for i in rows], dtype=float)
+            velocities = (
+                np.array([msg.velocity[i] for i in rows], dtype=float)
+                if len(msg.velocity)
+                else np.zeros(self.DOF)
+            )
+            malformed = not (
+                np.all(np.isfinite(positions)) and np.all(np.isfinite(velocities))
+            )
+        if malformed:
+            if not self._warned_malformed:
+                self._warned_malformed = True
+                self._logger.warning(
+                    "Tianji %s arm is ignoring malformed joint_states (%d names, "
+                    "%d positions, %d velocities, or non-finite values).",
+                    self._side,
+                    count,
+                    len(msg.position),
+                    len(msg.velocity),
+                )
+            return
         with self._latest_lock:
             self._latest = (positions, velocities)
             self._latest_stamp = time.monotonic()
@@ -411,8 +466,9 @@ class TianjiROS2Arm(BaseArm):
         """Move to a rest pose, returning once the arm has stopped.
 
         The move takes at least ``duration`` and is slowed further so no joint
-        exceeds ``max_velocity``. Raises ``RuntimeError`` if the goal is
-        rejected, not acknowledged, late, or finishes unsuccessfully.
+        exceeds ``max_velocity``, capped at the URDF velocity limit. Raises
+        ``RuntimeError`` if the goal is rejected, not acknowledged, late, or
+        finishes unsuccessfully.
         """
         duration = float(duration)
         max_velocity = float(max_velocity)
@@ -422,12 +478,52 @@ class TianjiROS2Arm(BaseArm):
             raise ValueError(
                 f"max_velocity must be finite and positive, got {max_velocity}."
             )
+        max_velocity = min(max_velocity, TIANJI_MAX_JOINT_VELOCITY)
         self._check_goal_error()
         target = self._clip_target(positions)
         current = self._fresh_joint_position()
         distance = float(np.max(np.abs(target - current)))
         self._send_goal_blocking(target, max(duration, distance / max_velocity, 1.0))
+        # A reading cached before the goal finished would settle at once on
+        # the pose the arm was leaving.
+        self._settle_after = time.monotonic()
         self.wait_until_still(duration)
+
+    def _joint_reading(self) -> np.ndarray:
+        """Joint positions from the first joint state newer than the last read.
+
+        Two polls of one cached message would look like an arm at rest, so
+        each settle poll waits for a new message, refusing a stalled feed.
+        """
+        deadline = time.monotonic() + self.STATE_STALE_AFTER
+        while True:
+            with self._latest_lock:
+                latest, stamp = self._latest, self._latest_stamp
+            if latest is not None and stamp is not None and stamp > self._settle_after:
+                self._settle_after = stamp
+                return latest[0].copy()
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Tianji {self._side} arm received no new "
+                    f"{self._joint_states_topic} within "
+                    f"{self.STATE_STALE_AFTER:.1f}s while settling; refusing to "
+                    "report a stale pose."
+                )
+            time.sleep(0.005)
+
+    def begin_disconnect(self) -> None:
+        """Latch shutdown and ask the controller to cancel goals, without waiting.
+
+        From here the arm sends no new goal and cancels any goal accepted
+        late, until it reconnects. :class:`~rlinf.robotics.robots.TianjiRobot`
+        calls this on both arms before either teardown waits, so one slow
+        teardown never leaves the other arm free to start moving.
+        """
+        with self._goal_lock:
+            self._shutting_down = True
+            handles = [self._active_goal] if self._active_goal is not None else []
+            handles.extend(self._canceling.values())
+        self._request_cancel(handles)
 
     def is_robot_up(self) -> bool:
         """Whether the node is open and this arm's joints are reported freshly."""
@@ -520,19 +616,33 @@ class TianjiROS2Arm(BaseArm):
         handle = future.result()
         superseded = False
         with self._goal_lock:
-            self._pending.pop(id(future), None)
+            entry = self._pending.pop(id(future), None)
+            # Past its deadline the next command already faulted on it, so a
+            # late answer must neither run a stale target nor clear that fault.
+            late = entry is not None and time.monotonic() > entry[2]
             if handle.accepted:
                 # Accepted after a newer goal, it would preempt that goal on the
                 # controller, so it is canceled instead of installed.
                 superseded = (
-                    self._shutting_down or generation < self._accepted_generation
+                    late
+                    or self._shutting_down
+                    or generation < self._accepted_generation
                 )
                 if superseded:
                     self._canceling[id(handle)] = handle
                 else:
                     self._accepted_generation = generation
                     self._active_goal = handle
+        if late:
+            self._record_goal_error(
+                generation,
+                f"Tianji {self._side} goal to {target.tolist()} was acknowledged "
+                f"after {self.GOAL_ACK_TIMEOUT:.1f}s"
+                + ("; a cancel was requested." if handle.accepted else "."),
+            )
         if not handle.accepted:
+            if late:
+                return
             self._record_goal_error(
                 generation,
                 f"Tianji {self._side} goal to {target.tolist()} was rejected by "
@@ -541,16 +651,46 @@ class TianjiROS2Arm(BaseArm):
         elif superseded:
             handle.cancel_goal_async()
             handle.get_result_async().add_done_callback(
-                lambda _: self._forget_canceling(handle)
+                lambda done: self._on_canceled_result(handle, done, generation, target)
             )
         else:
             handle.get_result_async().add_done_callback(
                 lambda done: self._on_goal_result(done, generation, target)
             )
 
-    def _forget_canceling(self, handle: Any) -> None:
+    def _retire_late_goal(self, future: Any, generation: int, target: Any) -> None:
+        """Cancel a blocking goal accepted after its caller gave up on it."""
+        handle = future.result()
+        with self._goal_lock:
+            # A disconnect may already have dropped the entry after its wait
+            # timed out; an accepted goal is canceled all the same.
+            self._pending.pop(id(future), None)
+            if not handle.accepted:
+                return
+            self._canceling[id(handle)] = handle
+        handle.cancel_goal_async()
+        handle.get_result_async().add_done_callback(
+            lambda done: self._on_canceled_result(handle, done, generation, target)
+        )
+
+    def _on_canceled_result(
+        self, handle: Any, future: Any, generation: int, target: Any
+    ) -> None:
+        """Retire a goal whose cancel was requested, and report it if it ran.
+
+        A goal that ended other than canceled finished, or failed, before the
+        cancel reached it, so the arm may have moved toward a stale target.
+        """
         with self._goal_lock:
             self._canceling.pop(id(handle), None)
+        status = future.result().status
+        if status != _STATUS_CANCELED:
+            self._record_goal_error(
+                generation,
+                f"Tianji {self._side} goal to {np.asarray(target).tolist()} "
+                f"ended with status={status} before its requested cancel took "
+                "effect; the arm may have moved toward it.",
+            )
 
     def _on_goal_result(self, future: Any, generation: int, target: Any) -> None:
         """Record a step goal's failure unless a newer goal replaced it."""
@@ -564,8 +704,8 @@ class TianjiROS2Arm(BaseArm):
     def _goal_failure(self, result: Any, target: Any) -> tuple[Optional[str], bool]:
         """Return ``(why the goal failed or None, whether it was canceled)``.
 
-        A preempted goal finishes canceled or aborted, depending on the
-        controller.
+        A joint trajectory controller ends a preempted goal canceled; an
+        aborted goal is a real failure, such as a tolerance violation.
         """
         status = result.status
         error_code = result.result.error_code
@@ -574,32 +714,44 @@ class TianjiROS2Arm(BaseArm):
         return (
             f"Tianji {self._side} goal to {np.asarray(target).tolist()} finished "
             f"unsuccessfully (status={status}, error_code={error_code}).",
-            status in (_STATUS_CANCELED, _STATUS_ABORTED),
+            status == _STATUS_CANCELED,
         )
 
     def _record_goal_error(
         self, generation: int, message: str, is_cancellation: bool = False
     ) -> None:
-        """Keep a step goal's failure for the next command to raise."""
+        """Keep a step goal's failure for the next command to raise.
+
+        A cancellation of a goal older than the newest accepted one is that
+        goal being preempted, so it is not kept. A rejection or abort always
+        is, and is not overwritten by a cancellation.
+        """
         with self._goal_lock:
-            if self._shutting_down or generation < self._accepted_generation:
+            if self._shutting_down:
                 return
-            if self._goal_error is None or generation >= self._goal_error[0]:
+            if is_cancellation and generation < self._accepted_generation:
+                return
+            current = self._goal_error
+            if (
+                current is None
+                or (current[2] and not is_cancellation)
+                or (current[2] == is_cancellation and generation >= current[0])
+            ):
                 self._goal_error = (generation, message, is_cancellation)
         self._logger.error(message)
 
     def _check_goal_error(self) -> None:
         """Raise a failure an earlier step goal recorded, then clear it.
 
-        A failure is dropped once a newer goal is accepted. A cancellation
-        waits while a newer goal is still pending, since that goal most likely
-        preempted it.
+        A cancellation is dropped once a newer goal is accepted, and waits
+        while a newer goal is still pending, since that goal most likely
+        preempted it. A rejection or abort is always raised.
         """
         with self._goal_lock:
             if self._goal_error is None:
                 return
             generation, message, is_cancellation = self._goal_error
-            if self._accepted_generation > generation:
+            if is_cancellation and self._accepted_generation > generation:
                 self._goal_error = None
                 return
             if is_cancellation and any(
@@ -613,7 +765,10 @@ class TianjiROS2Arm(BaseArm):
         """Send a goal and wait until it finishes successfully, or raise."""
         future, generation = self._submit(target, time_from_start)
         if not ROS2NodeSession.wait(future, timeout=self.GOAL_ACK_TIMEOUT):
-            # Left pending, so a disconnect still cancels a late acceptance.
+            # Left pending until it resolves, so a disconnect still cancels it.
+            future.add_done_callback(
+                lambda done: self._retire_late_goal(done, generation, target)
+            )
             raise RuntimeError(
                 f"Tianji {self._side} goal to {target.tolist()} was not "
                 f"acknowledged within {self.GOAL_ACK_TIMEOUT:.0f}s."
@@ -626,27 +781,40 @@ class TianjiROS2Arm(BaseArm):
             if accepted and not disconnecting:
                 self._accepted_generation = max(self._accepted_generation, generation)
                 self._active_goal = handle
+            elif accepted:
+                # Tracked in the same step that retires the send, so a
+                # disconnect never sees it as neither pending nor canceling.
+                self._canceling[id(handle)] = handle
         if not accepted:
             raise RuntimeError(
                 f"Tianji {self._side} goal to {target.tolist()} was rejected by "
                 "the controller."
             )
         if disconnecting:
-            handle.cancel_goal_async()
+            self._cancel_tracked(handle)
             raise RuntimeError(f"Tianji {self._side} arm disconnected mid-goal.")
 
         result_future = handle.get_result_async()
         if not ROS2NodeSession.wait(
             result_future, timeout=time_from_start + self.RESULT_TIMEOUT_MARGIN
         ):
-            self._stop_goals([handle], time.monotonic() + self.TEARDOWN_CONFIRM_TIMEOUT)
+            # Tracked until it really ends, so a disconnect cancels it again
+            # if the controller ignores this cancel.
             with self._goal_lock:
                 if self._active_goal is handle:
                     self._active_goal = None
+                self._canceling[id(handle)] = handle
+            result_future.add_done_callback(
+                lambda done: self._on_canceled_result(handle, done, generation, target)
+            )
+            self._await_cancel(
+                self._request_cancel([handle]),
+                time.monotonic() + self.TEARDOWN_CONFIRM_TIMEOUT,
+            )
             raise RuntimeError(
                 f"Tianji {self._side} goal to {target.tolist()} did not finish "
                 f"within {time_from_start + self.RESULT_TIMEOUT_MARGIN:.0f}s; "
-                "it was canceled."
+                "a cancel was requested."
             )
         with self._goal_lock:
             if self._active_goal is handle:
@@ -656,42 +824,75 @@ class TianjiROS2Arm(BaseArm):
             raise RuntimeError(message)
 
     def _cancel_goals(self) -> None:
-        """Cancel the running goal and any accepted while disconnecting.
+        """Cancel every goal and wait until none is unanswered or unconfirmed.
 
-        One deadline bounds every wait; a timeout is logged because the arm
-        may still be moving after the claim is released.
+        Known goals are canceled at once; an unanswered send is canceled the
+        moment it is accepted. Goals stay tracked until the controller
+        reports them ended.
         """
         with self._goal_lock:
             self._shutting_down = True
             handles = [self._active_goal] if self._active_goal is not None else []
             handles.extend(self._canceling.values())
-            pending = [future for future, _, _ in self._pending.values()]
             self._active_goal = None
-            self._canceling = {}
-            self._pending = {}
             self._generation += 1
+            for handle in handles:
+                self._canceling[id(handle)] = handle
         if self._action is None:
             return
-        deadline = time.monotonic() + self.TEARDOWN_CONFIRM_TIMEOUT
-        for future in pending:
-            if not ROS2NodeSession.wait(future, max(0.0, deadline - time.monotonic())):
-                self._logger.error(
-                    "Tianji %s goal was not acknowledged while disconnecting; it "
-                    "may still be accepted and run.",
-                    self._side,
-                )
-                continue
-            handle = future.result()
-            if handle.accepted:
-                handles.append(handle)
-        self._stop_goals(handles, deadline)
+        # An unanswered send is retired, and canceled if accepted, by its own
+        # response handler, which sees the shutdown latched above.
+        for handle in handles:
+            self._cancel_tracked(handle)
+        if self._wait_until_stopped(self.TEARDOWN_CONFIRM_TIMEOUT):
+            return
+        self._logger.warning(
+            "Tianji %s arm has goals still unanswered or unconfirmed after %.1fs; "
+            "waiting up to %.0fs more before closing its ROS2 node.",
+            self._side,
+            self.TEARDOWN_CONFIRM_TIMEOUT,
+            self.TEARDOWN_GRACE_PERIOD,
+        )
+        if not self._wait_until_stopped(self.TEARDOWN_GRACE_PERIOD):
+            self._logger.error(
+                "Tianji %s arm could not confirm its goals stopped; the arm may "
+                "still be moving.",
+                self._side,
+            )
 
-    def _stop_goals(self, handles: list[Any], deadline: float) -> None:
-        """Cancel every handle, then wait for each to reach a terminal state."""
+    def _cancel_tracked(self, handle: Any) -> None:
+        """Cancel a handle in :attr:`_canceling`; it leaves once it has ended."""
+        handle.cancel_goal_async()
+        handle.get_result_async().add_done_callback(
+            lambda _: self._forget_canceling(handle)
+        )
+
+    def _forget_canceling(self, handle: Any) -> None:
+        with self._goal_lock:
+            self._canceling.pop(id(handle), None)
+
+    def _wait_until_stopped(self, timeout: float) -> bool:
+        """Wait until no send is unanswered and no cancel is unconfirmed."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._goal_lock:
+                if not self._pending and not self._canceling:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+    @staticmethod
+    def _request_cancel(handles: list[Any]) -> list[Any]:
+        """Ask the controller to cancel each handle; return their result futures."""
         results = []
         for handle in handles:
             handle.cancel_goal_async()
             results.append(handle.get_result_async())
+        return results
+
+    def _await_cancel(self, results: list[Any], deadline: float) -> None:
+        """Wait for each canceled goal to reach a terminal state."""
         for result in results:
             if not ROS2NodeSession.wait(result, max(0.0, deadline - time.monotonic())):
                 self._logger.error(

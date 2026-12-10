@@ -1365,17 +1365,35 @@ def tianji_ros2() -> dict[str, types.ModuleType]:
     #: Test hooks: whether the controller accepts a goal, the status a goal
     #: finishes with (4 succeeded, 5 canceled, 6 aborted), whether the
     #: accept/reject decision ever arrives, whether a goal finishes on its own
-    #: or keeps running until canceled or preempted, and whether the driver
-    #: keeps publishing joint states.
+    #: or keeps running until canceled or preempted, whether the driver
+    #: keeps publishing joint states, and whether a cancel request ends a goal.
     behavior = {
         "accept": True,
         "status": 4,
         "acknowledge": True,
         "finish": True,
         "publish": True,
+        "cancelable": True,
+        # None, or how published readings break: "short" positions,
+        # "partial_velocity", or "nan" positions.
+        "malformed": None,
+        # Status a goal ends with when a newer goal preempts it.
+        "preempt_status": 5,
+        # Seconds between joint_states messages.
+        "publish_period": 0.05,
     }
+    #: ``(topic, qos)`` of every subscription created.
+    subscriptions: list[Any] = []
+    #: Contexts sessions created, and shutdowns of the default context.
+    contexts: list[Any] = []
+    default_shutdowns: list[Any] = []
     #: Goal handles the backend asked to cancel.
     canceled: list[Any] = []
+    #: Sends held back while ``acknowledge`` is off: ``(client, goal, future)``.
+    unacknowledged: list[Any] = []
+    #: Goals the controller accepted after their client's node was destroyed:
+    #: they run, and nothing is left to cancel them.
+    orphaned: list[Any] = []
 
     def _result(status: int) -> Any:
         return types.SimpleNamespace(
@@ -1383,30 +1401,38 @@ def tianji_ros2() -> dict[str, types.ModuleType]:
         )
 
     class _Future:
+        """Completion and callback registration share a lock, as in rclpy."""
+
         def __init__(self, result: Any = None, done: bool = True) -> None:
+            self._lock = threading.Lock()
             self._result = result
             self._done = done
             self._callbacks: list[Any] = []
 
         def done(self) -> bool:
-            return self._done
+            with self._lock:
+                return self._done
 
         def result(self) -> Any:
-            return self._result
+            with self._lock:
+                return self._result
 
         def set_result(self, result: Any) -> None:
-            if self._done:
-                return
-            self._result, self._done = result, True
-            for callback in self._callbacks:
+            with self._lock:
+                if self._done:
+                    return
+                self._result, self._done = result, True
+                callbacks, self._callbacks = self._callbacks, []
+            for callback in callbacks:
                 callback(self)
 
         def add_done_callback(self, callback: Any) -> None:
             # rclpy runs the callback at once for an already-done future.
-            if self._done:
-                callback(self)
-            else:
-                self._callbacks.append(callback)
+            with self._lock:
+                if not self._done:
+                    self._callbacks.append(callback)
+                    return
+            callback(self)
 
     class _GoalHandle:
         def __init__(self, accepted: bool, goal: Any) -> None:
@@ -1421,19 +1447,21 @@ def tianji_ros2() -> dict[str, types.ModuleType]:
         def get_result_async(self) -> _Future:
             return self._finished
 
-        def end(self) -> None:
-            """Finish canceled from another thread, as rclpy's executor does."""
+        def end(self, status: int = 5) -> None:
+            """Finish from another thread, as rclpy's executor does."""
             threading.Thread(
-                target=self._finished.set_result, args=(_result(5),), daemon=True
+                target=self._finished.set_result, args=(_result(status),), daemon=True
             ).start()
 
         def cancel_goal_async(self) -> _Future:
             canceled.append(self)
-            self.end()
+            if behavior["cancelable"]:
+                self.end()
             return _Future(types.SimpleNamespace(return_code=0))
 
     class ActionClient:
         def __init__(self, node: Any, action_type: Any, name: str) -> None:
+            self.node = node
             self.name = name
             self._running: Any = None
 
@@ -1443,39 +1471,85 @@ def tianji_ros2() -> dict[str, types.ModuleType]:
         def send_goal_async(self, goal: Any) -> _Future:
             sent_goals.append(goal)
             if not behavior["acknowledge"]:
-                return _Future(done=False)
+                future = _Future(done=False)
+                unacknowledged.append((self, goal, future))
+                return future
+            return _Future(self.decide(goal))
+
+        def decide(self, goal: Any) -> "_GoalHandle":
             handle = _GoalHandle(behavior["accept"], goal)
             if handle.accepted:
                 if self._running is not None:
-                    self._running.end()
+                    self._running.end(behavior["preempt_status"])
                 self._running = handle
-            return _Future(handle)
+            return handle
+
+    def acknowledge_late() -> None:
+        """Deliver the accept/reject decision of every held-back send."""
+        while unacknowledged:
+            client, goal, future = unacknowledged.pop(0)
+            handle = client.decide(goal)
+            if client.node.destroyed:
+                # No executor is left to deliver the answer.
+                if handle.accepted:
+                    orphaned.append(handle)
+                continue
+            future.set_result(handle)
 
     def _reading() -> Any:
         positions = [joints[name] for name in names]
+        velocities = [value / 10.0 for value in positions]
+        broken = behavior["malformed"]
+        if broken == "short":
+            positions = positions[:-1]
+        elif broken == "partial_velocity":
+            velocities = velocities[:3]
+        elif broken == "nan":
+            positions = [float("nan")] * len(positions)
         return types.SimpleNamespace(
-            name=list(names),
-            position=positions,
-            velocity=[value / 10.0 for value in positions],
+            name=list(names), position=positions, velocity=velocities
         )
 
+    class Context:
+        def __init__(self) -> None:
+            self.initialized = False
+            self.shut_down = False
+            contexts.append(self)
+
+        def try_shutdown(self) -> None:
+            self.shut_down = True
+
+    def _init(*_args: Any, context: Any = None, **_kwargs: Any) -> None:
+        if context is not None:
+            context.initialized = True
+
+    def _shutdown(*_args: Any, context: Any = None, **_kwargs: Any) -> None:
+        if context is None:
+            default_shutdowns.append(True)
+
     class Node:
-        def __init__(self, name: str) -> None:
+        def __init__(self, name: str, *, context: Any = None) -> None:
+            assert context is not None and context.initialized, (
+                "a node must live in an initialised context of its own"
+            )
             self.name = name
+            self.destroyed = False
             self.callbacks: list[Any] = []
 
         def create_subscription(self, msg_type, topic, callback, qos):
             # One reading at once, so connecting needs no spin; the executor
             # keeps publishing afterwards, as a running driver does.
+            subscriptions.append((topic, qos))
             self.callbacks.append(callback)
             callback(_reading())
             return object()
 
         def destroy_node(self) -> None:
+            self.destroyed = True
             self.callbacks.clear()
 
     class SingleThreadedExecutor:
-        def __init__(self) -> None:
+        def __init__(self, *, context: Any = None) -> None:
             self._nodes: list[Node] = []
             self._stop = threading.Event()
 
@@ -1483,7 +1557,7 @@ def tianji_ros2() -> dict[str, types.ModuleType]:
             self._nodes.append(node)
 
         def spin(self) -> None:
-            while not self._stop.wait(0.05):
+            while not self._stop.wait(behavior["publish_period"]):
                 if not behavior["publish"]:
                     continue
                 for node in list(self._nodes):
@@ -1508,6 +1582,13 @@ def tianji_ros2() -> dict[str, types.ModuleType]:
             self.nanosec = nanosec
 
     rclpy_node = module("rclpy.node", Node=Node)
+    rclpy_qos = module(
+        "rclpy.qos",
+        qos_profile_sensor_data=types.SimpleNamespace(
+            name="sensor_data", reliability="best_effort", depth=5
+        ),
+    )
+    rclpy_context = module("rclpy.context", Context=Context)
     rclpy_action = module("rclpy.action", ActionClient=ActionClient)
     rclpy_executors = module(
         "rclpy.executors", SingleThreadedExecutor=SingleThreadedExecutor
@@ -1526,16 +1607,25 @@ def tianji_ros2() -> dict[str, types.ModuleType]:
         "rclpy": module(
             "rclpy",
             ok=lambda: True,
-            init=lambda *_a, **_k: None,
-            shutdown=lambda *_a, **_k: None,
+            init=_init,
+            shutdown=_shutdown,
+            context=rclpy_context,
+            qos=rclpy_qos,
             node=rclpy_node,
             action=rclpy_action,
             executors=rclpy_executors,
             sent_goals=sent_goals,
             tianji_behavior=behavior,
             tianji_canceled=canceled,
+            tianji_acknowledge_late=acknowledge_late,
+            tianji_contexts=contexts,
+            tianji_subscriptions=subscriptions,
+            tianji_orphaned=orphaned,
+            tianji_default_shutdowns=default_shutdowns,
         ),
         "rclpy.node": rclpy_node,
+        "rclpy.context": rclpy_context,
+        "rclpy.qos": rclpy_qos,
         "rclpy.action": rclpy_action,
         "rclpy.executors": rclpy_executors,
         "control_msgs": module("control_msgs", action=control_action),

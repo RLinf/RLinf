@@ -106,10 +106,15 @@ class TianjiEnvConfig:
     """Minimum reset trajectory duration in seconds."""
 
     reset_joint_speed: float = float(np.deg2rad(30.0))
-    """Maximum joint speed during reset, in radians per second."""
+    """Maximum joint speed during reset, in radians per second; the arm caps
+    it at the URDF velocity limit."""
 
     reset_on_init: bool = True
-    """Whether construction moves the arms to their reset pose."""
+    """Whether construction moves the arms to their reset pose.
+
+    Every ``reset()`` still moves them there, including the first one a
+    rollout runs.
+    """
 
     joint_limit_low: np.ndarray = field(default_factory=lambda: _URDF_LOW.copy())
     """Lower joint bounds for both arms, in radians. Defaults to the URDF."""
@@ -233,7 +238,9 @@ class TianjiEnv(gym.Env):
             arm_settings=hardware.arm_settings,
             arm_cameras=wrist,
             cameras={info.name: info for info in self._camera_infos("head")},
-            camera_node_rank=controller_node_rank,
+            # Cameras are plugged into the env worker's node, wherever the
+            # arm controllers run.
+            camera_node_rank=self.node_rank,
             env_idx=self.env_idx,
             worker_rank=self.env_worker_rank,
         )
@@ -451,7 +458,10 @@ class TianjiEnv(gym.Env):
                     f"{_CAMERA_REOPEN_ATTEMPTS} attempts, each followed by a "
                     "reopen."
                 ) from exc
-            frames[name] = self._crop_frame(raw_frame, size)
+            # Camera backends deliver BGR; policies and datasets expect RGB.
+            frames[name] = np.ascontiguousarray(
+                self._crop_frame(raw_frame, size)[..., ::-1]
+            )
         if hasattr(self, "camera_player"):
             self.camera_player.put_frame(frames)
         return frames
