@@ -48,6 +48,12 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
 
       Train MLP and CNN policies with PPO or SAC on MuJoCo Franka-Sim tasks.
 
+   .. grid-item-card:: G1 Motion Tracking
+      :link: embodied/g1_mimic
+      :link-type: doc
+
+      The Unitree G1 whole-body tracking environment in MuJoCo Warp.
+
    .. grid-item-card:: Genesis
       :img-top: https://raw.githubusercontent.com/YilingQiao/Genesis/readme-assets/videos/HeroShot_Final.png
       :img-alt: Genesis simulator
@@ -140,21 +146,21 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
 
       Train π₀ with PPO on the RoboCasa365 benchmark suite.
 
-   .. grid-item-card:: RoboDojo (Eval Only)
+   .. grid-item-card:: RoboDojo
       :img-top: https://media.luminis-sim.com/media/home/teaser.png
       :img-alt: RoboDojo benchmark
       :link: embodied/robodojo
       :link-type: doc
 
-      Evaluate π₀.₅ checkpoints on the RoboDojo manipulation benchmark.
+      Train and evaluate π₀.₅ with PPO on the RoboDojo dual-arm manipulation benchmark.
 
-   .. grid-item-card:: RoboLab (Eval Only)
+   .. grid-item-card:: RoboLab
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/robolab.png
       :img-alt: RoboLab manipulation benchmark
       :link: embodied/robolab
       :link-type: doc
 
-      Evaluate π₀.₅ across 120 DROID manipulation tasks on RoboLab.
+      Train and evaluate π₀.₅ with PPO across 120 DROID manipulation tasks on RoboLab.
 
    .. grid-item-card:: RoboTwin
       :img-top: https://raw.githubusercontent.com/RoboTwin-Platform/RoboTwin/main/assets/files/50_tasks.gif
@@ -181,6 +187,7 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
    DexJoCo <embodied/dexjoco>
    EmbodiChain <embodied/embodichain>
    Franka-Sim <embodied/frankasim>
+   G1 Motion Tracking <embodied/g1_mimic>
    Genesis <embodied/genesis>
    GenieSim <embodied/geniesim>
    GSEnv <embodied/gsenv>
@@ -193,7 +200,7 @@ For model-centric workflows (π₀ / π₀.₅, GR00T, …), see :doc:`vla_wam_i
    Real-World Simulator <embodied/real_simulator>
    RoboCasa <embodied/robocasa>
    RoboCasa365 <embodied/robocasa365>
-   RoboDojo (Eval Only) <embodied/robodojo>
-   RoboLab (Eval Only) <embodied/robolab>
+   RoboDojo <embodied/robodojo>
+   RoboLab <embodied/robolab>
    RoboTwin <embodied/robotwin>
    RoboVerse <embodied/roboverse>

@@ -1225,6 +1225,133 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
     assert (after != before).all()
 
 
+# --- OpenWAM SFT worker reuse ----------------------------------------------
+
+
+@pytest.mark.parametrize("param_dtype", ["bf16", None])
+def test_openwam_sft_model_provider_preserves_config_references(
+    monkeypatch, param_dtype
+):
+    """The shared SFT worker keeps root references and accepts null mixed precision."""
+    from pathlib import Path
+
+    import hydra
+
+    import rlinf.models as models
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    cfg.actor.model.model_path = "${runner.logger.log_path}/model"
+    if param_dtype is None:
+        cfg.actor.fsdp_config.mixed_precision = None
+    else:
+        cfg.actor.fsdp_config.mixed_precision.param_dtype = param_dtype
+
+    def build_model(model_cfg, torch_dtype):
+        assert model_cfg.model_path == cfg.runner.logger.log_path + "/model"
+        assert model_cfg.runtime_dtype == param_dtype
+        assert torch_dtype == torch.float32
+        return torch.nn.Linear(1, 1)
+
+    monkeypatch.setitem(models._MODEL_REGISTRY, "openwam", build_model)
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = cfg
+    assert isinstance(worker.model_provider_func(), torch.nn.Linear)
+
+
+def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
+    tmp_path, monkeypatch
+):
+    """FSDPVlaSftWorker restores OpenWAM mixture epochs through forward_set_epoch."""
+    import sys
+    from types import ModuleType
+
+    pytest.importorskip("torchdata")
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.utils.utils import get_rng_state
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class _FakeMixture(torch.utils.data.Dataset):
+        def __init__(self):
+            self.epochs = []
+
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            return {"index": index, "epoch": self.epochs[-1] if self.epochs else 0}
+
+        def set_epoch(self, epoch):
+            self.epochs.append(int(epoch))
+
+    built = []
+
+    def fake_build_dataset(dl_cfg, split):
+        built.append(_FakeMixture())
+        return built[-1]
+
+    registry = ModuleType("openwam.dataloader.registry")
+    registry.build_dataset = fake_build_dataset
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(
+        sys.modules, "openwam.dataloader", ModuleType("openwam.dataloader")
+    )
+    monkeypatch.setitem(sys.modules, "openwam.dataloader.registry", registry)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+
+    ckpt_src = tmp_path / "src_ckpt"
+    ckpt_src.mkdir()
+    (ckpt_src / "config.yaml").write_text(
+        "dataloader:\n"
+        "  type: mixture\n"
+        "  datasets:\n"
+        "    libero: {enabled: true, dataset_dir: /train-host/libero}\n"
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_type": "openwam", "model_path": str(ckpt_src)},
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {"num_workers": 0},
+        }
+    )
+
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker.cfg = cfg
+    worker._rank, worker._world_size, worker._data_epoch = 0, 1, 0
+    source, _ = worker.build_dataloader("/root")
+    forward_set_epoch(source, 2)
+    iterator = iter(source)
+    next(iterator)
+
+    ckpt = tmp_path / "global_step_1" / "actor"
+    ckpt.mkdir(parents=True)
+    state = source.state_dict()
+    state["_rlinf_data_epoch"] = 2
+    torch.save([state], ckpt / "data.pt")
+    torch.save([get_rng_state()], ckpt / "rng.pt")
+
+    resumed_worker = object.__new__(FSDPVlaSftWorker)
+    resumed_worker.cfg = cfg
+    resumed_worker._rank, resumed_worker._world_size, resumed_worker._data_epoch = (
+        0,
+        1,
+        0,
+    )
+    resumed_worker.data_loader, _ = resumed_worker.build_dataloader("/root")
+    resumed_worker.data_iter = None
+    resumed_worker._load_data_checkpoint(str(ckpt))
+    assert resumed_worker._data_epoch == 2
+    assert built[-1].epochs[-1] == 2
+    remaining = [sample for batch in resumed_worker.data_iter for sample in batch]
+    assert len(remaining) == 4
+    assert {sample["epoch"] for sample in remaining} == {2}
+
+
 def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=None):
     """An embodied FSDP actor holding only the state its batch planning reads."""
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
@@ -1237,6 +1364,7 @@ def _embodied_actor(mode_cfg, *, mix_envs=True, rank=0, world_size=1, actor_cls=
                 "seed": 3,
                 "global_batch_size": 4 * world_size,
                 "micro_batch_size": 2,
+                "model": {},
             },
             "algorithm": {"loss_type": "actor_critic", "reward_type": "action_level"},
             "env": {"train": mode_cfg},
@@ -1610,8 +1738,8 @@ def test_unmixed_global_batches_hold_one_env_in_an_order_all_ranks_share():
         actor._order_training_batch()
 
         markers = [
-            torch.cat([batch["advantages"] for batch in micro_batches]).unique()
-            for micro_batches in actor._global_batches()
+            torch.cat([batch["advantages"] for _, batch in micro_batches]).unique()
+            for micro_batches in actor._global_batch_entries()
         ]
         assert all(len(marker) == 1 for marker in markers)
         env_orders.append([marker.item() for marker in markers])
@@ -1634,7 +1762,9 @@ def test_envs_with_different_policy_inputs_train_in_separate_micro_batches():
 
     actor.rollout_batches = actor._merge_env_batches()
     actor._order_training_batch()
-    global_batches = list(actor._global_batches())
+    global_batches = [
+        [batch for _, batch in entries] for entries in actor._global_batch_entries()
+    ]
 
     assert len(actor.rollout_batches) == 2
     # 8 samples make 2 global batches of 4, each taking 2 samples of each format.
@@ -1649,6 +1779,62 @@ def test_envs_with_different_policy_inputs_train_in_separate_micro_batches():
         for batch in micro_batches:
             views = batch["forward_inputs"]["pixel_values"].shape[1]
             assert views == batch["advantages"].unique().item()
+
+
+def test_envs_with_model_env_profiles_stay_in_separate_pools_even_with_same_shape():
+    actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"env_a": _embodied_env(2), "env_b": _embodied_env(2)}}
+        )
+    )
+    actor.cfg.actor.model = OmegaConf.create(
+        {
+            "model_type": "openpi",
+            "envs": {
+                "env_a": {"config_name": "pi05_libero", "action_dim": 7},
+                "env_b": {"config_name": "pi05_droid_robolab", "action_dim": 8},
+            },
+        }
+    )
+    # Identical tensor keys and shapes on purpose: model.envs profiles alone
+    # must keep them in separate pools and pass env_name to each micro-batch.
+    batch_a = _embodied_batch(2, 2, marker=1.0)
+    batch_a["forward_inputs"] = {"state": torch.zeros(2, 2, 8)}
+    batch_b = _embodied_batch(2, 2, marker=2.0)
+    batch_b["forward_inputs"] = {"state": torch.zeros(2, 2, 8)}
+    actor.env_batches = {"env_a": batch_a, "env_b": batch_b}
+
+    actor.rollout_batches = actor._merge_env_batches()
+    actor._order_training_batch()
+    entries = list(actor._global_batch_entries())
+
+    assert len(actor.rollout_batches) == 2
+    assert actor._pool_env_names == ["env_a", "env_b"]
+    for global_entries in entries:
+        seen = {
+            env_name: batch["advantages"].unique().item()
+            for env_name, batch in global_entries
+        }
+        assert seen == {"env_a": 1.0, "env_b": 2.0}
+
+
+def test_preprocess_loss_inputs_reads_trailing_action_dim_for_3d_logprobs():
+    from rlinf.algorithms.utils import preprocess_loss_inputs
+
+    for env_action_dim in (7, 8, 14):
+        logprobs = torch.randn(2, 5, env_action_dim)
+        old_logprobs = torch.randn(2, 5, env_action_dim)
+        advantages = torch.randn(2, 1)
+        out = preprocess_loss_inputs(
+            logprobs=logprobs,
+            old_logprobs=old_logprobs,
+            advantages=advantages,
+            logprob_type="chunk_level",
+            reward_type="chunk_level",
+            single_action_dim=14,
+        )
+        assert out["logprobs"].shape == (2,)
+        torch.testing.assert_close(out["logprobs"], logprobs.sum(dim=(1, 2)))
 
 
 @pytest.mark.parametrize("all_inactive", [False, True])
@@ -1734,6 +1920,7 @@ def _multi_turn_actor(dynamic):
     from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 
     actor = object.__new__(MAFSDPActor)
+    actor._payload_channels = None
     actor.torch_platform = torch.cpu
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
@@ -2094,6 +2281,212 @@ def test_multi_turn_fsdp_receive_and_advantages_use_shared_rows(
         dist.destroy_process_group()
 
 
+def test_multi_turn_fsdp_forwards_extra_fields_and_algorithm_cfg():
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    captured = {}
+
+    @register_advantage("test_fsdp_custom_dynamic", dynamic=True)
+    def _custom_adv(
+        rewards,
+        loss_mask,
+        extra_fields,
+        prompt_lengths,
+        is_end,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["anchor_state_id"] = extra_fields["anchor_state_id"].cpu()
+        captured["prompt_lengths"] = prompt_lengths.cpu()
+        captured["is_end"] = is_end.cpu()
+        captured["step_advantage_w"] = algorithm_cfg["step_advantage_w"]
+        weight = algorithm_cfg["step_advantage_w"]
+        anchors = extra_fields["anchor_state_id"].to(rewards.dtype)
+        return [
+            mask.to(rewards.dtype) * (reward + weight * anchor)
+            for mask, reward, anchor in zip(loss_mask, rewards, anchors)
+        ], None
+
+    actor = _multi_turn_actor(False)
+    actor.cfg.algorithm.adv_type = "test_fsdp_custom_dynamic"
+    actor.cfg.algorithm.group_size = 2
+    actor.cfg.algorithm.step_advantage_w = 0.25
+    actor.task_type, actor.reinpp_kl_beta, actor.kl_penalty_type = (
+        "reasoning",
+        0.0,
+        "low_var_kl",
+    )
+    actor._timer_metrics = {}
+    result = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=2,
+        idx_to_traj=[0, 1],
+        input_ids=[[1, 2, 3], [1, 2, 3, 4]],
+        prompt_lengths=[1, 2],
+        response_lengths=[2, 2],
+        rewards=[1.0, 2.0],
+        is_end=[False, True],
+        rollout_logprobs=[[-0.5, -0.5], [-0.25, -0.25]],
+        extra_fields_train={"anchor_state_id": [4, 8]},
+    )
+    try:
+        batch = actor.compute_advantages_and_returns(result.to_actor_batch())
+        torch.testing.assert_close(
+            captured["anchor_state_id"], torch.tensor([4, 8], dtype=torch.int64)
+        )
+        torch.testing.assert_close(
+            captured["prompt_lengths"], torch.tensor([1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(captured["is_end"], torch.tensor([False, True]))
+        assert captured["step_advantage_w"] == 0.25
+        torch.testing.assert_close(
+            batch["advantages"][0], torch.tensor([0.0, 2.0, 2.0])
+        )
+        torch.testing.assert_close(
+            batch["advantages"][1], torch.tensor([0.0, 0.0, 4.0, 4.0])
+        )
+    finally:
+        ADV_REGISTRY.pop("test_fsdp_custom_dynamic", None)
+
+
+def test_single_turn_fsdp_forwards_algorithm_cfg_to_custom_advantage(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    captured = {}
+
+    @register_advantage("test_fsdp_single_turn_custom", requires_group_baseline=True)
+    def _custom_single_turn(
+        rewards: torch.Tensor,
+        loss_mask: torch.Tensor,
+        group_size: int,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        captured["rewards_shape"] = tuple(rewards.shape)
+        captured["mask_shape"] = tuple(loss_mask.shape)
+        captured["scale"] = algorithm_cfg["custom_scale"]
+        grouped = rewards.reshape(-1, group_size)
+        centered = (grouped - grouped.mean(dim=-1, keepdim=True)).reshape(-1)
+        return (
+            (centered * algorithm_cfg["custom_scale"]).unsqueeze(0).expand_as(loss_mask)
+            * loss_mask.to(rewards.dtype),
+            None,
+        )
+
+    actor = object.__new__(FSDPActor)
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_type": "test_fsdp_single_turn_custom",
+                "group_size": 2,
+                "custom_scale": 1.5,
+            }
+        }
+    )
+    actor.task_type = "reasoning"
+    actor.response_len = 3
+    actor.reinpp_kl_beta = 0.0
+    actor.kl_penalty_type = "low_var_kl"
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor.worker_timer = lambda *_args, **_kwargs: nullcontext()
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+
+    batch = {
+        "rewards": torch.tensor([1.0, 3.0]),
+        "response_mask": torch.tensor(
+            [[False, True, True, False], [False, True, True, True]]
+        ),
+        "rollout_logprobs": torch.zeros((2, 3)),
+    }
+    try:
+        out = actor.compute_advantages_and_returns(batch)
+        assert captured["rewards_shape"] == (2,)
+        assert captured["mask_shape"] == (3, 2)
+        assert captured["scale"] == 1.5
+        expected = torch.tensor([[-1.5, -1.5, 0.0], [1.5, 1.5, 1.5]])
+        torch.testing.assert_close(out["advantages"], expected)
+    finally:
+        ADV_REGISTRY.pop("test_fsdp_single_turn_custom", None)
+
+
+def test_embodied_fsdp_forwards_algorithm_cfg_to_custom_advantage(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(current_device=lambda: torch.device("cpu")),
+    )
+
+    captured = {}
+
+    @register_advantage("test_embodied_custom_adv")
+    def _custom_embodied_adv(rewards, algorithm_cfg, **kwargs):
+        captured["scale"] = algorithm_cfg["custom_scale"]
+        return rewards * algorithm_cfg["custom_scale"], None
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    algo_cfg = OmegaConf.create(
+        {
+            "adv_type": "test_embodied_custom_adv",
+            "loss_type": "actor",
+            "reward_type": "chunk_level",
+            "gamma": 0.99,
+            "gae_lambda": 0.95,
+            "group_size": 1,
+            "custom_scale": 3.0,
+        }
+    )
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"num_action_chunks": 1}},
+            "algorithm": algo_cfg,
+        }
+    )
+    actor._rollout_geometry = SimpleNamespace(
+        layout=SimpleNamespace(
+            specs=[SimpleNamespace(name="default", scoped=lambda _metrics: {})],
+            reference_lengths=lambda _weighting: {"default": 1},
+        )
+    )
+    actor._env_algorithm_cfgs = {"default": algo_cfg}
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._group_success_metrics = {}
+    actor.env_batches = {
+        "default": {
+            "rewards": torch.tensor([[[1.0], [2.0]]]),
+            "dones": torch.zeros((2, 2, 1), dtype=torch.bool),
+            "loss_mask": torch.ones((1, 2, 1), dtype=torch.bool),
+            "prev_logprobs": torch.zeros((1, 2, 1)),
+        }
+    }
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1
+    )
+    try:
+        actor.compute_advantages_and_returns()
+        assert captured["scale"] == 3.0
+        torch.testing.assert_close(
+            actor.rollout_batches[0]["advantages"],
+            torch.tensor([[3.0], [6.0]]),
+        )
+    finally:
+        dist.destroy_process_group()
+        ADV_REGISTRY.pop("test_embodied_custom_adv", None)
+
+
 @pytest.mark.parametrize("dense", [False, True])
 def test_multi_turn_fsdp_logprob_gap_uses_only_response_tokens(dense):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
@@ -2167,5 +2560,1302 @@ def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
         _prefix_async_uneven_replay,
         args=(str(tmp_path / "prefix-replay"),),
         nprocs=2,
+        join=True,
+    )
+
+
+def _make_ema_model_manager(
+    model: torch.nn.Module,
+    *,
+    ema_decay: float | None = 0.9,
+    ema_device: str = "auto",
+    save_full_model_weights: bool = True,
+):
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    cfg = OmegaConf.create(
+        {
+            "optim": {
+                "ema_decay": ema_decay,
+                "ema_device": ema_device,
+            },
+            "fsdp_config": {
+                "save_full_model_weights": save_full_model_weights,
+            },
+        }
+    )
+    mgr = object.__new__(FSDPModelManager)
+    mgr._cfg = cfg
+    mgr._logger = MagicMock()
+    mgr.device = torch.device("cpu")
+    mgr.model = model
+    mgr.optimizer = torch.optim.SGD(
+        [p for p in model.parameters() if p.requires_grad], lr=0.1
+    )
+    mgr.lr_scheduler = MagicMock()
+    mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
+    mgr.optimizer_steps = 0
+    mgr.critic_warmup_steps = 0
+    mgr.is_weight_offloaded = False
+    mgr.is_optimizer_offloaded = False
+    mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
+
+    strategy = MagicMock()
+    strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = (
+        lambda m, device, onload_grad=False: None
+    )
+    strategy.offload_optimizer.side_effect = lambda opt: None
+    strategy.onload_optimizer.side_effect = lambda opt, device: None
+    strategy.get_model_state_dict.side_effect = (
+        lambda m, cpu_offload, full_state_dict: {
+            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
+        }
+    )
+    strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
+
+    def _fake_save_checkpoint(
+        m, opt, sched, save_path, save_full_model_weights=True, **kwargs
+    ):
+        if save_full_model_weights:
+            sd_dir = os.path.join(save_path, "model_state_dict")
+            os.makedirs(sd_dir, exist_ok=True)
+            torch.save(m.state_dict(), os.path.join(sd_dir, "full_weights.pt"))
+
+    strategy.save_checkpoint.side_effect = _fake_save_checkpoint
+    strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None
+    mgr._strategy = strategy
+    return mgr
+
+
+def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
+    model[1].bias.requires_grad_(False)
+
+    # Validation errors on invalid ema_decay / ema_device.
+    with pytest.raises(ValueError, match="ema_decay"):
+        FSDPEMA(model, decay=1.0)
+    with pytest.raises(ValueError, match="ema_device"):
+        FSDPEMA(model, decay=0.9, device_mode="tpu")
+
+    mgr = _make_ema_model_manager(model, ema_decay=0.9, ema_device="cpu")
+    assert mgr.ema is not None
+    assert "1.bias" not in mgr.ema.params
+    assert all(t.device.type == "cpu" for t in mgr.ema.params.values())
+
+    # optimizer_step updates EMA on finite grad_norm and skips on non-finite.
+    initial_w0 = model[0].weight.detach().clone()
+    model[0].weight.grad = torch.ones_like(model[0].weight)
+    mgr._strategy.clip_grad_norm_.return_value = torch.tensor(float("nan"))
+    mgr.optimizer_step()
+    torch.testing.assert_close(mgr.ema.params["0.weight"], initial_w0)
+
+    mgr._strategy.clip_grad_norm_.return_value = torch.tensor(1.0)
+    mgr.optimizer_step()
+    live_w0 = model[0].weight.detach().clone()
+    expected_ema_w0 = 0.9 * initial_w0 + 0.1 * live_w0
+    torch.testing.assert_close(mgr.ema.params["0.weight"], expected_ema_w0)
+
+    # save_checkpoint handles offload state cleanly and exports EMA full_weights.pt
+    # while preserving raw weights in raw_full_weights.pt.
+    ckpt_dir = tmp_path / "ckpt_step_1"
+    mgr.is_weight_offloaded = True
+    mgr.save_checkpoint(str(ckpt_dir))
+
+    assert mgr.is_weight_offloaded is True
+    torch.testing.assert_close(model[0].weight, live_w0)
+    assert (ckpt_dir / "ema_checkpoint").is_dir()
+    assert list((ckpt_dir / "ema_checkpoint").glob("*.distcp"))
+    sd_dir = ckpt_dir / "model_state_dict"
+    assert (sd_dir / "raw_full_weights.pt").is_file()
+    saved_ema_full = torch.load(sd_dir / "full_weights.pt", weights_only=True)
+    saved_raw_full = torch.load(sd_dir / "raw_full_weights.pt", weights_only=True)
+    torch.testing.assert_close(saved_ema_full["0.weight"], expected_ema_w0)
+    torch.testing.assert_close(saved_raw_full["0.weight"], live_w0)
+
+    # NPU path delegates full_weights save to strategy.save_npu_weight.
+    npu_ckpt = tmp_path / "ckpt_npu"
+    monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    mgr.save_checkpoint(str(npu_ckpt))
+    assert mgr._strategy.save_npu_weight.called
+
+    # load_checkpoint restores exact EMA weights without mutating live weights.
+    with torch.no_grad():
+        model[0].weight.fill_(99.0)
+        mgr.ema.params["0.weight"].zero_()
+    mgr.is_weight_offloaded = False
+    mgr.load_checkpoint(str(ckpt_dir))
+    torch.testing.assert_close(model[0].weight, torch.full_like(model[0].weight, 99.0))
+    torch.testing.assert_close(mgr.ema.params["0.weight"], expected_ema_w0)
+
+    # Missing EMA dir falls back cleanly to re-initializing from live model.
+    mgr.load_checkpoint(str(tmp_path / "no_ema_here"))
+    torch.testing.assert_close(
+        mgr.ema.params["0.weight"], torch.full_like(model[0].weight, 99.0)
+    )
+
+
+def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w0):
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_model_state_dict,
+    )
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(0)
+        base = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 4))
+        base._no_split_modules = ["Linear"]
+        model = apply_fsdp2_to_model(
+            base,
+            {},
+            init_device_mesh("cpu", (world_size,)),
+            MixedPrecisionPolicy(),
+            OffloadPolicy(),
+            reshard_after_forward=True,
+        )
+        ema = FSDPEMA(model, decay=0.5, device_mode="auto")
+
+        if mode == "save":
+            # Set distinct EMA vs live weights.
+            with torch.no_grad():
+                for name, tensor in ema.params.items():
+                    if name == "0.weight":
+                        tensor.fill_(expected_w0)
+            ema.save_checkpoint(
+                model,
+                strategy=None,
+                save_path=ckpt_dir,
+                save_full_model_weights=False,
+            )
+        elif mode == "load":
+            with torch.no_grad():
+                for tensor in ema.params.values():
+                    tensor.zero_()
+            live_before = {
+                k: v.detach().cpu().clone()
+                for k, v in get_model_state_dict(
+                    model=model,
+                    options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+                ).items()
+            }
+            ema.load_checkpoint(model, ckpt_dir)
+            # Live weights must remain unchanged after EMA DCP load.
+            live_after = get_model_state_dict(
+                model=model,
+                options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+            )
+            if rank == 0:
+                torch.testing.assert_close(
+                    live_after["0.weight"], live_before["0.weight"]
+                )
+            # Swap restored EMA into model and verify full resharded EMA tensor.
+            with ema.swap_weights(model):
+                ema_full = {
+                    k: v.detach().cpu().clone()
+                    for k, v in get_model_state_dict(
+                        model=model,
+                        options=StateDictOptions(
+                            full_state_dict=True, cpu_offload=True
+                        ),
+                    ).items()
+                }
+            if rank == 0:
+                torch.testing.assert_close(
+                    ema_full["0.weight"],
+                    torch.full_like(ema_full["0.weight"], expected_w0),
+                )
+        elif mode == "missing":
+            # Must not deadlock when ema_checkpoint/ is absent on multi-rank resume.
+            ema.load_checkpoint(model, ckpt_dir)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
+    ckpt_2_to_1 = str(tmp_path / "ema_reshard_2_to_1")
+    # Save on 2 ranks (FSDP2 sharded DTensor), load on 1 rank (scale-down reshard).
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(2, str(tmp_path / "r_save_2"), ckpt_2_to_1, "save", 3.25),
+        nprocs=2,
+        join=True,
+    )
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(1, str(tmp_path / "r_load_1"), ckpt_2_to_1, "load", 3.25),
+        nprocs=1,
+        join=True,
+    )
+    # Save on 1 rank, load on 2 ranks (scale-up reshard).
+    ckpt_1_to_2 = str(tmp_path / "ema_reshard_1_to_2")
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(1, str(tmp_path / "r_save_1"), ckpt_1_to_2, "save", -1.75),
+        nprocs=1,
+        join=True,
+    )
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(2, str(tmp_path / "r_load_2"), ckpt_1_to_2, "load", -1.75),
+        nprocs=2,
+        join=True,
+    )
+    # Missing-EMA multi-rank resume must not deadlock.
+    torch.multiprocessing.spawn(
+        _ema_reshard_worker,
+        args=(2, str(tmp_path / "r_missing"), str(tmp_path / "absent"), "missing", 0.0),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_build_lr_scheduler_ignores_legacy_warmup_style_with_warning():
+    from unittest.mock import MagicMock
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    mgr = object.__new__(FSDPModelManager)
+    mgr._logger = MagicMock()
+    param = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([param], lr=1e-3)
+    optim_cfg = OmegaConf.create(
+        {
+            "warmup_style": "cosine",
+            "lr_warmup_steps": 0,
+            "total_training_steps": 10,
+        }
+    )
+
+    scheduler = mgr.build_lr_scheduler(optimizer=optimizer, optim_config=optim_cfg)
+    assert mgr._logger.warning.called
+    for _ in range(10):
+        optimizer.step()
+        scheduler.step()
+    # Must stay constant (1e-3) instead of silently decaying via cosine.
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+
+def test_fsdp_actors_forward_algorithm_cfg_and_seq_mean_token_sum_norm(monkeypatch):
+    from rlinf.algorithms.registry import (
+        LOSS_REGISTRY,
+        get_loss_agg_func,
+        register_policy_loss,
+    )
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    captured: list[float] = []
+
+    @register_policy_loss("test_fsdp_custom_cfg_loss")
+    def _custom_loss(
+        logprobs,
+        advantages,
+        loss_mask,
+        loss_agg_func,
+        algorithm_cfg,
+        **kwargs,
+    ):
+        weight = float(algorithm_cfg["custom_weight"])
+        captured.append(weight)
+        loss = loss_agg_func(-logprobs * advantages * weight, loss_mask)
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    try:
+        # 1. Multi-turn MAFSDPActor
+        ma_actor = _multi_turn_actor(dynamic=False)
+        ma_actor.task_type = "reasoning"
+        ma_actor.gradient_accumulation = 1
+        ma_actor.calculate_entropy = ma_actor.calculate_entropy_loss = False
+        ma_actor.kl_beta = 0.0
+        ma_actor.kl_penalty_type = "low_var_kl"
+        ma_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        ma_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        ma_actor.cfg.algorithm.update(
+            {
+                "loss_type": "test_fsdp_custom_cfg_loss",
+                "loss_agg_func": "seq-mean-token-sum-norm",
+                "loss_agg_norm_constant": 16.0,
+                "ratio_clip_eps": 0.2,
+                "custom_weight": 1.75,
+            }
+        )
+        ma_actor.loss_agg_func = get_loss_agg_func(
+            ma_actor.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=ma_actor.cfg.algorithm,
+            default_norm_constant=32,
+        )
+        ma_batch = _multi_turn_batch()
+        with torch.no_grad():
+            old = ma_actor.forward_batch(ma_batch)
+        ma_batch["recomputed_logprobs"] = old
+        ma_batch["advantages"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_batch["loss_scales"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_metrics = ma_actor.forward_backward_batch(0, ma_batch, 1)
+        assert captured[-1] == 1.75
+        assert "actor/policy_loss" in ma_metrics
+        assert any(
+            p.grad is not None and p.grad.count_nonzero()
+            for p in ma_actor.model.parameters()
+        )
+
+        # 2. Single-turn FSDPActor
+        from contextlib import nullcontext
+
+        st_actor = object.__new__(FSDPActor)
+        st_actor.torch_platform = torch.cpu
+        st_actor.amp_context = nullcontext()
+        st_actor.entropy_op_type = "torch"
+        st_actor.cfg = OmegaConf.create(
+            {
+                "algorithm": {
+                    "loss_type": "test_fsdp_custom_cfg_loss",
+                    "loss_agg_func": "seq-mean-token-sum-norm",
+                    "loss_agg_norm_constant": 8.0,
+                    "ratio_clip_eps": 0.2,
+                    "custom_weight": 0.5,
+                    "sampling_params": {"temperature": 1.0},
+                },
+                "runner": {"seq_length": 12},
+            }
+        )
+        st_actor.task_type = "reasoning"
+        st_actor.response_len = 6
+        st_actor.gradient_accumulation = 1
+        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
+        st_actor.kl_beta = 0.0
+        st_actor.kl_penalty_type = "low_var_kl"
+        st_actor.max_tokens_per_mbs = 64
+        st_actor.enable_dynamic_batch_size = False
+        st_actor.variable_seq_lengths = False
+        st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        st_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        st_actor.loss_agg_func = get_loss_agg_func(
+            st_actor.cfg.algorithm.loss_agg_func,
+            algorithm_cfg=st_actor.cfg.algorithm,
+            default_norm_constant=st_actor.response_len,
+        )
+        torch.manual_seed(42)
+        st_actor.model = _CausalLanguageModel()
+        st_actor.model.train()
+        st_batch = {
+            "input_ids": torch.tensor(
+                [[1, 2, 3, 4, 5, 6, 7, 8], [2, 3, 4, 5, 6, 7, 8, 9]]
+            ),
+            "attention_mask": torch.ones((2, 8), dtype=torch.bool),
+            "position_ids": torch.arange(8).unsqueeze(0).expand(2, 8).clone(),
+            "response_mask": torch.tensor(
+                [
+                    [False, False, True, True, True, False, False, False],
+                    [False, False, True, True, False, False, False, False],
+                ]
+            ),
+            "advantages": torch.full((2, 6), 1.0),
+            "recomputed_logprobs": torch.zeros((2, 6)),
+        }
+        st_metrics = st_actor.forward_backward_batch(0, st_batch, 1)
+        assert captured[-1] == 0.5
+        assert "actor/policy_loss" in st_metrics
+        assert any(
+            p.grad is not None and p.grad.count_nonzero()
+            for p in st_actor.model.parameters()
+        )
+    finally:
+        LOSS_REGISTRY.pop("test_fsdp_custom_cfg_loss", None)
+
+
+def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import LOSS_REGISTRY, register_policy_loss
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    captured: list[dict] = []
+
+    @register_policy_loss("test_embodied_custom_cfg_loss")
+    def _embodied_loss(
+        logprobs,
+        advantages,
+        loss_mask,
+        algorithm_cfg,
+        importance_sampling_fix=None,
+        importance_sampling_clip=None,
+        **kwargs,
+    ):
+        weight = float(algorithm_cfg["custom_embodied_weight"])
+        captured.append(
+            {
+                "weight": weight,
+                "importance_sampling_fix": importance_sampling_fix,
+                "importance_sampling_clip": importance_sampling_clip,
+            }
+        )
+        loss = (-logprobs * advantages * weight).mean()
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    class _TinyEmbodiedPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((2, 1, 2)))
+
+        def forward(self, **kwargs):
+            return {"logprobs": self.w}
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    actor.device = torch.device("cpu")
+    actor.amp_context = nullcontext()
+    actor.before_micro_batch = lambda *_args, **_kwargs: nullcontext()
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor.gradient_accumulation = 1
+    actor.optimizer_steps = 0
+    actor.critic_warmup_steps = 0
+    actor.enable_sft_co_train = False
+    actor.model = _TinyEmbodiedPolicy()
+    actor.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"model_type": "mlp_policy", "action_dim": 2}},
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "test_embodied_custom_cfg_loss",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "clip_ratio_high": 0.2,
+                "clip_ratio_low": 0.2,
+                "entropy_bonus": 0.0,
+                "custom_embodied_weight": 3.5,
+            },
+        }
+    )
+    micro_batch = {
+        "prev_logprobs": torch.zeros((2, 1, 2)),
+        "advantages": torch.ones((2,)),
+        "loss_mask": torch.ones((2,), dtype=torch.bool),
+        "loss_mask_ratio": torch.ones((2,)),
+        "forward_inputs": {},
+    }
+    try:
+        metrics: dict[str, list[float]] = {}
+        actor.train_micro_batch(micro_batch, metrics, is_last=True, global_batch_rows=2)
+        assert captured == [
+            {
+                "weight": 3.5,
+                "importance_sampling_fix": False,
+                "importance_sampling_clip": None,
+            }
+        ]
+        assert "actor/policy_loss" in metrics
+        assert actor.model.w.grad is not None and actor.model.w.grad.abs().sum() > 0
+    finally:
+        LOSS_REGISTRY.pop("test_embodied_custom_cfg_loss", None)
+
+
+def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch):
+    from contextlib import nullcontext
+
+    from rlinf.algorithms.registry import (
+        LOSS_REGISTRY,
+        get_loss_agg_func,
+        register_policy_loss,
+    )
+    from rlinf.algorithms.utils import apply_importance_sampling_correction
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.scheduler import Worker
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    seen: list[dict] = []
+
+    @register_policy_loss("test_fsdp_stage2_capture")
+    def _capture_loss(
+        logprobs,
+        old_logprobs,
+        advantages,
+        loss_mask,
+        loss_agg_func,
+        ref_logprobs=None,
+        rollout_logprobs=None,
+        importance_sampling_fix=False,
+        **kwargs,
+    ):
+        seen.append(
+            {
+                "ref_logprobs": ref_logprobs,
+                "rollout_logprobs": rollout_logprobs,
+                "importance_sampling_fix": importance_sampling_fix,
+            }
+        )
+        loss = loss_agg_func(-logprobs * advantages, loss_mask)
+        return loss, {"actor/policy_loss": loss.detach()}
+
+    try:
+        # 1. Single-turn FSDPActor
+        st_actor = object.__new__(FSDPActor)
+        st_actor.torch_platform = torch.cpu
+        st_actor.amp_context = nullcontext()
+        st_actor.entropy_op_type = "torch"
+        st_actor.cfg = OmegaConf.create(
+            {
+                "algorithm": {
+                    "loss_type": "test_fsdp_stage2_capture",
+                    "loss_agg_func": "token-mean",
+                    "clip_ratio_low": 0.2,
+                    "clip_ratio_high": 0.2,
+                    "clip_ratio_c": None,
+                    "entropy_bonus": 0.0,
+                    "importance_sampling_fix": False,
+                    "importance_sampling_clip": 2.0,
+                    "sampling_params": {"temperature": 1.0},
+                },
+                "runner": {"seq_length": 12},
+            }
+        )
+        st_actor.task_type = "reasoning"
+        st_actor.response_len = 6
+        st_actor.gradient_accumulation = 1
+        st_actor.calculate_entropy = st_actor.calculate_entropy_loss = False
+        st_actor.kl_beta = 0.0
+        st_actor.kl_penalty_type = "low_var_kl"
+        st_actor.max_tokens_per_mbs = 64
+        st_actor.enable_dynamic_batch_size = False
+        st_actor.variable_seq_lengths = False
+        st_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        st_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        st_actor.loss_agg_func = get_loss_agg_func("token-mean")
+        torch.manual_seed(42)
+        st_actor.model = _CausalLanguageModel()
+        st_actor.model.train()
+        base_state = {k: v.clone() for k, v in st_actor.model.state_dict().items()}
+
+        st_batch = {
+            "input_ids": torch.tensor(
+                [[1, 2, 3, 4, 5, 6, 7, 8], [2, 3, 4, 5, 6, 7, 8, 9]]
+            ),
+            "attention_mask": torch.ones((2, 8), dtype=torch.bool),
+            "position_ids": torch.arange(8).unsqueeze(0).expand(2, 8).clone(),
+            "response_mask": torch.tensor(
+                [
+                    [False, False, True, True, True, False, False, False],
+                    [False, False, True, True, False, False, False, False],
+                ]
+            ),
+            "advantages": torch.full((2, 6), 1.0),
+            "recomputed_logprobs": torch.full((2, 6), -0.4),
+            "rollout_logprobs": torch.full((2, 6), -1.0),
+            "ref_logprobs": torch.full((2, 6), -0.7),
+        }
+        st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert torch.equal(seen[-1]["ref_logprobs"], st_batch["ref_logprobs"])
+        assert torch.equal(seen[-1]["rollout_logprobs"], st_batch["rollout_logprobs"])
+        assert seen[-1]["importance_sampling_fix"] is False
+
+        # Built-in actor loss: importance_sampling_fix=False skips IS even with rollout_logprobs.
+        st_actor.cfg.algorithm.loss_type = "actor"
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        metrics_off = st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert "actor/importance_sampling_weight" not in metrics_off
+
+        # Built-in actor loss: importance_sampling_fix=True applies IS inside policy_loss
+        # and matches explicit apply_importance_sampling_correction.
+        st_actor.cfg.algorithm.importance_sampling_fix = True
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        metrics_on = st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert "actor/importance_sampling_weight" in metrics_on
+        assert "actor/behav_approx_kl" in metrics_on
+
+        corrected_adv, _, _ = apply_importance_sampling_correction(
+            st_batch["advantages"],
+            st_batch["recomputed_logprobs"],
+            st_batch["rollout_logprobs"],
+            2.0,
+        )
+        st_actor.cfg.algorithm.importance_sampling_fix = False
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        manual_batch = dict(st_batch)
+        manual_batch["advantages"] = corrected_adv
+        metrics_manual = st_actor.forward_backward_batch(0, manual_batch, 1)
+        torch.testing.assert_close(
+            metrics_on["actor/policy_loss"], metrics_manual["actor/policy_loss"]
+        )
+
+        # Missing rollout_logprobs fails clearly when importance_sampling_fix=True.
+        st_actor.cfg.algorithm.importance_sampling_fix = True
+        missing_batch = dict(st_batch)
+        del missing_batch["rollout_logprobs"]
+        with pytest.raises(
+            ValueError, match="requires both rollout_logprobs and recomputed_logprobs"
+        ):
+            st_actor.forward_backward_batch(0, missing_batch, 1)
+
+        # Positional-only custom loss_agg_func works with calculate_entropy=True.
+        st_actor.cfg.algorithm.loss_type = "test_fsdp_stage2_capture"
+        st_actor.cfg.algorithm.importance_sampling_fix = False
+        st_actor.calculate_entropy = True
+        st_actor.calculate_entropy_loss = True
+        st_actor.cfg.algorithm.entropy_bonus = 0.01
+        st_actor.loss_agg_func = lambda vals, m: (vals * m).sum() / m.sum().clamp_min(1)
+        st_actor.model.load_state_dict(base_state)
+        st_actor.model.zero_grad()
+        entropy_metrics = st_actor.forward_backward_batch(0, dict(st_batch), 1)
+        assert "actor/entropy_loss" in entropy_metrics
+
+        # 2. Multi-turn MAFSDPActor forwards ref_logprobs and rollout_logprobs.
+        ma_actor = _multi_turn_actor(dynamic=False)
+        ma_actor.task_type = "reasoning"
+        ma_actor.gradient_accumulation = 1
+        ma_actor.calculate_entropy = ma_actor.calculate_entropy_loss = False
+        ma_actor.kl_beta = 0.0
+        ma_actor.kl_penalty_type = "low_var_kl"
+        ma_actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+        ma_actor._strategy = FSDPStrategy(
+            OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": False}}),
+            1,
+        )
+        ma_actor.cfg.algorithm.update(
+            {
+                "loss_type": "test_fsdp_stage2_capture",
+                "loss_agg_func": "token-mean",
+                "importance_sampling_fix": False,
+            }
+        )
+        ma_actor.loss_agg_func = get_loss_agg_func("token-mean")
+        ma_batch = _multi_turn_batch()
+        with torch.no_grad():
+            old = ma_actor.forward_batch(ma_batch)
+        ma_batch["recomputed_logprobs"] = old
+        ma_batch["rollout_logprobs"] = [torch.full_like(t, -0.9) for t in old]
+        ma_batch["ref_logprobs"] = [torch.full_like(t, -0.5) for t in old]
+        ma_batch["advantages"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_batch["loss_scales"] = [mask.float() for mask in ma_batch["response_mask"]]
+        ma_actor.forward_backward_batch(0, ma_batch, 1)
+        assert seen[-1]["ref_logprobs"] is not None
+        assert seen[-1]["rollout_logprobs"] is not None
+        assert seen[-1]["importance_sampling_fix"] is False
+    finally:
+        LOSS_REGISTRY.pop("test_fsdp_stage2_capture", None)
+
+
+def test_composite_optimizer_shares_param_groups_and_checkpoint_roundtrip(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch.distributed.checkpoint.state_dict import StateDictOptions
+
+    from rlinf.hybrid_engines.fsdp.muon import Muon
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import Checkpoint
+    from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, get_lr_scheduler
+    from rlinf.utils.utils import warmup_optimizer_state
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            is_available=lambda: False,
+            synchronize=lambda: None,
+            ipc_collect=lambda: None,
+            empty_cache=lambda: None,
+        ),
+    )
+
+    model = torch.nn.Sequential(
+        torch.nn.Linear(4, 4, bias=True),
+        torch.nn.LayerNorm(4),
+    )
+    muon_opt = Muon([model[0].weight], lr=1e-2, weight_decay=0.01)
+    adam_opt = torch.optim.AdamW(
+        [model[0].bias, model[1].weight, model[1].bias], lr=1e-2
+    )
+    composite = CompositeOptimizer([muon_opt, adam_opt])
+
+    assert unwrap_optimizers(composite) == [muon_opt, adam_opt]
+    assert unwrap_optimizers(adam_opt) == [adam_opt]
+    with pytest.raises(NotImplementedError, match="add_param_group"):
+        composite.add_param_group({"params": [torch.nn.Parameter(torch.zeros(2))]})
+
+    hook_calls: list[int] = []
+    composite.register_step_pre_hook(lambda opt, args, kwargs: hook_calls.append(1))
+
+    # Warmup unwraps sub-optimizers so AdamW step counters reset to 0 and outer
+    # step_pre_hooks do not fire before real training steps.
+    warmup_optimizer_state(composite)
+    assert hook_calls == []
+    assert "momentum_buffer" in muon_opt.state[model[0].weight]
+    assert adam_opt.state[model[0].bias]["step"].item() == 0
+
+    # Verify HF cosine scheduler reading optimizer.defaults["lr"] works.
+    cosine_sched = get_lr_scheduler(
+        "cosine", composite, num_warmup_steps=1, num_training_steps=4, min_lr=1e-3
+    )
+    assert cosine_sched is not None
+    # Reset group LRs after probing cosine_sched creation (which sets step 0 LR).
+    for group in composite.param_groups:
+        group["lr"] = 1e-2
+    scheduler = torch.optim.lr_scheduler.LambdaLR(composite, lambda step: 0.5**step)
+    loss = model(torch.ones(2, 4)).sum()
+    loss.backward()
+    composite.step()
+    assert hook_calls == [1]
+    assert adam_opt.state[model[0].bias]["step"].item() == 1
+
+    scheduler.step()
+    assert muon_opt.param_groups[0]["lr"] == pytest.approx(5e-3)
+    assert adam_opt.param_groups[0]["lr"] == pytest.approx(5e-3)
+
+    opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
+    # Verify Checkpoint also materializes generator iterables without exhausting them.
+    gen_ckpt = Checkpoint(
+        model=model,
+        optimizers=(opt for opt in (muon_opt, adam_opt)),
+        lr_schedulers=scheduler,
+        opts=opts,
+        fsdp_version=FSDPVersion.FSDP2,
+        checkpoint_format="local_shard",
+    )
+    assert gen_ckpt.optimizers == [muon_opt, adam_opt]
+
+    ckpt = Checkpoint(
+        model=model,
+        optimizers=composite,
+        lr_schedulers=scheduler,
+        opts=opts,
+        fsdp_version=FSDPVersion.FSDP2,
+        checkpoint_format="local_shard",
+    )
+    saved = ckpt.state_dict()
+    assert isinstance(saved["optimizers"], list) and len(saved["optimizers"]) == 2
+
+    ckpt.load_state_dict(saved)
+    scheduler.step()
+    assert muon_opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+    assert adam_opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+
+    bad_saved = dict(saved)
+    bad_saved["optimizers"] = saved["optimizers"][:1]
+    with pytest.raises(ValueError, match="Expected 2 optimizer state_dicts"):
+        ckpt.load_state_dict(bad_saved)
+
+    # A single-optimizer state_dict is a dict of length 2 ("state", "param_groups");
+    # loading it into a 2-optimizer composite must raise ValueError instead of
+    # iterating dict keys.
+    single_dict_saved = dict(saved)
+    single_dict_saved["optimizers"] = adam_opt.state_dict()
+    with pytest.raises(ValueError, match="Expected a sequence of 2 optimizer"):
+        ckpt.load_state_dict(single_dict_saved)
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    strategy = FSDP2Strategy(
+        cfg=OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}}), world_size=1
+    )
+    strategy.onload_optimizer(composite, torch.device("meta"))
+    assert muon_opt.state[model[0].weight]["momentum_buffer"].device.type == "meta"
+    assert adam_opt.state[model[0].bias]["exp_avg"].device.type == "meta"
+
+
+def test_muon_optimizer_orthogonalizes_2d_and_3d_and_partitions_parameters():
+    from rlinf.hybrid_engines.fsdp.muon import (
+        Muon,
+        build_muon,
+        zeropower_via_newtonschulz5,
+    )
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+
+    torch.manual_seed(0)
+    tall = torch.randn(8, 4)
+    ortho_tall = zeropower_via_newtonschulz5(tall, steps=5).float()
+    assert ortho_tall.shape == (8, 4)
+    tall_sv = torch.linalg.svdvals(ortho_tall)
+    assert tall_sv.min() > 0.5 and tall_sv.max() < 1.3
+    assert (ortho_tall * tall).sum() > 0
+
+    batched = torch.randn(3, 4, 8)
+    ortho_batched = zeropower_via_newtonschulz5(batched, steps=5)
+    assert ortho_batched.shape == (3, 4, 8)
+    ref_batched = torch.stack(
+        [zeropower_via_newtonschulz5(batched[i], steps=5) for i in range(3)]
+    )
+    torch.testing.assert_close(ortho_batched, ref_batched, rtol=0.0, atol=0.0)
+    batched_sv = torch.linalg.svdvals(ortho_batched.float())
+    assert batched_sv.min() > 0.5 and batched_sv.max() < 1.3
+
+    # Match PyTorch native Muon on 2D weights when available.
+    if hasattr(torch.optim, "Muon"):
+        w_rlinf = torch.nn.Parameter(torch.randn(8, 16))
+        w_torch = torch.nn.Parameter(w_rlinf.detach().clone())
+        opt_rlinf = Muon(
+            [w_rlinf],
+            lr=1e-2,
+            weight_decay=0.01,
+            momentum=0.95,
+            nesterov=True,
+            ns_steps=5,
+            eps=1e-7,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        opt_torch = torch.optim.Muon(
+            [w_torch],
+            lr=1e-2,
+            weight_decay=0.01,
+            momentum=0.95,
+            nesterov=True,
+            ns_steps=5,
+            eps=1e-7,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        for _ in range(3):
+            g = torch.randn_like(w_rlinf)
+            w_rlinf.grad = g.clone()
+            w_torch.grad = g.clone()
+            opt_rlinf.step()
+            opt_torch.step()
+        torch.testing.assert_close(w_rlinf, w_torch, atol=1e-5, rtol=1e-5)
+
+    # lr=0 accumulates momentum without mutating weights.
+    w_zero_lr = torch.nn.Parameter(torch.randn(4, 4))
+    w_zero_orig = w_zero_lr.detach().clone()
+    opt_zero = Muon([w_zero_lr], lr=0.0, weight_decay=0.1)
+    w_zero_lr.grad = torch.ones_like(w_zero_lr)
+    opt_zero.step()
+    torch.testing.assert_close(w_zero_lr, w_zero_orig, atol=0.0, rtol=0.0)
+    assert opt_zero.state[w_zero_lr]["momentum_buffer"].abs().sum() > 0
+
+    class ToyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(16, 4)
+            self.block = torch.nn.Linear(4, 4, bias=True)
+            self.experts = torch.nn.Parameter(torch.randn(2, 4, 4))
+            self.norm = torch.nn.LayerNorm(4)
+            self.lm_head = torch.nn.Linear(4, 16, bias=False)
+
+    model = ToyModel()
+    opt = build_muon(
+        list(model.named_parameters()),
+        lr=1e-2,
+        weight_decay=0.0,
+        include_3d_params=True,
+    )
+    assert isinstance(opt, CompositeOptimizer)
+    muon_opt, adam_opt = opt.optimizers
+    assert isinstance(muon_opt, Muon)
+    muon_params = {p for g in muon_opt.param_groups for p in g["params"]}
+    adam_params = {p for g in adam_opt.param_groups for p in g["params"]}
+    assert muon_params == {model.block.weight, model.experts}
+    assert adam_params == {
+        model.embed_tokens.weight,
+        model.block.bias,
+        model.norm.weight,
+        model.norm.bias,
+        model.lm_head.weight,
+    }
+
+    before_block = model.block.weight.detach().clone()
+    before_experts = model.experts.detach().clone()
+    x = model.embed_tokens(torch.tensor([1, 2]))
+    y = model.lm_head(
+        model.norm(model.block(x) + x @ model.experts[0].T + x @ model.experts[1].T)
+    )
+    y.pow(2).mean().backward()
+    opt.step()
+    assert not torch.equal(model.block.weight, before_block)
+    assert not torch.equal(model.experts, before_experts)
+
+    # Rejects parameter sets with no eligible matrix parameters instead of
+    # silently falling back to AdamW.
+    with pytest.raises(ValueError, match="matched no trainable matrix parameters"):
+        build_muon(
+            [("norm.weight", torch.nn.Parameter(torch.ones(4)))],
+            lr=1e-2,
+            weight_decay=0.0,
+        )
+
+
+def test_fsdp_model_manager_build_optimizer_dispatch_and_validation():
+    from unittest.mock import MagicMock
+
+    from rlinf.config import validate_fsdp_cfg
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.muon import Muon
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+
+    class SmallPolicy(torch.nn.Module):
+        lr_multipliers = {"special_proj": 0.5}
+
+        def __init__(self):
+            super().__init__()
+            self.hidden = torch.nn.Linear(4, 4, bias=True)
+            self.special_proj = torch.nn.Linear(4, 4, bias=False)
+            self.value_head = torch.nn.Linear(4, 1, bias=True)
+            self.hook_registrations = 0
+            self.hook_steps = 0
+
+        def register_optimizer_hooks(self, optimizer):
+            self.hook_registrations += 1
+            optimizer.register_step_pre_hook(
+                lambda opt, args, kwargs: setattr(
+                    self, "hook_steps", self.hook_steps + 1
+                )
+            )
+
+    def make_mgr(optim_cfg, fsdp_cfg):
+        mgr = object.__new__(FSDPModelManager)
+        mgr._logger = MagicMock()
+        mgr.store_requires_grad_param_name = []
+        mgr._cfg = OmegaConf.create({"optim": optim_cfg, "fsdp_config": fsdp_cfg})
+        return mgr
+
+    # Existing configs setting optimizer: adam, adamw, null, or omitted all build AdamW.
+    for opt_name in ("adam", "adamw", None):
+        model = SmallPolicy()
+        mgr = make_mgr(
+            {"optimizer": opt_name, "lr": 1e-3, "value_lr": 2e-3},
+            {"strategy": "fsdp", "sharding_strategy": "full_shard"},
+        )
+        opt = mgr.build_optimizer(model)
+        assert isinstance(opt, torch.optim.AdamW)
+        assert [g["lr"] for g in opt.param_groups] == [5e-4, 1e-3, 2e-3]
+        assert opt.param_groups[-1]["role"] == "critic"
+        assert mgr.build_optimizer_step_metrics(
+            0.5, [g["lr"] for g in opt.param_groups]
+        ) == {
+            "actor/grad_norm": 0.5,
+            "actor/lr": 5e-4,
+            "critic/lr": 2e-3,
+        }
+        assert model.hook_registrations == 1
+        assert model.hook_steps == 0
+
+    # Muon on FSDP2 partitions actor matrices and supports critic warmup + rebuild.
+    model = SmallPolicy()
+    mgr = make_mgr(
+        {
+            "optimizer": "muon",
+            "lr": 1e-3,
+            "value_lr": 2e-3,
+            "weight_decay": 0.01,
+            "muon_exclude_patterns": ["bias", "special_proj"],
+        },
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    critic_opt = mgr.build_optimizer(model, enable_critic_warmup=True)
+    assert isinstance(critic_opt, torch.optim.AdamW)
+    # Critic-only warmup must not register actor optimizer hooks or log critic/lr.
+    assert model.hook_registrations == 0
+    assert mgr.build_optimizer_step_metrics(1.0, [0.0]) == {
+        "actor/grad_norm": 1.0,
+        "actor/lr": 0.0,
+    }
+
+    full_opt = mgr.build_optimizer(model, enable_critic_warmup=False)
+    assert isinstance(full_opt, CompositeOptimizer)
+    assert model.hook_registrations == 1
+    assert model.hook_steps == 0
+    muon_opt, adam_opt = full_opt.optimizers
+    assert isinstance(muon_opt, Muon)
+    muon_params = {p for g in muon_opt.param_groups for p in g["params"]}
+    adam_params = {p for g in adam_opt.param_groups for p in g["params"]}
+    assert muon_params == {model.hidden.weight}
+    assert adam_params == {
+        model.hidden.bias,
+        model.special_proj.weight,
+        model.value_head.weight,
+        model.value_head.bias,
+    }
+    assert full_opt.param_groups[-1]["role"] == "critic"
+    full_lrs = [g["lr"] for g in full_opt.param_groups]
+    assert len(full_lrs) == 4
+    assert mgr.build_optimizer_step_metrics(0.5, full_lrs) == {
+        "actor/grad_norm": 0.5,
+        "actor/lr": 1e-3,
+        "critic/lr": 2e-3,
+    }
+
+    # Actor-only Muon has >=2 param groups ([Muon, AdamW]) and must not log critic/lr.
+    actor_only = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=True))
+    actor_only_mgr = make_mgr(
+        {"optimizer": "muon", "lr": 1e-3},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    actor_only_opt = actor_only_mgr.build_optimizer(actor_only)
+    assert isinstance(actor_only_opt, CompositeOptimizer)
+    actor_only_lrs = [g["lr"] for g in actor_only_opt.param_groups]
+    assert len(actor_only_lrs) == 2
+    assert actor_only_mgr.build_optimizer_step_metrics(0.25, actor_only_lrs) == {
+        "actor/grad_norm": 0.25,
+        "actor/lr": 1e-3,
+    }
+
+    (
+        model.hidden(torch.ones(2, 4))
+        + model.special_proj(torch.ones(2, 4))
+        + model.value_head(torch.ones(2, 4))
+    ).sum().backward()
+    full_opt.step()
+    assert model.hook_steps == 1
+
+    # Config boundary validation rejects FSDP1, use_fp32_master_params, cpu_offload,
+    # bare-string/non-string muon_exclude_patterns, and unknown optimizer names.
+    for optim_override, fsdp_override, match in (
+        ({}, {"strategy": "fsdp"}, "strategy='fsdp2'"),
+        (
+            {"use_fp32_master_params": True},
+            {"strategy": "fsdp2"},
+            "does not support use_fp32_master_params",
+        ),
+        ({}, {"strategy": "fsdp2", "cpu_offload": True}, "cpu_offload"),
+        (
+            {"muon_exclude_patterns": "embed"},
+            {"strategy": "fsdp2"},
+            "muon_exclude_patterns must be a sequence of strings",
+        ),
+        (
+            {"muon_exclude_patterns": [123]},
+            {"strategy": "fsdp2"},
+            "muon_exclude_patterns entries must be strings",
+        ),
+        (
+            {"optimizer": "unknown_opt"},
+            {"strategy": "fsdp2"},
+            "Unsupported optim.optimizer",
+        ),
+    ):
+        full_cfg = OmegaConf.create(
+            {
+                "optim": {"optimizer": "muon", **optim_override},
+                "fsdp_config": {
+                    "sharding_strategy": "full_shard",
+                    "mixed_precision": {
+                        "param_dtype": None,
+                        "reduce_dtype": None,
+                        "buffer_dtype": None,
+                    },
+                    **fsdp_override,
+                },
+            }
+        )
+        with pytest.raises(ValueError, match=match):
+            validate_fsdp_cfg(full_cfg)
+
+    bad_exclude_mgr = make_mgr(
+        {"optimizer": "muon", "lr": 1e-3, "muon_exclude_patterns": "embed"},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    with pytest.raises(ValueError, match="exclude_patterns must be a sequence"):
+        bad_exclude_mgr.build_optimizer(actor_only)
+
+    unknown_mgr = make_mgr(
+        {"optimizer": "unknown_opt", "lr": 1e-3, "value_lr": 2e-3},
+        {"strategy": "fsdp2", "sharding_strategy": "full_shard"},
+    )
+    with pytest.raises(ValueError, match="Unsupported optim.optimizer"):
+        unknown_mgr.build_optimizer(SmallPolicy())
+
+
+def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.hybrid_engines.fsdp import (
+        DTensor,
+        MixedPrecisionPolicy,
+        OffloadPolicy,
+        Replicate,
+    )
+    from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
+    from rlinf.utils.utils import warmup_optimizer_state
+
+    assert Replicate is not None
+    Worker.torch_platform = SimpleNamespace(
+        is_available=lambda: False,
+        synchronize=lambda: None,
+        ipc_collect=lambda: None,
+        empty_cache=lambda: None,
+    )
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+
+        def make_base_model():
+            torch.manual_seed(7)
+            base = torch.nn.Sequential(
+                torch.nn.Linear(8, 8, bias=True),
+                torch.nn.LayerNorm(8),
+                torch.nn.Linear(8, 4, bias=False),
+            )
+            base._no_split_modules = ["Linear"]
+            return base
+
+        def build_model_and_opt():
+            model = apply_fsdp2_to_model(
+                make_base_model(),
+                {},
+                mesh,
+                MixedPrecisionPolicy(),
+                OffloadPolicy(),
+                reshard_after_forward=True,
+            )
+            opt = build_muon(list(model.named_parameters()), lr=1e-2, weight_decay=0.01)
+            warmup_optimizer_state(opt)
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 0.5**step)
+            return model, opt, sched
+
+        def step_with_sharded_grads(target_model, target_opt, target_sched, step_idx):
+            # Populate sharded DTensor gradients directly instead of running CPU
+            # FSDP2 forward/backward: PyTorch 2.6's CPU Stream lacks record_event
+            # (Ascend CI), and vendor FSDP2 patches (e.g. torch_musa) assume
+            # accelerator streams during forward/backward hooks.
+            target_opt.zero_grad()
+            gen = torch.Generator().manual_seed(100 + step_idx)
+            for param in target_model.parameters():
+                full_grad = torch.randn(param.shape, dtype=param.dtype, generator=gen)
+                if isinstance(param, DTensor):
+                    param.grad = DTensor.from_local(
+                        full_grad,
+                        device_mesh=param.device_mesh,
+                        placements=(Replicate(),) * param.device_mesh.ndim,
+                        run_check=False,
+                    ).redistribute(
+                        device_mesh=param.device_mesh,
+                        placements=param.placements,
+                    )
+                else:
+                    param.grad = full_grad
+            target_opt.step()
+            target_sched.step()
+
+        cfg = OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}})
+        strategy = FSDP2Strategy(cfg=cfg, world_size=world_size)
+
+        if mode == "save_and_resume":
+            model, opt, sched = build_model_and_opt()
+            muon_sub = opt.optimizers[0]
+            assert isinstance(muon_sub, Muon)
+            muon_weights = [p for g in muon_sub.param_groups for p in g["params"]]
+            assert all(isinstance(p, DTensor) for p in muon_weights)
+            for p in muon_weights:
+                buf = muon_sub.state[p]["momentum_buffer"]
+                assert isinstance(buf, DTensor)
+                assert buf.placements == p.placements
+
+            for step in range(2):
+                step_with_sharded_grads(model, opt, sched, step)
+
+            # Exercise composite optimizer onload/offload on real FSDP2 states.
+            strategy.offload_optimizer(opt)
+            strategy.onload_optimizer(opt, torch.device("cpu"))
+
+            strategy.save_checkpoint(
+                model, opt, sched, ckpt_dir, save_full_model_weights=False
+            )
+
+            resumed_model, resumed_opt, resumed_sched = build_model_and_opt()
+            strategy.load_checkpoint(
+                resumed_model, resumed_opt, resumed_sched, ckpt_dir
+            )
+
+            for step in range(2, 4):
+                step_with_sharded_grads(model, opt, sched, step)
+                step_with_sharded_grads(resumed_model, resumed_opt, resumed_sched, step)
+
+            sd_live = strategy.get_model_state_dict(
+                model, cpu_offload=True, full_state_dict=True
+            )
+            sd_resumed = strategy.get_model_state_dict(
+                resumed_model, cpu_offload=True, full_state_dict=True
+            )
+            if rank == 0:
+                ref_model = make_base_model()
+                ref_opt = build_muon(
+                    list(ref_model.named_parameters()), lr=1e-2, weight_decay=0.01
+                )
+                warmup_optimizer_state(ref_opt)
+                ref_sched = torch.optim.lr_scheduler.LambdaLR(
+                    ref_opt, lambda step: 0.5**step
+                )
+                for step in range(4):
+                    step_with_sharded_grads(ref_model, ref_opt, ref_sched, step)
+                sd_ref = ref_model.state_dict()
+                for key in sd_live:
+                    torch.testing.assert_close(
+                        sd_resumed[key], sd_live[key], atol=0.0, rtol=0.0
+                    )
+                    torch.testing.assert_close(
+                        sd_live[key], sd_ref[key], atol=1e-6, rtol=1e-6
+                    )
+                assert resumed_opt.param_groups[0]["lr"] == pytest.approx(
+                    opt.param_groups[0]["lr"]
+                )
+        elif mode == "reshard_load":
+            model, opt, sched = build_model_and_opt()
+            strategy.load_checkpoint(model, opt, sched, ckpt_dir)
+            muon_sub = opt.optimizers[0]
+            w0 = muon_sub.param_groups[0]["params"][0]
+            assert muon_sub.state[w0]["momentum_buffer"].full_tensor().norm() > 0
+            assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
+    ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
+    torch.multiprocessing.spawn(
+        _fsdp2_muon_dcp_worker,
+        args=(2, str(tmp_path / "r_2"), ckpt_dir, "save_and_resume"),
+        nprocs=2,
+        join=True,
+    )
+    # Cross-world-size reshard: load 2-rank Muon DCP checkpoint on 1 rank.
+    torch.multiprocessing.spawn(
+        _fsdp2_muon_dcp_worker,
+        args=(1, str(tmp_path / "r_1"), ckpt_dir, "reshard_load"),
+        nprocs=1,
         join=True,
     )

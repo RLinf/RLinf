@@ -1,7 +1,7 @@
 SFT 与模仿学习
 ==============
 
-需要用监督微调或在线模仿学习为 VLA、WAM 或 VLM 冷启动时，从本节进入。完成 SFT 后，可继续查阅 :doc:`vla_wam_index` 或 :doc:`simulators_index` 用强化学习微调得到的 checkpoint。
+需要用监督微调或在线模仿学习为 VLA、WAM 或 VLM 冷启动时，从本节进入。如需对 π₀ 和 π₀.₅ 做全量微调，请参阅 :doc:`OpenPI 监督微调 <embodied/sft_openpi>`。完成 SFT 后，可继续查阅 :doc:`vla_wam_index` 或 :doc:`simulators_index` 用强化学习微调得到的 checkpoint。
 
 .. grid:: 1 2 3 3
    :gutter: 3
@@ -38,13 +38,13 @@ SFT 与模仿学习
 
       在 LIBERO 上评测 FastWAM 并运行全参数 FSDP SFT。
 
-   .. grid-item-card:: OpenPI 监督微调
-      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
-      :img-alt: OpenPI 监督微调
-      :link: embodied/sft_openpi
+   .. grid-item-card:: OpenWAM 监督微调
+      :img-top: https://raw.githubusercontent.com/OpenWAM-Official/OpenWAM/main/assets/repo_images/teaser.jpg
+      :img-alt: OpenWAM 概览
+      :link: embodied/sft_openwam
       :link-type: doc
 
-      在 LIBERO、Franka、BEHAVIOR-1K、RoboTwin 和自定义 LeRobot 数据集上对 π₀ 与 π₀.₅ 做全量或 LoRA SFT。
+      在 LIBERO 上用视频与动作联合 loss 微调 OpenWAM，并导出 checkpoint 用于评测。
 
    .. grid-item-card:: Qwen-VL 监督微调
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/release_0.2/qwen2_5_sft_vlm.png
@@ -62,5 +62,5 @@ SFT 与模仿学习
    DAgger <embodied/dagger>
    DreamZero <embodied/sft_dreamzero>
    FastWAM <embodied/sft_fastwam>
-   OpenPI <embodied/sft_openpi>
+   OpenWAM <embodied/sft_openwam>
    Qwen-VL <embodied/sft_vlm>

@@ -30,12 +30,6 @@
 
       在 Env 与 Rollout 之间用 LZ4 / Zstd 压缩图像观测，降低传输开销。
 
-   .. grid-item-card:: 异步 Agent RL
-      :link: ../async_agentic
-      :link-type: doc
-
-      用全异步训练消除多轮 Agent Rollout 中的长尾拖慢问题。
-
    .. grid-item-card:: 实时控制（RTC）
       :link: ../rtc
       :link-type: doc
@@ -55,6 +49,5 @@
    训练 Pipeline 模式 <../training_pipeline>
    Env 解耦执行 <../env_decoupled_mode>
    观测数据压缩 <../obs_compression>
-   异步 Agent RL <../async_agentic>
    实时控制（RTC） <../rtc>
    FUSCO 集合通信加速 <../../examples/system/fusco>

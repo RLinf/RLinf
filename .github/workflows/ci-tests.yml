@@ -34,7 +34,7 @@ jobs:
  
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Fail if the PR does not have the 'run-ci' label
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'run-ci')
@@ -104,17 +104,21 @@ jobs:
               - 'rlinf/workers/actor/fsdp_rlt_td3_policy_worker.py'
               - 'rlinf/workers/actor/fsdp_sac_policy_worker.py'
               - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
               - 'rlinf/workers/env/**'
               - 'rlinf/workers/rollout/hf/**'
               - 'rlinf/models/embodiment/**'
               - 'rlinf/models/diffusion/**'
               - 'rlinf/models/worldmodel/**'
               - 'rlinf/runners/*embodied*.py'
+              - 'rlinf/runners/supermimic*.py'
               - 'rlinf/runners/refl_runner.py'
               - 'rlinf/runners/async_weight_sync_mixin.py'
               - 'rlinf/runners/*reward*.py'
               - 'examples/embodiment/*'
               - 'examples/embodiment/config/*/**'
+              # The SuperMimic CI configs build on this recipe.
+              - 'examples/embodiment/config/supermimic*.yaml'
               - 'examples/diffusion/**'
               - 'examples/reward/**'
               - 'tests/e2e_tests/embodied/**'
@@ -132,6 +136,7 @@ jobs:
               - 'toolkits/lerobot/**'
               - 'toolkits/dual_franka/**'
               - 'toolkits/cosmos3/**'
+              - 'toolkits/supermimic/**'
               - 'toolkits/rlt/**'
               - 'toolkits/__init__.py'
             agent_reason_filter: &agent
@@ -162,6 +167,10 @@ jobs:
               - 'tests/e2e_tests/agent/**'
               - 'tests/e2e_tests/agentlightning/**'
               - 'tests/e2e_tests/reasoning/**'
+              - 'tests/unit_tests/test_ma_megatron_actor.py'
+              - 'tests/unit_tests/test_utils.py'
+              - 'tests/unit_tests/test_weight_syncer.py'
+              - 'tests/unit_tests/test_ckpt_convertor.py'
               - 'tests/unit_tests/test_session_server.py'
               - 'tests/unit_tests/test_agentic_tokenizer.py'
               - 'tests/unit_tests/mock_sglang_server.py'
@@ -176,9 +185,16 @@ jobs:
               - '.github/scripts/ascend_ci_workspace.sh'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/fastwam/**'
+              - 'rlinf/models/embodiment/openwam/**'
+              - 'requirements/embodied/models/openwam.txt'
+              - 'tests/e2e_tests/evaluations/libero_spatial_openwam_eval.yaml'
+              - 'evaluations/libero/*openwam*'
               - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
               - 'evaluations/libero/*fastwam*'
               - 'examples/embodiment/config/model/fastwam.yaml'
+              - 'rlinf/models/embodiment/cosmos3/**'
+              - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
+              - 'evaluations/libero/*cosmos3*'
             offline_rl_filter: &offline_rl
               - *shared
               - 'rlinf/workers/sft/**'
@@ -196,6 +212,7 @@ jobs:
               - 'tests/e2e_tests/offline_rl/**'
               - '.github/workflows/offline_rl-e2e-tests.yml'
             unit_test_filter: &unit
+              - 'examples/agent/tools/search_local_server_qdrant/**'
               - *shared
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
@@ -211,18 +228,42 @@ jobs:
               # real-world compatibility suite, maniskill offload, delay
               # sampler), so env changes have to trigger this job.
               - 'rlinf/envs/**'
+              # test_supermimic.py imports SuperMimic models, workers, runners,
+              # toolkit prep, and configs directly.
+              - 'rlinf/models/embodiment/base_policy.py'
+              - 'rlinf/models/embodiment/supermimic/**'
+              - 'rlinf/workers/actor/fsdp_supermimic_policy_worker.py'
+              - 'rlinf/workers/env/supermimic_env_worker.py'
+              - 'rlinf/runners/supermimic_runner.py'
+              - 'rlinf/runners/embodied_eval_runner.py'
+              - 'rlinf/runners/embodied_runner.py'
+              - 'toolkits/supermimic/**'
+              - 'examples/embodiment/config/env/g1_mimic.yaml'
+              - 'examples/embodiment/config/model/supermimic.yaml'
+              - 'examples/embodiment/config/supermimic*.yaml'
+              - 'evaluations/supermimic/*.yaml'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
               - 'rlinf/workers/actor/fsdp_art_policy_worker.py'
               # The agent loop, rollout buffer, agentic tokenizer, Megatron MA actor
               # and async agent runner have unit tests that import them.
               - 'rlinf/agents/**'
+              - 'rlinf/workers/actor/fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
               - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
               - 'rlinf/workers/megatron_worker.py'
               - 'rlinf/workers/agent/**'
               - 'rlinf/workers/rollout_buffer/**'
               - 'rlinf/runners/async_agent_runner.py'
+              - 'examples/embodiment/config/libero_object_0_art_openpi.yaml'
+              - 'examples/embodiment/config/libero_object_0_art_cluster_openpi.yaml'
+              - 'examples/embodiment/config/libero_spatial_0_art_openpi.yaml'
+              - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
               # test_data.py loads this script to test reward split preprocessing.
               - 'examples/reward/preprocess_reward_dataset.py'
+              # The OpenWAM adapter, SFT worker and toolkits have unit tests.
+              - 'rlinf/models/embodiment/openwam/**'
+              - 'rlinf/workers/sft/**'
+              - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

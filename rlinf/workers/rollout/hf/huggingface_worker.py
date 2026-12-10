@@ -68,15 +68,21 @@ class MultiStepRolloutWorker(Worker):
     updated weights from the actor and emits trajectory segments for training.
     """
 
+    # Class-level defaults for unit tests built with ``object.__new__``.
+    _model_env_names: frozenset[str] = frozenset()
+    _evaluate_task: asyncio.Task | None = None
+
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
 
         self.cfg = cfg
         self.should_stop = False
+        self._evaluate_task = None
 
         self.only_eval = cfg.runner.get("only_eval", False)
         self.algorithm_cfg = cfg.get("algorithm", {})
         self.model_cfg = cfg.rollout.model if self.only_eval else cfg.actor.model
+        self._model_env_names = frozenset(self.model_cfg.get("envs") or ())
         self.actor_group_name = (
             cfg.actor.get("group_name", None)
             if cfg.get("actor", None) is not None
@@ -159,6 +165,7 @@ class MultiStepRolloutWorker(Worker):
 
         self.collect_prev_infos = self.cfg.rollout.get("collect_prev_infos", True)
         self.collect_final_values = self.cfg.rollout.get("collect_final_values", True)
+        self.gc_after_weight_sync = self.cfg.rollout.get("gc_after_weight_sync", True)
         self.version = 0
         self.global_step = 0
         self.finished_episodes = None
@@ -214,6 +221,8 @@ class MultiStepRolloutWorker(Worker):
                 self.model_cfg, self.cfg.rollout.model
             )
 
+        if self.cfg.rollout.get("seed", None) is not None:
+            torch.manual_seed(int(self.cfg.rollout.seed) + self._rank)
         self.hf_model: BasePolicy = get_model(rollout_model_config)
         if self.value_only_bootstrap and getattr(
             type(self.hf_model), "predict_value_batch", None
@@ -339,10 +348,17 @@ class MultiStepRolloutWorker(Worker):
             task = asyncio.create_task(work.async_wait())
             inflight[key] = task
 
-        if timeout is None:
-            done, _ = await asyncio.wait({task})
-        else:
-            done, _ = await asyncio.wait({task}, timeout=timeout)
+        try:
+            if timeout is None:
+                done, _ = await asyncio.wait({task})
+            else:
+                done, _ = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            if inflight.get(key) is task:
+                inflight.pop(key, None)
+            if not task.done():
+                task.cancel()
+            raise
         if task not in done:
             return None
         inflight.pop(key, None)
@@ -626,6 +642,7 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.GR00T_N1D7,
             SupportedModel.ABOT_M0,
             SupportedModel.DREAMZERO,
+            SupportedModel.OPENWAM,
             SupportedModel.CNN_POLICY,
             SupportedModel.CFG_MODEL,
             SupportedModel.MOLMOACT2,
@@ -829,8 +846,9 @@ class MultiStepRolloutWorker(Worker):
         if hasattr(self.hf_model, "set_global_step"):
             self.hf_model.set_global_step(applied_version)
 
-        gc.collect()
-        self.torch_platform.empty_cache()
+        if self.gc_after_weight_sync:
+            gc.collect()
+            self.torch_platform.empty_cache()
 
     @classmethod
     def _infer_policy_input_batch_size(cls, policy_input: PolicyInput) -> int:
@@ -1092,6 +1110,119 @@ class MultiStepRolloutWorker(Worker):
             peer_ranks=peer_ranks,
         )
 
+    @staticmethod
+    def _action_trailing_shape(
+        item: torch.Tensor | ActionPayload,
+    ) -> tuple[int, ...]:
+        tensor = item.actions if isinstance(item, ActionPayload) else item
+        return tuple(int(dim) for dim in tensor.shape[1:])
+
+    def _send_decoupled_grouped_actions(
+        self,
+        output_channel: Channel,
+        actions_list: list[torch.Tensor | ActionPayload],
+        *,
+        tag: str,
+        split_sizes: list[int],
+        split_fn: Callable[[Any, list[int]], list[Any]] | None = None,
+    ) -> None:
+        """Send decoupled replies, bucketing by trailing shape when widths differ."""
+        shapes = [self._action_trailing_shape(item) for item in actions_list]
+
+        def _merge(items: list[torch.Tensor | ActionPayload]):
+            merged = merge_batch_values(items)
+            if isinstance(merged, torch.Tensor):
+                merged = merged.detach().cpu().contiguous()
+            return merged
+
+        if len(set(shapes)) == 1:
+            payload = _merge(actions_list)
+            self.send_to_recorded_batch_routes(
+                group_name=self.cfg.env.group_name,
+                channel=output_channel,
+                data=payload,
+                tag=tag,
+                split_fn=(
+                    self._split_action_payload
+                    if isinstance(payload, ActionPayload)
+                    else split_fn
+                ),
+                split_sizes=split_sizes,
+            )
+            return
+        routes = list(self.batch_router[tag])
+        if len(routes) != len(actions_list) or len(split_sizes) != len(actions_list):
+            raise ValueError(
+                f"Expected {len(actions_list)} recorded routes and split sizes "
+                f"for tag={tag!r}, got {len(routes)} routes and "
+                f"{len(split_sizes)} split sizes."
+            )
+        self.batch_router[tag] = []
+        for positions in self._group_indices(shapes).values():
+            self.batch_router[tag] = [routes[position] for position in positions]
+            payload = _merge([actions_list[position] for position in positions])
+            self.send_to_recorded_batch_routes(
+                group_name=self.cfg.env.group_name,
+                channel=output_channel,
+                data=payload,
+                tag=tag,
+                split_fn=(
+                    self._split_action_payload
+                    if isinstance(payload, ActionPayload)
+                    else split_fn
+                ),
+                split_sizes=[split_sizes[position] for position in positions],
+            )
+
+    def _send_grouped_actions(
+        self,
+        output_channel: Channel,
+        actions_list: list[torch.Tensor | ActionPayload],
+        stage_id: int,
+        split_sizes: list[int] | None,
+        peer_ranks: list[int] | None,
+    ) -> None:
+        """Send per-request actions back, bucketing by trailing shape when they differ."""
+        if self.env_decoupled_mode:
+            if split_sizes is None:
+                raise ValueError("Decoupled policy output requires recorded routes.")
+            self._send_decoupled_grouped_actions(
+                output_channel,
+                actions_list,
+                tag="policy",
+                split_sizes=split_sizes,
+                split_fn=self._split_actions,
+            )
+            return
+        shapes = [self._action_trailing_shape(item) for item in actions_list]
+        per_request_peers = peer_ranks is not None and len(peer_ranks) == len(
+            actions_list
+        )
+        if len(set(shapes)) == 1:
+            self._send_actions(
+                output_channel,
+                merge_batch_values(actions_list),
+                stage_id,
+                split_sizes,
+                peer_ranks=peer_ranks,
+            )
+            return
+        if not per_request_peers:
+            raise RuntimeError(
+                "Policy replies have different action widths "
+                f"{sorted(set(shapes))}, so each reply needs its own destination rank."
+            )
+        for positions in self._group_indices(shapes).values():
+            self._send_actions(
+                output_channel,
+                merge_batch_values([actions_list[position] for position in positions]),
+                stage_id,
+                None
+                if split_sizes is None
+                else [split_sizes[position] for position in positions],
+                peer_ranks=[peer_ranks[position] for position in positions],
+            )
+
     def _build_action_payload(
         self,
         actions: torch.Tensor,
@@ -1152,6 +1283,7 @@ class MultiStepRolloutWorker(Worker):
             None if single_reply_group else [None] * len(requests)
         )
         direct_actions: torch.Tensor | ActionPayload | None = None
+        published = []
         for (_, _, policy_fields, dagger_beta), indices in groups.items():
             policy_input = (
                 requests[indices[0]]
@@ -1186,6 +1318,47 @@ class MultiStepRolloutWorker(Worker):
                 ]
                 for index, shard in zip(indices, split_batch_value(payload, sizes)):
                     request_actions[index] = shard
+            published.append(
+                (policy_input, actions, forward_inputs, policy_output, policy_fields)
+            )
+
+        if len(replied) < len(requests):
+            if split_sizes is not None:
+                split_sizes = [split_sizes[index] for index in replied]
+            if peer_ranks is not None:
+                peer_ranks = [peer_ranks[index] for index in replied]
+            if (
+                self.env_decoupled_mode
+                and "policy" in self.batch_router
+                and len(self.batch_router["policy"]) == len(requests)
+            ):
+                self.batch_router["policy"] = [
+                    self.batch_router["policy"][index] for index in replied
+                ]
+        if replied:
+            if single_reply_group:
+                self._send_actions(
+                    output_channel,
+                    direct_actions,
+                    stage_id,
+                    split_sizes,
+                    peer_ranks=peer_ranks,
+                )
+            else:
+                self._send_grouped_actions(
+                    output_channel,
+                    [request_actions[index] for index in replied],
+                    stage_id,
+                    split_sizes,
+                    peer_ranks,
+                )
+        for (
+            policy_input,
+            actions,
+            forward_inputs,
+            policy_output,
+            policy_fields,
+        ) in published:
             # Omit raw observations when the collector does not consume them.
             transition_obs = policy_input.obs if self.collect_raw_transition_obs else {}
             if not policy_input.requires_inference:
@@ -1206,25 +1379,6 @@ class MultiStepRolloutWorker(Worker):
             # Attached parts close previously executed chunks.
             self._publish_env_parts(
                 policy_input, forward_inputs, actor_channel, dict(policy_fields)
-            )
-
-        if len(replied) < len(requests):
-            if split_sizes is not None:
-                split_sizes = [split_sizes[index] for index in replied]
-            if peer_ranks is not None:
-                peer_ranks = [peer_ranks[index] for index in replied]
-        if replied:
-            actions_to_send = (
-                direct_actions
-                if single_reply_group
-                else merge_batch_values([request_actions[index] for index in replied])
-            )
-            self._send_actions(
-                output_channel,
-                actions_to_send,
-                stage_id,
-                split_sizes,
-                peer_ranks=peer_ranks,
             )
 
     def _publish_final_inputs(
@@ -1330,9 +1484,8 @@ class MultiStepRolloutWorker(Worker):
             for stage_id in range(self.num_pipeline_stages)
         }
 
-    @staticmethod
     def _env_policy_fields(
-        layout: EnvLayout, env_ranks: Iterable[int]
+        self, layout: EnvLayout, env_ranks: Iterable[int]
     ) -> tuple[tuple[str, Any], ...]:
         """Return the policy fields shared by the envs of ``env_ranks``.
 
@@ -1341,16 +1494,20 @@ class MultiStepRolloutWorker(Worker):
             env_ranks: Env worker ranks whose observations form one batch.
 
         Returns:
-            The envs' :attr:`EnvSpec.policy_kwargs` as sorted items, which a
+            The envs' :attr:`EnvSpec.policy_kwargs` (plus ``env_name`` when
+            that env has an entry in ``model.envs``) as sorted items, which a
             batch can be grouped by.
 
         Raises:
             ValueError: If the envs set different policy fields.
         """
-        fields = {
-            tuple(sorted(layout.spec_of_rank(rank).policy_kwargs.items()))
-            for rank in env_ranks
-        }
+        fields = set()
+        for rank in env_ranks:
+            spec = layout.spec_of_rank(rank)
+            kwargs = dict(spec.policy_kwargs)
+            if spec.name is not None and spec.name in self._model_env_names:
+                kwargs["env_name"] = spec.name
+            fields.add(tuple(sorted(kwargs.items())))
         if len(fields) > 1:
             raise ValueError(
                 "Expected the envs of one batch to set the same policy fields, "
@@ -1358,9 +1515,8 @@ class MultiStepRolloutWorker(Worker):
             )
         return next(iter(fields), ())
 
-    @classmethod
     def _forward_key(
-        cls, layout: EnvLayout, env_ranks: Iterable[int], obs: Any
+        self, layout: EnvLayout, env_ranks: Iterable[int], obs: Any
     ) -> tuple[Any, tuple[tuple[str, Any], ...]]:
         """Return what observations must share to run in one forward pass.
 
@@ -1375,7 +1531,7 @@ class MultiStepRolloutWorker(Worker):
         Returns:
             ``(observation format, policy fields)``.
         """
-        return batch_format(obs), cls._env_policy_fields(layout, env_ranks)
+        return batch_format(obs), self._env_policy_fields(layout, env_ranks)
 
     @staticmethod
     def _decoupled_share(requests: int, world_size: int, rank: int) -> int:
@@ -1492,133 +1648,202 @@ class MultiStepRolloutWorker(Worker):
         if self.enable_offload:
             self.offload_model()
 
+    async def _run_evaluate_service(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+    ) -> None:
+        """Serve decoupled evaluation requests until the worker is stopped."""
+        await self.evaluate(input_channel, output_channel)
+
+    async def ensure_evaluate_service(
+        self,
+        input_channel: Channel,
+        output_channel: Channel,
+    ) -> None:
+        """Start one persistent decoupled evaluation consumer if needed.
+
+        The decoupled ``evaluate`` loop is unbounded by design. Keeping the task
+        on the rollout worker makes repeated validation idempotent, lets callers
+        stop it cleanly, and avoids leaving an unawaited Ray handle alive.
+        """
+        if not self.env_decoupled_mode:
+            raise RuntimeError(
+                "The persistent evaluation service is only used in decoupled mode."
+            )
+        if self._evaluate_task is not None and not self._evaluate_task.done():
+            return
+        if self._evaluate_task is not None:
+            if self._evaluate_task.cancelled():
+                self._evaluate_task = None
+            else:
+                error = self._evaluate_task.exception()
+                self._evaluate_task = None
+                if error is not None:
+                    raise RuntimeError(
+                        "The decoupled evaluation service exited unexpectedly."
+                    ) from error
+                raise RuntimeError(
+                    "The decoupled evaluation service returned unexpectedly."
+                )
+
+        self._evaluate_task = asyncio.create_task(
+            self._run_evaluate_service(input_channel, output_channel)
+        )
+        # Give the service a chance to enter its first channel receive and
+        # surface immediate initialization failures to the runner.
+        await asyncio.sleep(0)
+        if self._evaluate_task.done():
+            error = self._evaluate_task.exception()
+            self._evaluate_task = None
+            if error is not None:
+                raise RuntimeError(
+                    "Failed to start the decoupled evaluation service."
+                ) from error
+            raise RuntimeError(
+                "The decoupled evaluation service returned during startup."
+            )
+
+    async def stop_evaluate_service(self) -> None:
+        """Cancel and wait for the decoupled evaluation consumer if running."""
+        task = self._evaluate_task
+        self._evaluate_task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
     @Worker.timer("evaluate")
     async def evaluate(self, input_channel: Channel, output_channel: Channel):
         if self.enable_offload:
             self.reload_model()
-        if self.prefix_runtime is not None:
-            self.prefix_runtime.reset("eval")
-        if self.env_decoupled_mode:
-            while True:
-                (
-                    shards,
-                    split_sizes,
-                ) = await self.recv_from_and_record_batch_routes_with_timeout(
-                    group_name=self.cfg.env.group_name,
-                    channel=input_channel,
-                    tag="rollout_results",
-                    batch_size=self.eval_batch_size,
-                    merge_fn=list,
-                    infer_batch_size_fn=self._infer_env_batch_size,
-                    timeout_time=0.02,
-                    recv_queue_size=self.rollout_queue_size,
-                )
-                shards = [decompress_obs(shard) for shard in shards]
-                # The recorded routes are this call's shards, in order.
-                senders = [
-                    split_channel_message(route)[0]
-                    for route in self.batch_router["rollout_results"]
-                ]
-                groups = self._group_indices(
-                    self._forward_key(
-                        self.eval_layout, [sender], shard.get("obs", shard)
+        try:
+            if self.prefix_runtime is not None:
+                self.prefix_runtime.reset("eval")
+            if self.env_decoupled_mode:
+                while True:
+                    (
+                        shards,
+                        split_sizes,
+                    ) = await self.recv_from_and_record_batch_routes_with_timeout(
+                        group_name=self.cfg.env.group_name,
+                        channel=input_channel,
+                        tag="rollout_results",
+                        batch_size=self.eval_batch_size,
+                        merge_fn=list,
+                        infer_batch_size_fn=self._infer_env_batch_size,
+                        timeout_time=0.02,
+                        recv_queue_size=self.rollout_queue_size,
                     )
-                    for sender, shard in zip(senders, shards)
-                )
-                shard_actions: list[torch.Tensor | ActionPayload | None] = [None] * len(
-                    shards
-                )
-                for (_, policy_fields), indices in groups.items():
-                    actions = self._predict_eval_shards(
-                        [shards[index] for index in indices],
-                        policy_fields,
-                        peer_ranks=[senders[index] for index in indices],
+                    shards = [decompress_obs(shard) for shard in shards]
+                    # The recorded routes are this call's shards, in order.
+                    senders = [
+                        split_channel_message(route)[0]
+                        for route in self.batch_router["rollout_results"]
+                    ]
+                    groups = self._group_indices(
+                        self._forward_key(
+                            self.eval_layout, [sender], shard.get("obs", shard)
+                        )
+                        for sender, shard in zip(senders, shards)
                     )
-                    sizes = [split_sizes[index] for index in indices]
-                    for index, shard in zip(indices, split_batch_value(actions, sizes)):
-                        shard_actions[index] = shard
-                payload = merge_batch_values(shard_actions)
-                self.send_to_recorded_batch_routes(
-                    group_name=self.cfg.env.group_name,
-                    channel=output_channel,
-                    data=payload,
-                    tag="rollout_results",
-                    split_sizes=split_sizes,
-                    split_fn=(
-                        self._split_action_payload
-                        if isinstance(payload, ActionPayload)
-                        else self._split_actions
+                    shard_actions: list[torch.Tensor | ActionPayload | None] = [
+                        None
+                    ] * len(shards)
+                    for (_, policy_fields), indices in groups.items():
+                        actions = self._predict_eval_shards(
+                            [shards[index] for index in indices],
+                            policy_fields,
+                            peer_ranks=[senders[index] for index in indices],
+                        )
+                        sizes = [split_sizes[index] for index in indices]
+                        for index, shard in zip(
+                            indices, split_batch_value(actions, sizes)
+                        ):
+                            shard_actions[index] = shard
+                    self._send_decoupled_grouped_actions(
+                        output_channel,
+                        shard_actions,
+                        tag="rollout_results",
+                        split_sizes=split_sizes,
+                        split_fn=self._split_actions,
+                    )
+            else:
+                requests_left = self._source_budgets(
+                    self.eval_layout,
+                    self.eval_batch_size,
+                    lambda spec: (
+                        spec.cfg.rollout_epoch
+                        * spec.chunk_steps(self.model_cfg.num_action_chunks)
                     ),
                 )
-        else:
-            requests_left = self._source_budgets(
-                self.eval_layout,
-                self.eval_batch_size,
-                lambda spec: (
-                    spec.cfg.rollout_epoch
-                    * spec.chunk_steps(self.model_cfg.num_action_chunks)
-                ),
-            )
-            while any(any(left.values()) for left in requests_left.values()):
-                for stage_id, left in requests_left.items():
-                    peers = [rank for rank, count in left.items() if count > 0]
-                    groups = self._group_env_ranks(self.eval_layout, peers)
-                    for policy_fields, group in groups.items():
-                        shards = await self.recv_from(
-                            group_name=self.cfg.env.group_name,
-                            channel=input_channel,
-                            tag="eval_rollout_results",
-                            route_key=stage_id,
-                            async_op=True,
-                            batch_size=self.eval_batch_size,
-                            merge_fn=list,
-                            infer_batch_size_fn=self._infer_env_batch_size,
-                            peer_ranks=group,
-                        ).async_wait()
-                        if any(shard.get("eval_epoch_done") for shard in shards):
-                            # The env workers ended this epoch early and await no
-                            # actions; they owe only their remaining whole epochs.
-                            for rank in group:
-                                epoch = self.eval_layout.spec_of_rank(rank).chunk_steps(
-                                    self.model_cfg.num_action_chunks
-                                )
-                                left[rank] = (left[rank] - 1) // epoch * epoch
-                            continue
-                        if self.prefix_runtime is not None:
-                            for rank, shard in zip(group, shards):
-                                spec = self.eval_layout.spec_of_rank(rank)
-                                epoch_steps = spec.chunk_steps(
-                                    self.model_cfg.num_action_chunks
-                                )
-                                if (
-                                    not spec.cfg.get("auto_reset", False)
-                                    and left[rank] % epoch_steps == 0
-                                ):
-                                    shard["dones"] = torch.ones(
-                                        self._infer_env_batch_size(shard),
-                                        dtype=torch.bool,
+                while any(any(left.values()) for left in requests_left.values()):
+                    for stage_id, left in requests_left.items():
+                        peers = [rank for rank, count in left.items() if count > 0]
+                        groups = self._group_env_ranks(self.eval_layout, peers)
+                        for policy_fields, group in groups.items():
+                            shards = await self.recv_from(
+                                group_name=self.cfg.env.group_name,
+                                channel=input_channel,
+                                tag="eval_rollout_results",
+                                route_key=stage_id,
+                                async_op=True,
+                                batch_size=self.eval_batch_size,
+                                merge_fn=list,
+                                infer_batch_size_fn=self._infer_env_batch_size,
+                                peer_ranks=group,
+                            ).async_wait()
+                            if any(shard.get("eval_epoch_done") for shard in shards):
+                                # The env workers ended this epoch early and await no
+                                # actions; they owe only their remaining whole epochs.
+                                for rank in group:
+                                    epoch = self.eval_layout.spec_of_rank(
+                                        rank
+                                    ).chunk_steps(self.model_cfg.num_action_chunks)
+                                    left[rank] = (left[rank] - 1) // epoch * epoch
+                                continue
+                            if self.prefix_runtime is not None:
+                                for rank, shard in zip(group, shards):
+                                    spec = self.eval_layout.spec_of_rank(rank)
+                                    epoch_steps = spec.chunk_steps(
+                                        self.model_cfg.num_action_chunks
                                     )
-                        payload = self._predict_eval_shards(
-                            shards, policy_fields, peer_ranks=group, stage_id=stage_id
-                        )
-                        self.send_to(
-                            group_name=self.cfg.env.group_name,
-                            channel=output_channel,
-                            data=payload,
-                            split_fn=(
-                                self._split_action_payload
-                                if isinstance(payload, ActionPayload)
-                                else self._split_actions
-                            ),
-                            tag="eval_rollout_results",
-                            route_key=stage_id,
-                            async_op=True,
-                            batch_size=self.eval_batch_size,
-                            peer_ranks=group,
-                        )
-                        for rank in group:
-                            left[rank] -= 1
-
+                                    if (
+                                        not spec.cfg.get("auto_reset", False)
+                                        and left[rank] % epoch_steps == 0
+                                    ):
+                                        shard["dones"] = torch.ones(
+                                            self._infer_env_batch_size(shard),
+                                            dtype=torch.bool,
+                                        )
+                            payload = self._predict_eval_shards(
+                                shards,
+                                policy_fields,
+                                peer_ranks=group,
+                                stage_id=stage_id,
+                            )
+                            self.send_to(
+                                group_name=self.cfg.env.group_name,
+                                channel=output_channel,
+                                data=payload,
+                                split_fn=(
+                                    self._split_action_payload
+                                    if isinstance(payload, ActionPayload)
+                                    else self._split_actions
+                                ),
+                                tag="eval_rollout_results",
+                                route_key=stage_id,
+                                async_op=True,
+                                batch_size=self.eval_batch_size,
+                                peer_ranks=group,
+                            )
+                            for rank in group:
+                                left[rank] -= 1
+        finally:
             if self.enable_offload:
                 self.offload_model()
 

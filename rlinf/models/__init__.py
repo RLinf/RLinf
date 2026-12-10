@@ -30,7 +30,9 @@ from rlinf.scheduler import Worker
 from rlinf.utils.logging import get_logger
 
 ModelBuilder = Callable[[DictConfig, Optional[object]], object]
+ModelEnvCfgValidator = Callable[[DictConfig, str, DictConfig], None]
 _MODEL_REGISTRY: dict[str, ModelBuilder] = {}
+_MODEL_ENV_CFG_VALIDATORS: dict[str, ModelEnvCfgValidator] = {}
 
 _LOCAL_FILE_SUFFIXES = (
     ".pt",
@@ -110,8 +112,9 @@ def register_model(
     category: str = "embodied",
     force: bool = False,
     obs_contract: ObsContract = ObsContract.STATE,
+    validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
 ):
-    """Register a model builder for cfg.model_type.
+    """Register a model builder (and optional per-env config validator) for cfg.model_type.
 
     ``obs_contract`` declares the observation shape the policy consumes at its
     training entry point, so config validation can match a policy to an
@@ -121,12 +124,18 @@ def register_model(
         raise ValueError("model_type must be a non-empty string.")
     if not callable(model_builder):
         raise TypeError("model_builder must be callable.")
+    if validate_env_cfg is not None and not callable(validate_env_cfg):
+        raise TypeError("validate_env_cfg must be callable.")
     if not force and model_type in _MODEL_REGISTRY:
         raise ValueError(
             f"Model type `{model_type}` is already registered. "
             "Set force=True to override it."
         )
     _MODEL_REGISTRY[model_type] = model_builder
+    if validate_env_cfg is not None:
+        _MODEL_ENV_CFG_VALIDATORS[model_type] = validate_env_cfg
+    elif force:
+        _MODEL_ENV_CFG_VALIDATORS.pop(model_type, None)
     SupportedModel.register(model_type, force=force)
     model_kind = SupportedModel(model_type)
     if category == "embodied":
@@ -134,6 +143,21 @@ def register_model(
     elif category == "diffusion":
         DIFFUSION_MODELS.add(model_kind)
     MODEL_OBS_CONTRACT[model_kind] = obs_contract
+
+
+def validate_model_env_cfg(
+    model_cfg: DictConfig, env_name: str, env_model_cfg: DictConfig
+) -> None:
+    """Validate one ``model.envs.<env_name>`` entry through the model's registered hook."""
+    model_type = str(model_cfg.model_type)
+    validator = _MODEL_ENV_CFG_VALIDATORS.get(model_type)
+    if validator is None:
+        supported = sorted(_MODEL_ENV_CFG_VALIDATORS)
+        raise ValueError(
+            f"model.envs is not supported by model_type={model_type!r}; "
+            f"models supporting model.envs: {supported}."
+        )
+    validator(model_cfg, env_name, env_model_cfg)
 
 
 def _register_builtin_models():
@@ -156,6 +180,13 @@ def _register_builtin_models():
         from rlinf.models.embodiment.openpi import get_model
 
         return get_model(cfg, torch_dtype)
+
+    def _validate_openpi_env_cfg(
+        model_cfg: DictConfig, env_name: str, env_model_cfg: DictConfig
+    ) -> None:
+        from rlinf.models.embodiment.openpi import validate_env_cfg
+
+        validate_env_cfg(model_cfg, env_name, env_model_cfg)
 
     def _build_psi0(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.psi0 import get_model
@@ -247,6 +278,11 @@ def _register_builtin_models():
 
         return get_model(cfg, torch_dtype)
 
+    def _build_openwam(cfg: DictConfig, torch_dtype):
+        from rlinf.models.embodiment.openwam import get_model
+
+        return get_model(cfg, torch_dtype)
+
     def _build_gr00t_n1d6(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.gr00t import get_model
 
@@ -274,6 +310,11 @@ def _register_builtin_models():
 
     def _build_steam_value_model(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.value_model.steam import get_model
+
+        return get_model(cfg, torch_dtype)
+
+    def _build_supermimic(cfg: DictConfig, torch_dtype):
+        from rlinf.models.embodiment.supermimic import get_model
 
         return get_model(cfg, torch_dtype)
 
@@ -310,6 +351,7 @@ def _register_builtin_models():
         _build_openpi,
         category="embodied",
         force=True,
+        validate_env_cfg=_validate_openpi_env_cfg,
     )
     register_model(
         SupportedModel.PSI0.value,
@@ -421,6 +463,12 @@ def _register_builtin_models():
         force=True,
     )
     register_model(
+        SupportedModel.OPENWAM.value,
+        _build_openwam,
+        category="embodied",
+        force=True,
+    )
+    register_model(
         SupportedModel.CFG_MODEL.value,
         _build_openpi_cfg,
         category="embodied",
@@ -465,6 +513,12 @@ def _register_builtin_models():
     register_model(
         SupportedModel.EVO1.value,
         _build_evo1,
+        category="embodied",
+        force=True,
+    )
+    register_model(
+        SupportedModel.SUPERMIMIC.value,
+        _build_supermimic,
         category="embodied",
         force=True,
     )

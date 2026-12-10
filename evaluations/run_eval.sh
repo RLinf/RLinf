@@ -31,6 +31,7 @@ infer_benchmark() {
         dexjoco_*|dexjoco-* ) echo "dexjoco" ;;
         robolab_*|robolab-* ) echo "robolab" ;;
         geniesim_*|geniesim-* ) echo "geniesim" ;;
+        supermimic_*|supermimic-* ) echo "supermimic" ;;
         simple_*|simple-* ) echo "simple" ;;
         * )
             echo "unknown"
@@ -58,7 +59,7 @@ run_eval_cmd() {
     fi
 
     echo "${cmd[*]}" | tee "${log_file}"
-    "${cmd[@]}" 2>&1 | tee -a "${log_file}"
+    "${cmd[@]}" 2>&1 | tee -i -a "${log_file}"
 }
 
 run_mani_ood_eval() {

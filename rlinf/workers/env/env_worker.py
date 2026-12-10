@@ -14,6 +14,8 @@
 
 import asyncio
 import copy
+import inspect
+import time
 from collections import defaultdict
 from typing import Any, Literal
 
@@ -36,7 +38,7 @@ from rlinf.data.schema.embodied_types import (
 )
 from rlinf.envs import SupportedEnvType, get_env_cls
 from rlinf.envs.action_utils import prepare_actions
-from rlinf.envs.layout import EnvAssignment, EnvLayout
+from rlinf.envs.layout import EnvAssignment, EnvLayout, resolve_env_worker_interpreter
 from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
 from rlinf.envs.wrappers import InsertDelay, RecordVideo
@@ -59,6 +61,14 @@ class EnvWorker(Worker):
     channels.
     """
 
+    @classmethod
+    def python_interpreter_for_rank(
+        cls, rank: int, world_size: int, cfg: DictConfig, *args, **kwargs
+    ) -> str | None:
+        """Start this rank in the interpreter of the simulator it hosts."""
+        del args, kwargs
+        return resolve_env_worker_interpreter(cfg, rank, world_size)
+
     # Class-level default so the observation send path is safe even when the
     # instance is built without running ``__init__`` (e.g. ``object.__new__`` in
     # unit tests). ``None`` means "use the scheduler's default split"; when
@@ -78,6 +88,7 @@ class EnvWorker(Worker):
         self.train_video_cnt = 0
         self.eval_video_cnt = 0
         self.should_stop = False
+        self._eval_future = None
 
         self.env_list = []
         self.eval_env_list = []
@@ -382,7 +393,7 @@ class EnvWorker(Worker):
             if insert_delay and self.cfg.env.get("delay_sampler", None):
                 env = InsertDelay(env, self.cfg.env.delay_sampler)
             if env_cfg.video_cfg.save_video:
-                env = RecordVideo(env, env_cfg.video_cfg)
+                env = RecordVideo(env, env_cfg.video_cfg, video_sub_dir=assignment.name)
             if env_cfg.get("data_collection", None) and getattr(
                 env_cfg.data_collection, "enabled", False
             ):
@@ -436,6 +447,14 @@ class EnvWorker(Worker):
             return
         await env.wait_delay()
 
+    def _env_action_dim(self, env_name: str | None) -> int:
+        model_envs = self.model_cfg.get("envs", None)
+        if env_name is not None and model_envs and env_name in model_envs:
+            env_action_dim = model_envs[env_name].get("action_dim")
+            if env_action_dim is not None:
+                return int(env_action_dim)
+        return int(self.model_cfg.action_dim)
+
     @Worker.timer("env_interact_step")
     def env_interact_step(
         self, chunk_actions: torch.Tensor, stage_id: int
@@ -452,7 +471,7 @@ class EnvWorker(Worker):
             env_type=self.train_assignment.cfg.env_type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self.model_cfg.action_dim,
+            action_dim=self._env_action_dim(self.train_assignment.name),
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.train_assignment.cfg.get("wm_env_type", None),
             env_cfg=self.train_assignment.cfg,
@@ -553,7 +572,7 @@ class EnvWorker(Worker):
             env_type=self.eval_assignment.cfg.env_type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self.model_cfg.action_dim,
+            action_dim=self._env_action_dim(self.eval_assignment.name),
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
             env_cfg=self.eval_assignment.cfg,
@@ -1370,10 +1389,56 @@ class EnvWorker(Worker):
 
         return env_metrics
 
+    def supports_cooperative_stop(self) -> bool:
+        return (
+            inspect.iscoroutinefunction(self.evaluate)
+            and bool(self.eval_env_list)
+            and all(
+                get_env_attr(env, "supports_cooperative_stop", False)
+                for env in self.eval_env_list
+            )
+        )
+
     @Worker.timer("evaluate")
-    def evaluate(self, input_channel: Channel, rollout_channel: Channel):
+    async def evaluate(self, input_channel: Channel, rollout_channel: Channel):
+        if self.should_stop:
+            return {}
+        if not self.supports_cooperative_stop():
+            return self._evaluate(input_channel, rollout_channel)
+        self._eval_future = asyncio.get_running_loop().run_in_executor(
+            None, self._evaluate_stoppable, input_channel, rollout_channel
+        )
+        try:
+            return await asyncio.shield(self._eval_future)
+        finally:
+            if self._eval_future is not None and self._eval_future.done():
+                self._eval_future = None
+
+    def _evaluate_stoppable(self, input_channel: Channel, rollout_channel: Channel):
+        try:
+            return self._evaluate(input_channel, rollout_channel, cooperative=True)
+        except KeyboardInterrupt:
+            if not self.should_stop:
+                raise
+            return {}
+
+    def _evaluate(
+        self, input_channel: Channel, rollout_channel: Channel, cooperative=False
+    ):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
+        if self.eval_rollout_epoch > 0:
+            eval_budget_steps = (
+                self.eval_rollout_epoch
+                * self.n_eval_chunk_steps
+                * self.model_cfg.num_action_chunks
+            )
+            for stage_id in range(self.stage_num):
+                set_budget = get_env_attr(
+                    self.eval_env_list[stage_id], "set_eval_budget_steps"
+                )
+                if callable(set_budget):
+                    set_budget(eval_budget_steps)
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
             if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
                 for stage_id in range(self.stage_num):
@@ -1406,7 +1471,7 @@ class EnvWorker(Worker):
             eval_epoch_done = False
             for eval_step in range(self.n_eval_chunk_steps):
                 for stage_id in range(self.stage_num):
-                    action_payload = self.recv_from(
+                    action_work = self.recv_from(
                         group_name=self.cfg.rollout.group_name,
                         channel=input_channel,
                         tag="eval_rollout_results",
@@ -1416,7 +1481,14 @@ class EnvWorker(Worker):
                         infer_batch_size_fn=self._infer_action_batch_size,
                         async_op=True,
                         decoupled_mode=self.env_decoupled_mode,
-                    ).wait()
+                    )
+                    while (
+                        cooperative and not action_work.done() and not self.should_stop
+                    ):
+                        time.sleep(0.01)
+                    if cooperative and self.should_stop:
+                        return {}
+                    action_payload = action_work.wait()
                     raw_chunk_actions = self._consume_action_payload(
                         action_payload,
                         self.eval_env_list[stage_id],
@@ -1486,3 +1558,42 @@ class EnvWorker(Worker):
             eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()
 
         return {**eval_metrics, **self.eval_assignment.scoped(eval_metrics)}
+
+    def finalize_eval_results(
+        self, env_results: list[dict | None], step: int | None = None
+    ) -> tuple[dict[str, float], str | None] | None:
+        """Summarize and optionally export eval results when the env provides a hook."""
+        if not getattr(self, "eval_env_list", None):
+            return None
+        finalize_fn = get_env_attr(self.eval_env_list[0], "finalize_eval_results")
+        if not callable(finalize_fn):
+            return None
+        return finalize_fn(self.cfg, env_results, step=step)
+
+    async def close_eval_envs(self) -> None:
+        self.should_stop = True
+        self.log_info("Closing evaluation environments.")
+        first_error: BaseException | None = None
+        for env in self.eval_env_list:
+            request_stop = get_env_attr(env, "request_stop")
+            if request_stop is not None:
+                try:
+                    request_stop()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+        try:
+            if self._eval_future is not None:
+                await asyncio.wait([self._eval_future])
+        finally:
+            for env in self.eval_env_list:
+                close = getattr(env, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+        if first_error is not None:
+            raise first_error
+        self.log_info("Evaluation environments closed.")
