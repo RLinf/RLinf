@@ -66,7 +66,10 @@ from rlinf.scheduler.collective.async_work import (
     AsyncFuncWork,
     PeerCommunicationError,
 )
-from rlinf.scheduler.collective.collective_group import CollectiveGroup
+from rlinf.scheduler.collective.collective_group import (
+    CollectiveGroup,
+    CollectiveWorkQueue,
+)
 from rlinf.scheduler.worker import WorkerAddress, WorkerGroup
 
 # --- Constants ---
@@ -2258,7 +2261,8 @@ class TestPeerCommunicationFailure:
         group._direction_failures["send"] = ValueError("link down")
         group._send_comm_id_iter = iter(range(CollectiveGroup.POOL_SIZE))
         group._send_work_queues = [
-            SimpleNamespace(done=True) for _ in range(CollectiveGroup.POOL_SIZE)
+            CollectiveWorkQueue(CollectiveWorkQueue.SEND, group._logger)
+            for _ in range(CollectiveGroup.POOL_SIZE)
         ]
         sent = []
         group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
