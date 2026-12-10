@@ -6060,6 +6060,7 @@ def _make_ma_fsdp_actor(
     dynamic: bool,
     state_dict: dict,
     *,
+    mbs: int = 1,
     aggregation: str = "token-mean",
     use_valid_token_scale: bool = False,
     loss_scales: list[str] | None = None,
@@ -6072,7 +6073,7 @@ def _make_ma_fsdp_actor(
     from rlinf.algorithms.registry import get_loss_scales
 
     actor = _multi_turn_actor(dynamic)
-    actor.micro_batch_size, actor.max_tokens_per_mbs = 1, max_tokens_per_mbs
+    actor.micro_batch_size, actor.max_tokens_per_mbs = mbs, max_tokens_per_mbs
     actor.cfg.actor.pack_traj = actor.pack_traj = pack_traj
     scales = list(loss_scales or ())
     actor.loss_scale_fns = get_loss_scales(scales)
@@ -6191,14 +6192,22 @@ def test_ma_fsdp_dynamic_batch_training_step_matches_mbs1(
         ref_actor, ref_grads = _make_ma_fsdp_actor(
             False, base_state, aggregation=aggregation, loss_scales=scales
         )
+        mbs2_actor, mbs2_grads = _make_ma_fsdp_actor(
+            False, base_state, mbs=2, aggregation=aggregation, loss_scales=scales
+        )
         dyn_actor, dyn_grads = _make_ma_fsdp_actor(
             True, base_state, aggregation=aggregation, loss_scales=scales
         )
         ref_m = ref_actor.training_step(copy.deepcopy(raw))
+        mbs2_m = mbs2_actor.training_step(copy.deepcopy(raw))
         dyn_m = dyn_actor.training_step(copy.deepcopy(raw))
         assert ref_actor.gradient_accumulation == 4
+        assert mbs2_actor.gradient_accumulation == 2
         assert dyn_actor.gradient_accumulation == 2
         assert dyn_m["actor/clip_fraction"] == pytest.approx(2.0 / 16.0, abs=1e-5)
+        _assert_fsdp_parity(
+            mbs2_m, ref_m, mbs2_grads, ref_grads, _FSDP_CORE_METRIC_KEYS
+        )
         _assert_fsdp_parity(dyn_m, ref_m, dyn_grads, ref_grads, _FSDP_CORE_METRIC_KEYS)
 
 

@@ -3358,7 +3358,7 @@ def _make_megatron_actor(
             "runner": {"task_type": "reasoning"},
             "actor": (
                 {
-                    "micro_batch_size": 1,
+                    "micro_batch_size": mbs,
                     "pack_traj": pack_traj,
                     "model": {"encoder_seq_length": encoder_seq_length},
                 }
@@ -3405,11 +3405,7 @@ def _make_megatron_actor(
         max_tokens_per_mbs=max_tokens_per_mbs,
         loss_agg_func=get_loss_agg_func(agg_name, algorithm_cfg=agg_cfg),
         torch_platform=plat,
-        num_microbatches_fn=(
-            (lambda b, fo: len(b["input_ids"]))
-            if multi_agent
-            else (lambda b, fo: len(b["input_ids"]) // mbs)
-        ),
+        num_microbatches_fn=lambda b, fo: len(b["input_ids"]) // mbs,
     )
     if model is not None:
         actor.model = [model]
@@ -3589,13 +3585,25 @@ def test_ma_megatron_dynamic_batch_loss_matches_mbs1(tmp_path, aggregation):
             max_tokens_per_mbs=14,
             loss_scales=["group_level", "agent_level", "turn_level"],
         )
-        ref_m, ref_g, ref_mbs = _run_ma_decoder(actor, base_weight, raw, dynamic=False)
-        dyn_m, dyn_g, dyn_mbs = _run_ma_decoder(actor, base_weight, raw, dynamic=True)
-        assert ref_mbs == 4 and dyn_mbs == 2
-        assert dyn_m["actor/clip_fraction"] == pytest.approx(2.0 / 15.0, abs=1e-5)
-        _assert_mg_parity(
-            dyn_m, ref_m, dyn_g, ref_g, (*_MG_ACTOR_METRIC_KEYS, "actor/ratio_abs")
+        mbs2_actor = _make_ma_megatron_actor(
+            dynamic=False,
+            mbs=2,
+            agg_name=aggregation,
+            norm_constant=12.0,
+            encoder_seq_length=12,
+            max_tokens_per_mbs=14,
+            loss_scales=["group_level", "agent_level", "turn_level"],
         )
+        ref_m, ref_g, ref_mbs = _run_ma_decoder(actor, base_weight, raw, dynamic=False)
+        mbs2_m, mbs2_g, mbs2_mbs = _run_ma_decoder(
+            mbs2_actor, base_weight, raw, dynamic=False
+        )
+        dyn_m, dyn_g, dyn_mbs = _run_ma_decoder(actor, base_weight, raw, dynamic=True)
+        assert ref_mbs == 4 and mbs2_mbs == 2 and dyn_mbs == 2
+        assert dyn_m["actor/clip_fraction"] == pytest.approx(2.0 / 15.0, abs=1e-5)
+        keys = (*_MG_ACTOR_METRIC_KEYS, "actor/ratio_abs")
+        _assert_mg_parity(mbs2_m, ref_m, mbs2_g, ref_g, keys)
+        _assert_mg_parity(dyn_m, ref_m, dyn_g, ref_g, keys)
 
 
 def test_ma_megatron_pack_traj_and_valid_token_scale_modes(tmp_path):

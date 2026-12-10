@@ -655,11 +655,12 @@ class MicrobatchLossContext:
     """Stateless per-minibatch loss aggregation and microbatch-scaling context.
 
     Centralizes dynamic-batching and valid-token loss normalization across
-    Megatron and FSDP actors and critics without mutable worker attributes:
+    Megatron actors/critics and FSDP actors without mutable worker attributes:
 
-    - ``"packed_row_sum"``: reduce each packed sequence independently via
+    - ``"packed_row_sum"``: reduce each sequence independently via
       :func:`get_packed_row_sum_agg_func` and rescale loss and loss metrics by
-      ``num_microbatches / num_rows`` (matches ``mbs=1``).
+      ``num_microbatches / num_rows`` (matches ``mbs=1`` across both dynamic
+      packing and static ``micro_batch_size > 1`` when ``preserve_row_mean=True``).
     - ``"token_mean"``: rescale loss and loss metrics by
       ``mask.bool().sum() / global_valid_tokens * dp_world_size * num_microbatches``
       so ``token-mean`` objectives stay unbiased and invariant across static
@@ -787,7 +788,9 @@ def build_microbatch_loss_context(
             dp_world_size=dp_world_size,
             weight_token_metrics=weight_token_metrics,
         )
-    if enable_dynamic_batch_size and num_rows > 0:
+    if (
+        enable_dynamic_batch_size or (preserve_row_mean and num_rows > num_microbatches)
+    ) and num_rows > 0:
         packed_agg_func = get_packed_row_sum_agg_func(loss_agg_func)
         if packed_agg_func is not None:
             return MicrobatchLossContext(

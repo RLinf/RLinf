@@ -23,7 +23,7 @@ Sequence lengths vary widely in reasoning and multi-turn agent training, so fixe
    * - Parameter
      - Description
    * - ``runner.enable_dynamic_batch_size``
-     - Pack variable-length sequences dynamically into micro-batches (supported by Megatron and FSDP actors and critics).
+     - Pack variable-length sequences dynamically into micro-batches (supported by Megatron actors/critics and FSDP actors).
    * - ``runner.max_tokens_per_mbs``
      - Maximum number of tokens packed into one micro-batch when dynamic batching is enabled.
 

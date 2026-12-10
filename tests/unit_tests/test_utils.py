@@ -4837,8 +4837,19 @@ def test_count_valid_tokens_and_microbatch_loss_context_modes():
         == "passthrough"
     )
     assert (
-        _ctx(dyn=False, preserve_row_mean=True, global_valid_tokens=_fail).mode
+        build_microbatch_loss_context(
+            masked_mean,
+            enable_dynamic_batch_size=False,
+            num_microbatches=4,
+            num_rows=4,
+            preserve_row_mean=True,
+            global_valid_tokens=_fail,
+        ).mode
         == "passthrough"
+    )
+    assert (
+        _ctx(dyn=False, preserve_row_mean=True, global_valid_tokens=_fail).mode
+        == "packed_row_sum"
     )
     assert _ctx(dyn=False, num_rows=0, global_valid_tokens=_fail).mode == "passthrough"
     assert (

@@ -22,7 +22,7 @@ runner
    * - 参数
      - 说明
    * - ``runner.enable_dynamic_batch_size``
-     - 开启按序列长度动态打包微批（Megatron 与 FSDP 的 actor、critic 均支持）。
+     - 开启按序列长度动态打包微批（支持 Megatron actor/critic 与 FSDP actor）。
    * - ``runner.max_tokens_per_mbs``
      - 开启动态批后，单个微批允许打包的最大 token 数。
 
