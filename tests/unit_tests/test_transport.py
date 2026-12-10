@@ -65,6 +65,11 @@ def test_binary_frame_codec_roundtrip_all_dtypes_and_edge_shapes():
             np.arange(12, dtype=np.float32).reshape(3, 4),
             np.empty((0, 2), dtype=np.int32),
         ],
+        "np_scalars": {
+            "b": np.bool_(True),
+            "i": np.int64(42),
+            "f": np.float32(1.5),
+        },
     }
 
     encoded = codec.encode(payload)
@@ -76,6 +81,7 @@ def test_binary_frame_codec_roundtrip_all_dtypes_and_edge_shapes():
     assert decoded["raw"] == b"\x00\x01\xff"
     assert decoded["empty"] is None
     assert decoded["coords"] == (1, 2, "three")
+    assert decoded["np_scalars"] == {"b": True, "i": 42, "f": 1.5}
 
     for key, expected in payload["tensors"].items():
         actual = decoded["tensors"][key]

@@ -190,6 +190,20 @@ class EnvPoolWorker(Worker):
         """Step all lanes on this shard."""
         return await self._pool.step(actions)
 
+    async def batch_chunk_step(self, chunk_actions: Any) -> Any:
+        """Execute a multi-step action chunk on this shard."""
+        return await self._pool.chunk_step(chunk_actions)
+
+    async def update_reset_state_ids_shard(self) -> None:
+        """Advance reset-state sampling on this shard."""
+        if self._pool is not None:
+            await self._pool.update_reset_state_ids()
+
+    async def set_is_start_shard(self, value: bool) -> None:
+        """Set embodied ``is_start`` flag on this shard."""
+        if self._pool is not None:
+            await self._pool.set_is_start(value)
+
     async def pause_shard(self) -> None:
         """Pause/offload this shard during actor updates."""
         if self._pool is not None:
@@ -507,6 +521,36 @@ class DistributedEnvPoolBackend:
         ]
         outputs = [(await w.async_wait())[0] for w in works]
         return _merge_shard_outputs(outputs)
+
+    async def chunk_step(self, chunk_actions: Any) -> Any:
+        """Slice ``chunk_actions`` across worker shards, step in parallel, and merge."""
+        await self.start()
+        assert self._group is not None
+        active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
+        action_slices = _slice_shard_actions(
+            chunk_actions, len(self._active_ranks), active_sizes
+        )
+        works = [
+            self._group.execute_on(rank).batch_chunk_step(rank_actions)
+            for rank, rank_actions in zip(self._active_ranks, action_slices)
+        ]
+        outputs = [(await w.async_wait())[0] for w in works]
+        if len(outputs) == 1:
+            return outputs[0]
+        return tuple(
+            _merge_shard_outputs([o[idx] for o in outputs])
+            for idx in range(len(outputs[0]))
+        )
+
+    async def update_reset_state_ids(self) -> None:
+        """Advance reset-state sampling on all worker shards."""
+        if self._group is not None:
+            await self._group.update_reset_state_ids_shard().async_wait()
+
+    async def set_is_start(self, value: bool) -> None:
+        """Set embodied ``is_start`` flag on all worker shards."""
+        if self._group is not None:
+            await self._group.set_is_start_shard(bool(value)).async_wait()
 
     async def prefetch(self, tasks: Sequence[dict[str, Any]]) -> None:
         """Route lookahead prefetch hints to their affinity shards."""

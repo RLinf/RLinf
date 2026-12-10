@@ -265,6 +265,8 @@ class BinaryFrameCodec:
         def _transform(obj: Any) -> Any:
             if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
                 return obj
+            if isinstance(obj, np.generic):
+                return obj.item()
             if isinstance(obj, torch.Tensor):
                 dtype_name = dtype_to_wire_name(obj.dtype)
                 owner, mv = tensor_to_byte_view(obj)

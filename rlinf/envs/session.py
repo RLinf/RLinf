@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -334,9 +335,31 @@ class SyncEnvSession:
     ) -> None:
         self._inner = inner
         self._owns_loop = loop is None
-        self._loop = loop if loop is not None else asyncio.new_event_loop()
+        self._thread: threading.Thread | None = None
+        if loop is not None:
+            self._loop = loop
+        else:
+            new_loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner() -> None:
+                asyncio.set_event_loop(new_loop)
+                ready.set()
+                new_loop.run_forever()
+
+            thread = threading.Thread(
+                target=_runner,
+                name=f"rlinf-sync-session-{inner.session_id}",
+                daemon=True,
+            )
+            thread.start()
+            ready.wait()
+            self._loop = new_loop
+            self._thread = thread
 
     def _run(self, coro: Awaitable[Any]) -> Any:
+        if self._loop.is_running():
+            return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
         return self._loop.run_until_complete(coro)
 
     def reset(
@@ -376,6 +399,10 @@ class SyncEnvSession:
             self._run(self._inner.close())
         finally:
             if self._owns_loop and not self._loop.is_closed():
+                if self._loop.is_running():
+                    self._loop.call_soon_threadsafe(self._loop.stop)
+                if self._thread is not None and self._thread.is_alive():
+                    self._thread.join(timeout=5.0)
                 self._loop.close()
 
     def __enter__(self) -> SyncEnvSession:

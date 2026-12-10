@@ -366,19 +366,48 @@ class EnvWorker(Worker):
         insert_delay: bool,
     ):
         env_cfg = assignment.cfg
-        env_cls = get_env_cls(env_cfg.env_type, env_cfg)
+        endpoint_cfg = env_cfg.get("endpoint") or self.cfg.env.get("endpoint")
+        env_cls = None if endpoint_cfg else get_env_cls(env_cfg.env_type, env_cfg)
         env_list = []
 
         for stage_id in range(self.stage_num):
-            # Seeds and reset-state shards are split among the workers hosting
-            # this env, so it behaves as it would running alone on them.
-            env = env_cls(
-                cfg=env_cfg,
-                num_envs=num_envs_per_stage,
-                seed_offset=assignment.rank * self.stage_num + stage_id,
-                total_num_processes=assignment.world_size * self.stage_num,
-                worker_info=self.worker_info,
-            )
+            if endpoint_cfg:
+                from rlinf.envs import EnvPool
+
+                stage_idx = assignment.rank * self.stage_num + stage_id
+                if isinstance(endpoint_cfg, str):
+                    if assignment.world_size * self.stage_num > 1:
+                        raise ValueError(
+                            "Single string env.endpoint requires env world_size * "
+                            f"pipeline_stage_num == 1, got {assignment.world_size} * "
+                            f"{self.stage_num}; pass a list of per-stage endpoints instead."
+                        )
+                    stage_endpoint = endpoint_cfg
+                else:
+                    stage_endpoint = str(endpoint_cfg[stage_idx])
+                compression = str(
+                    env_cfg.get(
+                        "transport_compression",
+                        self.cfg.env.get("transport_compression", "none"),
+                    )
+                )
+                env = EnvPool(
+                    env_cfg.env_type,
+                    num_envs=num_envs_per_stage,
+                    endpoint=stage_endpoint,
+                    compression=compression,
+                ).sync()
+                env.start()
+            else:
+                # Seeds and reset-state shards are split among the workers hosting
+                # this env, so it behaves as it would running alone on them.
+                env = env_cls(
+                    cfg=env_cfg,
+                    num_envs=num_envs_per_stage,
+                    seed_offset=assignment.rank * self.stage_num + stage_id,
+                    total_num_processes=assignment.world_size * self.stage_num,
+                    worker_info=self.worker_info,
+                )
             if insert_delay and self.cfg.env.get("delay_sampler", None):
                 env = InsertDelay(env, self.cfg.env.delay_sampler)
             if env_cfg.video_cfg.save_video:

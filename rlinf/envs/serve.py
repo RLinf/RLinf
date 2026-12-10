@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,24 +59,77 @@ class EnvServeConfig:
     env_cfg: dict[str, Any] = field(default_factory=dict)
 
 
+def _load_yaml_or_hydra(
+    config_path: Path,
+    overrides: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Load a standalone YAML or compose a Hydra training YAML when ``defaults`` exist."""
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"Expected YAML mapping in {config_path}, got {type(raw).__name__}."
+        )
+    if not raw.get("defaults") and not overrides:
+        return raw
+
+    from hydra import compose, initialize_config_dir
+    from hydra.core.global_hydra import GlobalHydra
+    from omegaconf import OmegaConf
+
+    resolved_path = config_path.resolve()
+    repo_root = Path(__file__).resolve().parents[2]
+    prev_env: dict[str, str | None] = {}
+    defaults_env = {
+        "REPO_PATH": str(repo_root),
+        "EMBODIED_PATH": str(repo_root / "examples" / "embodiment"),
+        "EVALUATIONS_PATH": str(repo_root / "evaluations"),
+    }
+    for k, v in defaults_env.items():
+        if k not in os.environ:
+            prev_env[k] = None
+            os.environ[k] = v
+
+    try:
+        GlobalHydra.instance().clear()
+        with initialize_config_dir(
+            version_base="1.1", config_dir=str(resolved_path.parent)
+        ):
+            cfg = compose(
+                config_name=resolved_path.stem,
+                overrides=list(overrides or ()),
+            )
+        container = OmegaConf.to_container(cfg, resolve=True)
+        if not isinstance(container, dict):
+            raise ValueError(
+                f"Expected composed Hydra config dict from {config_path}, got {type(container).__name__}."
+            )
+        return container
+    finally:
+        GlobalHydra.instance().clear()
+        for k, prev in prev_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
 def load_env_serve_config(
     config_path: str | Path,
     *,
     mode: str = "train",
     host_override: str | None = None,
     port_override: int | None = None,
+    overrides: Sequence[str] | None = None,
 ) -> EnvServeConfig:
     """Slice ``env.*`` and env-related ``cluster.*`` from a YAML file.
 
-    Ignores ``actor``, ``rollout``, ``algorithm``, ``data``, and ``runner``
-    sections so a full training YAML can launch ``rlinf env serve`` directly on
-    CPU/KVM nodes without model checkpoints or training dependencies.
+    Supports both plain standalone YAMLs and Hydra training YAMLs (resolving
+    ``defaults:`` and optional CLI ``overrides``). Ignores ``actor``,
+    ``rollout``, ``algorithm``, ``data``, and ``runner`` sections so a full
+    training YAML can launch ``rlinf env serve`` directly without model
+    checkpoints or training dependencies.
     """
-    raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(
-            f"Expected YAML mapping in {config_path}, got {type(raw).__name__}."
-        )
+    raw = _load_yaml_or_hydra(Path(config_path), overrides=overrides)
     env_block = raw.get("env")
     if not isinstance(env_block, dict):
         raise ValueError(f"Missing 'env' section in {config_path}.")
@@ -128,8 +183,10 @@ def load_env_serve_config(
         "warm_size",
         "dir",
         "scratch_dir",
+        "transport_compression",
     }
     extra_cfg = {k: v for k, v in mode_block.items() if k not in ignored_keys}
+    _resolve_embodied_init_defaults(str(env_name), extra_cfg, raw)
 
     return EnvServeConfig(
         env_name=str(env_name),
@@ -146,6 +203,47 @@ def load_env_serve_config(
 
 
 _STEP_RESULT_WIRE_TAG = "__rlinf_step_result__"
+
+
+def _resolve_embodied_init_defaults(
+    env_name: str,
+    env_cfg: dict[str, Any],
+    full_cfg: dict[str, Any],
+) -> None:
+    """Fill ManiSkill ``init_params.control_mode`` from ``policy_setup`` when unset."""
+    if env_name != "maniskill":
+        return
+    init_params = env_cfg.get("init_params")
+    if not isinstance(init_params, dict):
+        return
+    if init_params.get("control_mode") not in (None, "None", ""):
+        return
+    policy_setup = None
+    for section in ("actor", "rollout"):
+        model_block = (full_cfg.get(section) or {}).get("model")
+        if isinstance(model_block, dict) and model_block.get("policy_setup"):
+            policy_setup = str(model_block["policy_setup"])
+            break
+    if not policy_setup:
+        init_params["control_mode"] = None
+        return
+    if policy_setup == "panda-qpos":
+        init_params["control_mode"] = "pd_joint_delta_pos"
+    elif policy_setup == "panda-ee-dpos":
+        init_params["control_mode"] = "pd_ee_delta_pos"
+    elif policy_setup == "panda-ee-target-dpos":
+        init_params["control_mode"] = "pd_ee_target_delta_pose"
+    elif "google_robot_static" in policy_setup:
+        init_params["control_mode"] = (
+            "arm_pd_ee_delta_pose_align_interpolate_by_planner_"
+            "gripper_pd_joint_target_delta_pos_interpolate_by_planner"
+        )
+    elif "widowx" in policy_setup:
+        init_params["control_mode"] = (
+            "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
+        )
+    elif "panda" in policy_setup:
+        init_params["control_mode"] = "pd_ee_body_target_delta_pose_real_root_frame"
 
 
 def _step_result_to_wire(res: Any) -> Any:
@@ -206,10 +304,15 @@ class EnvServer:
         lease_ttl_s: float = 300.0,
         reap_interval_s: float | None = None,
         compression: CompressionCodec = "none",
+        overrides: Sequence[str] | None = None,
     ) -> EnvServer:
         """Build an :class:`EnvServer` directly from a training or standalone YAML."""
         cfg = load_env_serve_config(
-            config_path, mode=mode, host_override=host, port_override=port
+            config_path,
+            mode=mode,
+            host_override=host,
+            port_override=port,
+            overrides=overrides,
         )
         placement = (
             cfg.cluster_slice.get("env_placement") if cluster is not None else None
@@ -423,6 +526,25 @@ class EnvServer:
             res = await sess.step(payload["action"])
             return _step_result_to_wire(res)
 
+        async def _chunk_step_frame(
+            payload: dict[str, Any], request: web.Request
+        ) -> Any:
+            del request
+            self._touch_client(payload.get("client_id"))
+            return await self.pool.chunk_step(payload["actions"])
+
+        async def _update_reset_state_ids(request: web.Request) -> dict[str, Any]:
+            body = await request.json()
+            self._touch_client(body.get("client_id"))
+            await self.pool.update_reset_state_ids()
+            return {"ok": True}
+
+        async def _set_is_start(request: web.Request) -> dict[str, Any]:
+            body = await request.json()
+            self._touch_client(body.get("client_id"))
+            await self.pool.set_is_start(bool(body.get("value", True)))
+            return {"ok": True}
+
         async def _put_file_frame(
             payload: dict[str, Any], request: web.Request
         ) -> dict[str, Any]:
@@ -478,8 +600,13 @@ class EnvServer:
         self._http.add_json_route("POST", "/phase", _phase)
         self._http.add_json_route("POST", "/exec", _exec)
         self._http.add_json_route("POST", "/fork", _fork)
+        self._http.add_json_route(
+            "POST", "/update_reset_state_ids", _update_reset_state_ids
+        )
+        self._http.add_json_route("POST", "/set_is_start", _set_is_start)
         self._http.add_frame_route("/reset", _reset_frame)
         self._http.add_frame_route("/step", _step_frame)
+        self._http.add_frame_route("/chunk_step", _chunk_step_frame)
         self._http.add_frame_route("/put_file", _put_file_frame)
         self._http.add_frame_route("/get_file", _get_file_frame)
         self._http.add_ws_route("/ws", _ws_stream)

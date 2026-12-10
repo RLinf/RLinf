@@ -170,6 +170,11 @@ def register_env_subparser(
         type=Path,
         help="RLinf core virtual environment used to run serve.",
     )
+    p_serve.add_argument(
+        "overrides",
+        nargs="*",
+        help="Optional Hydra overrides applied when composing a training YAML.",
+    )
 
 
 def _maybe_delegate_to_venv(
@@ -330,6 +335,7 @@ def _dispatch_env(
                 host=args.host,
                 port=args.port,
                 compression=args.compression,
+                overrides=args.overrides,
             )
             stop_event = asyncio.Event()
             loop = asyncio.get_running_loop()

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Sequence
@@ -162,7 +163,9 @@ class EnvPool:
         except ValueError:
             return None
 
-        cfg_obj = OmegaConf.create(self.env_cfg)
+        cfg_dict = dict(self.env_cfg)
+        cfg_dict.setdefault("env_type", self.name)
+        cfg_obj = OmegaConf.create(cfg_dict)
         env_cls = get_env_cls(self.name, cfg_obj)
         return env_cls(
             cfg_obj,
@@ -736,6 +739,58 @@ class EnvPool:
             *(sess.step(act) for sess, act in zip(self._batch_sessions, actions))
         )
 
+    async def chunk_step(self, chunk_actions: Any) -> Any:
+        """Execute a multi-step action chunk on a vectorized embodied environment."""
+        await self.start()
+        if self._http_client is not None:
+            return await self._http_client.post_frame(
+                "/chunk_step",
+                {
+                    "client_id": self._client_id,
+                    "actions": chunk_actions,
+                },
+            )
+        if self._ray_backend is not None:
+            return await self._ray_backend.chunk_step(chunk_actions)
+        if self._vec_env is not None and callable(
+            getattr(self._vec_env, "chunk_step", None)
+        ):
+            return self._vec_env.chunk_step(chunk_actions)
+        raise NotImplementedError(
+            f"EnvPool {self.name!r} does not implement chunk_step()."
+        )
+
+    async def update_reset_state_ids(self) -> None:
+        """Advance reset-state sampling on embodied environments."""
+        await self.start()
+        if self._http_client is not None:
+            await self._http_client.post_json(
+                "/update_reset_state_ids", {"client_id": self._client_id}
+            )
+            return
+        if self._ray_backend is not None:
+            await self._ray_backend.update_reset_state_ids()
+            return
+        if self._vec_env is not None and callable(
+            getattr(self._vec_env, "update_reset_state_ids", None)
+        ):
+            self._vec_env.update_reset_state_ids()
+
+    async def set_is_start(self, value: bool) -> None:
+        """Set ``is_start`` flag on embodied environments for rollout boundaries."""
+        await self.start()
+        if self._http_client is not None:
+            await self._http_client.post_json(
+                "/set_is_start",
+                {"client_id": self._client_id, "value": bool(value)},
+            )
+            return
+        if self._ray_backend is not None:
+            await self._ray_backend.set_is_start(bool(value))
+            return
+        if self._vec_env is not None and hasattr(self._vec_env, "is_start"):
+            self._vec_env.is_start = bool(value)
+
     async def pause(self) -> None:
         """Suspend GPU/CPU consumption during actor update phases."""
         if self._paused:
@@ -881,16 +936,58 @@ class EnvPool:
 
 
 class SyncEnvPool:
-    """Synchronous facade over :class:`EnvPool` for sync embodied/eval loops."""
+    """Synchronous facade over :class:`EnvPool` for sync embodied/eval loops.
+
+    Runs its private asyncio event loop on a dedicated background daemon thread
+    so it works safely inside async Ray workers (where the calling thread
+    already has a running event loop) and keeps HTTP heartbeats ticking during
+    blocking training steps.
+    """
 
     def __init__(self, pool: EnvPool) -> None:
         self._pool = pool
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._is_start = True
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        if self._loop is None or self._loop.is_closed():
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner() -> None:
+                asyncio.set_event_loop(loop)
+                ready.set()
+                loop.run_forever()
+
+            thread = threading.Thread(
+                target=_runner,
+                name=f"rlinf-sync-env-{self._pool.name}",
+                daemon=True,
+            )
+            thread.start()
+            ready.wait()
+            self._loop = loop
+            self._thread = thread
+        return self._loop
 
     def _run(self, coro: Awaitable[Any]) -> Any:
-        if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.new_event_loop()
-        return self._loop.run_until_complete(coro)
+        loop = self._ensure_loop()
+        return asyncio.run_coroutine_threadsafe(coro, loop).result()
+
+    def start(self) -> None:
+        """Initialize the underlying :class:`EnvPool`."""
+        self._run(self._pool.start())
+
+    @property
+    def is_start(self) -> bool:
+        """Current embodied rollout start flag."""
+        return self._is_start
+
+    @is_start.setter
+    def is_start(self, value: bool) -> None:
+        self._is_start = bool(value)
+        self._run(self._pool.set_is_start(self._is_start))
 
     def reset(
         self,
@@ -903,19 +1000,40 @@ class SyncEnvPool:
     def step(self, actions: Any) -> Any:
         return self._run(self._pool.step(actions))
 
+    def chunk_step(self, chunk_actions: Any) -> Any:
+        return self._run(self._pool.chunk_step(chunk_actions))
+
+    def update_reset_state_ids(self) -> None:
+        self._run(self._pool.update_reset_state_ids())
+
     def pause(self) -> None:
         self._run(self._pool.pause())
 
     def resume(self) -> None:
         self._run(self._pool.resume())
 
+    def offload(self) -> None:
+        """Embodied worker alias for :meth:`pause`."""
+        self.pause()
+
+    def onload(self) -> None:
+        """Embodied worker alias for :meth:`resume`."""
+        self.resume()
+
     def close(self) -> None:
         try:
-            self._run(self._pool.close())
-        finally:
             if self._loop is not None and not self._loop.is_closed():
-                self._loop.close()
-                self._loop = None
+                self._run(self._pool.close())
+        finally:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=5.0)
+                loop.close()
 
     def __enter__(self) -> SyncEnvPool:
         self._run(self._pool.start())

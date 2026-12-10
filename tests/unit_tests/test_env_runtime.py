@@ -409,6 +409,30 @@ class _FakeVectorSim:
         dones = torch.zeros(self.num_envs, dtype=torch.bool)
         return {"obs": self.state, "reward": rewards, "done": dones}
 
+    def chunk_step(self, chunk_actions: torch.Tensor):
+        obs_list = []
+        rewards = []
+        terms = []
+        truncs = []
+        infos = []
+        for idx in range(chunk_actions.shape[1]):
+            out = self.step(chunk_actions[:, idx])
+            obs_list.append({"states": out["obs"]})
+            rewards.append(out["reward"])
+            terms.append(out["done"])
+            truncs.append(out["done"])
+            infos.append({"step": idx})
+        return (
+            obs_list,
+            torch.stack(rewards, dim=1),
+            torch.stack(terms, dim=1),
+            torch.stack(truncs, dim=1),
+            infos,
+        )
+
+    def update_reset_state_ids(self) -> None:
+        self.reset_state_updates = getattr(self, "reset_state_updates", 0) + 1
+
     def offload(self) -> None:
         self.offloaded = True
 
@@ -570,6 +594,46 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                 assert torch.equal(
                     out["obs"], torch.full((4, 5), 2.0, dtype=torch.bfloat16)
                 )
+
+                # Embodied chunk_step / update_reset_state_ids / set_is_start over zero-pickle HTTP
+                (
+                    obs_list,
+                    c_rew,
+                    c_term,
+                    c_trunc,
+                    infos_list,
+                ) = await client_pool.chunk_step(
+                    torch.ones((4, 2, 5), dtype=torch.float32)
+                )
+                assert len(obs_list) == 2
+                assert c_rew.shape == (4, 2)
+                assert c_term.shape == (4, 2)
+                assert c_trunc.shape == (4, 2)
+                assert len(infos_list) == 2
+                await client_pool.update_reset_state_ids()
+                await client_pool.set_is_start(True)
+                assert getattr(server.pool._vec_env, "reset_state_updates", 0) == 1
+
+                # SyncEnvPool must work safely even when invoked from inside an
+                # already-running asyncio event loop (e.g. inside a Ray Worker).
+                # Here we exercise SyncEnvPool from a thread with its own running
+                # event loop (so it does not block the in-process server's loop).
+                def _run_sync_inside_running_loop() -> None:
+                    async def _nested() -> None:
+                        with EnvPool(
+                            "unit_served_vec", num_envs=4, endpoint=server.url
+                        ).sync() as nested_sync:
+                            nested_sync.is_start = True
+                            n_obs_list, n_rew, _, _, _ = nested_sync.chunk_step(
+                                torch.ones((4, 1, 5), dtype=torch.float32)
+                            )
+                            assert len(n_obs_list) == 1
+                            assert n_rew.shape == (4, 1)
+                            nested_sync.update_reset_state_ids()
+
+                    asyncio.run(_nested())
+
+                await asyncio.to_thread(_run_sync_inside_running_loop)
 
         # 2. Served session pool with remote exec/put_file/get_file/fork and automatic background reaping
         sandbox_pool = EnvPool(
@@ -846,6 +910,21 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
     assert "dir" not in flat_cfg.env_cfg
     assert "scratch_dir" not in flat_cfg.env_cfg
     assert flat_cfg.env_cfg == {"custom_opt": 7}
+
+    # Hydra training YAML composition resolves defaults and derives ManiSkill control_mode.
+    repo_root = Path(__file__).resolve().parents[2]
+    maniskill_yaml = (
+        repo_root / "examples" / "embodiment" / "config" / "maniskill_ppo_mlp.yaml"
+    )
+    if maniskill_yaml.is_file():
+        ms_cfg = load_env_serve_config(
+            maniskill_yaml,
+            mode="train",
+            overrides=["env.train.total_num_envs=16"],
+        )
+        assert ms_cfg.env_name == "maniskill"
+        assert ms_cfg.num_envs == 16
+        assert ms_cfg.env_cfg["init_params"]["control_mode"] == "pd_joint_delta_pos"
 
     # SyncEnvSession executes multiple sequential calls on a persistent event loop.
     async def _make_session():
