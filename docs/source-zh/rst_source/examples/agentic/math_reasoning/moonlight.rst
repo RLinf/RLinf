@@ -29,7 +29,7 @@ Moonlight-16B（MoE GRPO）
 
       8×A100（TP=8、EP=8）
 
-| **你将完成：** 安装 ``agentic`` 依赖 → 下载 Moonlight-16B 模型与 AReaL-boba 数据集 → 运行 ``run_main_grpo_math.sh`` → 在 TensorBoard 查看 Reward 曲线。
+| **你将完成：** 安装 ``agentic`` 依赖 → 下载 Moonlight-16B 模型与 AReaL-boba 数据集 → 运行 ``rlinf train`` → 在 TensorBoard 查看 Reward 曲线。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 8×A100 GPU · NVIDIA 驱动 ≥ 580 及 CUDA 13.3 工具链（``nvcc``）。
 
 安装与运行
@@ -48,7 +48,8 @@ Moonlight-16B（MoE GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 

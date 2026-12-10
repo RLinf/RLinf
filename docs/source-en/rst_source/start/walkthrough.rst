@@ -25,7 +25,7 @@ Every RLinf run follows the same pattern: pick a subcommand (``rlinf train``, ``
        <rect x="236" y="18" width="236" height="28" rx="6" fill="rgba(59,130,246,0.12)"/>
        <text x="354" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="#3b82f6">maniskill_ppo_mlp</text>
        <rect x="488" y="18" width="388" height="28" rx="6" fill="rgba(16,185,129,0.12)"/>
-       <text x="682" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="#10b981">actor.model.model_path=...</text>
+       <text x="682" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="#10b981">env.train.total_num_envs=64</text>
 
        <!-- Command part captions -->
        <text x="132" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">▲ Unified CLI (train / eval / collect)</text>

@@ -29,7 +29,7 @@ Cosmos3 监督微调
 
       8 张 A800 80GB GPU
 
-| **你将完成：** 安装环境 → 下载并将基座权重转为 DCP → 配置数据路径 → 启动 ``run_vla_sft.sh`` → 转换 checkpoint 用于评测。
+| **你将完成：** 安装环境 → 下载并将基座权重转为 DCP → 配置数据路径 → 运行 ``rlinf train`` → 转换 checkpoint 用于评测。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · Cosmos3-Nano 基座权重（DCP）· Wan2.2 VAE · LIBERO LeRobot v3 数据集。
 
 安装与运行
@@ -48,8 +48,9 @@ Cosmos3 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
-         rlinf install embodied --model cosmos3 --env libero
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
          git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework
          export COSMOS_FRAMEWORK_PATH="$PWD/cosmos-framework"
 

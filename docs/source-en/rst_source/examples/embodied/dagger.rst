@@ -113,7 +113,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
       Set the student and expert paths in ``examples/embodiment/config/libero_spatial_dagger_openpi.yaml`` (or ``libero_spatial_dagger_openpi_lerobot.yaml`` for online LeRobot; rollout inherits ``actor.model.model_path`` automatically):
@@ -148,7 +149,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env robotwin
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
       Set the student, expert, and RoboTwin asset paths in ``examples/embodiment/config/robotwin_adjust_bottle_dagger_openpi.yaml``:
@@ -185,7 +187,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       Set the expert checkpoint (from a PPO run in :doc:`mlp`) and optional student warm start in ``examples/embodiment/config/maniskill_dagger_mlp.yaml``:
 

@@ -6,7 +6,7 @@
 .. grid:: 1 2 2 2
    :gutter: 2
 
-   .. grid-item-card:: CLI 参考
+   .. grid-item-card:: 评测 CLI
       :link: cli
       :link-type: doc
 
@@ -34,7 +34,7 @@
    :hidden:
    :maxdepth: 1
 
-   CLI 参考 <cli>
+   评测 CLI <cli>
    配置参考 <configuration>
    支持的模型 <models>
    日志与结果 <results>

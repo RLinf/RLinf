@@ -18,4 +18,5 @@ else
     shift
 fi
 
-rlinf train --family agent --subgroup rstar2 "${REPO_PATH}/tests/e2e_tests/agent/rstar2/${CONFIG_NAME}.yaml" "$@"
+PYTHON_BIN="$(command -v python || command -v python3)"
+"${PYTHON_BIN}" -m rlinf.cli train --family agent --subgroup rstar2 "${REPO_PATH}/tests/e2e_tests/agent/rstar2/${CONFIG_NAME}.yaml" "$@"

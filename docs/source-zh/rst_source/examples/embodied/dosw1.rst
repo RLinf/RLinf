@@ -121,7 +121,8 @@ Dexmal DOS-W1 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env dosw1
+         pip install rlinf-cli
+         rlinf install embodied --env dosw1 && source .venv/bin/activate
 
       **2. 启动 AirBot 服务并标定目标关节**
 
@@ -188,7 +189,8 @@ Dexmal DOS-W1 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env dosw1
+         pip install rlinf-cli
+         rlinf install embodied --env dosw1 && source .venv/bin/activate
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 
       **2. 启动 Ray head**
@@ -288,10 +290,7 @@ Dexmal DOS-W1 在线强化学习
       .. code-block:: bash
 
          # 可选：单机无硬件自检（无需相机与真机）
-         PYTHONPATH=$PWD python examples/embodiment/train_embodied_agent.py \
-             --config-path "$PWD/tests/e2e_tests/embodied" \
-             --config-name dosw1_dummy_sac_mlp_pick \
-             runner.max_epochs=1
+         rlinf train tests/e2e_tests/embodied/dosw1_dummy_sac_mlp_pick.yaml runner.max_epochs=1
 
          # 同步真机训练
          rlinf train dosw1_pick_sac_flow
@@ -311,7 +310,7 @@ Dexmal DOS-W1 在线强化学习
    * - 现象
      - 解决方法
    * - 机器人节点报 ``ImportError: airbot_sdk is not installed``
-     - 导出指向实际 SDK 文件的 ``DOSW1_SDK_WHEEL`` 与 ``DOSW1_API_PATH`` 后重跑 ``install.sh``；仅验证管线时可设 ``is_dummy: true``。
+     - 导出指向实际 SDK 文件的 ``DOSW1_SDK_WHEEL`` 与 ``DOSW1_API_PATH`` 后重跑 ``rlinf install``；仅验证管线时可设 ``is_dummy: true``。
    * - 5 秒内未读到 DOS-W1 状态（``TimeoutError``）
      - 确认 AirBot 服务已运行（``sh ~/dos_w1/airbot/whole_start.sh``），核对 ``robot_url`` 与 50050–50053 端口，并检查 GPU 节点到机器人的 TCP 连通性。
    * - ``RuntimeError: DOSW1Connection is not connected``

@@ -84,7 +84,8 @@ RLT 将表示学习和在线 RL 控制拆开。
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
 下面的 RLT 配置使用 ``model_type: openpi``。安装命令仍使用 ``--model openpi``，因为 vendored PyTorch 模型复用 OpenPI 运行环境，并且 RLT Stage 1 dataloader 为了保持 ManiSkill 和真机行为一致，仍使用 OpenPI 数据管线。
 

@@ -86,7 +86,8 @@ Franka-Sim 是基于 `SERL <https://rail-berkeley.github.io/serl/docs/sim_quick_
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla --env frankasim
+         pip install rlinf-cli
+         rlinf install embodied --model openvla --env frankasim && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -102,24 +103,21 @@ Franka-Sim 是基于 `SERL <https://rail-berkeley.github.io/serl/docs/sim_quick_
 
       .. list-table::
          :header-rows: 1
-         :widths: 24 38 20 18
+         :widths: 22 44 34
 
          * - 配方
            - 配置
-           - 入口
-           - 命令后缀
+           - 启动命令
          * - MLP + PPO
            - ``examples/embodiment/config/frankasim_ppo_mlp.yaml``
-           - ``run_embodiment.sh``
-           - ``frankasim_ppo_mlp``
+           - ``rlinf train frankasim_ppo_mlp``
          * - CNN + SAC
            - ``examples/embodiment/config/frankasim_sac_cnn_async.yaml``
-           - ``run_async.sh``
-           - ``frankasim_sac_cnn_async``
+           - ``rlinf train frankasim_sac_cnn_async``
 
       .. include:: _model_path.rst
 
-      使用对应脚本启动训练：
+      启动训练：
 
       .. code-block:: bash
 

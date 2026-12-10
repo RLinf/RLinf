@@ -1,4 +1,4 @@
-CLI 参考
+评测 CLI
 ========
 
 在仓库根目录使用 ``rlinf eval`` 启动评测（全部 ``rlinf`` 子命令见 :doc:`../../reference/cli`）。支持以下调用形式：
@@ -58,6 +58,9 @@ Hydra 参数覆盖与预检
    * - ``calvin_*`` / ``calvin-*``
      - ``calvin``
      - CALVIN（配置回退）
+   * - ``dexjoco_*`` / ``dexjoco-*``
+     - ``dexjoco``
+     - DexJoCo
    * - ``geniesim_*`` / ``geniesim-*``
      - ``geniesim``
      - GenieSim
@@ -129,7 +132,9 @@ Benchmark 环境变量
 配置回退
 --------
 
-若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``rlinf eval`` 会回退查找 ``examples/embodiment/config/<config>.yaml``。配置回退仅适用于已定义 ``rollout.model``\ （含 ``model_type`` 与 ``num_action_chunks``）的评测就绪配置；只定义了 ``actor.model`` 的训练配置无法通过校验，须按 :doc:`configuration` 改写。显式指定 ``<benchmark> <config_name> [hydra_overrides...]``\ （只要 ``evaluations/<benchmark>/`` 目录存在）与自动推断 ``<config_name> [hydra_overrides...]``\ （使用受支持前缀）两种形式均支持该回退。
+若 ``evaluations/<benchmark>/<config>.yaml`` 不存在，``rlinf eval`` 会回退查找 ``examples/embodiment/config/<config>.yaml``，且仅对已定义 ``rollout.model`` 的评测就绪配置生效。
+
+只定义了 ``actor.model`` 的训练配置无法通过校验，须按 :doc:`configuration` 改写。显式 ``<benchmark>/<config_name>``\ （或 ``--benchmark <benchmark> <config_name>``）与直接传入 ``<config_name>`` 均支持该回退。
 
 各 benchmark 的完整启动示例见对应指南：
 
@@ -148,7 +153,7 @@ Benchmark 环境变量
 直接调用 Python
 ---------------
 
-也可直接调用 ``evaluations/eval_embodied_agent.py``\ （``run_eval.sh`` 在此基础上封装了路径、日志目录与仿真环境变量导出）：
+也可直接调用 ``evaluations/eval_embodied_agent.py``\ （``rlinf eval`` 与 ``run_eval.sh`` 在此基础上封装了路径、日志目录与仿真环境变量导出）：
 
 .. code-block:: bash
 

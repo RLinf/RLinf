@@ -10,7 +10,7 @@ Data Collection
 
 Record real-robot demonstrations or simulator rollouts into a shared output directory (``save_dir``, which defaults to ``${runner.logger.log_path}``). RLinf provides two collection entry points:
 
-- **Real-robot teleoperation**: Run ``examples/embodiment/collect_data.sh`` to record demonstrations. Set ``export_format`` to one format, or pair ``replay_buffer`` with one episode format (omitting it writes ``replay_buffer`` and ``lerobot_dataset``).
+- **Real-robot teleoperation**: Run ``rlinf collect`` to record demonstrations. Set ``export_format`` to one format, or pair ``replay_buffer`` with one episode format (omitting it writes ``replay_buffer`` and ``lerobot_dataset``).
 
 - **Training or evaluation**: Enable ``data_collection`` under ``env`` in a training or evaluation YAML. Each env worker writes one episode format at a time: ``lerobot_dataset`` or ``pickle_episode``.
 

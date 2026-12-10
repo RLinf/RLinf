@@ -1,8 +1,7 @@
-Config & Metrics
-================
+CLI, Config & Metrics
+=====================
 
-Use these references when you need exact training configuration fields or metric
-namespaces.
+Use these references when you need exact ``rlinf`` CLI flags, training configuration fields, or metric namespaces.
 
 .. list-table::
    :header-rows: 1
@@ -11,7 +10,7 @@ namespaces.
    * - Page
      - What you get
    * - :doc:`CLI Reference <../cli>`
-     - Subcommands and flags for ``rlinf`` (install, list, show, train, eval, collect, doctor).
+     - Subcommands and flags for ``rlinf`` (install, use, shell-init, list, show, train, eval, collect, doctor).
    * - :doc:`Training Configuration <../configuration>`
      - Hydra YAML structure and the most-tuned config keys.
    * - :doc:`Training Metrics <../metrics>`

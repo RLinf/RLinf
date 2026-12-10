@@ -29,7 +29,7 @@ Overview
 
       Single node (1–8 GPUs)
 
-| **What you'll do:** install Qwen3-VL deps → download Qwen3-VL-2B-Instruct and Geo3K → launch ``run_main_grpo_vqa.sh`` → track reward and entropy curves.
+| **What you'll do:** install Qwen3-VL deps → download Qwen3-VL-2B-Instruct and Geo3K → launch ``rlinf train`` → track reward and entropy curves.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · ``torch >= 2.8.0``, ``sglang == 0.5.4``, and ``transformers == 4.57.1`` (installed below).
 
 Setup and Run
@@ -48,6 +48,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install agentic \
              --torch 2.8.0 \
              --sglang 0.5.4 \

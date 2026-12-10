@@ -29,7 +29,7 @@ rStar2 强化学习
 
       8×H100（Megatron）
 
-| **你将完成：** 安装依赖与 Code Judge → 下载模型并启动代码执行服务 → 运行 ``run_rstar2.sh``。
+| **你将完成：** 安装依赖与 Code Judge → 下载模型并启动代码执行服务 → 运行 ``rlinf train``。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 本地 Code Judge 服务需要 Redis 和 ``tmux``。
 
 安装与运行
@@ -48,7 +48,8 @@ rStar2 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
          uv pip install math-verify sympy pylatexenc
          sudo apt-get update -y && sudo apt-get install redis -y
          git clone https://github.com/0xWJ/code-judge examples/agent/rstar2/code-judge

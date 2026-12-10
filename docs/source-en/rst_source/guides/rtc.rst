@@ -31,7 +31,8 @@ Install and download
 .. code-block:: bash
 
    # Install dependencies
-   rlinf install embodied --model openpi --env maniskill_libero
+   pip install rlinf-cli
+   rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
    # Download model
    hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
@@ -129,13 +130,13 @@ Control node installation
 
 .. code-block:: bash
 
-   rlinf install embodied --env franka
+   rlinf install embodied --env franka && source .venv/bin/activate
 
 Training node installation
 
 .. code-block:: bash
 
-   rlinf install embodied --model openpi --env franka
+   rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
 Download model
 

@@ -44,7 +44,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         source .venv/bin/activate   # only needed before your shell hook reloads
+         source .venv/bin/activate   # activate .venv so hf is on PATH
          hf download deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B --local-dir ./DeepSeek-R1-Distill-Qwen-1.5B
          hf download --repo-type dataset inclusionAI/AReaL-boba-Data --local-dir ./AReaL-boba-Data
          rlinf train qwen2.5-1.5b-single-gpu \
@@ -72,15 +72,15 @@ Need prebuilt Docker images, mainland China mirrors (``--use-mirror`` / ``HF_END
       # Pin a run to GPU 0
       rlinf train maniskill_ppo_mlp --placement 0
 
-      # Clear a stale local Ray session (check `ray status` first on shared hosts)
-      ray stop
+      # Clear a stale local Ray session (activate .venv first; check `ray status` on shared hosts)
+      source .venv/bin/activate && ray stop
 
 Results and Troubleshooting
 ---------------------------
 
 Logs, TensorBoard events, and checkpoints are written to the configured output directory (``logs/<timestamp>-<config>/`` for embodied, ``../results/grpo-1.5b/`` for reasoning).
 
-Start ``tensorboard --host 0.0.0.0 --logdir ./logs`` to inspect curves: watch ``rollout/env_info/return`` and ``rollout/env_info/success_once`` for embodied runs, or ``rollout/rewards`` and response length for Agent & LLM runs.
+Activate the virtual environment (``rlinf use .venv`` or ``source .venv/bin/activate``) and start ``tensorboard --host 0.0.0.0 --logdir ./logs`` to inspect curves: watch ``rollout/env_info/return`` and ``rollout/env_info/success_once`` for embodied runs, or ``rollout/rewards`` and response length for Agent & LLM runs.
 
 The embodied run prints a metric table at each step, and ``success_once`` climbs above ``0.90`` within a few hundred epochs:
 

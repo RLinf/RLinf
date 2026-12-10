@@ -107,7 +107,8 @@ The installer clones ABot-M0 and VGGT automatically; set ``ABOT_PATH`` and ``VGG
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model abot_m0 --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model abot_m0 --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -159,7 +160,8 @@ The installer clones ABot-M0 and VGGT automatically; set ``ABOT_PATH`` and ``VGG
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model abot_m0 --env liberoplus
+         pip install rlinf-cli
+         rlinf install embodied --model abot_m0 --env liberoplus && source .venv/bin/activate
 
       **2. Download**
 

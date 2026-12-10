@@ -391,17 +391,48 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
     skip = bool(SKIP_NAME.search(rel)) and not is_single_page_recipe_index
     is_recipe = bool(RECIPE_OR_EVAL_PAGE.match(rel) and not skip)
     is_cmd_page = bool(COMMAND_CHECK_PAGE.match(rel) and not skip)
-    if not is_recipe and not is_cmd_page:
+    is_extending = bool("/rst_source/extending/" in rel and not skip)
+    if not is_recipe and not is_cmd_page and not is_extending:
         return findings
 
     cutoff = len(lines)
     blocks = _iter_code_blocks(lines, cutoff)
-    has_install_in_tabset = False
-    has_launch_in_tabset = False
-    first_outside_launch_line: int | None = None
 
     def add(severity: str, line: int | None, rule: str, message: str) -> None:
         findings.append(route.Finding(severity, rel, line, rule, message))
+
+    if is_extending:
+        first_ext_install: int | None = None
+        for block in blocks:
+            if block["lang"] not in ("bash", "sh", "shell", "console", ""):
+                continue
+            for lineno, raw in block["body"]:
+                stripped = raw.strip()
+                if not stripped.startswith("#") and re.search(
+                    r"\brlinf\s+install\b", stripped
+                ):
+                    first_ext_install = lineno
+                    break
+            if first_ext_install is not None:
+                break
+        if (
+            first_ext_install is not None
+            and "rlinf-cli" not in source
+            and "_setup_common.rst" not in source
+        ):
+            add(
+                "major",
+                first_ext_install,
+                "docs/cli-prerequisite",
+                "page runs ``rlinf install`` without mentioning ``rlinf-cli``; "
+                "add ``pip install rlinf-cli`` or link ``start/installation``",
+            )
+        return findings
+
+    has_install_in_tabset = False
+    has_launch_in_tabset = False
+    first_outside_launch_line: int | None = None
+    first_rlinf_install_line: int | None = None
 
     if is_recipe:
         for lineno in _find_nested_tabsets(lines, cutoff):
@@ -592,6 +623,10 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
 
                 if INSTALL_CMD.search(stripped) and not stripped.startswith("#"):
                     has_install = True
+                    if first_rlinf_install_line is None and re.search(
+                        r"\brlinf\s+install\b", stripped
+                    ):
+                        first_rlinf_install_line = lineno
                     if block["in_tabset"]:
                         has_install_in_tabset = True
                     if PLACEHOLDER.search(stripped):
@@ -633,6 +668,23 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                         )
 
                 prev_non_empty = stripped
+
+            if (
+                re.search(r"\brlinf\s+install\b", text)
+                and (
+                    re.search(r"git\s+clone\b[^\n]*RLinf\.git", text)
+                    or re.search(r"--platform\s+\S+", text)
+                )
+                and "rlinf-cli" not in text
+                and "pip install ./cli" not in text
+            ):
+                add(
+                    "major",
+                    block["line"],
+                    "docs/cli-prerequisite",
+                    "native install block runs ``rlinf install`` without "
+                    "``pip install rlinf-cli``; add it so fresh machines do not hit command not found",
+                )
 
             if (
                 (has_install or has_hf)
@@ -715,6 +767,21 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
             "docs/command-tabset",
             "Setup and Run ``.. tab-set::`` wraps install only while launch commands sit outside; "
             "keep Install, Download/Prepare, and Launch together inside one unified ``.. tab-set::``",
+        )
+
+    if (
+        (is_recipe or is_cmd_page)
+        and not rel.endswith("start/installation.rst")
+        and first_rlinf_install_line is not None
+        and "rlinf-cli" not in source
+        and "_setup_common.rst" not in source
+    ):
+        add(
+            "major",
+            first_rlinf_install_line,
+            "docs/cli-prerequisite",
+            "page runs ``rlinf install`` without mentioning ``rlinf-cli`` or including "
+            "``_setup_common.rst``; add ``pip install rlinf-cli`` or link ``start/installation``",
         )
 
     return findings

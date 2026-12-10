@@ -69,14 +69,16 @@ Prompt、生成结果与奖励
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
    .. tab-item:: GPU OCR（Wan NFT）
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion --paddle-gpu
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion --paddle-gpu && source .venv/bin/activate
 
 安装器会创建 Python 3.10 环境，并安装 Diffusers、PEFT、Transformers 与 PaddleOCR（``--paddle-gpu`` 支持 CUDA 11.x / 12.x，供 Wan NFT 配置使用）。需要其他目录时可追加 ``--venv /path/to/venv``。
 
@@ -105,7 +107,7 @@ Prompt、生成结果与奖励
 
          hf download Wan-AI/Wan2.2-TI2V-5B-Diffusers --local-dir ./Wan2.2-TI2V-5B-Diffusers
 
-启动 ``run_diffusion.sh`` 时可直接通过 Hydra 命令行覆盖模型与数据路径（也可以修改所选 YAML 中的 ``actor.model.model_path``、``env.train.dataset.path`` 和 ``env.eval.dataset.path``）：
+运行 ``rlinf train`` 时可直接通过 Hydra 命令行覆盖模型与数据路径（也可以修改所选 YAML 中的 ``actor.model.model_path``、``env.train.dataset.path`` 和 ``env.eval.dataset.path``）：
 
 .. code-block:: bash
 

@@ -29,15 +29,22 @@ def _read_root_pyproject_version(pyproject_path: Path) -> str | None:
         return None
     text = pyproject_path.read_text(encoding="utf-8")
     in_project = False
+    name: str | None = None
+    version: str | None = None
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("["):
             in_project = stripped == "[project]"
             continue
         if in_project:
-            match = re.match(r'^version\s*=\s*["\']([^"\']+)["\']', stripped)
-            if match:
-                return match.group(1)
+            name_match = re.match(r'^name\s*=\s*["\']([^"\']+)["\']', stripped)
+            if name_match:
+                name = name_match.group(1)
+            ver_match = re.match(r'^version\s*=\s*["\']([^"\']+)["\']', stripped)
+            if ver_match:
+                version = ver_match.group(1)
+    if name == "rlinf" and version:
+        return version
     return None
 
 
@@ -53,14 +60,14 @@ def _read_pkg_info_version(pkg_info_path: Path) -> str | None:
 
 
 def _resolve_version() -> str:
-    version = _read_root_pyproject_version(_HERE.parent / "pyproject.toml")
-    if version:
-        return version
     version = _read_pkg_info_version(_HERE / "PKG-INFO")
     if version:
         return version
+    version = _read_root_pyproject_version(_HERE.parent / "pyproject.toml")
+    if version:
+        return version
     raise RuntimeError(
-        "Unable to determine rlinf-cli version from '../pyproject.toml' or 'PKG-INFO'."
+        "Unable to determine rlinf-cli version from 'PKG-INFO' or '../pyproject.toml'."
     )
 
 

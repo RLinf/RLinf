@@ -1,7 +1,7 @@
 SuperMimic 评测
 ===============
 
-使用 ``evaluations/run_eval.sh`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。
+使用 ``rlinf eval`` 在 MuJoCo Warp 中评测训练好的 SuperMimic checkpoint，支持\ **LAFAN1 动作跟踪**\ 和\ **站立推力恢复**\ 两项协议，并导出 JSON 与 CSV 汇总结果。
 
 相关文档：:doc:`SuperMimic 训练示例 <../../examples/embodied/supermimic>` · :doc:`G1 动作跟踪环境 <../../examples/embodied/g1_mimic>` · :doc:`动作数据准备 <../../examples/embodied/supermimic_motion>`。
 

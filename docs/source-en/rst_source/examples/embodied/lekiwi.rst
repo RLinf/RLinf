@@ -85,7 +85,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env lekiwi --install-rlinf --no-root
+         pip install rlinf-cli
+         rlinf install embodied --env lekiwi --install-rlinf --no-root && source .venv/bin/activate
 
       **2. Find the servo port and assign wheel motor IDs**
 

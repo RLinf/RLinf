@@ -34,7 +34,7 @@ Qwen2.5 数学推理（GRPO）
 
       默认 16 节点（单机快速启动 ≥ 2 / 4 张 GPU）
 
-| **你将完成：** 安装 ``agentic`` 依赖 → 下载模型与 AReaL-boba 数据集 → 运行 ``run_main_grpo_math.sh`` → 观察训练曲线并评测。
+| **你将完成：** 安装 ``agentic`` 依赖 → 下载模型与 AReaL-boba 数据集 → 运行 ``rlinf train`` → 观察训练曲线并评测。
 | **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 单机快速启动需至少 2 张 GPU（1.5B）或 4 张 GPU（7B），默认配置为 16 节点。
 
 安装与运行
@@ -51,7 +51,8 @@ Qwen2.5 数学推理（GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 
@@ -84,7 +85,8 @@ Qwen2.5 数学推理（GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
 

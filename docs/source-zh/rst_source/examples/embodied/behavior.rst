@@ -92,7 +92,8 @@ BEHAVIOR-1K 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env behavior
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env behavior && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -140,7 +141,8 @@ BEHAVIOR-1K 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env behavior
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env behavior && source .venv/bin/activate
 
       **2. 下载资源与模型**
 

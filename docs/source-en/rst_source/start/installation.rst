@@ -15,7 +15,7 @@ Clone the repository and install ``rlinf-cli`` once:
 .. code-block:: bash
 
    git clone https://github.com/RLinf/RLinf.git && cd RLinf
-   pip install rlinf-cli          # or: uv tool install rlinf-cli
+   pip install rlinf-cli          # or: uv tool install rlinf-cli / pip install ./cli
 
 Then pick your target stack below (or run ``rlinf install --list`` to inspect all supported targets, models, environments, engines, and platforms):
 
@@ -79,11 +79,15 @@ Then pick your target stack below (or run ``rlinf install --list`` to inspect al
 
 .. tip::
 
-   **No manual activation needed for ``rlinf`` commands:** ``rlinf train``, ``rlinf eval``, ``rlinf collect``, and ``rlinf doctor`` automatically detect ``.venv`` (or accept ``--venv <dir>``) and load its ``bin/activate`` exports. ``rlinf install`` also installs a shell hook (bash, zsh, fish, pwsh) so future shells auto-activate ``.venv`` and support ``rlinf use <venv>`` for running ``hf``, ``python``, or ``pytest`` directly. See :doc:`../reference/cli` for full CLI details.
+   **No manual activation for rlinf commands:** ``rlinf`` detects ``.venv`` automatically (or uses ``--venv <dir>``) and loads its ``bin/activate`` exports.
+
+   **Shell hook for other tools:** interactive ``rlinf install`` runs install a shell hook (bash, zsh, fish, pwsh) so ``rlinf use <venv>`` activates environments in your current shell. Reload your shell once and run ``rlinf use .venv``—or run ``source .venv/bin/activate``—before running standalone tools such as ``hf`` or Python (see :doc:`../reference/cli`).
 
    **Mainland China mirror:** append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``.
 
-   **Without ``rlinf-cli``:** every ``rlinf install ...`` command also works directly via ``rlinf install ...``.
+   **Where to install rlinf-cli:** on Debian/Ubuntu 24.04+ (PEP 668 externally managed Python), use ``uv tool install rlinf-cli`` (or ``pipx install rlinf-cli``). Install ``rlinf-cli`` globally or in a separate tool environment rather than inside ``.venv``, because ``rlinf install`` recreates ``.venv``. Before a release or on an air-gapped host, install from the checkout with ``pip install ./cli`` (or ``uv tool install ./cli``).
+
+   **Without rlinf-cli:** every ``rlinf install ...`` command also works directly via ``bash requirements/install.sh ...``.
 
 Supported Models, Environments, and Platforms
 ---------------------------------------------
@@ -99,13 +103,13 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
    * - ``--model`` (:doc:`VLA <../examples/vla_wam_index>`)
      - ``abot_m0``, ``dexbotic``, ``evo1``, ``gr00t``, ``gr00t_n1d6``, ``gr00t_n1d7``, ``lingbotvla``, ``lingbotvlav2``, ``molmoact2``, ``openpi``, ``openvla``, ``openvla-oft``, ``pi0_fast``, ``psi0``, ``starvla``
    * - ``--model`` (:doc:`WAM / VLM / Gen <../examples/vla_wam_index>`)
-     - ``cosmos3``, ``diffusion``, ``dreamzero``, ``fastwam``, ``qwen3_vl``, ``sglang``
+     - ``cosmos3``, ``diffusion``, ``dreamzero``, ``fastwam``, ``openwam``, ``qwen3_vl``, ``sglang``
    * - ``--env`` (:doc:`Simulators <../examples/simulators_index>`)
      - ``behavior``, ``calvin``, ``d4rl``, ``embodichain``, ``frankasim``, ``genesis``, ``geniesim``, ``habitat``, ``isaaclab``, ``libero``, ``liberoplus``, ``liberopro``, ``maniskill_libero``, ``metaworld``, ``mujoco_warp``, ``polaris``, ``robocasa``, ``robocasa365``, ``robodojo``, ``robolab``, ``robotwin``, ``roboverse``, ``simple``, ``supermimic``
    * - ``--env`` (:doc:`World Models <../examples/world_model_index>`)
      - ``opensora``, ``wan``
    * - ``--env`` (:doc:`Real Robots <../examples/real_world_index>`)
-     - ``arx5``, ``dosw1``, ``dummy``, ``franka``, ``franka-ros``, ``gim_arm``, ``lekiwi``, ``piper``, ``so101``, ``xsquare_turtle2``, ``yam`` (Robbyant R2 uses RFrame and ROS 2 rather than an ``install.sh --env`` target; see :doc:`../examples/embodied/r2`)
+     - ``arx5``, ``dosw1``, ``dummy``, ``franka``, ``franka-ros``, ``gim_arm``, ``lekiwi``, ``piper``, ``so101``, ``ur5e``, ``xsquare_turtle2``, ``yam`` (Robbyant R2 uses RFrame and ROS 2 rather than an ``rlinf install --env`` target; see :doc:`../examples/embodied/r2`)
    * - ``--engine``
      - ``sglang`` (default for ``agentic``), ``vllm`` (``agentic``), ``phyai`` (``embodied`` with ``--model openpi --env libero``)
    * - ``--platform``

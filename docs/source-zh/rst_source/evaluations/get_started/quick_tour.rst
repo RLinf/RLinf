@@ -6,7 +6,7 @@
 安装与运行
 ----------
 
-如果 ``.venv`` 里已经安装了其他模型或环境，在 ``rlinf install`` 与 ``rlinf eval`` 中传入 ``--venv .venv-eval``\ （或用 ``rlinf use .venv-eval`` 切换），避免覆盖原有环境。``rlinf-cli`` 安装、国内镜像加速与 Docker Hub 预构建镜像见 :doc:`../../start/installation`。
+如果 ``.venv`` 已安装其他环境，在安装与评测命令中传入 ``--venv .venv-eval``\ （或用 ``rlinf use .venv-eval`` 切换），即可与原环境共存。``rlinf-cli`` 安装、国内镜像加速与 Docker Hub 预构建镜像见 :doc:`../../start/installation`。
 
 .. tab-set::
 

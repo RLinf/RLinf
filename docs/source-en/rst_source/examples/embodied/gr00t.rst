@@ -120,7 +120,8 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model gr00t --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -173,7 +174,8 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model gr00t_n1d6 --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model gr00t_n1d6 --env maniskill_libero && source .venv/bin/activate
 
       For **Huawei Ascend CANN**, add ``--platform ascend`` before ``embodied`` (see the **Huawei Ascend CANN** tab for container, driver, and OSMesa rendering setup).
 
@@ -207,7 +209,8 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model gr00t_n1d7 --env maniskill_libero && source .venv/bin/activate
 
       For **Huawei Ascend CANN**, add ``--platform ascend`` before ``embodied`` (see the **Huawei Ascend CANN** tab for container, driver, and OSMesa rendering setup).
 
@@ -274,7 +277,8 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env libero
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -300,7 +304,8 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -317,7 +322,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
              obs_converter_type: maniskill
              embodiment_tag: maniskill_widowx
 
-      Match the environment's action shape and normalization statistics to the checkpoint metadata, then launch the saved config with ``run_embodiment.sh``.
+      Match the environment's action shape and normalization statistics to the checkpoint metadata, then launch the saved config with ``rlinf train``.
 
    .. tab-item:: Huawei Ascend CANN
       :sync: ascend
@@ -338,7 +343,8 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model gr00t --env libero
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model gr00t --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -366,13 +372,14 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform ascend embodied --model gr00t --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
       .. include:: _maniskill_non_cuda.rst
 
-      Start from a ManiSkill task config and a GR00T N1.5 checkpoint whose metadata contains the ``maniskill_widowx`` embodiment head, set the ``actor.model`` block below (rollout inherits ``model_path``), match action shape and normalization statistics to checkpoint metadata, and launch with ``run_embodiment.sh``:
+      Start from a ManiSkill task config and a GR00T N1.5 checkpoint whose metadata contains the ``maniskill_widowx`` embodiment head, set the ``actor.model`` block below (rollout inherits ``model_path``), match action shape and normalization statistics to checkpoint metadata, and launch with ``rlinf train``:
 
       .. code-block:: yaml
 
@@ -396,7 +403,8 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
-         rlinf install --platform musa embodied --model gr00t --env libero
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model gr00t --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -424,13 +432,14 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform musa embodied --venv gr00t --model gr00t --env libero && source gr00t/bin/activate
 
       Configure CPU simulation:
 
       .. include:: _maniskill_non_cuda.rst
 
-      Start from a ManiSkill task config and a GR00T N1.5 checkpoint whose metadata contains the ``maniskill_widowx`` embodiment head, set the ``actor.model`` block below (rollout inherits ``model_path``), match action shape and normalization statistics to checkpoint metadata, and launch with ``run_embodiment.sh``:
+      Start from a ManiSkill task config and a GR00T N1.5 checkpoint whose metadata contains the ``maniskill_widowx`` embodiment head, set the ``actor.model`` block below (rollout inherits ``model_path``), match action shape and normalization statistics to checkpoint metadata, and launch with ``rlinf train``:
 
       .. code-block:: yaml
 

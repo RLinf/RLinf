@@ -73,7 +73,8 @@ AgileX Piper 配置与控制
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env piper
+         pip install rlinf-cli
+         rlinf install embodied --env piper && source .venv/bin/activate
 
       **2. 启动 SocketCAN 接口**
 

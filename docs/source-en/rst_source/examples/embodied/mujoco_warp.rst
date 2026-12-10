@@ -120,7 +120,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env mujoco_warp
+         pip install rlinf-cli
+         rlinf install embodied --env mujoco_warp && source .venv/bin/activate
 
       The installer pins ``mujoco-warp==3.17.0`` and ``warp-lang==1.16.0``. This verified combination works with CUDA 12 drivers and avoids resolving CUDA 13-only Warp wheels during driverless Docker builds.
 
@@ -164,7 +165,7 @@ Launch TensorBoard from the repository root:
 
    tensorboard --logdir ../results --port 6006
 
-Watch ``eval/env/return`` for the mean evaluation episode return and ``env/return`` for training episode returns. See :doc:`Training metrics <../../reference/metrics>` for the shared metric definitions. For standalone checkpoint evaluation, run ``run_embodiment.sh`` with ``runner.only_eval=true`` and ``runner.ckpt_path=/path/to/checkpoint``.
+Watch ``eval/env/return`` for the mean evaluation episode return and ``env/return`` for training episode returns. See :doc:`Training metrics <../../reference/metrics>` for the shared metric definitions. For standalone checkpoint evaluation, run ``rlinf train`` with ``runner.only_eval=true`` and ``runner.ckpt_path=/path/to/checkpoint``.
 
 .. list-table::
    :header-rows: 1

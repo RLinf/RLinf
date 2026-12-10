@@ -37,7 +37,7 @@ EmbodiChain 强化学习
 
       1 节点 · 4 GPUs
 
-| **你将完成：** 安装 → 启动 ``run_embodiment.sh`` → 观察 rollout reward。
+| **你将完成：** 安装 → 运行 ``rlinf train`` → 观察 rollout reward。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · EmbodiChain 包与任务资源。
 
 任务
@@ -86,7 +86,8 @@ EmbodiChain 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env embodichain
+         pip install rlinf-cli
+         rlinf install embodied --env embodichain && source .venv/bin/activate
 
       默认使用已安装包中的配置；如需指向本地 EmbodiChain 源码目录，可设置 ``export EMBODICHAIN_PATH=/path/to/EmbodiChain``。
 

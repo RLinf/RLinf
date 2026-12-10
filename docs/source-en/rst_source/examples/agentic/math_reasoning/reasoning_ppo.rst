@@ -29,7 +29,7 @@ Overview
 
       Single node (1–8 GPUs)
 
-| **What you'll do:** install ``agentic`` deps → download model and AReaL-boba data → launch ``run_main_grpo_math.sh`` with the PPO config → monitor reward curves.
+| **What you'll do:** install ``agentic`` deps → download model and AReaL-boba data → launch ``rlinf train`` with the PPO config → monitor reward curves.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · NVIDIA GPU node with SGLang and Megatron support.
 
 Setup and Run
@@ -46,7 +46,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. Download**
 
@@ -59,7 +60,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **3. Launch**
 
-      PPO reuses ``run_main_grpo_math.sh``; ``examples/reasoning/config/math/qwen2.5-1.5b-ppo-megatron.yaml`` enables the critic and GAE advantages (``critic.use_critic_model: true``, ``algorithm.adv_type: gae``). Pass local model, dataset, and output paths via Hydra overrides:
+      ``rlinf train`` launches PPO directly; ``examples/reasoning/config/math/qwen2.5-1.5b-ppo-megatron.yaml`` enables the critic and GAE advantages (``critic.use_critic_model: true``, ``algorithm.adv_type: gae``). Pass local model, dataset, and output paths via Hydra overrides:
 
       .. code-block:: bash
 

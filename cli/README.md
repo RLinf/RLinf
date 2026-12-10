@@ -11,8 +11,8 @@ git clone https://github.com/RLinf/RLinf.git && cd RLinf
 # 2. Install the lightweight CLI once
 pip install rlinf-cli          # or: uv tool install rlinf-cli
 
-# 3. Install an environment (auto-installs shell hook for future shells)
-rlinf install embodied --model openvla --env maniskill_libero
+# 3. Install an environment (installs shell hook in interactive shells)
+rlinf install embodied --env maniskill_libero
 
 # 4. Run immediately — no manual `source .venv/bin/activate` needed
 rlinf doctor

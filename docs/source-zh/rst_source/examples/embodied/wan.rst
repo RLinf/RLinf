@@ -42,7 +42,7 @@ Wan 强化学习
 
       NVIDIA CUDA · :ref:`华为昇腾 CANN <wan-hardware>`\ （Wan backend）
 
-| **你将完成：** 安装 → 下载 VLA 模型 → 下载 Wan 世界模型权重与初始化数据 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 VLA 模型 → 下载 Wan 世界模型权重与初始化数据 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 OpenVLA-OFT SFT checkpoint · Wan 世界模型权重与初始化数据集（见下文）。
 
 任务
@@ -110,7 +110,8 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env wan
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env wan && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -148,7 +149,8 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env wan
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env wan && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -186,7 +188,8 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env wan
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env wan && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -228,7 +231,8 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install --platform ascend embodied --model openvla-oft --env wan
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openvla-oft --env wan && source .venv/bin/activate
 
       安装器会添加匹配的 ``torch-npu`` 并跳过 CUDA flash-attention，但不会安装 MindIE-SD。请在已激活的环境中单独安装与 CANN、PyTorch 版本兼容的 MindIE-SD。
 

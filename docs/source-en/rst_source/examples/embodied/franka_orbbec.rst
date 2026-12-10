@@ -61,7 +61,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
          uv pip install --no-deps pyorbbecsdk2==2.1.2
 
       **2. Find the camera serial number**

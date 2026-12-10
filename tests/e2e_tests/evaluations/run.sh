@@ -38,4 +38,5 @@ else
     echo "Evaluation Mode: Standard LIBERO"
 fi
 
-rlinf eval "${REPO_PATH}/tests/e2e_tests/evaluations/${CONFIG}.yaml" "$@"
+PYTHON_BIN="$(command -v python || command -v python3)"
+"${PYTHON_BIN}" -m rlinf.cli eval "${REPO_PATH}/tests/e2e_tests/evaluations/${CONFIG}.yaml" "$@"

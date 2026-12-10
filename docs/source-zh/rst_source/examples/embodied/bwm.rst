@@ -35,7 +35,7 @@ BWM 强化学习
 
       1 节点 · 8 GPU
 
-| **你将完成：** 在 openpi + RoboTwin 环境旁安装 BWM → 下载资产 → 启动 ``run_embodiment.sh`` → 在 RoboTwin 中评测 checkpoint。
+| **你将完成：** 在 openpi + RoboTwin 环境旁安装 BWM → 下载资产 → 运行 ``rlinf train`` → 在 RoboTwin 中评测 checkpoint。
 | **前置条件：** :doc:`RoboTwin <robotwin>` 安装 · pi0.5 SFT checkpoint · BWM 权重、奖励分类器与初始帧（见下文）。
 
 任务

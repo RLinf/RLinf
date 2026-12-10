@@ -29,7 +29,7 @@ Overview
 
       8×H100 (Megatron)
 
-| **What you'll do:** install deps and Code Judge → download model and start judge service → launch ``run_rstar2.sh``.
+| **What you'll do:** install deps and Code Judge → download model and start judge service → launch ``rlinf train``.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · Redis and ``tmux`` for the local Code Judge service.
 
 Setup and Run
@@ -48,7 +48,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
          uv pip install math-verify sympy pylatexenc
          sudo apt-get update -y && sudo apt-get install redis -y
          git clone https://github.com/0xWJ/code-judge examples/agent/rstar2/code-judge

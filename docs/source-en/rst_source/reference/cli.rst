@@ -7,12 +7,16 @@ Install the zero-dependency launcher once:
 
 .. code-block:: bash
 
-   pip install rlinf-cli          # or: uv tool install rlinf-cli
+   pip install rlinf-cli          # or: uv tool install rlinf-cli / pip install ./cli
 
-Every command detects ``.venv`` automatically, loads its ``bin/activate`` exports, and delegates to the active RLinf checkout. You can also run one-off without installing globally via ``uvx --from rlinf-cli rlinf <subcommand>``.
+On Debian/Ubuntu 24.04+ (PEP 668 externally managed Python), prefer ``uv tool install rlinf-cli``. Install ``rlinf-cli`` globally or in a separate tool environment rather than inside ``.venv`` (which ``rlinf install`` recreates); from an unreleased checkout, run ``pip install ./cli``.
+
+Commands resolve the target virtual environment in order of precedence—explicit ``--venv``, active ``VIRTUAL_ENV``, then repository ``.venv``—load its ``bin/activate`` exports, and run against the current RLinf checkout. You can also run one-off without installing globally via ``uvx --from rlinf-cli rlinf <subcommand>``.
 
 Subcommands
 -----------
+
+``rlinf`` groups environment setup, recipe discovery, and job launching into nine subcommands. An optional shell hook lets ``rlinf install`` and ``rlinf use`` activate a virtual environment directly in your current shell.
 
 .. list-table::
    :header-rows: 1
@@ -21,17 +25,17 @@ Subcommands
    * - Command
      - Purpose
    * - ``rlinf install``
-     - Create a ``uv`` virtual environment via ``requirements/install.sh`` and install the shell hook.
+     - Create a ``uv`` virtual environment via ``requirements/install.sh`` and install the shell hook in interactive shells.
    * - ``rlinf use``
      - Switch the active shell to a virtual environment (``--list`` shows ``.venv`` and ``.venv-*``).
    * - ``rlinf shell-init``
-     - Install (default), print (``--print``), or remove (``--uninstall``) the shell activation hook for bash, zsh, fish, or pwsh.
+     - Install (default), print (``--print``), or remove (``--uninstall``) the shell hook for bash, zsh, fish, or pwsh.
    * - ``rlinf doctor``
      - Check Python, repository root, accelerators, EGL/Vulkan/OSMesa rendering, Ray, and Hugging Face (add ``--network`` to probe ``HF_ENDPOINT``).
    * - ``rlinf list``
      - List featured recipes, or filter all discovered recipes with ``--all``, ``--family``, ``--mode``, ``--env``, ``--model``, or ``--search``.
    * - ``rlinf show <target>``
-     - Print a recipe's config path, entry script, node count, placement, required env vars, and launch command (``--raw`` prints the YAML).
+     - Print a recipe's config path, entry script, node count, placement, required env vars, and launch command (``--raw`` prints the YAML; ``--venv`` selects the Python used to inspect YAML metadata).
    * - ``rlinf train <target>``
      - Launch a training recipe or local YAML file with optional Hydra overrides.
    * - ``rlinf eval <target>``
@@ -42,16 +46,21 @@ Subcommands
 Environment Setup and Switching
 -------------------------------
 
+Create isolated virtual environments with ``rlinf install``, then switch your current shell with ``rlinf use`` or target one command with ``--venv``:
+
 .. code-block:: bash
 
    # Inspect all supported targets, models, envs, engines, and platforms
    rlinf install --list
 
-   # Install default .venv (auto-installs shell hook for future shells)
+   # Install default .venv (installs shell hook in interactive shells)
    rlinf install embodied --model openpi --env libero
 
    # Keep a second stack side by side
    rlinf install embodied --model openvla --env maniskill_libero --venv .venv-openvla
+
+   # Install the shell hook manually (optional; interactive `rlinf install` does this automatically)
+   rlinf shell-init bash
 
    # List and switch virtual environments in the current shell
    rlinf use --list
@@ -66,12 +75,14 @@ Run ``rlinf install --help`` to see all version-override, mirror, and accelerato
 Discovering and Validating Recipes
 ----------------------------------
 
+Search shipped recipes, inspect their metadata, and verify Hydra config composition before starting a job:
+
 .. code-block:: bash
 
    # Browse curated recipes or filter the full catalog
    rlinf list
    rlinf list --family embodied --env libero
-   rlinf list --search openpi pi05 -v
+   rlinf list --search "openpi pi05" -v
 
    # Inspect metadata, required env vars, or raw YAML
    rlinf show libero_spatial_ppo_openpi_pi05
@@ -87,7 +98,7 @@ Discovering and Validating Recipes
 Launching Runs
 --------------
 
-Pass a recipe name from ``rlinf list`` (optionally ``<subgroup>/<name>``) or a local YAML path to ``rlinf train``, ``rlinf eval``, or ``rlinf collect``. Extra Hydra overrides are forwarded verbatim; pass ``--`` before raw flags.
+Pass a recipe name from ``rlinf list`` (optionally ``<subgroup>/<name>``) or a local YAML path to the launch subcommands. Extra Hydra overrides are forwarded verbatim; put ``--`` before raw flags.
 
 .. list-table::
    :header-rows: 1

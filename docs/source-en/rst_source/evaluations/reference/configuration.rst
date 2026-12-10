@@ -132,7 +132,7 @@ Fields You Must Customize
 Deriving from a Training Config
 -------------------------------
 
-Training-only configs under ``examples/embodiment/config/`` bind the model preset to ``@actor.model`` and leave ``rollout.model`` without ``model_type`` or ``num_action_chunks``, so passing them directly to ``run_eval.sh`` fails eval validation. Copy the training YAML into ``evaluations/<benchmark>/``, remove ``algorithm`` and ``actor``, rebind the model default from ``@actor.model`` to ``@rollout.model``, and set eval mode:
+Training-only configs under ``examples/embodiment/config/`` bind the model preset to ``@actor.model`` and leave ``rollout.model`` without ``model_type`` or ``num_action_chunks``, so passing them directly to ``rlinf eval`` fails eval validation. Copy the training YAML into ``evaluations/<benchmark>/``, remove ``algorithm`` and ``actor``, rebind the model default from ``@actor.model`` to ``@rollout.model``, and set eval mode:
 
 .. code-block:: yaml
 
@@ -150,4 +150,4 @@ Training-only configs under ``examples/embodiment/config/`` bind the model prese
 Config Fallback
 ---------------
 
-If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``). See :doc:`cli`.
+If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` for eval-ready configs defining ``rollout.model``. See :doc:`cli`.

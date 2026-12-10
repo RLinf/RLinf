@@ -51,7 +51,8 @@ SIMPLE 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model psi0 --env simple
+         pip install rlinf-cli
+         rlinf install embodied --model psi0 --env simple && source .venv/bin/activate
 
       **2. 下载权重与 Reset 数据**
 
@@ -99,7 +100,8 @@ SIMPLE 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model psi0 --env simple
+         pip install rlinf-cli
+         rlinf install embodied --model psi0 --env simple && source .venv/bin/activate
 
       **2. 下载权重与 Reset 数据**
 

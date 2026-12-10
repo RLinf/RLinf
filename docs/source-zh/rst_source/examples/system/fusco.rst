@@ -47,7 +47,8 @@ RLinf 通过 Patch 方式集成 FUSCO，支持以 Megatron-LM 为后端的 MoE �
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
          git clone https://github.com/infinigence/FUSCO.git
          cd FUSCO && python setup.py install && cd ..

@@ -108,7 +108,8 @@ See :doc:`video_models` for full shared setup notes.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. Download**
 
@@ -138,7 +139,8 @@ See :doc:`video_models` for full shared setup notes.
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model diffusion --paddle-gpu
+         pip install rlinf-cli
+         rlinf install embodied --model diffusion --paddle-gpu && source .venv/bin/activate
 
       **2. Download**
 

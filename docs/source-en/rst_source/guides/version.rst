@@ -47,6 +47,7 @@ engine; install twice with different ``--venv`` to get both:
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install agentic --engine sglang
    rlinf install agentic --venv .venv-vllm --engine vllm
 

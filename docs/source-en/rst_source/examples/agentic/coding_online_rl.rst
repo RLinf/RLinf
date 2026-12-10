@@ -50,7 +50,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
          uv pip install httpx
 
       Configure ``~/.continue/config.yaml`` with your RLinf host and select ``my-autocomplete`` as **Autocomplete Model** in Continue:
@@ -101,7 +102,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
          uv pip install httpx modelscope
 
       **2. Download**

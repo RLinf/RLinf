@@ -6,7 +6,7 @@ RLinf recipes are Hydra YAML configs composed from reusable presets. Use this pa
 Where Config Files Live
 -----------------------
 
-All runnable configs live under ``examples/`` and ``evaluations/``, grouped by workload. Use ``rlinf list`` to discover them and ``rlinf train`` / ``rlinf eval`` / ``rlinf collect`` to launch them (see :doc:`cli`):
+All runnable configs live under ``examples/`` and ``evaluations/``, grouped by workload. Discover recipes with ``rlinf list`` and launch them with ``rlinf`` (see :doc:`cli`):
 
 .. list-table::
    :header-rows: 1

@@ -52,7 +52,8 @@ WideSeek-R1
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. 配置搜索后端**
 

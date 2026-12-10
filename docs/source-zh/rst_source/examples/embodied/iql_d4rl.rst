@@ -43,7 +43,7 @@ IQL (D4RL)
 
       离线
 
-| **你将完成：** 安装（含 D4RL）→ 选择配置 → 运行 ``run_offline_rl.sh`` → 观察 ``eval/return``。
+| **你将完成：** 安装（含 D4RL）→ 选择配置 → 运行 ``rlinf train`` → 观察 ``eval/return``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · D4RL 数据集（首次运行时自动下载）。
 
 任务
@@ -98,9 +98,10 @@ IQL 原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env d4rl
+         pip install rlinf-cli
+         rlinf install embodied --env d4rl && source .venv/bin/activate
 
-      启动脚本默认设置 ``MUJOCO_GL=egl`` 与 ``PYOPENGL_PLATFORM=egl``，便于无头运行。
+      ``rlinf train`` 默认设置 ``MUJOCO_GL=egl`` 与 ``PYOPENGL_PLATFORM=egl``，便于无头运行。
 
       **2. 启动训练**
 
@@ -119,18 +120,18 @@ IQL 原理
          * - Kitchen / Adroit
            - ``examples/embodiment/config/d4rl_iql_kitchen_adroit.yaml``
 
-      在仓库根目录启动任一任务族（省略参数时默认使用 ``d4rl_iql_mujoco``；日志写入 ``logs/<timestamp>-<config_name>/``）：
+      在仓库根目录启动任一任务族（日志写入 ``logs/<timestamp>-<config_name>/``）：
 
       .. code-block:: bash
 
-         # MuJoCo（默认）
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_mujoco
+         # MuJoCo
+         rlinf train d4rl_iql_mujoco
 
          # AntMaze
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_antmaze
+         rlinf train d4rl_iql_antmaze
 
          # Kitchen / Adroit
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_kitchen_adroit
+         rlinf train d4rl_iql_kitchen_adroit
 
 .. dropdown:: 进阶配置（可选）
 

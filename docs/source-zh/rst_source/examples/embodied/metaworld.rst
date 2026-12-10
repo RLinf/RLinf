@@ -93,7 +93,8 @@ MetaWorld 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env metaworld
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env metaworld && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -136,7 +137,8 @@ MetaWorld 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env metaworld
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env metaworld && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -176,7 +178,8 @@ MetaWorld 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env metaworld
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env metaworld && source .venv/bin/activate
 
       **2. 下载资源与模型**
 

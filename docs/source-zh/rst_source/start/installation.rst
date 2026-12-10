@@ -15,7 +15,7 @@
 .. code-block:: bash
 
    git clone https://github.com/RLinf/RLinf.git && cd RLinf
-   pip install rlinf-cli          # 或：uv tool install rlinf-cli
+   pip install rlinf-cli          # 或：uv tool install rlinf-cli / pip install ./cli
 
 再按目标场景选择对应的安装命令（可运行 ``rlinf install --list`` 查看全部支持的目标、模型、环境、推理引擎与硬件平台）：
 
@@ -79,11 +79,15 @@
 
 .. tip::
 
-   **使用 ``rlinf`` 命令无需手动激活环境：** ``rlinf train``、``rlinf eval``、``rlinf collect`` 与 ``rlinf doctor`` 会自动识别 ``.venv``\ （或通过 ``--venv <dir>`` 指定目录）并加载其 ``bin/activate`` 导出变量。``rlinf install`` 还会自动安装 shell hook（支持 bash、zsh、fish、pwsh），后续新开的终端会自动激活 ``.venv`` 并支持用 ``rlinf use <venv>`` 切换环境，方便直接调用 ``hf``、``python`` 或 ``pytest``。完整 CLI 用法见 :doc:`../reference/cli`。
+   **使用 rlinf 命令无需手动激活：** ``rlinf`` 会自动识别 ``.venv``\ （或通过 ``--venv <dir>`` 指定目录）并加载其 ``bin/activate`` 导出变量。
+
+   **其他工具与 shell hook：** 交互终端中执行 ``rlinf install`` 会安装 shell hook（支持 bash、zsh、fish、pwsh），使 ``rlinf use <venv>`` 可在当前终端直接切换环境。运行 ``hf`` 或 Python 等独立工具前，重新加载终端并运行 ``rlinf use .venv``，或执行 ``source .venv/bin/activate``\ （详见 :doc:`../reference/cli`）。
 
    **国内镜像加速：** 在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
 
-   **不安装 ``rlinf-cli`` 时：** 所有 ``rlinf install ...`` 命令也可直接替换为 ``rlinf install ...``。
+   **rlinf-cli 安装位置：** 在 Debian/Ubuntu 24.04+（启用 PEP 668 托管环境）上请使用 ``uv tool install rlinf-cli``\ （或 ``pipx install rlinf-cli``）。请将 ``rlinf-cli`` 安装在全局或独立工具环境中，避免装进会被 ``rlinf install`` 重建的 ``.venv``；发版前或离线环境下可直接从本地源码安装 ``pip install ./cli``\ （或 ``uv tool install ./cli``）。
+
+   **不安装 rlinf-cli 时：** 所有 ``rlinf install ...`` 命令也可直接替换为 ``bash requirements/install.sh ...``。
 
 支持的模型、环境与硬件平台
 --------------------------
@@ -99,13 +103,13 @@
    * - ``--model``\ （:doc:`VLA <../examples/vla_wam_index>`）
      - ``abot_m0``、``dexbotic``、``evo1``、``gr00t``、``gr00t_n1d6``、``gr00t_n1d7``、``lingbotvla``、``lingbotvlav2``、``molmoact2``、``openpi``、``openvla``、``openvla-oft``、``pi0_fast``、``psi0``、``starvla``
    * - ``--model``\ （:doc:`WAM / VLM / 生成 <../examples/vla_wam_index>`）
-     - ``cosmos3``、``diffusion``、``dreamzero``、``fastwam``、``qwen3_vl``、``sglang``
+     - ``cosmos3``、``diffusion``、``dreamzero``、``fastwam``、``openwam``、``qwen3_vl``、``sglang``
    * - ``--env``\ （:doc:`仿真器 <../examples/simulators_index>`）
      - ``behavior``、``calvin``、``d4rl``、``embodichain``、``frankasim``、``genesis``、``geniesim``、``habitat``、``isaaclab``、``libero``、``liberoplus``、``liberopro``、``maniskill_libero``、``metaworld``、``mujoco_warp``、``polaris``、``robocasa``、``robocasa365``、``robodojo``、``robolab``、``robotwin``、``roboverse``、``simple``、``supermimic``
    * - ``--env``\ （:doc:`世界模型 <../examples/world_model_index>`）
      - ``opensora``、``wan``
    * - ``--env``\ （:doc:`真机 <../examples/real_world_index>`）
-     - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``lekiwi``、``piper``、``so101``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
+     - ``arx5``、``dosw1``、``dummy``、``franka``、``franka-ros``、``gim_arm``、``lekiwi``、``piper``、``so101``、``ur5e``、``xsquare_turtle2``、``yam``\ （Robbyant R2 使用 RFrame 与 ROS 2，见 :doc:`../examples/embodied/r2`）
    * - ``--engine``
      - ``sglang``\ （``agentic`` 默认）、``vllm``\ （``agentic``）、``phyai``\ （``embodied`` 搭配 ``--model openpi --env libero``）
    * - ``--platform``

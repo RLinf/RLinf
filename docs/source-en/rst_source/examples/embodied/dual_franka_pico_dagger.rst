@@ -143,15 +143,17 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
-         rlinf install embodied --env franka
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **Training / rollout node** (GPU host for online DAgger):
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env franka
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **Start the PICO publisher** (on the publisher PC) and verify reception on the env node before touching the arms:
 
@@ -408,4 +410,4 @@ Monitor online HG-DAgger in TensorBoard with ``tensorboard --logdir ./logs`` and
    * - ``joint_velocity_violation`` during fast motion
      - Lower ``compliance.max_step`` (or ``left_compliance`` / ``right_compliance``) for your Robotiq payload and 10 Hz control rate.
    * - Single-host collection attaches to an old cluster
-     - Run ``ray stop --force`` before ``collect_data.sh`` and ensure the Python 3.11 virtualenv is active.
+     - Run ``ray stop --force`` before ``rlinf collect`` and ensure the Python 3.11 virtualenv is active.

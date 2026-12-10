@@ -122,7 +122,8 @@ VR 链路最多涉及三类节点角色。publisher 与 RLinf env worker 在同�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       .. warning::
 

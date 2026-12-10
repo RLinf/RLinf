@@ -29,7 +29,7 @@ Overview
 
       1 node · ≥ 1×40 GB GPU
 
-| **What you'll do:** install Agent Lightning deps → download model and ``calc_x`` dataset → launch ``run_calc_x.sh``.
+| **What you'll do:** install Agent Lightning deps → download model and ``calc_x`` dataset → launch ``rlinf train``.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · ``calc_x`` parquet files from Google Drive.
 
 Setup and Run
@@ -48,7 +48,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
          uv pip install -r requirements/agentic/agentlightning_constraints.txt
          uv pip install "agentlightning==0.3.0" "litellm<1.95" \
            "autogen-agentchat" "autogen-ext[openai]" "mcp>=1.10.0" \
@@ -91,7 +92,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       .. dropdown:: Standalone evaluation and YAML configuration (optional)
 
-         To persist paths directly in the YAML instead of passing CLI overrides, update ``rollout.model.model_path``, ``data.train_data_paths``, and ``data.val_data_paths``, then run ``run_calc_x.sh`` with the config name alone.
+         To persist paths directly in the YAML instead of passing CLI overrides, update ``rollout.model.model_path``, ``data.train_data_paths``, and ``data.val_data_paths``, then run ``rlinf train`` with the recipe name alone.
 
          For standalone Hugging Face checkpoint evaluation, pass ``rollout.model.model_path`` to the matching ``*_eval`` config:
 

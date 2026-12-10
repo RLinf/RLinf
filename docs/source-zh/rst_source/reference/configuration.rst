@@ -6,7 +6,7 @@ RLinf 配方采用可组合的 Hydra YAML 预设。本页是一页式配置地�
 配置文件位置
 ------------
 
-所有可运行的配置文件按工作负载存放在 ``examples/`` 与 ``evaluations/`` 下。可用 ``rlinf list`` 查找配方，并用 ``rlinf train`` / ``rlinf eval`` / ``rlinf collect`` 启动（完整参数见 :doc:`cli`）：
+所有可运行的配置文件按工作负载存放在 ``examples/`` 与 ``evaluations/`` 下。可用 ``rlinf list`` 查找配方，并用 ``rlinf`` 启动（完整参数见 :doc:`cli`）：
 
 .. list-table::
    :header-rows: 1

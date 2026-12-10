@@ -1,12 +1,14 @@
 name: Publish rlinf to PyPI
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "pyproject.toml"
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      allow_dev:
+        description: "Allow publishing .dev pre-release versions"
+        type: boolean
+        default: false
 
 concurrency:
   group: publish-rlinf
@@ -27,15 +29,42 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Check whether version is already published on PyPI
+      - name: Check whether version is eligible and unpublished on PyPI
         id: check_version
         shell: bash
+        env:
+          ALLOW_DEV: ${{ inputs.allow_dev || false }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease || false }}
         run: |
           set -euo pipefail
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          is_pep440_pre="$(python3 -c 'import re, sys; print("true" if re.search(r"(?:a|b|rc)\d+|\.dev\d+", sys.argv[1]) else "false")' "$version")"
+          if [ "${EVENT_NAME}" = "release" ]; then
+            if [ "${RELEASE_TAG}" != "v${version}" ] && [ "${RELEASE_TAG}" != "${version}" ]; then
+              echo "Release tag '${RELEASE_TAG}' does not match pyproject.toml version '${version}'." >&2
+              exit 1
+            fi
+            if [ "${IS_PRERELEASE}" = "true" ] && [ "${is_pep440_pre}" != "true" ]; then
+              echo "Refusing to publish non-prerelease version '${version}' from a GitHub pre-release ('${RELEASE_TAG}')." >&2
+              exit 1
+            fi
+            if [ "${IS_PRERELEASE}" != "true" ] && [[ "$version" == *".dev"* ]]; then
+              echo "Refusing to publish dev version '${version}' from a non-prerelease GitHub release ('${RELEASE_TAG}')." >&2
+              exit 1
+            fi
+          elif [[ "$version" == *".dev"* ]] && [ "${ALLOW_DEV}" != "true" ]; then
+            echo "Refusing to publish dev version '${version}' without allow_dev=true." >&2
+            exit 1
+          fi
           status="$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/rlinf/${version}/json")"
           if [ "$status" = "200" ]; then
+            if [ "${EVENT_NAME}" = "release" ]; then
+              echo "Release tag '${RELEASE_TAG}' targets rlinf ${version}, which already exists on PyPI." >&2
+              exit 1
+            fi
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
             {
               echo "### rlinf ${version} already published"

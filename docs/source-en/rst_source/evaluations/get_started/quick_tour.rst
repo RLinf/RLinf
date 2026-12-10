@@ -6,7 +6,7 @@ Run an embodied evaluation with **OpenPI π₀.₅ on LIBERO Spatial** (``evalua
 Setup and Run
 -------------
 
-If ``.venv`` already holds another model/environment stack, pass ``--venv .venv-eval`` to ``rlinf install`` and ``rlinf eval`` (or switch with ``rlinf use .venv-eval``). For ``rlinf-cli`` setup, mainland China mirrors, or Docker Hub images, see :doc:`../../start/installation`.
+If ``.venv`` already holds another stack, pass ``--venv .venv-eval`` to install and evaluate side by side (or switch with ``rlinf use .venv-eval``). For ``rlinf-cli`` setup, mainland China mirrors, or Docker Hub images, see :doc:`../../start/installation`.
 
 .. tab-set::
 

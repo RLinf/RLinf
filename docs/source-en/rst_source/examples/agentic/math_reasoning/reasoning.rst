@@ -34,7 +34,7 @@ Overview
 
       16 nodes default (single-node quick start ≥ 2 / 4 GPUs)
 
-| **What you'll do:** install ``agentic`` deps → download model and AReaL-boba data → launch ``run_main_grpo_math.sh`` → track curves and evaluate.
+| **What you'll do:** install ``agentic`` deps → download model and AReaL-boba data → launch ``rlinf train`` → track curves and evaluate.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · 2+ GPUs (1.5B) or 4+ GPUs (7B) for single-node quick start; 16 nodes for the default config.
 
 Setup and Run
@@ -51,7 +51,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. Download**
 
@@ -84,7 +85,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
 
       **2. Download**
 

@@ -42,7 +42,7 @@ OpenSora 强化学习
 
       1 节点 · GPU
 
-| **你将完成：** 安装 → 下载 VLA 模型 → 下载 OpenSora 世界模型权重与初始化数据 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 VLA 模型 → 下载 OpenSora 世界模型权重与初始化数据 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 OpenVLA-OFT SFT checkpoint · OpenSora 世界模型权重与初始化数据集（见下文）。
 
 任务
@@ -102,7 +102,8 @@ OpenSora 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env opensora
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env opensora && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -140,7 +141,8 @@ OpenSora 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openvla-oft --env opensora
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env opensora && source .venv/bin/activate
 
       **2. 下载资源与模型**
 

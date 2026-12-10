@@ -37,7 +37,7 @@ DreamZero 监督微调
 
       1+ 节点 · NVIDIA CUDA · :ref:`华为昇腾 CANN <sft-dreamzero-hardware>` （SFT）
 
-| **你将完成：** 安装 → 准备模型和 LeRobot 数据 → 生成 ``metadata.json`` → 运行 ``run_vla_sft.sh`` → 在仿真或 Franka 上评测。
+| **你将完成：** 安装 → 准备模型和 LeRobot 数据 → 生成 ``metadata.json`` → 运行 ``rlinf train`` → 在仿真或 Franka 上评测。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · `DreamZero 仓库 <https://github.com/RLinf/dreamzero>`_（``DREAMZERO_PATH``）· 一个 LeRobot 数据集。
 
 **支持范围**
@@ -81,12 +81,13 @@ DreamZero 监督微调
 
       **1. 安装环境**
 
-      安装 RLinf、DreamZero 与 LIBERO 评测依赖（仅跑 SFT 时可省略 ``--env libero``），在同级目录克隆 DreamZero 并导出 ``DREAMZERO_PATH``\ （``examples/sft/run_vla_sft.sh`` 据此导入外部包）：
+      安装 RLinf、DreamZero 与 LIBERO 评测依赖（仅跑 SFT 时可省略 ``--env libero``），在同级目录克隆 DreamZero 并导出 ``DREAMZERO_PATH``\ （``rlinf train`` 据此导入外部包）：
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model dreamzero --env libero
+         pip install rlinf-cli
+         rlinf install embodied --model dreamzero --env libero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 
@@ -188,7 +189,8 @@ DreamZero 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install --platform ascend embodied --model dreamzero
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model dreamzero && source .venv/bin/activate
          git clone https://github.com/RLinf/dreamzero.git ../dreamzero
          export DREAMZERO_PATH="$(realpath ../dreamzero)"
 

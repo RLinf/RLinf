@@ -105,7 +105,8 @@ SO-101 配置与 SFT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env so101
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env so101 && source .venv/bin/activate
 
       **2. 查找串口并检查权限**
 

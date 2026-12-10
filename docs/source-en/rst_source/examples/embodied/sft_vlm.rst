@@ -37,10 +37,10 @@ Full-parameter SFT for Qwen-VL models on the Robo2VLM visual-QA dataset, with FS
 
       1–2 nodes · GPUs
 
-| **You'll do:** install the environment → download the model + Robo2VLM → edit the config → launch ``run_vlm_sft.sh`` → watch loss and eval accuracy.
+| **You'll do:** install the environment → download the model + Robo2VLM → edit the config → launch ``rlinf train`` → watch loss and eval accuracy.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Qwen-VL weights · the Robo2VLM dataset.
 
-This recipe centers on two files: the launch script ``examples/sft/run_vlm_sft.sh`` and the training config ``examples/sft/config/qwen2_5_vl_sft_vlm.yaml``.
+This recipe launches the training config ``examples/sft/config/qwen2_5_vl_sft_vlm.yaml`` via ``rlinf train``.
 
 Setup and Run
 -------------
@@ -58,7 +58,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install agentic --engine sglang
+         pip install rlinf-cli
+         rlinf install agentic --engine sglang && source .venv/bin/activate
          hf download Qwen/Qwen2.5-VL-3B-Instruct --local-dir ./Qwen2.5-VL-3B-Instruct
          hf download keplerccc/Robo2VLM-1 --repo-type dataset --local-dir ./Robo2VLM-1
 

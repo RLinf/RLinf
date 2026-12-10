@@ -58,6 +58,9 @@ Supported Benchmark Subgroups
    * - ``calvin_*`` / ``calvin-*``
      - ``calvin``
      - CALVIN (via config fallback)
+   * - ``dexjoco_*`` / ``dexjoco-*``
+     - ``dexjoco``
+     - DexJoCo
    * - ``geniesim_*`` / ``geniesim-*``
      - ``geniesim``
      - GenieSim
@@ -104,7 +107,7 @@ Supported Benchmark Subgroups
 Benchmark Environment Variables
 -------------------------------
 
-``run_eval.sh`` reads these optional environment variables automatically and configures ``PYTHONPATH`` when needed:
+``rlinf eval`` reads these optional environment variables automatically and configures ``PYTHONPATH`` when needed:
 
 .. list-table::
    :header-rows: 1
@@ -129,7 +132,9 @@ Benchmark Environment Variables
 Config Fallback
 ---------------
 
-If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``run_eval.sh`` falls back to ``examples/embodiment/config/<config>.yaml``. Fallback only works for eval-ready configs that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``); training-only configs that define only ``actor.model`` fail validation and must be adapted per :doc:`configuration`. Both ``<benchmark> <config_name> [hydra_overrides...]`` (when ``evaluations/<benchmark>/`` exists) and ``<config_name> [hydra_overrides...]`` (with a recognized prefix) support this fallback.
+If ``evaluations/<benchmark>/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/<config>.yaml`` for eval-ready configs defining ``rollout.model``.
+
+Training-only configs that define only ``actor.model`` fail validation and must be adapted per :doc:`configuration`. Both ``<benchmark>/<config_name>`` (or ``--benchmark <benchmark> <config_name>``) and bare ``<config_name>`` support this fallback.
 
 Full launch examples per benchmark:
 
@@ -148,7 +153,7 @@ Full launch examples per benchmark:
 Direct Python Invocation
 ------------------------
 
-You can also invoke ``evaluations/eval_embodied_agent.py`` directly (``run_eval.sh`` wraps this with path setup, log directories, and simulator env exports):
+You can also invoke ``evaluations/eval_embodied_agent.py`` directly (``rlinf eval`` and ``run_eval.sh`` wrap this with path setup, log directories, and simulator env exports):
 
 .. code-block:: bash
 

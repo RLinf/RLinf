@@ -101,7 +101,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Collect expert demos and reward labels**
 
@@ -126,7 +127,7 @@ Setup and Run
 
       **3. Train the ResNet reward model**
 
-      Train the classifier with ``examples/reward/run_reward_training.sh`` following :doc:`../../extending/reward_model` (for real-world datasets, lower ``runner.early_stop.min_delta`` to ``1e-6``). You can also test live reward inference during SpaceMouse teleoperation without RL per :doc:`../../extending/reward_model`.
+      Train the classifier with ``rlinf train reward_training`` following :doc:`../../extending/reward_model` (for real-world datasets, lower ``runner.early_stop.min_delta`` to ``1e-6``). You can also test live reward inference during SpaceMouse teleoperation without RL per :doc:`../../extending/reward_model`.
 
       **4. Launch real-world RL**
 
@@ -187,7 +188,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env franka
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Collect dual-view episodes**
 

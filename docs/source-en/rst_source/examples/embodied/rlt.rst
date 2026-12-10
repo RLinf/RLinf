@@ -95,7 +95,8 @@ Installation
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
 RLT uses ``model_type: openpi`` in the configs below. The install target is still ``openpi`` because the vendored PyTorch model shares the OpenPI runtime and the RLT Stage 1 dataloader keeps using the OpenPI data pipeline for ManiSkill and real-world compatibility.
 

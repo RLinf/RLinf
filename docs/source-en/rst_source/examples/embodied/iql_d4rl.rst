@@ -43,7 +43,7 @@ Train a policy from D4RL offline datasets with IQL — no online environment int
 
       Offline
 
-| **You'll do:** install with D4RL → pick a config → run ``run_offline_rl.sh`` → watch ``eval/return``.
+| **You'll do:** install with D4RL → pick a config → run ``rlinf train`` → watch ``eval/return``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · D4RL datasets (downloaded on first run).
 
 Tasks
@@ -98,9 +98,10 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --env d4rl
+         pip install rlinf-cli
+         rlinf install embodied --env d4rl && source .venv/bin/activate
 
-      The launch script sets ``MUJOCO_GL=egl`` and ``PYOPENGL_PLATFORM=egl`` by default for headless runs.
+      ``rlinf train`` sets ``MUJOCO_GL=egl`` and ``PYOPENGL_PLATFORM=egl`` by default for headless runs.
 
       **2. Launch**
 
@@ -119,18 +120,18 @@ Setup and Run
          * - Kitchen / Adroit
            - ``examples/embodiment/config/d4rl_iql_kitchen_adroit.yaml``
 
-      Launch any task family from the repository root (defaults to ``d4rl_iql_mujoco`` when omitted; logs write to ``logs/<timestamp>-<config_name>/``):
+      Launch any task family from the repository root (logs write to ``logs/<timestamp>-<config_name>/``):
 
       .. code-block:: bash
 
-         # MuJoCo (default)
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_mujoco
+         # MuJoCo
+         rlinf train d4rl_iql_mujoco
 
          # AntMaze
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_antmaze
+         rlinf train d4rl_iql_antmaze
 
          # Kitchen / Adroit
-         ./examples/embodiment/run_offline_rl.sh d4rl_iql_kitchen_adroit
+         rlinf train d4rl_iql_kitchen_adroit
 
 .. dropdown:: Advanced configuration (optional)
 

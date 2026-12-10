@@ -43,7 +43,8 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. Download Scenes and Model**
 
@@ -67,7 +68,8 @@ Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new termi
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         rlinf install embodied --model openpi --env polaris
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       **2. Download Scenes and Model**
 
@@ -126,6 +128,6 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - Checkpoint format mismatch
      - Convert JAX checkpoints to PyTorch format per :doc:`../../examples/embodied/polaris` before evaluation.
    * - Isaac Sim import or startup errors
-     - Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new terminal before activating ``.venv`` and launching ``run_eval.sh``.
+     - Install Isaac Sim 5.1.0 and source its ``setup_conda_env.sh`` in every new terminal before activating ``.venv`` and running ``rlinf eval``.
    * - Step count validation error
      - Set ``max_steps_per_rollout_epoch`` to a multiple of ``rollout.model.num_action_chunks`` (15 for π₀.₅, 8 for π₀).

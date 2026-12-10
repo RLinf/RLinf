@@ -31,7 +31,7 @@
 
       单节点或多节点 GPU
 
-| **你将完成：** 在 YAML 中开启 ``delay_sampler`` 或 ``net_emulation`` → 运行 ``run_async.sh``\ （或 ``run_embodiment.sh``）→ 验证 policy 鲁棒性。
+| **你将完成：** 在 YAML 中开启 ``delay_sampler`` 或 ``net_emulation`` → 运行 ``rlinf train`` → 验证 policy 鲁棒性。
 | **前置条件：** :doc:`RoboTwin <robotwin>`\ （用于内置示例）· :doc:`DAgger <dagger>`。
 
 观测延迟仿真
