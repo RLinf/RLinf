@@ -75,29 +75,6 @@ def _drain(channel: Channel) -> list[Any]:
     return items
 
 
-def _close_channel(channel: Channel) -> None:
-    """Tear down a channel by killing its worker actors with ``ray.kill``.
-
-    Unlike ``channel._channel_worker_group.shutdown()`` (which clears the worker
-    group's ``_cluster`` and thereby breaks the owner recovery thread), this
-    keeps the channel recoverable. The owner recovery thread is stopped first so
-    the killed actors are not immediately recreated during teardown.
-    """
-    if channel._recovery_stop_event is not None:
-        channel._recovery_stop_event.set()
-    recovery_thread = channel._recovery_thread
-    if recovery_thread is not None and recovery_thread.is_alive():
-        recovery_thread.join(timeout=10.0)
-    for rank in list(channel._channel_actors_by_rank.keys()):
-        actor = channel._get_channel_actor(rank)
-        if actor is None:
-            continue
-        try:
-            ray.kill(actor, no_restart=True)
-        except Exception:
-            pass
-
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -150,7 +127,7 @@ class TestChannelRecovery:
             )
         finally:
             worker.shutdown()
-            _close_channel(channel)
+            channel.close()
 
     # --- 2. Single worker · single channel: pre/post-kill put-get -------------
 
@@ -180,7 +157,7 @@ class TestChannelRecovery:
             assert all(str(it).startswith("post_") for it in post_items)
         finally:
             worker.shutdown()
-            _close_channel(channel)
+            channel.close()
 
     # --- 3. Multiple workers · single channel: producer+consumer across kill --
 
@@ -219,7 +196,7 @@ class TestChannelRecovery:
         finally:
             producer.shutdown()
             consumer.shutdown()
-            _close_channel(channel)
+            channel.close()
 
     # --- 4. Multiple workers · multiple channels: selective kill -------------
 
@@ -259,8 +236,8 @@ class TestChannelRecovery:
             assert all(str(it).startswith("a_recovered_") for it in a_items)
         finally:
             worker.shutdown()
-            _close_channel(channel_a)
-            _close_channel(channel_b)
+            channel_a.close()
+            channel_b.close()
 
     # --- 5. Worker death · channel alive ------------------------------------
 
@@ -291,7 +268,7 @@ class TestChannelRecovery:
                 assert len(post) == 3, f"Expected 3 post-crash items, got {post}"
             finally:
                 worker.shutdown()
-                _close_channel(channel)
+                channel.close()
 
     # --- 6. Both worker and channel die simultaneously ----------------------
 
@@ -332,4 +309,4 @@ class TestChannelRecovery:
                 )
             finally:
                 worker.shutdown()
-                _close_channel(channel)
+                channel.close()

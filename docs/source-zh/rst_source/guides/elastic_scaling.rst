@@ -103,15 +103,20 @@
 不可恢复故障后继续运行
 ~~~~~~~~~~~~~~~~~~~~~~
 
-默认（``failover=True``）下，rank 发生不可恢复故障会直接终止主控进程。如果希望保留存活 rank 并由 runner 自行处理故障，可在启动时设置 ``failover=False``，或在运行期切换容错模式：
+默认（``failover=True``）下，rank 发生不可恢复故障会直接终止主控进程。如果希望保留存活 rank 并由 runner 自行处理故障，可在启动时设置 ``failover=False``，或在运行期调用 ``workers.set_failover_mode(False)``\ ：
+
+- **未开启自动重启时**\ （默认 ``max_restarts=0``、``max_func_retries=0``）：失效 rank 会自动从活跃成员中摘除，\ ``.wait()`` 返回部分结果并在失效 rank 对应位置填入 ``None``。
+- **已开启自动重启时**：rank 耗尽 ``max_restarts`` 或 ``max_func_retries`` 上限后，\ ``.wait()`` 会向主控进程抛出执行异常，主控进程保持运行。
 
 .. code-block:: python
 
-   from rlinf.scheduler.worker.worker_group import WorkerGroupFuncExecutionError
+   from rlinf.scheduler import WorkerGroupFuncExecutionError
 
    workers = RolloutWorker.create_group().launch(
        cluster=cluster,
        placement_strategy=FlexiblePlacementStrategy([[0], [1]]),
+       max_restarts=1,
+       max_func_retries=1,
        failover=False,
    )
    # 也可以在运行期动态切换：

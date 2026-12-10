@@ -337,12 +337,36 @@ class Channel:
             Channel.local_channel_map[self._local_channel_id] = self._local_channel
         else:
             self._local_channel_id = None
+        self._is_owner = start_recovery_thread
         self._recovery_thread: threading.Thread | None = None
         self._recovery_stop_event: threading.Event | None = None
         self._recovery_condition = threading.Condition()
         self._recovering_channel_ranks: set[int] = set()
         if start_recovery_thread and self._local_channel is None:
             self._start_recovery_thread()
+
+    def close(self) -> None:
+        """Stop owner recovery monitoring and release channel worker resources."""
+        if self._local_channel is not None:
+            if self._local_channel_id is not None:
+                Channel.local_channel_map.pop(self._local_channel_id, None)
+            return
+
+        if self._recovery_stop_event is not None:
+            self._recovery_stop_event.set()
+        recovery_thread = self._recovery_thread
+        if (
+            recovery_thread is not None
+            and recovery_thread.is_alive()
+            and threading.current_thread() is not recovery_thread
+        ):
+            recovery_thread.join(timeout=10.0)
+        self._recovery_thread = None
+
+        if self._is_owner and self._channel_worker_group is not None:
+            self._channel_worker_group.shutdown()
+            self._channel_actors_by_rank.clear()
+            self._main_channel_worker_actor = None
 
     @property
     def is_local(self):
@@ -584,12 +608,10 @@ class Channel:
         """
         if self._local_channel is not None:
             return self._local_channel.queued_summary()
-        summaries = ray.get(
-            [
-                actor.queued_summary.remote()
-                for actor in self._channel_actors_by_rank.values()
-            ]
-        )
+        summaries = [
+            self._call_channel_actor(rank, "queued_summary")
+            for rank in sorted(self._channel_actors_by_rank.keys())
+        ]
         return (
             sum(items for items, _ in summaries),
             sum(weight for _, weight in summaries),
@@ -1072,6 +1094,7 @@ class Channel:
     def __getstate__(self) -> dict[str, Any]:
         """Drop process-local recovery thread state before pickling."""
         state = self.__dict__.copy()
+        state["_is_owner"] = False
         state["_recovery_thread"] = None
         state["_recovery_stop_event"] = None
         state["_recovery_condition"] = None

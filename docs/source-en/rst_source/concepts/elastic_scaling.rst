@@ -51,8 +51,8 @@ Once slots and instances are separate, runtime membership changes and failure re
      - Replaces the crashed instance in the same slot with a fresh instance ID and replays only the failed call on that rank.
      - Healthy ranks keep their results and never restart.
    * - Non-fatal failure isolation
-     - With fail-fast off, the scheduler prunes the dead instance from active membership and raises an execution error in the driver.
-     - Surviving ranks stay alive so the runner can continue with reduced capacity or scale up a replacement later.
+     - With fail-fast off, the scheduler prunes dead instances and returns ``None`` for failed slots when auto-restart is off, or raises an execution error once restart budgets are exhausted.
+     - Surviving ranks stay alive so the runner can continue with reduced capacity or scale up replacements later.
 
 The snippet below shows how the same logical slot (rank 1) moves across physical instances during a run while rank 0 stays untouched:
 

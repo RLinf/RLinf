@@ -699,15 +699,11 @@ class TestCommandManager:
     def test_self_call_via_command_dispatch_is_rejected(self):
         """Verify command dispatch does not allow targeting the current worker."""
         previous_current_worker = Worker.current_worker
-        previous_cmd_manager = Worker.cmd_manager
-        previous_cmd_manager_pid = Worker.CMD_MANAGER_PID
 
         try:
             worker = object.__new__(Worker)
             worker._worker_address = WorkerAddress("self_group", 0)
             Worker.current_worker = worker
-            Worker.cmd_manager = None
-            Worker.CMD_MANAGER_PID = None
 
             with mock.patch.object(
                 Worker, "get_cmd_manager", side_effect=AssertionError("unexpected")
@@ -721,8 +717,6 @@ class TestCommandManager:
                     )
         finally:
             Worker.current_worker = previous_current_worker
-            Worker.cmd_manager = previous_cmd_manager
-            Worker.CMD_MANAGER_PID = previous_cmd_manager_pid
 
     def test_worker_unregister_clears_command_queue_state(self):
         """Verify worker unregister clears queued commands and pending responses."""

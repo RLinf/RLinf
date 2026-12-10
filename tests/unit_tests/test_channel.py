@@ -2909,3 +2909,61 @@ def _raise_peer_error():
 
 def _raise_zero_division():
     raise ZeroDivisionError("division by zero")
+
+
+def test_queued_summary_routes_through_call_channel_actor():
+    """queued_summary must use _call_channel_actor so it survives channel recovery."""
+    channel = Channel.__new__(Channel)
+    channel._local_channel = None
+    channel._channel_actors_by_rank = {0: object(), 1: object()}
+    called_ranks: list[int] = []
+
+    def fake_call(rank, method_name, **kwargs):
+        called_ranks.append(rank)
+        assert method_name == "queued_summary"
+        return (2, 10) if rank == 0 else (3, 25)
+
+    channel._call_channel_actor = fake_call
+    assert channel.queued_summary() == (5, 35)
+    assert called_ranks == [0, 1]
+
+
+def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
+    """Channel.close must stop owner monitoring and shut down the worker group idempotently."""
+    stop_event = threading.Event()
+    worker_group = Mock()
+
+    def fake_loop():
+        stop_event.wait(5.0)
+
+    thread = threading.Thread(target=fake_loop, daemon=True)
+    thread.start()
+
+    channel = Channel.__new__(Channel)
+    channel._local_channel = None
+    channel._local_channel_id = None
+    channel._is_owner = True
+    channel._recovery_stop_event = stop_event
+    channel._recovery_thread = thread
+    channel._channel_worker_group = worker_group
+    channel._channel_actors_by_rank = {0: object()}
+    channel._main_channel_worker_actor = object()
+
+    channel.close()
+    assert stop_event.is_set()
+    assert not thread.is_alive()
+    worker_group.shutdown.assert_called_once()
+    assert channel._channel_actors_by_rank == {}
+
+    # Non-owner connected handles must not shut down the shared worker group.
+    non_owner = Channel.__new__(Channel)
+    non_owner._local_channel = None
+    non_owner._local_channel_id = None
+    non_owner._is_owner = False
+    non_owner._recovery_stop_event = None
+    non_owner._recovery_thread = None
+    non_owner._channel_worker_group = Mock()
+    non_owner._channel_actors_by_rank = {0: object()}
+    non_owner._main_channel_worker_actor = object()
+    non_owner.close()
+    non_owner._channel_worker_group.shutdown.assert_not_called()

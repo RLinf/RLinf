@@ -22,5 +22,5 @@ WorkerGroup
    :members:
    :member-order: bysource
 
-.. autoexception:: rlinf.scheduler.worker.worker_group.WorkerGroupFuncExecutionError
+.. autoexception:: rlinf.scheduler.WorkerGroupFuncExecutionError
    :members:

@@ -103,15 +103,20 @@ When a worker crashes during a remote call, RLinf restarts that rank, resets its
 Continue After an Unrecoverable Failure
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-By default (``failover=True``), an unrecoverable worker failure exits the driver. To keep surviving ranks running and handle the failure in your runner, set ``failover=False`` at launch or toggle failover mode at runtime:
+By default (``failover=True``), an unrecoverable worker failure exits the driver. To keep surviving ranks running and handle the failure in your runner, set ``failover=False`` at launch or call ``workers.set_failover_mode(False)`` at runtime:
+
+- **With auto-restart disabled** (default ``max_restarts=0`` and ``max_func_retries=0``): failed ranks are removed from active membership automatically, and ``.wait()`` returns partial results with ``None`` at failed rank positions.
+- **With auto-restart enabled**: once a rank exhausts ``max_restarts`` or ``max_func_retries``, ``.wait()`` raises an execution error without terminating the driver.
 
 .. code-block:: python
 
-   from rlinf.scheduler.worker.worker_group import WorkerGroupFuncExecutionError
+   from rlinf.scheduler import WorkerGroupFuncExecutionError
 
    workers = RolloutWorker.create_group().launch(
        cluster=cluster,
        placement_strategy=FlexiblePlacementStrategy([[0], [1]]),
+       max_restarts=1,
+       max_func_retries=1,
        failover=False,
    )
    # You can also switch this behavior at runtime:
@@ -120,7 +125,7 @@ By default (``failover=True``), an unrecoverable worker failure exits the driver
    try:
        results = workers.step(batch).wait()
    except WorkerGroupFuncExecutionError:
-       # Prune dead ranks and continue using surviving ranks, or scale up replacements.
+       # Sync dead ranks and continue using surviving ranks, or scale up replacements.
        dead_ranks = workers.sync_worker_state()
 
 Next Steps

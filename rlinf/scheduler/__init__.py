@@ -37,7 +37,13 @@ from .placement import (
     PackedPlacementStrategy,
     PlacementStrategy,
 )
-from .worker import Worker, WorkerAddress, WorkerGroup, WorkerGroupFuncResult
+from .worker import (
+    Worker,
+    WorkerAddress,
+    WorkerGroup,
+    WorkerGroupFuncExecutionError,
+    WorkerGroupFuncResult,
+)
 from .worker.routing import (
     CommMapper,
     build_recv_plan,
@@ -67,6 +73,7 @@ __all__ = [
     "PackedPlacementStrategy",
     "Worker",
     "WorkerGroup",
+    "WorkerGroupFuncExecutionError",
     "WorkerAddress",
     "WorkerGroupFuncResult",
     "CommMapper",

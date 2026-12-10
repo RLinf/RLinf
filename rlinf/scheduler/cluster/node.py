@@ -353,6 +353,9 @@ class NodeProbe:
                 for key in Manager.ENV_LIST:
                     node.default_env_vars.pop(key, None)
 
+        has_explicit_node_ranks = all(
+            node_info.node_rank != -1 for node_info in self._nodes
+        )
         self._sort_nodes(cluster_num_nodes)
         self._configure_node_envs(head_env_vars=head_env_vars)
         self._node_groups = self._build_node_groups()
@@ -361,6 +364,7 @@ class NodeProbe:
                 copy.deepcopy(existing_nodes),
                 self._nodes,
                 self._node_groups,
+                match_by_rank=has_explicit_node_ranks,
             )
 
         assert len({group.label for group in self._node_groups}) == len(
@@ -441,6 +445,7 @@ class NodeProbe:
         previous_nodes: list[NodeInfo],
         refreshed_nodes: list[NodeInfo],
         refreshed_node_groups: list[NodeGroupInfo],
+        match_by_rank: bool = False,
     ) -> tuple[list[NodeInfo], list[NodeGroupInfo]]:
         """Merge the latest live probe into a stable node-rank snapshot."""
         merged_nodes_by_rank: dict[int, NodeInfo] = {}
@@ -456,6 +461,7 @@ class NodeProbe:
                 matched_previous = previous_by_ray_id.get(node.ray_id)
             if (
                 matched_previous is None
+                and match_by_rank
                 and node.node_rank != -1
                 and node.node_rank in previous_by_rank
             ):

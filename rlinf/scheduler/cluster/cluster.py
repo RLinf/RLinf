@@ -882,7 +882,7 @@ class Cluster:
         if cfg_python_path is not None:
             python_interpreter_path = cfg_python_path
         if interpreter_override is not None:
-            if self._num_nodes == 1:
+            if len(nodes) == 1:
                 interpreter_override = os.path.abspath(interpreter_override)
                 if not os.path.isfile(interpreter_override):
                     raise FileNotFoundError(

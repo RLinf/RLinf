@@ -5034,6 +5034,333 @@ class TestDynamicNodeJoinDiscovery:
         bare_worker = Worker.__new__(Worker)
         assert repr(bare_worker) == "Worker(rank=?)"
 
+    def test_allocate_with_python_interpreter_override_uses_live_node_count(self):
+        """Cluster.allocate with python_interpreter_path must not fail on removed _num_nodes."""
+        import sys
+
+        from rlinf.scheduler.cluster.node import NodeGroupInfo
+
+        node = self._make_node(0, "a" * 56, "10.0.0.1")
+        node_group = NodeGroupInfo(
+            label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+            nodes=[node],
+            hardware_type="Accelerator",
+        )
+        cluster = Cluster.__new__(Cluster)
+        cluster._node_manager = mock.MagicMock()
+        cluster._node_manager.get_nodes.return_value = ([node], [node_group], None)
+        cluster._runtime_code_sync_strip_roots = ()
+        cluster._ray_code_sync_fragment = None
+        cluster._distributed_log_collector = None
+
+        captured_options: dict = {}
+
+        class _FakeRemoteCls:
+            def options(self, **kwargs):
+                captured_options.update(kwargs)
+                return self
+
+            def remote(self, *args, **kwargs):
+                return "fake-actor"
+
+        with mock.patch(
+            "rlinf.scheduler.cluster.cluster.ray.remote",
+            return_value=_FakeRemoteCls(),
+        ):
+            cluster.allocate(
+                cls=object,
+                worker_name="EnvGroup:0",
+                worker_rank=0,
+                node_rank=0,
+                max_concurrency=None,
+                env_vars={},
+                node_group_label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                disable_distributed_log=True,
+                cls_args=(),
+                cls_kwargs={},
+                python_interpreter_path=sys.executable,
+            )
+
+        assert captured_options["runtime_env"]["py_executable"] == os.path.abspath(
+            sys.executable
+        )
+
+    def test_merge_node_snapshots_auto_rank_does_not_steal_dead_rank(self):
+        """Auto-ranked new nodes append at next_rank so surviving accelerator ranks stay stable."""
+        import copy
+
+        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeProbe
+        from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
+
+        def make_gpu_node(rank: int, ray_id: str, ip: str, num_gpus: int):
+            node = self._make_node(rank, ray_id, ip)
+            node.hardware_resources = [
+                HardwareResource(
+                    type=Accelerator.HW_TYPE,
+                    infos=[
+                        HardwareInfo(type=Accelerator.HW_TYPE, model="A100")
+                        for _ in range(num_gpus)
+                    ],
+                )
+            ]
+            return node
+
+        prev = [
+            make_gpu_node(0, "r0", "10.0.0.1", 8),
+            make_gpu_node(1, "r1", "10.0.0.2", 8),
+            make_gpu_node(2, "r2", "10.0.0.3", 8),
+        ]
+        ref1 = [
+            make_gpu_node(0, "r0", "10.0.0.1", 8),
+            make_gpu_node(1, "r2", "10.0.0.3", 8),
+        ]
+        m1, _ = NodeProbe.merge_node_snapshots(
+            copy.deepcopy(prev),
+            ref1,
+            [NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=ref1)],
+            match_by_rank=False,
+        )
+
+        # New 4-GPU node sorts before 10.0.0.3 by IP and gets provisional rank 1.
+        ref2 = [
+            make_gpu_node(0, "r0", "10.0.0.1", 8),
+            make_gpu_node(1, "r3", "10.0.0.25", 4),
+            make_gpu_node(2, "r2", "10.0.0.3", 8),
+        ]
+        m2, _ = NodeProbe.merge_node_snapshots(
+            copy.deepcopy(m1),
+            ref2,
+            [NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=ref2)],
+            match_by_rank=False,
+        )
+
+        by_ip = {n.node_ip: n for n in m2}
+        assert by_ip["10.0.0.2"].node_rank == 1 and not by_ip["10.0.0.2"].alive
+        assert by_ip["10.0.0.3"].node_rank == 2 and by_ip["10.0.0.3"].alive
+        assert by_ip["10.0.0.25"].node_rank == 3 and by_ip["10.0.0.25"].alive
+
+        # Explicit RLINF_NODE_RANK replacement still reclaims its configured rank.
+        m3, _ = NodeProbe.merge_node_snapshots(
+            copy.deepcopy(m1),
+            [
+                make_gpu_node(0, "r0", "10.0.0.1", 8),
+                make_gpu_node(1, "r3", "10.0.0.25", 8),
+                make_gpu_node(2, "r2", "10.0.0.3", 8),
+            ],
+            [NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=ref2)],
+            match_by_rank=True,
+        )
+        by_ip_explicit = {n.node_ip: n for n in m3}
+        assert by_ip_explicit["10.0.0.25"].node_rank == 1
+
+    def test_is_nccl_pg_and_force_unregister_on_real_process_groups(self):
+        """_is_nccl_pg must detect PyTorch 2.x ProcessGroup wrappers by backend."""
+        from datetime import timedelta
+
+        import torch
+        import torch.distributed as dist
+
+        from rlinf.scheduler.collective.multi_channel_pg import (
+            MultiChannelProcessGroup,
+        )
+
+        gloo_pg = MultiChannelProcessGroup._create_process_group(
+            backend="gloo",
+            store=dist.HashStore(),
+            rank=0,
+            world_size=1,
+            group_name="test_is_nccl_pg_gloo",
+            timeout=timedelta(seconds=5),
+        )
+        try:
+            assert MultiChannelProcessGroup._is_nccl_pg(gloo_pg) is False
+        finally:
+            dist.destroy_process_group(gloo_pg)
+
+        if torch.cuda.is_available():
+            nccl_pg = MultiChannelProcessGroup._create_process_group(
+                backend="nccl",
+                store=dist.HashStore(),
+                rank=0,
+                world_size=1,
+                group_name="test_is_nccl_pg_nccl",
+                timeout=timedelta(seconds=5),
+            )
+            assert MultiChannelProcessGroup._is_nccl_pg(nccl_pg) is True
+            MultiChannelProcessGroup._force_unregister_process_group(nccl_pg)
+            # Recreating the same name must succeed once unregistered.
+            nccl_pg_recreated = MultiChannelProcessGroup._create_process_group(
+                backend="nccl",
+                store=dist.HashStore(),
+                rank=0,
+                world_size=1,
+                group_name="test_is_nccl_pg_nccl",
+                timeout=timedelta(seconds=5),
+            )
+            dist.destroy_process_group(nccl_pg_recreated)
+
+    def test_worker_update_state_preserves_node_port(self):
+        """Worker._setup_worker_info must keep node_port stable across update_state."""
+        worker = Worker.__new__(Worker)
+        worker._actor = object()
+        worker._is_ray_actor = True
+        worker._worker_name = "grp:0"
+        worker._worker_address = WorkerAddress("grp", 0)
+        worker._rank = 0
+        worker._world_size = 1
+        worker._cluster_node_rank = 0
+        worker._accelerator_type = "NO_ACCEL"
+        worker._accelerator_model = ""
+        worker._local_accelerator_rank = -1
+        worker.global_accelerator_ids = []
+        worker._local_hardware_ranks = []
+        worker._unique_id = "uid0"
+        worker._node_port = None
+        worker._node_group = mock.MagicMock()
+        worker._node_group.get_hardware_infos.return_value = []
+        worker.acquire_free_port = mock.MagicMock(side_effect=[40001, 40002])
+
+        with mock.patch("ray.util.get_node_ip_address", return_value="127.0.0.1"):
+            worker._setup_worker_info()
+            first_port = worker._worker_info.node_port
+            worker._world_size = 2
+            worker._setup_worker_info()
+            second_port = worker._worker_info.node_port
+
+        assert first_port == 40001
+        assert second_port == 40001
+        assert worker.acquire_free_port.call_count == 1
+
+    def test_collective_work_queue_discard_no_drop_when_thread_exits_after_join(self):
+        """discard_and_shutdown must return queued items if thread exits before lock acquisition."""
+        import logging
+
+        from rlinf.scheduler.collective.async_work import AsyncFuncWork
+        from rlinf.scheduler.collective.collective_group import CollectiveWorkQueue
+
+        wq = CollectiveWorkQueue(CollectiveWorkQueue.SEND, logging.getLogger("test_wq"))
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_op():
+            started.set()
+            release.wait(timeout=5.0)
+
+        wq.enqueue(AsyncFuncWork(blocking_op), 0)
+        assert started.wait(timeout=5.0)
+        pending_work = AsyncFuncWork(lambda: None)
+        wq.enqueue(pending_work, 1)
+
+        orig_join = wq._thread.join
+        late_items_seen: list = []
+
+        def release_during_join(timeout=None):
+            release.set()
+            orig_join(timeout=5.0)
+
+        wq._thread.join = release_during_join
+        done, returned = wq.discard_and_shutdown(
+            timeout=0.01, on_late_replay=late_items_seen.extend
+        )
+        assert done is True
+        assert [comm_id for _, comm_id, _ in returned] == [1]
+        assert late_items_seen == []
+
+    def test_reset_master_port_info_respects_expected_port(self):
+        """Conditional reset_master_port_info must not clear a port published by a newer epoch."""
+        from rlinf.scheduler.manager.coll_manager import (
+            CollectiveGroupInfo,
+            CollectiveManager,
+        )
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+        cm = CollectiveManager.__new__(CollectiveManager)
+        cm._name_info_map = {}
+        cm._group_epoch_map = {}
+        cm._group_barrier_members = {}
+
+        wi = WorkerInfo(
+            address=WorkerAddress("g", 0),
+            actor_name="g:0",
+            rank=0,
+            group_world_size=1,
+            cluster_node_rank=0,
+            accelerator_type="NO_ACCEL",
+            accelerator_model="",
+            accelerator_rank=-1,
+            node_ip="127.0.0.1",
+            node_port=12345,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id="u0",
+        )
+        cm.register_collective_group(CollectiveGroupInfo("cg", [wi], "127.0.0.1"))
+        cm.set_master_port_info("cg", 22222)
+
+        cm.reset_master_port_info("cg", expected_port=11111)
+        assert cm.get_master_port_info("cg") == 22222
+
+        cm.reset_master_port_info("cg", expected_port=22222)
+        assert cm.get_master_port_info("cg") is None
+
+    def test_wait_for_results_unexpected_error_respects_failover_false(self):
+        """Unexpected errors in _wait_for_results must not send SIGUSR1 when failover=False."""
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+        group = WorkerGroup(Worker, (), {})
+        with (
+            mock.patch.object(
+                WorkerGroupFuncResult, "_handle_unrecoverable_failure"
+            ) as failover_mock,
+            mock.patch(
+                "rlinf.scheduler.worker.worker_group.ray.wait",
+                side_effect=RuntimeError("unexpected wait crash"),
+            ),
+        ):
+            res = WorkerGroupFuncResult(
+                group,
+                {0: object()},
+                "fn",
+                "Worker",
+                [0],
+                (),
+                {},
+                0,
+                0,
+                failover=False,
+            )
+            with pytest.raises(RuntimeError, match="unexpected wait crash"):
+                res.wait()
+            failover_mock.assert_not_called()
+
+    def test_on_concerned_worker_death_returns_removed_groups_dict(self):
+        """on_concerned_worker_death must return a summary dict on the reset path."""
+        worker = Worker.__new__(Worker)
+        worker._comm_lock = threading.RLock()
+        worker._handled_dead_unique_ids = {}
+        worker.log_debug = mock.MagicMock()
+
+        dead_addr = WorkerAddress("peer", 1)
+        fake_group = mock.MagicMock()
+        fake_group._worker_addresses = [WorkerAddress("self", 0), dead_addr]
+        fake_group._group_info = mock.MagicMock(
+            workers=[mock.MagicMock(address=dead_addr, unique_id="dead-uid")]
+        )
+        worker._collective = mock.MagicMock()
+        worker._collective._name_group_map = {"cg-self-peer": fake_group}
+
+        fake_cm = mock.MagicMock()
+        with mock.patch(
+            "rlinf.scheduler.manager.CollectiveManager.get_proxy",
+            return_value=fake_cm,
+        ):
+            ret = worker.on_concerned_worker_death(dead_addr, dead_unique_id="dead-uid")
+
+        assert ret == {
+            "dead_worker_address": "peer:1",
+            "removed_groups": ["cg-self-peer"],
+        }
+
 
 if __name__ == "__main__":
     pytest.main(["-v", __file__])

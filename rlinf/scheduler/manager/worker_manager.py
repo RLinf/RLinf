@@ -18,7 +18,6 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ..cluster import Cluster
 from ..hardware import AcceleratorType, HardwareInfo
 from .manager import Manager
 
@@ -480,7 +479,6 @@ class WorkerManager(Manager):
             )
 
     def _run_liveness_check_loop(self):
-        count = 0
         while not self._liveness_stop_event.is_set():
             # Snapshot under the lock, then check aliveness without it; list_actors can take hundreds of ms.
             with self._liveness_lock:
@@ -532,11 +530,6 @@ class WorkerManager(Manager):
                 self._revive_worker(address, unique_id=unique_id)
 
             time.sleep(0.5)
-            count += 1
-            if count % (Cluster.TIMEOUT_WARN_TIME * 10) == 0:
-                # Keep a low-frequency heartbeat warning when manager keeps running.
-                # This helps diagnose liveness-loop stalls in long jobs.
-                pass
 
     def register_worker(self, worker_address: WorkerAddress, worker_info: WorkerInfo):
         """Register a new worker in the worker manager.
@@ -634,7 +627,6 @@ class WorkerManager(Manager):
         self,
         worker_address: WorkerAddress,
         unique_id: str | None = None,
-        actor_name: str | None = None,
     ):
         """Mark a worker as dead in the worker manager.
 
@@ -650,8 +642,6 @@ class WorkerManager(Manager):
                 dead.  When provided, the unregister is skipped if the current
                 incarnation at this address has a different ID (i.e. a newer
                 replacement has already been spawned).
-            actor_name (str | None): Deprecated; kept for backwards compat.
-                Ignored when *unique_id* is provided.
         """
         should_notify = False
         should_cleanup_commands = False

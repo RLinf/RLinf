@@ -357,7 +357,6 @@ class Worker(metaclass=WorkerMeta):
     """
 
     PID = None
-    CMD_MANAGER_PID = None
     current_worker = None
     logging.basicConfig()
     logger = logging.getLogger(Cluster.SYS_NAME)
@@ -365,7 +364,6 @@ class Worker(metaclass=WorkerMeta):
     accelerator_type = AcceleratorUtil.get_accelerator_type()
     torch_platform = AcceleratorUtil.get_torch_platform(accelerator_type)
     torch_device_type = AcceleratorUtil.get_device_type(accelerator_type)
-    cmd_manager: Optional["CommandManager"] = None
 
     def __new__(cls, *args, **kwargs):
         """Create a new instance of the Worker class."""
@@ -515,6 +513,7 @@ class Worker(metaclass=WorkerMeta):
         self._setup_hardware()
 
         # Setup worker info
+        self._node_port: Optional[int] = None
         self._setup_worker_info()
 
         # Init ray and managers
@@ -1817,34 +1816,6 @@ class Worker(metaclass=WorkerMeta):
 
         self._worker_manager.update_worker_info(self._worker_address, self._worker_info)
 
-    @staticmethod
-    def _run_awaitable_sync(awaitable):
-        """Run an awaitable from sync code, even if a loop is active."""
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(awaitable)
-
-        result: dict[str, Any] = {}
-        error: dict[str, BaseException] = {}
-
-        def run():
-            try:
-                result["value"] = asyncio.run(awaitable)
-            except BaseException as exc:
-                error["value"] = exc
-
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        thread.join()
-        if "value" in error:
-            raise error["value"]
-        return result.get("value")
-
-    def _dispatch_cmd_sync(self, cmd: WorkerCMD) -> Optional[WorkerCMDResponse]:
-        """Execute a worker command synchronously in the current process."""
-        return self._run_awaitable_sync(self._dispatch_cmd(cmd))
-
     @classmethod
     def _wait_for_cmd_response(cls, request_id: str) -> WorkerCMDResponse:
         """Poll the command manager until one response is available."""
@@ -1912,6 +1883,7 @@ class Worker(metaclass=WorkerMeta):
                     self.log_error(
                         f"Worker command dispatcher failed to fetch requests:\n{traceback.format_exc()}"
                     )
+                    self._cmd_dispatcher_stop_event.wait(0.1)
                     continue
 
             if request.type == WorkerCMDType.SHUTDOWN:
@@ -2094,7 +2066,7 @@ class Worker(metaclass=WorkerMeta):
         node_group_label = os.environ.get("NODE_GROUP_LABEL", None)
         self._node_group = cluster.get_node_group(node_group_label)
         assert self._node_group is not None, (
-            f"Node group {node_group_label} not found in cluster. Available node groups: {[node_group.label for node_group in cluster._node_groups]}"
+            f"Node group {node_group_label} not found in cluster. Available node groups: {[node_group.label for node_group in cluster._get_node_state_from_manager()[1]]}"
         )
 
     def _setup_comm_envs(self):
@@ -2456,6 +2428,11 @@ class Worker(metaclass=WorkerMeta):
                     dead_worker_address, set()
                 ).add(dead_unique_id)
 
+            return {
+                "dead_worker_address": dead_worker_address.get_name(),
+                "removed_groups": related_group_names,
+            }
+
     def _get_collective_group(
         self, peer_addr: WorkerAddress, force_recreate: bool = False
     ):
@@ -2478,7 +2455,9 @@ class Worker(metaclass=WorkerMeta):
             self._actor = ray.get_actor(self._worker_name, namespace=Cluster.NAMESPACE)
 
         node_ip = ray.util.get_node_ip_address()
-        node_port = self.acquire_free_port()
+        if self._node_port is None:
+            self._node_port = self.acquire_free_port()
+        node_port = self._node_port
 
         from ..manager import WorkerInfo
 

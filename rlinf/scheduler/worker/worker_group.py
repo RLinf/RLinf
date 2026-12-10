@@ -536,9 +536,13 @@ class WorkerGroup(Generic[WorkerClsType]):
             max_func_retries (int): Maximum number of function retries per rank
                 for one logical function execution. Set to ``-1`` for unlimited.
             failover (bool): If True (default), terminate the main process when
-                a worker function fails irrecoverably.  If False, the failure is
-                only propagated as a ``WorkerGroupFuncExecutionError`` from
-                ``.wait()`` and the program can continue running.
+                a worker function fails irrecoverably. If False, the driver
+                continues running: when auto-recovery is disabled
+                (``max_restarts == 0`` or ``max_func_retries == 0``), failed
+                ranks are pruned and ``.wait()`` returns partial results with
+                ``None`` at failed positions; when auto-recovery is enabled and
+                exhausts its retry budget, ``.wait()`` raises
+                ``WorkerGroupFuncExecutionError``.
 
         Returns:
             WorkerGroup: An instance of WorkerGroup with the specified configuration.
@@ -694,7 +698,11 @@ class WorkerGroup(Generic[WorkerClsType]):
         """Set the failover mode for the worker group.
 
         Args:
-            failover: If True, terminate the main process when a worker function fails irrecoverably. If False, the failure is only propagated as a ``WorkerGroupFuncExecutionError`` from ``.wait()`` and the program can continue running.
+            failover: If True, terminate the main process when a worker function
+                fails irrecoverably. If False, the driver continues running:
+                failed ranks are pruned with ``None`` results when recovery is
+                disabled, or ``WorkerGroupFuncExecutionError`` is raised from
+                ``.wait()`` once retry budgets are exhausted.
         """
         with self._membership_lock:
             self._failover = failover
@@ -1387,8 +1395,10 @@ class WorkerGroupFuncResult:
             max_func_retries (int): Maximum number of function retries per rank.
                 Set to ``-1`` for unlimited.
             failover (bool): If True (default), terminate the main process on
-                unrecoverable failure.  If False, propagate the error via
-                ``WorkerGroupFuncExecutionError`` instead.
+                unrecoverable failure. If False, the driver stays alive: with
+                recovery disabled, failed ranks are pruned and return ``None``;
+                with recovery enabled, exhausting retry budgets raises
+                ``WorkerGroupFuncExecutionError`` from ``.wait()``.
 
         """
         self._worker_group: WorkerGroup = worker_group
@@ -1767,7 +1777,8 @@ class WorkerGroupFuncResult:
                 self._wait_error = e
                 self._wait_done = True
                 self._done_event.set()
-            self._handle_unrecoverable_failure()
+            if self._failover:
+                self._handle_unrecoverable_failure()
 
     def consume_duration(self, reduction_type: str = "max"):
         """Get the max execution time of a function across different ranks of a group.

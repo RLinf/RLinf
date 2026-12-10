@@ -125,15 +125,24 @@ class CollectiveManager(Manager):
             return self._name_info_map[group_name].master_port
         return None
 
-    def reset_master_port_info(self, group_name: str):
+    def reset_master_port_info(
+        self, group_name: str, expected_port: Optional[int] = None
+    ):
         """Reset the master port for a collective group.
 
         Args:
             group_name (str): The name of the collective group.
+            expected_port (Optional[int]): When provided, only clear the stored
+                port if it still matches this value so a late cleanup cannot
+                wipe a port published by a newer epoch.
 
         """
         if group_name in self._name_info_map:
-            self._name_info_map[group_name].master_port = None
+            if (
+                expected_port is None
+                or self._name_info_map[group_name].master_port == expected_port
+            ):
+                self._name_info_map[group_name].master_port = None
 
     def unregister_collective_group(self, group_name: str):
         """Remove a collective group by name."""

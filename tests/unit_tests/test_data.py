@@ -8138,7 +8138,10 @@ def test_collect_launcher_sigint(tmp_path):
                 import ray
 
                 import rlinf.envs.real as real
-                from rlinf.scheduler.worker.worker_group import WorkerGroupFuncResult
+                from rlinf.scheduler.worker.worker_group import (
+                    WorkerGroup,
+                    WorkerGroupFuncResult,
+                )
 
                 real.RealWorldEnv = object
                 from examples.embodiment.collect_real_data import DataCollector, _run_collection
@@ -8194,10 +8197,19 @@ def test_collect_launcher_sigint(tmp_path):
                     )
                     try:
                         actor = SimulatedCollector.remote()
+                        group = WorkerGroup(DataCollector, (), {})
 
                         def handle(method):
                             return WorkerGroupFuncResult(
-                                None, [method.remote()], "collection", "test"
+                                group,
+                                {0: method.remote()},
+                                "collection",
+                                "test",
+                                [0],
+                                (),
+                                {},
+                                0,
+                                0,
                             )
 
                         _run_collection(

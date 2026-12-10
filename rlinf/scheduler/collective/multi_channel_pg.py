@@ -400,7 +400,11 @@ class MultiChannelProcessGroup:
 
     @staticmethod
     def _is_nccl_pg(pg) -> bool:
-        """Return True if *pg* is an NCCL (accelerator CCL) process group."""
+        """Return True if *pg* uses an accelerator CCL backend rather than GLOO."""
+        try:
+            return dist.get_backend(pg) != dist.Backend.GLOO
+        except Exception:
+            pass
         try:
             from torch.distributed import ProcessGroupNCCL
 
@@ -415,18 +419,22 @@ class MultiChannelProcessGroup:
         ``dist.destroy_process_group`` calls ``_shutdown_backend`` which, for
         NCCL, invokes ``ncclCommDestroy`` — a *collective* operation that
         requires all ranks and hangs when a peer is dead.  This helper instead
-        calls ``ProcessGroupNCCL.abort()`` (which issues ``ncclCommAbort``, a
-        *local* force-teardown that does not need peer participation) and then
-        cleans the PyTorch registry entries so a new PG with the same name can
-        be created later.
+        calls ``abort()`` (which issues ``ncclCommAbort``, a *local*
+        force-teardown that does not need peer participation) and then cleans
+        the PyTorch registry entries so a new PG with the same name can be
+        created later.
         """
-        # Abort the NCCL backend (ncclCommAbort) to free GPU communicators.
-        # This is local-only and safe to call even when the peer is dead.
+        # Abort the accelerator CCL backend locally to free device communicators
+        # without requiring peer participation.
         try:
-            from torch.distributed import ProcessGroupNCCL
-
-            if isinstance(pg, ProcessGroupNCCL):
+            if hasattr(pg, "abort"):
                 pg.abort()
+            elif hasattr(pg, "_get_backend"):
+                from ..worker import Worker
+
+                backend = pg._get_backend(torch.device(Worker.torch_device_type))
+                if hasattr(backend, "abort"):
+                    backend.abort()
         except Exception:
             pass
 

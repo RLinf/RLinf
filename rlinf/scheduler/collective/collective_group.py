@@ -160,6 +160,7 @@ class CollectiveWorkQueue:
         self._logger = logger
         self._lock = threading.Lock()
         self._shutting_down = False
+        self._exited = False
         self._requeue_items: list[CollectiveWorkQueue.WorkQueueItem] = []
         self._late_replay_sink: Optional[
             Callable[[list["CollectiveWorkQueue.WorkQueueItem"]], None]
@@ -241,12 +242,10 @@ class CollectiveWorkQueue:
                 self._work_queue.put((CollectiveWorkQueue._SHUTDOWN_SENTINEL, -1, None))
 
         thread.join(timeout=timeout)
-        if thread.is_alive():
-            with self._lock:
-                self._late_replay_sink = on_late_replay
-            return False, []
-
         with self._lock:
+            if not self._exited:
+                self._late_replay_sink = on_late_replay
+                return False, []
             replay_items = sorted(self._requeue_items, key=lambda item: item[1])
             self._requeue_items = []
         return True, replay_items
@@ -312,6 +311,7 @@ class CollectiveWorkQueue:
                     )
         finally:
             with self._lock:
+                self._exited = True
                 self._work_done = True
                 self._accel_stream = None
                 self._stream_ctx = nullcontext()
@@ -1856,7 +1856,9 @@ class CollectiveGroup:
                 )
             except BaseException:
                 if rank0_published_master_port:
-                    self._coll_manager.reset_master_port_info(rendezvous_group_name)
+                    self._coll_manager.reset_master_port_info(
+                        rendezvous_group_name, expected_port=master_port
+                    )
                 raise
 
             # Capture init parameters; blocking TCPStore connect, store sync,
@@ -1906,7 +1908,9 @@ class CollectiveGroup:
             ) from error
         finally:
             if rank0_published_master_port:
-                self._coll_manager.reset_master_port_info(init_group_name)
+                self._coll_manager.reset_master_port_info(
+                    init_group_name, expected_port=master_port
+                )
         with self._lock:
             if self._mc_group is not mc_group:
                 raise MCProcessGroupError(
