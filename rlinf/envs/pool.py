@@ -73,7 +73,10 @@ class EnvPool:
         cluster: Any | None = None,
         placement: Any | None = None,
         scratch_dir: str | Path | None = None,
-        env_cfg: dict[str, Any] | None = None,
+        env_cfg: Any | None = None,
+        seed_offset: int | None = None,
+        total_num_processes: int | None = None,
+        worker_info: Any | None = None,
         warm_size: int = 0,
         envd_binary: str | Path | None = None,
         compression: CompressionCodec = "none",
@@ -95,7 +98,11 @@ class EnvPool:
         self._cluster = cluster
         self._placement = placement
         self.scratch_dir = Path(scratch_dir) if scratch_dir else None
-        self.env_cfg = dict(env_cfg) if env_cfg else {}
+        self._raw_env_cfg = env_cfg
+        self.env_cfg = self._normalize_env_cfg(env_cfg)
+        self._seed_offset = seed_offset
+        self._total_num_processes = total_num_processes
+        self._worker_info = worker_info
         self.warm_size = min(warm_size, num_envs)
         self._envd_binary = self._resolve_envd_binary(envd_binary)
         self._codec = BinaryFrameCodec(compression=compression)
@@ -153,9 +160,25 @@ class EnvPool:
                     exc,
                 )
 
-    def _try_build_legacy_embodied_env(self) -> Any | None:
+    @staticmethod
+    def _normalize_env_cfg(env_cfg: Any | None) -> dict[str, Any]:
+        if env_cfg is None:
+            return {}
+        if isinstance(env_cfg, dict):
+            return dict(env_cfg)
+        try:
+            from omegaconf import OmegaConf
+
+            if OmegaConf.is_config(env_cfg):
+                container = OmegaConf.to_container(env_cfg, resolve=False)
+                return dict(container) if isinstance(container, dict) else {}
+        except ImportError:
+            pass
+        return dict(env_cfg)
+
+    def _build_builtin_vector_env(self) -> Any | None:
         """Construct a built-in RLinf embodied simulator via ``get_env_cls()``."""
-        if not self.env_cfg:
+        if self._raw_env_cfg is None and not self.env_cfg:
             return None
         from omegaconf import OmegaConf
 
@@ -166,17 +189,59 @@ class EnvPool:
         except ValueError:
             return None
 
-        cfg_dict = dict(self.env_cfg)
-        cfg_dict.setdefault("env_type", self.name)
-        cfg_obj = OmegaConf.create(cfg_dict)
+        if OmegaConf.is_config(self._raw_env_cfg):
+            cfg_obj = self._raw_env_cfg
+        else:
+            cfg_dict = dict(self.env_cfg)
+            cfg_dict.setdefault("env_type", self.name)
+            cfg_obj = OmegaConf.create(cfg_dict)
+        seed_offset = (
+            self._seed_offset
+            if self._seed_offset is not None
+            else int(self.env_cfg.get("seed_offset", 0))
+        )
+        total_num_processes = (
+            self._total_num_processes
+            if self._total_num_processes is not None
+            else int(self.env_cfg.get("total_num_processes", 1))
+        )
         env_cls = get_env_cls(self.name, cfg_obj)
         return env_cls(
-            cfg_obj,
+            cfg=cfg_obj,
             num_envs=self.num_envs,
-            seed_offset=int(self.env_cfg.get("seed_offset", 0)),
-            total_num_processes=int(self.env_cfg.get("total_num_processes", 1)),
-            worker_info=None,
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=self._worker_info,
         )
+
+    def _try_start_local_vector_sync(self) -> bool:
+        """Initialize a local vector environment directly on the calling thread.
+
+        Preserves thread-local GPU/EGL/MuJoCo/ROS contexts and avoids per-step
+        event-loop hops when :class:`SyncEnvPool` drives an in-process simulator.
+        """
+        if self.endpoint is not None or self._cluster is not None:
+            return False
+        if self._started:
+            return self._vec_env is not None
+
+        manifest = EnvRegistry.get(self.name, env_dir=self.dir)
+        if manifest.mode != "vector":
+            return False
+
+        if manifest.loader is not None:
+            loader = manifest.resolve_loader()
+            vec_env = loader(num_envs=self.num_envs, **self.env_cfg)
+        else:
+            vec_env = self._build_builtin_vector_env()
+            if vec_env is None:
+                return False
+
+        self._manifest = manifest
+        self._vec_env = vec_env
+        self._available_permits = self.num_envs
+        self._started = True
+        return True
 
     async def _reserve_permits(self, n: int, *, wait: bool = True) -> None:
         assert self._permit_cond is not None
@@ -248,9 +313,9 @@ class EnvPool:
                     self._vec_env = loader(num_envs=self.num_envs, **self.env_cfg)
                     self._started = True
                     return
-                legacy_env = self._try_build_legacy_embodied_env()
-                if legacy_env is not None:
-                    self._vec_env = legacy_env
+                builtin_env = self._build_builtin_vector_env()
+                if builtin_env is not None:
+                    self._vec_env = builtin_env
                     self._started = True
                     return
 
@@ -693,6 +758,8 @@ class EnvPool:
         if self._ray_backend is not None:
             return await self._ray_backend.reset(seed=seed, tasks=tasks)
         if self._vec_env is not None:
+            if seed is None:
+                return self._vec_env.reset()
             return self._vec_env.reset(seed=seed)
 
         while len(self._batch_sessions) < self.num_envs:
@@ -963,10 +1030,11 @@ class EnvPool:
 class SyncEnvPool:
     """Synchronous facade over :class:`EnvPool` for sync embodied/eval loops.
 
-    Runs its private asyncio event loop on a dedicated background daemon thread
-    so it works safely inside async Ray workers (where the calling thread
-    already has a running event loop) and keeps HTTP heartbeats ticking during
-    blocking training steps.
+    Local vector environments run directly on the calling thread so GPU, EGL,
+    MuJoCo, and ROS contexts stay thread-affine with zero thread-hop overhead.
+    Remote HTTP, Ray cluster, and session-mode pools run on a dedicated
+    background asyncio thread so sync callers inside async Ray workers stay
+    deadlock-free and keep HTTP heartbeats ticking during blocking training.
     """
 
     def __init__(self, pool: EnvPool) -> None:
@@ -974,6 +1042,17 @@ class SyncEnvPool:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._is_start = True
+        self._direct_local = False
+
+    @property
+    def env(self) -> Any:
+        """Underlying local vector environment, if running in-process."""
+        return self._pool._vec_env
+
+    @property
+    def num_envs(self) -> int:
+        """Number of parallel environment lanes managed by this pool."""
+        return self._pool.num_envs
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         if self._loop is None or self._loop.is_closed():
@@ -1002,50 +1081,101 @@ class SyncEnvPool:
 
     def start(self) -> None:
         """Initialize the underlying :class:`EnvPool`."""
+        if self._pool._try_start_local_vector_sync():
+            self._direct_local = True
+            return
         self._run(self._pool.start())
 
     @property
     def is_start(self) -> bool:
         """Current embodied rollout start flag."""
+        if self._direct_local and self._pool._vec_env is not None:
+            return bool(getattr(self._pool._vec_env, "is_start", self._is_start))
         return self._is_start
 
     @is_start.setter
     def is_start(self, value: bool) -> None:
         self._is_start = bool(value)
+        if self._direct_local and self._pool._vec_env is not None:
+            setattr(self._pool._vec_env, "is_start", self._is_start)
+            return
         self._run(self._pool.set_is_start(self._is_start))
 
     def reset(
         self,
-        *,
+        *args: Any,
         seed: int | None = None,
         tasks: Sequence[dict[str, Any]] | None = None,
+        **kwargs: Any,
     ) -> Any:
+        if self._direct_local and self._pool._vec_env is not None:
+            if seed is not None:
+                kwargs["seed"] = seed
+            return self._pool._vec_env.reset(*args, **kwargs)
         return self._run(self._pool.reset(seed=seed, tasks=tasks))
 
     def step(self, actions: Any) -> Any:
+        if self._direct_local and self._pool._vec_env is not None:
+            return self._pool._vec_env.step(actions)
         return self._run(self._pool.step(actions))
 
     def chunk_step(self, chunk_actions: Any) -> Any:
+        if self._direct_local and self._pool._vec_env is not None:
+            return self._pool._vec_env.chunk_step(chunk_actions)
         return self._run(self._pool.chunk_step(chunk_actions))
 
     def update_reset_state_ids(self) -> None:
+        if self._direct_local and self._pool._vec_env is not None:
+            fn = getattr(self._pool._vec_env, "update_reset_state_ids", None)
+            if callable(fn):
+                fn()
+            return
         self._run(self._pool.update_reset_state_ids())
 
     def pause(self) -> None:
+        if self._direct_local and self._pool._vec_env is not None:
+            fn = getattr(self._pool._vec_env, "offload", None)
+            if callable(fn):
+                fn()
+            self._pool._paused = True
+            return
         self._run(self._pool.pause())
 
     def resume(self) -> None:
+        if self._direct_local and self._pool._vec_env is not None:
+            fn = getattr(self._pool._vec_env, "onload", None)
+            if callable(fn):
+                fn()
+            self._pool._paused = False
+            return
         self._run(self._pool.resume())
 
-    def offload(self) -> None:
-        """Embodied worker alias for :meth:`pause`."""
-        self.pause()
-
-    def onload(self) -> None:
-        """Embodied worker alias for :meth:`resume`."""
-        self.resume()
+    def __getattr__(self, name: str) -> Any:
+        vec_env = self._pool._vec_env
+        if vec_env is not None:
+            return getattr(vec_env, name)
+        if name == "offload":
+            return self.pause
+        if name == "onload":
+            return self.resume
+        if name == "seed":
+            return self._pool._seed_offset or 0
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
     def close(self) -> None:
+        if self._direct_local:
+            vec_env = self._pool._vec_env
+            if vec_env is not None:
+                close_fn = getattr(vec_env, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                self._pool._vec_env = None
+            self._pool._started = False
+            self._pool._paused = False
+            self._direct_local = False
+            return
         try:
             if self._loop is not None and not self._loop.is_closed():
                 self._run(self._pool.close())
@@ -1061,7 +1191,7 @@ class SyncEnvPool:
                 loop.close()
 
     def __enter__(self) -> SyncEnvPool:
-        self._run(self._pool.start())
+        self.start()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

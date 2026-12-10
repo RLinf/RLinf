@@ -212,7 +212,7 @@ class EnvRegistry:
         return EnvManifest.from_dict(env_entry["manifest"])
 
     @staticmethod
-    def _legacy_embodied_manifest(name: str) -> EnvManifest | None:
+    def _builtin_embodied_manifest(name: str) -> EnvManifest | None:
         from . import SupportedEnvType
 
         try:
@@ -237,7 +237,7 @@ class EnvRegistry:
         Lookup order:
         1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
         2. Installed declarative manifests in ``<env_dir>/registry.json``.
-        3. Built-in sandbox manifests and legacy embodied ``SupportedEnvType`` entries.
+        3. Built-in sandbox manifests and built-in embodied ``SupportedEnvType`` entries.
 
         Raises:
             KeyError: If no environment matches ``name``.
@@ -253,9 +253,9 @@ class EnvRegistry:
         if name in cls._BUILTINS:
             return cls._BUILTINS[name]
 
-        legacy = cls._legacy_embodied_manifest(name)
-        if legacy is not None:
-            return legacy
+        builtin = cls._builtin_embodied_manifest(name)
+        if builtin is not None:
+            return builtin
 
         available = cls.list_envs(env_dir=env_dir)
         raise KeyError(

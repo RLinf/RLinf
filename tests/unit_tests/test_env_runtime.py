@@ -36,6 +36,7 @@ from rlinf.envs import (
     ResourceSpec,
     RuntimeRegistry,
     StepResult,
+    SyncEnvPool,
 )
 from rlinf.envs.protocols import OpenEnvAdapter
 from rlinf.envs.runtime import (
@@ -1214,3 +1215,144 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
         ).stdout.splitlines()
     )
     assert after - before == set(), f"Leaked Docker containers: {after - before}"
+
+
+def test_sync_env_pool_local_vector_affinity_and_attr_passthrough():
+    """Local vector SyncEnvPool runs on the calling thread and forwards env hooks."""
+    import threading
+
+    from omegaconf import OmegaConf
+
+    from rlinf.envs.layout import EnvAssignment
+    from rlinf.envs.utils import get_env_attr
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    caller_tid = threading.get_ident()
+    observed_tids: list[int] = []
+
+    class _LocalVectorSim:
+        def __init__(self, num_envs: int, **_kwargs):
+            self.num_envs = num_envs
+            self.seed = 42
+            self.is_start = False
+            self.closed = False
+            self.reset_state_updates = 0
+            observed_tids.append(threading.get_ident())
+
+        def reset(self):
+            observed_tids.append(threading.get_ident())
+            return {"state": torch.zeros((self.num_envs, 2))}, {}
+
+        def chunk_step(self, actions):
+            observed_tids.append(threading.get_ident())
+            return (
+                {"state": actions[:, 0]},
+                torch.ones((self.num_envs, 1)),
+                torch.zeros((self.num_envs, 1), dtype=torch.bool),
+                torch.zeros((self.num_envs, 1), dtype=torch.bool),
+                [{}],
+            )
+
+        def update_reset_state_ids(self):
+            self.reset_state_updates += 1
+
+        def set_eval_budget_steps(self, steps: int):
+            self.budget = steps
+
+        def close(self):
+            self.closed = True
+
+    class _OffloadableVectorSim(_LocalVectorSim):
+        def __init__(self, num_envs: int, **_kwargs):
+            super().__init__(num_envs, **_kwargs)
+            self.offloaded = False
+
+        def offload(self):
+            self.offloaded = True
+
+        def onload(self):
+            self.offloaded = False
+
+    EnvRegistry.register(
+        "unit_local_vec_no_offload",
+        mode="vector",
+        runtime="venv",
+        loader=_LocalVectorSim,
+        force=True,
+    )
+    EnvRegistry.register(
+        "unit_local_vec_with_offload",
+        mode="vector",
+        runtime="venv",
+        loader=_OffloadableVectorSim,
+        force=True,
+    )
+    try:
+        worker = object.__new__(EnvWorker)
+        worker.cfg = OmegaConf.create({"env": {}})
+        worker.stage_num = 1
+        worker._worker_info = None
+
+        env_cfg = OmegaConf.create(
+            {
+                "env_type": "unit_local_vec_no_offload",
+                "video_cfg": {"save_video": False},
+            }
+        )
+        assignment = EnvAssignment(
+            name="unit_local_vec_no_offload",
+            cfg=env_cfg,
+            rank=0,
+            world_size=1,
+        )
+        envs = worker._setup_env_and_wrappers(
+            assignment, num_envs_per_stage=3, insert_delay=False
+        )
+        assert len(envs) == 1
+        sync_env = envs[0]
+        assert isinstance(sync_env, SyncEnvPool)
+        assert sync_env._direct_local is True
+        assert sync_env._loop is None
+
+        sync_env.is_start = True
+        assert sync_env.env.is_start is True
+        obs, _ = sync_env.reset()
+        assert obs["state"].shape == (3, 2)
+        next_obs, _, _, _, _ = sync_env.chunk_step(torch.ones((3, 1, 2)))
+        assert float(next_obs["state"][0, 0]) == pytest.approx(1.0)
+        sync_env.update_reset_state_ids()
+        assert sync_env.env.reset_state_updates == 1
+        assert observed_tids == [caller_tid, caller_tid, caller_tid]
+        assert get_env_attr(sync_env, "seed") == 42
+        assert callable(get_env_attr(sync_env, "set_eval_budget_steps"))
+        # Must NOT advertise offload when the local simulator lacks it.
+        assert get_env_attr(sync_env, "offload") is None
+        inner_ref = sync_env.env
+        sync_env.close()
+        assert inner_ref.closed is True
+
+        # Offloadable simulator exposes offload/onload through get_env_attr.
+        offload_cfg = OmegaConf.create(
+            {
+                "env_type": "unit_local_vec_with_offload",
+                "video_cfg": {"save_video": False},
+            }
+        )
+        offload_assignment = EnvAssignment(
+            name="unit_local_vec_with_offload",
+            cfg=offload_cfg,
+            rank=0,
+            world_size=1,
+        )
+        offload_env = worker._setup_env_and_wrappers(
+            offload_assignment, num_envs_per_stage=2, insert_delay=False
+        )[0]
+        assert callable(get_env_attr(offload_env, "offload"))
+        get_env_attr(offload_env, "offload")()
+        assert offload_env.env.offloaded is True
+        get_env_attr(offload_env, "onload")()
+        assert offload_env.env.offloaded is False
+        offload_env.close()
+    finally:
+        EnvRegistry.unregister("unit_local_vec_no_offload")
+        EnvRegistry.unregister("unit_local_vec_with_offload")

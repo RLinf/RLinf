@@ -21,7 +21,6 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-import rlinf.workers.env.env_worker as env_worker_module
 from rlinf.config import (
     resolve_env_mode_cfg,
     validate_embodied_cfg,
@@ -323,7 +322,9 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
         requested.append(env_type)
         return Simulator
 
-    monkeypatch.setattr(env_worker_module, "get_env_cls", get_env_cls)
+    import rlinf.envs as envs_module
+
+    monkeypatch.setattr(envs_module, "get_env_cls", get_env_cls)
     mode_cfg = _hetero_mode(
         libero=_env("libero", 8),
         maniskill=_env(
@@ -341,11 +342,12 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
     worker.eval_assignment = None
 
     worker.update_env_cfg()
-    worker._setup_env_and_wrappers(
+    envs = worker._setup_env_and_wrappers(
         worker.train_assignment, num_envs_per_stage=2, insert_delay=False
     )
 
-    assert requested == ["maniskill"]
+    assert requested == ["maniskill", "maniskill"]
+    assert all(isinstance(env, envs_module.SyncEnvPool) for env in envs)
     assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
     assert mode_cfg.envs.maniskill.override_cfg.scene == "second"
 
