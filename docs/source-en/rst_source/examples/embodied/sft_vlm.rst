@@ -35,7 +35,7 @@ Both workflows run FSDP supervised fine-tuning through ``examples/sft/run_vlm_sf
    .. grid-item-card:: Hardware
       :text-align: center
 
-      1–2 nodes · GPUs (4 × 80 GB+ for 27B LoRA)
+      1–2 nodes · GPUs
 
 | **You'll do:** install the environment → prepare weights and data (Robo2VLM or RPent JSONL) → launch ``run_vlm_sft.sh`` → monitor loss/eval metrics and export to HuggingFace.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · Qwen-VL or Qwen3.8-27B weights · Robo2VLM or RPent dataset.
@@ -92,7 +92,7 @@ Setup and Run
 
    .. tab-item:: Qwen3.8-27B (RPent)
 
-      Fine-tune Qwen3.8-27B (``qwen3_5`` architecture) on multi-turn `RPent <https://github.com/RLinf/RPent>`_ planner data with ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml``. Loss applies only to the target assistant reply and tool calls. LoRA SFT is verified on 4 × A800 80 GB GPUs; 27B full-parameter SFT requires more GPUs.
+      Fine-tune Qwen3.8-27B (``qwen3_5`` architecture) on multi-turn `RPent <https://github.com/RLinf/RPent>`_ planner data with ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml``. Loss applies only to the target assistant reply and tool calls. See the `RPent Data Flywheel guide <https://github.com/RLinf/RPent/blob/main/docs/source-en/rst_source/guides/flywheel.rst>`_ for trajectory collection and data export. LoRA SFT is verified on 4 × A800 80 GB GPUs; 27B full-parameter SFT requires more GPUs.
 
       **1. Install**
 
@@ -271,30 +271,37 @@ Visualization and Results
 
 A healthy run shows the **loss** decreasing and the **eval accuracy** climbing. Visualize ``logs/<timestamp>`` with TensorBoard (``tensorboard --logdir ./logs --port 6006``). For every logged metric, see :doc:`Training metrics <../../reference/metrics>`.
 
-Reference runs across model scales (Robo2VLM):
+Reference runs across model scales:
 
 .. list-table::
    :header-rows: 1
-   :widths: 34 20 14 32
+   :widths: 26 22 16 10 26
 
    * - Model
+     - Data / Eval
      - Hardware
      - Iters
-     - Eval accuracy (before → after)
+     - Result (before → after)
    * - Qwen2.5-VL-3B
+     - Robo2VLM (accuracy)
      - 8 × H100
      - 6000
      - — → 89.96%
    * - Qwen3-VL-4B
+     - Robo2VLM (accuracy)
      - 4 × H100
      - 6000
      - — → 96.9%
    * - Qwen3-VL-30B-A3B (MoE)
+     - Robo2VLM (accuracy)
      - 2 × 8 × A100
      - 1000
      - 58.4% → 91.3%
-
-For **Qwen3.8-27B (RPent)**, monitor ``train/loss`` in TensorBoard. On 4 × A800 80 GB GPUs, a 48-step LoRA run (``actor.model.lora_rank=592``) reached a final ``train/loss`` of 0.199 and, after merging weights, raised solved RoboTwin planner episodes from 8/50 (16%, base model) to 15/50 (30%).
+   * - Qwen3.8-27B (LoRA, rank 592)
+     - RPent / RoboTwin (success)
+     - 4 × A800 80 GB
+     - 48
+     - 16% (8/50) → 30% (15/50)
 
 **Qwen2.5-VL-3B** — eval accuracy, grad_norm, and loss every 1000 iterations:
 

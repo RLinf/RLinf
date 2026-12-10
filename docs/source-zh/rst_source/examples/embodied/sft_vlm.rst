@@ -35,7 +35,7 @@ Qwen-VL 监督微调
    .. grid-item-card:: 硬件
       :text-align: center
 
-      1–2 节点 · GPU（27B LoRA 需 4 × 80 GB 起）
+      1–2 节点 · GPU
 
 | **你将完成：**\ 安装环境 → 准备模型权重与数据（Robo2VLM 或 RPent JSONL）→ 启动 ``run_vlm_sft.sh`` → 观察 loss 与指标并导出 HuggingFace 权重。
 | **前置条件：**\ :doc:`安装 </rst_source/start/installation>` · Qwen-VL 或 Qwen3.8-27B 权重 · Robo2VLM 或 RPent 数据集。
@@ -92,7 +92,7 @@ Qwen-VL 监督微调
 
    .. tab-item:: Qwen3.8-27B（RPent）
 
-      使用 ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml`` 在 `RPent <https://github.com/RLinf/RPent>`_ 多轮规划数据上微调 Qwen3.8-27B（``qwen3_5`` 架构），仅对目标 assistant 回复与工具调用计算 loss。LoRA 微调已在 4 × A800 80 GB GPU 上验证，27B 全量微调需要更多 GPU。
+      使用 ``examples/sft/config/qwen3_8_27b_rpent_sft.yaml`` 在 `RPent <https://github.com/RLinf/RPent>`_ 多轮规划数据上微调 Qwen3.8-27B（``qwen3_5`` 架构），仅对目标 assistant 回复与工具调用计算 loss。轨迹采集与数据导出见 `RPent 数据飞轮文档 <https://github.com/RLinf/RPent/blob/main/docs/source-zh/rst_source/guides/flywheel.rst>`_\ 。LoRA 微调已在 4 × A800 80 GB GPU 上验证，27B 全量微调需要更多 GPU。
 
       **1. 安装环境**
 
@@ -271,30 +271,37 @@ Qwen-VL 监督微调
 
 正常训练中 **loss** 下降、**评估准确率** 上升。运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``logs/<timestamp>`` 中的曲线，指标含义见 :doc:`训练指标 <../../reference/metrics>`。
 
-不同规模模型的参考结果（Robo2VLM）：
+不同规模模型的参考结果：
 
 .. list-table::
    :header-rows: 1
-   :widths: 34 20 14 32
+   :widths: 26 22 16 10 26
 
    * - 模型
+     - 数据与评测
      - 硬件
      - 迭代数
-     - 评估准确率（训练前 → 训练后）
+     - 评测结果（训练前 → 训练后）
    * - Qwen2.5-VL-3B
+     - Robo2VLM（准确率）
      - 8 × H100
      - 6000
      - — → 89.96%
    * - Qwen3-VL-4B
+     - Robo2VLM（准确率）
      - 4 × H100
      - 6000
      - — → 96.9%
    * - Qwen3-VL-30B-A3B（MoE）
+     - Robo2VLM（准确率）
      - 2 × 8 × A100
      - 1000
      - 58.4% → 91.3%
-
-**Qwen3.8-27B（RPent）**\ ：训练时在 TensorBoard 中观察 ``train/loss``。在 4 × A800 80 GB GPU 上以 ``actor.model.lora_rank=592`` 训练 48 步 LoRA 后，最终 ``train/loss`` 降至 0.199；合并权重后，RoboTwin 规划任务的成功 episode 数从基座模型的 8/50（16%）提升到 15/50（30%）。
+   * - Qwen3.8-27B（LoRA，rank 592）
+     - RPent / RoboTwin（成功率）
+     - 4 × A800 80 GB
+     - 48
+     - 16%（8/50）→ 30%（15/50）
 
 **Qwen2.5-VL-3B** —— 每 1000 次迭代的评估准确率、grad_norm 与 loss 曲线：
 
