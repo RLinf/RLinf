@@ -28,7 +28,7 @@
       :link: sft_index
       :link-type: doc
 
-      监督微调与模仿学习配方——DreamZero、FastWAM、Cosmos3、Qwen-VL 与 DAgger。
+      监督微调与模仿学习配方——DreamZero、FastWAM、Cosmos3、OpenWAM、Qwen-VL 与 DAgger。
 
    .. grid-item-card:: RL 算法示例
       :link: methods_index

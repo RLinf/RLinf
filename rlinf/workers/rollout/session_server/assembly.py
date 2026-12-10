@@ -24,13 +24,28 @@ produces one sequence — the layout the agent loop's
 
 from typing import Any, Optional
 
-from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+from omegaconf import DictConfig
+
+from rlinf.data.schema.reasoning_results import (
+    DynamicRolloutResult,
+    GroupDelivery,
+    RolloutResult,
+)
+from rlinf.scheduler import Channel
 from rlinf.workers.rollout.session_server.multimodal_assembly import (
     assemble_multimodal_trajectory,
 )
-from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+from rlinf.workers.rollout.session_server.payload import (
+    GroupPayload,
+    PayloadPart,
+    fetch_group_payload,
+)
 
-__all__ = ["assemble_group_payload", "verify_group_assembly"]
+__all__ = [
+    "assemble_group_payload",
+    "receive_rollout_result",
+    "verify_group_assembly",
+]
 
 
 # Compared against the agent-side reference, field by field. The version
@@ -349,3 +364,28 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
                 f"with the caller's override: forwarded {got!r}, expected "
                 f"{expected!r}"
             )
+
+
+def receive_rollout_result(
+    channel: Channel,
+    payload_channels: Optional[list[Channel]],
+    cfg: DictConfig,
+) -> RolloutResult | DynamicRolloutResult:
+    """Fetch one rollout result from ``channel``, assembling a GroupDelivery if needed.
+
+    Inline results pass through unchanged. For a :class:`GroupDelivery`, the
+    payload is fetched from its payload channel, removed from that key,
+    assembled into a :class:`DynamicRolloutResult`, and verified when the
+    finalize part carries a verify record.
+    """
+    result = channel.get()
+    if not isinstance(result, GroupDelivery):
+        return result
+    payload = fetch_group_payload(result.payload_ref, payload_channels)
+    assembled = assemble_group_payload(payload, not cfg.algorithm.recompute_logprobs)
+    assembled.group_id = result.group_id
+    assembled.task_name = result.task_name
+    verify = next(part.verify for part in payload.parts if part.last)
+    if verify is not None:
+        verify_group_assembly(assembled, verify, cfg)
+    return assembled

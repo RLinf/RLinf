@@ -12,12 +12,12 @@ jobs:
 
       - name: Create Offline RL test environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          bash requirements/install.sh embodied --model openpi --env maniskill_libero
+          python3 -m rlinf.cli install embodied --model openpi --env maniskill_libero
 
       - name: STEAM value model SFT test
         timeout-minutes: 30

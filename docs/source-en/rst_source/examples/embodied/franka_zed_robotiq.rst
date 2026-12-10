@@ -94,7 +94,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       Grant serial access and run a quick open/close check on the NUC:
 
@@ -156,7 +157,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh realworld_collect_data_zed_robotiq
+         rlinf collect realworld_collect_data_zed_robotiq
 
       Pass another config name if you copy the YAML. Episodes save under ``logs/<timestamp>-<config_name>/`` as ``demo_buffer/`` and ``lerobot_dataset/``; point ``algorithm.demo_buffer.load_path`` to that path for downstream training.
 

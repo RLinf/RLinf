@@ -30,10 +30,13 @@ _PROXY_ENV_VARS = (
     "http_proxy",
     "https_proxy",
     "all_proxy",
+    "grpc_proxy",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    "GRPC_PROXY",
 )
+_NO_PROXIES = {"http": None, "https": None, "all": None}
 
 
 def _b64_payload(obj: Any) -> dict:
@@ -47,15 +50,16 @@ def _b64_payload(obj: Any) -> dict:
 
 @contextmanager
 def no_proxy_env() -> Iterator[None]:
-    """Temporarily unset HTTP proxy env vars.
+    """Temporarily unset HTTP and gRPC proxy env vars.
 
-    Removes ``http_proxy`` / ``https_proxy`` / ``all_proxy`` (both cases)
-    from ``os.environ`` for the duration of the block, and restores the
-    original values on exit. Any subprocess spawned inside the block
-    inherits the stripped env, which is useful when the child's HTTP
-    client (e.g. sglang-router's Rust reqwest, or sglang server's
-    tokenizer-manager IPC) would otherwise tunnel intra-cluster traffic
-    through a user-configured proxy.
+    Removes ``http_proxy`` / ``https_proxy`` / ``all_proxy`` / ``grpc_proxy``
+    (both cases) from ``os.environ`` for the duration of the block, and
+    restores the original values on exit. Any subprocess spawned (or env
+    copied) inside the block inherits the stripped env, which is useful when
+    the child's HTTP or gRPC client (e.g. sglang-router's Rust reqwest,
+    sglang server's tokenizer-manager IPC, or PhyAI Gateway's gRPC backend
+    client) would otherwise tunnel intra-cluster traffic through a
+    user-configured proxy.
     """
     saved = {var: os.environ.pop(var, None) for var in _PROXY_ENV_VARS}
     try:
@@ -159,7 +163,7 @@ class InferenceHTTPClient:
             r = requests.get(
                 f"{self.base_url}/health",
                 timeout=5,
-                proxies={"http": None, "https": None},
+                proxies=_NO_PROXIES,
             )
             return r.status_code == 200
         except requests.exceptions.RequestException:
@@ -309,29 +313,17 @@ class InferenceHTTPClient:
         """POST ``body`` to ``path`` and return the decoded response dict.
 
         JSON by default. With ``msgpack=True`` the body (including torch tensors
-        / numpy arrays) is serialized with the sglang msgpack codec and the
+        / numpy arrays) is serialized with ``rlinf.utils.msgpack_codec`` and the
         response is msgpack-decoded; transient 5xx / connection errors are then
         retried with linear backoff. Proxies are always stripped. Heavy deps
-        (sglang codec, torch, tianshou) are imported lazily so this module stays
+        (msgpack, torch, tianshou) are imported lazily so this module stays
         importable without them.
         """
         url = f"{self.base_url}{path}"
         retries = max(0, int(max_retries))
         retry_statuses = {500, 502, 503, 504}
         if msgpack:
-            # 0.5.17+: sglang renamed vla/ -> action/; support both for
-            # compatibility with older sglang forks.
-
-            try:
-                from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
-                    pack_msgpack,
-                    unpack_msgpack,
-                )
-            except ImportError:
-                from sglang.multimodal_gen.runtime.entrypoints.vla.protocol import (
-                    pack_msgpack,
-                    unpack_msgpack,
-                )
+            from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
             ct = "application/msgpack"
             request_kwargs = {
@@ -350,9 +342,7 @@ class InferenceHTTPClient:
         for attempt in range(retries + 1):
             is_last = attempt >= retries
             try:
-                resp = requests.post(
-                    url, proxies={"http": None, "https": None}, **request_kwargs
-                )
+                resp = requests.post(url, proxies=_NO_PROXIES, **request_kwargs)
             except requests.exceptions.RequestException as exc:
                 last_error = exc
                 if is_last:

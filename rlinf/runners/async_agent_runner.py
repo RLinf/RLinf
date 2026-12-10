@@ -37,9 +37,8 @@ from rlinf.workers.rollout.session_server.payload import create_payload_channels
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
 
 if typing.TYPE_CHECKING:
-    # Type checking only: the session server worker imports fastapi,
-    # uvicorn and SGLang at module level, which a run without the session
-    # server (on vLLM, for example) may not have installed.
+    # Type checking only: keeps backend-specific dependencies (megatron,
+    # fastapi, uvicorn, sglang, vllm) out of module import time.
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
     from rlinf.workers.inference.megatron_inference_worker import MegatronInference

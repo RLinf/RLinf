@@ -76,29 +76,34 @@ class FSDPVlmSftWorker(FSDPSftWorker):
     def _activation_offload_context(self):
         if not (self._activation_cpu_offload and torch.is_grad_enabled()):
             return nullcontext()
-        from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+        from rlinf.hybrid_engines.fsdp import activation_offload as fsdp_offload
 
-        offload_ctx = getattr(fsdp_utils, "activation_cpu_offload_context", None)
+        offload_ctx = getattr(fsdp_offload, "activation_cpu_offload_context", None)
         if offload_ctx is None:
             raise RuntimeError(
                 "actor.fsdp_config.activation_cpu_offload=True requires "
-                "rlinf.hybrid_engines.fsdp.utils.activation_cpu_offload_context."
+                "rlinf.hybrid_engines.fsdp.activation_offload."
+                "activation_cpu_offload_context."
             )
         pinned_pool = getattr(self, "_activation_offload_pool", None)
         if self._activation_cpu_offload_pin_memory and pinned_pool is None:
-            pool_cls = getattr(fsdp_utils, "PinnedActivationPool", None)
+            pool_cls = getattr(fsdp_offload, "PinnedActivationPool", None)
             if pool_cls is not None:
                 pinned_pool = pool_cls(
                     max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
                 )
                 self._activation_offload_pool = pinned_pool
-        return offload_ctx(
-            enabled=True,
-            pin_memory=self._activation_cpu_offload_pin_memory,
-            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
-            pinned_pool_max_bytes=self._activation_cpu_offload_pinned_pool_bytes,
-            pinned_pool=pinned_pool,
-        )
+        offload_kwargs: dict[str, Any] = {
+            "enabled": True,
+            "pin_memory": self._activation_cpu_offload_pin_memory,
+            "gpu_memory_threshold_bytes": self._activation_cpu_offload_gpu_limit_bytes,
+            "pinned_pool": pinned_pool,
+        }
+        if pinned_pool is None:
+            offload_kwargs["pinned_pool_max_bytes"] = (
+                self._activation_cpu_offload_pinned_pool_bytes
+            )
+        return offload_ctx(**offload_kwargs)
 
     def _prepare_multi_modal_inputs(
         self, raw_mm: dict[str, Any] | None
