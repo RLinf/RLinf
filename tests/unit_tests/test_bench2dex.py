@@ -163,7 +163,7 @@ def test_parallel_evaluation_command_keeps_episode_and_seed_contract(
         Path("/repo"),
         "example",
         "inv_cov",
-        8,
+        4 * num_envs,
         7,
         Path("/output"),
         Path("/anchors"),
@@ -574,11 +574,11 @@ def test_wrap_info_keeps_typed_terminal_metrics(cpu_env_factory):
                 "stable_success": True,
                 "steps": 7,
                 "score": 0.5,
+                "time_to_stable_success_s": 1.25,
                 "return": 999.0,
                 "reward": 999.0,
                 "episode_len": 999,
                 "success_once": False,
-                "success_reward_return": 0.25,
             },
         ),
         dict(
@@ -587,8 +587,8 @@ def test_wrap_info_keeps_typed_terminal_metrics(cpu_env_factory):
                 "stable_success": False,
                 "steps": 9,
                 "score": None,
+                "time_to_stable_success_s": None,
                 "return": -1.0,
-                "success_reward_return": 0.5,
             },
         ),
     ]
@@ -596,12 +596,11 @@ def test_wrap_info_keeps_typed_terminal_metrics(cpu_env_factory):
     assert episode["stable_success"].dtype == torch.bool
     assert episode["steps"].tolist() == [7, 9]
     assert "score" not in episode
-    # Core episode keys must not be overwritten by metrics, and
-    # success_reward_return must share the reward_coef scale with return.
+    assert "time_to_stable_success_s" not in episode
+    # Core episode keys must not be overwritten by metrics.
     assert episode["return"].tolist() == [2.0, 2.0]
     assert episode["episode_len"].tolist() == [3, 3]
     assert episode["success_once"].tolist() == [True, True]
-    assert episode["success_reward_return"].tolist() == pytest.approx([0.5, 1.0])
 
     # Unmasked training (is_eval=False, auto_reset=False) omits optional
     # terminal metrics when some scenes are still unfinished.
@@ -612,20 +611,39 @@ def test_wrap_info_keeps_typed_terminal_metrics(cpu_env_factory):
     env.close()
 
     # Eval (where EnvWorker masks rows by newly_done) keeps typed terminal
-    # metrics with typed defaults for unfinished rows.
+    # metrics with typed defaults for unfinished rows, isolates newly finished
+    # envs from stale prior-chunk None values, and omits success-only nullable metrics.
     eval_env = cpu_env_factory(is_eval=True)
     eval_env._infos = [
-        dict(base, metrics={"stable_success": True, "steps": 7, "score": 0.5}),
-        dict(base),
+        dict(
+            base,
+            metrics={
+                "stable_success": False,
+                "steps": 7,
+                "score": None,
+                "time_to_stable_success_s": None,
+            },
+        ),
+        dict(
+            base,
+            metrics={
+                "stable_success": True,
+                "steps": 9,
+                "score": 0.5,
+                "time_to_stable_success_s": 2.0,
+            },
+        ),
     ]
-    episode = eval_env._wrap_info([0, 1])["episode"]
-    assert episode["stable_success"].tolist() == [True, False]
+    episode = eval_env._wrap_info([0, 1], finished_env_ids=[1])["episode"]
+    assert episode["stable_success"].tolist() == [False, True]
     assert episode["stable_success"].dtype == torch.bool
+    assert episode["score"].tolist() == pytest.approx([0.0, 0.5])
     assert episode["score"].dtype == torch.float32
+    assert "time_to_stable_success_s" not in episode
     eval_env.close()
 
 
-def test_eval_results_require_policy_name(cpu_env_factory, bench2dex_params, tmp_path):
+def test_eval_results_require_policy_name(bench2dex_params, tmp_path):
     from omegaconf import OmegaConf
 
     from rlinf.envs.sim.bench2dex import bench2dex_env
@@ -801,13 +819,14 @@ def test_runtime_chunk_and_camera_semantics(runtime_factory, capture_intermediat
     assert len(transitions) == 20
     assert [item[1] for item in transitions] == [0.0] * 20
     assert len(observations) == (20 if capture_intermediate else 1)
-    assert runtime.episode_success_reward == 0.0
+    assert runtime.episode_return == 0.0
 
     runtime.metrics.success = True
     final = runtime.step(np.zeros(1))
     assert final[1] == pytest.approx(0.2)
     assert final[2] is True
-    assert final[4]["metrics"]["success_reward_return"] == pytest.approx(0.2)
+    assert final[4]["episode_return"] == pytest.approx(0.2)
+    assert "success_reward_return" not in final[4]["metrics"]
     assert runtime.episode_return == pytest.approx(0.2)
     assert runtime.step(np.zeros(1))[1] == 0.0
 
@@ -1241,7 +1260,7 @@ def test_bench2dex_active_joint_targets_validate():
         )
 
 
-def test_runtime_clear_scene_closes_every_rig_when_one_fails(monkeypatch):
+def test_runtime_clear_scene_closes_every_rig_when_one_fails():
     from rlinf.envs.sim.bench2dex.runtime import Bench2DexRuntime
 
     events = []
@@ -1332,9 +1351,9 @@ def test_launch_bench2dex_app_sets_eula_defaults_and_dataset_root(
 
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setenv("DISPLAY", ":99")
-    monkeypatch.delenv("ACCEPT_EULA", raising=False)
-    monkeypatch.delenv("OMNI_KIT_ACCEPT_EULA", raising=False)
-    monkeypatch.delenv("DEX2BENCH_DATASET_ROOT", raising=False)
+    for env_key in ("ACCEPT_EULA", "OMNI_KIT_ACCEPT_EULA", "DEX2BENCH_DATASET_ROOT"):
+        monkeypatch.setenv(env_key, "")
+        monkeypatch.delenv(env_key)
     monkeypatch.setitem(sys.modules, "isaaclab", isaaclab_mod)
     monkeypatch.setitem(sys.modules, "isaaclab.app", isaaclab_app_mod)
     monkeypatch.setitem(sys.modules, "utils", utils_mod)
@@ -1540,10 +1559,14 @@ def test_launch_bench2dex_app_resolves_relative_output_dir_before_chdir(
         lambda *args, **kwargs: None
     )
     monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.delenv("ACCEPT_EULA", raising=False)
-    monkeypatch.delenv("OMNI_KIT_ACCEPT_EULA", raising=False)
-    monkeypatch.delenv("DEX2BENCH_DATASET_ROOT", raising=False)
+    for env_key in (
+        "DISPLAY",
+        "ACCEPT_EULA",
+        "OMNI_KIT_ACCEPT_EULA",
+        "DEX2BENCH_DATASET_ROOT",
+    ):
+        monkeypatch.setenv(env_key, "")
+        monkeypatch.delenv(env_key)
     monkeypatch.setitem(sys.modules, "isaaclab", isaaclab_mod)
     monkeypatch.setitem(sys.modules, "isaaclab.app", isaaclab_app_mod)
     monkeypatch.setitem(sys.modules, "utils", utils_mod)
@@ -2202,6 +2225,12 @@ def test_bench2dex_spec_anchor_pool_and_null_guards(tmp_path, bench2dex_params):
         validate_bench2dex_env_cfg(
             cfg, cfg.env.eval, model, 1, "eval", actor_world_size=None
         )
+    cfg.env.eval.init_params.start_episode = 1
+    model.openpi.image_keys = None
+    with pytest.raises(ValueError, match="image_keys"):
+        validate_bench2dex_env_cfg(
+            cfg, cfg.env.eval, model, 1, "eval", actor_world_size=None
+        )
 
 
 def test_validate_online_lerobot_env_cfg_for_bench2dex():
@@ -2337,10 +2366,14 @@ def test_runtime_tactile_null_sites_seed_policy_and_launch_cleanup(
     utils_render_mod = ModuleType("utils.isaac_rendering")
     utils_render_mod.configure_headless_camera_parity_experience = lambda *a, **kw: None
     monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.delenv("ACCEPT_EULA", raising=False)
-    monkeypatch.delenv("OMNI_KIT_ACCEPT_EULA", raising=False)
-    monkeypatch.delenv("DEX2BENCH_DATASET_ROOT", raising=False)
+    for env_key in (
+        "DISPLAY",
+        "ACCEPT_EULA",
+        "OMNI_KIT_ACCEPT_EULA",
+        "DEX2BENCH_DATASET_ROOT",
+    ):
+        monkeypatch.setenv(env_key, "")
+        monkeypatch.delenv(env_key)
     monkeypatch.setitem(sys.modules, "isaaclab", isaaclab_mod)
     monkeypatch.setitem(sys.modules, "isaaclab.app", isaaclab_app_mod)
     monkeypatch.setitem(sys.modules, "utils", utils_mod)

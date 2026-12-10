@@ -503,7 +503,12 @@ class AccumulatorOutput(TrajectoryOutput):
                 chunk.key.chunk_id == self._geometry.chunk_count(chunk.key.env_rank) - 1
             ),
         )
-        accumulator.append(step)
+        initial_dones = (
+            chunk.env.initial_transition.dones
+            if chunk.env.initial_transition is not None
+            else None
+        )
+        accumulator.append(step, key=chunk.key, initial_dones=initial_dones)
         accumulator.assign_history_rewards(
             chunk.env.transition,
             reward_weight=self._reward_weight,
@@ -788,21 +793,49 @@ class TrajectoryAccumulator:
 
     max_episode_length: int = 0
     steps: list[TrajectoryStep] = field(default_factory=list, repr=False)
+    _last_chunk_key: tuple[int, int] | None = field(
+        default=None, init=False, repr=False
+    )
+    _epoch_done: torch.Tensor | None = field(default=None, init=False, repr=False)
 
-    def append(self, step: TrajectoryStep) -> None:
+    def append(
+        self,
+        step: TrajectoryStep,
+        *,
+        key: TrajectoryKey | None = None,
+        initial_dones: torch.Tensor | None = None,
+    ) -> None:
         """Append one already-resolved trajectory step."""
         self.steps.append(step)
+        if key is None:
+            return
+        step_done = step.dones.any(dim=-1) if step.dones is not None else None
+        if key.chunk_id == 0:
+            init_done = initial_dones.any(dim=-1) if initial_dones is not None else None
+            if init_done is not None and step_done is not None:
+                self._epoch_done = init_done | step_done
+            else:
+                self._epoch_done = step_done if step_done is not None else init_done
+        elif step_done is not None:
+            self._epoch_done = (
+                step_done
+                if self._epoch_done is None
+                else (self._epoch_done | step_done)
+            )
+        self._last_chunk_key = (key.epoch_id, key.chunk_id)
 
     def previous_dones_for(self, chunk: JoinedChunk) -> torch.Tensor | None:
-        """Return the done flags immediately preceding ``chunk`` in this epoch."""
+        """Return cumulative done flags preceding ``chunk`` in this epoch."""
         if chunk.key.chunk_id == 0:
             initial = chunk.env.initial_transition
             return initial.dones if initial is not None else None
-        if not self.steps:
+        expected = (chunk.key.epoch_id, chunk.key.chunk_id - 1)
+        if self._last_chunk_key != expected:
             raise ValueError(
-                f"Expected chunk 0 before chunk {chunk.key.chunk_id} for {chunk.key}."
+                f"Expected chunk {chunk.key.chunk_id - 1} before "
+                f"chunk {chunk.key.chunk_id} for {chunk.key}."
             )
-        return self.steps[-1].dones
+        return None if self._epoch_done is None else self._epoch_done[:, None]
 
     def assign_history_rewards(
         self,
@@ -823,6 +856,8 @@ class TrajectoryAccumulator:
     def clear(self) -> None:
         """Discard retained steps while preserving configuration."""
         self.steps.clear()
+        self._last_chunk_key = None
+        self._epoch_done = None
 
 
 class LeRobotFrameConverter:

@@ -76,7 +76,6 @@ class Bench2DexEnv(gym.Env):
             )
         self.reward_coef = float(cfg.get("reward_coef", 1.0))
         self.is_start = True
-        self.device = torch.device("cpu")
         self.policy_queries = np.zeros(num_envs, dtype=np.int64)
         self.query_at_success = [None] * num_envs
         self._episode_recorded = np.zeros(num_envs, dtype=bool)
@@ -126,7 +125,6 @@ class Bench2DexEnv(gym.Env):
             name: getattr(spec, name)
             for name in (
                 "action_dim",
-                "full_dof",
                 "main_camera",
                 "extra_cameras",
                 "wrist_cameras",
@@ -253,7 +251,18 @@ class Bench2DexEnv(gym.Env):
             [self._wrap_obs(self._observations[i]) for i in env_ids]
         )
 
-    def _wrap_info(self, env_ids) -> dict:
+    # Success-only metrics that are None on failed episodes cannot be averaged
+    # unbiasedly through EnvWorker's dense [num_envs] episode tensor contract;
+    # native Bench2DexResults records their exact conditional statistics.
+    _NULLABLE_TERMINAL_METRICS = frozenset(
+        {
+            "time_to_stable_success_s",
+            "steps_to_stable_success",
+            "policy_queries_to_stable_success",
+        }
+    )
+
+    def _wrap_info(self, env_ids, *, finished_env_ids=None) -> dict:
         raw = [self._infos[i] for i in env_ids]
         info = {key: [item.get(key) for item in raw] for key in set().union(*raw)}
         counts = torch.tensor(
@@ -276,13 +285,23 @@ class Bench2DexEnv(gym.Env):
         # records all rows of infos["episode"] without masking by done; omit
         # optional terminal metrics until all scenes in the batch have finished
         # so unfinished rows do not dilute logged averages with placeholders.
-        finished = [item["metrics"] for item in raw if "metrics" in item]
+        if finished_env_ids is None:
+            finished = [item["metrics"] for item in raw if "metrics" in item]
+        else:
+            finished = [
+                self._infos[i]["metrics"]
+                for i in finished_env_ids
+                if "metrics" in self._infos[i]
+            ]
         emit_terminal_metrics = bool(finished) and (
             len(finished) == len(raw) or self.is_eval or self.auto_reset
         )
         if emit_terminal_metrics:
+            finished_set = (
+                None if finished_env_ids is None else frozenset(finished_env_ids)
+            )
             for key in sorted(set().union(*finished)):
-                if key in core_keys:
+                if key in core_keys or key in self._NULLABLE_TERMINAL_METRICS:
                     continue
                 values = [metrics.get(key) for metrics in finished]
                 if all(isinstance(value, bool) for value in values):
@@ -299,13 +318,19 @@ class Bench2DexEnv(gym.Env):
                     dtype, default = torch.float32, 0.0
                 else:
                     continue
-                tensor = torch.tensor(
-                    [item.get("metrics", {}).get(key, default) for item in raw],
+                episode[key] = torch.tensor(
+                    [
+                        item["metrics"][key]
+                        if (
+                            (finished_set is None or env_id in finished_set)
+                            and "metrics" in item
+                            and item["metrics"].get(key) is not None
+                        )
+                        else default
+                        for env_id, item in zip(env_ids, raw, strict=True)
+                    ],
                     dtype=dtype,
                 )
-                if key == "success_reward_return":
-                    tensor = tensor.to(torch.float32) * self.reward_coef
-                episode[key] = tensor
         info["episode"] = episode
         return info
 
@@ -412,6 +437,7 @@ class Bench2DexEnv(gym.Env):
             capture_intermediate_observations=not self.skip_intermediate_renders,
         )
         all_ids = list(range(self.num_envs))
+        newly_finished: list[int] = []
         for t in range(count):
             for i, scene_transitions in zip(ids, transitions, strict=True):
                 if t >= len(scene_transitions):
@@ -432,6 +458,7 @@ class Bench2DexEnv(gym.Env):
                         info["metrics"], policy_query_count=int(self.policy_queries[i])
                     )
                 if not self._episode_recorded[i] and (term or trunc):
+                    newly_finished.append(i)
                     if self.results is not None:
                         self.results.append(
                             info, int(self.policy_queries[i]), self.query_at_success[i]
@@ -441,18 +468,16 @@ class Bench2DexEnv(gym.Env):
                         self._round_episodes_completed += 1
             if not self.skip_intermediate_renders or t == count - 1:
                 observations.append(self._batch_obs(all_ids))
-            info = self._wrap_info(all_ids)
+            finished_scope = (
+                newly_finished if (self.is_eval or self.auto_reset) else None
+            )
+            info = self._wrap_info(all_ids, finished_env_ids=finished_scope)
             info["action_steps"] = valid[:, t].to(torch.int64)
             infos.append(info)
             terminated[:, t] = self._terminated
             truncated[:, t] = self._truncated
         done = terminated.any(dim=1) | truncated.any(dim=1)
-        lengths = valid.sum(dim=1)
-        chunk_info = {
-            "valid_action_mask": valid,
-            "executed_action_count": lengths,
-            "terminal_index": torch.where(done & (lengths > 0), lengths - 1, -1),
-        }
+        chunk_info = {"valid_action_mask": valid}
         infos[-1] = dict(infos[-1], **chunk_info)
         if auto_reset and done.any():
             final_obs, final_info = observations[-1], copy.deepcopy(infos[-1])

@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -229,9 +230,6 @@ class Bench2DexRuntime:
                 yaml.safe_load(stream), str(spec.assets_path)
             )
         self._load_generalization_config()
-        self.render_camera_names = tuple(
-            config["cameras"].get("render") or spec.camera_names
-        )
         module_name, _ = ROBOT_SPAWNERS[spec.robot_key]
         spawner = importlib.import_module(f"robots.{module_name}")
         spawner.ROBOT_USD_PATH = Path(
@@ -415,7 +413,6 @@ class Bench2DexRuntime:
         self.control_steps = self.physics_steps = 0
         self.success_once = self.terminated = self.truncated = False
         self.episode_return = 0.0
-        self.episode_success_reward = 0.0
         self.success_reward_coef = float(self.config.get("success_reward_coef", 1.0))
         if not math.isfinite(self.success_reward_coef) or self.success_reward_coef < 0:
             raise ValueError("Expected a finite nonnegative success_reward_coef")
@@ -483,7 +480,6 @@ class Bench2DexRuntime:
         first_success = success and not self.success_once
         reward = float(first_success) * self.success_reward_coef
         self.success_once |= success
-        self.episode_success_reward += reward
         self.episode_return += reward
         self.terminated = self.early_stop and success
         self.truncated = (
@@ -504,9 +500,6 @@ class Bench2DexRuntime:
                     if self.early_stop
                     else "fixed_horizon",
                 )
-            )
-            info["metrics"].update(
-                success_reward_return=self.episode_success_reward,
             )
 
         self._last_transition = (
@@ -596,7 +589,6 @@ class Bench2DexRuntime:
             "dwell_time_s": self.metrics.dwell_time_s,
             "robot_key": self.spec.robot_key,
             "anchor_hdf5": self.anchor,
-            "render_camera_names": self.render_camera_names,
             "seed": self.episode_seed,
             "active_joint_names": tuple(self.dof.active_joint_names),
             "control_steps": self.control_steps,
@@ -604,7 +596,6 @@ class Bench2DexRuntime:
             "max_control_steps": self.spec.max_control_steps,
             "success_once": self.success_once,
             "episode_return": self.episode_return,
-            "success_reward_return": self.episode_success_reward,
         }
 
     def reset(
@@ -696,7 +687,6 @@ class Bench2DexRuntime:
             ).robot_articulation,
             camera_generalization_sample=sample,
         )
-        self.render_camera_names = tuple(self.camera_rig.camera_ids)
         tactile_config = self.config.get("tactile") or {}
         if tactile_config.get("enabled", False):
             from collector.tacmap_rig import TacMapRig, build_tacmap_raycast_targets

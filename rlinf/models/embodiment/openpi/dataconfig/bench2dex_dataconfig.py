@@ -92,7 +92,7 @@ class Bench2DexDataConfig(DataConfigFactory):
             use_quantile_norm=True,
             data_transforms=transforms.Group(
                 inputs=[
-                    Bench2DexInputs(self.action_dim, self.action_dim),
+                    Bench2DexInputs(self.action_dim),
                     Bench2DexNormalize(base.norm_stats, use_quantiles=True),
                 ],
                 outputs=[

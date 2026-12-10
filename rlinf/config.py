@@ -1819,14 +1819,14 @@ def validate_openpi_rl_cfg(
     actor.validate(num_steps)
     if rollout_cfg is None:
         return
-    rollout = Pi0RLConfig.from_model_config(rollout_cfg)
     rollout_steps = resolve_num_steps(rollout_cfg)
-    rollout.validate(rollout_steps)
     if _openpi_task_name(rollout_openpi) != "rl" or rollout_steps != num_steps:
         raise ValueError(
             "Expected matching actor/rollout OpenPI task='rl' and num_steps "
             "when stochastic_step_range is configured"
         )
+    rollout = Pi0RLConfig.from_model_config(rollout_cfg)
+    rollout.validate(rollout_steps)
     for field in (
         "stochastic_step_range",
         "noise_method",

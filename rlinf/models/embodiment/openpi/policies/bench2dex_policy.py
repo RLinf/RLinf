@@ -72,7 +72,6 @@ class Bench2DexInputs(transforms.DataTransformFn):
     """Pack stereo and wrist views, preserving absolute joint coordinates."""
 
     action_dim: int
-    model_action_dim: int
 
     def __call__(self, data: dict) -> dict:
         if "images" in data:
@@ -120,7 +119,7 @@ class Bench2DexInputs(transforms.DataTransformFn):
         result = {
             "image": images,
             "image_mask": dict.fromkeys(IMAGE_KEYS, np.True_),
-            "state": transforms.pad_to_dim(state, self.model_action_dim),
+            "state": state,
         }
         if "prompt" in data:
             result["prompt"] = data["prompt"]
@@ -130,7 +129,7 @@ class Bench2DexInputs(transforms.DataTransformFn):
                 raise ValueError(
                     f"Expected action dim {self.action_dim}, got {actions.shape}"
                 )
-            result["actions"] = transforms.pad_to_dim(actions, self.model_action_dim)
+            result["actions"] = actions
         return result
 
 

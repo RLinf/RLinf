@@ -58,10 +58,16 @@ class Pi0RLConfig:
     @classmethod
     def from_model_config(cls, cfg: Any) -> Pi0RLConfig:
         """Read the model configuration used by both actor and rollout."""
-        model_cfg = cfg.openpi
+        model_cfg = (
+            cfg.get("openpi") if hasattr(cfg, "get") else getattr(cfg, "openpi", None)
+        )
+        if model_cfg is None:
+            raise ValueError("Expected openpi config mapping, got None")
         step_range = model_cfg.get("stochastic_step_range")
         if step_range is not None:
-            if not isinstance(step_range, Sequence) or isinstance(step_range, str):
+            if not isinstance(step_range, Sequence) or isinstance(
+                step_range, (str, bytes)
+            ):
                 raise ValueError(
                     "Expected stochastic_step_range=[start, end] or null, "
                     f"got {step_range!r}"
@@ -102,8 +108,11 @@ class Pi0RLConfig:
         if self.stochastic_step_range is None:
             return
         bounds = self.stochastic_step_range
-        if len(bounds) != 2 or any(
-            isinstance(x, bool) or not isinstance(x, int) for x in bounds
+        if (
+            isinstance(bounds, (str, bytes))
+            or not isinstance(bounds, Sequence)
+            or len(bounds) != 2
+            or any(isinstance(x, bool) or not isinstance(x, int) for x in bounds)
         ):
             raise ValueError(
                 "Expected stochastic_step_range=[start, end] with integer bounds, "

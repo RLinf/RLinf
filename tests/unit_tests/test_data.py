@@ -2726,7 +2726,7 @@ def test_nonreset_collector_rejects_missing_preceding_chunk():
         env={
             "train": {
                 "auto_reset": False,
-                "rollout_epoch": 1,
+                "rollout_epoch": 2,
                 "max_steps_per_rollout_epoch": 2,
             }
         },
@@ -2735,6 +2735,58 @@ def test_nonreset_collector_rejects_missing_preceding_chunk():
     key = TrajectoryKey(3, 0, 0, 0, 1)
     with pytest.raises(ValueError, match="Expected chunk 0 before chunk 1"):
         _collect(collector, _policy(key), _env_part(key))
+
+    # Multi-epoch ordering guard must also reject chunk 1 of epoch 1 arriving
+    # before chunk 0 of epoch 1 (after epoch 0 completed).
+    collector = _make(cfg)
+    for chunk in range(2):
+        ep0_key = TrajectoryKey(3, 0, 0, 0, chunk)
+        initial = EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool))
+        _collect(
+            collector,
+            _policy(ep0_key),
+            _env_part(ep0_key, initial_transition=initial if chunk == 0 else None),
+        )
+    ep1_chunk1 = TrajectoryKey(3, 1, 0, 0, 1)
+    with pytest.raises(ValueError, match="Expected chunk 0 before chunk 1"):
+        _collect(collector, _policy(ep1_chunk1), _env_part(ep1_chunk1))
+
+
+def test_nonreset_collector_tracks_cumulative_dones_across_nonlatching_chunks():
+    cfg = _config(
+        algorithm={"bootstrap_type": "standard"},
+        env={
+            "train": {
+                "auto_reset": False,
+                "rollout_epoch": 1,
+                "max_steps_per_rollout_epoch": 3,
+            }
+        },
+    )
+    collector = _make(cfg)
+    outputs = []
+    # Chunk 0 terminates; chunk 1 clears dones (non-latching env); chunk 2
+    # truncates — must NOT inject a second bootstrap value on chunk 2.
+    chunk_flags = [
+        (True, True, False),
+        (False, False, False),
+        (True, False, True),
+    ]
+    for chunk, (done, term, trunc) in enumerate(chunk_flags):
+        key = TrajectoryKey(3, 0, 0, 0, chunk)
+        initial = EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool))
+        env = _env_part(key, initial_transition=initial if chunk == 0 else None)
+        env.transition.rewards = torch.tensor([[1.0]]).reshape(1, 1)
+        env.transition.dones[:] = done
+        env.transition.terminations[:] = term
+        env.transition.truncations[:] = trunc
+        env.bootstrap_values = torch.tensor([[5.0]])
+        outputs.extend(_collect(collector, _policy(key), env))
+    [(_, trajectory)] = outputs
+    assert torch.equal(
+        trajectory.rewards[:, 0, 0],
+        torch.tensor([1.0, 1.0, 1.0]),
+    )
 
 
 def test_rollout_omits_policy_statistics_when_collection_is_disabled():

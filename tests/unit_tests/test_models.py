@@ -1556,6 +1556,7 @@ def tiny_openpi_rl():
         return {"actions": np.asarray(sample["actions"], dtype=np.float32)[..., :2]}
 
     compiled = torch_compile_enabled()
+    matmul_precision = torch.get_float32_matmul_precision()
     set_torch_compile(False)
 
     def build(**options):
@@ -1615,6 +1616,7 @@ def tiny_openpi_rl():
         yield build
     finally:
         set_torch_compile(compiled)
+        torch.set_float32_matmul_precision(matmul_precision)
 
 
 @pytest.mark.parametrize("bounds", [(0, 5), (2, 4), (9, 10)])
@@ -1760,6 +1762,10 @@ def test_openpi_rl_factory_rejects_invalid_options_before_loading(
     tmp_path, options, error
 ):
     from rlinf.models.embodiment.openpi import get_model as get_openpi_model
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        set_torch_compile,
+        torch_compile_enabled,
+    )
 
     (tmp_path / "full_weights.pt").write_bytes(b"not a checkpoint")
     cfg = OmegaConf.create(
@@ -1783,8 +1789,12 @@ def test_openpi_rl_factory_rejects_invalid_options_before_loading(
             },
         }
     )
-    with pytest.raises(ValueError, match=error):
-        get_openpi_model(cfg)
+    compiled = torch_compile_enabled()
+    try:
+        with pytest.raises(ValueError, match=error):
+            get_openpi_model(cfg)
+    finally:
+        set_torch_compile(compiled)
 
 
 @pytest.mark.parametrize(
@@ -1978,12 +1988,28 @@ def test_openpi_rl_validation_handles_rollout_actor_interpolations_null_and_case
     with pytest.raises(ValueError, match="openpi.noise_logvar_range"):
         validate_openpi_rl_cfg(root_cfg.actor.model, logvar_mismatch)
 
+    # Task / num_steps parity must report mismatch before rollout.validate().
+    task_mismatch = OmegaConf.create(
+        {"openpi": {"task": "eval", "noise_method": "flow_ode"}}
+    )
+    with pytest.raises(ValueError, match="OpenPI task='rl' and num_steps"):
+        validate_openpi_rl_cfg(root_cfg.actor.model, task_mismatch)
+
 
 def test_pi0_config_rejects_invalid_image_keys_and_resolve_num_steps():
     from rlinf.models.embodiment.openpi import resolve_num_steps
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.rl_config import Pi0RLConfig
 
-    for bad_keys in ("base_0_rgb", (), ("",), ("base_0_rgb", "base_0_rgb"), (123,)):
+    for bad_keys in (
+        "base_0_rgb",
+        b"base_0_rgb",
+        {"base_0_rgb": True},
+        (),
+        ("",),
+        ("base_0_rgb", "base_0_rgb"),
+        (123,),
+    ):
         with pytest.raises(ValueError, match="image_keys"):
             Pi0Config(image_keys=bad_keys)
 
@@ -1994,9 +2020,34 @@ def test_pi0_config_rejects_invalid_image_keys_and_resolve_num_steps():
         )
         == 8
     )
+    assert (
+        resolve_num_steps(
+            SimpleNamespace(num_steps=5, openpi=SimpleNamespace(num_steps=7))
+        )
+        == 7
+    )
     for bad_steps in (None, True, 0, -1, 3.5):
         with pytest.raises(ValueError, match="num_steps"):
             resolve_num_steps(OmegaConf.create({"num_steps": bad_steps, "openpi": {}}))
+
+    plain_rl = Pi0RLConfig.from_model_config(
+        {
+            "add_value_head": True,
+            "openpi": {"noise_method": "flow_sde", "stochastic_step_range": [0, 4]},
+        }
+    )
+    assert plain_rl.add_value_head is True
+    assert plain_rl.stochastic_step_range == (0, 4)
+    with pytest.raises(ValueError, match="stochastic_step_range"):
+        Pi0RLConfig.from_model_config(
+            {"openpi": {"stochastic_step_range": b"\x00\x05"}}
+        )
+    with pytest.raises(ValueError, match="integer bounds"):
+        Pi0RLConfig(noise_method="flow_sde", stochastic_step_range=5).validate(10)
+    with pytest.raises(ValueError, match="integer bounds"):
+        Pi0RLConfig(
+            noise_method="flow_sde", stochastic_step_range=b"\x00\x05"
+        ).validate(10)
 
 
 def test_openpi_rl_validation_skips_deepcopy_when_stochastic_step_range_unset(
@@ -2065,7 +2116,7 @@ def test_bench2dex_inputs_clips_out_of_range_float_images():
         Bench2DexUnnormalize,
     )
 
-    inputs = Bench2DexInputs(action_dim=2, model_action_dim=2)
+    inputs = Bench2DexInputs(action_dim=2)
     frame = np.array([[[-0.2, 0.5, 1.3]]], dtype=np.float32)
     packed = inputs(
         {

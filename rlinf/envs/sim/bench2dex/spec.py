@@ -38,7 +38,6 @@ class Bench2DexSpec:
     task_path: Path
     robot_key: str
     action_dim: int
-    full_dof: int
     collect_config: Path
     main_camera: str
     extra_cameras: tuple[str, ...]
@@ -46,9 +45,6 @@ class Bench2DexSpec:
     physics_dt: float
     control_decimation: int
     max_control_steps: int
-    active_joint_names: tuple[str, ...]
-    full_joint_names: tuple[str, ...]
-    active_indices: tuple[int, ...]
 
     @property
     def camera_names(self) -> tuple[str, ...]:
@@ -113,7 +109,6 @@ class Bench2DexSpec:
             task.resolve(),
             robot_key,
             int(dof["active_dof"]),
-            int(dof["full_dof"]),
             collect,
             cameras["main"],
             tuple(cameras.get("extra") or ()),
@@ -121,9 +116,6 @@ class Bench2DexSpec:
             dt,
             decimation,
             int(budget),
-            tuple(full_names[index] for index in active_indices),
-            full_names,
-            active_indices,
         )
         if len(set(spec.camera_names)) != len(spec.camera_names):
             raise ValueError(f"Camera roles must be unique, got {spec.camera_names}")
@@ -404,7 +396,7 @@ def validate_bench2dex_env_cfg(
             "left_wrist_0_rgb",
             "right_wrist_0_rgb",
         )
-        if tuple(model_cfg.openpi.get("image_keys", ())) != expected_keys:
+        if tuple(model_cfg.openpi.get("image_keys") or ()) != expected_keys:
             raise ValueError(f"Bench2Dex pi05 requires image_keys={expected_keys}")
         if len(spec.extra_cameras) != 1 or len(spec.wrist_cameras) != 2:
             raise ValueError("Bench2Dex pi05 uses two stereo and two wrist images")

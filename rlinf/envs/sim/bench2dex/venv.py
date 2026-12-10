@@ -130,8 +130,6 @@ class Bench2DexSubprocEnvWorker(SubprocEnvWorker):
     def __init__(self, env_fn: Callable[[], Bench2DexRuntime]) -> None:
         ctx = multiprocessing.get_context("spawn")
         self.parent_remote, self.child_remote = ctx.Pipe()
-        self.share_memory = False
-        self.buffer = None
         self.process = ctx.Process(
             target=_worker,
             args=(self.child_remote, CloudpickleWrapper(env_fn)),
