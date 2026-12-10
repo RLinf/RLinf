@@ -9,9 +9,9 @@ disable_cosmos_parallelism: true
 compile_enabled: false
 ema_enabled: false
 
-model_path: /mnt/public/rhy/dataset/Cosmos3-Edge-DCP
-wan_vae_path: /mnt/public/rhy/dataset/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
-tokenizer_path: /mnt/public/rhy/dataset/Cosmos3-Edge
+model_path: /path/to/model
+wan_vae_path: /path/to/model
+tokenizer_path: /path/to/model
 
 action_dim: 7
 logprob_action_dim: 10
@@ -21,7 +21,7 @@ image_size: 256
 fps: 20
 # Rollout and evaluation share this grid; evaluation uses only ODE updates.
 num_inference_steps: 4
-action_stats_path: /mnt/public/rhy/cosmos_dagger/RLinf/.venv/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+action_stats_path: /path/to/model
 
 # The base checkpoint is followed by the LIBERO SFT checkpoint in runner.ckpt_path.
 keys_to_skip_loading:
