@@ -107,12 +107,16 @@ def _start_ray_node(
             da_grpc,
             da_listen,
             metrics_port,
+            re_port,
             gcs_port,
             dash_port,
-        ) = _alloc_free_ports(7)
+            client_port,
+        ) = _alloc_free_ports(9)
     else:
-        nm_port, om_port, da_grpc, da_listen, metrics_port = _alloc_free_ports(5)
-        gcs_port = dash_port = 0
+        nm_port, om_port, da_grpc, da_listen, metrics_port, re_port = _alloc_free_ports(
+            6
+        )
+        gcs_port = dash_port = client_port = 0
 
     env = os.environ.copy()
     env["RLINF_NODE_RANK"] = str(node_rank)
@@ -129,13 +133,16 @@ def _start_ray_node(
             "--disable-usage-stats",
             "--node-ip-address=127.0.0.1",
             f"--port={gcs_port}",
+            f"--ray-client-server-port={client_port}",
             f"--node-manager-port={nm_port}",
             f"--object-manager-port={om_port}",
             f"--dashboard-agent-grpc-port={da_grpc}",
             f"--dashboard-agent-listen-port={da_listen}",
             f"--metrics-export-port={metrics_port}",
+            f"--runtime-env-agent-port={re_port}",
             f"--min-worker-port={min_wport}",
             f"--max-worker-port={max_wport}",
+            "--object-store-memory=268435456",
             "--include-dashboard=true",
             f"--dashboard-port={dash_port}",
             f"--temp-dir={node_dir}",
@@ -155,8 +162,10 @@ def _start_ray_node(
             f"--dashboard-agent-grpc-port={da_grpc}",
             f"--dashboard-agent-listen-port={da_listen}",
             f"--metrics-export-port={metrics_port}",
+            f"--runtime-env-agent-port={re_port}",
             f"--min-worker-port={min_wport}",
             f"--max-worker-port={max_wport}",
+            "--object-store-memory=268435456",
             f"--temp-dir={node_dir}",
             f"--num-cpus={num_cpus}",
             f"--num-gpus={num_gpus}",
@@ -728,6 +737,14 @@ def test_multi_node_dynamic_join_node_death_and_rejoin_e2e() -> None:
 
             channel.close()
             surviving_ch.close()
+        except Exception:
+            for name in sorted(os.listdir(tmp_root)):
+                node_log = os.path.join(tmp_root, name, "ray.log")
+                if os.path.isfile(node_log):
+                    print(f"=== {node_log} ===", flush=True)
+                    with open(node_log, errors="replace") as f:
+                        print(f.read()[-2000:], flush=True)
+            raise
         finally:
             if ray.is_initialized():
                 ray.shutdown()

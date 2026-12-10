@@ -833,6 +833,18 @@ class WorkerGroup(Generic[WorkerClsType]):
                     f"Timed out waiting for worker {actor_name} to terminate after ray.kill()."
                 )
                 break
+        # Ray's dashboard/list_actors can report DEAD slightly before GCS frees
+        # the named-actor slot; wait until GCS releases the name so immediate
+        # auto-recovery relaunch does not fail with "name is already taken".
+        if ray.is_initialized():
+            while time.monotonic() - start_time < 30:
+                try:
+                    ray.get_actor(actor_name)
+                except ValueError:
+                    break
+                except Exception:
+                    break
+                time.sleep(0.01)
         self._unregister_worker(worker_info.rank, unique_id=unique_id)
 
     def update_state(self, ranks: Optional[list[int]] = None):
