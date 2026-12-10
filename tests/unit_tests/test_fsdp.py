@@ -6787,3 +6787,112 @@ def test_fsdp_actor_all_masked_microbatch_and_minibatch(tmp_path, monkeypatch):
         assert empty_m["actor/rollout_train_kl"] == pytest.approx(0.0)
         for g in empty_g:
             assert torch.isfinite(g).all() and g.abs().max().item() == 0.0
+
+
+def test_validate_fsdp_cfg_gradient_checkpointing_ratio():
+    from rlinf.config import validate_fsdp_cfg
+
+    def _make_cfg(**extra_fsdp):
+        return OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "sharding_strategy": "full_shard",
+                    "mixed_precision": {},
+                    "amp_autocast": {"enabled": False, "precision": "bf16"},
+                    "grad_scaler": {"enabled": False},
+                    **extra_fsdp,
+                }
+            }
+        )
+
+    default_cfg = validate_fsdp_cfg(_make_cfg())
+    assert default_cfg.fsdp_config.gradient_checkpointing_ratio == pytest.approx(1.0)
+
+    half_cfg = validate_fsdp_cfg(_make_cfg(gradient_checkpointing_ratio=0.5))
+    assert half_cfg.fsdp_config.gradient_checkpointing_ratio == pytest.approx(0.5)
+
+    for bad_ratio in (0.0, -0.25, 1.25, float("nan"), float("inf"), True, False, "0.5"):
+        with pytest.raises(ValueError, match="gradient_checkpointing_ratio"):
+            validate_fsdp_cfg(_make_cfg(gradient_checkpointing_ratio=bad_ratio))
+
+
+def test_selective_gradient_checkpointing_uniform_ratios():
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _DummyLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gradient_checkpointing = True
+            self.proj = nn.Linear(4, 4)
+
+    class _DummyModel(nn.Module):
+        def __init__(self, num_layers: int) -> None:
+            super().__init__()
+            self.gradient_checkpointing = True
+            self.layers = nn.ModuleList([_DummyLayer() for _ in range(num_layers)])
+
+    model_75 = _DummyModel(64)
+    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_75, 0.75
+    )
+    assert (num_ckpt, total) == (48, 64)
+    assert model_75.gradient_checkpointing is True
+    flags = [layer.gradient_checkpointing for layer in model_75.layers]
+    assert sum(flags) == 48
+    for start in range(0, 64, 4):
+        assert sum(flags[start : start + 4]) == 3
+
+    model_50 = _DummyModel(64)
+    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_50, 0.5
+    )
+    assert (num_ckpt, total) == (32, 64)
+    flags_50 = [layer.gradient_checkpointing for layer in model_50.layers]
+    for start in range(0, 64, 2):
+        assert sum(flags_50[start : start + 2]) == 1
+
+    model_100 = _DummyModel(16)
+    num_ckpt, total = FSDPModelManager._apply_selective_gradient_checkpointing(
+        model_100, 1.0
+    )
+    assert (num_ckpt, total) == (16, 16)
+    assert all(layer.gradient_checkpointing for layer in model_100.layers)
+
+
+def test_sort_dynamic_batch_by_length_reorders_lists_and_tensors():
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    batch = {
+        "input_ids": [
+            torch.arange(10),
+            torch.arange(40),
+            torch.arange(25),
+            torch.arange(5),
+        ],
+        "response_mask": [
+            torch.ones(10),
+            torch.ones(40),
+            torch.ones(25),
+            torch.ones(5),
+        ],
+        "rewards": torch.tensor([0.0, 0.4, 0.2, 1.0]),
+        "multi_modal_inputs": [{"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}],
+        "scalar_meta": "keep_me",
+    }
+
+    sorted_batch = MAFSDPActor._sort_dynamic_batch_by_length(batch)
+    assert [len(row) for row in sorted_batch["input_ids"]] == [40, 25, 10, 5]
+    assert [len(row) for row in sorted_batch["response_mask"]] == [40, 25, 10, 5]
+    assert torch.allclose(sorted_batch["rewards"], torch.tensor([0.4, 0.2, 0.0, 1.0]))
+    assert [m["id"] for m in sorted_batch["multi_modal_inputs"]] == [1, 2, 0, 3]
+    assert sorted_batch["scalar_meta"] == "keep_me"
+
+    single = {"input_ids": [torch.arange(7)], "rewards": torch.tensor([1.0])}
+    assert MAFSDPActor._sort_dynamic_batch_by_length(single) is single
+
+    already = {
+        "input_ids": [torch.arange(20), torch.arange(10)],
+        "rewards": torch.tensor([0.2, 0.0]),
+    }
+    assert MAFSDPActor._sort_dynamic_batch_by_length(already) is already

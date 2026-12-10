@@ -832,6 +832,21 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        raw_ckpt_ratio = cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
+        if isinstance(raw_ckpt_ratio, bool) or not isinstance(
+            raw_ckpt_ratio, (int, float)
+        ):
+            raise ValueError(
+                "fsdp_config.gradient_checkpointing_ratio must be a float in "
+                f"(0.0, 1.0], got {raw_ckpt_ratio!r}."
+            )
+        ckpt_ratio = float(raw_ckpt_ratio)
+        if not math.isfinite(ckpt_ratio) or not (0.0 < ckpt_ratio <= 1.0):
+            raise ValueError(
+                "fsdp_config.gradient_checkpointing_ratio must be in (0.0, 1.0], "
+                f"got {raw_ckpt_ratio!r}."
+            )
+        cfg.fsdp_config.gradient_checkpointing_ratio = ckpt_ratio
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
 import warnings
 from typing import ContextManager, Optional, Union
@@ -313,8 +314,21 @@ class FSDPModelManager:
             use_reentrant = self._cfg.fsdp_config.get(
                 "gradient_checkpointing_use_reentrant", True
             )
+            raw_ratio = self._cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
+            if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)):
+                raise ValueError(
+                    "fsdp_config.gradient_checkpointing_ratio must be a float in "
+                    f"(0.0, 1.0], got {raw_ratio!r}."
+                )
+            ckpt_ratio = float(raw_ratio)
+            if not math.isfinite(ckpt_ratio) or not (0.0 < ckpt_ratio <= 1.0):
+                raise ValueError(
+                    "fsdp_config.gradient_checkpointing_ratio must be in (0.0, 1.0], "
+                    f"got {raw_ratio!r}."
+                )
             self._logger.info(
-                f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}"
+                f"[FSDP] Enabling gradient checkpointing with use_reentrant={use_reentrant}, "
+                f"ratio={ckpt_ratio}"
             )
             if use_reentrant:
                 # use_reentrant=True is the default for HuggingFace models.
@@ -325,6 +339,20 @@ class FSDPModelManager:
                 module.gradient_checkpointing_enable(
                     gradient_checkpointing_kwargs={"use_reentrant": use_reentrant}
                 )
+            if ckpt_ratio < 1.0:
+                num_ckpt, total_layers = self._apply_selective_gradient_checkpointing(
+                    module, ckpt_ratio
+                )
+                if total_layers == 0:
+                    self._logger.warning(
+                        "[FSDP] Selective gradient checkpointing found 0 per-layer "
+                        f"checkpoint flags (ratio={ckpt_ratio}); model defaults retained."
+                    )
+                else:
+                    self._logger.info(
+                        f"[FSDP] Selective gradient checkpointing applied: "
+                        f"{num_ckpt}/{total_layers} layers checkpointed (ratio={ckpt_ratio})"
+                    )
         else:
             self._logger.info("[FSDP] Gradient checkpointing is disabled")
 
@@ -359,6 +387,53 @@ class FSDPModelManager:
         self.grad_scaler = self.build_grad_scaler(
             self._cfg.fsdp_config.grad_scaler.get("enabled", False), **kwargs
         )
+
+    @staticmethod
+    def _apply_selective_gradient_checkpointing(
+        module: nn.Module, ratio: float
+    ) -> tuple[int, int]:
+        """Keep gradient checkpointing enabled on a uniform ``ratio`` of layers.
+
+        Must be called after ``module.gradient_checkpointing_enable(...)`` so
+        checkpointing hooks and input-grad settings remain intact on the selected
+        layers while the remaining layers retain their activations to trade spare
+        VRAM for faster backward passes.
+        """
+        try:
+            from transformers.modeling_layers import GradientCheckpointingLayer
+        except ImportError:
+            GradientCheckpointingLayer = None
+
+        layers: list[nn.Module] = []
+        if GradientCheckpointingLayer is not None:
+            layers = [
+                m for m in module.modules() if isinstance(m, GradientCheckpointingLayer)
+            ]
+
+        if not layers:
+            flagged = [
+                m
+                for m in module.modules()
+                if isinstance(getattr(m, "gradient_checkpointing", None), bool)
+            ]
+            flagged_set = set(flagged)
+            layers = [
+                m
+                for m in flagged
+                if not any(
+                    child is not m and child in flagged_set for child in m.modules()
+                )
+            ]
+
+        num_ckpt = 0
+        for idx, layer in enumerate(layers):
+            keep_ckpt = math.floor((idx + 1) * ratio + 1e-9) > math.floor(
+                idx * ratio + 1e-9
+            )
+            layer.gradient_checkpointing = keep_ckpt
+            if keep_ckpt:
+                num_ckpt += 1
+        return num_ckpt, len(layers)
 
     def get_model_state_dict(self, cpu_offload: bool, full_state_dict: bool) -> dict:
         """
