@@ -30,10 +30,16 @@ import ray
 import torch
 
 from rlinf.scheduler import (
+    AsyncChannelCommWork,
+    AsyncChannelWork,
+    AsyncFuncWork,
+    BinaryFrameCodec,
     Channel,
     Cluster,
+    Connection,
     NodePlacementStrategy,
     PackedPlacementStrategy,
+    PeerCommunicationError,
     Worker,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
@@ -61,12 +67,6 @@ from rlinf.scheduler.cluster import (
     resolve_group_sizes,
     resolve_worker_names,
 )
-from rlinf.scheduler.collective import AsyncChannelCommWork, AsyncChannelWork
-from rlinf.scheduler.collective.async_work import (
-    AsyncFuncWork,
-    PeerCommunicationError,
-)
-from rlinf.scheduler.collective.collective_group import CollectiveGroup
 from rlinf.scheduler.worker import WorkerAddress, WorkerGroup
 
 # --- Constants ---
@@ -910,12 +910,12 @@ class TestChannel:
         executor-wait behavior where future.wait() raises."""
         from torch.futures import Future
 
-        from rlinf.scheduler.collective.async_work import _await_torch_future
+        from rlinf.scheduler.connection.async_work import AsyncWork
 
         async def scenario():
             future = Future()
             error = RuntimeError("future failed")
-            waiter = asyncio.ensure_future(_await_torch_future(future))
+            waiter = asyncio.ensure_future(AsyncWork._await_torch_future(future))
             await asyncio.sleep(0.1)
             future.set_exception(error)
             await waiter
@@ -2175,11 +2175,16 @@ class TestPeerCommunicationFailure:
 
     @staticmethod
     def _group(name="direction_group"):
-        """A group with only the state the guard and the recorder read."""
-        group = CollectiveGroup.__new__(CollectiveGroup)
-        group._group_name = name
+        """A connection with only the state the guard and the recorder read."""
+        group = Connection.__new__(Connection)
+        group._name = name
         group._logger = logging.getLogger(f"test.{name}")
         group._direction_failures = {"send": None, "recv": None}
+        group._worker = None
+        group._local_device = None
+        group._wire_codec = BinaryFrameCodec(compression="none")
+        group._small_accel_inline_bytes = 0
+        group._require_contiguous = True
         return group
 
     @staticmethod
@@ -2227,8 +2232,8 @@ class TestPeerCommunicationFailure:
                 work.wait()
             assert isinstance(excinfo.value.__cause__, ValueError)
             assert str(excinfo.value) == (
-                "an earlier send in collective group direction_group failed "
-                "(ValueError('link down')); later sends in this group are not run"
+                "an earlier send in connection direction_group failed "
+                "(ValueError('link down')); later sends in this connection are not run"
             )
 
         assert calls == [("failed", 8)]
@@ -2256,9 +2261,10 @@ class TestPeerCommunicationFailure:
         guard is inside the work, so ``send`` raises there too."""
         group = self._group()
         group._direction_failures["send"] = ValueError("link down")
-        group._send_comm_id_iter = iter(range(CollectiveGroup.POOL_SIZE))
+        group._send_comm_id_iter = iter(range(Connection.POOL_SIZE))
         group._send_work_queues = [
-            SimpleNamespace(done=True) for _ in range(CollectiveGroup.POOL_SIZE)
+            SimpleNamespace(done=True, wait_idle=lambda: None)
+            for _ in range(Connection.POOL_SIZE)
         ]
         sent = []
         group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
@@ -2267,7 +2273,7 @@ class TestPeerCommunicationFailure:
             group.send("item", async_op=False)
 
         assert sent == []
-        assert "an earlier send in collective group direction_group failed" in str(
+        assert "an earlier send in connection direction_group failed" in str(
             excinfo.value
         )
 
@@ -2314,8 +2320,8 @@ class TestPeerCommunicationFailure:
 
         assert isinstance(group._direction_failures["send"], ValueError)
         logged = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        assert any("send 3 failed in group direction_group" in m for m in logged)
-        assert any("send 4 failed in group direction_group" in m for m in logged)
+        assert any("send 3 failed in direction_group" in m for m in logged)
+        assert any("send 4 failed in direction_group" in m for m in logged)
 
     def test_a_refused_work_is_logged_at_debug_only(self, caplog):
         """A work refused because its direction failed was not itself a
@@ -2358,7 +2364,7 @@ class TestPeerCommunicationFailure:
 
         assert ran.wait() == "broadcast ran"
         assert any(
-            "collective broadcast 9 failed in group direction_group" in r.getMessage()
+            "connection broadcast 9 failed in direction_group" in r.getMessage()
             for r in caplog.records
         )
 

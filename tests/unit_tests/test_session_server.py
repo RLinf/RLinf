@@ -85,9 +85,9 @@ from rlinf.scheduler import (  # noqa: E402
     Channel,
     Cluster,
     NodePlacementStrategy,
+    PeerCommunicationError,  # noqa: E402
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY  # noqa: E402
-from rlinf.scheduler.collective import PeerCommunicationError  # noqa: E402
 from rlinf.utils.http_client import no_proxy_env  # noqa: E402
 from rlinf.workers.agent.agent_loop import (  # noqa: E402
     AgentLoopOutput,

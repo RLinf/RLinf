@@ -14,7 +14,6 @@
 
 import asyncio
 import gc
-import inspect
 import logging
 import os
 import subprocess
@@ -25,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -33,10 +33,18 @@ from torch.distributed import distributed_c10d
 
 from rlinf.scheduler import (
     AcceleratorType,
+    AccelPlane,
     Cluster,
-    CollectiveGroupOptions,
+    Connection,
+    ConnectionOptions,
+    ConnectionSpec,
     NodePlacementStrategy,
     PackedPlacementStrategy,
+    PeerSpec,
+    TensorBufferPool,
+    TensorCompressionWireMetadata,
+    Transport,
+    TransportError,
     Worker,
     WorkerAddress,
     build_recv_plan,
@@ -52,17 +60,10 @@ from rlinf.scheduler.cluster.config import (
     TensorCompressionConfig,
     TensorCompressionManager,
 )
-from rlinf.scheduler.collective.collective_group import (
-    CollectiveGroup,
-    TensorData,
-)
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
-from rlinf.scheduler.collective.tensor_buffer_pool import TensorBufferPool
-from rlinf.scheduler.collective.tensor_compression import (
+from rlinf.scheduler.transport.compression import (
     LZ4CodecProvider,
     LZ4CompressionConfig,
     LZ4TensorCodec,
-    TensorCompressionWireMetadata,
     ZstdCodecProvider,
     ZstdCompressionConfig,
 )
@@ -198,7 +199,7 @@ class SenderWorker(Worker):
                 RECEIVER_GROUP_NAME,
                 peer_rank,
                 async_op=async_op,
-                options=CollectiveGroupOptions(accel_max_ctas=1),
+                options=ConnectionOptions(accel_max_ctas=1),
             )
 
         if async_op:
@@ -550,6 +551,30 @@ class SenderWorker(Worker):
         assert Worker.torch_platform.memory_allocated() == 0
         return True
 
+    def test_send_nested_mixed_payload(self, include_accel: bool):
+        """Send an arbitrarily nested mixed CPU+accelerator+NumPy+dataclass payload."""
+        peer_rank = get_send_peer_rank(self._rank, self._world_size)
+        rank_val = float(self._rank + 1)
+        payload = {
+            "meta": PlainMessage(id=self._rank, name="nested", value=rank_val),
+            "obs": {
+                "cpu_state": torch.full((4, 3), rank_val, dtype=torch.float32),
+                "np_image": np.full((2, 4), self._rank + 7, dtype=np.uint8),
+                ("cam", 0): [torch.arange(6, dtype=torch.int64) + self._rank],
+            },
+            "tags": {"alpha", f"rank-{self._rank}"},
+        }
+        if include_accel:
+            device = get_device()
+            payload["obs"]["accel_image"] = torch.full(
+                (3, 5), rank_val * 2.0, dtype=torch.float32, device=device
+            )
+            payload["obs"][("cam", 0)].append(
+                torch.full((2, 2), rank_val * 3.0, dtype=torch.float16, device=device)
+            )
+        self.send(payload, RECEIVER_GROUP_NAME, peer_rank)
+        return True
+
 
 class ReceiverWorker(Worker):
     """Worker responsible for receiving data in tests."""
@@ -579,7 +604,7 @@ class ReceiverWorker(Worker):
                 SENDER_GROUP_NAME,
                 peer_rank,
                 async_op=async_op,
-                options=CollectiveGroupOptions(accel_max_ctas=1),
+                options=ConnectionOptions(accel_max_ctas=1),
             )
             if async_op:
                 return work.wait()
@@ -735,7 +760,7 @@ class ReceiverWorker(Worker):
                 SENDER_GROUP_NAME,
                 peer_rank,
                 async_op=True,
-                options=CollectiveGroupOptions(accel_max_ctas=1),
+                options=ConnectionOptions(accel_max_ctas=1),
             )
             return await work.async_wait()
 
@@ -749,6 +774,44 @@ class ReceiverWorker(Worker):
         asyncio.create_task(recv_task())
         count = await yield_check_task()
         return count
+
+    def test_recv_nested_mixed_payload(self, include_accel: bool):
+        """Receive and validate an arbitrarily nested mixed CPU+accelerator payload."""
+        peer_rank = get_recv_peer_rank(self._rank, self._world_size)
+        if include_accel:
+            get_device()
+        received = self.recv(SENDER_GROUP_NAME, peer_rank)
+        rank_val = float(peer_rank + 1)
+        assert received["meta"] == PlainMessage(
+            id=peer_rank, name="nested", value=rank_val
+        )
+        assert received["obs"]["cpu_state"].device.type == "cpu"
+        assert torch.equal(
+            received["obs"]["cpu_state"],
+            torch.full((4, 3), rank_val, dtype=torch.float32),
+        )
+        assert isinstance(received["obs"]["np_image"], np.ndarray)
+        assert np.array_equal(
+            received["obs"]["np_image"],
+            np.full((2, 4), peer_rank + 7, dtype=np.uint8),
+        )
+        cam_list = received["obs"][("cam", 0)]
+        assert cam_list[0].device.type == "cpu"
+        assert torch.equal(cam_list[0], torch.arange(6, dtype=torch.int64) + peer_rank)
+        assert received["tags"] == {"alpha", f"rank-{peer_rank}"}
+        if include_accel:
+            accel_img = received["obs"]["accel_image"]
+            assert accel_img.device.type == Worker.torch_device_type
+            assert torch.equal(
+                accel_img.cpu(),
+                torch.full((3, 5), rank_val * 2.0, dtype=torch.float32),
+            )
+            assert cam_list[1].device.type == Worker.torch_device_type
+            assert torch.equal(
+                cam_list[1].cpu(),
+                torch.full((2, 2), rank_val * 3.0, dtype=torch.float16),
+            )
+        return True
 
 
 class CommCollectiveWorker(Worker):
@@ -1266,8 +1329,8 @@ class TestCommunication:
             if container == "tensor":
                 tensor = result
             elif container in {"list", "tuple"}:
-                # Tuple inputs use the established tensor-list wire path.
-                assert isinstance(result, list)
+                expected_type = list if container == "list" else tuple
+                assert isinstance(result, expected_type)
                 tensor = result[0]
                 assert torch.equal(result[1], torch.arange(64, dtype=torch.int64))
             elif container == "dict":
@@ -1674,6 +1737,24 @@ class TestCommunication:
         assert NON_CONTIGUOUS_ERR in str(err), (
             f"Expected message containing {NON_CONTIGUOUS_ERR!r}, got: {err}"
         )
+
+    @pytest.mark.parametrize(
+        "include_accel",
+        [False, True],
+        ids=["cpu_only", f"cpu_and_{ACCELERATOR_DEVICE_TYPE}"],
+    )
+    def test_nested_mixed_cpu_accel_send_recv(self, worker_groups, include_accel):
+        """Arbitrarily nested mixed CPU, accelerator, NumPy, and dataclass payloads."""
+        if include_accel and not accelerator_is_available():
+            pytest.skip("Skipping accelerator test without an accelerator.")
+        results = self._run_test(
+            worker_groups,
+            "test_send_nested_mixed_payload",
+            "test_recv_nested_mixed_payload",
+            (include_accel,),
+            (include_accel,),
+        )
+        assert all(results)
 
 
 @pytest.mark.usefixtures("collective_group")
@@ -2108,9 +2189,9 @@ class _WaitFailureGroup:
 
 
 @pytest.fixture
-def multi_channel_group(
+def transport_with_failing_accel(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> MultiChannelProcessGroup:
+) -> Transport:
     monkeypatch.setattr(distributed_c10d, "BroadcastOptions", SimpleNamespace)
     monkeypatch.setattr(
         distributed_c10d, "_check_single_tensor", lambda tensor, name: None
@@ -2121,18 +2202,28 @@ def multi_channel_group(
 
     logger = logging.getLogger(__name__)
     caplog.set_level(logging.ERROR, logger=logger.name)
-    process_group = object.__new__(MultiChannelProcessGroup)
-    process_group._cur_rank = 1
-    process_group._peer_rank = 0
-    process_group._num_channels = 1
-    process_group._is_initialized = True
-    process_group._no_accel_ccl = False
-    process_group._logger = logger
-    return process_group
+    transport = object.__new__(Transport)
+    transport._rank = 1
+    transport._peer_rank = 0
+    transport._world_size = 2
+    transport._num_channels = 1
+    transport._group_name = "test-group"
+    transport._is_initialized = True
+    transport._no_accel_ccl = False
+    transport._logger = logger
+    transport._cpu_plane = SimpleNamespace(recv_channels=[None])
+    plane = object.__new__(AccelPlane)
+    plane._rank = 1
+    plane._peer_rank = 0
+    plane._initialized = True
+    plane._logger = logger
+    plane._recv_groups = [None]
+    transport._accel_plane = plane
+    return transport
 
 
-class TestMultiChannelProcessGroupFailures:
-    """Tests that broadcast failures propagate out of the receive path."""
+class TestTransportFailures:
+    """Tests that transport receive failures propagate as TransportError."""
 
     @staticmethod
     def _assert_failure_log(
@@ -2145,38 +2236,42 @@ class TestMultiChannelProcessGroupFailures:
 
     def test_recv_propagates_process_group_failure(
         self,
-        multi_channel_group: MultiChannelProcessGroup,
+        transport_with_failing_accel: Transport,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         error = RuntimeError("connection closed by peer")
-        multi_channel_group._recv_gloo_process_groups = [_BroadcastFailureGroup(error)]
+        transport_with_failing_accel._accel_plane._recv_groups = [
+            _BroadcastFailureGroup(error)
+        ]
 
-        with pytest.raises(RuntimeError) as exc_info:
-            multi_channel_group.recv(
+        with pytest.raises(TransportError) as exc_info:
+            transport_with_failing_accel.recv(
                 torch.empty(1),
-                device=CollectiveGroup.CPU,
+                device="cuda",
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
     def test_recv_propagates_synchronous_wait_failure(
         self,
-        multi_channel_group: MultiChannelProcessGroup,
+        transport_with_failing_accel: Transport,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         error = RuntimeError("timed out waiting for recv")
-        multi_channel_group._recv_gloo_process_groups = [_WaitFailureGroup(error)]
+        transport_with_failing_accel._accel_plane._recv_groups = [
+            _WaitFailureGroup(error)
+        ]
 
-        with pytest.raises(RuntimeError) as exc_info:
-            multi_channel_group.recv(
+        with pytest.raises(TransportError) as exc_info:
+            transport_with_failing_accel.recv(
                 torch.empty(1),
-                device=CollectiveGroup.CPU,
+                device="cuda",
                 channel_id=0,
             )
 
-        assert exc_info.value is error
+        assert exc_info.value.__cause__ is error
         self._assert_failure_log(caplog, str(error))
 
 
@@ -2191,24 +2286,24 @@ def _run_isolated(script: str, *args: str, timeout: float) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-class TestMultiChannelProcessGroupCreation:
+class TestTransportCreation:
     """Tests that comm-queue threads can create process groups concurrently."""
 
     @pytest.mark.skipif(
         dist.is_backend_available("mccl"), reason="uses a fake MCCL backend"
     )
     def test_metax_uses_mccl_backend(self, tmp_path) -> None:
-        """A vendor backend failure must propagate instead of selecting Gloo."""
+        """A vendor backend failure must propagate instead of falling back."""
         _run_isolated(
             """
+from datetime import timedelta
 import logging
 import sys
-from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch.distributed as dist
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
-from rlinf.scheduler.hardware import AcceleratorType
+from rlinf.scheduler import AcceleratorType, ConnectionSpec, PeerSpec, Transport
 
 
 def unavailable_backend(store, rank, size, timeout):
@@ -2217,20 +2312,20 @@ def unavailable_backend(store, rank, size, timeout):
 
 # Emulate the MCCL registration supplied by the vendor runtime.
 dist.Backend.register_backend("mccl", unavailable_backend, devices=["cuda"])
-worker = SimpleNamespace(
+peer = PeerSpec(
+    rank=0,
+    name="metax:0",
+    ip="127.0.0.1",
     accelerator_type=AcceleratorType.METAX_GPU,
     accelerator_model="MetaX C550",
 )
-group = MultiChannelProcessGroup(
-    0, 1, SimpleNamespace(workers=[worker]), logger=logging.getLogger("test-metax")
+spec = ConnectionSpec(name="metax", peers=(peer,), master_addr="127.0.0.1")
+transport = Transport(
+    rank=0, num_channels=1, spec=spec, logger=logging.getLogger("test-metax")
 )
+transport.init(store=dist.FileStore(f"{sys.argv[1]}/store", 1), timeout=timedelta(seconds=10))
 with pytest.raises(RuntimeError, match="vendor collective runtime unavailable"):
-    group.init(
-        init_method=f"file://{sys.argv[1]}/store",
-        world_size=1,
-        rank=0,
-        group_name="metax",
-    )
+    transport.accel_plane.ensure_initialized()
 """,
             str(tmp_path),
             timeout=30,
@@ -2244,12 +2339,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import torch.distributed as dist
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+from rlinf.scheduler import AccelPlane
 
 
 def create(worker):
     for i in range(400):
-        group = MultiChannelProcessGroup._create_process_group(
+        group = AccelPlane.create_process_group(
             backend="gloo", store=dist.HashStore(), world_size=1, rank=0,
             group_name=f"race-{worker}-{i}", timeout=timedelta(seconds=10),
         )
@@ -2275,22 +2370,21 @@ import time
 
 import torch
 import torch.distributed as dist
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+from rlinf.scheduler import AccelPlane
 
 def rank_main(rank, path):
-    # First attempts form a cycle: 0 waits for 1, 1 for 2, and 2 for 0.
     outgoing = rank
     incoming = (rank - 1) % 3
 
     def connect(pair):
         members = (pair, (pair + 1) % 3)
         local_rank = members.index(rank)
-        group = MultiChannelProcessGroup._create_process_group(
+        group = AccelPlane.create_process_group(
             backend="gloo", store=dist.FileStore(f"{path}/{pair}", 2),
             rank=local_rank, world_size=2, group_name=f"pair-{pair}",
             timeout=timedelta(seconds=10),
         )
-        subgroup = MultiChannelProcessGroup._split_process_group(
+        subgroup = AccelPlane.split_process_group(
             group, backend="gloo", group_name=f"split-{pair}",
             timeout=timedelta(seconds=10),
         )
@@ -2333,13 +2427,10 @@ finally:
 from datetime import timedelta
 import logging
 import multiprocessing
-from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-from rlinf.scheduler.collective.collective_group import CollectiveGroup
-from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
-from rlinf.scheduler.hardware import AcceleratorType
+from rlinf.scheduler import AcceleratorType, ConnectionSpec, PeerSpec, Transport
 
 
 def worker_main(rank: int, port_queue) -> None:
@@ -2370,29 +2461,26 @@ def worker_main(rank: int, port_queue) -> None:
         store.set("__rlinf_init_ready__", "1")
     store.wait(["__rlinf_init_ready__"], timeout)
 
-    worker = SimpleNamespace(
-        accelerator_type=AcceleratorType.NO_ACCEL,
-        accelerator_model="CPU",
+    peers = (
+        PeerSpec(rank=0, name="w:0", ip="127.0.0.1", accelerator_type=AcceleratorType.NO_ACCEL, accelerator_model="CPU"),
+        PeerSpec(rank=1, name="w:1", ip="127.0.0.1", accelerator_type=AcceleratorType.NO_ACCEL, accelerator_model="CPU"),
     )
-    group = MultiChannelProcessGroup(
-        cur_rank=rank,
+    spec = ConnectionSpec(name="prebound-tcp-store", peers=peers, master_addr="127.0.0.1")
+    transport = Transport(
+        rank=rank,
         num_channels=2,
-        group_info=SimpleNamespace(workers=[worker, worker]),
+        spec=spec,
         logger=logging.getLogger(f"test-prebound-{rank}"),
     )
-    group.init(
-        world_size=2,
-        rank=rank,
-        group_name="prebound-tcp-store",
-        store=store,
-    )
+    transport.init(store=store, timeout=timeout)
 
     if rank == 0:
-        group.send(torch.tensor([3.0, 7.0]), CollectiveGroup.CPU, channel_id=0)
+        transport.send(torch.tensor([3.0, 7.0]), Transport.CPU, channel_id=0)
     else:
         out = torch.zeros(2)
-        group.recv(out, CollectiveGroup.CPU, channel_id=0)
+        transport.recv(out, Transport.CPU, channel_id=0)
         assert torch.equal(out, torch.tensor([3.0, 7.0]))
+    transport.close()
 
 
 ctx = multiprocessing.get_context("fork")
@@ -2776,35 +2864,31 @@ def test_collective_group_prepares_compressed_cpu_tensors():
     options = LZ4CompressionConfig()
     codec_provider = options.create_codec_provider()
     buffer_pool = TensorBufferPool(TensorBufferPoolConfig())
-    group = object.__new__(CollectiveGroup)
-    group._worker = SimpleNamespace(
+    conn = object.__new__(Connection)
+    conn._worker = SimpleNamespace(
         _tensor_compression_config=options,
         _tensor_buffer_pool=buffer_pool,
         _get_tensor_codec_provider=lambda: codec_provider,
     )
     fp32_tensor = torch.zeros(4096, dtype=torch.float32)
     uint8_tensor = torch.zeros(16 * 1024, dtype=torch.uint8)
-    tensor_data = TensorData(
-        cpu_tensor_mask=[True, True],
-        cpu_tensors=[fp32_tensor, uint8_tensor],
-        accel_tensors=[],
-    )
+    cpu_tensors = [fp32_tensor, uint8_tensor]
 
-    wire_data, buffers = group._compress_tensor_data(tensor_data)
+    wire_tensors, compression_meta, buffers = conn._compress_cpu_tensors(cpu_tensors)
 
-    assert wire_data.compression is not None
-    assert wire_data.compression.compressed_numel[0] is None
-    assert wire_data.compression.compressed_numel[1] is not None
-    assert wire_data.cpu_tensors[0] is fp32_tensor
-    assert wire_data.cpu_tensors[1] is not uint8_tensor
-    assert tensor_data.cpu_tensors[0] is fp32_tensor
-    assert tensor_data.cpu_tensors[1] is uint8_tensor
+    assert compression_meta is not None
+    assert compression_meta.compressed_numel[0] is None
+    assert compression_meta.compressed_numel[1] is not None
+    assert wire_tensors[0] is fp32_tensor
+    assert wire_tensors[1] is not uint8_tensor
+    assert cpu_tensors[0] is fp32_tensor
+    assert cpu_tensors[1] is uint8_tensor
     for buffer in buffers:
         buffer.release()
 
 
 def test_collective_group_restores_a_compressed_cpu_tensor():
-    """Tensor-list metadata restores a compressed CPU payload in place."""
+    """Compressed CPU payload restores original tensor bytes exactly."""
     options = LZ4CompressionConfig(min_bytes=1)
     codec_provider = options.create_codec_provider()
     source = torch.zeros(128 * 1024, dtype=torch.uint8)
@@ -2818,39 +2902,22 @@ def test_collective_group_restores_a_compressed_cpu_tensor():
     finally:
         codec_provider.release(compressor)
 
-    metadata = {
-        "meta": [(source.shape, source.dtype)],
-        "pb": "payload",
-        "cpu_tensor_mask": [True],
-        "compression": TensorCompressionWireMetadata(
-            codec=options.codec,
-            compressed_numel=(wire_numel,),
-        ),
-    }
-    incoming = iter(
-        [
-            torch.tensor([1], dtype=torch.long),
-            torch.zeros(1, dtype=torch.uint8),
-            wire_tensor[:wire_numel],
-        ]
-    )
-
-    group = object.__new__(CollectiveGroup)
-    group._worker = SimpleNamespace(
+    conn = object.__new__(Connection)
+    conn._worker = SimpleNamespace(
         _tensor_compression_config=options,
         _tensor_buffer_pool=TensorBufferPool(TensorBufferPoolConfig()),
         _get_tensor_codec_provider=lambda: codec_provider,
     )
-    group._peer_rank = 0
-    group._group_info = SimpleNamespace(group_name="test")
-    group._logger = SimpleNamespace(debug=lambda *_args: None)
-    group._tensor_to_object = lambda *_args: metadata
-    group._recv = lambda tensor, *_args, **_kwargs: tensor.copy_(next(incoming))
 
-    tensors, piggyback_payload = group._recv_tensor_list(comm_id=0)
+    restored = conn._decompress_cpu_tensor(
+        wire_tensor[:wire_numel],
+        tuple(source.shape),
+        source.dtype,
+        wire_numel,
+        options.codec,
+    )
 
-    assert piggyback_payload == "payload"
-    assert torch.equal(tensors[0], source)
+    assert torch.equal(restored, source)
 
 
 def test_float32_compression_can_be_explicitly_enabled():
@@ -2861,7 +2928,7 @@ def test_float32_compression_can_be_explicitly_enabled():
 
 
 def test_worker_lazily_shares_one_codec_provider():
-    """Concurrent CollectiveGroups share one Worker-wide codec provider."""
+    """Concurrent Connections share one Worker-wide codec provider."""
     worker = object.__new__(Worker)
     worker._tensor_compression_config = LZ4CompressionConfig()
     worker._tensor_buffer_pool = TensorBufferPool(TensorBufferPoolConfig())
@@ -2890,22 +2957,19 @@ def test_worker_lazily_shares_one_codec_provider():
 def test_ineligible_tensors_do_not_initialize_the_codec_provider(tensor):
     """Raw CPU transfers do not require the configured codec library."""
     options = LZ4CompressionConfig()
-    group = object.__new__(CollectiveGroup)
-    group._worker = SimpleNamespace(
+    conn = object.__new__(Connection)
+    conn._worker = SimpleNamespace(
         _tensor_compression_config=options,
         _get_tensor_codec_provider=lambda: pytest.fail(
             "ineligible tensors initialized the codec provider"
         ),
     )
-    tensor_data = TensorData(
-        cpu_tensor_mask=[True],
-        cpu_tensors=[tensor],
-        accel_tensors=[],
-    )
+    cpu_tensors = [tensor]
 
-    wire_data, buffers = group._compress_tensor_data(tensor_data)
+    wire_tensors, compression_meta, buffers = conn._compress_cpu_tensors(cpu_tensors)
 
-    assert wire_data is tensor_data
+    assert wire_tensors is cpu_tensors
+    assert compression_meta is None
     assert buffers == []
 
 
@@ -2916,31 +2980,10 @@ def test_lz4_compress_bound_returns_none_for_an_unsupported_input_size():
     assert codec.compress_bound(LZ4TensorCodec._MAX_INPUT_SIZE + 1) is None
 
 
-def test_collective_group_options_exclude_tensor_compression():
-    """Tensor compression is not a per-call collective option."""
+def test_connection_options_exclude_tensor_compression():
+    """Tensor compression is not a per-call connection option."""
     with pytest.raises(TypeError, match="tensor_compression"):
-        CollectiveGroupOptions(tensor_compression=LZ4CompressionConfig())
-
-
-def test_tensor_container_helpers_keep_async_send_without_unused_options():
-    """Private send helpers retain their baseline async contract only."""
-    send_helpers = [
-        CollectiveGroup._send_tensor_list,
-        CollectiveGroup._send_tensor_dict,
-        CollectiveGroup._send_tensor_dataclass,
-    ]
-    recv_helpers = [
-        CollectiveGroup._recv_tensor_list,
-        CollectiveGroup._recv_tensor_dict,
-        CollectiveGroup._recv_tensor_dataclass,
-    ]
-
-    for helper in send_helpers:
-        parameters = inspect.signature(helper).parameters
-        assert "async_op" in parameters
-        assert "options" not in parameters
-    for helper in recv_helpers:
-        assert "options" not in inspect.signature(helper).parameters
+        ConnectionOptions(tensor_compression=LZ4CompressionConfig())
 
 
 def _cluster_config(collective):
@@ -3116,8 +3159,8 @@ def test_worker_loads_and_probes_collective_resources(monkeypatch):
     )
     probes = []
     monkeypatch.setattr(
-        "rlinf.scheduler.collective.tensor_compression.probe_tensor_codec_library",
-        probes.append,
+        "rlinf.scheduler.transport.compression.TensorCodec.probe_library",
+        classmethod(lambda _cls, codec: probes.append(codec)),
     )
 
     worker._setup_collective_resources()
@@ -3138,8 +3181,8 @@ def test_worker_without_collective_config_uses_pool_defaults(monkeypatch):
     )
     probes = []
     monkeypatch.setattr(
-        "rlinf.scheduler.collective.tensor_compression.probe_tensor_codec_library",
-        probes.append,
+        "rlinf.scheduler.transport.compression.TensorCodec.probe_library",
+        classmethod(lambda _cls, codec: probes.append(codec)),
     )
 
     worker._setup_collective_resources()
@@ -3162,8 +3205,8 @@ def test_worker_skips_codec_resources_when_compression_is_disabled(monkeypatch):
     )
     probes = []
     monkeypatch.setattr(
-        "rlinf.scheduler.collective.tensor_compression.probe_tensor_codec_library",
-        probes.append,
+        "rlinf.scheduler.transport.compression.TensorCodec.probe_library",
+        classmethod(lambda _cls, codec: probes.append(codec)),
     )
 
     worker._setup_collective_resources()
@@ -3176,91 +3219,49 @@ def test_worker_skips_codec_resources_when_compression_is_disabled(monkeypatch):
 
 def test_net_emulation_uses_the_compressed_wire_size():
     """Compression finishes before a point-to-point bandwidth reservation."""
-    group = object.__new__(CollectiveGroup)
+    conn = object.__new__(Connection)
     tensor = torch.zeros(1024, dtype=torch.uint8)
     wire_tensor = torch.zeros(64, dtype=torch.uint8)
-    tensor_data = TensorData(
-        cpu_tensor_mask=[True],
-        cpu_tensors=[tensor],
-        accel_tensors=[],
-    )
     metadata = TensorCompressionWireMetadata(codec="lz4", compressed_numel=(64,))
-    wire_data = TensorData(
-        cpu_tensor_mask=[True],
-        cpu_tensors=[wire_tensor],
-        accel_tensors=[],
-        compression=metadata,
-    )
     events = []
 
-    group._init_process_group = lambda **_kwargs: None
-    group._compress_tensor_data = lambda _tensor_data: (
-        events.append("compress") or wire_data,
+    conn._ensure_initialized = lambda **_kwargs: None
+    conn._require_contiguous = True
+    conn._compress_cpu_tensors = lambda _tensors: (
+        events.append("compress") or [wire_tensor],
+        metadata,
         [],
     )
-    group._wait_for_net_emulation = lambda *_payloads, size_bytes=None: events.append(
-        ("reserve", size_bytes)
+    conn._wait_for_net_emulation = lambda *payloads, size_bytes=None: events.append(
+        ("reserve", payloads[0].numel())
     )
-    group._send = lambda *_args, **_kwargs: None
-    group._send_tensor_list = lambda *_args, **_kwargs: events.append("send")
-    group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
-    group._group_info = SimpleNamespace(group_name="test")
-    group._logger = SimpleNamespace(debug=lambda *_args: None)
-    group._net_emu_manager = object()
+    conn._send_meta_bytes = lambda *_args, **_kwargs: None
+    conn._send_raw = lambda *_args, **_kwargs: events.append("send")
+    conn._net_emu_manager = object()
 
-    group._atomic_send(
-        work=None,
-        object=tensor,
-        comm_id=0,
-        object_type=CollectiveGroup.TENSOR,
-        tensor_data=tensor_data,
-    )
+    conn._atomic_send(work=None, object=tensor, comm_id=0)
 
-    raw_size = group._estimate_payload_size((tensor, None))
-    metadata_size = group._estimate_payload_size((metadata,))
-    assert events == [
-        "compress",
-        ("reserve", raw_size - tensor.numel() + wire_tensor.numel() + metadata_size),
-        "send",
-    ]
+    assert events == ["compress", ("reserve", 64), "send"]
 
 
 def test_compressed_send_skips_size_estimation_without_net_emulation():
-    """Disabled network emulation adds no payload-estimation overhead."""
-    group = object.__new__(CollectiveGroup)
+    """Disabled network emulation skips bandwidth reservation."""
+    conn = object.__new__(Connection)
     tensor = torch.zeros(1024, dtype=torch.uint8)
+    wire_tensor = torch.zeros(64, dtype=torch.uint8)
     metadata = TensorCompressionWireMetadata(codec="lz4", compressed_numel=(64,))
-    tensor_data = TensorData(
-        cpu_tensor_mask=[True],
-        cpu_tensors=[tensor],
-        accel_tensors=[],
-    )
-    wire_data = TensorData(
-        cpu_tensor_mask=[True],
-        cpu_tensors=[torch.zeros(64, dtype=torch.uint8)],
-        accel_tensors=[],
-        compression=metadata,
-    )
 
-    group._net_emu_manager = None
-    group._init_process_group = lambda **_kwargs: None
-    group._compress_tensor_data = lambda _tensor_data: (wire_data, [])
-    group._estimate_payload_size = lambda *_args: pytest.fail(
-        "payload size was estimated with network emulation disabled"
+    conn._net_emu_manager = None
+    conn._ensure_initialized = lambda **_kwargs: None
+    conn._require_contiguous = True
+    conn._compress_cpu_tensors = lambda _tensors: ([wire_tensor], metadata, [])
+    conn._wait_for_net_emulation = lambda *_args, **_kwargs: pytest.fail(
+        "net emulation was called when disabled"
     )
-    group._send = lambda *_args, **_kwargs: None
-    group._send_tensor_list = lambda *_args, **_kwargs: None
-    group._cur_worker_address = SimpleNamespace(get_name=lambda: "Src:0")
-    group._group_info = SimpleNamespace(group_name="test")
-    group._logger = SimpleNamespace(debug=lambda *_args: None)
+    conn._send_meta_bytes = lambda *_args, **_kwargs: None
+    conn._send_raw = lambda *_args, **_kwargs: None
 
-    group._atomic_send(
-        work=None,
-        object=tensor,
-        comm_id=0,
-        object_type=CollectiveGroup.TENSOR,
-        tensor_data=tensor_data,
-    )
+    conn._atomic_send(work=None, object=tensor, comm_id=0)
 
 
 IPC_SENDER_GROUP_NAME = "sender_ipc_worker_group"
@@ -3599,7 +3600,7 @@ def test_staged_send_buffer_is_pinned_and_contiguous(layout):
     """The send-side staging buffer is pinned, contiguous and in wire order."""
     src, _ = make_tensors(layout)
 
-    staged = MultiChannelProcessGroup._stage_to_pinned_cpu(src)
+    staged = AccelPlane.stage_to_pinned_cpu(src)
 
     assert staged.is_pinned()
     assert staged.is_contiguous()
@@ -3607,34 +3608,22 @@ def test_staged_send_buffer_is_pinned_and_contiguous(layout):
 
 
 def new_recv_buffer(tensor: torch.Tensor) -> torch.Tensor:
-    """Allocate the recv staging buffer the way ``recv`` and ``broadcast`` do.
-
-    Mirrors the inline ``torch.empty(..., pin_memory=True)`` at those two call
-    sites. They must not go back to ``torch.empty_like``, which preserves the
-    destination's strides; ``test_empty_like_recv_buffer_scrambles`` pins down
-    what that would cost.
-    """
+    """Allocate the recv staging buffer the way ``recv`` and ``broadcast`` do."""
     return torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
 
 
 def test_empty_like_recv_buffer_scrambles():
-    """Show why the recv sites allocate with ``empty`` rather than ``empty_like``.
-
-    Whether ``empty_like`` preserves the source strides is backend dependent:
-    it does on CUDA and does not on Ascend, which is itself why the call sites
-    must not depend on it. Skip where the buffer already comes back contiguous,
-    since there is then no corruption to demonstrate.
-    """
+    """Show why the recv sites allocate with ``empty`` rather than ``empty_like``."""
     src, dst = make_tensors("transposed")
     bad_buffer = torch.empty_like(dst, device="cpu")
     if bad_buffer.is_contiguous():
         pytest.skip("empty_like already yields a contiguous host buffer here")
 
-    pg = object.__new__(MultiChannelProcessGroup)
-    pg._no_accel_ccl = True
-    staged = MultiChannelProcessGroup._stage_to_pinned_cpu(src)
+    transport = object.__new__(Transport)
+    transport._no_accel_ccl = True
+    staged = AccelPlane.stage_to_pinned_cpu(src)
     fake_gloo_transfer(staged, bad_buffer)
-    pg._copy_to_accel_tensor(CollectiveGroup.ACCEL, dst, bad_buffer)
+    transport.copy_staged_to_accel(Worker.torch_device_type, dst, bad_buffer)
     Worker.torch_platform.synchronize()
 
     assert not torch.equal(dst, src)
@@ -3644,16 +3633,14 @@ def test_empty_like_recv_buffer_scrambles():
 def test_host_staging_round_trip_preserves_values(layout):
     """A tensor survives stage -> wire -> unstage with its layout restored."""
     src, dst = make_tensors(layout)
-    # Only _no_accel_ccl is read by _copy_to_accel_tensor; building a real
-    # group would need a live two-rank rendezvous.
-    pg = object.__new__(MultiChannelProcessGroup)
-    pg._no_accel_ccl = True
+    transport = object.__new__(Transport)
+    transport._no_accel_ccl = True
 
-    staged = MultiChannelProcessGroup._stage_to_pinned_cpu(src)
+    staged = AccelPlane.stage_to_pinned_cpu(src)
     recv_buffer = new_recv_buffer(dst)
     assert recv_buffer.is_pinned() and recv_buffer.is_contiguous()
     fake_gloo_transfer(staged, recv_buffer)
-    pg._copy_to_accel_tensor(CollectiveGroup.ACCEL, dst, recv_buffer)
+    transport.copy_staged_to_accel(Worker.torch_device_type, dst, recv_buffer)
     Worker.torch_platform.synchronize()
 
     assert torch.equal(dst, src)
@@ -3664,47 +3651,43 @@ def test_stage_to_pinned_cpu_passes_through_host_tensors():
     """A host tensor is not pinned again, but is still made contiguous."""
     host_tensor = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
 
-    staged = MultiChannelProcessGroup._stage_to_pinned_cpu(host_tensor)
+    staged = AccelPlane.stage_to_pinned_cpu(host_tensor)
 
     assert staged.device.type == "cpu"
     assert staged.is_contiguous()
     assert torch.equal(staged, host_tensor)
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
 def is_accel():
-    """Return True only on CUDA; IPC broadcast is not supported on NPU."""
+    """Return True only on accelerator hosts."""
     return accelerator_is_available()
 
 
-# ---------------------------------------------------------------------------
-# Unit tests for _classify_broadcast_ranks – no hardware needed
-# ---------------------------------------------------------------------------
-
-
 def _make_fake_group(worker_specs):
-    """Minimal stub satisfying _classify_broadcast_ranks' _group_info.workers access.
-
-    worker_specs: list of (cluster_node_rank, available_accelerators) tuples.
-    """
-    workers = [
-        SimpleNamespace(cluster_node_rank=node, available_accelerators=list(devs))
-        for node, devs in worker_specs
-    ]
-    return SimpleNamespace(_group_info=SimpleNamespace(workers=workers))
+    """Minimal stub satisfying _classify_broadcast_ranks' _spec.peers access."""
+    peers = tuple(
+        PeerSpec(
+            rank=idx,
+            name=f"w:{idx}",
+            ip="127.0.0.1",
+            worker_info=SimpleNamespace(
+                cluster_node_rank=node, available_accelerators=list(devs)
+            ),
+        )
+        for idx, (node, devs) in enumerate(worker_specs)
+    )
+    return SimpleNamespace(
+        _spec=ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1")
+    )
 
 
 def _classify(worker_specs, src_rank=0):
     fake = _make_fake_group(worker_specs)
-    return CollectiveGroup._classify_broadcast_ranks(fake, src_rank)
+    return Connection._classify_broadcast_ranks(fake, src_rank)
 
 
 class TestClassifyBroadcastRanks:
-    """Unit tests for CollectiveGroup._classify_broadcast_ranks.
+    """Unit tests for Connection._classify_broadcast_ranks.
 
     Verifies all three output buckets:
       definitely_same – both workers have exactly one accelerator and it matches
@@ -3769,11 +3752,11 @@ class TestClassifyBroadcastRanks:
 
 def _group_by_device(worker_specs, ranks):
     fake = _make_fake_group(worker_specs)
-    return CollectiveGroup._group_ranks_by_device(fake, ranks)
+    return Connection._group_ranks_by_device(fake, ranks)
 
 
 class TestGroupRanksByDevice:
-    """Unit tests for CollectiveGroup._group_ranks_by_device.
+    """Unit tests for Connection._group_ranks_by_device.
 
     The helper partitions different-device receivers so that only one
     representative per physical accelerator joins the accelerator collective;

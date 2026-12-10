@@ -28,13 +28,10 @@ Transport layers benchmarked:
   with ``StagingRingBuffer`` and batched pinned D2H.
 * ``http-frame-lz4``: RLinf zero-pickle ``RLF1`` with LZ4 block compression.
 * ``ws-stream``: RLinf same-port multiplexed WebSocket binary ``RLF1`` stream.
-* ``tcp-stream``: RLinf cross-host persistent ``TCP_NODELAY`` binary stream.
-* ``uds-shm``: RLinf same-host auto-negotiated UDS + POSIX ``SHMBufferPool``.
+* ``connection``: RLinf auto-negotiated 2-rank ``Connection`` (UDS+SHM / TCP on
+  the CPU plane; CUDA IPC / multi-vendor CCL on the accelerator plane).
 * ``gloo-baseline``: Standalone ``ProcessGroupGloo`` CPU tensor baseline.
 * ``cpu-group``: RLinf zero-Gloo ``CPUTensorGroup`` (UDS+SHM / zero-copy TCP).
-* ``direct-ipc``: Zero-pickle same-host accelerator IPC channel.
-* ``direct-ccl``: Stateless multi-vendor CCL GPU-to-GPU direct channel
-  (zero D2H / zero H2D; requires >= 2 accelerators or 2 hosts).
 
 Examples
 --------
@@ -80,11 +77,11 @@ from typing import Any
 import torch
 from aiohttp import web
 
-from rlinf.scheduler.transport import (
+from rlinf.scheduler import (
+    AccelPlane,
     BinaryFrameCodec,
-    DirectTensorBackend,
-    HTTPTransportClient,
-    HTTPTransportServer,
+    HTTPClient,
+    HTTPServer,
 )
 
 _SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
@@ -95,12 +92,9 @@ _ALL_TRANSPORTS = (
     "http-frame",
     "http-frame-lz4",
     "ws-stream",
-    "tcp-stream",
-    "uds-shm",
+    "connection",
     "gloo-baseline",
     "cpu-group",
-    "direct-ipc",
-    "direct-ccl",
 )
 
 
@@ -209,12 +203,9 @@ _TRANSPORT_SCOPES: dict[str, str] = {
     "http-frame": "intra/cross",
     "http-frame-lz4": "intra/cross",
     "ws-stream": "intra/cross",
-    "tcp-stream": "intra/cross",
-    "uds-shm": "intra-only",
+    "connection": "auto-plane",
     "gloo-baseline": "intra/cross",
     "cpu-group": "intra/cross",
-    "direct-ipc": "gpu-ipc",
-    "direct-ccl": "gpu-p2p",
 }
 
 
@@ -246,9 +237,8 @@ async def _serve_forever(
     sizes: list[int],
     num_tensors: int,
     compressible: bool,
-    shm_pool_bytes: int,
 ) -> None:
-    """Run the benchmark HTTP + UDS/SHM + TCP-stream server."""
+    """Run the benchmark HTTPServer (supporting Connection, WS, RLF1, and JSON)."""
     payload_cache: dict[int, dict[str, Any]] = {}
     for sz in sizes:
         payload_cache[sz] = make_payload(
@@ -270,23 +260,20 @@ async def _serve_forever(
     codec_raw = BinaryFrameCodec(compression="none")
     codec_lz4 = BinaryFrameCodec(compression="lz4", min_compress_bytes=512)
 
-    srv = HTTPTransportServer(
+    srv = HTTPServer(
         host=host,
         port=port,
         codec=codec_raw,
-        shm_pool_bytes=shm_pool_bytes,
-        shm_threshold_bytes=1024,
+        local_device=device,
     )
-    srv_lz4 = HTTPTransportServer(
+    srv_lz4 = HTTPServer(
         host=host,
         port=0,
         codec=codec_lz4,
-        enable_uds_shm=False,
-        enable_tcp_stream=False,
+        local_device=device,
     )
 
-    async def _fetch_frame(payload: dict[str, Any], request: web.Request) -> Any:
-        del request
+    async def _fetch_frame(payload: dict[str, Any]) -> Any:
         return _get_payload(int(payload["size"]))
 
     async def _fetch_pickle_b64(request: web.Request) -> dict[str, Any]:
@@ -335,9 +322,10 @@ async def _bench_http_tiers(
     iters: int,
     selected: set[str],
     scope: str,
+    local_device: torch.device | None = None,
 ) -> list[BenchResult]:
     results: list[BenchResult] = []
-    async with HTTPTransportClient(endpoint, transport="http-json") as meta_cli:
+    async with HTTPClient(endpoint, transport="http-json") as meta_cli:
         health = await meta_cli.get_json("/health")
     lz4_port = health.get("lz4_port")
     lz4_url: str | None = None
@@ -359,7 +347,7 @@ async def _bench_http_tiers(
 
         # 1. Plain HTTP JSON with tensor.tolist()
         if "http-json-list" in selected:
-            async with HTTPTransportClient(endpoint, transport="http-json") as cli:
+            async with HTTPClient(endpoint, transport="http-json") as cli:
                 req = {"size": size_bytes, "action": req_action_small.tolist()}
                 for _ in range(min(warmup, 2)):
                     await cli.post_json("/fetch", req)
@@ -386,7 +374,7 @@ async def _bench_http_tiers(
 
         # 2. HTTP JSON + base64(pickle.dumps(...)) baseline
         if "http-pickle-b64" in selected:
-            async with HTTPTransportClient(endpoint, transport="http-json") as cli:
+            async with HTTPClient(endpoint, transport="http-json") as cli:
                 for _ in range(min(warmup, 3)):
                     req_b64 = base64.b64encode(
                         pickle.dumps({"size": size_bytes, "action": req_action_small})
@@ -418,12 +406,11 @@ async def _bench_http_tiers(
                     )
                 )
 
-        # 3. RLinf zero-pickle HTTP / WS / TCP-stream / UDS+SHM
+        # 3. RLinf zero-pickle HTTP / WS / auto-negotiated 2-rank Connection
         tier_map = [
             ("http-frame", "http-frame", endpoint, BinaryFrameCodec("none")),
             ("ws-stream", "ws-stream", endpoint, BinaryFrameCodec("none")),
-            ("tcp-stream", "tcp-stream", endpoint, BinaryFrameCodec("none")),
-            ("uds-shm", "shm", endpoint, BinaryFrameCodec("none")),
+            ("connection", "connection", endpoint, BinaryFrameCodec("none")),
         ]
         if lz4_url:
             tier_map.insert(
@@ -439,17 +426,21 @@ async def _bench_http_tiers(
         for label, mode, url, codec in tier_map:
             if label not in selected:
                 continue
-            if label == "uds-shm" and scope != "intra-node":
-                continue
             try:
-                async with HTTPTransportClient(url, codec=codec, transport=mode) as cli:
+                async with HTTPClient(
+                    url, codec=codec, transport=mode, local_device=local_device
+                ) as cli:
                     req = {"size": size_bytes, "action": req_action_small}
                     for _ in range(warmup):
                         await cli.post_frame("/fetch", req)
+                    if local_device is not None and local_device.type != "cpu":
+                        AccelPlane.sync_current_stream(local_device)
                     ts = []
                     for _ in range(eff_iters):
                         t0 = time.perf_counter()
                         out = await cli.post_frame("/fetch", req)
+                        if local_device is not None and local_device.type != "cpu":
+                            AccelPlane.sync_current_stream(local_device)
                         ts.append((time.perf_counter() - t0) * 1000.0)
                     assert len(out["tensors"]) == num_tensors
                     results.append(
@@ -478,14 +469,8 @@ def _bench_direct_backend(
     iters: int,
     compressible: bool,
 ) -> list[BenchResult]:
-    """Benchmark cross-process direct/collective channels (Gloo baseline, CPUTensorGroup, IPC, CCL)."""
-    if backend in ("ccl", "ipc"):
-        info = DirectTensorBackend.probe_all().get(backend)
-        if info is None or not info.available:
-            return []
-        if backend == "ccl" and _accelerator_count() < 2:
-            return []
-    elif backend == "gloo":
+    """Benchmark cross-process CPU tensor channels (Gloo baseline vs CPUTensorGroup)."""
+    if backend == "gloo":
         import torch.distributed as dist
 
         if not (
@@ -494,6 +479,8 @@ def _bench_direct_backend(
             and hasattr(dist, "ProcessGroupGloo")
         ):
             return []
+    elif backend != "cpu-group":
+        return []
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -525,7 +512,7 @@ if backend == "gloo":
     def close_fn():
         pass
 elif backend == "cpu-group":
-    from rlinf.scheduler.transport import CPUTensorGroup
+    from rlinf.scheduler import CPUTensorGroup
     rank = 0 if role == "server" else 1
     grp = CPUTensorGroup.from_init_method(
         init_method=f"tcp://127.0.0.1:{cfg['port']}",
@@ -543,12 +530,7 @@ elif backend == "cpu-group":
     def close_fn():
         grp.close()
 else:
-    ch = DirectTensorBackend.get(backend).create_channel(
-        role=role, store_host="127.0.0.1", store_port=cfg["port"], device=dev
-    )
-    send_fn = ch.send_tensors
-    recv_fn = ch.recv_tensors
-    close_fn = ch.close
+    raise ValueError(f"Unsupported backend {backend}")
 
 try:
     out_rows = []
@@ -592,13 +574,8 @@ try:
 finally:
     close_fn()
 """
-    dev_type = (_current_accel_type() or "cuda") if backend in ("ccl", "ipc") else "cpu"
-    server_dev = f"{dev_type}:0" if backend in ("ccl", "ipc") else "cpu"
-    client_dev = (
-        f"{dev_type}:1"
-        if backend == "ccl"
-        else (f"{dev_type}:0" if backend == "ipc" else "cpu")
-    )
+    server_dev = "cpu"
+    client_dev = "cpu"
 
     common = {
         "backend": backend,
@@ -654,8 +631,6 @@ finally:
     label_map = {
         "gloo": "gloo-baseline",
         "cpu-group": "cpu-group",
-        "ipc": "direct-ipc",
-        "ccl": "direct-ccl",
     }
     label = label_map[backend]
     scope = _TRANSPORT_SCOPES[label]
@@ -772,12 +747,6 @@ def main() -> None:
         default=",".join(_ALL_TRANSPORTS),
         help=f"Comma-separated transports to run (choices: {','.join(_ALL_TRANSPORTS)}).",
     )
-    parser.add_argument(
-        "--shm-pool-mb",
-        type=int,
-        default=128,
-        help="Server SHMBufferPool size in MiB (default: 128).",
-    )
     args = parser.parse_args()
 
     sizes = [parse_size(s) for s in args.sizes.split(",") if s.strip()]
@@ -793,7 +762,6 @@ def main() -> None:
                 sizes=sizes,
                 num_tensors=args.num_tensors,
                 compressible=args.compressible,
-                shm_pool_bytes=args.shm_pool_mb * 1024 * 1024,
             )
         )
         return
@@ -810,6 +778,7 @@ def main() -> None:
                 iters=args.iters,
                 selected=selected,
                 scope="cross-host",
+                local_device=device,
             )
         )
         _print_table(
@@ -834,8 +803,6 @@ def main() -> None:
         str(args.num_tensors),
         "--device",
         args.device,
-        "--shm-pool-mb",
-        str(args.shm_pool_mb),
     ]
     if args.compressible:
         cmd.append("--compressible")
@@ -870,6 +837,7 @@ def main() -> None:
                 iters=args.iters,
                 selected=selected,
                 scope="intra-node",
+                local_device=device,
             )
         )
     finally:
@@ -895,19 +863,6 @@ def main() -> None:
                     compressible=args.compressible,
                 )
             )
-    if device.type != "cpu":
-        for key, backend in (("direct-ipc", "ipc"), ("direct-ccl", "ccl")):
-            if key in selected:
-                results.extend(
-                    _bench_direct_backend(
-                        backend=backend,
-                        sizes=sizes,
-                        num_tensors=args.num_tensors,
-                        warmup=args.warmup,
-                        iters=args.iters,
-                        compressible=args.compressible,
-                    )
-                )
 
     _print_table(
         results,

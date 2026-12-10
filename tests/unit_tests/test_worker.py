@@ -40,6 +40,7 @@ import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
     AcceleratorType,
     Cluster,
+    ConnectionManager,
     NodePlacementStrategy,
     PackedPlacementStrategy,
     Tracer,
@@ -50,7 +51,6 @@ from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
 from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
-from rlinf.scheduler.manager.coll_manager import CollectiveManager
 from rlinf.scheduler.manager.manager import Manager
 
 MAX_NON_NV_ACCELERATORS = 2
@@ -180,7 +180,7 @@ class TestManagerNamespace:
             with mock.patch.dict(
                 os.environ, {"CLUSTER_NAMESPACE": "env-namespace"}, clear=False
             ):
-                CollectiveManager()
+                ConnectionManager()
                 assert Cluster.NAMESPACE == "env-namespace"
 
 

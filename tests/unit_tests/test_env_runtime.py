@@ -49,7 +49,7 @@ from rlinf.envs.runtime import (
 )
 from rlinf.envs.runtime.bwrap import BwrapRuntime
 from rlinf.envs.runtime.nono import NonoRuntime
-from rlinf.scheduler.transport import HTTPTransportServer
+from rlinf.scheduler import HTTPClient, HTTPServer
 
 
 def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch):
@@ -343,7 +343,7 @@ def test_rust_envd_daemon_over_uds(tmp_path):
         assert timed.duration_s < 2.0
 
         # OP_TUNNEL forwards TCP/HTTP traffic to a localhost server.
-        tunnel_server = HTTPTransportServer(host="127.0.0.1", port=0)
+        tunnel_server = HTTPServer(host="127.0.0.1", port=0)
 
         async def _ping(request: web.Request):
             del request
@@ -636,8 +636,8 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
             sandbox_pool,
             host="0.0.0.0",
             port=0,
-            lease_ttl_s=0.12,
-            reap_interval_s=0.04,
+            lease_ttl_s=0.35,
+            reap_interval_s=0.05,
         )
         async with sandbox_server:
             endpoint = f"http://127.0.0.1:{sandbox_server.port}"
@@ -658,7 +658,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                 assert res.observation["stdout"].strip() == "remote_ok"
 
                 # Simulate client crash without calling sess.close(): background reaper reclaims automatically.
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.5)
                 assert sandbox_pool.warm_count == 2
                 remote_pool._active_sessions.clear()
 
@@ -666,9 +666,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                 # the exact same EnvServer routes (/acquire, /put_file, /get_file, /step, /release).
                 import base64
 
-                from rlinf.scheduler.transport import HTTPTransportClient
-
-                async with HTTPTransportClient(endpoint) as raw_http:
+                async with HTTPClient(endpoint) as raw_http:
                     lease_resp = await raw_http.post_json(
                         "/acquire", {"name": "python_sandbox", "client_id": "ext-curl"}
                     )
@@ -743,7 +741,7 @@ def test_openenv_adapter_and_manifest_parsing(tmp_path):
     assert manifest.env_vars == {"MODE": "test"}
 
     async def _run():
-        mock_openenv = HTTPTransportServer(host="127.0.0.1", port=0)
+        mock_openenv = HTTPServer(host="127.0.0.1", port=0)
         steps = {"count": 0}
 
         async def _reset(request: web.Request):
@@ -1009,24 +1007,16 @@ def test_env_server_resident_reattach_plain_http_json_and_transport_parity(tmp_p
                 )
 
             deadline = time.monotonic() + 5.0
-            if server._http._shm_pool is not None:
-                while (
-                    len(server._http._shm_pool._allocated) > 0
-                    and time.monotonic() < deadline
-                ):
-                    await asyncio.sleep(0.02)
-                assert len(server._http._shm_pool._allocated) == 0
+            while len(server._http._connections) > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert len(server._http._connections) == 0
 
-            # 2. Client B re-attaches to the SAME warm resident server via explicit TCP stream.
-            from rlinf.scheduler.transport import HTTPTransportClient
-
-            async with HTTPTransportClient(
-                server.url, transport="tcp-stream"
-            ) as tcp_cli:
-                obs_b = await tcp_cli.post_frame("/reset", {"batch": True})
-                assert tcp_cli.active_transport == "tcp-stream"
+            # 2. Client B re-attaches to the SAME warm resident server via WebSocket stream.
+            async with HTTPClient(server.url, transport="ws-stream") as ws_cli:
+                obs_b = await ws_cli.post_frame("/reset", {"batch": True})
+                assert ws_cli.negotiated_transport == "ws-stream"
                 assert torch.equal(obs_b["state"], obs_a["state"])
-                out_b = await tcp_cli.post_frame(
+                out_b = await ws_cli.post_frame(
                     "/step",
                     {"batch": True, "actions": torch.ones((4, 6), dtype=torch.float32)},
                 )
