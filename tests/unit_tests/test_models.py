@@ -4633,6 +4633,132 @@ def test_cosmos3_sglang_response_keeps_every_env_in_input_order():
     assert torch.all(actions[1, :, 6] == 0.5)
 
 
+def test_select_env_rows_and_infer_batch_size_support_ndarray():
+    from rlinf.models.embodiment.sglang_adapter import select_env_rows
+    from rlinf.utils.obs_compression import infer_obs_batch_size
+
+    env_obs = {
+        "main_images": np.arange(12, dtype=np.uint8).reshape(4, 3),
+        "task_descriptions": ["t0", "t1", "t2", "t3"],
+    }
+    assert infer_obs_batch_size(env_obs) == 4
+    sliced = select_env_rows(env_obs, [3, 1])
+    assert isinstance(sliced["main_images"], np.ndarray)
+    assert np.array_equal(
+        sliced["main_images"], np.array([[9, 10, 11], [3, 4, 5]], dtype=np.uint8)
+    )
+    assert sliced["task_descriptions"] == ["t3", "t1"]
+
+
+def test_dreamzero_sglang_adapter_orders_by_input_index_and_per_env_reset_mask(
+    monkeypatch,
+):
+    import importlib.util
+
+    from rlinf.models.embodiment.sglang_adapter import RequestContext
+
+    dz_path = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf"
+        / "models"
+        / "embodiment"
+        / "dreamzero"
+        / "sglang_adapter.py"
+    )
+    dz_spec = importlib.util.spec_from_file_location(
+        "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_path
+    )
+    dz_module = importlib.util.module_from_spec(dz_spec)
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_module
+    )
+    dz_spec.loader.exec_module(dz_module)
+    DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
+
+    adapter = DreamZeroSGLangAdapter.__new__(DreamZeroSGLangAdapter)
+    adapter.rank = 0
+    adapter._model = "dreamzero"
+    adapter._seed = 7
+    adapter._unapply = lambda actions, _obs: actions
+    adapter._actions_from_unapply = lambda actions: actions.numpy()
+
+    payload = adapter._build_payload(
+        {
+            "state": np.zeros((3, 1, 7), dtype=np.float32),
+            "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+        },
+        RequestContext(mode="eval", stage_id=0, reset=[False, True, False]),
+    )
+    assert payload["parameters"]["reset_mask"] == [False, True, False]
+
+    with pytest.raises(ValueError, match="reset_mask length"):
+        adapter._build_payload(
+            {
+                "state": np.zeros((3, 1, 7), dtype=np.float32),
+                "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+            },
+            RequestContext(mode="eval", stage_id=0, reset=[True, False]),
+        )
+
+    actions, _ = adapter.decode_response(
+        {
+            "data": [
+                {"input_index": 1, "action": {"values": np.full((2, 7), 2.0)}},
+                {"input_index": 0, "action": {"values": np.full((2, 7), 1.0)}},
+            ]
+        },
+        converted_obs={},
+        mode="eval",
+    )
+    assert actions.shape == (2, 2, 7)
+    assert torch.all(actions[0] == 1.0)
+    assert torch.all(actions[1] == 2.0)
+
+
+def test_cosmos3_validate_training_rejects_omitted_ema_enabled():
+    from rlinf.models.embodiment.cosmos3.sglang_adapter import Cosmos3SGLangAdapter
+
+    model_cfg = {
+        "model_type": "cosmos3",
+        "model_variant": "edge",
+        "num_action_chunks": 16,
+        "action_dim": 7,
+        "raw_action_dim": 10,
+        "action_mode": "frame_wise_relative",
+        "domain_name": "libero",
+        "domain_id": None,
+        "action_view_point": "ego_view",
+        "action_normalization": "quantile_rot",
+        "action_stats_path": "/tmp/stats.json",
+        "size": [256, 256],
+        "resolution": "256",
+        "num_frames": 1,
+        "fps": 20,
+        "action_fps": 20,
+        "num_inference_steps": 30,
+        "shift": 10.0,
+        "noise_level": 0.7,
+        "prompt_bytes": 128,
+        "tokenizer_path": "/tmp/tok",
+    }
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "embodied_nft",
+                "nft_xcur_source": "resample",
+                "nft_target_space": "x0",
+                "entropy_bonus": 0,
+                "kl_beta": 0,
+            },
+            "actor": {"model": dict(model_cfg)},
+            "rollout": {"model": dict(model_cfg)},
+        }
+    )
+    with pytest.raises(ValueError, match="ema_enabled=false"):
+        Cosmos3SGLangAdapter.validate_training(cfg)
+
+
 # --- OpenWAM checkpoint export ---------------------------------------------
 
 

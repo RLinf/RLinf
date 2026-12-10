@@ -90,6 +90,8 @@ class EmbodiedEntry:
             raise ValueError("session_server.max_concurrent_requests must be positive")
         if not self._only_eval and self._http_max_retries != 0:
             raise ValueError("Embodied SGLang training requires http_max_retries=0")
+        self._encode_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
+        self._http_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
 
         if adapter is not None:
             self.adapter = adapter
@@ -135,13 +137,19 @@ class EmbodiedEntry:
                 paths.append(train_path)
         return paths
 
+    @staticmethod
+    def _slice_reset(reset: bool | list[bool], indices: list[int]) -> bool | list[bool]:
+        if isinstance(reset, list):
+            return [bool(reset[index]) for index in indices]
+        return reset
+
     async def predict(
         self,
         env_obs: dict[str, Any],
         *,
         mode: Literal["train", "eval"] = "eval",
         stage_id: Optional[int] = None,
-        reset: bool = False,
+        reset: bool | list[bool] = False,
         routing_key: Optional[int] = None,
         caller_rank: Optional[int] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -182,8 +190,15 @@ class EmbodiedEntry:
             prepared = []
             for group in groups:
                 group_obs = select_env_rows(env_obs, group)
+                group_context = RequestContext(
+                    mode=mode,
+                    stage_id=stage_id,
+                    reset=self._slice_reset(reset, group),
+                    routing_key=routing_key,
+                    caller_rank=caller_rank,
+                )
                 request_context = self.adapter.prepare_request_context(
-                    group_obs, base_context
+                    group_obs, group_context
                 )
                 prepared.append(
                     (
@@ -214,7 +229,7 @@ class EmbodiedEntry:
                     mode=mode,
                     shard_id=shard_id,
                     stage_id=stage_id,
-                    reset=reset,
+                    reset=self._slice_reset(reset, indices),
                     routing_key=routing_key,
                     caller_rank=caller_rank,
                 )
@@ -250,7 +265,7 @@ class EmbodiedEntry:
         obs: dict[str, Any],
         *,
         stage_id: Optional[int] = None,
-        reset: bool = False,
+        reset: bool | list[bool] = False,
         routing_key: Optional[int] = None,
         caller_rank: Optional[int] = None,
     ) -> torch.Tensor:
@@ -394,13 +409,14 @@ class EmbodiedEntry:
         mode: Literal["train", "eval"],
         request_context: RequestContext,
     ) -> tuple[dict[str, Any], Any]:
-        """Run adapter encoding off the event loop to overlap CPU work with HTTP I/O."""
-        return await asyncio.to_thread(
-            self.adapter.encode_request,
-            env_obs,
-            mode,
-            request_context,
-        )
+        """Run adapter encoding off the event loop with per-server concurrency bound."""
+        async with self._encode_semaphore:
+            return await asyncio.to_thread(
+                self.adapter.encode_request,
+                env_obs,
+                mode,
+                request_context,
+            )
 
     async def _send_request(
         self,
@@ -411,15 +427,16 @@ class EmbodiedEntry:
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Post a prepared adapter payload over HTTP and decode the response."""
         endpoint = self.adapter.endpoint_spec(mode)
-        response = await client.async_post(
-            endpoint.path,
-            payload,
-            msgpack=endpoint.request_msgpack,
-            response_msgpack=endpoint.response_msgpack,
-            timeout_s=self._http_timeout_s,
-            max_retries=self._http_max_retries,
-            retry_backoff_s=self._http_retry_backoff_s,
-        )
+        async with self._http_semaphore:
+            response = await client.async_post(
+                endpoint.path,
+                payload,
+                msgpack=endpoint.request_msgpack,
+                response_msgpack=endpoint.response_msgpack,
+                timeout_s=self._http_timeout_s,
+                max_retries=self._http_max_retries,
+                retry_backoff_s=self._http_retry_backoff_s,
+            )
         return self.adapter.decode_response(response, state, mode)
 
     async def _dispatch_prepared_requests(
@@ -436,17 +453,11 @@ class EmbodiedEntry:
                 outputs.append(await self._send_request(client, payload, state, mode))
             return outputs
 
-        concurrency = min(self._max_concurrent_requests, len(prepared))
-        encode_semaphore = asyncio.Semaphore(concurrency)
-        http_semaphore = asyncio.Semaphore(concurrency)
-
         async def _run_request(client, group_obs, request_context):
-            async with encode_semaphore:
-                payload, state = await self._encode_request(
-                    group_obs, mode, request_context
-                )
-            async with http_semaphore:
-                return await self._send_request(client, payload, state, mode)
+            payload, state = await self._encode_request(
+                group_obs, mode, request_context
+            )
+            return await self._send_request(client, payload, state, mode)
 
         return await asyncio.gather(
             *(

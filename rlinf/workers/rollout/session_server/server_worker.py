@@ -72,8 +72,8 @@ class SessionServerWorker(Worker):
       OpenAI ``/v1/chat/completions`` over FastAPI + uvicorn, emitting
       :class:`PayloadPart` records through :class:`PayloadWriter`.
     - **Embodied mode**: mounts :class:`EmbodiedEntry` + ``SGLangEmbodiedAdapter``
-      and serves concurrent :class:`EmbodiedInferRequest` RPCs over channels (or
-      HTTP), emitting ``PolicyPart`` and ``EnvPart`` records through
+      and serves concurrent :class:`EmbodiedInferRequest` RPCs over channels,
+      emitting ``PolicyPart`` and ``EnvPart`` records through
       :class:`PayloadWriter`.
     """
 
@@ -713,7 +713,7 @@ class SessionServerWorker(Worker):
         obs: dict[str, Any],
         *,
         stage_id: Optional[int] = None,
-        reset: bool = False,
+        reset: bool | list[bool] = False,
         routing_key: Optional[int] = None,
         caller_rank: Optional[int] = None,
     ) -> Any:

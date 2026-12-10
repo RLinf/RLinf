@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Literal, Optional
 
+import numpy as np
 import torch
 from omegaconf import DictConfig
 
@@ -154,6 +155,8 @@ class EmbodiedRolloutRouterWorker(Worker):
                 merged[key] = None
             elif isinstance(first, torch.Tensor):
                 merged[key] = torch.cat(values, dim=0)
+            elif isinstance(first, np.ndarray):
+                merged[key] = np.concatenate(values, axis=0)
             elif isinstance(first, list):
                 merged[key] = [item for value in values for item in value]
             else:

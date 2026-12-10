@@ -98,7 +98,7 @@ class EmbodiedInferRequest:
     policy_input: Optional[PolicyInput] = None
     obs: Optional[dict[str, Any]] = None
     stage_id: Optional[int] = None
-    reset: bool = False
+    reset: bool | list[bool] = False
     routing_key: Optional[int] = None
     caller_rank: Optional[int] = None
 
@@ -222,7 +222,7 @@ class SessionProxy:
         obs: dict[str, Any],
         *,
         stage_id: Optional[int] = None,
-        reset: bool = False,
+        reset: bool | list[bool] = False,
         routing_key: Optional[int] = None,
     ) -> torch.Tensor:
         raise NotImplementedError
@@ -395,7 +395,7 @@ class ChannelSessionProxy(SessionProxy):
         obs: dict[str, Any],
         *,
         stage_id: Optional[int] = None,
-        reset: bool = False,
+        reset: bool | list[bool] = False,
         routing_key: Optional[int] = None,
     ) -> torch.Tensor:
         request = EmbodiedInferRequest(

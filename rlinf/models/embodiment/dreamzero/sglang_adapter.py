@@ -134,9 +134,17 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
             data = resp["data"]
             if not data:
                 raise IndexError("empty data list")
+            indexed = sorted(
+                enumerate(data),
+                key=lambda pair: (
+                    pair[1].get("input_index", pair[1].get("index", pair[0]))
+                    if isinstance(pair[1], Mapping)
+                    else pair[0]
+                ),
+            )
             items = [
                 torch.as_tensor(entry["action"]["values"], dtype=torch.float32)
-                for entry in data
+                for _, entry in indexed
             ]
         except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeError(
@@ -340,8 +348,17 @@ class DreamZeroSGLangAdapter(SGLangEmbodiedAdapter):
             f"rlinf-eval-{caller_tag}-s{shard_id}-stage{stage_id}-slot{i}"
             for i in range(batch_size)
         ]
-        reset = bool(context.reset)
-        reset_mask = [reset] * batch_size
+        if isinstance(context.reset, Sequence) and not isinstance(
+            context.reset, (str, bytes)
+        ):
+            if len(context.reset) != batch_size:
+                raise ValueError(
+                    f"DreamZero reset_mask length ({len(context.reset)}) "
+                    f"must match batch_size ({batch_size})."
+                )
+            reset_mask = [bool(flag) for flag in context.reset]
+        else:
+            reset_mask = [bool(context.reset)] * batch_size
         return {
             "model": self._model,
             "input": {

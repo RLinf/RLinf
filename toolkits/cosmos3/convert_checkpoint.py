@@ -255,9 +255,11 @@ def step1_strip_omni_prefix(src: str, out: str) -> str:
     sd = torch.load(src, map_location="cpu", weights_only=False)
     print(f"Loaded {len(sd)} keys")
 
-    stripped = {
-        (k[5:] if k.startswith("omni.") else k): v.contiguous() for k, v in sd.items()
-    }
+    stripped = {}
+    for raw_name, tensor in sd.items():
+        clean_name = _mapping_module.strip_wrapper_prefixes(raw_name)
+        key = clean_name[5:] if clean_name.startswith("omni.") else clean_name
+        stripped[key] = tensor.contiguous()
     print(f"Stripped to {len(stripped)} keys (e.g. {list(stripped)[:3]})")
 
     dst = os.path.join(out_dir, "model.safetensors")
@@ -339,10 +341,12 @@ def step4_convert_to_diffusers(hf_dir: str, out: str) -> str:
     # convert_model_to_diffusers writes a non-standard _class_name; set the
     # pipeline class diffusers expects.
     index = os.path.join(out_dir, "model_index.json")
-    data = json.load(open(index))
+    with open(index) as fp:
+        data = json.load(fp)
     if data.get("_class_name") != PIPELINE_CLASS:
         data["_class_name"] = PIPELINE_CLASS
-        json.dump(data, open(index, "w"), indent=2)
+        with open(index, "w") as fp:
+            json.dump(data, fp, indent=2)
         print(f"Set _class_name={PIPELINE_CLASS} in {index}")
     return out_dir
 

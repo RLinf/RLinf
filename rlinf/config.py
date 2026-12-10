@@ -3416,6 +3416,13 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             "session_server.enable currently requires session_server.transport "
             f"'http' for agentic tasks, found {cfg.session_server.transport!r}."
         )
+    if cfg.session_server.max_concurrent_requests is not None:
+        raise ValueError(
+            "session_server.max_concurrent_requests is only used by embodied "
+            "SGLang tasks; leave it unset (null) for agentic tasks and control "
+            "concurrency via rollout_buffer.max_inflight_groups, found "
+            f"{cfg.session_server.max_concurrent_requests!r}."
+        )
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
             "session_server.enable requires runner.async_mode: only the "

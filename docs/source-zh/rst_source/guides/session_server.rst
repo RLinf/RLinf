@@ -208,7 +208,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 单次转发超时（含权重同步暂停）；超时终止训练。
       * - ``max_concurrent_requests``
         - ``null``
-        - 可选的单 server 在途请求并发上限（``>= 1``）。设为 ``null`` 时，Agentic 任务不限制并发，具身任务按 rollout worker 数量与数据并行度自动计算（至少为 2）。
+        - 具身 SGLang 任务的单 server 编码与后端 HTTP 并发上限（``>= 1``；设为 ``null`` 时按 rollout worker 数量与数据并行度自动计算，至少为 2）。Agentic 任务不使用此项，并发由 ``rollout_buffer.max_inflight_groups`` 控制。
       * - ``http_max_retries`` / ``http_retry_backoff_s``
         - ``0``\ （训练）/ ``5``\ （评测）；``1.0`` 秒
         - 具身后端 HTTP 请求的重试次数与退避间隔；RL 训练保持 ``http_max_retries: 0``。

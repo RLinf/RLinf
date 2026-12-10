@@ -3881,6 +3881,8 @@ def test_env_worker_proxy_train_eval_and_prefetch():
         worker._timer_metrics = {}
         worker.worker_timer = lambda *args, **kwargs: contextlib.nullcontext()
         worker._session_proxy = None
+        worker._interact_task = None
+        worker._interact_future = None
         worker._eval_future = None
         worker._pending_proxy_tasks = {}
         worker._pending_proxy_commits = []
@@ -5882,6 +5884,8 @@ def test_embodied_session_server_single_env_non_grouped_pins_by_rank():
 def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
     import contextlib
 
+    pytest.importorskip("gymnasium")
+
     from rlinf.data.schema.embodied_types import EnvOutput, PolicyInput
     from rlinf.envs.layout import EnvAssignment
     from rlinf.scheduler.hardware import AcceleratorType
@@ -5912,6 +5916,8 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
         worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
         worker.log_info = lambda msg: None
         worker.should_stop = False
+        worker._interact_task = None
+        worker._interact_future = None
         worker._eval_future = None
         worker._pending_proxy_tasks = {}
         worker._pending_proxy_commits = []
@@ -6161,5 +6167,224 @@ def test_env_worker_cooperative_stop_cancels_inflight_proxy_eval_and_commits():
             await interact_task
         assert worker._interact_future is None
         assert worker._session_proxy is None
+
+    asyncio.run(_run())
+
+
+def test_agentic_session_server_rejects_max_concurrent_requests():
+    from omegaconf import OmegaConf
+
+    from rlinf.config import validate_session_server_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "async_mode": True},
+            "actor": {"training_backend": "fsdp"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+                "pause_mode": "retract",
+            },
+            "agentloop": {"agentic_tokenizer": "default"},
+            "session_server": {
+                "enable": True,
+                "max_concurrent_requests": 4,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="only used by embodied SGLang tasks"):
+        validate_session_server_cfg(cfg)
+
+
+def test_embodied_entry_bounds_concurrency_across_concurrent_predict_calls():
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
+    )
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
+
+    class _Adapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec(path="/v1/actions/generations")
+
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
+            return {"obs": env_obs["state"].tolist()}, None
+
+        def decode_response(self, response, state, mode="eval"):
+            del state, mode
+            return torch.tensor(response["actions"], dtype=torch.float32), {}
+
+    active_http = 0
+    peak_http = 0
+
+    class _Client:
+        async def async_post(self, path, payload, **kwargs):
+            nonlocal active_http, peak_http
+            del path, kwargs
+            active_http += 1
+            peak_http = max(peak_http, active_http)
+            try:
+                await asyncio.sleep(0.02)
+                return {"actions": [[0.0] for _ in payload["obs"]]}
+            finally:
+                active_http -= 1
+
+    client = _Client()
+    cfg = OmegaConf.create({"rollout": {}})
+    entry = EmbodiedEntry(
+        cfg,
+        rank=0,
+        select_backend_client=lambda _idx: client,
+        backend_client_count=lambda: 1,
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 1,
+        record_forward=lambda _dt, _cnt: None,
+        only_eval=True,
+        max_concurrent_requests=2,
+        adapter=_Adapter(),
+    )
+
+    async def _run():
+        obs = {"state": torch.zeros(1, 2)}
+        await asyncio.gather(*(entry.predict(obs, mode="eval") for _ in range(6)))
+
+    asyncio.run(_run())
+    assert peak_http == 2
+
+
+def test_env_worker_eval_proxy_per_env_reset_and_early_stop_with_auto_reset():
+    import contextlib
+
+    pytest.importorskip("gymnasium")
+
+    from omegaconf import OmegaConf
+
+    from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
+    from rlinf.envs.layout import EnvAssignment
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    async def _run():
+        cfg = OmegaConf.create(
+            {
+                "env": {
+                    "group_name": "EnvGroup",
+                    "eval": {
+                        "total_num_envs": 2,
+                        "max_steps_per_rollout_epoch": 8,
+                        "auto_reset": True,
+                        "early_stop_on_done": True,
+                    },
+                },
+                "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            }
+        )
+        worker = EnvWorker.__new__(EnvWorker)
+        worker.cfg = cfg
+        worker._rank = 0
+        worker._cluster_node_rank = 0
+        worker._world_size = 1
+        worker._group_name = "EnvGroup"
+        worker._accelerator_type = AcceleratorType.NO_ACCEL
+        worker._timer_metrics = {}
+        worker.worker_timer = lambda *a, **k: contextlib.nullcontext()
+        worker.log_info = lambda msg: None
+        worker.should_stop = False
+        worker._interact_task = None
+        worker._interact_future = None
+        worker._eval_future = None
+        worker._pending_proxy_tasks = {}
+        worker._pending_proxy_commits = []
+        worker._active_proxy_eval_tasks = {}
+        worker.stage_num = 1
+        worker.eval_rollout_epoch = 2
+        worker.n_eval_chunk_steps = 2
+        worker.model_cfg = OmegaConf.create({"num_action_chunks": 4})
+        worker.eval_num_envs_per_stage = 2
+        worker.eval_enable_offload = False
+        worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
+        worker.obs_compression_cfg = None
+        worker.eval_assignment = EnvAssignment(
+            name=None, cfg=cfg.env.eval, rank=0, world_size=1
+        )
+        worker._build_rollout_input_data = lambda batch: batch
+        worker._consume_action_payload = lambda payload, _env: payload
+        worker.finish_rollout = lambda mode="eval": None
+
+        recorded_resets: list[bool | list[bool]] = []
+        reset_calls = 0
+
+        class _Proxy:
+            async def embodied_eval(self, obs, *, stage_id=0, reset=False):
+                del obs, stage_id
+                recorded_resets.append(reset)
+                return torch.zeros(2, 4, 7)
+
+            async def aclose(self):
+                return None
+
+        class _Env:
+            supports_cooperative_stop = False
+
+            def reset(self):
+                nonlocal reset_calls
+                reset_calls += 1
+                return {"state": torch.zeros(2, 2)}, {}
+
+        step_idx = 0
+
+        def _eval_step(_actions, _stage_id):
+            nonlocal step_idx
+            step_idx += 1
+            if step_idx == 1:
+                # Epoch 0 step 0: env 0 done, env 1 still running -> triggers early_stop_on_done
+                dones = torch.tensor([[True], [False]])
+                return (
+                    EnvOutput(
+                        obs={"state": torch.zeros(2, 2)},
+                        final_obs={"state": torch.zeros(2, 2)},
+                        transition=EnvTransition(dones=dones),
+                    ),
+                    {},
+                )
+            if step_idx == 2:
+                # Epoch 1 step 0: neither env done -> submits step 1 with [False, False]
+                dones = torch.tensor([[False], [False]])
+                return (
+                    EnvOutput(
+                        obs={"state": torch.zeros(2, 2)},
+                        transition=EnvTransition(dones=dones),
+                    ),
+                    {},
+                )
+            # Epoch 1 step 1: env 1 done
+            dones = torch.tensor([[False], [True]])
+            return (
+                EnvOutput(
+                    obs={"state": torch.zeros(2, 2)},
+                    final_obs={"state": torch.zeros(2, 2)},
+                    transition=EnvTransition(dones=dones),
+                ),
+                {},
+            )
+
+        worker._session_proxy = _Proxy()
+        worker.eval_env_list = [_Env()]
+        worker.env_evaluate_step = _eval_step
+
+        await worker.evaluate()
+        assert reset_calls == 2
+        assert recorded_resets == [True, True, False]
+
+        # When early_stop_on_done=False and only one env finishes, emit a per-env mask.
+        recorded_resets.clear()
+        step_idx = 0
+        cfg.env.eval.early_stop_on_done = False
+        worker.eval_rollout_epoch = 1
+        worker.n_eval_chunk_steps = 2
+        await worker.evaluate()
+        assert recorded_resets == [True, [True, False]]
 
     asyncio.run(_run())

@@ -27,6 +27,7 @@ An adapter whose server cannot batch every env together also defines
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
+import numpy as np
 import torch
 
 from rlinf.config import SupportedModel
@@ -51,7 +52,7 @@ class RequestContext:
     mode: Literal["train", "eval"] = "eval"
     shard_id: Optional[int] = None
     stage_id: Optional[int] = None
-    reset: bool = False
+    reset: bool | list[bool] = False
     routing_key: Optional[int] = None
     caller_rank: Optional[int] = None
     extra: dict[str, Any] = field(default_factory=dict)
@@ -152,6 +153,12 @@ def select_env_rows(env_obs: dict[str, Any], indices: list[int]) -> dict[str, An
         ):
             index = torch.as_tensor(indices, dtype=torch.long, device=value.device)
             selected[key] = value.index_select(0, index)
+        elif (
+            isinstance(value, np.ndarray)
+            and value.ndim > 0
+            and value.shape[0] == batch_size
+        ):
+            selected[key] = value[indices]
         elif isinstance(value, list) and len(value) == batch_size:
             selected[key] = [value[i] for i in indices]
         else:

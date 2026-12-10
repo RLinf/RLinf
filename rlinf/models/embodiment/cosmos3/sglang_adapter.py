@@ -158,7 +158,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
                 raise ValueError(
                     f"Cosmos3 actor and rollout must use the same model.{key}"
                 )
-        if model_cfg.get("ema_enabled", False):
+        if model_cfg.get("ema_enabled", True):
             raise ValueError("Cosmos3 SGLang RL requires ema_enabled=false")
         if model_cfg.get("domain_id") is not None:
             raise ValueError(

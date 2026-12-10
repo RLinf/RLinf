@@ -21,7 +21,8 @@ import os
 import signal
 import threading
 import time
-from typing import Callable, Optional
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional
 
 import requests
 
@@ -405,8 +406,6 @@ class SGLangServerProcess:
             f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')}"
         )
 
-        _pin_bundled_cudart()
-
         ctx = mp.get_context("spawn")
         parent_pipe, child_pipe = ctx.Pipe(duplex=False)
         self._ready_pipe = parent_pipe
@@ -427,7 +426,8 @@ class SGLangServerProcess:
                 },
                 daemon=False,
             )
-            proc.start()
+            with _pin_bundled_cudart():
+                proc.start()
             self._server_proc = proc
             self._server_port = http_port
         except BaseException:
@@ -629,25 +629,39 @@ def _assert_sglang_supports_rlinf_patch() -> None:
     )
 
 
-def _pin_bundled_cudart() -> None:
-    """Prepend torch's bundled CUDA runtime to ``LD_LIBRARY_PATH``.
+@contextmanager
+def _pin_bundled_cudart() -> Iterator[None]:
+    """Temporarily prepend torch's bundled CUDA runtime to ``LD_LIBRARY_PATH``.
 
     With ``enable_memory_saver``, sglang LD_PRELOADs a torch_memory_saver
     hook that has no RUNPATH, so it would otherwise resolve libcudart via
     ld.so.cache to the (older) system CUDA and crash torch with
     "undefined symbol: cudaGetDriverEntryPointByVersion". LD_LIBRARY_PATH
-    is searched before ld.so.cache; the spawned child inherits it.
+    is searched before ld.so.cache; scoping it to child spawn ensures the
+    child inherits it at exec time without mutating the parent process
+    environment permanently.
     """
+    previous = os.environ.get("LD_LIBRARY_PATH")
+    updated = False
     try:
         import nvidia.cuda_runtime
 
         _cudart_lib = os.path.join(os.path.dirname(nvidia.cuda_runtime.__file__), "lib")
         existing_paths = [
             path
-            for path in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+            for path in (previous or "").split(os.pathsep)
             if path and path != _cudart_lib
         ]
         os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([_cudart_lib, *existing_paths])
+        updated = True
     except ImportError:
         # torch built against system/conda CUDA (no bundled runtime).
         pass
+    try:
+        yield
+    finally:
+        if updated:
+            if previous is None:
+                os.environ.pop("LD_LIBRARY_PATH", None)
+            else:
+                os.environ["LD_LIBRARY_PATH"] = previous

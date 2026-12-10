@@ -83,9 +83,6 @@ class EnvWorker(Worker):
     collect_final_values = True
     should_stop = False
     _session_proxy = None
-    _interact_task: asyncio.Task | None = None
-    _interact_future: asyncio.Future | None = None
-    _eval_future: asyncio.Future | None = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -1608,7 +1605,24 @@ class EnvWorker(Worker):
             obs = env_batch["obs"]
             if is_compression_enabled(self.obs_compression_cfg):
                 obs = compress_obs(obs, self.obs_compression_cfg)
-            reset = force_reset or (env_batch.get("final_obs") is not None)
+            if force_reset:
+                reset: bool | list[bool] = True
+            elif env_output.dones is not None:
+                dones_tensor = torch.as_tensor(env_output.dones, dtype=torch.bool)
+                per_env_done = (
+                    dones_tensor.any(dim=tuple(range(1, dones_tensor.ndim)))
+                    if dones_tensor.ndim > 1
+                    else dones_tensor
+                )
+                done_list = [bool(flag) for flag in per_env_done.cpu().tolist()]
+                if not any(done_list):
+                    reset = False
+                elif all(done_list):
+                    reset = True
+                else:
+                    reset = done_list
+            else:
+                reset = env_batch.get("final_obs") is not None
             return asyncio.create_task(
                 self._session_proxy.embodied_eval(
                     obs,
@@ -1626,7 +1640,11 @@ class EnvWorker(Worker):
                 if self.should_stop:
                     eval_stopped = True
                     break
-                if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
+                if (
+                    not self.eval_assignment.cfg.auto_reset
+                    or eval_rollout_epoch == 0
+                    or not pending_eval
+                ):
                     for stage_id in range(self.stage_num):
                         self.eval_env_list[stage_id].is_start = True
                         self.eval_prev_done[stage_id] = torch.zeros(

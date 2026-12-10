@@ -3561,13 +3561,15 @@ def test_embodied_sglang_process_reports_child_error_and_closes_ready_pipe(monke
             del args, kwargs
             return _FailingProc()
 
+    import contextlib
+
     from packaging.version import parse as parse_version
 
     import rlinf.workers.rollout.sglang as sglang_pkg
 
     monkeypatch.setattr(sglang_pkg, "package_version", parse_version("0.5.19"))
     monkeypatch.setattr(proc_mod.mp, "get_context", lambda method: _FakeCtx())
-    monkeypatch.setattr(proc_mod, "_pin_bundled_cudart", lambda: None)
+    monkeypatch.setattr(proc_mod, "_pin_bundled_cudart", contextlib.nullcontext)
     monkeypatch.setattr(
         proc_mod,
         "_assert_embodied_sglang_supports_rlinf_patch",

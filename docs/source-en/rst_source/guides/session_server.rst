@@ -208,7 +208,7 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Per-request timeout including weight-sync pauses; exceeding fails the run.
       * - ``max_concurrent_requests``
         - ``null``
-        - Optional per-server cap on concurrent in-flight requests (``>= 1``). With ``null``, agentic tasks are unlimited and embodied tasks auto-derive a limit from the rollout worker count and data-parallel size (at least 2).
+        - Per-server cap on concurrent encoding and backend HTTP calls for embodied SGLang tasks (``>= 1``; ``null`` auto-derives a limit from the rollout worker count and data-parallel size, at least 2). Unused by agentic tasks, which bound concurrency via ``rollout_buffer.max_inflight_groups``.
       * - ``http_max_retries`` / ``http_retry_backoff_s``
         - ``0`` (train) / ``5`` (eval); ``1.0`` s
         - Retry limit and backoff for embodied backend HTTP calls; RL training keeps ``http_max_retries: 0``.
