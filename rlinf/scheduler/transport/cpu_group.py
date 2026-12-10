@@ -1,0 +1,758 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Zero-Gloo CPU tensor transport group shared by CollectiveGroup and transport.
+
+Implements in-place point-to-point ``send``/``recv`` and N-rank binomial-tree
+``broadcast`` for contiguous CPU tensors without creating ``ProcessGroupGloo``
+instances:
+
+* **Same-host large tensors** (``>= shm_threshold_bytes``): zero-socket-copy
+  POSIX :class:`SHMBufferPool` transfer with immediate completion ack.
+* **Small tensors and cross-host transfers**: zero-copy blocking ``sendmsg`` /
+  ``recv_into`` directly between caller tensor storage over tuned persistent
+  ``TCP_NODELAY`` (or same-host UDS) sockets.
+"""
+
+from __future__ import annotations
+
+import atexit
+import contextlib
+import json
+import logging
+import os
+import queue
+import socket
+import struct
+import tempfile
+import threading
+import time
+import uuid
+import weakref
+from datetime import timedelta
+from typing import Any
+
+import torch
+from torch.futures import Future
+
+from .shm import SHMBufferPool, SHMTensorRef
+from .stream import (
+    _recv_exact_into_blocking,
+    _send_chunks_blocking,
+    _tune_socket,
+    get_host_id,
+)
+
+_HANDSHAKE_STRUCT = struct.Struct("<4sIII")  # magic, src_rank, channel_id, role
+_HANDSHAKE_MAGIC = b"RLC1"
+
+# Wire packet header: mode (0=inline, 1=shm), pad, pool_name_len, nbytes, shm_offset
+_PACKET_HDR = struct.Struct("<BBHQQ")
+_MODE_INLINE = 0
+_MODE_SHM = 1
+
+_DEFAULT_SHM_THRESHOLD_BYTES = 256 * 1024
+_DEFAULT_SHM_POOL_BYTES = 64 * 1024 * 1024
+
+
+def _tensor_raw_view(tensor: torch.Tensor) -> tuple[torch.Tensor, memoryview]:
+    """Return a contiguous uint8 owner tensor and its raw byte ``memoryview``."""
+    if tensor.numel() == 0:
+        empty = torch.empty(0, dtype=torch.uint8)
+        return empty, memoryview(b"")
+    contig = tensor if tensor.is_contiguous() else tensor.contiguous()
+    u8 = contig.reshape(-1).view(torch.uint8)
+    return u8, memoryview(u8.numpy()).cast("B")
+
+
+class SocketDistWork:
+    """``dist.Work``-compatible async handle backed by a ``torch.futures.Future``."""
+
+    def __init__(self, future: Future) -> None:
+        """Wrap ``future`` so ``AsyncCollWork`` and ``.wait()`` work seamlessly."""
+        self._future = future
+
+    def wait(self, timeout: timedelta | None = None) -> bool:
+        """Block until the transfer finishes, re-raising any transport failure."""
+        del timeout
+        self._future.wait()
+        return True
+
+    def get_future(self) -> Future:
+        """Return the underlying ``torch.futures.Future``."""
+        return self._future
+
+    def is_completed(self) -> bool:
+        """Return ``True`` once the transfer future has settled."""
+        return self._future.done()
+
+
+class CPUTensorChannel:
+    """Single directional or collective CPU tensor channel in a :class:`CPUTensorGroup`.
+
+    Supports both direct synchronous execution and strict-FIFO asynchronous
+    execution (``async_op=True``) via a lazily started worker thread.
+    """
+
+    def __init__(
+        self,
+        *,
+        group: CPUTensorGroup,
+        channel_id: int,
+        role: int,
+        name: str,
+    ) -> None:
+        """Bind a channel to its owning :class:`CPUTensorGroup`.
+
+        Args:
+            group: Owning multi-rank CPU tensor group.
+            channel_id: Logical channel index (``0 .. num_channels - 1``).
+            role: Stream role discriminator (``0`` for P2P, ``1`` for broadcast).
+            name: Diagnostic group/channel name used in error logs.
+        """
+        self._group = group
+        self._channel_id = channel_id
+        self._role = role
+        self.group_name = name
+        self._queue_lock = threading.Lock()
+        self._queue: queue.Queue[tuple[Any, Future] | None] | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._last_future: Future | None = None
+
+    def _ensure_worker(self) -> queue.Queue[tuple[Any, Future] | None]:
+        if self._queue is None:
+            q: queue.Queue[tuple[Any, Future] | None] = queue.Queue()
+            self._queue = q
+            self._worker_thread = threading.Thread(
+                target=self._run_worker,
+                args=(q,),
+                name=f"rlinf-cpu-ch-{self._channel_id}-{self._role}",
+                daemon=True,
+            )
+            self._worker_thread.start()
+        return self._queue
+
+    @staticmethod
+    def _run_worker(q: queue.Queue[tuple[Any, Future] | None]) -> None:
+        while True:
+            item = q.get()
+            if item is None:
+                return
+            fn, fut = item
+            try:
+                fn()
+            except Exception as exc:
+                fut.set_exception(exc)
+            else:
+                fut.set_result(None)
+
+    def _run_sync(self, fn: Any) -> None:
+        # Drain any prior async work on this channel to preserve strict FIFO order.
+        with self._queue_lock:
+            prev = self._last_future
+        if prev is not None and not prev.done():
+            prev.wait()
+        fn()
+
+    def _submit_async(self, fn: Any) -> SocketDistWork:
+        fut: Future = Future()
+        with self._queue_lock:
+            q = self._ensure_worker()
+            self._last_future = fut
+            q.put((fn, fut))
+        return SocketDistWork(fut)
+
+    def broadcast(
+        self,
+        tensor: torch.Tensor,
+        *,
+        src: int,
+        async_op: bool = False,
+    ) -> SocketDistWork | None:
+        """Broadcast ``tensor`` in-place from ``src`` across all ranks on this channel.
+
+        When ``world_size == 2``, this performs a direct single-hop P2P transfer
+        from ``src`` to ``1 - src``. For larger groups, uses a binomial tree.
+
+        Args:
+            tensor: Pre-allocated CPU tensor (source on ``src``, destination elsewhere).
+            src: Group rank holding the source tensor.
+            async_op: If ``True``, execute on the channel's FIFO worker thread.
+
+        Returns:
+            :class:`SocketDistWork` when ``async_op=True``, else ``None``.
+        """
+        if self._group.world_size <= 1:
+            if async_op:
+                fut: Future = Future()
+                fut.set_result(None)
+                return SocketDistWork(fut)
+            return None
+
+        def _op() -> None:
+            self._group._execute_broadcast(
+                tensor,
+                src=src,
+                channel_id=self._channel_id,
+                role=self._role,
+            )
+
+        if async_op:
+            return self._submit_async(_op)
+        self._run_sync(_op)
+        return None
+
+    def close(self) -> None:
+        """Stop the optional async worker thread idempotently."""
+        with self._queue_lock:
+            q = self._queue
+            thread = self._worker_thread
+            self._queue = None
+            self._worker_thread = None
+        if q is not None:
+            q.put(None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+
+def _cleanup_resources(
+    listen_socks: list[socket.socket],
+    uds_path: str | None,
+    shm_pool_box: list[SHMBufferPool | None],
+) -> None:
+    for sock in listen_socks:
+        with contextlib.suppress(OSError):
+            sock.close()
+    if uds_path:
+        with contextlib.suppress(OSError):
+            os.unlink(uds_path)
+    if shm_pool_box and shm_pool_box[0] is not None:
+        with contextlib.suppress(Exception):
+            shm_pool_box[0].close()
+        shm_pool_box[0] = None
+
+
+class CPUTensorGroup:
+    """Multi-rank CPU tensor transport group replacing ``ProcessGroupGloo``.
+
+    Exchanges lightweight endpoint descriptors through a ``torch.distributed``
+    ``Store`` (reusing the CCL group's store when available) and lazily opens
+    persistent directional sockets per ``(src_rank, dst_rank, channel_id, role)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: Any,
+        rank: int,
+        world_size: int,
+        num_channels: int,
+        group_name: str,
+        timeout: timedelta,
+        local_ip: str = "127.0.0.1",
+        logger: logging.Logger | None = None,
+        shm_threshold_bytes: int = _DEFAULT_SHM_THRESHOLD_BYTES,
+        shm_pool_bytes: int = _DEFAULT_SHM_POOL_BYTES,
+    ) -> None:
+        """Initialize the CPU tensor group and exchange rank endpoints via ``store``.
+
+        Args:
+            store: Shared ``torch.distributed.Store`` for one-time endpoint discovery.
+            rank: Current rank in ``0 .. world_size - 1``.
+            world_size: Total ranks participating in this group.
+            num_channels: Number of independent concurrent channels.
+            group_name: Unique group identifier for store namespacing and logs.
+            timeout: Connection and socket I/O timeout.
+            local_ip: Advertised IP address reachable by remote peers.
+            logger: Optional logger for error diagnostics.
+            shm_threshold_bytes: Minimum tensor byte size offloaded into POSIX SHM
+                on same-host transfers.
+            shm_pool_bytes: Capacity of the lazily allocated sender SHM pool.
+        """
+        self.rank = rank
+        self.world_size = world_size
+        self.num_channels = num_channels
+        self.group_name = group_name
+        self._timeout_s = max(1.0, float(timeout.total_seconds()))
+        self._logger = logger or logging.getLogger(__name__)
+        self._shm_threshold_bytes = shm_threshold_bytes
+        self._shm_pool_bytes = shm_pool_bytes
+        self._host_id = get_host_id()
+        self._closed = False
+
+        self._lock = threading.Lock()
+        self._incoming_cond = threading.Condition(self._lock)
+        self._outgoing_conns: dict[tuple[int, int, int], socket.socket] = {}
+        self._incoming_conns: dict[tuple[int, int, int], socket.socket] = {}
+        self._attached_shm_pools: dict[str, SHMBufferPool] = {}
+        self._shm_lock = threading.Lock()
+        self._shm_pool_box: list[SHMBufferPool | None] = [None]
+        self._listen_socks: list[socket.socket] = []
+        self._accept_threads: list[threading.Thread] = []
+        self._uds_path: str | None = None
+        self._peer_endpoints: dict[int, dict[str, Any]] = {}
+
+        if world_size > 1:
+            self._start_listeners(local_ip)
+            self._exchange_endpoints(store)
+            self._finalizer = weakref.finalize(
+                self,
+                _cleanup_resources,
+                self._listen_socks,
+                self._uds_path,
+                self._shm_pool_box,
+            )
+            atexit.register(self.close)
+
+        self.send_channels: list[CPUTensorChannel] = [
+            CPUTensorChannel(
+                group=self,
+                channel_id=i,
+                role=0,
+                name=f"{group_name}_cpu_send_{i}",
+            )
+            for i in range(num_channels)
+        ]
+        self.recv_channels: list[CPUTensorChannel] = [
+            CPUTensorChannel(
+                group=self,
+                channel_id=i,
+                role=1,
+                name=f"{group_name}_cpu_recv_{i}",
+            )
+            for i in range(num_channels)
+        ]
+        self.collective_channels: list[CPUTensorChannel] = [
+            CPUTensorChannel(
+                group=self,
+                channel_id=i,
+                role=2,
+                name=f"{group_name}_cpu_collective_{i}",
+            )
+            for i in range(num_channels)
+        ]
+        if rank == 1 and world_size == 2:
+            # Mirror MultiChannelProcessGroup's rank-1 send/recv swap so rank 0's
+            # send channel (role=0) pairs with rank 1's recv channel (role=0),
+            # and rank 1's send channel (role=1) pairs with rank 0's recv channel.
+            self.send_channels, self.recv_channels = (
+                self.recv_channels,
+                self.send_channels,
+            )
+
+    @classmethod
+    def from_init_method(
+        cls,
+        *,
+        init_method: str,
+        rank: int,
+        world_size: int,
+        num_channels: int,
+        group_name: str,
+        timeout: timedelta,
+        local_ip: str = "127.0.0.1",
+        logger: logging.Logger | None = None,
+    ) -> CPUTensorGroup:
+        """Create a :class:`CPUTensorGroup` via ``torch.distributed.rendezvous``."""
+        from torch.distributed.distributed_c10d import PrefixStore, rendezvous
+
+        if world_size <= 1:
+            return cls(
+                store=None,
+                rank=rank,
+                world_size=world_size,
+                num_channels=num_channels,
+                group_name=group_name,
+                timeout=timeout,
+                local_ip=local_ip,
+                logger=logger,
+            )
+        rendezvous_iter = rendezvous(init_method, rank, world_size, timeout=timeout)
+        store, rank, world_size = next(rendezvous_iter)
+        store.set_timeout(timeout)
+        prefixed = PrefixStore(f"rlinf_cpu_{group_name}", store)
+        return cls(
+            store=prefixed,
+            rank=rank,
+            world_size=world_size,
+            num_channels=num_channels,
+            group_name=group_name,
+            timeout=timeout,
+            local_ip=local_ip,
+            logger=logger,
+        )
+
+    def _start_listeners(self, local_ip: str) -> None:
+        tcp_bind = (
+            "127.0.0.1" if local_ip in ("127.0.0.1", "localhost", "") else "0.0.0.0"
+        )
+        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _tune_socket(tcp_sock)
+        tcp_sock.bind((tcp_bind, 0))
+        tcp_sock.listen(128)
+        self._tcp_port = int(tcp_sock.getsockname()[1])
+        self._advertised_ip = (
+            local_ip if local_ip not in ("0.0.0.0", "") else "127.0.0.1"
+        )
+        self._listen_socks.append(tcp_sock)
+
+        # Optional same-host UDS listener for lowest-latency local transfers.
+        uds_path = os.path.join(
+            tempfile.gettempdir(),
+            f"rlinf_cg_{os.getpid()}_{uuid.uuid4().hex[:10]}.sock",
+        )
+        try:
+            uds_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            _tune_socket(uds_sock)
+            uds_sock.bind(uds_path)
+            uds_sock.listen(128)
+            self._uds_path = uds_path
+            self._listen_socks.append(uds_sock)
+        except OSError:
+            self._uds_path = None
+
+        for idx, lsock in enumerate(self._listen_socks):
+            t = threading.Thread(
+                target=self._accept_loop,
+                args=(lsock,),
+                name=f"rlinf-cpu-accept-{self.rank}-{idx}",
+                daemon=True,
+            )
+            self._accept_threads.append(t)
+            t.start()
+
+    def _accept_loop(self, listen_sock: socket.socket) -> None:
+        while not self._closed:
+            try:
+                conn, _ = listen_sock.accept()
+            except OSError:
+                break
+            try:
+                conn.settimeout(self._timeout_s)
+                _tune_socket(conn)
+                hdr = bytearray(_HANDSHAKE_STRUCT.size)
+                _recv_exact_into_blocking(conn, memoryview(hdr))
+                magic, src_rank, channel_id, role = _HANDSHAKE_STRUCT.unpack_from(
+                    hdr, 0
+                )
+                if magic != _HANDSHAKE_MAGIC:
+                    conn.close()
+                    continue
+                key = (src_rank, channel_id, role)
+                with self._incoming_cond:
+                    old = self._incoming_conns.get(key)
+                    if old is not None:
+                        with contextlib.suppress(OSError):
+                            old.close()
+                    self._incoming_conns[key] = conn
+                    self._incoming_cond.notify_all()
+            except Exception:
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+    def _exchange_endpoints(self, store: Any) -> None:
+        my_key = f"cpu_ep/{self.group_name}/{self.rank}"
+        my_val = json.dumps(
+            {
+                "host_id": self._host_id,
+                "ip": self._advertised_ip,
+                "port": self._tcp_port,
+                "uds": self._uds_path,
+            }
+        )
+        store.set(my_key, my_val)
+        for r in range(self.world_size):
+            if r == self.rank:
+                self._peer_endpoints[r] = json.loads(my_val)
+                continue
+            raw = store.get(f"cpu_ep/{self.group_name}/{r}")
+            text = (
+                raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            )
+            self._peer_endpoints[r] = json.loads(text)
+
+    def _get_or_create_shm_pool(self) -> SHMBufferPool:
+        with self._shm_lock:
+            pool = self._shm_pool_box[0]
+            if pool is None:
+                pool = SHMBufferPool.create(size_bytes=self._shm_pool_bytes)
+                self._shm_pool_box[0] = pool
+            return pool
+
+    def _get_peer_shm_pool(self, pool_name: str) -> SHMBufferPool:
+        with self._shm_lock:
+            pool = self._attached_shm_pools.get(pool_name)
+            if pool is None:
+                pool = SHMBufferPool.attach(pool_name)
+                self._attached_shm_pools[pool_name] = pool
+            return pool
+
+    def _get_outgoing_socket(
+        self,
+        dst_rank: int,
+        channel_id: int,
+        role: int,
+    ) -> socket.socket:
+        key = (dst_rank, channel_id, role)
+        with self._lock:
+            existing = self._outgoing_conns.get(key)
+            if existing is not None:
+                return existing
+
+        peer = self._peer_endpoints[dst_rank]
+        same_host = peer.get("host_id") == self._host_id
+        uds_path = peer.get("uds")
+        conn: socket.socket | None = None
+
+        if same_host and uds_path:
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(self._timeout_s)
+                _tune_socket(s)
+                s.connect(uds_path)
+                conn = s
+            except OSError:
+                conn = None
+
+        if conn is None:
+            target_ip = "127.0.0.1" if same_host else str(peer["ip"])
+            target_port = int(peer["port"])
+            deadline = time.monotonic() + self._timeout_s
+            last_err: OSError | None = None
+            while time.monotonic() < deadline:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    s.settimeout(
+                        min(self._timeout_s, max(0.5, deadline - time.monotonic()))
+                    )
+                    _tune_socket(s)
+                    s.connect((target_ip, target_port))
+                    s.settimeout(self._timeout_s)
+                    conn = s
+                    break
+                except OSError as exc:
+                    s.close()
+                    last_err = exc
+                    time.sleep(0.005)
+            if conn is None:
+                raise RuntimeError(
+                    f"Failed to connect CPU channel to rank {dst_rank} "
+                    f"({target_ip}:{target_port}): {last_err}"
+                )
+
+        hs = _HANDSHAKE_STRUCT.pack(_HANDSHAKE_MAGIC, self.rank, channel_id, role)
+        _send_chunks_blocking(conn, [hs])
+        with self._lock:
+            self._outgoing_conns[key] = conn
+        return conn
+
+    def _get_incoming_socket(
+        self,
+        src_rank: int,
+        channel_id: int,
+        role: int,
+    ) -> socket.socket:
+        key = (src_rank, channel_id, role)
+        deadline = time.monotonic() + self._timeout_s
+        with self._incoming_cond:
+            while key not in self._incoming_conns:
+                if self._closed:
+                    raise RuntimeError("CPUTensorGroup is closed.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for incoming CPU channel from rank {src_rank} "
+                        f"on group {self.group_name}."
+                    )
+                self._incoming_cond.wait(timeout=min(remaining, 1.0))
+            return self._incoming_conns[key]
+
+    def _send_to_peer(
+        self,
+        tensor: torch.Tensor,
+        *,
+        dst_rank: int,
+        channel_id: int,
+        role: int,
+    ) -> None:
+        sock = self._get_outgoing_socket(dst_rank, channel_id, role)
+        owner, mv = _tensor_raw_view(tensor)
+        nbytes = len(mv)
+        same_host = self._peer_endpoints[dst_rank].get("host_id") == self._host_id
+        if (
+            same_host
+            and nbytes >= self._shm_threshold_bytes
+            and nbytes <= self._shm_pool_bytes // 2
+        ):
+            shm_pool = self._get_or_create_shm_pool()
+            ref: SHMTensorRef | None = None
+            try:
+                ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
+            except MemoryError:
+                ref = None
+            if ref is not None:
+                try:
+                    pool_name_b = ref.pool_name.encode("utf-8")
+                    hdr = _PACKET_HDR.pack(
+                        _MODE_SHM, 0, len(pool_name_b), nbytes, ref.offset
+                    )
+                    _send_chunks_blocking(sock, [hdr, pool_name_b])
+                    ack = bytearray(1)
+                    _recv_exact_into_blocking(sock, memoryview(ack))
+                finally:
+                    with contextlib.suppress(KeyError, RuntimeError):
+                        shm_pool.release(ref)
+                del owner
+                return
+
+        hdr = _PACKET_HDR.pack(_MODE_INLINE, 0, 0, nbytes, 0)
+        if nbytes == 0:
+            _send_chunks_blocking(sock, [hdr])
+        else:
+            _send_chunks_blocking(sock, [hdr, mv])
+        del owner
+
+    def _recv_from_peer(
+        self,
+        tensor: torch.Tensor,
+        *,
+        src_rank: int,
+        channel_id: int,
+        role: int,
+    ) -> None:
+        sock = self._get_incoming_socket(src_rank, channel_id, role)
+        hdr_buf = bytearray(_PACKET_HDR.size)
+        _recv_exact_into_blocking(sock, memoryview(hdr_buf))
+        mode, _, pool_name_len, nbytes, shm_offset = _PACKET_HDR.unpack_from(hdr_buf, 0)
+
+        expected_nbytes = tensor.numel() * tensor.element_size()
+        if nbytes != expected_nbytes:
+            raise RuntimeError(
+                f"CPU tensor size mismatch on group {self.group_name}: "
+                f"expected {expected_nbytes} bytes, got {nbytes} from rank {src_rank}."
+            )
+        if nbytes == 0:
+            if mode == _MODE_SHM:
+                if pool_name_len > 0:
+                    _recv_exact_into_blocking(
+                        sock, memoryview(bytearray(pool_name_len))
+                    )
+                _send_chunks_blocking(sock, [b"\x01"])
+            return
+
+        contig_target = tensor.is_contiguous()
+        if contig_target:
+            dst_owner = tensor.reshape(-1).view(torch.uint8)
+        else:
+            dst_owner = torch.empty(nbytes, dtype=torch.uint8)
+        dst_mv = memoryview(dst_owner.numpy()).cast("B")
+
+        if mode == _MODE_SHM:
+            name_buf = bytearray(pool_name_len)
+            _recv_exact_into_blocking(sock, memoryview(name_buf))
+            pool_name = name_buf.decode("utf-8")
+            pool = self._get_peer_shm_pool(pool_name)
+            ref = SHMTensorRef(
+                pool_name=pool_name,
+                offset=shm_offset,
+                nbytes=nbytes,
+                dtype="u8",
+                shape=(nbytes,),
+            )
+            src_view = pool.get_tensor(ref, copy=False)
+            dst_owner.copy_(src_view)
+            del src_view
+            _send_chunks_blocking(sock, [b"\x01"])
+        else:
+            _recv_exact_into_blocking(sock, dst_mv)
+
+        if not contig_target:
+            tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
+
+    def _execute_broadcast(
+        self,
+        tensor: torch.Tensor,
+        *,
+        src: int,
+        channel_id: int,
+        role: int,
+    ) -> None:
+        """Execute a binomial-tree broadcast from ``src`` (1-hop when world_size==2)."""
+        if self.world_size <= 1:
+            return
+        if self.world_size == 2:
+            if self.rank == src:
+                self._send_to_peer(
+                    tensor, dst_rank=1 - src, channel_id=channel_id, role=role
+                )
+            else:
+                self._recv_from_peer(
+                    tensor, src_rank=src, channel_id=channel_id, role=role
+                )
+            return
+
+        rel_rank = (self.rank - src) % self.world_size
+        step = 1
+        while step < self.world_size:
+            if rel_rank < step:
+                dst_rel = rel_rank + step
+                if dst_rel < self.world_size:
+                    dst_rank = (src + dst_rel) % self.world_size
+                    self._send_to_peer(
+                        tensor, dst_rank=dst_rank, channel_id=channel_id, role=role
+                    )
+            elif rel_rank < step * 2:
+                src_rel = rel_rank - step
+                peer_src = (src + src_rel) % self.world_size
+                self._recv_from_peer(
+                    tensor, src_rank=peer_src, channel_id=channel_id, role=role
+                )
+            step *= 2
+
+    def close(self) -> None:
+        """Close all sockets, worker threads, and shared-memory mappings idempotently."""
+        if self._closed:
+            return
+        self._closed = True
+        with self._incoming_cond:
+            self._incoming_cond.notify_all()
+            out_conns = list(self._outgoing_conns.values())
+            in_conns = list(self._incoming_conns.values())
+            self._outgoing_conns.clear()
+            self._incoming_conns.clear()
+
+        for ch in (*self.send_channels, *self.recv_channels, *self.collective_channels):
+            ch.close()
+        for sock in (*out_conns, *in_conns, *self._listen_socks):
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        self._listen_socks.clear()
+
+        with self._shm_lock:
+            for pool in self._attached_shm_pools.values():
+                with contextlib.suppress(Exception):
+                    pool.close()
+            self._attached_shm_pools.clear()
+            if self._shm_pool_box[0] is not None:
+                with contextlib.suppress(Exception):
+                    self._shm_pool_box[0].close()
+                self._shm_pool_box[0] = None
+
+        if self._uds_path:
+            with contextlib.suppress(OSError):
+                os.unlink(self._uds_path)
+            self._uds_path = None

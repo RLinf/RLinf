@@ -607,11 +607,145 @@ def test_transport_auto_negotiation_shm_tcp_ws_http_and_json_fallback():
     asyncio.run(_run())
 
 
-def test_direct_tensor_channel_gloo_and_codec_offload():
+def test_codec_dataclass_and_torch_metadata_zero_pickle():
+    from dataclasses import dataclass
+
+    from rlinf.scheduler.transport import register_wire_dataclass
+
+    @dataclass(frozen=True)
+    class _ObsSample:
+        step: int
+        shape: torch.Size
+        dtype: torch.dtype
+        obs: torch.Tensor
+
+    @dataclass
+    class _Unregistered:
+        value: int
+
+    codec = BinaryFrameCodec(compression="lz4", min_compress_bytes=64)
+    codec.register_dataclass(_ObsSample)
+
+    sample = _ObsSample(
+        step=7,
+        shape=torch.Size([4, 8]),
+        dtype=torch.bfloat16,
+        obs=torch.zeros((64, 64), dtype=torch.float32),
+    )
+    frame = codec.encode({"batch": [sample]})
+    decoded = codec.decode(frame)
+    out = decoded["batch"][0]
+    assert isinstance(out, _ObsSample)
+    assert out.step == 7
+    assert out.shape == torch.Size([4, 8]) and isinstance(out.shape, torch.Size)
+    assert out.dtype is torch.bfloat16
+    assert torch.equal(out.obs, sample.obs)
+
+    with pytest.raises(TypeError, match="unregistered dataclass"):
+        codec.encode(_Unregistered(value=1))
+
+    # Global wire registration also works across independent codec instances.
+    @register_wire_dataclass(name="test.global_meta_v1", force=True)
+    @dataclass
+    class _GlobalMeta:
+        tag: str
+        vec: torch.Tensor
+
+    other_codec = BinaryFrameCodec()
+    g_raw = other_codec.encode(_GlobalMeta(tag="ok", vec=torch.tensor([1, 2, 3])))
+    g_out = BinaryFrameCodec().decode(g_raw)
+    assert isinstance(g_out, _GlobalMeta)
+    assert g_out.tag == "ok"
+    assert torch.equal(g_out.vec, torch.tensor([1, 2, 3]))
+
+
+def test_cpu_tensor_group_p2p_shm_and_binomial_broadcast(tmp_path):
+    """Verify zero-Gloo CPUTensorGroup for 2-rank P2P (small+SHM+async) and 3-rank broadcast."""
+    child_code = "\n".join(
+        [
+            "import json, os, torch",
+            "from datetime import timedelta",
+            "from rlinf.scheduler.transport import CPUTensorGroup",
+            "cfg = json.loads(os.environ['RLINF_CPUGROUP_TEST_CFG'])",
+            "rank = cfg['rank']",
+            "world = cfg['world']",
+            "grp = CPUTensorGroup.from_init_method(",
+            "    init_method=cfg['init_method'],",
+            "    rank=rank,",
+            "    world_size=world,",
+            "    num_channels=1,",
+            "    group_name=cfg['name'],",
+            "    timeout=timedelta(seconds=15),",
+            ")",
+            "try:",
+            "    if world == 2:",
+            "        # 1) Small inline sync P2P (rank 0 -> rank 1)",
+            "        small = torch.arange(32, dtype=torch.int64) if rank == 0 else torch.empty(32, dtype=torch.int64)",
+            "        ch = grp.send_channels[0] if rank == 0 else grp.recv_channels[0]",
+            "        ch.broadcast(small, src=0, async_op=False)",
+            "        assert torch.equal(small, torch.arange(32, dtype=torch.int64))",
+            "        # 2) Large SHM async P2P (rank 1 -> rank 0, 256 KiB)",
+            "        big = torch.arange(65536, dtype=torch.float32) if rank == 1 else torch.empty(65536, dtype=torch.float32)",
+            "        ch2 = grp.send_channels[0] if rank == 1 else grp.recv_channels[0]",
+            "        w = ch2.broadcast(big, src=1, async_op=True)",
+            "        w.wait()",
+            "        assert torch.equal(big, torch.arange(65536, dtype=torch.float32))",
+            "        # 3) Non-contiguous view + empty tensor",
+            "        nc = torch.arange(24, dtype=torch.float32).reshape(4, 6).t() if rank == 0 else torch.empty(6, 4, dtype=torch.float32)",
+            "        ch.broadcast(nc, src=0, async_op=False)",
+            "        assert torch.equal(nc, torch.arange(24, dtype=torch.float32).reshape(4, 6).t())",
+            "        emp = torch.empty(0, dtype=torch.float32)",
+            "        ch.broadcast(emp, src=0, async_op=False)",
+            "    else:",
+            "        # 3-rank binomial-tree broadcast from src=2",
+            "        buf = torch.full((32768,), 3.5, dtype=torch.float32) if rank == 2 else torch.empty(32768, dtype=torch.float32)",
+            "        w = grp.collective_channels[0].broadcast(buf, src=2, async_op=True)",
+            "        w.wait()",
+            "        assert torch.equal(buf, torch.full((32768,), 3.5, dtype=torch.float32))",
+            "    print(f'CPUGROUP_OK_{rank}')",
+            "finally:",
+            "    grp.close()",
+        ]
+    )
+
+    env_base = dict(os.environ)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    env_base["PYTHONPATH"] = f"{repo_root}:{env_base.get('PYTHONPATH', '')}".rstrip(":")
+
+    for world, name in ((2, "p2p_test"), (3, "bcast3_test")):
+        init_file = str(tmp_path / f"{name}_store")
+        procs = []
+        for rank in range(world):
+            env = dict(env_base)
+            env["RLINF_CPUGROUP_TEST_CFG"] = json.dumps(
+                {
+                    "rank": rank,
+                    "world": world,
+                    "name": name,
+                    "init_method": f"file://{init_file}",
+                }
+            )
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", child_code],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+            )
+        for rank, p in enumerate(procs):
+            out, err = p.communicate(timeout=30)
+            assert p.returncode == 0, f"rank {rank} failed:\n{err}"
+            assert f"CPUGROUP_OK_{rank}" in out
+
+
+def test_direct_tensor_channel_ipc_same_gpu_and_codec_offload():
     backends = probe_direct_backends()
-    assert "gloo" in backends and "nccl" in backends
-    if not backends["gloo"].available:
-        pytest.skip("torch.distributed ProcessGroupGloo unavailable")
+    assert "ccl" in backends and "nccl" in backends and "ipc" in backends
+    assert "gloo" not in backends
+    if not backends["ipc"].available:
+        pytest.skip("Same-host accelerator IPC requires a CUDA/ROCm device")
 
     import socket
 
@@ -619,8 +753,8 @@ def test_direct_tensor_channel_gloo_and_codec_offload():
         s.bind(("127.0.0.1", 0))
         store_port = int(s.getsockname()[1])
 
-    # Run rank 1 (client) in a separate process using stateless ProcessGroupGloo
-    # + BinaryFrameCodec direct tensor offload (verifying zero global PG init).
+    # Run rank 1 (client) in a separate process on the SAME GPU (cuda:0 -> cuda:0),
+    # exercising zero-pickle CUDA IPC + BinaryFrameCodec direct tensor offload.
     child_code = "\n".join(
         [
             "import json, os, torch",
@@ -628,35 +762,39 @@ def test_direct_tensor_channel_gloo_and_codec_offload():
             "    BinaryFrameCodec, deserialize_tensor_specs, get_direct_backend,",
             ")",
             "cfg = json.loads(os.environ['RLINF_DIRECT_TEST_CFG'])",
-            "ch = get_direct_backend('gloo').create_channel(",
-            "    role='client', store_host='127.0.0.1', store_port=cfg['port']",
+            "dev = torch.device('cuda:0')",
+            "ch = get_direct_backend('ipc').create_channel(",
+            "    role='client', store_host='127.0.0.1', store_port=cfg['port'], device=dev",
             ")",
             "try:",
             "    specs = deserialize_tensor_specs(cfg['specs'])",
             "    tensors = ch.recv_tensors(specs)",
             "    codec = BinaryFrameCodec()",
             "    decoded = codec.decode(bytes.fromhex(cfg['frame_hex']), direct_tensors=tensors)",
-            "    assert decoded['meta'] == 'direct_ok'",
-            "    assert torch.equal(decoded['big'], torch.arange(256, dtype=torch.float32).reshape(16, 16))",
+            "    assert decoded['meta'] == 'ipc_ok'",
+            "    assert decoded['big'].device == dev",
+            "    assert torch.equal(decoded['big'], torch.arange(256, dtype=torch.float32, device=dev).reshape(16, 16))",
             "    assert torch.equal(decoded['small'], torch.tensor([1, 2, 3], dtype=torch.int64))",
-            "    print('DIRECT_GLOO_OK')",
+            "    print('DIRECT_IPC_OK')",
             "finally:",
             "    ch.close()",
         ]
     )
 
+    from rlinf.scheduler.transport import get_direct_backend, serialize_tensor_specs
+
+    dev = torch.device("cuda:0")
     codec = BinaryFrameCodec()
     payload = {
-        "meta": "direct_ok",
-        "big": torch.arange(256, dtype=torch.float32).reshape(16, 16),
+        "meta": "ipc_ok",
+        "big": torch.arange(256, dtype=torch.float32, device=dev).reshape(16, 16),
         "small": torch.tensor([1, 2, 3], dtype=torch.int64),
     }
-    from rlinf.scheduler.transport import get_direct_backend, serialize_tensor_specs
 
     with codec.encode_frame(
         payload,
         direct_threshold_bytes=512,
-        direct_device_type="cpu",
+        direct_device_type="cuda",
     ) as frame:
         assert len(frame.direct_tensors) == 1
         specs = serialize_tensor_specs(frame.direct_tensors)
@@ -677,8 +815,8 @@ def test_direct_tensor_channel_gloo_and_codec_offload():
             env=env,
         )
 
-        server_ch = get_direct_backend("gloo").create_channel(
-            role="server", store_host="127.0.0.1", store_port=store_port
+        server_ch = get_direct_backend("ipc").create_channel(
+            role="server", store_host="127.0.0.1", store_port=store_port, device=dev
         )
         try:
             server_ch.send_tensors(frame.direct_tensors)
@@ -686,14 +824,14 @@ def test_direct_tensor_channel_gloo_and_codec_offload():
             server_ch.close()
         out, err = proc.communicate(timeout=20)
         assert proc.returncode == 0, f"Child failed:\n{err}"
-        assert "DIRECT_GLOO_OK" in out
+        assert "DIRECT_IPC_OK" in out
 
 
-def test_direct_tensor_channel_nccl_gpu_to_gpu():
+def test_direct_tensor_channel_ccl_gpu_to_gpu():
     backends = probe_direct_backends()
     accel = getattr(torch, "accelerator", None)
-    if not backends["nccl"].available or accel is None or accel.device_count() < 2:
-        pytest.skip("Requires NCCL and >= 2 accelerators")
+    if not backends["ccl"].available or accel is None or accel.device_count() < 2:
+        pytest.skip("Requires multi-vendor CCL and >= 2 accelerators")
 
     import socket
 
@@ -705,12 +843,12 @@ def test_direct_tensor_channel_nccl_gpu_to_gpu():
         [
             "import json, os, torch",
             "from rlinf.scheduler.transport import (",
-            "    BinaryFrameCodec, deserialize_tensor_specs, get_direct_backend, serialize_tensor_specs,",
+            "    BinaryFrameCodec, get_direct_backend,",
             ")",
-            "cfg = json.loads(os.environ['RLINF_NCCL_TEST_CFG'])",
+            "cfg = json.loads(os.environ['RLINF_CCL_TEST_CFG'])",
             "role = cfg['role']",
             "dev = torch.device(cfg['device'])",
-            "ch = get_direct_backend('nccl').create_channel(",
+            "ch = get_direct_backend('ccl').create_channel(",
             "    role=role, store_host='127.0.0.1', store_port=cfg['port'], device=dev",
             ")",
             "try:",
@@ -721,7 +859,7 @@ def test_direct_tensor_channel_nccl_gpu_to_gpu():
             "        with codec.encode_frame({'img': img, 'bf16': bf16, 'step': 9}, direct_threshold_bytes=1024, direct_device_type=dev.type) as frame:",
             "            assert len(frame.direct_tensors) == 2",
             "            ch.send_tensors(frame.direct_tensors)",
-            "        print('NCCL_SERVER_OK')",
+            "        print('CCL_SERVER_OK')",
             "    else:",
             "        specs = [(torch.uint8, (1, 64, 64, 3)), (torch.bfloat16, (32, 32))]",
             "        tensors = ch.recv_tensors(specs)",
@@ -730,7 +868,7 @@ def test_direct_tensor_channel_nccl_gpu_to_gpu():
             "        expected_bf16 = torch.full((32, 32), 2.5, dtype=torch.bfloat16, device=dev)",
             "        assert torch.equal(tensors[0], expected_img)",
             "        assert torch.equal(tensors[1], expected_bf16)",
-            "        print('NCCL_CLIENT_OK')",
+            "        print('CCL_CLIENT_OK')",
             "finally:",
             "    ch.close()",
         ]
@@ -741,11 +879,11 @@ def test_direct_tensor_channel_nccl_gpu_to_gpu():
     env_base["PYTHONPATH"] = f"{repo_root}:{env_base.get('PYTHONPATH', '')}".rstrip(":")
 
     env_s = dict(env_base)
-    env_s["RLINF_NCCL_TEST_CFG"] = json.dumps(
+    env_s["RLINF_CCL_TEST_CFG"] = json.dumps(
         {"role": "server", "port": store_port, "device": "cuda:0"}
     )
     env_c = dict(env_base)
-    env_c["RLINF_NCCL_TEST_CFG"] = json.dumps(
+    env_c["RLINF_CCL_TEST_CFG"] = json.dumps(
         {"role": "client", "port": store_port, "device": "cuda:1"}
     )
 
@@ -765,7 +903,71 @@ def test_direct_tensor_channel_nccl_gpu_to_gpu():
     )
     out_s, err_s = p_s.communicate(timeout=30)
     out_c, err_c = p_c.communicate(timeout=30)
-    assert p_s.returncode == 0, f"NCCL server failed:\n{err_s}"
-    assert p_c.returncode == 0, f"NCCL client failed:\n{err_c}"
-    assert "NCCL_SERVER_OK" in out_s
-    assert "NCCL_CLIENT_OK" in out_c
+    assert p_s.returncode == 0, f"CCL server failed:\n{err_s}"
+    assert p_c.returncode == 0, f"CCL client failed:\n{err_c}"
+    assert "CCL_SERVER_OK" in out_s
+    assert "CCL_CLIENT_OK" in out_c
+
+
+def test_multi_channel_pg_no_accel_uses_zero_gloo_cpu_group(tmp_path):
+    """Verify MultiChannelProcessGroup uses CPUTensorGroup (no ProcessGroupGloo) when no_accel_ccl."""
+    child_code = "\n".join(
+        [
+            "import json, logging, os, torch",
+            "from types import SimpleNamespace",
+            "from rlinf.scheduler.collective.collective_group import CollectiveGroup",
+            "from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport import CPUTensorChannel",
+            "cfg = json.loads(os.environ['RLINF_MCPG_TEST_CFG'])",
+            "rank = cfg['rank']",
+            "workers = [",
+            "    SimpleNamespace(accelerator_type=AcceleratorType.NO_ACCEL, accelerator_model='CPU', node_ip='127.0.0.1'),",
+            "    SimpleNamespace(accelerator_type=AcceleratorType.NO_ACCEL, accelerator_model='CPU', node_ip='127.0.0.1'),",
+            "]",
+            "pg = MultiChannelProcessGroup(rank, 1, SimpleNamespace(workers=workers), logger=logging.getLogger('test-mcpg'))",
+            "pg.init(init_method=cfg['init_method'], world_size=2, rank=rank, group_name='no_gloo_test')",
+            "try:",
+            "    assert isinstance(pg._send_gloo_process_groups[0], CPUTensorChannel)",
+            "    assert isinstance(pg._recv_gloo_process_groups[0], CPUTensorChannel)",
+            "    assert isinstance(pg._collective_gloo_process_groups[0], CPUTensorChannel)",
+            "    t = torch.arange(32768, dtype=torch.float32) if rank == 0 else torch.empty(32768, dtype=torch.float32)",
+            "    if rank == 0:",
+            "        w = pg.send(t, CollectiveGroup.CPU, channel_id=0, async_op=True)",
+            "    else:",
+            "        w = pg.recv(t, CollectiveGroup.CPU, channel_id=0, async_op=True)",
+            "    w.wait()",
+            "    assert torch.equal(t, torch.arange(32768, dtype=torch.float32))",
+            "    b = torch.full((1024,), 9.0) if rank == 1 else torch.empty(1024)",
+            "    pg.broadcast(b, CollectiveGroup.CPU, channel_id=0, src=1, async_op=False)",
+            "    assert torch.equal(b, torch.full((1024,), 9.0))",
+            "    print(f'MCPG_ZERO_GLOO_OK_{rank}')",
+            "finally:",
+            "    if pg._cpu_group is not None:",
+            "        pg._cpu_group.close()",
+        ]
+    )
+
+    env_base = dict(os.environ)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    env_base["PYTHONPATH"] = f"{repo_root}:{env_base.get('PYTHONPATH', '')}".rstrip(":")
+    store_file = str(tmp_path / "mcpg_store")
+    procs = []
+    for rank in (0, 1):
+        env = dict(env_base)
+        env["RLINF_MCPG_TEST_CFG"] = json.dumps(
+            {"rank": rank, "init_method": f"file://{store_file}"}
+        )
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+        )
+    for rank, p in enumerate(procs):
+        out, err = p.communicate(timeout=20)
+        assert p.returncode == 0, f"rank {rank} failed:\n{err}"
+        assert f"MCPG_ZERO_GLOO_OK_{rank}" in out

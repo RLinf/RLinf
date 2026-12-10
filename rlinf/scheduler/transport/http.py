@@ -298,7 +298,7 @@ class HTTPTransportServer:
 
         async def _direct_init(request: web.Request) -> dict[str, Any]:
             body = await request.json()
-            backend = str(body.get("backend", "gloo"))
+            backend = str(body.get("backend", "ccl"))
             device = body.get("device")
             bind_host = (
                 "127.0.0.1" if self._host in ("0.0.0.0", "::", "") else self._host
@@ -752,14 +752,14 @@ class HTTPTransportClient:
     async def open_direct_channel(
         self,
         *,
-        backend: str = "nccl",
+        backend: str = "ccl",
         device: torch.device | str | None = None,
         timeout_s: float = 30.0,
     ) -> tuple[str, DirectTensorChannel]:
-        """Negotiate and open a direct GPU-to-GPU or Gloo tensor channel.
+        """Negotiate and open a direct GPU-to-GPU CCL or IPC tensor channel.
 
         Args:
-            backend: Registered direct backend (e.g. ``"nccl"`` or ``"gloo"``).
+            backend: Registered direct backend (e.g. ``"ccl"``, ``"nccl"``, or ``"ipc"``).
             device: Local torch device to bind to the channel.
             timeout_s: Handshake timeout in seconds.
 

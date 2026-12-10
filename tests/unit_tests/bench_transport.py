@@ -95,8 +95,10 @@ _ALL_TRANSPORTS = (
     "ws-stream",
     "tcp-stream",
     "uds-shm",
-    "direct-gloo",
-    "direct-nccl",
+    "gloo-baseline",
+    "cpu-group",
+    "direct-ipc",
+    "direct-ccl",
 )
 
 
@@ -196,8 +198,10 @@ _TRANSPORT_SCOPES: dict[str, str] = {
     "ws-stream": "intra/cross",
     "tcp-stream": "intra/cross",
     "uds-shm": "intra-only",
-    "direct-gloo": "intra/cross",
-    "direct-nccl": "gpu-p2p",
+    "gloo-baseline": "intra/cross",
+    "cpu-group": "intra/cross",
+    "direct-ipc": "gpu-ipc",
+    "direct-ccl": "gpu-p2p",
 }
 
 
@@ -461,12 +465,22 @@ def _bench_direct_backend(
     iters: int,
     compressible: bool,
 ) -> list[BenchResult]:
-    """Benchmark cross-process stateless DirectTensorChannel (Gloo or NCCL)."""
-    info = probe_direct_backends().get(backend)
-    if info is None or not info.available:
-        return []
-    if backend == "nccl" and _accelerator_count() < 2:
-        return []
+    """Benchmark cross-process direct/collective channels (Gloo baseline, CPUTensorGroup, IPC, CCL)."""
+    if backend in ("ccl", "ipc"):
+        info = probe_direct_backends().get(backend)
+        if info is None or not info.available:
+            return []
+        if backend == "ccl" and _accelerator_count() < 2:
+            return []
+    elif backend == "gloo":
+        import torch.distributed as dist
+
+        if not (
+            dist.is_available()
+            and dist.is_gloo_available()
+            and hasattr(dist, "ProcessGroupGloo")
+        ):
+            return []
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -474,15 +488,56 @@ def _bench_direct_backend(
 
     worker_code = """
 import json, os, time, torch
-from rlinf.scheduler.transport import get_direct_backend
+from datetime import timedelta
 
 cfg = json.loads(os.environ["BENCH_DIRECT_CFG"])
 backend = cfg["backend"]
 role = cfg["role"]
 dev = torch.device(cfg["device"])
-ch = get_direct_backend(backend).create_channel(
-    role=role, store_host="127.0.0.1", store_port=cfg["port"], device=dev
-)
+
+if backend == "gloo":
+    import torch.distributed as dist
+    rank = 0 if role == "server" else 1
+    peer = 1 - rank
+    store = dist.TCPStore("127.0.0.1", cfg["port"], 2, is_master=(rank == 0), timeout=timedelta(seconds=30))
+    pg = dist.ProcessGroupGloo(store, rank, 2)
+    def send_fn(ts):
+        ws = [pg.send([t], peer, i) for i, t in enumerate(ts)]
+        for w in ws: w.wait()
+    def recv_fn(specs):
+        out = [torch.empty(sh, dtype=dt) for dt, sh in specs]
+        ws = [pg.recv([t], peer, i) for i, t in enumerate(out)]
+        for w in ws: w.wait()
+        return out
+    def close_fn():
+        pass
+elif backend == "cpu-group":
+    from rlinf.scheduler.transport import CPUTensorGroup
+    rank = 0 if role == "server" else 1
+    grp = CPUTensorGroup.from_init_method(
+        init_method=f"tcp://127.0.0.1:{cfg['port']}",
+        rank=rank, world_size=2, num_channels=1, group_name="bench_cpu_grp",
+        timeout=timedelta(seconds=30),
+    )
+    def send_fn(ts):
+        for t in ts:
+            grp.send_channels[0].broadcast(t, src=rank, async_op=False)
+    def recv_fn(specs):
+        out = [torch.empty(sh, dtype=dt) for dt, sh in specs]
+        for t in out:
+            grp.recv_channels[0].broadcast(t, src=1 - rank, async_op=False)
+        return out
+    def close_fn():
+        grp.close()
+else:
+    from rlinf.scheduler.transport import get_direct_backend
+    ch = get_direct_backend(backend).create_channel(
+        role=role, store_host="127.0.0.1", store_port=cfg["port"], device=dev
+    )
+    send_fn = ch.send_tensors
+    recv_fn = ch.recv_tensors
+    close_fn = ch.close
+
 try:
     out_rows = []
     req_spec = [(torch.float32, (16, 8))]
@@ -498,19 +553,19 @@ try:
                 for i in range(n_t)
             ]
             for _ in range(cfg["warmup"] + eff_iters):
-                ch.recv_tensors(req_spec)
-                ch.send_tensors(tensors)
+                recv_fn(req_spec)
+                send_fn(tensors)
         else:
             for _ in range(cfg["warmup"]):
-                ch.send_tensors(req_action)
-                ch.recv_tensors(specs)
+                send_fn(req_action)
+                recv_fn(specs)
             if dev.type != "cpu":
                 torch.accelerator.synchronize(dev)
             ts = []
             for _ in range(eff_iters):
                 t0 = time.perf_counter()
-                ch.send_tensors(req_action)
-                recv = ch.recv_tensors(specs)
+                send_fn(req_action)
+                recv = recv_fn(specs)
                 if dev.type != "cpu":
                     torch.accelerator.synchronize(dev)
                 ts.append((time.perf_counter() - t0) * 1000.0)
@@ -519,13 +574,19 @@ try:
     if role == "client":
         print("DIRECT_JSON:" + json.dumps(out_rows))
 finally:
-    ch.close()
+    close_fn()
 """
     dev_type = (
-        torch.accelerator.current_accelerator().type if backend == "nccl" else "cpu"
+        torch.accelerator.current_accelerator().type
+        if backend in ("ccl", "ipc")
+        else "cpu"
     )
-    server_dev = f"{dev_type}:0" if backend == "nccl" else "cpu"
-    client_dev = f"{dev_type}:1" if backend == "nccl" else "cpu"
+    server_dev = f"{dev_type}:0" if backend in ("ccl", "ipc") else "cpu"
+    client_dev = (
+        f"{dev_type}:1"
+        if backend == "ccl"
+        else (f"{dev_type}:0" if backend == "ipc" else "cpu")
+    )
 
     common = {
         "backend": backend,
@@ -567,7 +628,7 @@ finally:
     _, err_s = p_srv.communicate(timeout=120)
     out_c, err_c = p_cli.communicate(timeout=120)
     if p_srv.returncode != 0 or p_cli.returncode != 0:
-        print(f"[warn] direct-{backend} failed:\nserver: {err_s}\nclient: {err_c}")
+        print(f"[warn] {backend} failed:\nserver: {err_s}\nclient: {err_c}")
         return []
 
     parsed = None
@@ -578,7 +639,13 @@ finally:
     if not parsed:
         return []
 
-    label = f"direct-{backend}"
+    label_map = {
+        "gloo": "gloo-baseline",
+        "cpu-group": "cpu-group",
+        "ipc": "direct-ipc",
+        "ccl": "direct-ccl",
+    }
+    label = label_map[backend]
     scope = _TRANSPORT_SCOPES[label]
     return [
         _summarize(
@@ -801,28 +868,34 @@ def main() -> None:
             srv_proc.kill()
             srv_proc.wait()
 
-    if "direct-gloo" in selected:
-        results.extend(
-            _bench_direct_backend(
-                backend="gloo",
-                sizes=sizes,
-                num_tensors=args.num_tensors,
-                warmup=args.warmup,
-                iters=args.iters,
-                compressible=args.compressible,
+    for key, backend in (
+        ("gloo-baseline", "gloo"),
+        ("cpu-group", "cpu-group"),
+    ):
+        if key in selected:
+            results.extend(
+                _bench_direct_backend(
+                    backend=backend,
+                    sizes=sizes,
+                    num_tensors=args.num_tensors,
+                    warmup=args.warmup,
+                    iters=args.iters,
+                    compressible=args.compressible,
+                )
             )
-        )
-    if "direct-nccl" in selected and device.type != "cpu":
-        results.extend(
-            _bench_direct_backend(
-                backend="nccl",
-                sizes=sizes,
-                num_tensors=args.num_tensors,
-                warmup=args.warmup,
-                iters=args.iters,
-                compressible=args.compressible,
-            )
-        )
+    if device.type != "cpu":
+        for key, backend in (("direct-ipc", "ipc"), ("direct-ccl", "ccl")):
+            if key in selected:
+                results.extend(
+                    _bench_direct_backend(
+                        backend=backend,
+                        sizes=sizes,
+                        num_tensors=args.num_tensors,
+                        warmup=args.warmup,
+                        iters=args.iters,
+                        compressible=args.compressible,
+                    )
+                )
 
     _print_table(
         results,

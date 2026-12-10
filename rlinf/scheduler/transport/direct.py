@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Direct GPU-to-GPU / RDMA tensor transfer channel SPI and backends.
+"""Direct GPU-to-GPU / IPC / multi-vendor CCL tensor channel SPI and backends.
 
 Provides a pluggable :class:`DirectTensorChannel` interface for bypassing
-host D2H/H2D copies on large tensor payloads (such as multi-camera embodied
-observations or weight sync blobs). Ships with a stateless
-``torch.distributed`` backend (``nccl`` for GPU-to-GPU NVLink/InfiniBand RDMA
-and ``gloo`` for CPU fallback) that never collides with FSDP or Megatron's
-global default process group.
+host D2H/H2D copies on large accelerator tensor payloads (such as multi-camera
+embodied observations or weight sync blobs). Reuses RLinf's hardware
+abstraction (:class:`AcceleratorUtil`) and stateless process-group factory
+(:meth:`MultiChannelProcessGroup._create_process_group`) so it works across
+NVIDIA NCCL, AMD RCCL, Ascend HCCL, MUSA MCCL, and Kunlun XCCL without touching
+PyTorch's global default process group, plus a zero-pickle same-host
+accelerator IPC backend (``"ipc"``) for same-GPU and same-host P2P transfers.
 """
 
 from __future__ import annotations
@@ -27,16 +29,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import socket
+import struct
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+import msgpack
 import torch
 import torch.distributed as dist
+from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
+from ..hardware import AcceleratorType, AcceleratorUtil
 from .codec import dtype_to_wire_name, wire_name_to_dtype
+from .stream import _recv_exact_into_blocking, _send_chunks_blocking, _tune_socket
+
+_IPC_FRAME_HDR = struct.Struct("<I")
 
 
 @dataclass(frozen=True)
@@ -98,7 +108,7 @@ _DIRECT_BACKENDS: dict[str, type[DirectTensorBackend]] = {}
 
 
 class DirectTensorBackend(ABC):
-    """Factory SPI for registering direct GPU/RDMA tensor backends."""
+    """Factory SPI for registering direct GPU/IPC/RDMA tensor backends."""
 
     name: str = ""
 
@@ -125,7 +135,8 @@ def register_direct_backend(name: str, *, force: bool = False) -> Any:
     """Register a :class:`DirectTensorBackend` implementation under ``name``.
 
     Args:
-        name: Backend identifier such as ``"nccl"``, ``"gloo"``, ``"ucx"``, or ``"nixl"``.
+        name: Backend identifier such as ``"ccl"``, ``"nccl"``, ``"ipc"``,
+            ``"ucx"``, or ``"nixl"``.
         force: Replace an existing registration with the same name.
 
     Returns:
@@ -197,12 +208,177 @@ def _set_current_device(device: torch.device) -> None:
         mod.set_device(device)
 
 
-class TorchDistDirectChannel(DirectTensorChannel):
-    """Stateless 2-rank ``torch.distributed`` P2P channel (NCCL or Gloo).
+def _sync_current_stream(device: torch.device) -> None:
+    if device.type == "cpu":
+        return
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and callable(getattr(accel, "current_stream", None)):
+        accel.current_stream(device).synchronize()
+        return
+    mod = getattr(torch, device.type, None)
+    if mod is not None:
+        if callable(getattr(mod, "current_stream", None)):
+            mod.current_stream(device).synchronize()
+        elif callable(getattr(mod, "synchronize", None)):
+            mod.synchronize(device)
 
-    Constructs a standalone ``ProcessGroupNCCL`` or ``ProcessGroupGloo`` over
-    an ephemeral ``TCPStore`` without initializing PyTorch's global default
-    process group, so it coexists cleanly with FSDP and Megatron workers.
+
+def ipc_collect(device: torch.device | str | None = None) -> None:
+    """Trigger accelerator IPC handle reclamation when supported by the runtime."""
+    dev_type = (
+        torch.device(device).type
+        if device is not None
+        else (
+            torch.accelerator.current_accelerator().type
+            if _accelerator_available()
+            else None
+        )
+    )
+    if not dev_type or dev_type == "cpu":
+        return
+    mod = getattr(torch, dev_type, None)
+    collect_fn = getattr(mod, "ipc_collect", None) if mod is not None else None
+    if callable(collect_fn):
+        collect_fn()
+
+
+def pack_ipc_tensor(tensor: torch.Tensor) -> dict[str, Any]:
+    """Serialize an accelerator tensor's IPC handle into a zero-pickle dict.
+
+    Args:
+        tensor: Contiguous accelerator tensor to share across local processes.
+
+    Returns:
+        MessagePack-safe dictionary describing the IPC handle.
+
+    Raises:
+        TypeError: If ``tensor`` is on CPU or uses an unsupported reduction function.
+    """
+    if tensor.device.type == "cpu":
+        raise TypeError("pack_ipc_tensor requires an accelerator tensor, got CPU.")
+    t = tensor.detach().contiguous()
+    if t.numel() == 0:
+        return {
+            "empty": True,
+            "dtype": dtype_to_wire_name(t.dtype),
+            "size": list(t.shape),
+        }
+    rebuild_fn, args = reduce_tensor(t)
+    if rebuild_fn is not rebuild_cuda_tensor:
+        raise TypeError(
+            f"Zero-pickle IPC currently supports rebuild_cuda_tensor, got {rebuild_fn!r}."
+        )
+    (
+        _tensor_cls,
+        tensor_size,
+        tensor_stride,
+        tensor_offset,
+        _storage_cls,
+        dtype,
+        storage_device,
+        storage_handle,
+        storage_size_bytes,
+        storage_offset_bytes,
+        _requires_grad,
+        ref_counter_handle,
+        ref_counter_offset,
+        event_handle,
+        event_sync_required,
+    ) = args
+    return {
+        "empty": False,
+        "size": list(tensor_size),
+        "stride": list(tensor_stride),
+        "offset": int(tensor_offset),
+        "dtype": dtype_to_wire_name(dtype),
+        "storage_device": int(storage_device),
+        "storage_handle": bytes(storage_handle),
+        "storage_size_bytes": int(storage_size_bytes),
+        "storage_offset_bytes": int(storage_offset_bytes),
+        "ref_counter_handle": bytes(ref_counter_handle),
+        "ref_counter_offset": int(ref_counter_offset),
+        "event_handle": bytes(event_handle),
+        "event_sync_required": bool(event_sync_required),
+    }
+
+
+def unpack_ipc_tensor(
+    desc: dict[str, Any],
+    target_device: torch.device | str,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reconstruct and clone an accelerator tensor from :func:`pack_ipc_tensor`.
+
+    Clones the remote IPC storage onto ``target_device`` (or directly into
+    ``out`` when provided) and synchronizes the current stream before releasing
+    the remote handle, so the sender can safely reclaim its tensor immediately
+    upon receiving the completion ack.
+
+    Args:
+        desc: Dictionary produced by :func:`pack_ipc_tensor`.
+        target_device: Local accelerator device for the cloned output tensor.
+        out: Optional pre-allocated destination tensor for in-place copy.
+
+    Returns:
+        Independent tensor resident on ``target_device``.
+    """
+    dev = torch.device(target_device)
+    _set_current_device(dev)
+    dtype = wire_name_to_dtype(str(desc["dtype"]))
+    shape = tuple(int(d) for d in desc["size"])
+    if desc.get("empty"):
+        return out if out is not None else torch.empty(shape, dtype=dtype, device=dev)
+    remote_tensor = rebuild_cuda_tensor(
+        torch.Tensor,
+        torch.Size(shape),
+        tuple(int(s) for s in desc["stride"]),
+        int(desc["offset"]),
+        torch.storage.TypedStorage,
+        dtype,
+        int(desc["storage_device"]),
+        desc["storage_handle"],
+        int(desc["storage_size_bytes"]),
+        int(desc["storage_offset_bytes"]),
+        False,
+        desc["ref_counter_handle"],
+        int(desc["ref_counter_offset"]),
+        desc["event_handle"],
+        bool(desc["event_sync_required"]),
+    )
+    try:
+        dest = out if out is not None else torch.empty(shape, dtype=dtype, device=dev)
+        dest.copy_(remote_tensor)
+        _sync_current_stream(dev)
+        return dest
+    finally:
+        del remote_tensor
+
+
+def _detect_host_ccl() -> tuple[AcceleratorType, str | None]:
+    """Return ``(accelerator_type, ccl_backend_name)`` for the current host."""
+    try:
+        accel_type = AcceleratorUtil.get_accelerator_type()
+    except Exception:
+        return AcceleratorType.NO_ACCEL, None
+    if accel_type == AcceleratorType.NO_ACCEL:
+        return accel_type, None
+    if accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST:
+        return accel_type, None
+    try:
+        ccl_backend = AcceleratorUtil.get_ccl_backend(accel_type)
+    except Exception:
+        return accel_type, None
+    return accel_type, ccl_backend
+
+
+class TorchDistDirectChannel(DirectTensorChannel):
+    """Stateless 2-rank multi-vendor CCL P2P channel.
+
+    Uses :meth:`MultiChannelProcessGroup._create_process_group` over an
+    ephemeral ``TCPStore`` without initializing PyTorch's global default
+    process group, so it coexists cleanly with FSDP and Megatron workers across
+    NVIDIA NCCL, AMD RCCL, Ascend HCCL, MUSA MCCL, and Kunlun XCCL.
     """
 
     def __init__(
@@ -217,7 +393,7 @@ class TorchDistDirectChannel(DirectTensorChannel):
         """Wrap an initialized stateless process group.
 
         Args:
-            backend_name: ``"nccl"`` or ``"gloo"``.
+            backend_name: Vendor CCL backend identifier (e.g. ``"nccl"``, ``"hccl"``).
             pg: Standalone PyTorch ``ProcessGroup`` instance.
             store: Backing ``TCPStore`` kept alive for the PG lifetime.
             rank: Local rank (``0`` for server, ``1`` for client).
@@ -274,35 +450,128 @@ class TorchDistDirectChannel(DirectTensorChannel):
             return
         self._closed = True
         if self._pg is not None:
-            shutdown_fn = getattr(self._pg, "shutdown", None)
+            pg = self._pg
+            self._pg = None
+            shutdown_fn = getattr(pg, "shutdown", None)
             if callable(shutdown_fn):
                 with contextlib.suppress(Exception):
                     shutdown_fn()
-            self._pg = None
+            with contextlib.suppress(Exception):
+                dist.destroy_process_group(pg)
         self._store = None
 
 
-@register_direct_backend("nccl", force=True)
-class NCCLDirectBackend(DirectTensorBackend):
-    """GPU-to-GPU NVLink / InfiniBand RDMA backend via stateless ``ProcessGroupNCCL``."""
+class IPCDirectChannel(DirectTensorChannel):
+    """Zero-pickle same-host accelerator IPC channel over a TCP control socket.
+
+    Supports both same-GPU cross-process transfers (which NCCL cannot perform)
+    and cross-GPU P2P transfers on the same host without allocating CCL
+    communicator VRAM.
+    """
+
+    def __init__(
+        self,
+        *,
+        sock: socket.socket,
+        device: torch.device,
+    ) -> None:
+        """Wrap a connected control socket for IPC handle exchange."""
+        self.backend_name = "ipc"
+        self._sock = sock
+        self._device = device
+        self._closed = False
+
+    @property
+    def device(self) -> torch.device:
+        """Return the local accelerator device bound to this channel."""
+        return self._device
+
+    def send_tensors(self, tensors: Sequence[torch.Tensor]) -> None:
+        """Export zero-pickle IPC handles, send them, and wait for copy ack."""
+        if self._closed:
+            raise RuntimeError("IPCDirectChannel is closed.")
+        _set_current_device(self._device)
+        staged: list[torch.Tensor] = []
+        handles: list[dict[str, Any]] = []
+        for tensor in tensors:
+            t = tensor.detach()
+            if t.device != self._device:
+                t = t.to(self._device, non_blocking=True)
+            t = t.contiguous()
+            staged.append(t)
+        _sync_current_stream(self._device)
+        for t in staged:
+            handles.append(pack_ipc_tensor(t))
+        payload = msgpack.packb(handles, use_bin_type=True)
+        hdr = _IPC_FRAME_HDR.pack(len(payload))
+        _send_chunks_blocking(self._sock, [hdr, payload])
+        ack = bytearray(1)
+        _recv_exact_into_blocking(self._sock, memoryview(ack))
+        staged.clear()
+        ipc_collect(self._device)
+
+    def recv_tensors(
+        self, specs: Sequence[tuple[torch.dtype, tuple[int, ...]]]
+    ) -> list[torch.Tensor]:
+        """Receive IPC handles, clone tensors onto :attr:`device`, and ack."""
+        if self._closed:
+            raise RuntimeError("IPCDirectChannel is closed.")
+        _set_current_device(self._device)
+        hdr_buf = bytearray(_IPC_FRAME_HDR.size)
+        _recv_exact_into_blocking(self._sock, memoryview(hdr_buf))
+        (payload_len,) = _IPC_FRAME_HDR.unpack_from(hdr_buf, 0)
+        body = bytearray(payload_len)
+        _recv_exact_into_blocking(self._sock, memoryview(body))
+        handles = msgpack.unpackb(body, raw=False)
+        if len(handles) != len(specs):
+            raise ValueError(
+                f"IPC tensor count mismatch: expected {len(specs)}, got {len(handles)}."
+            )
+        outputs = [unpack_ipc_tensor(h, self._device) for h in handles]
+        _send_chunks_blocking(self._sock, [b"\x01"])
+        ipc_collect(self._device)
+        return outputs
+
+    def close(self) -> None:
+        """Close the control socket idempotently."""
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self._sock.close()
+
+
+@register_direct_backend("ccl", force=True)
+class CCLDirectBackend(DirectTensorBackend):
+    """Multi-vendor GPU-to-GPU / RDMA backend via RLinf's stateless CCL factory."""
 
     @classmethod
     def probe(cls) -> DirectBackendInfo:
-        """Report whether NCCL and at least one accelerator are available."""
-        has_nccl = (
-            dist.is_available()
-            and dist.is_nccl_available()
-            and hasattr(dist, "ProcessGroupNCCL")
-        )
+        """Report whether a supported accelerator and CCL backend are available."""
+        accel_type, ccl_backend = _detect_host_ccl()
         has_accel = _accelerator_available()
-        available = has_nccl and has_accel
+        available = (
+            dist.is_available()
+            and has_accel
+            and ccl_backend is not None
+            and (
+                (ccl_backend == "nccl" and dist.is_nccl_available())
+                or (ccl_backend != "nccl" and dist.is_backend_available(ccl_backend))
+            )
+        )
         reason = None
-        if not has_nccl:
-            reason = "torch.distributed ProcessGroupNCCL unavailable"
+        if not dist.is_available():
+            reason = "torch.distributed unavailable"
         elif not has_accel:
             reason = "no accelerator available on this host"
+        elif ccl_backend is None:
+            reason = f"no CCL backend for accelerator type {accel_type}"
+        elif not available:
+            reason = f"torch.distributed CCL backend {ccl_backend!r} unavailable"
         return DirectBackendInfo(
-            name="nccl",
+            name="ccl",
             available=available,
             supports_gpu=True,
             reason=reason,
@@ -318,28 +587,43 @@ class NCCLDirectBackend(DirectTensorBackend):
         device: torch.device | str | None = None,
         timeout_s: float = 30.0,
     ) -> TorchDistDirectChannel:
-        """Create a 2-rank stateless ``ProcessGroupNCCL`` channel."""
+        """Create a 2-rank stateless multi-vendor CCL channel."""
+        from ..collective.multi_channel_pg import MultiChannelProcessGroup
+
+        accel_type, ccl_backend = _detect_host_ccl()
+        if ccl_backend is None:
+            raise RuntimeError(
+                f"No supported CCL backend detected for accelerator {accel_type}."
+            )
         rank = 0 if role == "server" else 1
         if device is None:
-            accel = getattr(torch, "accelerator", None)
-            dev = (
-                accel.current_accelerator()
-                if accel is not None and accel.is_available()
-                else torch.device("cuda:0")
-            )
+            dev_type = AcceleratorUtil.get_device_type(accel_type) or "cuda"
+            dev = torch.device(f"{dev_type}:0")
         else:
             dev = torch.device(device)
         _set_current_device(dev)
+        timeout = timedelta(seconds=timeout_s)
         store = dist.TCPStore(
             host_name=store_host,
             port=store_port,
             world_size=2,
             is_master=(rank == 0),
-            timeout=timedelta(seconds=timeout_s),
+            timeout=timeout,
         )
-        pg = dist.ProcessGroupNCCL(store, rank, 2)
+        pg_options = AcceleratorUtil.get_accel_pg_options(accel_type, None)
+        if pg_options is not None:
+            pg_options._timeout = timeout
+        pg = MultiChannelProcessGroup._create_process_group(
+            backend=ccl_backend,
+            store=store,
+            world_size=2,
+            rank=rank,
+            group_name=f"rlinf_direct_{ccl_backend}_{store_port}",
+            timeout=timeout,
+            pg_options=pg_options,
+        )
         return TorchDistDirectChannel(
-            backend_name="nccl",
+            backend_name=ccl_backend,
             pg=pg,
             store=store,
             rank=rank,
@@ -347,25 +631,42 @@ class NCCLDirectBackend(DirectTensorBackend):
         )
 
 
-@register_direct_backend("gloo", force=True)
-class GlooDirectBackend(DirectTensorBackend):
-    """CPU/host direct P2P backend via stateless ``ProcessGroupGloo``."""
+@register_direct_backend("nccl", force=True)
+class NCCLDirectBackend(CCLDirectBackend):
+    """Alias for :class:`CCLDirectBackend` targeting NCCL/ROCm hosts."""
 
     @classmethod
     def probe(cls) -> DirectBackendInfo:
-        """Report whether stateless ``ProcessGroupGloo`` is available."""
-        available = (
-            dist.is_available()
-            and dist.is_gloo_available()
-            and hasattr(dist, "ProcessGroupGloo")
+        """Report whether NCCL/RCCL direct GPU transport is available."""
+        info = super().probe()
+        return DirectBackendInfo(
+            name="nccl",
+            available=info.available,
+            supports_gpu=True,
+            reason=info.reason,
+        )
+
+
+@register_direct_backend("ipc", force=True)
+class IPCDirectBackend(DirectTensorBackend):
+    """Same-host zero-pickle accelerator IPC backend (same-GPU and P2P)."""
+
+    @classmethod
+    def probe(cls) -> DirectBackendInfo:
+        """Report whether CUDA/ROCm accelerator IPC is available on this host."""
+        has_accel = _accelerator_available()
+        dev_type = torch.accelerator.current_accelerator().type if has_accel else None
+        available = bool(has_accel and dev_type == "cuda")
+        reason = (
+            None
+            if available
+            else "same-host accelerator IPC requires a CUDA/ROCm device"
         )
         return DirectBackendInfo(
-            name="gloo",
+            name="ipc",
             available=available,
-            supports_gpu=False,
-            reason=None
-            if available
-            else "torch.distributed ProcessGroupGloo unavailable",
+            supports_gpu=True,
+            reason=reason,
         )
 
     @classmethod
@@ -377,24 +678,49 @@ class GlooDirectBackend(DirectTensorBackend):
         store_port: int,
         device: torch.device | str | None = None,
         timeout_s: float = 30.0,
-    ) -> TorchDistDirectChannel:
-        """Create a 2-rank stateless ``ProcessGroupGloo`` channel."""
-        del device
-        rank = 0 if role == "server" else 1
-        store = dist.TCPStore(
-            host_name=store_host,
-            port=store_port,
-            world_size=2,
-            is_master=(rank == 0),
-            timeout=timedelta(seconds=timeout_s),
-        )
-        pg = dist.ProcessGroupGloo(store, rank, 2)
-        return TorchDistDirectChannel(
-            backend_name="gloo",
-            pg=pg,
-            store=store,
-            rank=rank,
-            device=torch.device("cpu"),
+    ) -> IPCDirectChannel:
+        """Connect a 2-peer control socket and return an :class:`IPCDirectChannel`."""
+        if device is None:
+            dev_type = (
+                torch.accelerator.current_accelerator().type
+                if _accelerator_available()
+                else "cuda"
+            )
+            dev = torch.device(f"{dev_type}:0")
+        else:
+            dev = torch.device(device)
+        _set_current_device(dev)
+
+        if role == "server":
+            listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listen_sock.settimeout(timeout_s)
+                listen_sock.bind((store_host, store_port))
+                listen_sock.listen(1)
+                conn, _ = listen_sock.accept()
+            finally:
+                listen_sock.close()
+            conn.settimeout(timeout_s)
+            _tune_socket(conn)
+            return IPCDirectChannel(sock=conn, device=dev)
+
+        deadline = time.monotonic() + timeout_s
+        last_err: OSError | None = None
+        while time.monotonic() < deadline:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(max(0.5, deadline - time.monotonic()))
+                sock.connect((store_host, store_port))
+                sock.settimeout(timeout_s)
+                _tune_socket(sock)
+                return IPCDirectChannel(sock=sock, device=dev)
+            except OSError as exc:
+                sock.close()
+                last_err = exc
+                time.sleep(0.01)
+        raise TimeoutError(
+            f"Timed out connecting IPC channel to {store_host}:{store_port}: {last_err}"
         )
 
 
