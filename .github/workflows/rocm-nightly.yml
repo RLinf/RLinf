@@ -1,0 +1,195 @@
+name: ROCm Nightly
+
+# Non-blocking ROCm coverage against main, every night. New runners burn in here before they join the rocm
+# pool (the MI325 runners, label rocm-mi325, start with the five ROCm jobs of the PR pipeline), and new ROCm
+# jobs (Megatron, SGLang, agent / reasoning) land here before they gate PRs.
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rocm-nightly
+  cancel-in-progress: false
+
+jobs:
+  # Steps below are kept identical to unit-tests.yml and embodied-e2e-tests.yml.
+  unit-tests-rocm:
+    runs-on: rocm-mi325
+    continue-on-error: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create ROCm environment and install dependencies
+        run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          bash requirements/install.sh --platform amd --no-flash-attn embodied --env dummy
+          source .venv/bin/activate
+          uv pip install "transformers<=5.9.0"
+
+      - name: Run unit tests
+        timeout-minutes: 40
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests:$PYTHONPATH
+          source .venv/bin/activate
+          no_ray_files=()
+          ray_files=()
+          # Pure-CPU, dataset, and mock-robotics suites run on unit-tests-cpu and unit-tests-cuda.
+          for file in tests/unit_tests/test_*.py; do
+              case "$(basename "$file")" in
+                  test_agentic_tokenizer.py|test_ckpt_convertor.py|test_data.py|test_geniesim_env.py|test_real_env.py|test_robot_autoconfig.py|test_robotics.py)
+                      continue
+                      ;;
+              esac
+              if grep -qE '\bCluster\(|@pytest\.mark\.placement|\bray\.init\b' "$file"; then
+                  ray_files+=("$file")
+              else
+                  no_ray_files+=("$file")
+              fi
+          done
+          pytest "${no_ray_files[@]}"
+          for file in "${ray_files[@]}"; do
+              code=0
+              pytest "$file" || code=$?
+              ray stop
+              [ $code -eq 0 ] || exit $code
+          done
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv
+
+  unit-tests-openvla-rocm:
+    runs-on: rocm-mi325
+    continue-on-error: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create ROCm OpenVLA environment
+        run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          bash requirements/install.sh --platform amd embodied --model openvla --env maniskill_libero
+
+      - name: OpenVLA accelerator unit test
+        timeout-minutes: 40
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          export RLINF_RUN_OPENVLA_ACCELERATOR_TEST=1
+          export RLINF_OPENVLA_MODEL_PATH=/workspace/dataset/openvla-7b
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_models.py::test_openvla_predicts_a_finite_action_on_the_accelerator
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv
+
+  unit-tests-openvlaoft-rocm:
+    runs-on: rocm-mi325
+    continue-on-error: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create ROCm OpenVLA-OFT environment
+        run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          bash requirements/install.sh --platform amd embodied --model openvla-oft --env libero
+
+      - name: OpenVLA-OFT accelerator unit test
+        timeout-minutes: 40
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          export RLINF_RUN_OPENVLA_ACCELERATOR_TEST=1
+          export RLINF_OPENVLA_OFT_MODEL_PATH=/workspace/dataset/Openvla-oft-SFT-libero-goal-traj1
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_models.py::test_openvla_oft_predicts_a_finite_action_on_the_accelerator
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv
+
+  embodied-openpi-libero-rocm-test:
+    runs-on: rocm-mi325
+    continue-on-error: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create ROCm embodied environment
+        run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          bash requirements/install.sh --platform amd embodied --model openpi --env libero
+
+      - name: LIBERO-10 PPO OpenPI Pi05 test
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          export ROBOT_PLATFORM=LIBERO
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh libero_10_ppo_openpi_pi05_musa osmesa
+          ray stop
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results
+
+  embodied-gr00t-libero-rocm-test:
+    runs-on: rocm-mi325
+    continue-on-error: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create ROCm embodied environment
+        run: |
+          unset UV_DEFAULT_INDEX
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          bash requirements/install.sh --platform amd embodied --model gr00t --env libero
+
+      - name: Libero-Spatial PPO test
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          export REPO_PATH=$(pwd)
+          source .venv/bin/activate
+          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t osmesa
+          ray stop
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results
