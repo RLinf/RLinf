@@ -59,6 +59,7 @@ class EncodedFrame:
         owners: list[Any],
         shm_refs: list[Any] | None = None,
         direct_tensors: list[torch.Tensor] | None = None,
+        has_accelerator_tensor: bool = False,
     ) -> None:
         """Create an encoded frame wrapper.
 
@@ -70,6 +71,8 @@ class EncodedFrame:
             owners: Backing Python/tensor owners kept alive until release.
             shm_refs: Optional :class:`SHMTensorRef` list offloaded into SHM.
             direct_tensors: Optional device tensors scheduled for direct P2P.
+            has_accelerator_tensor: Whether the payload contained at least one
+                non-CPU tensor meeting ``direct_threshold_bytes``.
         """
         self.body = body
         self.chunks = chunks
@@ -80,6 +83,7 @@ class EncodedFrame:
         self.direct_tensors: list[torch.Tensor] = (
             list(direct_tensors) if direct_tensors else []
         )
+        self.has_accelerator_tensor: bool = bool(has_accelerator_tensor)
         self._released = False
 
     @property
@@ -441,6 +445,31 @@ class BinaryFrameCodec:
 
         return staged, extra_owners
 
+    @staticmethod
+    def find_direct_tensor_device(
+        payload: Any,
+        *,
+        threshold_bytes: int = 64 * 1024,
+    ) -> torch.device | None:
+        """Return the device of the first qualifying non-CPU tensor in ``payload``."""
+        stack: list[Any] = [payload]
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, torch.Tensor):
+                if (
+                    obj.device.type != "cpu"
+                    and obj.numel() * obj.element_size() >= threshold_bytes
+                ):
+                    return obj.device
+            elif isinstance(obj, dict):
+                stack.extend(obj.values())
+            elif isinstance(obj, (list, tuple)):
+                stack.extend(obj)
+            elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+                for field in dataclasses.fields(obj):
+                    stack.append(getattr(obj, field.name))
+        return None
+
     def encode_chunks(
         self,
         payload: Any,
@@ -451,6 +480,7 @@ class BinaryFrameCodec:
         direct_tensors_out: list[torch.Tensor] | None = None,
         direct_threshold_bytes: int = 64 * 1024,
         direct_device_type: str | None = None,
+        has_accel_out: list[bool] | None = None,
     ) -> tuple[list[bytes | memoryview], int, list[Any]]:
         """Encode ``payload`` into gather-write chunks without concatenating tensors.
 
@@ -471,6 +501,8 @@ class BinaryFrameCodec:
             direct_threshold_bytes: Minimum tensor byte size for direct P2P.
             direct_device_type: Required tensor device type (e.g. ``"cuda"`` or
                 ``"cpu"``) for direct P2P offload.
+            has_accel_out: Optional list populated with ``True`` if any encoded
+                non-CPU tensor meets ``direct_threshold_bytes``.
 
         Returns:
             Tuple of ``(chunks, total_bytes, owners)`` where ``owners`` must
@@ -507,6 +539,11 @@ class BinaryFrameCodec:
             staged_d2h, d2h_owners = self._stage_device_tensors(
                 payload, skip_ids=direct_ids
             )
+        if has_accel_out is not None and (
+            bool(direct_ids)
+            or any(len(mv) >= direct_threshold_bytes for _t, mv in staged_d2h.values())
+        ):
+            has_accel_out.append(True)
         owners: list[Any] = list(d2h_owners)
         allocated_shm_refs: list[Any] = []
         cursor = 0
@@ -750,6 +787,7 @@ class BinaryFrameCodec:
         direct_tensors: list[torch.Tensor] | None = (
             [] if direct_device_type is not None else None
         )
+        has_accel_out: list[bool] = []
         chunks, total_bytes, owners = self.encode_chunks(
             payload,
             shm_pool=shm_pool,
@@ -758,7 +796,9 @@ class BinaryFrameCodec:
             direct_tensors_out=direct_tensors,
             direct_threshold_bytes=direct_threshold_bytes,
             direct_device_type=direct_device_type,
+            has_accel_out=has_accel_out,
         )
+        has_accel = bool(has_accel_out)
         owner_leases = [o for o in owners if isinstance(o, RingBufferLease)]
         if total_bytes <= coalesce_threshold:
             wire_lease = ring.try_acquire(total_bytes) if ring is not None else None
@@ -778,6 +818,7 @@ class BinaryFrameCodec:
                         owners=[],
                         shm_refs=shm_refs,
                         direct_tensors=direct_tensors,
+                        has_accelerator_tensor=has_accel,
                     )
                 buf = bytearray(total_bytes)
                 pos = 0
@@ -794,6 +835,7 @@ class BinaryFrameCodec:
                     owners=[buf],
                     shm_refs=shm_refs,
                     direct_tensors=direct_tensors,
+                    has_accelerator_tensor=has_accel,
                 )
             except BaseException:
                 if wire_lease is not None:
@@ -817,6 +859,7 @@ class BinaryFrameCodec:
             owners=owners,
             shm_refs=shm_refs,
             direct_tensors=direct_tensors,
+            has_accelerator_tensor=has_accel,
         )
 
     def encode(self, payload: Any) -> bytearray:

@@ -55,6 +55,7 @@ class SocketStreamIO:
     ACK_ENTRY_STRUCT: ClassVar[struct.Struct] = struct.Struct("<II")
     FLAG_ERROR: ClassVar[int] = 0x01
     FLAG_SHM_ACKS: ClassVar[int] = 0x02
+    FLAG_GPU_HINT: ClassVar[int] = 0x04
     MAX_FRAME_BYTES: ClassVar[int] = 256 * 1024 * 1024
     SOCK_BUF_BYTES: ClassVar[int] = 4 * 1024 * 1024
     POOLED_RECV_THRESHOLD_BYTES: ClassVar[int] = 16 * 1024
@@ -479,7 +480,12 @@ class BinaryStreamServer:
                                 outstanding_shm[key] = ref
                                 registered_keys.append(key)
 
-                hdr = SocketStreamIO.HEADER_STRUCT.pack(frame.total_bytes, req_id, 0, 0)
+                reply_flags = (
+                    SocketStreamIO.FLAG_GPU_HINT if frame.has_accelerator_tensor else 0
+                )
+                hdr = SocketStreamIO.HEADER_STRUCT.pack(
+                    frame.total_bytes, req_id, reply_flags, 0
+                )
                 out_chunks: list[bytes | memoryview] = (
                     [hdr, frame.body]
                     if frame.is_contiguous and frame.body is not None
@@ -658,12 +664,18 @@ class BinaryStreamClient:
         self._next_req_id = 1
         self._shm_pools: dict[str, SHMBufferPool] = {}
         self._pending_shm_acks: list[tuple[int, int]] = []
+        self._peer_has_gpu_responses = False
         self._closed = False
 
     @property
     def is_uds(self) -> bool:
         """Return ``True`` when connected over a local Unix Domain Socket."""
         return self._uds_path is not None
+
+    @property
+    def peer_has_gpu_responses(self) -> bool:
+        """Return ``True`` once the server advertises GPU tensors in replies."""
+        return self._peer_has_gpu_responses
 
     async def connect(self, *, timeout_s: float = 5.0) -> None:
         """Open the persistent UDS or TCP connection and start reader thread."""
@@ -803,6 +815,8 @@ class BinaryStreamClient:
                     raw_buf = None
                     view = None
                     continue
+                if flags & SocketStreamIO.FLAG_GPU_HINT:
+                    self._peer_has_gpu_responses = True
                 try:
                     decoded_refs: list[SHMTensorRef] = []
                     value = self._codec.decode(

@@ -107,6 +107,7 @@ class DirectTensorBackend(ABC):
 
     name: ClassVar[str] = ""
     _BACKENDS: ClassVar[dict[str, type[DirectTensorBackend]]] = {}
+    _HOST_CCL_CACHE: ClassVar[tuple[AcceleratorType, str | None] | None] = None
 
     @classmethod
     @abstractmethod
@@ -247,6 +248,73 @@ class DirectTensorBackend(ABC):
         """Return ``True`` when an accelerator device is available on this host."""
         return cls.current_device_type() is not None
 
+    @classmethod
+    def device_uuid(
+        cls,
+        device: torch.device | str | None = None,
+        *,
+        init_if_needed: bool = False,
+    ) -> str | None:
+        """Return a stable physical UUID for a CUDA/ROCm device when available.
+
+        When ``init_if_needed`` is ``False``, avoids initializing a CUDA context
+        on processes that have not touched the GPU.
+        """
+        dev_type = cls.current_device_type()
+        if dev_type != "cuda":
+            return None
+        if not init_if_needed and not torch.cuda.is_initialized():
+            return None
+        try:
+            dev = (
+                torch.device(device)
+                if device is not None
+                else torch.device("cuda", torch.cuda.current_device())
+            )
+            idx = dev.index if dev.index is not None else torch.cuda.current_device()
+            props = torch.cuda.get_device_properties(idx)
+            uuid_val = getattr(props, "uuid", None)
+            return str(uuid_val) if uuid_val is not None else None
+        except Exception:
+            return None
+
+    @classmethod
+    def select_auto_backend(
+        cls,
+        *,
+        same_host: bool,
+        same_pid: bool,
+        same_gpu: bool,
+        peer_backends: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Choose the fastest compatible direct GPU backend for a 2-peer pair.
+
+        Same-process pairs return ``None`` (CUDA IPC forbids same-process handle
+        open and NCCL forbids duplicate GPUs). Same-host same-GPU pairs pick
+        ``"ipc"``; same-host cross-GPU and cross-host pairs prefer ``"ccl"``
+        (NVLink / RDMA) and fall back to ``"ipc"`` on the same host.
+        """
+        if same_pid:
+            return None
+        local = cls.probe_all()
+
+        def _both_available(name: str) -> bool:
+            loc = local.get(name)
+            if loc is None or not loc.available:
+                return False
+            if peer_backends is None:
+                return True
+            peer = peer_backends.get(name)
+            return isinstance(peer, dict) and bool(peer.get("available"))
+
+        if same_host and same_gpu:
+            return "ipc" if _both_available("ipc") else None
+        if _both_available("ccl"):
+            return "ccl"
+        if same_host and _both_available("ipc"):
+            return "ipc"
+        return None
+
     @staticmethod
     def torch_platform_for(device_type: str) -> Any | None:
         """Return the ``torch.<device_type>`` module or RLinf accelerator platform."""
@@ -311,22 +379,40 @@ class DirectTensorBackend(ABC):
         if callable(collect_fn):
             collect_fn()
 
-    @staticmethod
-    def detect_host_ccl() -> tuple[AcceleratorType, str | None]:
-        """Return ``(accelerator_type, ccl_backend_name)`` for the current host."""
+    @classmethod
+    def detect_host_ccl(cls) -> tuple[AcceleratorType, str | None]:
+        """Return ``(accelerator_type, ccl_backend_name)`` for the current host.
+
+        Cached per process because host accelerator hardware is static and
+        repeated NVML init/shutdown probes conflict with active NCCL communicators.
+        """
+        if cls._HOST_CCL_CACHE is not None:
+            return cls._HOST_CCL_CACHE
         try:
             accel_type = AcceleratorUtil.get_accelerator_type()
         except Exception:
-            return AcceleratorType.NO_ACCEL, None
-        if accel_type == AcceleratorType.NO_ACCEL:
-            return accel_type, None
-        if accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST:
-            return accel_type, None
+            result: tuple[AcceleratorType, str | None] = (
+                AcceleratorType.NO_ACCEL,
+                None,
+            )
+            cls._HOST_CCL_CACHE = result
+            return result
+        if (
+            accel_type == AcceleratorType.NO_ACCEL
+            or accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST
+        ):
+            result = (accel_type, None)
+            cls._HOST_CCL_CACHE = result
+            return result
         try:
             ccl_backend = AcceleratorUtil.get_ccl_backend(accel_type)
         except Exception:
-            return accel_type, None
-        return accel_type, ccl_backend
+            result = (accel_type, None)
+            cls._HOST_CCL_CACHE = result
+            return result
+        result = (accel_type, ccl_backend)
+        cls._HOST_CCL_CACHE = result
+        return result
 
 
 class TorchDistDirectChannel(DirectTensorChannel):
@@ -422,8 +508,6 @@ class TorchDistDirectChannel(DirectTensorChannel):
             if callable(shutdown_fn):
                 with contextlib.suppress(Exception):
                     shutdown_fn()
-            with contextlib.suppress(Exception):
-                dist.destroy_process_group(pg)
         self._store = None
 
 

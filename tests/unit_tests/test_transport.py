@@ -1852,3 +1852,133 @@ def test_binary_stream_client_dead_socket_recovery_and_host_id():
             await srv.stop()
 
     asyncio.run(_run())
+
+
+def test_http_transport_auto_gpu_upgrade_ipc_and_ccl(tmp_path):
+    """HTTPTransportClient(transport='auto') upgrades GPU RPCs to IPC (same GPU) or CCL (cross GPU)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required for live HTTPTransport direct GPU upgrade")
+
+    server_script = tmp_path / "gpu_http_srv.py"
+    server_script.write_text(
+        "\n".join(
+            [
+                "import asyncio, json, os, signal, sys, torch",
+                "from rlinf.scheduler.transport import HTTPTransportServer",
+                "async def main():",
+                "    dev = torch.device('cuda:0')",
+                "    torch.cuda.set_device(dev)",
+                "    srv = HTTPTransportServer(host='127.0.0.1', port=0, direct_device=dev)",
+                "    async def _echo(payload, request):",
+                "        del request",
+                "        return {",
+                "            'tag': payload['tag'],",
+                "            'tensor': payload['tensor'] + 1.0,",
+                "            'on_cuda': payload['tensor'].is_cuda,",
+                "        }",
+                "    async def _gpu_obs(payload, request):",
+                "        del request",
+                "        step = int(payload['step'])",
+                "        return {'step': step, 'obs': torch.full((256, 256), float(step), device=dev)}",
+                "    async def _cpu_echo(payload, request):",
+                "        del request",
+                "        return {'v': payload['v'] + 1}",
+                "    srv.add_frame_route('/echo', _echo)",
+                "    srv.add_frame_route('/gpu_obs', _gpu_obs)",
+                "    srv.add_frame_route('/cpu_echo', _cpu_echo)",
+                "    stop = asyncio.Event()",
+                "    loop = asyncio.get_running_loop()",
+                "    for sig in (signal.SIGTERM, signal.SIGINT):",
+                "        loop.add_signal_handler(sig, stop.set)",
+                "    async with srv:",
+                "        print(json.dumps({'url': srv.url}), flush=True)",
+                "        await stop.wait()",
+                "asyncio.run(main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    client_script = tmp_path / "gpu_http_cli.py"
+    client_script.write_text(
+        "\n".join(
+            [
+                "import asyncio, json, sys, torch",
+                "from rlinf.scheduler.transport import HTTPTransportClient",
+                "async def main():",
+                "    url = sys.argv[1]",
+                "    expected_backend = sys.argv[2]",
+                "    dev = torch.device('cuda:0')",
+                "    torch.cuda.set_device(dev)",
+                "    # 1. CPU-only client never opens a GPU direct channel.",
+                "    async with HTTPTransportClient(url, transport='auto') as cpu_cli:",
+                "        r_cpu = await cpu_cli.post_frame('/cpu_echo', {'v': torch.ones(1024)})",
+                "        assert not r_cpu['v'].is_cuda",
+                "        assert cpu_cli.active_direct_backend is None",
+                "    # 2. Request+response GPU tensors upgrade on call #1.",
+                "    async with HTTPTransportClient(url, transport='auto', direct_device=dev) as cli:",
+                "        src = torch.arange(131072, dtype=torch.float32, device=dev)",
+                "        rep = await cli.post_frame('/echo', {'tag': 7, 'tensor': src})",
+                "        assert cli.active_direct_backend == expected_backend, (",
+                "            f'expected {expected_backend}, got {cli.active_direct_backend}'",
+                "        )",
+                "        assert rep['tag'] == 7 and rep['on_cuda'] is True",
+                "        assert rep['tensor'].is_cuda",
+                "        assert torch.equal(rep['tensor'], src + 1.0)",
+                "    # 3. CPU request -> GPU response upgrades via FLAG_GPU_HINT on call #2.",
+                "    async with HTTPTransportClient(url, transport='auto', direct_device=dev) as obs_cli:",
+                "        r1 = await obs_cli.post_frame('/gpu_obs', {'step': 1})",
+                "        assert r1['step'] == 1",
+                "        assert float(r1['obs'][0, 0]) == 1.0",
+                "        r2 = await obs_cli.post_frame('/gpu_obs', {'step': 2})",
+                "        assert obs_cli.active_direct_backend == expected_backend",
+                "        assert r2['obs'].is_cuda",
+                "        assert float(r2['obs'][0, 0]) == 2.0",
+                "    print(json.dumps({'ok': True, 'backend': expected_backend}), flush=True)",
+                "asyncio.run(main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_pair(server_gpu: str, client_gpu: str, expected_backend: str) -> None:
+        srv_env = {**os.environ, "CUDA_VISIBLE_DEVICES": server_gpu}
+        cli_env = {**os.environ, "CUDA_VISIBLE_DEVICES": client_gpu}
+        srv_proc = subprocess.Popen(
+            [sys.executable, str(server_script)],
+            env=srv_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert srv_proc.stdout is not None
+            ready_line = srv_proc.stdout.readline()
+            assert ready_line, (
+                f"Server failed to start: {srv_proc.stderr.read() if srv_proc.stderr else ''}"
+            )
+            url = json.loads(ready_line)["url"]
+            res = subprocess.run(
+                [sys.executable, str(client_script), url, expected_backend],
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            assert res.returncode == 0, (
+                f"Client failed ({expected_backend}): stdout={res.stdout}\nstderr={res.stderr}"
+            )
+        finally:
+            srv_proc.terminate()
+            try:
+                srv_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                srv_proc.kill()
+                srv_proc.wait(timeout=5)
+
+    # Same physical GPU across two processes -> auto selects CUDA IPC.
+    _run_pair("0", "0", "ipc")
+    # Different physical GPUs across two processes -> auto selects CCL (NCCL).
+    if torch.cuda.device_count() >= 2:
+        _run_pair("0", "1", "ccl")

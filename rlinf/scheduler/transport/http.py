@@ -48,7 +48,14 @@ from .shm import SHMBufferPool
 from .stream import BinaryStreamClient, BinaryStreamServer, SocketStreamIO
 
 TransportMode = Literal[
-    "auto", "shm", "tcp-stream", "ws-stream", "http-frame", "http-json"
+    "auto",
+    "ipc",
+    "ccl",
+    "shm",
+    "tcp-stream",
+    "ws-stream",
+    "http-frame",
+    "http-json",
 ]
 
 
@@ -159,6 +166,7 @@ class HTTPTransportServer:
     TRANSPORT_INFO_PATH: ClassVar[str] = "/__rlinf_transport__"
     WS_STREAM_PATH: ClassVar[str] = "/__rlinf_stream__"
     DIRECT_INIT_PATH: ClassVar[str] = "/__rlinf_transport__/direct_init"
+    DIRECT_RPC_PATH: ClassVar[str] = "/__rlinf_transport__/direct_rpc"
 
     @classmethod
     def to_json_compatible(cls, obj: Any) -> Any:
@@ -192,6 +200,8 @@ class HTTPTransportServer:
         enable_tcp_stream: bool = True,
         shm_pool_bytes: int = 64 * 1024 * 1024,
         shm_threshold_bytes: int = 4096,
+        direct_threshold_bytes: int = 64 * 1024,
+        direct_device: torch.device | str | None = None,
     ) -> None:
         """Initialize the transport server without binding a socket yet.
 
@@ -211,6 +221,10 @@ class HTTPTransportServer:
                 binary stream server for automatic cross-host upgrades.
             shm_pool_bytes: Capacity of the companion POSIX SHM tensor pool.
             shm_threshold_bytes: Minimum tensor byte size offloaded into SHM.
+            direct_threshold_bytes: Minimum accelerator tensor byte size
+                offloaded onto a negotiated direct GPU channel.
+            direct_device: Optional local accelerator device bound by this
+                server for direct GPU channels (defaults to active device).
         """
         self._host = host
         self._port = port
@@ -221,18 +235,40 @@ class HTTPTransportServer:
         self._enable_tcp_stream = enable_tcp_stream
         self._shm_pool_bytes = shm_pool_bytes
         self._shm_threshold_bytes = shm_threshold_bytes
+        self._direct_threshold_bytes = direct_threshold_bytes
+        self._direct_device = direct_device
         self._host_id = SocketStreamIO.get_host_id()
         self._frame_routes: dict[str, Callable[[Any], Awaitable[Any]]] = {}
         self._uds_server: BinaryStreamServer | None = None
         self._tcp_stream_server: BinaryStreamServer | None = None
         self._shm_pool: SHMBufferPool | None = None
         self._direct_channels: dict[str, DirectTensorChannel] = {}
+        self._direct_channel_futures: dict[
+            str, asyncio.Future[DirectTensorChannel]
+        ] = {}
+        self._direct_channel_locks: dict[str, asyncio.Lock] = {}
         self._direct_tasks: set[asyncio.Task[Any]] = set()
+        self._direct_close_tasks: set[asyncio.Task[Any]] = set()
+        self._direct_send_tasks: set[asyncio.Task[Any]] = set()
         self._app = web.Application(client_max_size=client_max_size)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._bound_port: int | None = None
         self._register_builtin_transport_routes()
+
+    def _resolve_server_direct_device(
+        self, explicit_device: torch.device | str | None = None
+    ) -> torch.device | None:
+        if explicit_device is not None:
+            return torch.device(explicit_device)
+        if self._direct_device is not None:
+            return torch.device(self._direct_device)
+        dev_type = DirectTensorBackend.current_device_type()
+        if dev_type is None:
+            return None
+        if dev_type == "cuda" and torch.cuda.is_initialized():
+            return torch.device("cuda", torch.cuda.current_device())
+        return torch.device(f"{dev_type}:0")
 
     def transport_capabilities(self) -> dict[str, Any]:
         """Return advertised fast data-plane capabilities for peer negotiation."""
@@ -247,6 +283,7 @@ class HTTPTransportServer:
         return {
             "protocol": "RLF1",
             "host_id": self._host_id,
+            "pid": os.getpid(),
             "uds_path": (
                 str(self._uds_server.uds_path)
                 if self._uds_server is not None
@@ -263,6 +300,7 @@ class HTTPTransportServer:
             ),
             "ws_stream_path": self.WS_STREAM_PATH,
             "direct_init_path": self.DIRECT_INIT_PATH,
+            "direct_rpc_path": self.DIRECT_RPC_PATH,
             "direct_backends": direct_info,
         }
 
@@ -294,8 +332,50 @@ class HTTPTransportServer:
 
         async def _direct_init(request: web.Request) -> dict[str, Any]:
             body = await request.json()
-            backend = str(body.get("backend", "ccl"))
-            device = body.get("device")
+            requested_backend = str(body.get("backend", "auto"))
+            server_device = self._resolve_server_direct_device(
+                body.get("server_device")
+            )
+            if requested_backend == "auto":
+                if server_device is None:
+                    return {"available": False, "reason": "server has no accelerator"}
+                client_host_id = body.get("client_host_id")
+                client_pid = body.get("client_pid")
+                client_uuid = body.get("client_device_uuid")
+                client_backends = body.get("client_backends")
+                same_host = bool(client_host_id and client_host_id == self._host_id)
+                same_pid = same_host and (client_pid == os.getpid())
+                server_uuid = DirectTensorBackend.device_uuid(
+                    server_device, init_if_needed=True
+                )
+                same_gpu = bool(
+                    same_host
+                    and server_uuid is not None
+                    and client_uuid is not None
+                    and server_uuid == client_uuid
+                )
+                selected = DirectTensorBackend.select_auto_backend(
+                    same_host=same_host,
+                    same_pid=same_pid,
+                    same_gpu=same_gpu,
+                    peer_backends=client_backends
+                    if isinstance(client_backends, dict)
+                    else None,
+                )
+                if selected is None:
+                    return {
+                        "available": False,
+                        "reason": "no compatible direct GPU backend for this peer",
+                    }
+                backend = selected
+            else:
+                backend = requested_backend
+                if server_device is None:
+                    return {
+                        "available": False,
+                        "reason": f"direct backend {backend!r} requires an accelerator on server",
+                    }
+
             if self._host in ("0.0.0.0", "::", ""):
                 bind_host = "0.0.0.0" if self._host != "::" else "::"
                 advertised_host = request.url.host or "127.0.0.1"
@@ -304,18 +384,32 @@ class HTTPTransportServer:
                 advertised_host = self._host
             store_port = DirectTensorBackend.allocate_store_port(bind_host)
             channel_id = f"dc-{uuid.uuid4().hex[:10]}"
+            loop = asyncio.get_running_loop()
+            ready_fut: asyncio.Future[DirectTensorChannel] = loop.create_future()
+            self._direct_channel_futures[channel_id] = ready_fut
+            self._direct_channel_locks[channel_id] = asyncio.Lock()
 
             async def _open_server() -> None:
                 try:
+                    if self._direct_close_tasks:
+                        await asyncio.gather(
+                            *list(self._direct_close_tasks), return_exceptions=True
+                        )
                     ch = await DirectTensorBackend.open_channel_async(
                         backend=backend,
                         role="server",
                         store_host=bind_host,
                         store_port=store_port,
-                        device=device,
+                        device=server_device,
                     )
                     self._direct_channels[channel_id] = ch
+                    if not ready_fut.done():
+                        ready_fut.set_result(ch)
                 except Exception as exc:
+                    self._direct_channel_futures.pop(channel_id, None)
+                    self._direct_channel_locks.pop(channel_id, None)
+                    if not ready_fut.done():
+                        ready_fut.set_exception(exc)
                     from rlinf.utils.logging import get_logger
 
                     get_logger().warning(
@@ -327,6 +421,7 @@ class HTTPTransportServer:
             self._direct_tasks.add(task)
             task.add_done_callback(self._direct_tasks.discard)
             return {
+                "available": True,
                 "channel_id": channel_id,
                 "backend": backend,
                 "store_host": advertised_host,
@@ -335,17 +430,96 @@ class HTTPTransportServer:
 
         async def _direct_close(request: web.Request) -> dict[str, Any]:
             channel_id = request.match_info["channel_id"]
+            self._direct_channel_futures.pop(channel_id, None)
+            self._direct_channel_locks.pop(channel_id, None)
             ch = self._direct_channels.pop(channel_id, None)
             if ch is not None:
-                with contextlib.suppress(Exception):
-                    ch.close()
+                # Close off the event loop so collective CCL shutdown runs
+                # concurrently with the client's local close().
+                close_task = asyncio.create_task(asyncio.to_thread(ch.close))
+                self._direct_close_tasks.add(close_task)
+                close_task.add_done_callback(self._direct_close_tasks.discard)
             return {"closed": ch is not None, "channel_id": channel_id}
+
+        async def _direct_rpc(payload: Any, request: web.Request) -> dict[str, Any]:
+            del request
+            if not isinstance(payload, dict):
+                raise ValueError(
+                    f"Expected dict direct RPC envelope, got {type(payload).__name__}."
+                )
+            channel_id = str(payload.get("channel_id", ""))
+            path = str(payload.get("path", ""))
+            route_handler = self._frame_routes.get(path)
+            if route_handler is None or path == self.DIRECT_RPC_PATH:
+                raise ValueError(f"Unknown direct RPC route {path!r}.")
+            ready_fut = self._direct_channel_futures.get(channel_id)
+            ch_lock = self._direct_channel_locks.get(channel_id)
+            if ready_fut is None or ch_lock is None:
+                raise KeyError(f"Unknown direct transport channel {channel_id!r}.")
+            ch = await ready_fut
+            await ch_lock.acquire()
+            lock_handed_off = False
+            try:
+                req_frame = payload["frame"]
+                req_specs_raw = payload.get("req_specs") or []
+                if req_specs_raw:
+                    req_specs = DirectTensorBackend.deserialize_tensor_specs(
+                        req_specs_raw
+                    )
+                    req_tensors = await asyncio.to_thread(ch.recv_tensors, req_specs)
+                    decoded = self._codec.decode(req_frame, direct_tensors=req_tensors)
+                else:
+                    decoded = self._codec.decode(req_frame)
+
+                result = await route_handler(decoded)
+
+                with self._codec.encode_frame(
+                    result,
+                    ring=self._send_ring,
+                    coalesce_threshold=self._coalesce_threshold_bytes,
+                    direct_device_type=ch.device.type,
+                    direct_threshold_bytes=self._direct_threshold_bytes,
+                ) as encoded:
+                    resp_frame = (
+                        bytes(encoded.body)
+                        if encoded.is_contiguous and encoded.body is not None
+                        else b"".join(encoded.chunks)
+                    )
+                    resp_tensors = list(encoded.direct_tensors)
+                    resp_specs = DirectTensorBackend.serialize_tensor_specs(
+                        resp_tensors
+                    )
+
+                if resp_tensors:
+
+                    async def _send_resp() -> None:
+                        try:
+                            await asyncio.to_thread(ch.send_tensors, resp_tensors)
+                        except Exception:
+                            with contextlib.suppress(Exception):
+                                ch.close()
+                            self._direct_channels.pop(channel_id, None)
+                            self._direct_channel_futures.pop(channel_id, None)
+                            self._direct_channel_locks.pop(channel_id, None)
+                        finally:
+                            ch_lock.release()
+
+                    send_task = asyncio.create_task(_send_resp())
+                    self._direct_send_tasks.add(send_task)
+                    send_task.add_done_callback(self._direct_send_tasks.discard)
+                    lock_handed_off = True
+
+                return {"frame": resp_frame, "resp_specs": resp_specs}
+            finally:
+                if not lock_handed_off:
+                    ch_lock.release()
 
         self.add_json_route("GET", self.TRANSPORT_INFO_PATH, _transport_info)
         self.add_json_route("POST", self.DIRECT_INIT_PATH, _direct_init)
         self.add_json_route(
             "DELETE", f"{self.DIRECT_INIT_PATH}/{{channel_id}}", _direct_close
         )
+        self.add_frame_route(self.DIRECT_RPC_PATH, _direct_rpc)
         self.add_ws_route(self.WS_STREAM_PATH, _ws_rpc)
 
     @property
@@ -554,6 +728,21 @@ class HTTPTransportServer:
             with contextlib.suppress(Exception):
                 ch.close()
         self._direct_channels.clear()
+        for task in list(self._direct_close_tasks):
+            task.cancel()
+        if self._direct_close_tasks:
+            await asyncio.gather(*self._direct_close_tasks, return_exceptions=True)
+        self._direct_close_tasks.clear()
+        for task in list(self._direct_send_tasks):
+            task.cancel()
+        if self._direct_send_tasks:
+            await asyncio.gather(*self._direct_send_tasks, return_exceptions=True)
+        self._direct_send_tasks.clear()
+        for fut in list(self._direct_channel_futures.values()):
+            if not fut.done():
+                fut.cancel()
+        self._direct_channel_futures.clear()
+        self._direct_channel_locks.clear()
 
         if self._tcp_stream_server is not None:
             srv = self._tcp_stream_server
@@ -606,6 +795,8 @@ class HTTPTransportClient:
         staging_ring_bytes: int = 4 * 1024 * 1024,
         coalesce_threshold_bytes: int = 256 * 1024,
         transport: TransportMode = "auto",
+        direct_threshold_bytes: int = 64 * 1024,
+        direct_device: torch.device | str | None = None,
     ) -> None:
         """Initialize the transport client for a base HTTP URL.
 
@@ -623,23 +814,37 @@ class HTTPTransportClient:
                 contiguous ring slice before switching to gather-write streaming.
             transport: Data-plane selection policy (``"auto"`` negotiates
                 same-host UDS+SHM, cross-host persistent TCP stream, WebSocket
-                binary stream, HTTP binary frames, or standard HTTP JSON).
+                binary stream, HTTP binary frames, or standard HTTP JSON, and
+                lazily upgrades qualifying GPU tensors to CUDA IPC or CCL).
+            direct_threshold_bytes: Minimum accelerator tensor byte size
+                offloaded onto a direct GPU channel.
+            direct_device: Optional local accelerator device bound by this
+                client for direct GPU channels.
         """
         self._base_url = base_url.rstrip("/")
         self._codec = codec or BinaryFrameCodec()
         self._send_ring = StagingRingBuffer(staging_ring_bytes)
         self._coalesce_threshold_bytes = coalesce_threshold_bytes
         self._requested_transport: TransportMode = transport
+        self._direct_threshold_bytes = direct_threshold_bytes
+        self._direct_device = direct_device
         self._active_transport: str = (
             transport if transport in ("http-frame", "http-json") else "unnegotiated"
         )
         self._negotiated = transport in ("http-frame", "http-json")
         self._negotiate_lock: asyncio.Lock | None = None
+        self._peer_caps: dict[str, Any] = {}
         self._stream_client: BinaryStreamClient | None = None
         self._ws_rpc: aiohttp.ClientWebSocketResponse | None = None
         self._ws_rpc_wrapped: BinaryWebSocket | None = None
         self._ws_rpc_lock: asyncio.Lock | None = None
         self._ws_next_id = 1
+        self._direct_channel: DirectTensorChannel | None = None
+        self._direct_channel_id: str | None = None
+        self._direct_backend_name: str | None = None
+        self._direct_failed = False
+        self._direct_init_lock: asyncio.Lock | None = None
+        self._direct_rpc_lock: asyncio.Lock | None = None
         self._timeout_s = timeout_s
         self._max_connections = max_connections
         self._keepalive_timeout_s = keepalive_timeout_s
@@ -652,6 +857,11 @@ class HTTPTransportClient:
         """Return the currently active frame transport tier."""
         return self._active_transport
 
+    @property
+    def active_direct_backend(self) -> str | None:
+        """Return the active direct GPU channel backend (``"ipc"`` or ``"ccl"``), if open."""
+        return self._direct_backend_name
+
     async def _ensure_data_plane(self) -> None:
         if self._negotiated:
             return
@@ -661,6 +871,7 @@ class HTTPTransportClient:
             if self._negotiated:
                 return
             mode = self._requested_transport
+            control_mode = "auto" if mode in ("ipc", "ccl") else mode
             try:
                 caps = await self.get_json(
                     HTTPTransportServer.TRANSPORT_INFO_PATH,
@@ -680,9 +891,10 @@ class HTTPTransportClient:
                 raise RuntimeError(
                     f"Peer {self._base_url} does not advertise RLF1 binary transport."
                 )
+            self._peer_caps = caps
 
             # Tier 1: Same-host UDS + POSIX SHM zero-copy data plane.
-            if mode in ("auto", "shm"):
+            if control_mode in ("auto", "shm"):
                 uds_path = caps.get("uds_path")
                 if (
                     uds_path
@@ -703,15 +915,15 @@ class HTTPTransportClient:
                         return
                     except Exception:
                         await client.aclose()
-                        if mode == "shm":
+                        if control_mode == "shm":
                             raise
-                elif mode == "shm":
+                elif control_mode == "shm":
                     raise RuntimeError(
                         f"Requested transport='shm', but peer {self._base_url} has no reachable same-host UDS/SHM."
                     )
 
             # Tier 2: Persistent TCP_NODELAY binary stream (cross-host fast path).
-            if mode in ("auto", "tcp-stream"):
+            if control_mode in ("auto", "tcp-stream"):
                 tcp_port = caps.get("tcp_port")
                 parsed = urlparse(self._base_url)
                 peer_host = parsed.hostname
@@ -731,15 +943,15 @@ class HTTPTransportClient:
                         return
                     except Exception:
                         await client.aclose()
-                        if mode == "tcp-stream":
+                        if control_mode == "tcp-stream":
                             raise
-                elif mode == "tcp-stream":
+                elif control_mode == "tcp-stream":
                     raise RuntimeError(
                         f"Requested transport='tcp-stream', but peer {self._base_url} did not advertise a TCP stream port."
                     )
 
             # Tier 3: Same-port WebSocket Binary stream (L7-proxy friendly).
-            if mode in ("auto", "ws-stream"):
+            if control_mode in ("auto", "ws-stream"):
                 ws_path = caps.get("ws_stream_path")
                 if ws_path:
                     try:
@@ -757,9 +969,9 @@ class HTTPTransportClient:
                         self._negotiated = True
                         return
                     except Exception:
-                        if mode == "ws-stream":
+                        if control_mode == "ws-stream":
                             raise
-                elif mode == "ws-stream":
+                elif control_mode == "ws-stream":
                     raise RuntimeError(
                         f"Requested transport='ws-stream', but peer {self._base_url} did not advertise a WebSocket stream."
                     )
@@ -767,11 +979,281 @@ class HTTPTransportClient:
             self._active_transport = "http-frame"
             self._negotiated = True
 
+    def _resolve_client_direct_device(
+        self, preferred_device: torch.device | None = None
+    ) -> torch.device | None:
+        if self._direct_device is not None:
+            return torch.device(self._direct_device)
+        if preferred_device is not None:
+            return preferred_device
+        dev_type = DirectTensorBackend.current_device_type()
+        if dev_type is None:
+            return None
+        if dev_type == "cuda" and torch.cuda.is_initialized():
+            return torch.device("cuda", torch.cuda.current_device())
+        return torch.device(f"{dev_type}:0")
+
+    async def _ensure_direct_channel(
+        self, *, preferred_device: torch.device | None = None
+    ) -> DirectTensorChannel | None:
+        if self._direct_channel is not None:
+            return self._direct_channel
+        if self._direct_failed:
+            return None
+        if self._direct_init_lock is None:
+            self._direct_init_lock = asyncio.Lock()
+        async with self._direct_init_lock:
+            if self._direct_channel is not None:
+                return self._direct_channel
+            if self._direct_failed:
+                return None
+            caps = self._peer_caps
+            if not caps.get("direct_rpc_path"):
+                self._direct_failed = True
+                return None
+            local_dev = self._resolve_client_direct_device(preferred_device)
+            if local_dev is None:
+                if self._requested_transport in ("ipc", "ccl"):
+                    raise RuntimeError(
+                        f"Requested transport={self._requested_transport!r}, "
+                        "but no accelerator is available on this client."
+                    )
+                self._direct_failed = True
+                return None
+
+            local_host_id = SocketStreamIO.get_host_id()
+            same_host = caps.get("host_id") == local_host_id
+            same_pid = same_host and (caps.get("pid") == os.getpid())
+            if same_pid and self._requested_transport == "auto":
+                self._direct_failed = True
+                return None
+
+            req_backend = (
+                "auto"
+                if self._requested_transport == "auto"
+                else self._requested_transport
+            )
+            client_backends = {
+                name: {"available": info.available, "supports_gpu": info.supports_gpu}
+                for name, info in DirectTensorBackend.probe_all().items()
+            }
+            init_payload: dict[str, Any] = {
+                "backend": req_backend,
+                "client_host_id": local_host_id,
+                "client_pid": os.getpid(),
+                "client_device_uuid": DirectTensorBackend.device_uuid(
+                    local_dev, init_if_needed=True
+                ),
+                "client_backends": client_backends,
+            }
+            try:
+                info = await self.post_json(
+                    HTTPTransportServer.DIRECT_INIT_PATH,
+                    init_payload,
+                    timeout_s=min(self._timeout_s, 15.0),
+                )
+                if not info.get("available", True):
+                    raise RuntimeError(
+                        str(info.get("reason", "direct GPU channel unavailable"))
+                    )
+                try:
+                    ch = await DirectTensorBackend.open_channel_async(
+                        backend=str(info["backend"]),
+                        role="client",
+                        store_host=str(info["store_host"]),
+                        store_port=int(info["store_port"]),
+                        device=local_dev,
+                        timeout_s=min(self._timeout_s, 30.0),
+                    )
+                except Exception:
+                    # On same-host cross-GPU pairs where CCL fails to initialize,
+                    # retry once with CUDA IPC before falling back to CPU data plane.
+                    if (
+                        self._requested_transport == "auto"
+                        and same_host
+                        and info.get("backend") == "ccl"
+                        and client_backends.get("ipc", {}).get("available")
+                    ):
+                        fallback_payload = {**init_payload, "backend": "ipc"}
+                        info = await self.post_json(
+                            HTTPTransportServer.DIRECT_INIT_PATH,
+                            fallback_payload,
+                            timeout_s=min(self._timeout_s, 15.0),
+                        )
+                        if not info.get("available", True):
+                            raise RuntimeError(
+                                str(info.get("reason", "IPC fallback unavailable"))
+                            )
+                        ch = await DirectTensorBackend.open_channel_async(
+                            backend=str(info["backend"]),
+                            role="client",
+                            store_host=str(info["store_host"]),
+                            store_port=int(info["store_port"]),
+                            device=local_dev,
+                            timeout_s=min(self._timeout_s, 30.0),
+                        )
+                    else:
+                        raise
+            except Exception:
+                if self._requested_transport in ("ipc", "ccl"):
+                    raise
+                self._direct_failed = True
+                return None
+
+            self._direct_channel = ch
+            self._direct_channel_id = str(info["channel_id"])
+            self._direct_backend_name = str(info["backend"])
+            if self._direct_rpc_lock is None:
+                self._direct_rpc_lock = asyncio.Lock()
+            return ch
+
+    async def _drop_direct_channel(self) -> None:
+        ch = self._direct_channel
+        ch_id = self._direct_channel_id
+        self._direct_channel = None
+        self._direct_channel_id = None
+        self._direct_backend_name = None
+        if ch_id is not None and self._session is not None and not self._session.closed:
+            with contextlib.suppress(Exception):
+                async with self._session.delete(
+                    self._resolve_url(
+                        f"{HTTPTransportServer.DIRECT_INIT_PATH}/{ch_id}"
+                    ),
+                    timeout=aiohttp.ClientTimeout(total=2.0),
+                ):
+                    pass
+        if ch is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.to_thread(ch.close), timeout=5.0)
+
+    async def _call_control_frame(
+        self, path: str, payload: Any, *, timeout_s: float | None = None
+    ) -> Any:
+        sc = self._stream_client
+        if self._active_transport in ("shm", "tcp-stream") and sc is not None:
+            return await sc.call(path, payload, timeout_s=timeout_s or self._timeout_s)
+        session = self._get_session()
+        timeout = (
+            aiohttp.ClientTimeout(total=timeout_s) if timeout_s is not None else None
+        )
+        with self._codec.encode_frame(
+            payload,
+            ring=self._send_ring,
+            coalesce_threshold=self._coalesce_threshold_bytes,
+        ) as frame:
+            headers = {
+                "Content-Type": BinaryFrameCodec.CONTENT_TYPE,
+                "Content-Length": str(frame.total_bytes),
+            }
+            body_data: Any = (
+                frame.body if frame.is_contiguous else b"".join(frame.chunks)
+            )
+            async with session.post(
+                self._resolve_url(path),
+                data=body_data,
+                headers=headers,
+                timeout=timeout,
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise TransportError(
+                        resp.status,
+                        f"POST {path} failed with HTTP {resp.status}: {body[:200]}",
+                        body=body,
+                    )
+                raw = bytearray(await resp.read())
+                return self._codec.decode(raw)
+
+    async def _post_frame_direct(
+        self,
+        path: str,
+        payload: Any,
+        *,
+        ch: DirectTensorChannel,
+        timeout_s: float | None = None,
+    ) -> Any:
+        assert self._direct_rpc_lock is not None
+        assert self._direct_channel_id is not None
+        async with self._direct_rpc_lock:
+            if self._direct_channel is not ch or self._direct_channel_id is None:
+                raise ConnectionError("Direct GPU channel closed before send.")
+            with self._codec.encode_frame(
+                payload,
+                ring=self._send_ring,
+                coalesce_threshold=self._coalesce_threshold_bytes,
+                direct_device_type=ch.device.type,
+                direct_threshold_bytes=self._direct_threshold_bytes,
+            ) as encoded:
+                req_frame = (
+                    bytes(encoded.body)
+                    if encoded.is_contiguous and encoded.body is not None
+                    else b"".join(encoded.chunks)
+                )
+                req_tensors = list(encoded.direct_tensors)
+                req_specs = DirectTensorBackend.serialize_tensor_specs(req_tensors)
+
+            envelope = {
+                "channel_id": self._direct_channel_id,
+                "path": path,
+                "frame": req_frame,
+                "req_specs": req_specs,
+            }
+            rpc_task = asyncio.create_task(
+                self._call_control_frame(
+                    HTTPTransportServer.DIRECT_RPC_PATH,
+                    envelope,
+                    timeout_s=timeout_s,
+                )
+            )
+            try:
+                if req_tensors:
+                    send_task = asyncio.create_task(
+                        asyncio.to_thread(ch.send_tensors, req_tensors)
+                    )
+                    done, _pending = await asyncio.wait(
+                        {rpc_task, send_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if send_task in done:
+                        send_task.result()
+                        reply = await rpc_task
+                    else:
+                        # Server rejected before receiving tensors; abort channel to unblock send_task.
+                        try:
+                            reply = rpc_task.result()
+                        except BaseException:
+                            with contextlib.suppress(Exception):
+                                ch.close()
+                            with contextlib.suppress(BaseException):
+                                await send_task
+                            raise
+                        await send_task
+                else:
+                    reply = await rpc_task
+
+                resp_specs_raw = reply.get("resp_specs") or []
+                if resp_specs_raw:
+                    resp_specs = DirectTensorBackend.deserialize_tensor_specs(
+                        resp_specs_raw
+                    )
+                    resp_tensors = await asyncio.to_thread(ch.recv_tensors, resp_specs)
+                    return self._codec.decode(
+                        reply["frame"], direct_tensors=resp_tensors
+                    )
+                return self._codec.decode(reply["frame"])
+            except BaseException:
+                if not rpc_task.done():
+                    rpc_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await rpc_task
+                raise
+
     async def open_direct_channel(
         self,
         *,
         backend: str = "ccl",
         device: torch.device | str | None = None,
+        server_device: torch.device | str | None = None,
         timeout_s: float = 30.0,
     ) -> tuple[str, DirectTensorChannel]:
         """Negotiate and open a direct GPU-to-GPU CCL or IPC tensor channel.
@@ -779,6 +1261,7 @@ class HTTPTransportClient:
         Args:
             backend: Registered direct backend (e.g. ``"ccl"``, ``"nccl"``, or ``"ipc"``).
             device: Local torch device to bind to the channel.
+            server_device: Optional explicit server accelerator device override.
             timeout_s: Handshake timeout in seconds.
 
         Returns:
@@ -786,9 +1269,18 @@ class HTTPTransportClient:
         """
         info = await self.post_json(
             HTTPTransportServer.DIRECT_INIT_PATH,
-            {"backend": backend, "device": str(device) if device is not None else None},
+            {
+                "backend": backend,
+                "server_device": (
+                    str(server_device) if server_device is not None else None
+                ),
+            },
             timeout_s=timeout_s,
         )
+        if not info.get("available", True):
+            raise RuntimeError(
+                str(info.get("reason", f"Direct backend {backend!r} unavailable."))
+            )
         ch = await DirectTensorBackend.open_channel_async(
             backend=str(info["backend"]),
             role="client",
@@ -914,6 +1406,38 @@ class HTTPTransportClient:
         """
         await self._ensure_data_plane()
 
+        # Direct GPU fast path (auto-upgraded CUDA IPC / multi-vendor CCL when
+        # request or server responses carry qualifying accelerator tensors).
+        if (
+            self._requested_transport in ("auto", "ipc", "ccl")
+            and self._active_transport in ("shm", "tcp-stream", "http-frame")
+            and not self._direct_failed
+        ):
+            req_gpu_dev = BinaryFrameCodec.find_direct_tensor_device(
+                payload, threshold_bytes=self._direct_threshold_bytes
+            )
+            peer_gpu_hint = (
+                self._stream_client is not None
+                and self._stream_client.peer_has_gpu_responses
+            )
+            if (
+                self._direct_channel is not None
+                or self._requested_transport in ("ipc", "ccl")
+                or req_gpu_dev is not None
+                or (peer_gpu_hint and DirectTensorBackend.accelerator_available())
+            ):
+                ch = await self._ensure_direct_channel(preferred_device=req_gpu_dev)
+                if ch is not None:
+                    try:
+                        return await self._post_frame_direct(
+                            path, payload, ch=ch, timeout_s=timeout_s
+                        )
+                    except (ConnectionError, OSError):
+                        await self._drop_direct_channel()
+                        if self._requested_transport != "auto":
+                            raise
+                        self._direct_failed = True
+
         # Fast paths: same-host UDS+SHM or cross-host persistent TCP stream.
         sc = self._stream_client
         if self._active_transport in ("shm", "tcp-stream") and sc is not None:
@@ -1038,7 +1562,8 @@ class HTTPTransportClient:
             yield BinaryWebSocket(ws, self._codec, send_ring=self._send_ring)
 
     async def aclose(self) -> None:
-        """Close fast binary streams and the pooled HTTP session idempotently."""
+        """Close direct GPU channels, fast binary streams, and the HTTP session."""
+        await self._drop_direct_channel()
         if self._stream_client is not None:
             sc = self._stream_client
             self._stream_client = None
