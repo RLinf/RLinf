@@ -72,6 +72,7 @@ from rlinf.robotics import (
     FrankaConfig,
     PiperConfig,
     SO101Config,
+    TianjiConfig,
 )
 from rlinf.robotics.discovery import RobotDiscovery
 from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
@@ -129,6 +130,7 @@ def _assert_legacy_transition(env) -> None:
         ("rlinf.envs.real.so101", "SO101ReachEnv", {}),
         ("rlinf.envs.real.r2", "R2ReachEnv", {}),
         ("rlinf.envs.real.ur5e", "URCollectionEnv", {}),
+        ("rlinf.envs.real.tianji", "TianjiReachEnv", {}),
     ],
 )
 def test_a_hardware_free_env_repeats_with_a_seed(module_name, class_name, override):
@@ -3088,6 +3090,115 @@ def test_direct_stream_gello_opens_one_reader_per_port(monkeypatch):
     finally:
         for arm in arms.values():
             arm.disconnect()
+
+
+def _tianji_env(**overrides):
+    """Build a Tianji reach env against the faked ROS 2 driver."""
+    from rlinf.envs.real.tianji import TianjiReachEnv
+
+    settings = {
+        # Slower than the fake driver's 20 Hz joint feed, so each observation
+        # carries the pose the step commanded.
+        "step_frequency": 10.0,
+        "enable_camera_player": False,
+        "reset_duration": 0.02,
+    }
+    settings.update(overrides)
+    return TianjiReachEnv(
+        settings,
+        env_idx=0,
+        robot_info=_robot_info(TianjiConfig(node_rank=0, robot_ip="192.168.1.190")),
+    )
+
+
+@pytest.mark.placement
+def test_tianji_env_splits_its_action_between_the_two_arms():
+    """The first seven action entries drive the left arm, the rest the right."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        env = _tianji_env()
+        try:
+            assert env.action_space.shape == (14,)
+            assert [(part.name, part.width) for part in env.action_parts()] == [
+                ("left.arm", 7),
+                ("right.arm", 7),
+            ]
+            observation, _ = env.reset()
+            assert set(observation["state"]) == {"arm_joint_position"}
+            np.testing.assert_allclose(
+                observation["state"]["arm_joint_position"], np.zeros(14), atol=1e-6
+            )
+
+            action = np.zeros(14, dtype=np.float32)
+            action[0] = 0.2  # left Joint1
+            action[7] = 0.3  # right Joint1
+            observation, *_ = env.step(action)
+            np.testing.assert_allclose(
+                observation["state"]["arm_joint_position"], action, atol=1e-6
+            )
+        finally:
+            env.close()
+
+
+@pytest.mark.placement
+def test_tianji_reach_terminates_on_success_with_dense_reward():
+    """Success ends the episode whatever the reward shaping, and is reported."""
+    from robot_mocks import mocked_sdks
+
+    target = np.linspace(-0.3, 0.3, 14)
+    with mocked_sdks():
+        env = _tianji_env(target_joint_qpos=target.tolist(), use_dense_reward=True)
+        try:
+            env.reset()
+            _, reward, terminated, _, info = env.step(np.zeros(14, dtype=np.float32))
+            assert reward < 0 and not terminated and not info["success"]
+
+            _, reward, terminated, _, info = env.step(target.astype(np.float32))
+            assert reward == pytest.approx(0.0, abs=1e-5)
+            assert terminated and info["success"]
+        finally:
+            env.close()
+
+
+def test_tianji_env_validates_actions_and_config():
+    """Malformed actions and out-of-bounds poses fail loudly."""
+    from rlinf.envs.real.tianji import TianjiReachConfig, TianjiReachEnv
+
+    env = TianjiReachEnv({"is_dummy": True, "step_frequency": 10000.0})
+    with pytest.raises(ValueError, match="shape"):
+        env.step(np.zeros(7))
+    with pytest.raises(ValueError, match="finite"):
+        env.step(np.full(14, np.inf))
+    env.close()
+
+    with pytest.raises(ValueError, match="target_joint_qpos"):
+        TianjiReachConfig(target_joint_qpos=[5.0] * 14)
+    with pytest.raises(ValueError, match="URDF"):
+        TianjiReachConfig(joint_limit_low=[-4.0] * 14)
+    with pytest.raises(ValueError, match="reset_joint_qpos"):
+        TianjiReachConfig(reset_joint_qpos=[float("nan")] * 14)
+    with pytest.raises(ValueError, match="must not exceed"):
+        TianjiReachConfig(joint_limit_low=[0.5] * 14, joint_limit_high=[0.4] * 14)
+
+
+def test_tianji_env_names_head_and_wrist_frames():
+    """Head (mast) cameras report as head_N; wrist cameras as {side}_wrist_N."""
+    from rlinf.envs.real.tianji import TianjiReachEnv
+
+    config = TianjiConfig(
+        node_rank=0,
+        disable_validate=True,
+        left_camera_serials=["L1"],
+        head_camera_serials=["H1", "H2"],
+    )
+    env = TianjiReachEnv({"is_dummy": True}, robot_info=_robot_info(config))
+    assert set(env.observation_space["frames"].spaces) == {
+        "left_wrist_1",
+        "head_1",
+        "head_2",
+    }
+    env.close()
 
 
 def _so101_env(robot_info=None, **overrides):

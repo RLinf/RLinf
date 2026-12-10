@@ -63,6 +63,10 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         SO101Arm,
         SO101RobotState,
     )
+    from .tianji import (
+        TianjiRobotState,
+        TianjiROS2Arm,
+    )
     from .turtle2 import (
         Turtle2Connection,
         Turtle2RobotState,
@@ -102,6 +106,8 @@ _MODULE_BY_NAME: dict[str, str] = {
     "R2RobotState": ".r2",
     "SO101Arm": ".so101",
     "SO101RobotState": ".so101",
+    "TianjiROS2Arm": ".tianji",
+    "TianjiRobotState": ".tianji",
     "Turtle2Connection": ".turtle2",
     "Turtle2RobotState": ".turtle2",
     "URRobotState": ".ur_rtde",
@@ -139,6 +145,8 @@ __all__ = [
     "R2RobotState",
     "SO101Arm",
     "SO101RobotState",
+    "TianjiROS2Arm",
+    "TianjiRobotState",
     "Turtle2Connection",
     "Turtle2RobotState",
     "URRTDEArm",

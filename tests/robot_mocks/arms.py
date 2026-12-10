@@ -1338,6 +1338,215 @@ def ur_rtde() -> dict[str, types.ModuleType]:
     }
 
 
+def tianji_ros2() -> dict[str, types.ModuleType]:
+    """Fake ROS2 graph for the Tianji Marvin arms.
+
+    The ``tianji_ros2`` arm reads ``JointState`` and sends
+    ``FollowJointTrajectory`` goals. A subscription delivers one reading
+    synchronously, so no executor spin is needed, and every goal sent is
+    recorded on ``rclpy.sent_goals``.
+
+    The reading carries both arms on one topic, as a combined ``ros2_control``
+    driver publishes them: right arm before left, each arm wrist-first, so a
+    backend has to reorder by name. Joint ``k`` of the left arm starts at
+    ``0.1 * k``, of the right at ``-0.1 * k``; velocity is ten times smaller.
+    A goal that succeeds moves its joints to the goal's positions, and a new
+    goal on an action preempts the one still running there, as a joint
+    trajectory controller does.
+    """
+    names = tuple(f"Joint{k}_{s}" for s in ("R", "L") for k in range(7, 0, -1))
+    joints = {
+        f"Joint{k}_{s}": (0.1 if s == "L" else -0.1) * k
+        for s in ("R", "L")
+        for k in range(7, 0, -1)
+    }
+
+    sent_goals: list[Any] = []
+    #: Test hooks: whether the controller accepts a goal, the status a goal
+    #: finishes with (4 succeeded, 5 canceled, 6 aborted), whether the
+    #: accept/reject decision ever arrives, whether a goal finishes on its own
+    #: or keeps running until canceled or preempted, and whether the driver
+    #: keeps publishing joint states.
+    behavior = {
+        "accept": True,
+        "status": 4,
+        "acknowledge": True,
+        "finish": True,
+        "publish": True,
+    }
+    #: Goal handles the backend asked to cancel.
+    canceled: list[Any] = []
+
+    def _result(status: int) -> Any:
+        return types.SimpleNamespace(
+            status=status, result=types.SimpleNamespace(error_code=0)
+        )
+
+    class _Future:
+        def __init__(self, result: Any = None, done: bool = True) -> None:
+            self._result = result
+            self._done = done
+            self._callbacks: list[Any] = []
+
+        def done(self) -> bool:
+            return self._done
+
+        def result(self) -> Any:
+            return self._result
+
+        def set_result(self, result: Any) -> None:
+            if self._done:
+                return
+            self._result, self._done = result, True
+            for callback in self._callbacks:
+                callback(self)
+
+        def add_done_callback(self, callback: Any) -> None:
+            # rclpy runs the callback at once for an already-done future.
+            if self._done:
+                callback(self)
+            else:
+                self._callbacks.append(callback)
+
+    class _GoalHandle:
+        def __init__(self, accepted: bool, goal: Any) -> None:
+            self.accepted = accepted
+            self._finished = _Future(done=False)
+            if accepted and behavior["finish"]:
+                if behavior["status"] == 4:
+                    points = goal.trajectory.points[-1].positions
+                    joints.update(zip(goal.trajectory.joint_names, points))
+                self._finished.set_result(_result(behavior["status"]))
+
+        def get_result_async(self) -> _Future:
+            return self._finished
+
+        def end(self) -> None:
+            """Finish canceled from another thread, as rclpy's executor does."""
+            threading.Thread(
+                target=self._finished.set_result, args=(_result(5),), daemon=True
+            ).start()
+
+        def cancel_goal_async(self) -> _Future:
+            canceled.append(self)
+            self.end()
+            return _Future(types.SimpleNamespace(return_code=0))
+
+    class ActionClient:
+        def __init__(self, node: Any, action_type: Any, name: str) -> None:
+            self.name = name
+            self._running: Any = None
+
+        def wait_for_server(self, timeout_sec: float = 0.0) -> bool:
+            return True
+
+        def send_goal_async(self, goal: Any) -> _Future:
+            sent_goals.append(goal)
+            if not behavior["acknowledge"]:
+                return _Future(done=False)
+            handle = _GoalHandle(behavior["accept"], goal)
+            if handle.accepted:
+                if self._running is not None:
+                    self._running.end()
+                self._running = handle
+            return _Future(handle)
+
+    def _reading() -> Any:
+        positions = [joints[name] for name in names]
+        return types.SimpleNamespace(
+            name=list(names),
+            position=positions,
+            velocity=[value / 10.0 for value in positions],
+        )
+
+    class Node:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.callbacks: list[Any] = []
+
+        def create_subscription(self, msg_type, topic, callback, qos):
+            # One reading at once, so connecting needs no spin; the executor
+            # keeps publishing afterwards, as a running driver does.
+            self.callbacks.append(callback)
+            callback(_reading())
+            return object()
+
+        def destroy_node(self) -> None:
+            self.callbacks.clear()
+
+    class SingleThreadedExecutor:
+        def __init__(self) -> None:
+            self._nodes: list[Node] = []
+            self._stop = threading.Event()
+
+        def add_node(self, node: Node) -> None:
+            self._nodes.append(node)
+
+        def spin(self) -> None:
+            while not self._stop.wait(0.05):
+                if not behavior["publish"]:
+                    continue
+                for node in list(self._nodes):
+                    for callback in list(node.callbacks):
+                        callback(_reading())
+
+        def shutdown(self) -> None:
+            self._stop.set()
+
+    class _TrajectoryGoal:
+        def __init__(self) -> None:
+            self.trajectory = types.SimpleNamespace(joint_names=[], points=[])
+
+    class JointTrajectoryPoint:
+        def __init__(self) -> None:
+            self.positions: list[float] = []
+            self.time_from_start: Any = None
+
+    class Duration:
+        def __init__(self, sec: int = 0, nanosec: int = 0) -> None:
+            self.sec = sec
+            self.nanosec = nanosec
+
+    rclpy_node = module("rclpy.node", Node=Node)
+    rclpy_action = module("rclpy.action", ActionClient=ActionClient)
+    rclpy_executors = module(
+        "rclpy.executors", SingleThreadedExecutor=SingleThreadedExecutor
+    )
+    control_action = module(
+        "control_msgs.action",
+        FollowJointTrajectory=type(
+            "FollowJointTrajectory", (), {"Goal": _TrajectoryGoal}
+        ),
+    )
+    trajectory_msg = module(
+        "trajectory_msgs.msg", JointTrajectoryPoint=JointTrajectoryPoint
+    )
+    builtin_msg = module("builtin_interfaces.msg", Duration=Duration)
+    return {
+        "rclpy": module(
+            "rclpy",
+            ok=lambda: True,
+            init=lambda *_a, **_k: None,
+            shutdown=lambda *_a, **_k: None,
+            node=rclpy_node,
+            action=rclpy_action,
+            executors=rclpy_executors,
+            sent_goals=sent_goals,
+            tianji_behavior=behavior,
+            tianji_canceled=canceled,
+        ),
+        "rclpy.node": rclpy_node,
+        "rclpy.action": rclpy_action,
+        "rclpy.executors": rclpy_executors,
+        "control_msgs": module("control_msgs", action=control_action),
+        "control_msgs.action": control_action,
+        "trajectory_msgs": module("trajectory_msgs", msg=trajectory_msg),
+        "trajectory_msgs.msg": trajectory_msg,
+        "builtin_interfaces": module("builtin_interfaces", msg=builtin_msg),
+        "builtin_interfaces.msg": builtin_msg,
+    }
+
+
 def modules(**_: Any) -> dict[str, types.ModuleType]:
     """Return fake arm SDKs keyed by import name."""
     made = {"franky": franky()}
@@ -1346,4 +1555,5 @@ def modules(**_: Any) -> dict[str, types.ModuleType]:
     made.update(pyagxarm())
     made.update(i2rt())
     made.update(ur_rtde())
+    made.update(tianji_ros2())
     return made

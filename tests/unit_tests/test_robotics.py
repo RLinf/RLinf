@@ -1029,6 +1029,228 @@ def test_every_env_reaches_a_real_connection_through_the_tree():
             dual.child("left").owner
 
 
+def test_tianji_arm_reorders_joints_and_clips_to_the_urdf():
+    """The tianji_ros2 backend reads its own side in URDF order and commands it.
+
+    The fake publishes both arms on one topic, right first and wrist-first.
+    Each side must pick out its own seven joints in ``Joint1..Joint7`` order, report velocity alongside, and send goals naming
+    those joints with targets clipped to the URDF limits.
+    """
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        import rclpy
+
+        from rlinf.robotics.parts.arms import Arm
+        from rlinf.robotics.parts.arms.tianji import (
+            TIANJI_JOINT_LIMITS_UPPER,
+            TianjiROS2Arm,
+        )
+
+        assert Arm.backend("tianji_ros2") is TianjiROS2Arm
+
+        for side, sign, suffix in (("left", 1.0, "L"), ("right", -1.0, "R")):
+            arm = TianjiROS2Arm("192.168.1.190", side=side)
+            arm.connect()
+            try:
+                assert arm.is_robot_up()
+                observation = arm.get_observation()
+                expected = sign * 0.1 * np.arange(1, 8)
+                np.testing.assert_allclose(observation["arm_joint_position"], expected)
+                np.testing.assert_allclose(
+                    observation["arm_joint_velocity"], expected / 10.0
+                )
+
+                target = np.full(7, 10.0)  # beyond every limit
+                sent = arm.send_action({"joint_position": target})
+                np.testing.assert_allclose(
+                    sent["joint_position"], TIANJI_JOINT_LIMITS_UPPER
+                )
+                goal = rclpy.sent_goals[-1]
+                assert list(goal.trajectory.joint_names) == [
+                    f"Joint{k}_{suffix}" for k in range(1, 8)
+                ]
+                np.testing.assert_allclose(
+                    goal.trajectory.points[0].positions, TIANJI_JOINT_LIMITS_UPPER
+                )
+                with pytest.raises(KeyError):
+                    arm.send_action({"tcp_pose": np.zeros(7)})
+                with pytest.raises(ValueError):
+                    arm.send_action({"joint_position": np.zeros(6)})
+                with pytest.raises(ValueError, match="finite"):
+                    arm.send_action({"joint_position": np.full(7, np.nan)})
+            finally:
+                arm.disconnect()
+            assert not arm.is_connected
+            arm.disconnect()
+
+
+def test_tianji_robot_composes_two_arm_groups():
+    """The Marvin is a left and a right group, each holding one arm."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        from rlinf.robotics.parts.arms.tianji import TianjiROS2Arm
+        from rlinf.robotics.robots import TianjiConfig, TianjiRobot
+
+        robot = TianjiRobot.build(
+            robot_ip="127.0.0.1",
+            node_rank=0,
+            arm_settings={"right": {"speed": 0.3}},
+        )
+        assert list(robot.children) == ["left", "right"]
+        for side in ("left", "right"):
+            group = robot.child(side)
+            assert list(group.children) == ["arm"]
+            assert isinstance(group.child("arm"), TianjiROS2Arm)
+            assert group.child("arm").side == side
+
+        with pytest.raises(ValueError, match="keyed by arm side"):
+            TianjiConfig(node_rank=0, arm_settings={"middle": {}})
+
+
+def _connected_tianji_arm():
+    from rlinf.robotics.parts.arms.tianji import TianjiROS2Arm
+
+    arm = TianjiROS2Arm("192.168.1.190", side="left")
+    arm.connect()
+    return arm
+
+
+def test_tianji_arm_raises_a_rejected_step_goal_on_the_next_command():
+    """A step goal the controller rejects is not silently dropped."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        import rclpy
+
+        arm = _connected_tianji_arm()
+        try:
+            rclpy.tianji_behavior["accept"] = False
+            arm.send_action({"joint_position": np.zeros(7)})
+            with pytest.raises(RuntimeError, match="rejected"):
+                arm.send_action({"joint_position": np.zeros(7)})
+
+            # Once the controller accepts again, the arm recovers.
+            rclpy.tianji_behavior["accept"] = True
+            arm.send_action({"joint_position": np.zeros(7)})
+            arm.send_action({"joint_position": np.zeros(7)})
+        finally:
+            arm.disconnect()
+
+
+def test_tianji_arm_raises_an_aborted_step_goal_but_not_a_preempted_one():
+    """An aborted goal is an error; one a newer goal replaced is not."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        import rclpy
+
+        arm = _connected_tianji_arm()
+        try:
+            rclpy.tianji_behavior["status"] = 6
+            arm.send_action({"joint_position": np.zeros(7)})
+            with pytest.raises(RuntimeError, match="unsuccessfully"):
+                arm.send_action({"joint_position": np.zeros(7)})
+        finally:
+            arm.disconnect()
+
+        rclpy.tianji_behavior.update(status=4, finish=False)
+        arm = _connected_tianji_arm()
+        try:
+            # Each goal preempts the one still running; the canceled result
+            # of the older goal arrives after the newer one is accepted.
+            for step in range(3):
+                arm.send_action({"joint_position": np.full(7, 0.1 * step)})
+                time.sleep(0.1)
+            arm.send_action({"joint_position": np.zeros(7)})
+        finally:
+            arm.disconnect()
+
+
+def test_tianji_arm_faults_when_the_controller_stops_acknowledging():
+    """Unacknowledged goals pile up only to a bound, then the next step faults."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        import rclpy
+
+        from rlinf.robotics.parts.arms.tianji import TianjiROS2Arm
+
+        arm = _connected_tianji_arm()
+        try:
+            rclpy.tianji_behavior["acknowledge"] = False
+            for _ in range(TianjiROS2Arm.MAX_PENDING_STEP_SENDS):
+                arm.send_action({"joint_position": np.zeros(7)})
+            with pytest.raises(RuntimeError, match="unacknowledged"):
+                arm.send_action({"joint_position": np.zeros(7)})
+        finally:
+            arm.TEARDOWN_CONFIRM_TIMEOUT = 0.05
+            arm.disconnect()
+
+
+def test_tianji_arm_refuses_motion_on_a_stale_joint_feed():
+    """A stopped joint_states feed never looks like a resting arm."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        import rclpy
+
+        # The driver publishes the reading connect waits for, then stops.
+        rclpy.tianji_behavior["publish"] = False
+        arm = _connected_tianji_arm()
+        arm.STATE_STALE_AFTER = 0.1
+        try:
+            time.sleep(0.3)
+            assert not arm.is_robot_up()
+            with pytest.raises(RuntimeError, match="stale"):
+                arm.get_state()
+            sent = len(rclpy.sent_goals)
+            with pytest.raises(RuntimeError, match="stale"):
+                arm.send_action({"joint_position": np.zeros(7)})
+            assert len(rclpy.sent_goals) == sent
+        finally:
+            arm.disconnect()
+
+
+def test_tianji_arm_reset_raises_on_a_failed_goal():
+    """A reset that is rejected or aborted raises instead of only logging."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        import rclpy
+
+        arm = _connected_tianji_arm()
+        try:
+            arm.reset_joint(np.zeros(7), duration=0.01)
+            rclpy.tianji_behavior["accept"] = False
+            with pytest.raises(RuntimeError, match="rejected"):
+                arm.reset_joint(np.zeros(7), duration=0.01)
+            rclpy.tianji_behavior.update(accept=True, status=6)
+            with pytest.raises(RuntimeError, match="unsuccessfully"):
+                arm.reset_joint(np.zeros(7), duration=0.01)
+            with pytest.raises(ValueError, match="duration"):
+                arm.reset_joint(np.zeros(7), duration=0.0)
+        finally:
+            arm.disconnect()
+
+
+def test_tianji_arm_cancels_its_running_goal_on_disconnect():
+    """Disconnecting stops a goal that is still executing."""
+    from robot_mocks import mocked_sdks
+
+    with mocked_sdks():
+        import rclpy
+
+        rclpy.tianji_behavior["finish"] = False
+        arm = _connected_tianji_arm()
+        arm.send_action({"joint_position": np.zeros(7)})
+        assert not rclpy.tianji_canceled
+        arm.disconnect()
+        assert len(rclpy.tianji_canceled) == 1
+        assert not arm.is_connected
+
+
 def _arm_with_a_camera_of_its_own(log):
     """Build an arm with an independently connected wrist camera."""
 
@@ -5256,6 +5478,7 @@ def test_every_shipped_robot_runs_on_faked_sdks():
             "node_rank": 0,
             "enable_base": True,
         },
+        "Tianji": {"robot_ip": "10.0.0.3", "node_rank": 0},
         "LeKiwi": {
             "node_rank": 0,
             "port": "/dev/ttyACM0",
