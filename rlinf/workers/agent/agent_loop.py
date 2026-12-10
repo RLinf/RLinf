@@ -129,7 +129,14 @@ class AgentLoopWorker(Worker):
         if cfg.runner.task_type == "reasoning_eval":
             self.return_logprobs = False
         else:
-            self.return_logprobs = not cfg.algorithm.recompute_logprobs
+            rollout_cfg = cfg.get("rollout", None)
+            if (
+                rollout_cfg is not None
+                and rollout_cfg.get("return_logprobs", None) is not None
+            ):
+                self.return_logprobs = bool(rollout_cfg.return_logprobs)
+            else:
+                self.return_logprobs = not cfg.algorithm.recompute_logprobs
         self.is_dynamic_rollout_batch = cfg.agentloop.get(
             "is_dynamic_rollout_batch", False
         )

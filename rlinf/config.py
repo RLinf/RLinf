@@ -2799,9 +2799,18 @@ def _validate_steam_ensemble_cfg(actor_cfg: DictConfig) -> None:
 
 def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     loss_type = cfg.algorithm.get("loss_type", None)
-    is_reinforce = isinstance(loss_type, str) and loss_type.lower() == "reinforce"
+    is_ma_fsdp_reinforce = (
+        isinstance(loss_type, str)
+        and loss_type.lower() == "reinforce"
+        and OmegaConf.select(cfg, "actor.training_backend", default=None) == "fsdp"
+        and bool(
+            OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False)
+        )
+    )
     assert (
-        is_reinforce or cfg.algorithm.recompute_logprobs or cfg.rollout.return_logprobs
+        is_ma_fsdp_reinforce
+        or cfg.algorithm.recompute_logprobs
+        or cfg.rollout.return_logprobs
     ), (
         "One of `algorithm.recompute_logprobs` or `rollout.return_logprobs` must be True to compute `prev_logprobs`."
     )
@@ -3435,29 +3444,14 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
 
 
 def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
-    """Validate algorithm score-centering and FSDP valid-token-scale settings."""
+    """Validate algorithm score-centering settings."""
+    if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
+        return cfg
+
     backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
     is_dynamic = OmegaConf.select(
         cfg, "agentloop.is_dynamic_rollout_batch", default=None
     )
-    if (
-        backend == "fsdp"
-        and bool(is_dynamic)
-        and bool(
-            OmegaConf.select(cfg, "algorithm.use_valid_token_scale", default=False)
-        )
-    ):
-        loss_agg = OmegaConf.select(
-            cfg, "algorithm.loss_agg_func", default="token-mean"
-        )
-        if loss_agg != "token-mean":
-            raise ValueError(
-                "algorithm.use_valid_token_scale=True requires "
-                f"algorithm.loss_agg_func='token-mean', found {loss_agg!r}."
-            )
-
-    if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
-        return cfg
 
     loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
     if not isinstance(loss_type, str) or loss_type.lower() != "reinforce":
@@ -3489,16 +3483,21 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "algorithm.score_centering=True requires "
             "agentloop.is_dynamic_rollout_batch=True (MAFSDPActor)."
         )
-    if bool(OmegaConf.select(cfg, "session_server.enable", default=False)):
-        raise ValueError(
-            "algorithm.score_centering=True is not yet supported with "
-            "session_server.enable=True (session_server top-K logprob "
-            "collection is not wired yet)."
-        )
 
     sampling_cfg = (
         OmegaConf.select(cfg, "algorithm.sampling_params", default=None) or {}
     )
+    raw_temp = sampling_cfg.get("temperature", 1.0)
+    if (
+        isinstance(raw_temp, bool)
+        or not isinstance(raw_temp, (int, float))
+        or not math.isfinite(float(raw_temp))
+        or float(raw_temp) <= 0.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires stochastic full-support "
+            f"sampling (temperature > 0), found temperature={raw_temp!r}."
+        )
     do_sample = sampling_cfg.get("do_sample", True)
     if do_sample is False:
         raise ValueError(
@@ -3553,7 +3552,11 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
             "sampling (repetition_penalty=1.0 or null), "
             f"found repetition_penalty={raw_rep_pen!r}."
         )
-    return cfg
+    raise ValueError(
+        "algorithm.score_centering=True is not yet wired end-to-end: no "
+        "rollout worker or session_server currently populates "
+        "rollout_topk_ids / rollout_topk_logprobs."
+    )
 
 
 def validate_reasoning_eval_cfg(cfg: DictConfig) -> DictConfig:

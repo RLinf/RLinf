@@ -8323,6 +8323,8 @@ def test_dynamic_rollout_result_topk_roundtrip_pack_and_zero_response_padding(
 
     with pytest.raises(ValueError, match="rollout_topk_ids"):
         DynamicRolloutResult.merge_result_list([r_turn0, r_no_topk])
+    # Failed merge must not mutate caller fields in place.
+    assert r_turn0.rewards == [1.0]
 
     merged = DynamicRolloutResult.merge_result_list([r_empty, r_turn0, r_turn1])
     assert len(merged.rollout_topk_ids) == 3
@@ -8383,7 +8385,36 @@ def test_dynamic_rollout_result_topk_roundtrip_pack_and_zero_response_padding(
     assert padded["rollout_topk_ids"][3].shape == (0, 2)
     assert padded["rollout_topk_logprobs"][3].shape == (0, 2)
 
-    # Even if row 0 is a degenerate 1-D (0,) tensor, trailing dim is inferred from row 1.
+    # Even if row 0 is a degenerate (0,) or empty-group (0, 0) tensor, trailing dim
+    # is inferred from the first non-zero-width row and pack_traj_batch handles it.
+    empty_only_batch = r_empty.to_actor_batch()
+    assert empty_only_batch["rollout_topk_ids"][0].shape == (0, 0)
+    turn0_batch = r_turn0.to_actor_batch()
+    mixed_zero_width = {
+        key: (
+            empty_only_batch[key] + turn0_batch[key]
+            if isinstance(empty_only_batch[key], list)
+            else torch.cat([empty_only_batch[key], turn0_batch[key]], dim=0)
+        )
+        for key in empty_only_batch
+    }
+    padded_zero_width = pad_actor_batch_rows(
+        mixed_zero_width, divisor=4, dp_group=None, device="cpu"
+    )
+    assert padded_zero_width["rollout_topk_ids"][2].shape == (0, 2)
+    assert padded_zero_width["rollout_topk_ids"][3].shape == (0, 2)
+    assert padded_zero_width["rollout_topk_logprobs"][3].shape == (0, 2)
+
+    packed_with_empty = DynamicRolloutResult.pack_traj_batch({}, mixed_zero_width)
+    assert len(packed_with_empty["input_ids"]) == 1
+    assert torch.equal(
+        packed_with_empty["rollout_topk_ids"][0], turn0_batch["rollout_topk_ids"][0]
+    )
+    assert torch.allclose(
+        packed_with_empty["rollout_topk_logprobs"][0],
+        turn0_batch["rollout_topk_logprobs"][0],
+    )
+
     degen_batch = {
         **batch,
         "rollout_topk_ids": [

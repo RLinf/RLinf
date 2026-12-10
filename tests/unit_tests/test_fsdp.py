@@ -6804,6 +6804,7 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
         pop_token_weighted_metrics,
     )
     from rlinf.utils.placement import PlacementMode
+    from rlinf.utils.utils import masked_mean
     from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 
     monkeypatch.setattr(Worker, "torch_device_type", "cpu")
@@ -7100,6 +7101,16 @@ def test_ma_fsdp_actor_reinforce_score_centering_and_valid_token_scale(monkeypat
         actor_no_loss_type._rank = 0
         MAFSDPActor.__init__(actor_no_loss_type, _init_cfg(), placement)
         assert actor_no_loss_type._score_centering is False
+
+        actor_upper_agg = MAFSDPActor.__new__(MAFSDPActor)
+        actor_upper_agg._world_size = 1
+        actor_upper_agg._rank = 0
+        MAFSDPActor.__init__(
+            actor_upper_agg,
+            _init_cfg(use_valid_token_scale=True, loss_agg_func="TOKEN-MEAN"),
+            placement,
+        )
+        assert actor_upper_agg.loss_agg_func is masked_mean
 
         actor_bad_agg = MAFSDPActor.__new__(MAFSDPActor)
         actor_bad_agg._world_size = 1
