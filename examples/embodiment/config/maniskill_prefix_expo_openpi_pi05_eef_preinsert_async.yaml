@@ -69,12 +69,10 @@ algorithm:
     enable_cache: true
     cache_size: 50000
     sample_window_size: 50000
-    max_num_samples: 50000
     min_buffer_size: 4000
     auto_save: false
   target_update_freq: 1
   target_update_type: q_head_only
-  train_actor_steps: 1000
   critic_actor_ratio: 20
   critic_subsample_size: 0
 env:
@@ -97,7 +95,7 @@ env:
       fps: 10
       record_every: 1
       video_base_dir: ./results/peg_preinsert/video/train
-    normalized_actions_stats_path: /path/to/eef_sft/norm_stats.json
+    normalized_actions_stats_path: ${rollout.prefix_feature_model.openpi_data.norm_stats_path}
   eval:
     rollout_epoch: 5
     total_num_envs: 10
@@ -118,7 +116,7 @@ env:
       fps: 10
       record_every: 1
       video_base_dir: ./results/peg_preinsert/video/eval
-    normalized_actions_stats_path: /path/to/eef_sft/norm_stats.json
+    normalized_actions_stats_path: ${rollout.prefix_feature_model.openpi_data.norm_stats_path}
 rollout:
   group_name: RolloutGroup
   enable_offload: false
@@ -126,34 +124,19 @@ rollout:
   collect_transitions: true
   collect_prev_infos: false
   model:
-    model_type: prefix_policy
+    model_type: ${actor.model.model_type}
     model_path: ''
-    precision: fp32
-    policy_setup: panda-eef-rot6d
-    action_dim: 10
-    num_action_chunks: 10
-    ref_num_action_chunks: 10
-    z_dim: 2048
-    proprio_dim: 10
-    actor_head:
-      name: eef_rot6d_residual_mlp
-      hidden_dims:
-      - 256
-      - 256
-      - 256
-      edit_scale: 0.02
-      initial_log_std: -1.5
-      norm_stats_path: /path/to/eef_sft/norm_stats.json
-    critic_head:
-      name: eef_rot6d_multi_q_mlp
-      hidden_dims:
-      - 256
-      - 256
-      - 256
-      num_q_heads: 10
-      norm_stats_path: /path/to/eef_sft/norm_stats.json
-    is_lora: false
-    lora_rank: 32
+    precision: ${actor.model.precision}
+    policy_setup: ${actor.model.policy_setup}
+    action_dim: ${actor.model.action_dim}
+    num_action_chunks: ${actor.model.num_action_chunks}
+    ref_num_action_chunks: ${actor.model.ref_num_action_chunks}
+    z_dim: ${actor.model.z_dim}
+    proprio_dim: ${actor.model.proprio_dim}
+    actor_head: ${actor.model.actor_head}
+    critic_head: ${actor.model.critic_head}
+    is_lora: ${actor.model.is_lora}
+    lora_rank: ${actor.model.lora_rank}
   prefix_feature_model:
     model_type: openpi
     model_path: /path/to/eef_sft/actor
@@ -167,7 +150,7 @@ rollout:
     openpi_data:
       repo_id: maniskill_peginsertionside_eef_rot6d
       default_prompt: insert the peg in the hole
-      norm_stats_path: /path/to/eef_sft/norm_stats.json
+      norm_stats_path: ./data/preinsert/dataset/norm_stats.json
     prefix:
       pool: masked_mean
       image_only: false
@@ -194,7 +177,7 @@ rollout:
   enable_cuda_graph: false
   policy_routing: full_task
   collect_final_values: true
-  generation_backend: huggingface
+  rollout_backend: huggingface
 actor:
   group_name: ActorGroup
   training_backend: fsdp
@@ -219,7 +202,7 @@ actor:
       - 256
       edit_scale: 0.02
       initial_log_std: -1.5
-      norm_stats_path: /path/to/eef_sft/norm_stats.json
+      norm_stats_path: ${rollout.prefix_feature_model.openpi_data.norm_stats_path}
     critic_head:
       name: eef_rot6d_multi_q_mlp
       hidden_dims:
@@ -227,7 +210,7 @@ actor:
       - 256
       - 256
       num_q_heads: 10
-      norm_stats_path: /path/to/eef_sft/norm_stats.json
+      norm_stats_path: ${rollout.prefix_feature_model.openpi_data.norm_stats_path}
     is_lora: false
     lora_rank: 32
   optim:

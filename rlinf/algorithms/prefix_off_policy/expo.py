@@ -224,7 +224,7 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
             obs=batch["curr_obs"],
             actions=batch["actions"],
         )
-        loss = F.mse_loss(values, target.expand_as(values))
+        loss = F.mse_loss(values.to(target.dtype), target.expand_as(values))
         return loss, {
             "q_data": values.detach().mean().item(),
             "target_q": target.mean().item(),
@@ -252,7 +252,7 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
             detach_encoder=True,
         )
         q = values.mean(-1, keepdim=True)
-        alpha = context.entropy_temp.compute_alpha().detach()
+        alpha = context.entropy_temp.sample_alpha(batch.get("env_index")).detach()
         loss = (alpha * log_prob - q).mean()
         return (
             loss,
@@ -267,9 +267,8 @@ class PrefixEXPOAlgorithm(PrefixOffPolicyAlgorithm):
         """Fit temperature using the same executed-action editor conditioning as the actor."""
         with torch.no_grad():
             _, _, log_prob = self._edit_replay_action(context, batch)
-        return -context.entropy_temp.compute_alpha() * (
-            log_prob.mean() + self.target_entropy
-        )
+        alpha = context.entropy_temp.sample_alpha(batch.get("env_index"))
+        return -(alpha * (log_prob + self.target_entropy)).mean()
 
     @torch.no_grad()
     def predict_action_batch(self, model: Any, obs: dict, *, mode: str) -> tuple:

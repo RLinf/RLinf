@@ -79,7 +79,19 @@ Pick the tab for the component you want to replace (save out-of-tree examples in
    .. tab-item:: 2. Actor & Critic Heads
       :sync: flexrlt-ext-heads
 
-      Subclass ``PrefixActorHead`` or ``PrefixCriticHead``, declare capabilities, and register each head under its YAML name. Built-in heads are ``fixed_std_mlp`` (AC), ``deterministic_mlp`` (TD3), ``multi_q_mlp``, and ``cross_q_mlp``.
+      Subclass ``PrefixActorHead`` or ``PrefixCriticHead``, declare capabilities, and register each head under its YAML name.
+
+      .. list-table:: Built-in heads
+         :header-rows: 1
+
+         * - Actor
+           - Critic
+         * - AC: ``fixed_std_mlp`` or TD3: ``deterministic_mlp``
+           - ``multi_q_mlp`` or ``cross_q_mlp``
+         * - EXPO: ``residual_mlp``
+           - ``multi_q_mlp``
+         * - EXPO with EEF rotations: ``eef_rot6d_residual_mlp``
+           - ``eef_rot6d_multi_q_mlp``
 
       .. code-block:: python
 
@@ -222,72 +234,40 @@ Reference Details
       * - ``predict_action_batch(..., return_obs=True)``
         - Rollout: return ``[B, num_action_chunks, action_dim]`` actions and place ``action``, ``z_rl``, ``proprio``, ``ref_chunk`` in ``forward_inputs``.
 
-.. dropdown:: Prefix pooling modes & built-in AC / TD3 rules
+.. dropdown:: Prefix pooling modes & built-in AC / TD3 / EXPO rules
 
    - **Prefix pooling** (set alongside ``openpi``): ``prefix.image_only: true`` (default) selects image tokens; ``prefix.pool`` accepts ``masked_mean`` (default without RLT), ``mean``, ``last``, or ``rlt_token`` (Stage 1 token transformer).
    - **Built-in ``ac``**: stochastic actor (``fixed_std_mlp``), online next-action bootstrap, ``algorithm.actor_agg_q: q1``.
    - **Built-in ``td3``**: deterministic actor with action noise (``deterministic_mlp``), target policy smoothing (``target_policy_noise`` default ``0.1``, ``target_noise_clip`` default ``0.5``), coupled actor + target updates every ``critic_actor_ratio`` (default ``2``) critic steps.
    - Both rules use minimum-of-first-two-Q critic targets (``algorithm.agg_q: min``) and ``algorithm.entropy_tuning.alpha_type: fixed_alpha``.
+   - **Built-in EXPO** uses a bounded stochastic actor, a learned temperature and target critics for selection. See :doc:`../reference/algorithms/expo`.
 
-Run EXPO with Frozen Proposals
-------------------------------
+EXPO Extension Hooks
+--------------------
 
-Use EXPO when the learned policy should select among frozen VLA proposals and small edits of those proposals. Start from ``examples/embodiment/config/maniskill_prefix_expo_openpi_pi05_async.yaml``. It uses the existing OpenPI Prefix features, a stochastic ``residual_mlp`` editor, and ten ``multi_q_mlp`` critics. The example uses ManiSkill joint actions and the full pick-and-insert task.
+.. list-table::
+   :header-rows: 1
 
-Prepare the OpenPI/ManiSkill environment and two GPUs, then set ``rollout.prefix_feature_model.model_path`` and ``rollout.prefix_feature_model.openpi_data.norm_stats_path`` to a matching joint-action SFT checkpoint and its normalization statistics. From the activated environment, run:
+   * - Interface
+     - When to implement it
+   * - ``extract_prefix_obs``
+     - Accept the keyword ``num_candidates`` and return that many proposals per observation, shaped [batch, proposals, steps, actions]. The first proposal is the reference chunk.
+   * - ``predict_action_batch``
+     - A new selector ranks the proposals during rollout.
+   * - ``alpha_loss``
+     - Set ``trains_entropy_temperature`` when the learner should optimize a temperature.
+   * - ``rollout_state_dict``
+     - Set ``rollout_uses_target_critic`` when selection needs the online actor and target critics.
 
-.. code:: bash
+Check the weight selection on CPU:
 
-   bash examples/embodiment/run_async.sh maniskill_prefix_expo_openpi_pi05_async
+.. code-block:: bash
 
-This launches asynchronous collection and training, with TensorBoard metrics and evaluation videos. Adjust placement, environment counts, and epoch-based evaluation/checkpoint intervals in the example before launching.
-
-Proposal Selection and Updates
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-At each observation, the frozen model samples ``algorithm.num_candidates`` action chunks. The editor makes one bounded stochastic edit of each of the first ``algorithm.num_edits`` proposals. With the example's values of eight and eight, the selector scores sixteen choices using the minimum of two randomly selected target critics and executes the highest-scoring chunk. Training and evaluation both use stochastic edits and critic-pair selection.
-
-The critic target sums rewards within the executed chunk and applies ``gamma`` once to the next-state value. Next-action selection uses the online editor and target critics; an independently drawn target-critic pair evaluates the selected action for the backup. Terminal transitions stop bootstrapping. Time limits retain bootstrap when ``algorithm.bootstrap_time_limits: true``. EXPO requires ``backup_entropy: false`` and trains every online critic against the same target.
-
-The actor edits the action actually recorded in replay and minimizes ``alpha * log_prob - mean(Q)`` over all online critics. Temperature training uses the same replay-action conditioning. With ``target_entropy: null``, the target is the sum of ``log(edit_scale_i) - 0.5`` over all coordinates of the executed chunk. The edit density includes both the tanh Jacobian and the scale Jacobian.
-
-``ref_chunk`` and ``candidates`` use the coordinates accepted by the environment adapter. OpenPI applies its existing output transform to each proposal. Set ``actor_head.edit_scale`` in those coordinates: it accepts a positive scalar or a vector repeated across the flattened chunk. A value of ``0.02`` is an action-coordinate bound, whose physical meaning depends on the environment controller.
-
-Collection, Replay, and Checkpoints
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Set ``rollout.policy_routing: full_task`` to collect the whole task, with the routing gate disabled and no ``expert_model`` configured. The example executes the frozen reference while collecting at least 4,000 chunk transitions and performing 20,000 learner warmup updates. The existing Prefix schedule updates the actor and temperature every twenty critic updates, including during warmup. After warmup, rollout enables EXPO selection and the learner budgets twenty critic minibatch updates per new transition. The number of Q heads does not multiply this update count. The learner catches up in groups capped by ``rlt_schedule.max_updates_per_train_step``.
-
-EXPO extends the feature call to ``extract_prefix_obs(env_obs, num_candidates=K)``. An adapter must return ``candidates`` shaped ``[B, K, L, A]`` in addition to the usual fields, with its first proposal equal to ``ref_chunk``. Rollout keeps the executed horizon and stores candidates for both the current and next observation, including terminal observations. The EXPO objectives depend only on these tensors, rewards, and termination flags. Task initialization, controller decoding, and geometry stay in environment adapters.
-
-Rollout weight synchronization publishes the online editor together with the target critics. Checkpoint saving uses the existing SAC implementation; resume training with ``runner.resume_dir``. For standalone evaluation, combine the saved online actor and target critic weights from the same actor checkpoint directory:
-
-.. code:: python
-
-   from pathlib import Path
-
+   python - <<'PYTHON'
    import torch
-
    from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
-
-   actor_dir = Path("/path/to/actor/checkpoint")
-   online = torch.load(
-       actor_dir / "model_state_dict/full_weights.pt",
-       map_location="cpu",
-       weights_only=True,
-   )
-   target = torch.load(
-       actor_dir / "sac_components/target_model/checkpoint_rank_0.pt",
-       map_location="cpu",
-       weights_only=True,
-   )
-   torch.save(rollout_actor_target_critic(online, target), actor_dir / "expo_eval.pt")
-
-Set ``runner.only_eval: true`` and point ``runner.ckpt_path`` to the resulting ``expo_eval.pt`` when running ``evaluations/eval_embodied_agent.py``. Loading only the online weights would change the critics used for candidate selection.
-
-To extend another algorithm with these behaviors, declare ``trains_entropy_temperature`` or ``rollout_uses_target_critic`` in its requirements. Override ``alpha_loss`` for temperature training, ``predict_action_batch`` for a custom rollout selector, and ``rollout_state_dict`` to compose the weights it uses. The existing Prefix worker continues to own replay, optimization, target updates, and weight synchronization.
-
-EEF Rotation Inputs
-^^^^^^^^^^^^^^^^^^^
-
-For normalized EEF rot6d actions, register heads that undo rotation normalization and apply Gram–Schmidt before evaluation. The built-in ``eef_rot6d_residual_mlp`` and ``eef_rot6d_multi_q_mlp`` heads do this while keeping translation and gripper inputs normalized. The editor adds its bounded residual to the original normalized reference; its entropy is measured before rotation projection. Pair ``prefix.action_space: normalized_model`` with the environment's ``normalized_actions_stats_path``. See :ref:`maniskill-eef-preinsert` for the task and configuration.
+   online = {"actor_head.bias": torch.ones(1), "q_head.bias": torch.zeros(1)}
+   target = {"q_head.bias": torch.ones(1)}
+   weights = rollout_actor_target_critic(online, target)
+   assert all(value.item() == 1 for value in weights.values())
+   PYTHON

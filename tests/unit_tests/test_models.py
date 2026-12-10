@@ -7448,8 +7448,14 @@ def test_prefix_expo_actor_density_includes_tanh_and_edit_scale():
     torch.testing.assert_close(mean, reference)
 
 
-def test_prefix_expo_chunk_target_uses_independent_pair_and_bootstraps_timeout():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prefix_expo_chunk_target_uses_independent_pair_and_bootstraps_timeout(dtype):
     algorithm, context, batch = _make_prefix_expo_case(num_edits=0)
+    context.model.to(dtype)
+    context.target_model.to(dtype)
+    batch["actions"] = batch["actions"].to(dtype)
+    for key in ("curr_obs", "next_obs"):
+        batch[key] = {name: value.to(dtype) for name, value in batch[key].items()}
     biases = torch.tensor([1.0, 3.0, 10.0, 11.0])
     with torch.no_grad():
         for index, head in enumerate(context.target_model.q_head.q_head.qs):
@@ -7504,6 +7510,34 @@ def test_prefix_expo_actor_and_alpha_condition_on_executed_action():
         context.entropy_temp.base_alpha.grad, alpha_loss.detach()
     )
     assert algorithm.target_entropy == pytest.approx(4 * (math.log(0.02) - 0.5))
+
+
+def test_prefix_expo_weights_entropy_by_environment():
+    from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
+
+    algorithm, context, batch = _make_prefix_expo_case()
+    batch["env_index"] = torch.tensor([1, 0, 1])
+    context.entropy_temp = EntropyTemperature(1.0, "exp", num_temperatures=2)
+    with torch.no_grad():
+        context.entropy_temp.base_alpha.copy_(torch.tensor([1.0, 2.0]).log())
+        rng = torch.get_rng_state()
+        obs = {**batch["curr_obs"], "ref_chunk": batch["actions"]}
+        _, log_prob, _ = context.model(forward_type=ForwardType.SAC, obs=obs)
+        log_prob = log_prob.sum(-1)
+
+    torch.set_rng_state(rng)
+    _, _, metrics = algorithm.actor_loss(context, batch)
+    weights = torch.tensor([2.0, 1.0, 2.0])
+    assert metrics["weighted_entropy"] == pytest.approx(
+        (weights * log_prob).mean().item()
+    )
+
+    torch.set_rng_state(rng)
+    loss = algorithm.alpha_loss(context, batch)
+    loss.backward()
+    per_sample = -weights * (log_prob + algorithm.target_entropy) / len(weights)
+    expected = torch.stack([per_sample[1], per_sample[0] + per_sample[2]])
+    torch.testing.assert_close(context.entropy_temp.base_alpha.grad, expected)
 
 
 def test_prefix_expo_rollout_selection_matches_training_target_selection():

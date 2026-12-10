@@ -18,13 +18,13 @@ from typing import Any
 
 import torch
 
+from rlinf.models.embodiment.maniskill_eef import EEFNormalizer
 from rlinf.models.embodiment.mlp_policy.heads import (
     MultiQMLPCritic,
     register_prefix_actor,
     register_prefix_critic,
 )
 from rlinf.models.embodiment.mlp_policy.residual import ResidualMLPActor
-from rlinf.utils.eef_rot6d import EEFNormalizer
 
 
 class EEFResidualMLPActor(ResidualMLPActor):

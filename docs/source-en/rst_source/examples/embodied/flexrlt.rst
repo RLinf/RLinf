@@ -1,7 +1,7 @@
 FlexRLT
 ========
 
-Train a compact actor and critic online from frozen VLA prefix features, using STEAM routing to control when the learned policy takes over.
+Train a policy on frozen π₀.₅ features in ManiSkill. STEAM decides when the learned policy takes over. EXPO selects among proposed actions and their edits.
 
 Overview
 --------
@@ -12,7 +12,7 @@ Overview
    .. grid-item-card:: Algorithm
       :text-align: center
 
-      TD3 · AC + STEAM
+      TD3 · AC · EXPO
 
    .. grid-item-card:: Models
       :text-align: center
@@ -27,10 +27,10 @@ Overview
    .. grid-item-card:: Training
       :text-align: center
 
-      Online Off-Policy RL (4 GPUs)
+      STEAM (4 GPUs) · EXPO (2 GPUs)
 
-| **You'll do:** install OpenPI + ManiSkill → download checkpoints & backbones → launch ``maniskill_prefix_stage2_td3_mlp_steam`` → watch ``env/success_once``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 4 × NVIDIA GPUs (80 GB recommended).
+| **STEAM workflow:** install OpenPI + ManiSkill → download checkpoints & backbones → launch ``maniskill_prefix_stage2_td3_mlp_steam`` → watch ``env/success_once``.
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · 4 NVIDIA GPUs for STEAM (80 GB recommended), 2 for EXPO.
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/flexrlt_flow.png
    :alt: FlexRLT rollout, optional STEAM routing, replay, and actor-critic updates
@@ -127,6 +127,99 @@ Setup and Run
               --yaml-output "$(pwd)/data/steam_peg/steam_gate_recommendation.yaml" --device cpu
 
          Pass the new ``steam_phase_head.pt`` to ``phase_head_path`` and keep gate thresholds ``null`` to load the calibrated recommendations.
+
+.. _maniskill-eef-preinsert:
+
+EXPO on ManiSkill
+-----------------
+
+EXPO selects a chunk from frozen π₀.₅ proposals and small edits of those proposals. Install OpenPI and ManiSkill as above. Both presets use 2 NVIDIA GPUs. Choose one task below, then run the shared training command. See :doc:`the EXPO objective <../../reference/algorithms/expo>`.
+
+.. tab-set::
+
+   .. tab-item:: EEF Actions for a Held Peg
+
+      The gripper starts with the peg tip 50 mm from the hole. The clearance is 1 mm per side. The collector saves a demonstration only if replay succeeds with a maximum state error of 0.002. The ManiSkill install includes the wrist-camera Panda assets. From the repository root, collect the data and compute its 10-dimensional normalization statistics.
+
+      .. code-block:: bash
+
+         DATASET="$PWD/data/preinsert/dataset"
+         python -m toolkits.lerobot.collect_maniskill_peg_preinsert \
+           --output ./data/preinsert --num-episodes 400 --max-attempts 2000
+         python -m toolkits.lerobot.calculate_norm_stats \
+           --config-name pi05_maniskill_eef_rot6d --repo-id "$DATASET"
+
+      Prepare π₀.₅ base weights in ``./pi05_base_openpi`` using the conversion command in :doc:`OpenPI SFT <sft_openpi>` with ``--action-horizon 10`` and the new stats file. Pass the same dataset to both the sampler and the OpenPI transforms.
+
+      .. code-block:: bash
+
+         SFT=maniskill_peg_preinsert_eef_sft_openpi_pi05
+         bash examples/sft/run_vla_sft.sh "$SFT" \
+           "data.train_data_paths=[{dataset_path:$DATASET,weight:1.0}]" \
+           actor.model.model_path="$PWD/pi05_base_openpi" \
+           actor.model.openpi_data.repo_id="$DATASET" \
+           actor.model.openpi_data.norm_stats_path="$DATASET/norm_stats.json" \
+           runner.logger.log_path="$PWD/logs/preinsert-sft"
+
+      Measure the SFT baseline on the same 50 evaluation episodes. With 1 frozen proposal and 0 edits, the only available action is the SFT policy’s own prediction.
+
+      .. code-block:: bash
+
+         CONFIG=maniskill_prefix_expo_openpi_pi05_eef_preinsert_async
+         FEATURE="$PWD/logs/preinsert-sft/$SFT/checkpoints/global_step_2000/actor"
+         STATS="$DATASET/norm_stats.json"
+         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+           algorithm.num_candidates=1 algorithm.num_edits=0 \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
+
+   .. tab-item:: Joint Actions for Pick and Insert
+
+      The Panda starts with an empty gripper. Download the joint-action SFT checkpoint and its normalization statistics.
+
+      .. code-block:: bash
+
+         hf download ChikaYokoyama/maniskill_rlt_1000_new --local-dir ./data/joint \
+           --exclude '*/dcp_checkpoint/*'
+         CONFIG=maniskill_prefix_expo_openpi_pi05_async
+         FEATURE="$PWD/data/joint/global_step_1000/actor"
+         STATS="$FEATURE/maniskill_peginsertionside_joint/norm_stats.json"
+
+Train and Evaluate EXPO
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Run with the config, checkpoint, and stats file from your chosen task. Track ``prefix/update_step`` and ``eval/success_once`` in TensorBoard.
+
+.. code-block:: bash
+
+   bash examples/embodiment/run_async.sh "$CONFIG" \
+     rollout.prefix_feature_model.model_path="$FEATURE" \
+     rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+     runner.logger.log_path="$PWD/logs/expo"
+
+.. dropdown:: Evaluate a Saved EXPO Checkpoint
+
+   For standalone evaluation, take the editor and target critics from the same checkpoint. The first scheduled save is at runner epoch 50.
+
+   .. code-block:: bash
+
+      ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
+      python - "$ACTOR" <<'PYTHON'
+      import sys
+      from pathlib import Path
+
+      import torch
+      from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+
+      actor = Path(sys.argv[1])
+      online = torch.load(actor / "model_state_dict/full_weights.pt", map_location="cpu", weights_only=True)
+      target = torch.load(actor / "sac_components/target_model/checkpoint_rank_0.pt", map_location="cpu", weights_only=True)
+      torch.save(rollout_actor_target_critic(online, target), actor / "expo_eval.pt")
+      PYTHON
+      bash evaluations/run_eval.sh maniskill "$CONFIG" \
+        rollout.prefix_feature_model.model_path="$FEATURE" \
+        rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+        runner.ckpt_path="$ACTOR/expo_eval.pt"
 
 Visualization and Results
 -------------------------

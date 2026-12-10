@@ -55,6 +55,10 @@ OpenPI 监督微调
      - 实验配置（``examples/sft/config/``）
      - 模型模板
      - 启动名
+   * - :ref:`ManiSkill 末端预插入 <maniskill-eef-preinsert>`
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05``
    * - LIBERO π₀
      - ``libero_sft_openpi.yaml``
      - ``model/pi0``

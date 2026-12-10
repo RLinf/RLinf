@@ -137,7 +137,7 @@ class ManiSkillEEFInputs(ManiSkillInputs):
     def __call__(self, data: dict) -> dict:
         import torch
 
-        from rlinf.utils.torch_rot6d import canonicalize_rot6d
+        from rlinf.utils.rot6d import canonicalize_rot6d
 
         inputs = super().__call__(data)
         for key in ("state", "actions"):
@@ -166,7 +166,7 @@ class ManiSkillEEFRot6dOutputs(transforms.DataTransformFn):
     def __call__(self, data: dict) -> dict:
         import torch
 
-        from rlinf.utils.eef_rot6d import decode_eef_actions
+        from rlinf.models.embodiment.maniskill_eef import decode_eef_actions
 
         action = np.asarray(data["actions"], dtype=np.float32)[..., :10]
         return {"actions": decode_eef_actions(torch.from_numpy(action.copy())).numpy()}

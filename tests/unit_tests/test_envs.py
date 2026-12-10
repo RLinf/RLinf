@@ -35,9 +35,9 @@ from rlinf.config import (
 from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.envs.layout import EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
-from rlinf.utils.eef_rot6d import EEFNormalizer, decode_eef_actions
+from rlinf.models.embodiment.maniskill_eef import EEFNormalizer, decode_eef_actions
 from rlinf.utils.metric_utils import compute_evaluate_metrics
-from rlinf.utils.torch_rot6d import canonicalize_rot6d, rot6d_to_matrix
+from rlinf.utils.rot6d import canonicalize_rot6d, tensor_rot6d_to_matrix
 from rlinf.workers.env.env_worker import EnvWorker
 
 
@@ -861,7 +861,7 @@ def test_rot6d_degenerate_frames_have_finite_right_handed_rotations():
     vectors = torch.tensor(
         [[0.0, 0, 0, 0, 0, 0], [1.0, 0, 0, 2, 0, 0]], requires_grad=True
     )
-    matrix = rot6d_to_matrix(vectors)
+    matrix = tensor_rot6d_to_matrix(vectors)
     torch.testing.assert_close(
         matrix.transpose(-1, -2) @ matrix, torch.eye(3).expand(2, -1, -1)
     )
@@ -884,8 +884,12 @@ def test_preinsert_prefix_config_composes_and_builds_expo(eef_stats, monkeypatch
         cfg = compose(
             config_name="maniskill_prefix_expo_openpi_pi05_eef_preinsert_async"
         )
-    for head in ("actor_head", "critic_head"):
-        cfg.actor.model[head].norm_stats_path = eef_stats
+    cfg.rollout.prefix_feature_model.openpi_data.norm_stats_path = eef_stats
+    for env in (cfg.env.train, cfg.env.eval):
+        assert env.normalized_actions_stats_path == eef_stats
+    for model in (cfg.actor.model, cfg.rollout.model):
+        assert model.actor_head.norm_stats_path == eef_stats
+        assert model.critic_head.norm_stats_path == eef_stats
     from rlinf.config import validate_embodied_cfg
 
     validate_embodied_cfg(cfg)
@@ -1005,6 +1009,10 @@ def test_preinsert_sft_config_matches_eef_data_contract(monkeypatch):
         config_dir=str(root / "examples/sft/config"), version_base="1.1"
     ):
         cfg = compose(config_name="maniskill_peg_preinsert_eef_sft_openpi_pi05")
+    assert (
+        cfg.actor.fsdp_config.mixed_precision.param_dtype
+        == cfg.actor.model.openpi.embed_dtype
+    )
     assert cfg.runner.max_steps == 2000
     assert cfg.actor.global_batch_size == 256
     assert cfg.actor.model.action_dim == cfg.actor.model.openpi.action_env_dim == 10

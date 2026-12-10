@@ -249,7 +249,7 @@ def extract_openpi_eef_states(
     raw_obs: dict[str, Any], *, batch_size: int, device: torch.device
 ) -> torch.Tensor:
     """Return world TCP xyz, column-based rot6d and total finger opening (m)."""
-    from rlinf.utils.torch_rot6d import quaternion_wxyz_to_rot6d
+    from rlinf.utils.rot6d import quaternion_wxyz_to_rot6d
 
     pose = torch.as_tensor(raw_obs["extra"]["tcp_pose"], device=device).float()
     qpos = torch.as_tensor(raw_obs["agent"]["qpos"], device=device).float()

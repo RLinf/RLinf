@@ -313,8 +313,9 @@ def test_rlt_transition_replay_files_each_step_under_its_env():
 @pytest.mark.parametrize("auto_reset", [False, True])
 @pytest.mark.parametrize("epochs", [1, 2])
 @pytest.mark.parametrize("initial_boundary", [False, True])
+@pytest.mark.parametrize("chunk_dones", [False, True])
 def test_prefix_chunk_replay_keeps_only_live_transitions(
-    auto_reset, epochs, initial_boundary
+    auto_reset, epochs, initial_boundary, chunk_dones
 ):
     cfg = OmegaConf.create(
         {
@@ -342,6 +343,7 @@ def test_prefix_chunk_replay_keeps_only_live_transitions(
             value = torch.cat((torch.zeros_like(value[:, :1]), value), dim=1)
         return value.flatten(0, 1)
 
+    dones = terminations | truncations
     trajectory = Trajectory(
         max_episode_length=8,
         model_weights_id="policy-version",
@@ -350,7 +352,7 @@ def test_prefix_chunk_replay_keeps_only_live_transitions(
         rewards=ids.expand(-1, -1, 2).clone(),
         terminations=boundaries(terminations),
         truncations=boundaries(truncations),
-        dones=boundaries(terminations | truncations),
+        dones=boundaries(dones if chunk_dones else dones.any(-1)),
         curr_obs={"z_rl": ids.clone()},
         next_obs={"z_rl": ids + 100},
         forward_inputs={"candidates": ids.unsqueeze(-1).expand(-1, -1, 2, 4)},

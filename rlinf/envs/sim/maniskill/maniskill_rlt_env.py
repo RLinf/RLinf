@@ -180,7 +180,7 @@ class ManiskillRLTEnv(ManiskillEnv):
                 raise ValueError(
                     "Normalized EEF actions require openpi_eef_rot6d observations and disabled policy switching."
                 )
-            from rlinf.utils.eef_rot6d import EEFNormalizer
+            from rlinf.models.embodiment.maniskill_eef import EEFNormalizer
 
             self._eef_action_normalizer = EEFNormalizer(stats_path)
         self.env: BaseEnv = gym.make(**env_args)
@@ -1084,7 +1084,7 @@ class ManiskillRLTEnv(ManiskillEnv):
         if isinstance(actions, torch.Tensor):
             actions = actions.to(self.device)
         if self._eef_action_normalizer is not None:
-            from rlinf.utils.eef_rot6d import decode_eef_actions
+            from rlinf.models.embodiment.maniskill_eef import decode_eef_actions
 
             actions = torch.as_tensor(actions, device=self.device, dtype=torch.float32)
             actions = decode_eef_actions(

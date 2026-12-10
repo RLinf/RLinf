@@ -34,6 +34,12 @@ Algorithm Decision Matrix
      - No
      - No
      - :doc:`Moonlight-16B <../../examples/agentic/math_reasoning/moonlight>` (``examples/reasoning/config/math/moonlight-16b-grpo-megatron.yaml``), ``examples/reasoning/config/vqa/qwen3-vl-2b-grpo-fsdp-geo3k.yaml``
+   * - :doc:`EXPO <expo>`
+     - Off-policy residual actor-critic
+     - Embodied (ManiSkill)
+     - Yes (Q-ensemble)
+     - No
+     - :doc:`FlexRLT <../../examples/embodied/flexrlt>`
    * - :doc:`GRPO <grpo>`
      - Critic-free group-relative
      - Embodied, Reasoning, Agentic, VQA
@@ -77,6 +83,7 @@ Algorithm Decision Matrix
    Async PPO <async_ppo>
    CrossQ <crossq>
    DAPO <dapo>
+   EXPO <expo>
    GRPO <grpo>
    IQL <iql>
    PPO <ppo>

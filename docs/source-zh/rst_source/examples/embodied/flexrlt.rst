@@ -1,7 +1,7 @@
 FlexRLT
 ========
 
-基于冻结 VLA 的 prefix 特征在线训练小型 Actor 与 Critic，并结合 STEAM 路由控制策略接管时机。
+在 ManiSkill 中，FlexRLT 利用冻结的 π₀.₅ 特征训练策略。STEAM 决定何时让 actor 接管，EXPO 则从候选动作及其修正版中选出一组执行。
 
 概览
 ----
@@ -12,7 +12,7 @@ FlexRLT
    .. grid-item-card:: 算法
       :text-align: center
 
-      TD3 · AC + STEAM
+      TD3 · AC · EXPO
 
    .. grid-item-card:: 模型
       :text-align: center
@@ -27,10 +27,10 @@ FlexRLT
    .. grid-item-card:: 训练
       :text-align: center
 
-      在线 Off-Policy RL（4 卡）
+      STEAM（4 卡）· EXPO（2 卡）
 
-| **你将完成：** 安装 OpenPI + ManiSkill → 下载权重与 Backbone → 启动 ``maniskill_prefix_stage2_td3_mlp_steam`` → 观察 ``env/success_once``。
-| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · 4 × NVIDIA GPU（建议 80 GB）。
+| **STEAM 流程：** 安装 OpenPI + ManiSkill → 下载权重与 Backbone → 启动 ``maniskill_prefix_stage2_td3_mlp_steam`` → 观察 ``env/success_once``。
+| **前置条件：** :doc:`环境安装 </rst_source/start/installation>` · STEAM 使用 4 张 NVIDIA GPU（建议单卡 80 GB），EXPO 使用 2 张。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/flexrlt_flow_zh.png
    :alt: FlexRLT 的采集、可选 STEAM 路由、replay 和 actor-critic 更新流程
@@ -127,6 +127,99 @@ FlexRLT
               --yaml-output "$(pwd)/data/steam_peg/steam_gate_recommendation.yaml" --device cpu
 
          将新生成的 ``steam_phase_head.pt`` 传给 ``phase_head_path``，并保持 gate 阈值为 ``null`` 以加载建议值。
+
+.. _maniskill-eef-preinsert:
+
+在 ManiSkill 上运行 EXPO
+----------------------------------------
+
+EXPO 让冻结的 π₀.₅ 提出候选动作，再从原动作和微调后的动作中选一组执行。先按上文安装 OpenPI 和 ManiSkill，准备 2 张 NVIDIA GPU。从下面两种任务中任选一种，再启动在线训练。更新规则见 :doc:`EXPO 算法 <../../reference/algorithms/expo>`。
+
+.. tab-set::
+
+   .. tab-item:: 末端控制：从预插入位姿开始
+
+      夹爪起步时已经握住插销，销尖距孔口 50 mm，单侧间隙为 1 mm。采集器只保留回放成功且最大状态误差不超过 0.002 的示范。腕部相机版 Panda 的模型随 ManiSkill 安装。在仓库根目录采集示范，并计算 10 维末端状态和动作的归一化统计。
+
+      .. code-block:: bash
+
+         DATASET="$PWD/data/preinsert/dataset"
+         python -m toolkits.lerobot.collect_maniskill_peg_preinsert \
+           --output ./data/preinsert --num-episodes 400 --max-attempts 2000
+         python -m toolkits.lerobot.calculate_norm_stats \
+           --config-name pi05_maniskill_eef_rot6d --repo-id "$DATASET"
+
+      按 :doc:`OpenPI SFT <sft_openpi>` 中的转换示例准备 π₀.₅ 基座权重，输出到 ``./pi05_base_openpi``。转换时使用刚生成的统计文件，动作长度设为 ``--action-horizon 10``。启动 SFT 时，采样器和 OpenPI 数据转换都要指向同一份数据。
+
+      .. code-block:: bash
+
+         SFT=maniskill_peg_preinsert_eef_sft_openpi_pi05
+         bash examples/sft/run_vla_sft.sh "$SFT" \
+           "data.train_data_paths=[{dataset_path:$DATASET,weight:1.0}]" \
+           actor.model.model_path="$PWD/pi05_base_openpi" \
+           actor.model.openpi_data.repo_id="$DATASET" \
+           actor.model.openpi_data.norm_stats_path="$DATASET/norm_stats.json" \
+           runner.logger.log_path="$PWD/logs/preinsert-sft"
+
+      先测 SFT 基线。每次只生成 1 组候选动作，关闭动作修正，就会直接执行 SFT 策略的预测。评测使用与 EXPO 相同的 50 个回合。
+
+      .. code-block:: bash
+
+         CONFIG=maniskill_prefix_expo_openpi_pi05_eef_preinsert_async
+         FEATURE="$PWD/logs/preinsert-sft/$SFT/checkpoints/global_step_2000/actor"
+         STATS="$DATASET/norm_stats.json"
+         bash evaluations/run_eval.sh maniskill "$CONFIG" \
+           algorithm.num_candidates=1 algorithm.num_edits=0 \
+           rollout.prefix_feature_model.model_path="$FEATURE" \
+           rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS"
+
+   .. tab-item:: 关节控制：从抓取到插孔
+
+      这个任务从空夹爪开始，需要先抓起插销。下载关节控制策略的 SFT 权重和配套的归一化统计。
+
+      .. code-block:: bash
+
+         hf download ChikaYokoyama/maniskill_rlt_1000_new --local-dir ./data/joint \
+           --exclude '*/dcp_checkpoint/*'
+         CONFIG=maniskill_prefix_expo_openpi_pi05_async
+         FEATURE="$PWD/data/joint/global_step_1000/actor"
+         STATS="$FEATURE/maniskill_peginsertionside_joint/norm_stats.json"
+
+在线训练与评测
+~~~~~~~~~~~~~~
+
+沿用所选任务的配置、权重和统计文件启动训练。在 TensorBoard 中查看更新次数 ``prefix/update_step`` 和评测成功率 ``eval/success_once``。
+
+.. code-block:: bash
+
+   bash examples/embodiment/run_async.sh "$CONFIG" \
+     rollout.prefix_feature_model.model_path="$FEATURE" \
+     rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+     runner.logger.log_path="$PWD/logs/expo"
+
+.. dropdown:: 单独评测 EXPO checkpoint
+
+   单独评测时，从同一份 checkpoint 取出在线 actor 和目标 critic。下面用第 50 轮保存的第一份 checkpoint。
+
+   .. code-block:: bash
+
+      ACTOR="$PWD/logs/expo/$CONFIG/checkpoints/global_step_50/actor"
+      python - "$ACTOR" <<'PYTHON'
+      import sys
+      from pathlib import Path
+
+      import torch
+      from rlinf.algorithms.prefix_off_policy.base import rollout_actor_target_critic
+
+      actor = Path(sys.argv[1])
+      online = torch.load(actor / "model_state_dict/full_weights.pt", map_location="cpu", weights_only=True)
+      target = torch.load(actor / "sac_components/target_model/checkpoint_rank_0.pt", map_location="cpu", weights_only=True)
+      torch.save(rollout_actor_target_critic(online, target), actor / "expo_eval.pt")
+      PYTHON
+      bash evaluations/run_eval.sh maniskill "$CONFIG" \
+        rollout.prefix_feature_model.model_path="$FEATURE" \
+        rollout.prefix_feature_model.openpi_data.norm_stats_path="$STATS" \
+        runner.ckpt_path="$ACTOR/expo_eval.pt"
 
 可视化与结果
 ------------

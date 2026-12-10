@@ -55,6 +55,10 @@ Each experiment YAML imports a path-free model template through Hydra ``defaults
      - Experiment config (``examples/sft/config/``)
      - Model template
      - Launch name
+   * - :ref:`ManiSkill EEF preinsert <maniskill-eef-preinsert>`
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``maniskill_peg_preinsert_eef_sft_openpi_pi05``
    * - LIBERO π₀
      - ``libero_sft_openpi.yaml``
      - ``model/pi0``

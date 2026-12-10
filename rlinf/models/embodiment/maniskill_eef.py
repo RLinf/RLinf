@@ -20,7 +20,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from rlinf.utils.torch_rot6d import canonicalize_rot6d, rot6d_to_matrix
+from rlinf.utils.rot6d import canonicalize_rot6d, tensor_rot6d_to_matrix
 
 
 class EEFNormalizer(nn.Module):
@@ -69,7 +69,7 @@ def decode_eef_actions(actions: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"Expected finite EEF actions ending in 10, got {actions.shape}."
         )
-    matrix = rot6d_to_matrix(actions[..., 3:9])
+    matrix = tensor_rot6d_to_matrix(actions[..., 3:9])
     pitch = torch.asin(matrix[..., 0, 2].clamp(-1, 1))
     roll = torch.atan2(-matrix[..., 1, 2], matrix[..., 2, 2])
     yaw = torch.atan2(-matrix[..., 0, 1], matrix[..., 0, 0])

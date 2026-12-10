@@ -125,11 +125,9 @@ class PrefixReplayService:
             return trajectory
 
         flat = self.replay_buffer._flatten_trajectory(trajectory)
-        dones = (
-            flat["dones"]
-            .any(-1)
-            .reshape(env_cfg.get("rollout_epoch", 1), -1, trajectory.rewards.shape[1])
-        )
+        epochs = env_cfg.get("rollout_epoch", 1)
+        steps, num_envs = trajectory.rewards.shape[:2]
+        dones = flat["dones"].reshape(epochs, steps // epochs, num_envs, -1).any(-1)
         # Keep the first done chunk and restart the mask at each epoch's reset.
         valid = (dones.long().cumsum(1) - dones.long() == 0).flatten()
         if valid.all():

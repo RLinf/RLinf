@@ -71,12 +71,10 @@ algorithm:
     enable_cache: true
     cache_size: 50000
     sample_window_size: 50000
-    max_num_samples: 50000
     min_buffer_size: 4000
     auto_save: false
   target_update_freq: 1
   target_update_type: q_head_only
-  train_actor_steps: 1000
   critic_actor_ratio: 20
   critic_subsample_size: 0
 env:
@@ -156,32 +154,19 @@ rollout:
   collect_transitions: true
   collect_prev_infos: false
   model:
-    model_type: prefix_policy
+    model_type: ${actor.model.model_type}
     model_path: ''
-    precision: fp32
-    policy_setup: panda-qpos
-    action_dim: 8
-    num_action_chunks: 10
-    ref_num_action_chunks: 10
-    z_dim: 2048
-    proprio_dim: 9
-    actor_head:
-      name: residual_mlp
-      hidden_dims:
-      - 256
-      - 256
-      - 256
-      edit_scale: 0.02
-      initial_log_std: -1.5
-    critic_head:
-      name: multi_q_mlp
-      hidden_dims:
-      - 256
-      - 256
-      - 256
-      num_q_heads: 10
-    is_lora: false
-    lora_rank: 32
+    precision: ${actor.model.precision}
+    policy_setup: ${actor.model.policy_setup}
+    action_dim: ${actor.model.action_dim}
+    num_action_chunks: ${actor.model.num_action_chunks}
+    ref_num_action_chunks: ${actor.model.ref_num_action_chunks}
+    z_dim: ${actor.model.z_dim}
+    proprio_dim: ${actor.model.proprio_dim}
+    actor_head: ${actor.model.actor_head}
+    critic_head: ${actor.model.critic_head}
+    is_lora: ${actor.model.is_lora}
+    lora_rank: ${actor.model.lora_rank}
   prefix_feature_model:
     model_type: openpi
     model_path: /path/to/maniskill_pi05_sft/actor
@@ -220,7 +205,7 @@ rollout:
   enable_cuda_graph: false
   policy_routing: full_task
   collect_final_values: true
-  generation_backend: huggingface
+  rollout_backend: huggingface
 actor:
   group_name: ActorGroup
   training_backend: fsdp
