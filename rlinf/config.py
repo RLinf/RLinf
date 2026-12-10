@@ -1795,23 +1795,6 @@ def validate_embodied_cfg(cfg):
                     "rollout.model.openpi.short_memory=True requires "
                     f"{env_path}.short_memory; got no environment history configuration."
                 )
-    for split in ("train", "eval"):
-        for env_path, env_cfg in EnvLayout.env_cfgs(
-            cfg.get("env", {}).get(split), f"env.{split}"
-        ).items():
-            if env_cfg.get("env_type") != "world_model":
-                continue
-            for env_key, model_key in (
-                ("chunk", "num_action_chunks"),
-                ("action_dim", "action_dim"),
-            ):
-                env_value = env_cfg.get(env_key)
-                model_value = model_cfg.get(model_key)
-                if env_value is not None and env_value != model_value:
-                    raise ValueError(
-                        f"Expected {env_path}.{env_key} to equal the policy's "
-                        f"{model_key} ({model_value}), got {env_value}."
-                    )
     if model_type == SupportedModel.PSI0:
         assert cfg.rollout.pipeline_stage_num == 1, (
             "Psi0 SIMPLE requires rollout.pipeline_stage_num=1: "

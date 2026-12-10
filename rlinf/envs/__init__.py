@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import threading
+import sys
 import warnings
 from typing import Any, Callable, ClassVar, Optional
 
@@ -28,25 +28,30 @@ from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 # simulator subprocesses they spawn alike. See ``rlinf.utils.robosuite_compat``.
 install_robosuite_egl_device_shim()
 
-_EXT_MODULE_LOCK = threading.RLock()
-_EXT_MODULE_STATE = threading.local()
+_LOADED_EXT_CACHE: Optional[tuple[str, Any]] = None
 
 
 def _load_extension_module() -> None:
-    if not os.environ.get("RLINF_EXT_MODULE"):
+    global _LOADED_EXT_CACHE
+    ext_name = os.environ.get("RLINF_EXT_MODULE", "").strip()
+    if not ext_name:
         return
-    if getattr(_EXT_MODULE_STATE, "loading", False):
+    cached = _LOADED_EXT_CACHE
+    if (
+        cached is not None
+        and cached[0] == ext_name
+        and sys.modules.get(ext_name) is cached[1]
+    ):
         return
-    with _EXT_MODULE_LOCK:
-        if getattr(_EXT_MODULE_STATE, "loading", False):
-            return
-        from rlinf.scheduler.cluster import load_user_extension_module
+    from rlinf.scheduler.cluster.utils import (
+        _LOADING_EXT_MODULES,
+        load_user_extension_module,
+    )
 
-        _EXT_MODULE_STATE.loading = True
-        try:
-            load_user_extension_module()
-        finally:
-            _EXT_MODULE_STATE.loading = False
+    load_user_extension_module()
+    mod = sys.modules.get(ext_name)
+    if mod is not None and mod not in _LOADING_EXT_MODULES:
+        _LOADED_EXT_CACHE = (ext_name, mod)
 
 
 @dataclasses.dataclass(frozen=True, init=False)
@@ -201,9 +206,11 @@ def register_env(
             dependencies are imported only when selected.
         prepare_actions: Optional callable formatting policy actions in
             ``rlinf.envs.action_utils.prepare_actions``. Receives keyword
-            arguments ``raw_chunk_actions``, ``model_type``,
-            ``num_action_chunks``, ``action_dim``, ``action_scale``,
-            ``policy``, ``wm_env_type``, and ``env_cfg``.
+            arguments ``raw_chunk_actions`` (already converted to a CPU
+            ``np.ndarray``, with ``bfloat16`` cast to ``float32``),
+            ``model_type``, ``num_action_chunks``, ``action_dim``,
+            ``action_scale``, ``policy``, ``wm_env_type``, and ``env_cfg``.
+            Accept ``**_kwargs`` to ignore unused keyword arguments.
         validate_cfg: Optional callable invoked by ``validate_embodied_cfg``
             with ``(cfg, env_path, env_cfg)`` for each matching train or eval
             environment config.
@@ -280,6 +287,12 @@ def get_env_registration(
 
     Loads ``RLINF_EXT_MODULE`` when set and resolves retired aliases through
     :meth:`SupportedEnvType.get`.
+
+    Args:
+        env_type: Environment type name or :class:`SupportedEnvType` instance.
+
+    Returns:
+        The matching :class:`EnvRegistration`, or ``None`` if unregistered.
     """
     _load_extension_module()
     if isinstance(env_type, SupportedEnvType):
@@ -306,8 +319,9 @@ def get_env_cls(env_type: str | SupportedEnvType, env_cfg: Any = None) -> type:
         env_type: Environment type name (for example ``"maniskill"`` or
             ``"libero"``) or :class:`SupportedEnvType` instance.
         env_cfg: Optional environment configuration forwarded to the registered
-            loader (required by config-dependent loaders such as
-            ``"maniskill"``, ``"isaaclab"``, and ``"g1_mimic"``).
+            loader (used by config-dependent loaders such as ``"maniskill"``,
+            ``"isaaclab"``, and ``"g1_mimic"``; required for ``"maniskill"``
+            and ``"isaaclab"``).
 
     Returns:
         Environment class corresponding to ``env_type``.
@@ -356,6 +370,25 @@ def _validate_behavior_cfg(_cfg: Any, env_path: str, env_cfg: Any) -> None:
         f"Only r1pro_behavior is supported for omnigibson, got "
         f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
     )
+
+
+def _validate_world_model_cfg(cfg: Any, env_path: str, env_cfg: Any) -> None:
+    only_eval = (
+        cfg.runner.get("only_eval", False)
+        or cfg.runner.get("task_type") == "embodied_eval"
+    )
+    model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
+    for env_key, model_key in (
+        ("chunk", "num_action_chunks"),
+        ("action_dim", "action_dim"),
+    ):
+        env_value = env_cfg.get(env_key)
+        model_value = model_cfg.get(model_key)
+        if env_value is not None and env_value != model_value:
+            raise ValueError(
+                f"Expected {env_path}.{env_key} to equal the policy's "
+                f"{model_key} ({model_value}), got {env_value}."
+            )
 
 
 def _register_builtin_envs() -> None:
@@ -730,6 +763,7 @@ def _register_builtin_envs() -> None:
         "world_model",
         _load_world_model,
         prepare_actions=_prepare_world_model,
+        validate_cfg=_validate_world_model_cfg,
         force=True,
     )
     SupportedEnvType.GENESIS = register_env(

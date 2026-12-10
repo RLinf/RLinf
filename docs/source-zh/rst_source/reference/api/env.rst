@@ -1,7 +1,7 @@
 Env 接口
 ========
 
-提供分布式 env worker、按 ``env_type`` 注册与解析环境类的工厂接口，以及真机环境封装类。接入新模拟器的步骤见 :doc:`../../extending/new_env`。
+查阅分布式 env worker、按 ``env_type`` 注册与解析环境类的工厂接口，以及真机环境封装类。接入新模拟器的步骤见 :doc:`../../extending/new_env`。
 
 EnvWorker
 ---------

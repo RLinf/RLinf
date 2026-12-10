@@ -56,7 +56,7 @@ python3 .agents/skills/docs/check.py
 - `rlinf/runners/` – training and evaluation loops, one per task family (embodied sync and async, reasoning, agent, SFT, offline RL).
 - `rlinf/algorithms/` – advantage, loss, and reward registries.
 - `rlinf/models/` – model builders (`register_model`, `get_model`); embodied policies live in `models/embodiment/`.
-- `rlinf/envs/` – simulators in `sim/<name>/`, real-world envs in `real/`, and `get_env_cls()` in `__init__.py`.
+- `rlinf/envs/` – simulators in `sim/<name>/`, real-world envs in `real/`, and `register_env()` / `get_env_cls()` in `__init__.py`.
 - `rlinf/robotics/` – robots, parts, and adapters behind the real-world envs.
 - `rlinf/hybrid_engines/` – FSDP, Megatron, SGLang, and vLLM integration and weight syncing.
 - `rlinf/config.py` – `build_config`, `validate_cfg`, and `SupportedModel`.
