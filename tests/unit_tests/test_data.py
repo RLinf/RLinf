@@ -400,6 +400,29 @@ def test_prefix_chunk_replay_keeps_only_live_transitions(
         demos.close()
 
 
+def test_prefix_chunk_replay_handles_missing_rewards_or_dones():
+    cfg = OmegaConf.create(
+        {"algorithm": {"rlt_transition_replay": False}, "env": {"train": {}}}
+    )
+    actions = torch.ones(2, 1, 1)
+    no_rewards = Trajectory(
+        max_episode_length=2,
+        actions=actions,
+        prev_logprobs=torch.zeros_like(actions),
+        dones=torch.ones_like(actions, dtype=torch.bool),
+    )
+    no_dones = Trajectory(max_episode_length=2, actions=actions, rewards=actions)
+    buffer = TrajectoryReplayBuffer(sample_window_size=2)
+    replay = PrefixReplayService(cfg)
+    replay.bind_buffers(buffer, None)
+    try:
+        result = replay.ingest([no_rewards, no_dones])
+        assert result.transitions == buffer.total_samples == 2
+        assert result.completed_episodes == 0
+    finally:
+        buffer.close()
+
+
 def test_prefix_schedule_waits_for_every_env_buffer_before_training(
     monkeypatch, tmp_path
 ):

@@ -81,7 +81,11 @@ class PrefixReplayService:
             trajectory.trajectory_infos = {}
 
         if not use_simulator_transition_replay(self.cfg):
-            trajectories = [self._filter_chunk_padding(t) for t in trajectories]
+            trajectories = [
+                self._filter_chunk_padding(trajectory)
+                for trajectory in trajectories
+                if trajectory.rewards is not None
+            ]
 
         collect_trajectory_replay_metrics(
             trajectories, reducer=self._accumulate_metric_totals
@@ -121,7 +125,7 @@ class PrefixReplayService:
             else f"env.train.envs.{trajectory.env_name}"
         )
         env_cfg = EnvLayout.env_cfgs(self.cfg.env.train, "env.train")[env_path]
-        if env_cfg.get("auto_reset", False):
+        if env_cfg.get("auto_reset", False) or trajectory.dones is None:
             return trajectory
 
         flat = self.replay_buffer._flatten_trajectory(trajectory)
