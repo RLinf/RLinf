@@ -188,6 +188,10 @@ jobs:
               - 'rlinf/models/embodiment/sglang_adapter.py'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/fastwam/**'
+              - 'rlinf/models/embodiment/openwam/**'
+              - 'requirements/embodied/models/openwam.txt'
+              - 'tests/e2e_tests/evaluations/libero_spatial_openwam_eval.yaml'
+              - 'evaluations/libero/*openwam*'
               - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
               - 'evaluations/libero/*cosmos3*'
               - 'tests/e2e_tests/evaluations/libero_spatial_fastwam_eval.yaml'
@@ -264,6 +268,10 @@ jobs:
               - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
               # test_data.py loads this script to test reward split preprocessing.
               - 'examples/reward/preprocess_reward_dataset.py'
+              # The OpenWAM adapter, SFT worker and toolkits have unit tests.
+              - 'rlinf/models/embodiment/openwam/**'
+              - 'rlinf/workers/sft/**'
+              - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

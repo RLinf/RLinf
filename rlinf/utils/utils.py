@@ -30,6 +30,7 @@ import torch.nn.functional as F
 from torch.optim import Optimizer
 
 from rlinf.hybrid_engines.fsdp import DTensor
+from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer, unwrap_optimizers
 from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 
@@ -730,6 +731,11 @@ def warmup_optimizer_state(optimizer: Optimizer) -> None:
     Not suitable for LBFGS (requires closure and multiple forward/backward passes);
     if using LBFGS, please manually initialize or switch to another optimizer and then switch back.
     """
+    if isinstance(optimizer, CompositeOptimizer):
+        for sub_opt in unwrap_optimizers(optimizer):
+            warmup_optimizer_state(sub_opt)
+        return
+
     if isinstance(optimizer, torch.optim.LBFGS):
         raise RuntimeError("fake_optimizer_step does not support LBFGS")
 
