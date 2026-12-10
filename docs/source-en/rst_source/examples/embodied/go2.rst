@@ -136,6 +136,18 @@ Replace ``<interface>`` with the robot network interface and choose a posture fr
 
 If state reception expires or an SDK request fails, check the robot's condition before starting another check with a new connection. Velocity collection continues to use ``[vx, vy, yaw_rate]``.
 
+Physics Verification
+--------------------
+
+Use MuJoCo 3.3.7 with the `Menagerie Go2 model <https://github.com/google-deepmind/mujoco_menagerie/tree/main/unitree_go2>`_ to check the posture adapter offline. Install ``mujoco==3.3.7``, ``imageio-ffmpeg`` and ``opencv-python-headless`` in the RLinf environment, then run with the model's scene file.
+
+.. code-block:: bash
+
+   MUJOCO_GL=egl PYTHONPATH=.:tests python -m toolkits.realworld_check.check_go2_posture_sim \
+     --scene <model-directory>/unitree_go2/scene.xml --output outputs/go2_posture_physics
+
+The simulation exercises the production posture adapter through an in-memory SDK transport. A torque-limited PD controller drives the Go2 joints under gravity and contact dynamics. The sequence covers standing up, holding balance during a 15 N lateral push for 0.15 seconds, and lying down. The output directory contains a video, three snapshots, a state trace and a report with acceptance thresholds. This checks the simulated controller and adapter; Unitree firmware behavior requires hardware validation.
+
 Visualization and Results
 -------------------------
 

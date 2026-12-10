@@ -140,6 +140,18 @@ Go2 高层运动控制
 
 状态过期或 SDK 请求失败后，先确认机器狗的实际状态，再通过新连接重新运行检查。速度采集继续使用 ``[vx, vy, yaw_rate]``。
 
+物理仿真验证
+------------
+
+使用 MuJoCo 3.3.7 和 `Menagerie Go2 模型 <https://github.com/google-deepmind/mujoco_menagerie/tree/main/unitree_go2>`_ 离线验证姿态控制。在 RLinf 环境中安装 ``mujoco==3.3.7``、``imageio-ffmpeg`` 和 ``opencv-python-headless``，然后指定模型的场景文件运行。
+
+.. code-block:: bash
+
+   MUJOCO_GL=egl PYTHONPATH=.:tests python -m toolkits.realworld_check.check_go2_posture_sim \
+     --scene <model-directory>/unitree_go2/scene.xml --output outputs/go2_posture_physics
+
+测试通过内存中的 SDK 通信适配调用现有姿态接口，由带力矩限幅的 PD 控制器驱动关节。MuJoCo 计算重力、地面接触和机器人运动。测试依次执行起立、承受 15 N 且持续 0.15 秒横向推力时的平衡站立、趴下，输出视频、三张截图、状态序列以及包含验收阈值的报告。这里验证仿真控制器及接口连接，宇树固件中的姿态行为仍需真机确认。
+
 可视化与结果
 ------------
 
