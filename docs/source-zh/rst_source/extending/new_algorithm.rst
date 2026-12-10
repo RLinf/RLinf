@@ -300,7 +300,9 @@ LLM actor、Agent actor 与 Megatron critic 支持 ``token-mean``、\ ``seq-mean
 
        return _agg
 
-4 种内置聚合器在静态批与动态批下保持一致的优化目标（``token-mean`` 按跨微批与 DP rank 的全局有效 token 总数归一化，``seq-mean-*`` 按序列等权归一化）；用 ``@register_loss_agg`` 注册的自定义聚合器按原样调用，不做自动重缩放。自定义聚合器若要配合动态批使用，需自行保证不同微批划分下的缩放一致性；``algorithm.use_valid_token_scale: True`` 仅适用于内置 ``token-mean``。
+**微批归一化的设计说明**：动态批会把不同条数、不同有效长度的序列打进各个微批，而 Megatron 和 FSDP 外层默认按微批数和 DP 均匀平均梯度。为了不改动所有 ``policy_loss`` 函数的统一签名，worker 在外层自动为 4 种内置聚合函数补齐缩放：``token-mean`` 按整个 minibatch 的全局有效 token 占比缩放，``seq-mean-*`` 与多智能体行级/轮次加权场景则改为逐序列独立规约后再按样本数缩放，从而让静态批与动态批的优化目标完全一致。
+
+由于框架无法自动推断自定义聚合函数的归一化语义，通过 ``@register_loss_agg`` 注册的函数会原样执行、不做自动缩放，``algorithm.use_valid_token_scale: True`` 也仅支持内置 ``token-mean``。如果自定义聚合函数需要配合动态批使用，请避免假设每个微批包含相同的序列数或有效 token 数。
 
 在本地 CPU 上直接验证 Loss 与聚合函数（无需启动 Ray）：
 

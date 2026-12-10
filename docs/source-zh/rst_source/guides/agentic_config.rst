@@ -7,7 +7,7 @@ Agent 配置
 runner
 ---------------
 
-推理和多轮 Agent 训练中样本序列长度差异较大，固定微批容易浪费显存或触发显存溢出。开启 ``runner.enable_dynamic_batch_size`` 后，Megatron 与 FSDP 会按 ``runner.max_tokens_per_mbs`` 将变长序列动态打包，并自动保持内置 Loss 聚合与监控指标的权重口径一致。
+推理和多轮 Agent 训练中序列长度差异很大，固定微批容易浪费显存或触发 OOM。开启 ``runner.enable_dynamic_batch_size: True`` 并按显存上限设置 ``runner.max_tokens_per_mbs``，Megatron 和 FSDP 就会动态打包变长序列，同时不改变内置 Loss 目标和监控指标的计算结果。
 
 .. code:: yaml
 
@@ -22,18 +22,18 @@ runner
    * - 参数
      - 说明
    * - ``runner.enable_dynamic_batch_size``
-     - 是否按序列长度动态合批（Megatron 与 FSDP 的 actor、critic 均支持）。
+     - 开启按序列长度动态打包微批（Megatron 与 FSDP 的 actor、critic 均支持）。
    * - ``runner.max_tokens_per_mbs``
      - 开启动态批后，单个微批允许打包的最大 token 数。
 
-.. dropdown:: 动态批下的 Loss 归一化口径与配置约束
+.. dropdown:: Loss 权重选择与配置约束
 
-   动态批会把不同条数、不同有效长度的序列打进同一个微批，直接对各微批求平均会放大短微批或长序列的权重。4 种内置 ``algorithm.loss_agg_func`` 在静态批与动态批下保持同一优化目标：
+   动态批只是显存和吞吐优化，开启与否不会改变 4 种内置 ``algorithm.loss_agg_func`` 的训练目标：
 
-   - **单轮训练与 critic**：``token-mean`` 在静态批与动态批下均按整个 minibatch（跨微批与 DP rank）的有效 token 总数等权平均；``seq-mean-*`` 按序列等权平均。若需要按序列等权的标准 GRPO 口径，设置 ``algorithm.loss_agg_func: "seq-mean-token-mean"``。
-   - **多智能体逐行归一化**：配置了非空 ``algorithm.loss_scales``，或保留默认 ``actor.pack_traj: True`` 且未启用 critic 时，保持逐行归一化（与静态 ``micro_batch_size: 1`` 一致），避免按 agent、按轮次及折叠轮次的权重在合批后失真。
-   - **多智能体均匀 token 加权**：若希望开启轨迹折叠后与未折叠配置保持一致的均匀动作 token 权重，将 ``algorithm.loss_scales`` 置空并开启 ``algorithm.use_valid_token_scale: True``，系统会自动重置折叠倍率。
-   - **互斥配置校验**：开启 ``algorithm.use_valid_token_scale: True`` 必须配合 ``algorithm.loss_agg_func: "token-mean"``、非具身 ``runner.task_type`` 以及空 ``algorithm.loss_scales``；开启 ``critic.use_critic_model: True`` 同样要求该列表为空。
+   - **单轮训练与 critic**：``token-mean`` 按整个 minibatch 的有效 token 等权平均，``seq-mean-*`` 按每条序列等权平均。需要按序列等权的标准 GRPO 权重时，设置 ``algorithm.loss_agg_func: "seq-mean-token-mean"``。
+   - **多智能体训练**：配置了非空 ``algorithm.loss_scales``，或未启用 critic 且开启 ``actor.pack_traj`` 拼接多轮轨迹时，开启动态批后仍会保持原有的按序列与按轮次权重不变。
+   - **轨迹拼接下使用均匀 token 权重**：开启 ``actor.pack_traj: True`` 后，如果希望所有动作 token 等权，把 ``algorithm.loss_scales`` 置空并设置 ``algorithm.use_valid_token_scale: True`` 即可。
+   - **不支持的配置组合**：开启 ``algorithm.use_valid_token_scale: True`` 需配合 ``token-mean``、非具身 ``runner.task_type`` 以及空 ``algorithm.loss_scales``；启用 ``critic.use_critic_model`` 同样不支持非空 loss scales。
 
 algorithm
 ---------------

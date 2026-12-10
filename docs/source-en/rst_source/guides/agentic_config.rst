@@ -8,7 +8,7 @@ configuration described in :doc:`basic_config`.
 runner
 ---------------
 
-Sequence lengths vary widely in reasoning and multi-turn agent training, so fixed micro-batches either waste GPU memory or trigger OOM. Enabling ``runner.enable_dynamic_batch_size`` packs variable-length sequences up to ``runner.max_tokens_per_mbs`` on both Megatron and FSDP while preserving unbiased loss and monitoring-metric weighting for built-in aggregators.
+Sequence lengths vary widely in reasoning and multi-turn agent training, so fixed micro-batches either waste GPU memory or trigger OOM. Set ``runner.enable_dynamic_batch_size: True`` and tune ``runner.max_tokens_per_mbs`` to fit GPU memory—RLinf packs variable-length sequences dynamically on both Megatron and FSDP without changing built-in loss objectives or monitoring metrics.
 
 .. code:: yaml
 
@@ -25,16 +25,16 @@ Sequence lengths vary widely in reasoning and multi-turn agent training, so fixe
    * - ``runner.enable_dynamic_batch_size``
      - Pack variable-length sequences dynamically into micro-batches (supported by Megatron and FSDP actors and critics).
    * - ``runner.max_tokens_per_mbs``
-     - Maximum number of tokens packed into a single micro-batch when dynamic batching is enabled.
+     - Maximum number of tokens packed into one micro-batch when dynamic batching is enabled.
 
-.. dropdown:: Loss Normalization and Validation Rules Under Dynamic Batching
+.. dropdown:: Choosing Loss Weighting and Allowed Config Combinations
 
-   Dynamic batching packs varying sequence counts and valid token lengths into each micro-batch, so averaging micro-batch losses uniformly distorts sample weights. RLinf keeps all four built-in ``algorithm.loss_agg_func`` objectives identical across static and dynamic batching:
+   Dynamic batching is purely a memory and throughput optimization—switching it on does not change any built-in ``algorithm.loss_agg_func`` objective:
 
-   - **Single-turn actors and critics**: ``token-mean`` weights every valid token equally across the global minibatch for both static and dynamic batching, while ``seq-mean-*`` weights each sequence equally. Use ``algorithm.loss_agg_func: "seq-mean-token-mean"`` for standard per-sequence GRPO weighting.
-   - **Multi-agent per-sequence weighting**: When ``algorithm.loss_scales`` is non-empty, or when ``actor.pack_traj: True`` is used without a critic model, RLinf preserves per-sequence normalization (matching static ``micro_batch_size: 1``) so agent-level, turn-level, and folded-turn weights stay unbiased.
-   - **Multi-agent uniform token weighting**: To make trajectory packing match unpacked runs under uniform action-token weights, leave ``algorithm.loss_scales`` empty and set ``algorithm.use_valid_token_scale: True`` so folded turn multipliers are reset.
-   - **Config validation rules**: ``algorithm.use_valid_token_scale: True`` requires ``algorithm.loss_agg_func: "token-mean"``, a non-embodied ``runner.task_type``, and empty ``algorithm.loss_scales`` (which ``critic.use_critic_model: True`` also requires).
+   - **Single-turn actors and critics**: ``token-mean`` weights every valid token equally across the minibatch, while ``seq-mean-*`` weights each sequence equally. Set ``algorithm.loss_agg_func: "seq-mean-token-mean"`` if you want per-sequence GRPO weighting.
+   - **Multi-agent training**: When ``algorithm.loss_scales`` is configured, or when ``actor.pack_traj`` packs multiple turns into one sequence (without a critic model), RLinf keeps per-sequence and per-turn weights intact under dynamic batching.
+   - **Uniform token weights with trajectory packing**: To weight every action token equally even with ``actor.pack_traj: True``, leave ``algorithm.loss_scales`` empty and set ``algorithm.use_valid_token_scale: True``.
+   - **Unsupported combinations**: ``algorithm.use_valid_token_scale: True`` requires ``token-mean``, a non-embodied ``runner.task_type``, and empty ``algorithm.loss_scales``; enabling ``critic.use_critic_model`` also rejects non-empty loss scales.
 
 algorithm
 ---------------

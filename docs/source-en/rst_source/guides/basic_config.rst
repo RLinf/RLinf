@@ -178,7 +178,7 @@ algorithm
    * - ``algorithm.loss_type``
      - Policy loss type (e.g., ``ppo``).
    * - ``algorithm.loss_agg_func``
-     - How to aggregate token losses: ``token-mean`` weights all valid tokens equally across the global minibatch (invariant across static and dynamic batching), while ``seq-mean-token-mean`` weights each sequence equally.
+     - How to aggregate token losses: ``token-mean`` weights all valid tokens equally across the minibatch (unchanged by dynamic batching), while ``seq-mean-token-mean`` weights each sequence equally.
    * - ``algorithm.kl_beta``
      - Weight of the KL penalty added to rewards.
    * - ``algorithm.kl_penalty_type``
@@ -200,7 +200,7 @@ algorithm
    * - ``algorithm.early_stop_imp_ratio``
      - Stop an update early if ratios exceed this threshold.
    * - ``algorithm.use_valid_token_scale``
-     - Explicitly enforce valid-token micro-batch scaling in streaming pipeline mode and reset folded trajectory multipliers under multi-agent ``pack_traj`` (full-minibatch ``token-mean`` without row-level scaling already normalizes globally over valid tokens). Supported by Megatron and FSDP for non-embodied tasks; requires ``algorithm.loss_agg_func: "token-mean"`` and empty ``algorithm.loss_scales`` (which ``critic.use_critic_model: true`` also requires).
+     - Enable token-budget micro-batch scaling in streaming pipeline mode, or use uniform token weights when multi-agent trajectory packing (``actor.pack_traj``) is enabled. Supported on Megatron and FSDP for non-embodied tasks; requires ``token-mean`` and empty ``algorithm.loss_scales`` (see :doc:`agentic_config`).
    * - ``algorithm.sampling_params.do_sample``
      - Deterministic decoding if False.
    * - ``algorithm.sampling_params.temperature``

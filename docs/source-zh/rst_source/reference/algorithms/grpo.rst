@@ -79,7 +79,7 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
     # 核心 GRPO 设置（建议不要修改）
     adv_type: grpo
     loss_type: actor
-    loss_agg_func: "token-mean" # 全局有效 token 等权平均（静态批与动态批一致）；如需按序列等权的标准 GRPO，请使用 "seq-mean-token-mean"。
+    loss_agg_func: "token-mean" # 全局有效 token 等权；按序列等权的标准 GRPO 设为 "seq-mean-token-mean"
 
     # 算法参数（通常需要调优）
     group_size: 16              # 每个提示采样的回答数量
@@ -93,8 +93,7 @@ RLinf 在具身操作、数学推理、VQA 与智能体任务中均支持 GRPO�
 
     normalize_advantages: True
     early_stop_imp_ratio: 5.0   # 丢弃重要性比率极端的 minibatch，提升稳定性
-    use_valid_token_scale: False # 非流式 token-mean 已默认按全局有效 token 数归一化。
-                                 # 流式 pipeline 模式或需重置多智能体 pack_traj 折叠倍率时设为 True（需配 loss_agg_func="token-mean" 且 loss_scales 为空）。
+    use_valid_token_scale: False # 仅流式 pipeline 或多智能体 pack_traj 需均匀 token 权重时开启
 
 
 4. 注意事项
