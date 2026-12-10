@@ -78,6 +78,7 @@ See :doc:`ManiSkill <maniskill>` for base ManiSkill asset setup. You can either 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
@@ -101,6 +102,7 @@ See :doc:`ManiSkill <maniskill>` for base ManiSkill asset setup. You can either 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**

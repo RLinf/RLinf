@@ -113,6 +113,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
@@ -148,6 +149,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
@@ -185,6 +187,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       Set the expert checkpoint (from a PPO run in :doc:`mlp`) and optional student warm start in ``examples/embodiment/config/maniskill_dagger_mlp.yaml``:

@@ -109,6 +109,7 @@ SuperMimic 算法原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env supermimic --venv .venv-supermimic
          source .venv-supermimic/bin/activate
 
@@ -144,6 +145,7 @@ SuperMimic 算法原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export ROCM_PATH=/opt/rocm
          rlinf install --platform amd --rocm 7.2 --no-flash-attn \
              embodied --env supermimic --venv .venv-supermimic

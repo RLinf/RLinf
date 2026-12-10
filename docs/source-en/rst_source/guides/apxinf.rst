@@ -44,6 +44,7 @@ environment:
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
 Clone APXinf-robo recursively, then install the ApxInf CUDA binding, the ApxInf

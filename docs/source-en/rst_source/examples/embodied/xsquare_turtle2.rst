@@ -108,6 +108,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env xsquare_turtle2 && source .venv/bin/activate
 
       **2. Record the target end-effector pose**
@@ -132,6 +133,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env xsquare_turtle2 && source .venv/bin/activate
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 

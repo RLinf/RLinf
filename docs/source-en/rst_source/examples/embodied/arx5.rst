@@ -81,6 +81,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env arx5 && source .venv/bin/activate
          export PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -149,6 +150,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env arx5 --model openpi && source .venv/bin/activate
 
       **2. Copy the merged dataset and compute normalization stats**

@@ -101,6 +101,7 @@ Franka 奖励模型
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集专家演示与奖励标注数据**
@@ -126,7 +127,7 @@ Franka 奖励模型
 
       **3. 训练 ResNet 奖励模型**
 
-      按 :doc:`../../extending/reward_model` 使用 ``examples/reward/run_reward_training.sh`` 训练分类器（真机数据建议将 ``runner.early_stop.min_delta`` 调低至 ``1e-6``）。训练完成后也可按该文档先在 SpaceMouse 遥操作下做在线推理验证。
+      按 :doc:`../../extending/reward_model` 使用 ``rlinf train reward_training`` 训练分类器（真机数据建议将 ``runner.early_stop.min_delta`` 调低至 ``1e-6``）。训练完成后也可按该文档先在 SpaceMouse 遥操作下做在线推理验证。
 
       **4. 启动真机 RL**
 
@@ -187,6 +188,7 @@ Franka 奖励模型
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集双视角轨迹**

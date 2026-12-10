@@ -34,6 +34,7 @@ ApxInf 具身评测后端
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
 递归克隆 APXinf-robo，并将 ApxInf CUDA binding、ApxInf Python 前端和 APXinf-robo wrapper 安装到当前环境：

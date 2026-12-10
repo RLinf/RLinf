@@ -105,6 +105,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model molmoact2 --env libero && source .venv/bin/activate
 
       Set ``MOLMOACT2_LEROBOT_PATH`` before installing to reuse an existing checkout of

@@ -69,6 +69,7 @@ Prompt、生成结果与奖励
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion && source .venv/bin/activate
 
    .. tab-item:: GPU OCR（Wan NFT）
@@ -76,6 +77,7 @@ Prompt、生成结果与奖励
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion --paddle-gpu && source .venv/bin/activate
 
 安装器会创建 Python 3.10 环境，并安装 Diffusers、PEFT、Transformers 与 PaddleOCR（``--paddle-gpu`` 支持 CUDA 11.x / 12.x，供 Wan NFT 配置使用）。需要其他目录时可追加 ``--venv /path/to/venv``。

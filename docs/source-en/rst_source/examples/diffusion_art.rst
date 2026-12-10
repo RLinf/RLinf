@@ -108,6 +108,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. Download**
@@ -136,6 +137,7 @@ Both ART configs use CPU OCR; see :doc:`video_models` for full shared setup note
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. Download**
@@ -370,6 +372,7 @@ The reported runs use four NVIDIA A800 80 GB GPUs. The configurations colocate a
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. Download**

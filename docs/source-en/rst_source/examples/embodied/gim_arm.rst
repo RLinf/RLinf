@@ -116,6 +116,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env gim_arm && source .venv/bin/activate
 
          git clone https://github.com/RLinf/gim_arm_control.git ~/gim_arm_control
@@ -177,6 +178,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env gim_arm && source .venv/bin/activate
 
       **2. Configure hardware and target pose**

@@ -49,6 +49,7 @@ OpenWAM 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openwam --env libero
          source .venv/bin/activate
 

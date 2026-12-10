@@ -136,8 +136,8 @@ def find_repo_root(start: Path | None = None) -> Path:
 
     Raises:
         FileNotFoundError: If no RLinf checkout can be found from ``start``,
-            ``RLINF_REPO_PATH``, the current working directory, or the installed
-            package path.
+            ``RLINF_REPO_PATH``, ``REPO_PATH``, the current working directory,
+            or the installed package path.
     """
     candidates: list[Path] = []
     if start is not None:
@@ -145,9 +145,10 @@ def find_repo_root(start: Path | None = None) -> Path:
         candidates.append(resolved)
         candidates.extend(resolved.parents)
     else:
-        env_root = os.environ.get("RLINF_REPO_PATH")
-        if env_root:
-            candidates.append(Path(env_root).expanduser().resolve())
+        for env_key in ("RLINF_REPO_PATH", "REPO_PATH"):
+            env_root = os.environ.get(env_key)
+            if env_root:
+                candidates.append(Path(env_root).expanduser().resolve())
         cwd = Path.cwd().resolve()
         candidates.append(cwd)
         candidates.extend(cwd.parents)
@@ -165,8 +166,8 @@ def find_repo_root(start: Path | None = None) -> Path:
     searched = ", ".join(str(p) for p in candidates[:4])
     raise FileNotFoundError(
         "Could not locate an RLinf repository root containing 'examples/' and "
-        f"'rlinf/'. Searched: {searched}. Set RLINF_REPO_PATH or run inside an "
-        "RLinf checkout."
+        f"'rlinf/'. Searched: {searched}. Set RLINF_REPO_PATH / REPO_PATH or "
+        "run inside an RLinf checkout."
     )
 
 

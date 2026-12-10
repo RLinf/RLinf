@@ -58,6 +58,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install agentic --engine sglang && source .venv/bin/activate
          hf download Qwen/Qwen2.5-VL-3B-Instruct --local-dir ./Qwen2.5-VL-3B-Instruct
          hf download keplerccc/Robo2VLM-1 --repo-type dataset --local-dir ./Robo2VLM-1

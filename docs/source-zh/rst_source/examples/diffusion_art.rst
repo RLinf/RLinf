@@ -97,6 +97,7 @@ ART 根据同一提示词下各候选的奖励和最终潜变量计算共享更�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. 下载模型与数据**
@@ -125,6 +126,7 @@ ART 根据同一提示词下各候选的奖励和最终潜变量计算共享更�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. 下载模型与数据**
@@ -341,6 +343,7 @@ LIBERO Object 与 Spatial
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. 下载模型**

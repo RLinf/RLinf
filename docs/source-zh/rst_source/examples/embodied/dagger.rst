@@ -106,6 +106,7 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
@@ -141,6 +142,7 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env robotwin && source .venv/bin/activate
          hf download RLinf/RLinf-Pi0-RoboTwin-SFT-adjust_bottle --local-dir ./RLinf-Pi0-RoboTwin-SFT-adjust_bottle
 
@@ -178,6 +180,7 @@ DAgger 工作原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       在 ``examples/embodiment/config/maniskill_dagger_mlp.yaml`` 中配置专家 checkpoint（可来自 :doc:`mlp` 的 PPO 训练结果）和可选学生 warm start：

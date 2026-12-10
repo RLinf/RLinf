@@ -108,6 +108,7 @@ GenieSim 训练横跨两个节点：在 **RLinf 训练节点** 安装依赖、�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env geniesim && source .venv/bin/activate
 
       **2. 下载模型**

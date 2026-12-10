@@ -77,6 +77,7 @@ FlexRLT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载权重与 Backbone**

@@ -54,6 +54,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
          rlinf install embodied --env franka && source .venv/bin/activate
 
@@ -62,6 +63,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **Hardware checks on** ``node 0`` (before starting Ray): grant foot-pedal permissions (replace ``event12`` with your resolved event device), verify USB-3 camera links (``5000M`` in ``lsusb -t``; ``480M`` indicates USB 2 fallback), and confirm smooth GELLO readings.

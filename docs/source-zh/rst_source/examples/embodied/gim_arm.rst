@@ -116,6 +116,7 @@ GimArm 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env gim_arm && source .venv/bin/activate
 
          git clone https://github.com/RLinf/gim_arm_control.git ~/gim_arm_control
@@ -177,6 +178,7 @@ GimArm 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env gim_arm && source .venv/bin/activate
 
       **2. 修改硬件与目标位姿配置**

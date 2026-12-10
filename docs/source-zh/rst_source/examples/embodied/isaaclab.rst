@@ -92,6 +92,7 @@ IsaacLab 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model gr00t --env isaaclab && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：
@@ -138,6 +139,7 @@ IsaacLab 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env isaaclab && source .venv/bin/activate
 
       下载 Isaac Sim 5.1.0 并初始化其 shell 环境：

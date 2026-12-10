@@ -117,6 +117,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. 下载模型**

@@ -43,6 +43,7 @@ BEHAVIOR-1K 是基于 OmniGibson 与 Isaac Sim 4.5 的大规模家居场景仿�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env behavior && source .venv/bin/activate
 
       **2. 下载 Isaac Sim 4.5、BEHAVIOR-1K 资产（超 30 GB）与模型**

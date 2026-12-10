@@ -1455,29 +1455,30 @@ def test_venv_flag_and_auto_venv_resolution(tmp_path):
     assert Path(py_active).resolve() == fake_py.resolve()
     assert active_dir == custom_venv.resolve()
 
-    # Auto-detect <repo_root>/.venv when current interpreter lacks runtime deps.
+    # Auto-detect <repo_root>/.venv when current interpreter is a bare venv lacking runtime deps.
     fake_repo = tmp_path / "repo"
     default_py = fake_repo / ".venv" / "bin" / "python"
     default_py.parent.mkdir(parents=True)
     default_py.write_text("#!/bin/sh\n", encoding="utf-8")
     default_py.chmod(0o755)
-    bare_py = Path("/usr/bin/python3")
-    if bare_py.is_file():
-        code = (
-            "from pathlib import Path\n"
-            "from rlinf.cli.launcher import resolve_venv_python\n"
-            f"py, venv_dir = resolve_venv_python(Path({str(fake_repo)!r}), base_env={{}})\n"
-            f"assert Path(py).resolve() == Path({str(default_py)!r}).resolve(), py\n"
-            f"assert venv_dir == Path({str(fake_repo / '.venv')!r}).resolve()\n"
-        )
-        proc = subprocess.run(
-            [str(bare_py), "-c", code],
-            env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(REPO_ROOT)},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
+    bare_venv = tmp_path / "bare-venv"
+    venv.create(bare_venv, with_pip=False, symlinks=True, system_site_packages=False)
+    bare_py = bare_venv / "bin" / "python"
+    code = (
+        "from pathlib import Path\n"
+        "from rlinf.cli.launcher import resolve_venv_python\n"
+        f"py, venv_dir = resolve_venv_python(Path({str(fake_repo)!r}), base_env={{}})\n"
+        f"assert Path(py).resolve() == Path({str(default_py)!r}).resolve(), py\n"
+        f"assert venv_dir == Path({str(fake_repo / '.venv')!r}).resolve()\n"
+    )
+    proc = subprocess.run(
+        [str(bare_py), "-c", code],
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_doctor_delegates_to_explicit_venv(tmp_path):
@@ -2541,3 +2542,82 @@ def test_rlinf_log_dir_fallback_search_tokens_typo_guard_and_subgroups(tmp_path)
         == REPO_ROOT / "examples/reward/realworld_collect_process_dataset.py"
     )
     assert reward_collect_spec.env_profile == "reward"
+
+
+def test_resolve_venv_prefers_repo_venv_over_system_python_with_hydra(
+    tmp_path, monkeypatch
+):
+    fake_repo = tmp_path / "repo"
+    default_py = fake_repo / ".venv" / "bin" / "python"
+    default_py.parent.mkdir(parents=True)
+    default_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    default_py.chmod(0o755)
+
+    # Simulate bare system Python (sys.prefix == sys.base_prefix) that happens to
+    # have hydra installed in system site-packages (e.g., vendor container image).
+    monkeypatch.setattr(sys, "prefix", sys.base_prefix)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: object() if name == "hydra" else None,
+    )
+
+    py_sys, venv_dir = resolve_venv_python(fake_repo, base_env={})
+    assert Path(py_sys).resolve() == default_py.resolve()
+    assert venv_dir == (fake_repo / ".venv").resolve()
+
+    # An active Conda environment with hydra is preserved over <repo_root>/.venv.
+    py_conda, conda_venv = resolve_venv_python(
+        fake_repo, base_env={"CONDA_PREFIX": "/opt/conda/envs/rlinf"}
+    )
+    assert py_conda == sys.executable
+    assert conda_venv is None
+
+
+def test_find_repo_root_honors_repo_path_env(tmp_path, monkeypatch):
+    checkout_a = tmp_path / "checkout_a"
+    checkout_b = tmp_path / "checkout_b"
+    for co in (checkout_a, checkout_b):
+        (co / "examples").mkdir(parents=True)
+        (co / "rlinf").mkdir(parents=True)
+
+    monkeypatch.chdir(checkout_a)
+    monkeypatch.delenv("RLINF_REPO_PATH", raising=False)
+    monkeypatch.setenv("REPO_PATH", str(checkout_b))
+    assert find_repo_root() == checkout_b.resolve()
+
+    # RLINF_REPO_PATH still takes precedence over REPO_PATH when both are set.
+    monkeypatch.setenv("RLINF_REPO_PATH", str(checkout_a))
+    assert find_repo_root() == checkout_a.resolve()
+
+
+def test_embodied_e2e_wrappers_pin_embodied_family(tmp_path):
+    run_sh = (REPO_ROOT / "tests/e2e_tests/embodied/run.sh").read_text(encoding="utf-8")
+    run_async_sh = (REPO_ROOT / "tests/e2e_tests/embodied/run_async.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "train --family embodied" in run_sh
+    assert "collect --family embodied" in run_sh
+    assert "train --family embodied --async" in run_async_sh
+
+    # Verify explicit --family embodied prevents filename-substring misrouting.
+    tricky_yaml = tmp_path / "embodied_sft_offline_smoke.yaml"
+    tricky_yaml.write_text("cluster:\n  num_nodes: 1\n", encoding="utf-8")
+    sync_spec = resolve_recipe(
+        str(tricky_yaml),
+        RecipeMode.TRAIN,
+        REPO_ROOT,
+        family=RecipeFamily.EMBODIED,
+    )
+    async_spec = resolve_recipe(
+        str(tricky_yaml),
+        RecipeMode.TRAIN,
+        REPO_ROOT,
+        family=RecipeFamily.EMBODIED,
+        use_async=True,
+    )
+    assert (
+        sync_spec.entry_script
+        == REPO_ROOT / "examples/embodiment/train_embodied_agent.py"
+    )
+    assert async_spec.entry_script == REPO_ROOT / "examples/embodiment/train_async.py"

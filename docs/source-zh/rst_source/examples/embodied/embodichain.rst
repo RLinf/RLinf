@@ -86,6 +86,7 @@ EmbodiChain 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env embodichain && source .venv/bin/activate
 
       默认使用已安装包中的配置；如需指向本地 EmbodiChain 源码目录，可设置 ``export EMBODICHAIN_PATH=/path/to/EmbodiChain``。

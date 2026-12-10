@@ -81,6 +81,7 @@ ARX X5
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env arx5 && source .venv/bin/activate
          export PYTHONPATH="/path/to/ARX5_beta${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -149,6 +150,7 @@ ARX X5
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env arx5 --model openpi && source .venv/bin/activate
 
       **2. 同步合并数据集并计算归一化统计**

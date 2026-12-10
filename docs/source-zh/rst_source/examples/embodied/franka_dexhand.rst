@@ -98,6 +98,7 @@ Franka 灵巧手
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 遥操作与目标位姿配置**

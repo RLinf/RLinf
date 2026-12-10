@@ -87,6 +87,7 @@ Evo-1 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model evo1 --env libero && source .venv/bin/activate
 
       **2. 下载模型**

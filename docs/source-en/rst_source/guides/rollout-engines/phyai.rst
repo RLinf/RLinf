@@ -29,6 +29,7 @@ one virtual environment, then activate it:
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install \
      --python 3.12 \
      --install-rlinf \

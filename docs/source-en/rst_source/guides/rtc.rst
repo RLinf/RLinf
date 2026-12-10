@@ -31,6 +31,7 @@ Install and download
 .. code-block:: bash
 
    # Install dependencies
+   pip install rlinf-cli
    rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
    # Download model

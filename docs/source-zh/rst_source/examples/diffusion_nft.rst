@@ -98,6 +98,7 @@ Diffusion-NFT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion && source .venv/bin/activate
 
       **2. 下载模型与数据**
@@ -128,6 +129,7 @@ Diffusion-NFT
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion --paddle-gpu && source .venv/bin/activate
 
       **2. 下载模型与数据**

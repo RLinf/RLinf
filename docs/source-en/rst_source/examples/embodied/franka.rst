@@ -178,6 +178,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       Prefix ``LIBFRANKA_VERSION=0.15.0`` if your firmware requires 0.15.0, set ``FRANKY_WHEEL`` to a custom wheel URL or local path if needed, or pass ``--no-root`` when APT system packages are already installed.
@@ -258,6 +259,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. Collect demos and download model**
@@ -302,6 +304,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          LIBFRANKA_VERSION=0.15.0 rlinf install embodied --env franka-ros --venv franka-ros && source franka-ros/bin/activate
 
       The installer builds libfranka, RLinf's ``franka_ros`` fork, and ``serl_franka_controllers`` under ``franka-ros/franka_catkin_ws`` and appends the ROS setup scripts to ``franka-ros/bin/activate``.

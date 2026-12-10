@@ -178,6 +178,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       若固件需要 0.15.0，在命令前加 ``LIBFRANKA_VERSION=0.15.0``；需要自定义 wheel 时用 ``FRANKY_WHEEL`` 指定 URL 或本地路径；系统 APT 依赖已装好时可追加 ``--no-root``。
@@ -258,6 +259,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       **2. 采集演示并下载权重**
@@ -302,6 +304,7 @@ Franka 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          LIBFRANKA_VERSION=0.15.0 rlinf install embodied --env franka-ros --venv franka-ros && source franka-ros/bin/activate
 
       安装脚本在 ``franka-ros/franka_catkin_ws`` 编译 libfranka、RLinf 的 ``franka_ros`` 分支及 ``serl_franka_controllers``，并将 ROS 初始化脚本追加到 ``franka-ros/bin/activate``。

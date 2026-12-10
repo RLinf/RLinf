@@ -98,6 +98,7 @@ IQL 原理
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env d4rl && source .venv/bin/activate
 
       ``rlinf train`` 默认设置 ``MUJOCO_GL=egl`` 与 ``PYOPENGL_PLATFORM=egl``，便于无头运行。

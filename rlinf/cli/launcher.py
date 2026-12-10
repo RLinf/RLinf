@@ -212,8 +212,10 @@ def resolve_venv_python(
     Resolution order:
     1. Explicit ``--venv`` path (fails with :class:`FileNotFoundError` if missing).
     2. Active ``VIRTUAL_ENV`` when it points to a valid Python interpreter.
-    3. Current ``sys.executable`` when it already has RLinf's runtime stack.
-    4. Default ``<repo_root>/.venv`` when running from a bare/global CLI launcher.
+    3. Current ``sys.executable`` when running inside an active environment
+       (``CONDA_PREFIX`` or ``sys.prefix != sys.base_prefix``) that already has
+       RLinf's runtime stack.
+    4. Default ``<repo_root>/.venv`` when present.
     5. Current ``sys.executable`` as final fallback.
 
     Args:
@@ -266,7 +268,9 @@ def resolve_venv_python(
                 return sys.executable, resolved_active
             return active_py_abs, resolved_active
 
-    if importlib.util.find_spec("hydra") is not None:
+    if (
+        env_map.get("CONDA_PREFIX") or sys.prefix != sys.base_prefix
+    ) and importlib.util.find_spec("hydra") is not None:
         return sys.executable, None
 
     default_venv = repo_root / ".venv"

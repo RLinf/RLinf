@@ -103,6 +103,7 @@ Dexbotic 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model dexbotic --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
@@ -163,6 +164,7 @@ Dexbotic 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model dexbotic --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**

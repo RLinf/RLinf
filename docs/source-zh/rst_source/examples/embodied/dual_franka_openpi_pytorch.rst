@@ -56,6 +56,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
          rlinf install embodied --env franka && source .venv/bin/activate
 
@@ -64,6 +65,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **在** ``node 0`` **完成硬件自检**\ （启动 Ray 前）：为脚踏授予权限（将 ``event12`` 替换为实际设备编号），核对相机 USB-3 速率（``lsusb -t`` 显示 ``5000M``），并验证两台 GELLO 主手输出。

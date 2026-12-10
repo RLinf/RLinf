@@ -70,6 +70,7 @@ SFT 在 GPU 节点运行。真机评估使用双节点 Ray 集群：GPU 节点�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env yam && source .venv/bin/activate
 
       **在 YAM 控制节点合并成功分片并计算归一化统计量**\ （将 ``YAM_COLLECTION`` 设为包含 ``lerobot_dataset/`` 的采集运行目录）：

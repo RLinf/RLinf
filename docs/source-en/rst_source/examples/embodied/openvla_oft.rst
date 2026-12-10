@@ -121,6 +121,7 @@ NVIDIA CUDA supports all environments listed in the Overview. AMD ROCm, Huawei A
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. Download**

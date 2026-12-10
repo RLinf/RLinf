@@ -107,6 +107,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       Download Isaac Sim 5.1.0 and initialize its shell environment:
@@ -158,6 +159,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env polaris && source .venv/bin/activate
 
       Download Isaac Sim 5.1.0 and initialize its shell environment:

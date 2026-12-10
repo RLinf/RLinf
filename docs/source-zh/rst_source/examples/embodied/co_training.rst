@@ -75,6 +75,7 @@ Co-Training
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产与数据**
@@ -98,6 +99,7 @@ Co-Training
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产、模型与数据**

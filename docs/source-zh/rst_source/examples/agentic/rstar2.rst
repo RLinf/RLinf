@@ -48,6 +48,7 @@ rStar2 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install agentic && source .venv/bin/activate
          uv pip install math-verify sympy pylatexenc
          sudo apt-get update -y && sudo apt-get install redis -y

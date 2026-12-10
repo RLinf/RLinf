@@ -93,6 +93,7 @@ RoboCasa 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env robocasa && source .venv/bin/activate
 
       **2. 下载资源与模型**

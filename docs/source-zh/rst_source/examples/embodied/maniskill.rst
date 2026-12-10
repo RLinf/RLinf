@@ -104,6 +104,7 @@ ManiSkill 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资源与模型**
@@ -167,6 +168,7 @@ ManiSkill 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资源与模型**

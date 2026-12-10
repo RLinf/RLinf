@@ -89,6 +89,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate
@@ -142,6 +143,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          UV_TORCH_BACKEND=cu128 rlinf install embodied \
             --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn && source .venv/bin/activate

@@ -143,6 +143,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
          rlinf install embodied --env franka && source .venv/bin/activate
 
@@ -151,6 +152,7 @@
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **启动 PICO 数据流并在 env 节点验流**\ （确认数据正常后再启用机械臂）：

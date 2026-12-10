@@ -94,6 +94,7 @@ Franka ZED 与 Robotiq
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
       赋予串口权限并在 NUC 上测试夹爪开合：

@@ -82,6 +82,7 @@ Start from the :doc:`RLinf installation prerequisites
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion && source .venv/bin/activate
 
    .. tab-item:: GPU OCR (Wan NFT)
@@ -89,6 +90,7 @@ Start from the :doc:`RLinf installation prerequisites
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model diffusion --paddle-gpu && source .venv/bin/activate
 
 The installer creates a Python 3.10 environment with Diffusers, PEFT,

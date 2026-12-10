@@ -126,6 +126,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资源与模型**
@@ -187,6 +188,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env liberopro && source .venv/bin/activate
 
       **2. 下载资源与模型**
@@ -238,6 +240,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env liberoplus && source .venv/bin/activate
 
       **2. 下载资源与模型**
@@ -275,6 +278,7 @@ LIBERO 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env libero && source .venv/bin/activate
          git clone https://github.com/libero-mem/libero-mem.git ../LIBERO-Mem
          git -C ../LIBERO-Mem checkout 0eee0defa4024e51511b6e15a79f30e9620209de

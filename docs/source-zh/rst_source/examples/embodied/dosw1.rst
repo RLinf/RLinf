@@ -121,6 +121,7 @@ Dexmal DOS-W1 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env dosw1 && source .venv/bin/activate
 
       **2. 启动 AirBot 服务并标定目标关节**
@@ -188,6 +189,7 @@ Dexmal DOS-W1 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env dosw1 && source .venv/bin/activate
          hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./RLinf-ResNet10-pretrained
 

@@ -43,6 +43,7 @@ ManiSkill OOD 评测用于检验 VLA policy 在分布外（Out-of-Distribution�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产与模型权重**
@@ -70,6 +71,7 @@ ManiSkill OOD 评测用于检验 VLA policy 在分布外（Out-of-Distribution�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载资产与模型权重**

@@ -45,6 +45,7 @@ DreamZero SGLang 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env libero --model dreamzero && source .venv/bin/activate
          pip install -e "./sglang/python[diffusion]"
 

@@ -183,6 +183,12 @@ def parse_yaml_entries(
 # Workflow parser.
 # --------------------------------------------------------------------------- #
 
+_INSTALL_MARKERS: tuple[str, ...] = (
+    "requirements/install.sh",
+    "rlinf.cli install",
+    "rlinf install",
+)
+
 
 @dataclass
 class WorkflowStep:
@@ -210,7 +216,7 @@ class WorkflowStep:
         return bool(
             re.search(r"\brm\s+-rf\b|ascend_ci_workspace\.sh[\"']?\s+cleanup", text)
             and "tests/e2e_tests/" not in text
-            and "requirements/install.sh" not in text
+            and not any(marker in text for marker in _INSTALL_MARKERS)
         )
 
     def joined_run_lines(self) -> list[tuple[int, str]]:
@@ -694,7 +700,8 @@ def check_workflow(path: str, lines: list[str], repo_root: Path) -> list[route.F
             )
 
         has_install = any(
-            "requirements/install.sh" in step.run_text or "uv venv" in step.run_text
+            any(marker in step.run_text for marker in _INSTALL_MARKERS)
+            or "uv venv" in step.run_text
             for step in job.steps
         )
         always_cleanups = [

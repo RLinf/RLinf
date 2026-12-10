@@ -45,6 +45,7 @@ Cosmos3 SGLang 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model sglang --env libero && source .venv/bin/activate
 
       **2. 启动 LIBERO-Spatial 评测**

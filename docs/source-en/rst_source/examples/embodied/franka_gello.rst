@@ -76,6 +76,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env franka && source .venv/bin/activate
 
          git clone https://github.com/wuphilipp/gello_software.git ../gello_software

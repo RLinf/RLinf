@@ -43,6 +43,7 @@ RoboLab 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. 下载模型**
@@ -67,6 +68,7 @@ RoboLab 评测
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env robolab && source .venv/bin/activate
 
       **2. 下载模型**

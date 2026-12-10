@@ -158,6 +158,7 @@ OpenVLA-OFT GRPO（ManiSkill 与 LIBERO）
 
    .. code-block:: bash
 
+      pip install rlinf-cli
       rlinf install embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
 2. 下载权重（中国大陆用户可先设置 ``HF_ENDPOINT=https://hf-mirror.com``）：

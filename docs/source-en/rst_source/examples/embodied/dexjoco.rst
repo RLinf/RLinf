@@ -77,6 +77,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --env dexjoco && source .venv/bin/activate
 
       **2. Download & Export Data**
@@ -142,6 +143,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env dexjoco && source .venv/bin/activate
 
       **2. Download & Convert Base Weights**

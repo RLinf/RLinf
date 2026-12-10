@@ -51,6 +51,7 @@ Qwen2.5 数学推理（GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**
@@ -84,6 +85,7 @@ Qwen2.5 数学推理（GRPO）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install agentic && source .venv/bin/activate
 
       **2. 下载模型与数据**

@@ -48,6 +48,7 @@ AgentLightning 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install agentic && source .venv/bin/activate
          uv pip install -r requirements/agentic/agentlightning_constraints.txt
          uv pip install "agentlightning==0.3.0" "litellm<1.95" \

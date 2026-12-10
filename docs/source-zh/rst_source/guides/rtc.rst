@@ -31,6 +31,7 @@ RTC 使用 ``软重叠引导``\ （soft overlap guidance）来平滑 chunk 边�
 .. code-block:: bash
 
    # 安装依赖
+   pip install rlinf-cli
    rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
    # 下载模型

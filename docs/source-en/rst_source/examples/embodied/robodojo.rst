@@ -96,6 +96,7 @@ RoboDojo supports Linux x86_64 with an NVIDIA CUDA GPU (CPU-only, macOS, and AMD
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
          rlinf install embodied --model openpi --env robodojo && source .venv/bin/activate
 
@@ -170,6 +171,7 @@ RoboDojo supports Linux x86_64 with an NVIDIA CUDA GPU (CPU-only, macOS, and AMD
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export ROBODOJO_ASSETS_ROOT=$PWD/data/robodojo
          rlinf install embodied --env robodojo && source .venv/bin/activate
 

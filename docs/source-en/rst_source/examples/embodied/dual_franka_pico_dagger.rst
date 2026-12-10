@@ -143,6 +143,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
          rlinf install embodied --env franka && source .venv/bin/activate
 
@@ -151,6 +152,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **Start the PICO publisher** (on the publisher PC) and verify reception on the env node before touching the arms:

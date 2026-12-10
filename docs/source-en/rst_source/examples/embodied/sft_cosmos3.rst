@@ -48,6 +48,7 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          unset PYTHONPATH
          rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
          git clone https://github.com/NVIDIA/cosmos-framework.git ./cosmos-framework

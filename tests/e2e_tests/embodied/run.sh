@@ -50,9 +50,9 @@ CONFIG_FILE="${REPO_PATH}/tests/e2e_tests/embodied/${CONFIG}.yaml"
 PYTHON_BIN="$(command -v python || command -v python3)"
 case "${CONFIG}" in
     *collect_dataset*|*collect_data*)
-        "${PYTHON_BIN}" -m rlinf.cli collect "${CONFIG_FILE}" "$@"
+        "${PYTHON_BIN}" -m rlinf.cli collect --family embodied "${CONFIG_FILE}" "$@"
         ;;
     *)
-        "${PYTHON_BIN}" -m rlinf.cli train "${CONFIG_FILE}" "$@"
+        "${PYTHON_BIN}" -m rlinf.cli train --family embodied "${CONFIG_FILE}" "$@"
         ;;
 esac

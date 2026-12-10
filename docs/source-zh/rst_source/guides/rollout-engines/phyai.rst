@@ -20,6 +20,7 @@ PhyAI 具身推理后端
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install \
      --python 3.12 \
      --install-rlinf \

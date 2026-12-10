@@ -48,6 +48,7 @@ Qwen3-VL 视觉推理（Geo3K）
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          rlinf install agentic \
              --torch 2.8.0 \
              --sglang 0.5.4 \

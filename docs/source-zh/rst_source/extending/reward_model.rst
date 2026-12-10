@@ -535,6 +535,7 @@ reward channel 已启用时，``EnvWorker`` 会先获取 ``reward_model_output``
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install embodied --env maniskill_libero --model qwen3_vl \
      --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1 && source .venv/bin/activate
 
