@@ -7,7 +7,9 @@ Install the zero-dependency launcher once:
 
 .. code-block:: bash
 
-   pip install rlinf-cli          # or: uv tool install rlinf-cli
+   pip install rlinf-cli          # or: uv tool install rlinf-cli / pip install ./cli
+
+On Debian/Ubuntu 24.04+ (PEP 668 externally managed Python), prefer ``uv tool install rlinf-cli``. Install ``rlinf-cli`` globally or in a separate tool environment rather than inside ``.venv`` (which ``rlinf install`` recreates); from an unreleased checkout, run ``pip install ./cli``.
 
 Commands resolve the target virtual environment in order of precedence—explicit ``--venv``, active ``VIRTUAL_ENV``, then repository ``.venv``—load its ``bin/activate`` exports, and run against the current RLinf checkout. You can also run one-off without installing globally via ``uvx --from rlinf-cli rlinf <subcommand>``.
 
@@ -33,7 +35,7 @@ Subcommands
    * - ``rlinf list``
      - List featured recipes, or filter all discovered recipes with ``--all``, ``--family``, ``--mode``, ``--env``, ``--model``, or ``--search``.
    * - ``rlinf show <target>``
-     - Print a recipe's config path, entry script, node count, placement, required env vars, and launch command (``--raw`` prints the YAML).
+     - Print a recipe's config path, entry script, node count, placement, required env vars, and launch command (``--raw`` prints the YAML; ``--venv`` selects the Python used to inspect YAML metadata).
    * - ``rlinf train <target>``
      - Launch a training recipe or local YAML file with optional Hydra overrides.
    * - ``rlinf eval <target>``
@@ -56,6 +58,9 @@ Create isolated virtual environments with ``rlinf install``, then switch your cu
 
    # Keep a second stack side by side
    rlinf install embodied --model openvla --env maniskill_libero --venv .venv-openvla
+
+   # Install the shell hook manually (optional; interactive `rlinf install` does this automatically)
+   rlinf shell-init bash
 
    # List and switch virtual environments in the current shell
    rlinf use --list

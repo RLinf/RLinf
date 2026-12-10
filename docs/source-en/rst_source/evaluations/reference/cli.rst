@@ -58,6 +58,9 @@ Supported Benchmark Subgroups
    * - ``calvin_*`` / ``calvin-*``
      - ``calvin``
      - CALVIN (via config fallback)
+   * - ``dexjoco_*`` / ``dexjoco-*``
+     - ``dexjoco``
+     - DexJoCo
    * - ``geniesim_*`` / ``geniesim-*``
      - ``geniesim``
      - GenieSim

@@ -32,6 +32,7 @@ vLLM          0.8.5           cu12       2.6.0
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install agentic --engine sglang
    rlinf install agentic --venv .venv-vllm --engine vllm
 

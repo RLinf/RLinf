@@ -39,8 +39,8 @@ At a Glance
      - ``examples/embodiment/config/model/<your_model>.yaml`` and ``evaluations/<benchmark>/<your_model>_eval_sglang.yaml``
      - Set ``rollout.rollout_backend: sglang``, ``rollout.sglang.serving_mode: embodied``, ``rollout.sglang.server_type: embodied``, and ``rollout.model.model_type: "<your_model>"``.
    * - 5. Run evaluation
-     - ``evaluations/run_eval.sh``
-     - Launch with ``rlinf eval <benchmark> <config>``.
+     - ``rlinf eval``
+     - Launch with ``rlinf eval <benchmark>/<config>``.
 
 
 Part One: Adapting a New Model
@@ -629,7 +629,7 @@ Hydra Defaults
        - file://${oc.env:EMBODIED_PATH}/config/
 
 This composes the ``libero_spatial`` simulator configuration into ``env.eval`` and the
-``dreamzero_5b`` model configuration into ``rollout.model``. ``run_eval.sh`` sets
+``dreamzero_5b`` model configuration into ``rollout.model``. ``rlinf eval`` sets
 ``EMBODIED_PATH``.
 
 
@@ -904,7 +904,7 @@ For initial joint debugging, the number of environments can be overridden:
      rollout.model.metadata_json_path=/path/to/metadata.json \
      env.eval.total_num_envs=4
 
-``run_eval.sh`` sets ``EMBODIED_PATH`` and adds ``DREAMZERO_PATH`` to
+``rlinf eval`` sets ``EMBODIED_PATH`` and adds ``DREAMZERO_PATH`` to
 ``PYTHONPATH``. Make sure ``DREAMZERO_PATH`` points to the DreamZero
 code directory containing the ``groot`` package.
 

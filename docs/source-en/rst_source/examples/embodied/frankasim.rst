@@ -106,24 +106,21 @@ Setup and Run
 
       .. list-table::
          :header-rows: 1
-         :widths: 24 38 20 18
+         :widths: 22 44 34
 
          * - Recipe
            - Config
-           - Entrypoint
-           - Command suffix
+           - Command
          * - MLP + PPO
            - ``examples/embodiment/config/frankasim_ppo_mlp.yaml``
-           - ``run_embodiment.sh``
-           - ``frankasim_ppo_mlp``
+           - ``rlinf train frankasim_ppo_mlp``
          * - CNN + SAC
            - ``examples/embodiment/config/frankasim_sac_cnn_async.yaml``
-           - ``run_async.sh``
-           - ``frankasim_sac_cnn_async``
+           - ``rlinf train frankasim_sac_cnn_async``
 
       .. include:: _model_path.rst
 
-      Launch training with the matching script:
+      Launch training:
 
       .. code-block:: bash
 

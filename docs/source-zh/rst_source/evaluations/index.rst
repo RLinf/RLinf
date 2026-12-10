@@ -147,6 +147,8 @@ SGLang 服务评测指南
         - 统一启动脚本，负责推断 benchmark、准备日志目录与初始化仿真环境。
       * - ``evaluations/behavior/``
         - BEHAVIOR-1K 家居任务评测配置。
+      * - ``evaluations/dexjoco/``
+        - DexJoCo 灵巧操作评测配置。
       * - ``evaluations/geniesim/``
         - GenieSim 服务化仿真评测配置。
       * - ``evaluations/libero/``

@@ -35,8 +35,8 @@
      - ``examples/embodiment/config/model/<your_model>.yaml`` 与 ``evaluations/<benchmark>/<your_model>_eval_sglang.yaml``
      - 设置 ``rollout.rollout_backend: sglang``、``rollout.sglang.serving_mode: embodied``、``rollout.sglang.server_type: embodied`` 和 ``rollout.model.model_type: "<your_model>"``。
    * - 5. 运行评测
-     - ``evaluations/run_eval.sh``
-     - 执行 ``rlinf eval <benchmark> <config>``。
+     - ``rlinf eval``
+     - 执行 ``rlinf eval <benchmark>/<config>``。
 
 
 第一部分：适配新模型
@@ -512,7 +512,7 @@ Hydra Defaults
      searchpath:
        - file://${oc.env:EMBODIED_PATH}/config/
 
-这里将 ``libero_spatial`` 仿真器配置组合到 ``env.eval``，将 ``dreamzero_5b`` 模型配置组合到 ``rollout.model``。``run_eval.sh`` 会设置 ``EMBODIED_PATH``。
+这里将 ``libero_spatial`` 仿真器配置组合到 ``env.eval``，将 ``dreamzero_5b`` 模型配置组合到 ``rollout.model``。``rlinf eval`` 会设置 ``EMBODIED_PATH``。
 
 
 集群与 Runner 配置
@@ -745,7 +745,7 @@ DreamZero 的观测归一化和动作反归一化依赖数据集 metadata。LIBE
      rollout.model.metadata_json_path=/path/to/metadata.json \
      env.eval.total_num_envs=4
 
-``run_eval.sh`` 会设置 ``EMBODIED_PATH``，并将 ``DREAMZERO_PATH`` 加入 ``PYTHONPATH``。请确保 ``DREAMZERO_PATH`` 指向包含 ``groot`` 包的 DreamZero 代码目录。
+``rlinf eval`` 会设置 ``EMBODIED_PATH``，并将 ``DREAMZERO_PATH`` 加入 ``PYTHONPATH``。请确保 ``DREAMZERO_PATH`` 指向包含 ``groot`` 包的 DreamZero 代码目录。
 
 常见问题
 ~~~~~~~~

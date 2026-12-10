@@ -179,7 +179,7 @@
 
   核心概念 <rst_source/concepts/index>
   算法参考 <rst_source/reference/algorithms/index>
-  配置与指标 <rst_source/reference/training/index>
+  CLI、配置与指标 <rst_source/reference/training/index>
   Python API <rst_source/reference/api/index>
 
 .. toctree::

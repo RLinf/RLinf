@@ -15,7 +15,7 @@
 .. code-block:: bash
 
    git clone https://github.com/RLinf/RLinf.git && cd RLinf
-   pip install rlinf-cli          # 或：uv tool install rlinf-cli
+   pip install rlinf-cli          # 或：uv tool install rlinf-cli / pip install ./cli
 
 再按目标场景选择对应的安装命令（可运行 ``rlinf install --list`` 查看全部支持的目标、模型、环境、推理引擎与硬件平台）：
 
@@ -84,6 +84,8 @@
    **其他工具与 shell hook：** 交互终端中执行 ``rlinf install`` 会安装 shell hook（支持 bash、zsh、fish、pwsh），使 ``rlinf use <venv>`` 可在当前终端直接切换环境。运行 ``hf`` 或 Python 等独立工具前，重新加载终端并运行 ``rlinf use .venv``，或执行 ``source .venv/bin/activate``\ （详见 :doc:`../reference/cli`）。
 
    **国内镜像加速：** 在 ``rlinf install`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。
+
+   **rlinf-cli 安装位置：** 在 Debian/Ubuntu 24.04+（启用 PEP 668 托管环境）上请使用 ``uv tool install rlinf-cli``\ （或 ``pipx install rlinf-cli``）。请将 ``rlinf-cli`` 安装在全局或独立工具环境中，避免装进会被 ``rlinf install`` 重建的 ``.venv``；发版前或离线环境下可直接从本地源码安装 ``pip install ./cli``\ （或 ``uv tool install ./cli``）。
 
    **不安装 rlinf-cli 时：** 所有 ``rlinf install ...`` 命令也可直接替换为 ``bash requirements/install.sh ...``。
 

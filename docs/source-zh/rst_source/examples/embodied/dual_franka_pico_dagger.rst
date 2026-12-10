@@ -410,4 +410,4 @@
    * - 快速运动触发 ``joint_velocity_violation``
      - 针对当前 Robotiq 负载与 10 Hz 控制频率调小 ``compliance.max_step``\ （或单侧 ``left_compliance`` / ``right_compliance``）。
    * - 单机数据采集误连到旧 Ray 集群
-     - 启动 ``collect_data.sh`` 前执行 ``ray stop --force``，并确认已激活 Python 3.11 虚拟环境。
+     - 启动 ``rlinf collect`` 前执行 ``ray stop --force``，并确认已激活 Python 3.11 虚拟环境。

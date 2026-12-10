@@ -72,15 +72,15 @@ Need prebuilt Docker images, mainland China mirrors (``--use-mirror`` / ``HF_END
       # Pin a run to GPU 0
       rlinf train maniskill_ppo_mlp --placement 0
 
-      # Clear a stale local Ray session (check `ray status` first on shared hosts)
-      ray stop
+      # Clear a stale local Ray session (activate .venv first; check `ray status` on shared hosts)
+      source .venv/bin/activate && ray stop
 
 Results and Troubleshooting
 ---------------------------
 
 Logs, TensorBoard events, and checkpoints are written to the configured output directory (``logs/<timestamp>-<config>/`` for embodied, ``../results/grpo-1.5b/`` for reasoning).
 
-Start ``tensorboard --host 0.0.0.0 --logdir ./logs`` to inspect curves: watch ``rollout/env_info/return`` and ``rollout/env_info/success_once`` for embodied runs, or ``rollout/rewards`` and response length for Agent & LLM runs.
+Activate the virtual environment (``rlinf use .venv`` or ``source .venv/bin/activate``) and start ``tensorboard --host 0.0.0.0 --logdir ./logs`` to inspect curves: watch ``rollout/env_info/return`` and ``rollout/env_info/success_once`` for embodied runs, or ``rollout/rewards`` and response length for Agent & LLM runs.
 
 The embodied run prints a metric table at each step, and ``success_once`` climbs above ``0.90`` within a few hundred epochs:
 

@@ -58,6 +58,9 @@ Hydra 参数覆盖与预检
    * - ``calvin_*`` / ``calvin-*``
      - ``calvin``
      - CALVIN（配置回退）
+   * - ``dexjoco_*`` / ``dexjoco-*``
+     - ``dexjoco``
+     - DexJoCo
    * - ``geniesim_*`` / ``geniesim-*``
      - ``geniesim``
      - GenieSim

@@ -167,6 +167,7 @@ Setup and Run
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform ascend embodied --model starvla --env libero && source .venv/bin/activate
 
       **2. Download**

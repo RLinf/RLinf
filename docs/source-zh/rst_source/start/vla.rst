@@ -72,15 +72,15 @@
       # 限定到 0 号 GPU 运行
       rlinf train maniskill_ppo_mlp --placement 0
 
-      # 清理残留的本地 Ray 会话（共享机器上先用 ray status 确认无他人任务）
-      ray stop
+      # 清理残留的本地 Ray 会话（先激活 .venv；共享机器上先用 ray status 确认无他人任务）
+      source .venv/bin/activate && ray stop
 
 结果与常见问题
 --------------
 
 日志、TensorBoard 事件与 checkpoint 保存在配置指定的输出目录下（具身默认 ``logs/<时间戳>-<配置名>/``，推理默认 ``../results/grpo-1.5b/``）。
 
-启动 ``tensorboard --host 0.0.0.0 --logdir ./logs`` 查看曲线：具身任务重点关注 ``rollout/env_info/return`` 与 ``rollout/env_info/success_once``，Agent / LLM 任务重点关注 ``rollout/rewards`` 与响应长度。
+激活虚拟环境（``rlinf use .venv`` 或 ``source .venv/bin/activate``）后启动 ``tensorboard --host 0.0.0.0 --logdir ./logs`` 查看曲线：具身任务重点关注 ``rollout/env_info/return`` 与 ``rollout/env_info/success_once``，Agent / LLM 任务重点关注 ``rollout/rewards`` 与响应长度。
 
 具身训练每步会在终端输出指标表，完整运行数百轮后 ``success_once`` 会升至 ``0.90`` 以上：
 

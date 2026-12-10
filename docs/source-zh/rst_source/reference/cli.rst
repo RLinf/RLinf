@@ -7,7 +7,9 @@ CLI 参考
 
 .. code-block:: bash
 
-   pip install rlinf-cli          # 或：uv tool install rlinf-cli
+   pip install rlinf-cli          # 或：uv tool install rlinf-cli / pip install ./cli
+
+在 Debian/Ubuntu 24.04+（启用 PEP 668 托管环境）上建议使用 ``uv tool install rlinf-cli``。请将 ``rlinf-cli`` 安装在全局或独立工具环境中，避免装进会被 ``rlinf install`` 重建的 ``.venv``；使用未发版源码时可执行 ``pip install ./cli``。
 
 各子命令按优先级解析目标虚拟环境（显式 ``--venv`` > 当前已激活的 ``VIRTUAL_ENV`` > 仓库根目录 ``.venv``），加载其 ``bin/activate`` 导出变量，并在当前 RLinf 仓库中执行。也可以不全局安装，直接用 ``uvx --from rlinf-cli rlinf <subcommand>`` 临时调用。
 
@@ -33,7 +35,7 @@ CLI 参考
    * - ``rlinf list``
      - 列出精选配方，或用 ``--all``、``--family``、``--mode``、``--env``、``--model``、``--search`` 筛选全部配方。
    * - ``rlinf show <target>``
-     - 查看配方的配置文件路径、入口脚本、节点数、placement、必需环境变量及启动命令（``--raw`` 输出原始 YAML）。
+     - 查看配方的配置文件路径、入口脚本、节点数、placement、必需环境变量及启动命令（``--raw`` 输出原始 YAML；``--venv`` 指定用于解析 YAML 元数据的虚拟环境）。
    * - ``rlinf train <target>``
      - 启动训练配方或本地 YAML 文件，支持直接追加 Hydra 参数覆盖。
    * - ``rlinf eval <target>``
@@ -56,6 +58,9 @@ CLI 参考
 
    # 并存另一套环境栈
    rlinf install embodied --model openvla --env maniskill_libero --venv .venv-openvla
+
+   # 手动安装 shell hook（可选；交互终端下 `rlinf install` 会自动安装）
+   rlinf shell-init bash
 
    # 列出并在当前终端切换虚拟环境
    rlinf use --list

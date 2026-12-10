@@ -35,18 +35,19 @@ RLinf 通过 Megatron-LM 训练后端支持 `Megatron-Bridge <https://github.com
 安装环境
 --------
 
-MBridge 使用 RLinf 的 agentic 运行环境。``install.sh`` 会一并安装 Megatron-Bridge 和匹配的 Megatron-LM，不需要另外下载源码或设置 ``PYTHONPATH``：
+MBridge 使用 RLinf 的 agentic 运行环境。``rlinf install`` 会一并安装 Megatron-Bridge 和匹配的 Megatron-LM，不需要另外下载源码或设置 ``PYTHONPATH``：
 
 .. code-block:: bash
 
+   pip install rlinf-cli
    rlinf install agentic && source .venv/bin/activate
    python -c "from megatron.bridge import AutoBridge; print('Megatron-Bridge OK')"
 
-该命令会创建 Python 3.12 虚拟环境，安装 ``megatron-bridge`` 0.5.0 与 ``nvidia-modelopt`` 0.45.0，并把 Megatron-LM ``core_r0.18.0`` 克隆到虚拟环境目录下，由 ``.venv/bin/activate`` 加入 ``PYTHONPATH``。如需复用已有的 Megatron-LM 目录，可在安装前设置 ``MEGATRON_PATH=<megatron_dir>``；``install.sh`` 会直接复用该目录且不切换分支，请自行确认其位于 ``core_r0.18.0``。
+该命令会创建 Python 3.12 虚拟环境，安装 ``megatron-bridge`` 0.5.0 与 ``nvidia-modelopt`` 0.45.0，并把 Megatron-LM ``core_r0.18.0`` 克隆到虚拟环境目录下，由 ``.venv/bin/activate`` 加入 ``PYTHONPATH``。如需复用已有的 Megatron-LM 目录，可在安装前设置 ``MEGATRON_PATH=<megatron_dir>``；``rlinf install`` 会直接复用该目录且不切换分支，请自行确认其位于 ``core_r0.18.0``。
 
 .. note::
 
-   Megatron-Bridge 需要 Python 3.12。如果通过 ``--python`` 指定更低版本，``install.sh`` 会跳过 Megatron-Bridge 并打印 WARNING，上面的导入检查会失败。Reasoning 镜像中的虚拟环境使用 Python 3.11，不包含 ``megatron.bridge``；使用 MBridge 时请按上面的命令安装环境。
+   Megatron-Bridge 需要 Python 3.12。如果通过 ``--python`` 指定更低版本，``rlinf install`` 会跳过 Megatron-Bridge 并打印 WARNING，上面的导入检查会失败。Reasoning 镜像中的虚拟环境使用 Python 3.11，不包含 ``megatron.bridge``；使用 MBridge 时请按上面的命令安装环境。
 
 下载 Reasoning 示例使用的模型和数据集：
 

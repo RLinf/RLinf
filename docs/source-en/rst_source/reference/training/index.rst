@@ -1,8 +1,7 @@
-Config & Metrics
-================
+CLI, Config & Metrics
+=====================
 
-Use these references when you need exact training configuration fields or metric
-namespaces.
+Use these references when you need exact ``rlinf`` CLI flags, training configuration fields, or metric namespaces.
 
 .. list-table::
    :header-rows: 1

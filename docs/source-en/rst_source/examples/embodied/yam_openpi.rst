@@ -204,4 +204,4 @@ Monitor SFT curves on the GPU node with ``tensorboard --logdir logs --port 6006`
    * - Grippers move unexpectedly on eval startup
      - Expected when SDK ``gripper_limits`` are unset; keep grippers empty and clear during startup calibration.
    * - RPent controller conflicts with native eval
-     - Stop ``run_eval.sh`` completely before starting RPent so only one process controls the CAN interfaces.
+     - Stop ``rlinf eval`` completely before starting RPent so only one process controls the CAN interfaces.

@@ -139,16 +139,16 @@ RoboCasa365 是 RLinf 中面向基准测试的厨房操作集成。与旧版 :do
 
          * - 流程
            - 配置文件
-           - 启动脚本
+           - 启动命令
          * - PPO 训练（OpenDrawer）
            - ``examples/embodiment/config/robocasa365_opendrawer_ppo_openpi.yaml``
-           - ``examples/embodiment/run_embodiment.sh``
+           - ``rlinf train robocasa365_opendrawer_ppo_openpi``
          * - 独立评测
            - ``evaluations/robocasa365/robocasa365_eval_openpi.yaml``
-           - ``evaluations/run_eval.sh``
+           - ``rlinf eval robocasa365_eval_openpi``
          * - 端到端短测
            - ``tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml``
-           - ``tests/e2e_tests/embodied/run.sh``
+           - ``rlinf train tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml``
 
       .. include:: _model_path.rst
 

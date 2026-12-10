@@ -410,4 +410,4 @@ Monitor online HG-DAgger in TensorBoard with ``tensorboard --logdir ./logs`` and
    * - ``joint_velocity_violation`` during fast motion
      - Lower ``compliance.max_step`` (or ``left_compliance`` / ``right_compliance``) for your Robotiq payload and 10 Hz control rate.
    * - Single-host collection attaches to an old cluster
-     - Run ``ray stop --force`` before ``collect_data.sh`` and ensure the Python 3.11 virtualenv is active.
+     - Run ``ray stop --force`` before ``rlinf collect`` and ensure the Python 3.11 virtualenv is active.

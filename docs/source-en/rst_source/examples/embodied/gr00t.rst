@@ -277,6 +277,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env libero && source .venv/bin/activate
 
       **2. Download**
@@ -303,6 +304,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform amd --rocm 6.4 embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
@@ -341,6 +343,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform ascend embodied --model gr00t --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
@@ -369,6 +372,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform ascend embodied --model gr00t --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
@@ -399,6 +403,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform musa embodied --model gr00t --env libero && source .venv/bin/activate
 
       **2. Download**
@@ -427,6 +432,7 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform musa embodied --venv gr00t --model gr00t --env libero && source gr00t/bin/activate
 
       Configure CPU simulation:

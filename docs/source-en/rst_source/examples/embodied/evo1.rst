@@ -112,16 +112,16 @@ Setup and Run
 
          * - Workflow
            - Config
-           - Launcher
+           - Command
          * - GRPO
            - ``examples/embodiment/config/libero_spatial_grpo_evo1.yaml``
-           - ``examples/embodiment/run_embodiment.sh``
+           - ``rlinf train libero_spatial_grpo_evo1``
          * - SFT
            - ``examples/sft/config/libero_sft_evo1.yaml``
-           - ``examples/sft/run_vla_sft.sh``
+           - ``rlinf train libero_sft_evo1``
          * - Standalone Eval
            - ``evaluations/libero/libero_spatial_evo1_eval.yaml``
-           - ``evaluations/run_eval.sh``
+           - ``rlinf eval libero_spatial_evo1_eval``
 
       .. include:: _model_path.rst
 

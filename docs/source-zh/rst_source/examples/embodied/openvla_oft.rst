@@ -159,6 +159,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       **2. 下载模型**
@@ -187,6 +188,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform amd --rocm 6.4 embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
@@ -218,6 +220,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform ascend embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
@@ -248,6 +251,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform ascend embodied --model openvla-oft --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
@@ -273,6 +277,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform musa embodied --model openvla-oft --env libero && source .venv/bin/activate
 
       RLinf 会检测 MUSA 设备，并沿用其他 GPU 后端的 placement 配置完成分配。
@@ -305,6 +310,7 @@ NVIDIA CUDA 支持概览中的全部环境。AMD ROCm、华为昇腾 CANN 和摩
 
       .. code-block:: bash
 
+         pip install rlinf-cli
          rlinf install --platform musa embodied --venv openvla-oft --model openvla-oft --env libero && source openvla-oft/bin/activate
 
       配置 CPU simulation：

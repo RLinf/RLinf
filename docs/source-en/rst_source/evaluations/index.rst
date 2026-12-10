@@ -147,6 +147,8 @@ The evaluation runner coordinates env workers and rollout workers over channels 
         - Unified launcher with benchmark inference, log setup, and simulator env setup.
       * - ``evaluations/behavior/``
         - BEHAVIOR-1K household evaluation configs.
+      * - ``evaluations/dexjoco/``
+        - DexJoCo dexterous manipulation evaluation configs.
       * - ``evaluations/geniesim/``
         - GenieSim server-backed evaluation configs.
       * - ``evaluations/libero/``

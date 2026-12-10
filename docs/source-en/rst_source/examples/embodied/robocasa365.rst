@@ -143,16 +143,16 @@ Setup and Run
 
          * - Workflow
            - Config
-           - Launcher
+           - Command
          * - PPO Training (OpenDrawer)
            - ``examples/embodiment/config/robocasa365_opendrawer_ppo_openpi.yaml``
-           - ``examples/embodiment/run_embodiment.sh``
+           - ``rlinf train robocasa365_opendrawer_ppo_openpi``
          * - Evaluation
            - ``evaluations/robocasa365/robocasa365_eval_openpi.yaml``
-           - ``evaluations/run_eval.sh``
+           - ``rlinf eval robocasa365_eval_openpi``
          * - Short E2E Test
            - ``tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml``
-           - ``tests/e2e_tests/embodied/run.sh``
+           - ``rlinf train tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml``
 
       .. include:: _model_path.rst
 
