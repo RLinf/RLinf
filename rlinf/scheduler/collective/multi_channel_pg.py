@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import fcntl
 import logging
 import os
+import socket
+import struct
 import threading
 from datetime import timedelta
 from typing import Optional
@@ -56,6 +59,51 @@ def _empty_pinned(
     if buffer.is_pinned():
         return buffer
     return torch.empty(shape, dtype=dtype).pin_memory(device_type)
+
+
+def _get_interface_ipv4(ifname: str) -> Optional[str]:
+    """Return the IPv4 address bound to network interface ``ifname``, or ``None``."""
+    if not ifname or not hasattr(fcntl, "ioctl"):
+        return None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = fcntl.ioctl(
+            sock.fileno(),
+            0x8915,  # SIOCGIFADDR
+            struct.pack("256s", ifname[:15].encode("utf-8")),
+        )
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _resolve_local_ip(group_info: Optional[CollectiveGroupInfo], rank: int) -> str:
+    """Resolve the local IP address for CPU transport listeners.
+
+    Honors ``GLOO_SOCKET_IFNAME`` and ``RLINF_COMM_NET_DEVICES`` when set,
+    then falls back to the worker's advertised ``node_ip`` and finally loopback.
+    """
+    for env_var in ("GLOO_SOCKET_IFNAME", "RLINF_COMM_NET_DEVICES"):
+        raw = os.environ.get(env_var, "").strip()
+        if not raw:
+            continue
+        for candidate in (part.strip() for part in raw.split(",")):
+            if not candidate or candidate.startswith("^"):
+                continue
+            ip = _get_interface_ipv4(candidate)
+            if ip:
+                return ip
+    if (
+        group_info is not None
+        and hasattr(group_info, "workers")
+        and 0 <= rank < len(group_info.workers)
+    ):
+        worker_ip = getattr(group_info.workers[rank], "node_ip", None)
+        if worker_ip:
+            return str(worker_ip)
+    return "127.0.0.1"
 
 
 class MultiChannelProcessGroup:
@@ -175,15 +223,7 @@ class MultiChannelProcessGroup:
         timeout = Cluster.get_collective_timeout()
         self._logger.debug(f"Setting timeout to {timeout} for group {group_name}")
 
-        local_ip = "127.0.0.1"
-        if (
-            self._group_info is not None
-            and hasattr(self._group_info, "workers")
-            and 0 <= rank < len(self._group_info.workers)
-        ):
-            worker_ip = getattr(self._group_info.workers[rank], "node_ip", None)
-            if worker_ip:
-                local_ip = str(worker_ip)
+        local_ip = _resolve_local_ip(self._group_info, rank)
 
         if not self._no_accel_ccl:
             pg_options = AcceleratorUtil.get_accel_pg_options(self._accel_type, options)
@@ -279,8 +319,18 @@ class MultiChannelProcessGroup:
 
         self._is_initialized = True
 
+    def close(self) -> None:
+        """Close the backing CPU transport group idempotently."""
+        if self._cpu_group is not None:
+            self._cpu_group.close()
+
     def send(
-        self, tensor: torch.Tensor, device: str, channel_id: int, async_op: bool = False
+        self,
+        tensor: torch.Tensor,
+        device: str,
+        channel_id: int,
+        async_op: bool = False,
+        sync_ack: bool = False,
     ) -> Optional[AsyncWork]:
         """Send a tensor via a channel.
 
@@ -289,6 +339,7 @@ class MultiChannelProcessGroup:
             device (str): The device type, either CollectiveGroup.CUDA or CollectiveGroup.GLOO.
             channel_id (int): The channel ID to use for sending the tensor.
             async_op (bool): Whether to perform the operation asynchronously.
+            sync_ack (bool): Wait for receiver completion ack on CPU channels.
 
         """
         if not self._is_initialized:
@@ -312,6 +363,7 @@ class MultiChannelProcessGroup:
             src=self._cur_rank,
             group=group,
             async_op=async_op,
+            sync_ack=sync_ack,
         )
         if work:
             return AsyncCollWork(work)
@@ -447,6 +499,7 @@ class MultiChannelProcessGroup:
         src: int,
         group: dist.ProcessGroup | CPUTensorChannel = None,
         async_op: bool = False,
+        sync_ack: bool = False,
     ):
         """Broadcast a tensor in the given process group or CPU transport channel.
 
@@ -454,7 +507,9 @@ class MultiChannelProcessGroup:
         """
         if isinstance(group, CPUTensorChannel):
             try:
-                return group.broadcast(tensor, src=src, async_op=async_op)
+                return group.broadcast(
+                    tensor, src=src, async_op=async_op, sync_ack=sync_ack
+                )
             except Exception as error:
                 msg = (
                     f"Broadcast failed on ProcessGroup {group.group_name} "

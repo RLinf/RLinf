@@ -336,6 +336,8 @@ class BinaryFrameCodec:
         min_compress_bytes: int = 4096,
         max_decompressed_bytes: int = 256 * 1024 * 1024,
         d2h_ring_bytes: int = 8 * 1024 * 1024,
+        *,
+        strict_types: bool = False,
     ) -> None:
         """Initialize the binary frame codec.
 
@@ -348,6 +350,10 @@ class BinaryFrameCodec:
                 size in bytes during decoding.
             d2h_ring_bytes: Capacity of the lazily allocated pinned host
                 staging ring used to batch accelerator-to-host tensor copies.
+            strict_types: When ``True``, only encode exact built-in container
+                and scalar types plus CPU tensors without autograd state so
+                callers that fall back to pickle preserve subclasses, device
+                placement, and ``requires_grad``.
 
         Raises:
             ValueError: If ``compression`` is invalid or size bounds are
@@ -370,6 +376,7 @@ class BinaryFrameCodec:
         self.compression: CompressionCodec = compression
         self.min_compress_bytes = min_compress_bytes
         self.max_decompressed_bytes = max_decompressed_bytes
+        self.strict_types = strict_types
         self._d2h_ring_bytes = d2h_ring_bytes
         self._d2h_ring: StagingRingBuffer | None = None
         self._native_codecs: dict[str, Any | None] = {}
@@ -536,9 +543,13 @@ class BinaryFrameCodec:
             _scan_direct(payload)
 
         data_chunks: list[bytes | memoryview] = []
-        staged_d2h, d2h_owners = self._stage_device_tensors(
-            payload, skip_ids=direct_ids
-        )
+        if self.strict_types:
+            staged_d2h: dict[int, tuple[Any, memoryview]] = {}
+            d2h_owners: list[Any] = []
+        else:
+            staged_d2h, d2h_owners = self._stage_device_tensors(
+                payload, skip_ids=direct_ids
+            )
         owners: list[Any] = list(d2h_owners)
         allocated_shm_refs: list[Any] = []
         cursor = 0
@@ -566,16 +577,57 @@ class BinaryFrameCodec:
             cursor += raw_len
             return offset, raw_len, "none"
 
+        strict = self.strict_types
+
+        def _validate_dict_key(key: Any) -> Any:
+            if key is None:
+                return key
+            if strict:
+                ktype = type(key)
+                if ktype in (str, bytes, bool):
+                    return key
+                if ktype is int:
+                    if -(1 << 63) <= key < (1 << 64):
+                        return key
+                    raise TypeError(
+                        "Integer dict key exceeds MessagePack 64-bit range."
+                    )
+                raise TypeError(
+                    f"BinaryFrameCodec(strict_types=True) rejects dict key of type {ktype.__name__}."
+                )
+            if isinstance(key, (str, bytes, bool)):
+                return key
+            if isinstance(key, int):
+                if -(1 << 63) <= key < (1 << 64):
+                    return key
+                raise TypeError("Integer dict key exceeds MessagePack 64-bit range.")
+            raise TypeError(
+                f"BinaryFrameCodec only supports scalar dict keys (str, int, bytes, bool, None); "
+                f"got {type(key).__name__}."
+            )
+
         def _transform(obj: Any) -> Any:
-            if obj is None or isinstance(obj, (bool, float, str, bytes)):
+            if obj is None:
+                return None
+            obj_type = type(obj)
+            if obj_type in (bool, float, str, bytes) or (
+                not strict and isinstance(obj, (bool, float, str, bytes))
+            ):
                 return obj
-            if isinstance(obj, int):
+            if obj_type is int or (not strict and isinstance(obj, int)):
                 if -(1 << 63) <= obj < (1 << 64):
                     return obj
                 return {_MARKER_KEY: "bigint", "v": str(obj)}
-            if isinstance(obj, np.generic):
+            if not strict and isinstance(obj, np.generic):
                 return obj.item()
-            if isinstance(obj, torch.Tensor):
+            if obj_type is torch.Tensor or (
+                not strict and isinstance(obj, torch.Tensor)
+            ):
+                if strict and (obj.device.type != "cpu" or obj.requires_grad):
+                    raise TypeError(
+                        "BinaryFrameCodec(strict_types=True) rejects non-CPU or "
+                        "requires_grad tensors to preserve device and autograd metadata."
+                    )
                 dtype_name = dtype_to_wire_name(obj.dtype)
                 if direct_ids is not None and id(obj) in direct_ids:
                     assert direct_tensors_out is not None
@@ -620,7 +672,7 @@ class BinaryFrameCodec:
                     "raw_nbytes": raw_nbytes,
                     "codec": codec_name,
                 }
-            if isinstance(obj, np.ndarray):
+            if obj_type is np.ndarray or (not strict and isinstance(obj, np.ndarray)):
                 if obj.dtype.hasobject:
                     raise TypeError(
                         "BinaryFrameCodec refuses object-dtype NumPy arrays; "
@@ -643,22 +695,22 @@ class BinaryFrameCodec:
                     "raw_nbytes": raw_nbytes,
                     "codec": codec_name,
                 }
-            if isinstance(obj, (bytearray, memoryview)):
+            if not strict and isinstance(obj, (bytearray, memoryview)):
                 raw = bytes(obj)
                 return raw
-            if isinstance(obj, dict):
+            if obj_type is dict or (not strict and isinstance(obj, dict)):
                 if _MARKER_KEY in obj:
                     raise ValueError(
                         f"Reserved wire marker key {_MARKER_KEY!r} cannot appear in user dicts."
                     )
-                return {k: _transform(v) for k, v in obj.items()}
-            if isinstance(obj, list):
+                return {_validate_dict_key(k): _transform(v) for k, v in obj.items()}
+            if obj_type is list or (not strict and isinstance(obj, list)):
                 return [_transform(v) for v in obj]
-            if isinstance(obj, torch.dtype):
+            if obj_type is torch.dtype or (not strict and isinstance(obj, torch.dtype)):
                 return {_MARKER_KEY: "dtype", "v": dtype_to_wire_name(obj)}
-            if isinstance(obj, torch.Size):
+            if obj_type is torch.Size or (not strict and isinstance(obj, torch.Size)):
                 return {_MARKER_KEY: "size", "v": list(obj)}
-            if isinstance(obj, tuple):
+            if obj_type is tuple or (not strict and isinstance(obj, tuple)):
                 return {_MARKER_KEY: "tuple", "v": [_transform(v) for v in obj]}
             if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
                 dc_type = type(obj)
@@ -836,6 +888,7 @@ class BinaryFrameCodec:
         self,
         buffer: bytearray | memoryview | bytes | torch.Tensor | np.ndarray,
         *,
+        allow_shm: bool = False,
         shm_pools: dict[str, Any] | None = None,
         shm_copy: bool = True,
         shm_refs_out: list[Any] | None = None,
@@ -847,6 +900,9 @@ class BinaryFrameCodec:
             buffer: Complete encoded binary frame. Passing a writable
                 ``bytearray``, ``memoryview``, ``np.ndarray``, or CPU ``uint8``
                 ``torch.Tensor`` enables zero-copy tensor reconstruction.
+            allow_shm: Whether to permit ``"shm"`` shared-memory tensor
+                markers. Must only be enabled on trusted same-host local
+                transports (such as UDS).
             shm_pools: Optional cache mapping pool name to attached
                 :class:`SHMBufferPool` for resolving same-host SHM tensor refs.
             shm_copy: Whether to clone tensors reconstructed from SHM so slots
@@ -1032,15 +1088,32 @@ class BinaryFrameCodec:
                 if kind == "ndarray":
                     return _reconstruct_ndarray(obj)
                 if kind == "shm":
+                    if not allow_shm:
+                        raise ValueError(
+                            "Refusing SHM tensor marker on non-local transport "
+                            "(allow_shm=False)."
+                        )
                     from .shm import SHMBufferPool, SHMTensorRef
 
                     pool_name = str(obj["pool"])
+                    offset = int(obj["offset"])
+                    nbytes = int(obj["nbytes"])
+                    dtype_name = str(obj["dtype"])
+                    dtype = wire_name_to_dtype(dtype_name)
+                    if offset < 0 or nbytes < 0 or nbytes > self.max_decompressed_bytes:
+                        raise ValueError(
+                            f"SHM tensor bounds invalid: offset={offset}, nbytes={nbytes}, "
+                            f"max={self.max_decompressed_bytes}."
+                        )
+                    valid_shape = _validate_shape_and_nbytes(
+                        obj["shape"], dtype.itemsize, nbytes
+                    )
                     ref = SHMTensorRef(
                         pool_name=pool_name,
-                        offset=int(obj["offset"]),
-                        nbytes=int(obj["nbytes"]),
-                        dtype=str(obj["dtype"]),
-                        shape=tuple(int(d) for d in obj["shape"]),
+                        offset=offset,
+                        nbytes=nbytes,
+                        dtype=dtype_name,
+                        shape=valid_shape,
                     )
                     if shm_pools is not None:
                         pool = shm_pools.get(pool_name)

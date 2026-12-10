@@ -27,7 +27,6 @@ instances:
 
 from __future__ import annotations
 
-import atexit
 import contextlib
 import json
 import logging
@@ -56,11 +55,13 @@ from .stream import (
 
 _HANDSHAKE_STRUCT = struct.Struct("<4sIII")  # magic, src_rank, channel_id, role
 _HANDSHAKE_MAGIC = b"RLC1"
+_HANDSHAKE_TIMEOUT_S = 5.0
 
-# Wire packet header: mode (0=inline, 1=shm), pad, pool_name_len, nbytes, shm_offset
+# Wire packet header: mode (0=inline, 1=shm, 2=inline+ack), pad, pool_name_len, nbytes, shm_offset
 _PACKET_HDR = struct.Struct("<BBHQQ")
 _MODE_INLINE = 0
 _MODE_SHM = 1
+_MODE_INLINE_ACK = 2
 
 _DEFAULT_SHM_THRESHOLD_BYTES = 256 * 1024
 _DEFAULT_SHM_POOL_BYTES = 64 * 1024 * 1024
@@ -126,6 +127,7 @@ class CPUTensorChannel:
         self._role = role
         self.group_name = name
         self._queue_lock = threading.Lock()
+        self._exec_lock = threading.Lock()
         self._queue: queue.Queue[tuple[Any, Future] | None] | None = None
         self._worker_thread: threading.Thread | None = None
         self._last_future: Future | None = None
@@ -136,7 +138,7 @@ class CPUTensorChannel:
             self._queue = q
             self._worker_thread = threading.Thread(
                 target=self._run_worker,
-                args=(q,),
+                args=(q, self._exec_lock),
                 name=f"rlinf-cpu-ch-{self._channel_id}-{self._role}",
                 daemon=True,
             )
@@ -144,26 +146,34 @@ class CPUTensorChannel:
         return self._queue
 
     @staticmethod
-    def _run_worker(q: queue.Queue[tuple[Any, Future] | None]) -> None:
+    def _run_worker(
+        q: queue.Queue[tuple[Any, Future] | None],
+        exec_lock: threading.Lock,
+    ) -> None:
         while True:
             item = q.get()
             if item is None:
                 return
             fn, fut = item
             try:
-                fn()
+                with exec_lock:
+                    fn()
             except Exception as exc:
                 fut.set_exception(exc)
             else:
                 fut.set_result(None)
 
     def _run_sync(self, fn: Any) -> None:
-        # Drain any prior async work on this channel to preserve strict FIFO order.
+        # Drain any prior async work on this channel to preserve strict FIFO order,
+        # and hold _exec_lock so a concurrent async submission cannot interleave on
+        # the same directional socket.
         with self._queue_lock:
             prev = self._last_future
         if prev is not None and not prev.done():
-            prev.wait()
-        fn()
+            with contextlib.suppress(Exception):
+                prev.wait()
+        with self._exec_lock:
+            fn()
 
     def _submit_async(self, fn: Any) -> SocketDistWork:
         fut: Future = Future()
@@ -179,6 +189,7 @@ class CPUTensorChannel:
         *,
         src: int,
         async_op: bool = False,
+        sync_ack: bool = False,
     ) -> SocketDistWork | None:
         """Broadcast ``tensor`` in-place from ``src`` across all ranks on this channel.
 
@@ -189,6 +200,8 @@ class CPUTensorChannel:
             tensor: Pre-allocated CPU tensor (source on ``src``, destination elsewhere).
             src: Group rank holding the source tensor.
             async_op: If ``True``, execute on the channel's FIFO worker thread.
+            sync_ack: If ``True``, wait for a peer completion ack before returning
+                on the sender (used as a rendezvous barrier for GPU IPC handles).
 
         Returns:
             :class:`SocketDistWork` when ``async_op=True``, else ``None``.
@@ -206,6 +219,7 @@ class CPUTensorChannel:
                 src=src,
                 channel_id=self._channel_id,
                 role=self._role,
+                sync_ack=sync_ack,
             )
 
         if async_op:
@@ -228,19 +242,36 @@ class CPUTensorChannel:
 
 def _cleanup_resources(
     listen_socks: list[socket.socket],
-    uds_path: str | None,
+    outgoing_conns: dict[tuple[int, int, int], socket.socket],
+    incoming_conns: dict[tuple[int, int, int], socket.socket],
+    attached_shm_pools: dict[str, SHMBufferPool],
     shm_pool_box: list[SHMBufferPool | None],
+    uds_path_box: list[str | None],
 ) -> None:
-    for sock in listen_socks:
+    for sock in (
+        *list(outgoing_conns.values()),
+        *list(incoming_conns.values()),
+        *list(listen_socks),
+    ):
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
             sock.close()
-    if uds_path:
-        with contextlib.suppress(OSError):
-            os.unlink(uds_path)
+    outgoing_conns.clear()
+    incoming_conns.clear()
+    listen_socks.clear()
+    for pool in list(attached_shm_pools.values()):
+        with contextlib.suppress(Exception):
+            pool.close()
+    attached_shm_pools.clear()
     if shm_pool_box and shm_pool_box[0] is not None:
         with contextlib.suppress(Exception):
             shm_pool_box[0].close()
         shm_pool_box[0] = None
+    if uds_path_box and uds_path_box[0]:
+        with contextlib.suppress(OSError):
+            os.unlink(uds_path_box[0])
+        uds_path_box[0] = None
 
 
 class CPUTensorGroup:
@@ -295,25 +326,36 @@ class CPUTensorGroup:
         self._incoming_cond = threading.Condition(self._lock)
         self._outgoing_conns: dict[tuple[int, int, int], socket.socket] = {}
         self._incoming_conns: dict[tuple[int, int, int], socket.socket] = {}
+        self._connect_locks: dict[tuple[int, int, int], threading.Lock] = {}
         self._attached_shm_pools: dict[str, SHMBufferPool] = {}
         self._shm_lock = threading.Lock()
         self._shm_pool_box: list[SHMBufferPool | None] = [None]
         self._listen_socks: list[socket.socket] = []
         self._accept_threads: list[threading.Thread] = []
-        self._uds_path: str | None = None
+        self._uds_path_box: list[str | None] = [None]
         self._peer_endpoints: dict[int, dict[str, Any]] = {}
+        self._store: Any = store
+        self.send_channels: list[CPUTensorChannel] = []
+        self.recv_channels: list[CPUTensorChannel] = []
+        self.collective_channels: list[CPUTensorChannel] = []
 
         if world_size > 1:
-            self._start_listeners(local_ip)
-            self._exchange_endpoints(store)
+            try:
+                self._start_listeners(local_ip)
+                self._exchange_endpoints(store)
+            except BaseException:
+                self.close()
+                raise
             self._finalizer = weakref.finalize(
                 self,
                 _cleanup_resources,
                 self._listen_socks,
-                self._uds_path,
+                self._outgoing_conns,
+                self._incoming_conns,
+                self._attached_shm_pools,
                 self._shm_pool_box,
+                self._uds_path_box,
             )
-            atexit.register(self.close)
 
         self.send_channels: list[CPUTensorChannel] = [
             CPUTensorChannel(
@@ -394,18 +436,47 @@ class CPUTensorGroup:
         )
 
     def _start_listeners(self, local_ip: str) -> None:
-        tcp_bind = (
-            "127.0.0.1" if local_ip in ("127.0.0.1", "localhost", "") else "0.0.0.0"
+        is_ipv6 = ":" in local_ip
+        if local_ip in ("127.0.0.1", "localhost", ""):
+            tcp_bind = "127.0.0.1"
+        elif local_ip == "::1":
+            tcp_bind = "::1"
+        elif is_ipv6:
+            tcp_bind = "::"
+        else:
+            tcp_bind = "0.0.0.0"
+
+        infos = socket.getaddrinfo(
+            tcp_bind,
+            0,
+            type=socket.SOCK_STREAM,
+            flags=socket.AI_PASSIVE,
         )
-        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        _tune_socket(tcp_sock)
-        tcp_sock.bind((tcp_bind, 0))
-        tcp_sock.listen(128)
+        tcp_sock: socket.socket | None = None
+        last_err: OSError | None = None
+        for family, socktype, proto, _, sockaddr in infos:
+            candidate = socket.socket(family, socktype, proto)
+            try:
+                candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                _tune_socket(candidate)
+                candidate.bind(sockaddr)
+                candidate.listen(128)
+                tcp_sock = candidate
+                break
+            except OSError as exc:
+                candidate.close()
+                last_err = exc
+        if tcp_sock is None:
+            raise OSError(
+                f"Failed to bind CPUTensorGroup TCP listener on {tcp_bind}: {last_err}"
+            )
         self._tcp_port = int(tcp_sock.getsockname()[1])
-        self._advertised_ip = (
-            local_ip if local_ip not in ("0.0.0.0", "") else "127.0.0.1"
-        )
+        if local_ip not in ("0.0.0.0", "::", ""):
+            self._advertised_ip = local_ip
+        else:
+            self._advertised_ip = (
+                "::1" if tcp_sock.family == socket.AF_INET6 else "127.0.0.1"
+            )
         self._listen_socks.append(tcp_sock)
 
         # Optional same-host UDS listener for lowest-latency local transfers.
@@ -418,10 +489,10 @@ class CPUTensorGroup:
             _tune_socket(uds_sock)
             uds_sock.bind(uds_path)
             uds_sock.listen(128)
-            self._uds_path = uds_path
+            self._uds_path_box[0] = uds_path
             self._listen_socks.append(uds_sock)
         except OSError:
-            self._uds_path = None
+            self._uds_path_box[0] = None
 
         for idx, lsock in enumerate(self._listen_socks):
             t = threading.Thread(
@@ -433,34 +504,50 @@ class CPUTensorGroup:
             self._accept_threads.append(t)
             t.start()
 
+    def _complete_incoming_handshake(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(min(_HANDSHAKE_TIMEOUT_S, self._timeout_s))
+            _tune_socket(conn)
+            hdr = bytearray(_HANDSHAKE_STRUCT.size)
+            _recv_exact_into_blocking(conn, memoryview(hdr))
+            magic, src_rank, channel_id, role = _HANDSHAKE_STRUCT.unpack_from(hdr, 0)
+            if magic != _HANDSHAKE_MAGIC:
+                conn.close()
+                return
+            conn.settimeout(self._timeout_s)
+            key = (src_rank, channel_id, role)
+            with self._incoming_cond:
+                if self._closed:
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    return
+                old = self._incoming_conns.get(key)
+                if old is not None:
+                    with contextlib.suppress(OSError):
+                        old.close()
+                self._incoming_conns[key] = conn
+                self._incoming_cond.notify_all()
+        except Exception:
+            with contextlib.suppress(OSError):
+                conn.close()
+
     def _accept_loop(self, listen_sock: socket.socket) -> None:
         while not self._closed:
             try:
                 conn, _ = listen_sock.accept()
             except OSError:
                 break
-            try:
-                conn.settimeout(self._timeout_s)
-                _tune_socket(conn)
-                hdr = bytearray(_HANDSHAKE_STRUCT.size)
-                _recv_exact_into_blocking(conn, memoryview(hdr))
-                magic, src_rank, channel_id, role = _HANDSHAKE_STRUCT.unpack_from(
-                    hdr, 0
-                )
-                if magic != _HANDSHAKE_MAGIC:
-                    conn.close()
-                    continue
-                key = (src_rank, channel_id, role)
-                with self._incoming_cond:
-                    old = self._incoming_conns.get(key)
-                    if old is not None:
-                        with contextlib.suppress(OSError):
-                            old.close()
-                    self._incoming_conns[key] = conn
-                    self._incoming_cond.notify_all()
-            except Exception:
+            if self._closed:
                 with contextlib.suppress(OSError):
                     conn.close()
+                break
+            t = threading.Thread(
+                target=self._complete_incoming_handshake,
+                args=(conn,),
+                name=f"rlinf-cpu-hs-{self.rank}",
+                daemon=True,
+            )
+            t.start()
 
     def _exchange_endpoints(self, store: Any) -> None:
         my_key = f"cpu_ep/{self.group_name}/{self.rank}"
@@ -469,7 +556,7 @@ class CPUTensorGroup:
                 "host_id": self._host_id,
                 "ip": self._advertised_ip,
                 "port": self._tcp_port,
-                "uds": self._uds_path,
+                "uds": self._uds_path_box[0],
             }
         )
         store.set(my_key, my_val)
@@ -482,6 +569,12 @@ class CPUTensorGroup:
                 raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
             )
             self._peer_endpoints[r] = json.loads(text)
+        # Rendezvous barrier so rank 0 does not tear down an ephemeral TCPStore
+        # before slower peer ranks finish reading every endpoint entry.
+        store.set(f"cpu_ep_done/{self.group_name}/{self.rank}", "1")
+        for r in range(self.world_size):
+            if r != self.rank:
+                store.get(f"cpu_ep_done/{self.group_name}/{r}")
 
     def _get_or_create_shm_pool(self) -> SHMBufferPool:
         with self._shm_lock:
@@ -510,53 +603,86 @@ class CPUTensorGroup:
             existing = self._outgoing_conns.get(key)
             if existing is not None:
                 return existing
+            key_lock = self._connect_locks.get(key)
+            if key_lock is None:
+                key_lock = threading.Lock()
+                self._connect_locks[key] = key_lock
 
-        peer = self._peer_endpoints[dst_rank]
-        same_host = peer.get("host_id") == self._host_id
-        uds_path = peer.get("uds")
-        conn: socket.socket | None = None
+        with key_lock:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("CPUTensorGroup is closed.")
+                existing = self._outgoing_conns.get(key)
+                if existing is not None:
+                    return existing
 
-        if same_host and uds_path:
-            try:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(self._timeout_s)
-                _tune_socket(s)
-                s.connect(uds_path)
-                conn = s
-            except OSError:
-                conn = None
+            peer = self._peer_endpoints[dst_rank]
+            same_host = peer.get("host_id") == self._host_id
+            uds_path = peer.get("uds")
+            conn: socket.socket | None = None
 
-        if conn is None:
-            target_ip = "127.0.0.1" if same_host else str(peer["ip"])
-            target_port = int(peer["port"])
-            deadline = time.monotonic() + self._timeout_s
-            last_err: OSError | None = None
-            while time.monotonic() < deadline:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if same_host and uds_path:
                 try:
-                    s.settimeout(
-                        min(self._timeout_s, max(0.5, deadline - time.monotonic()))
-                    )
-                    _tune_socket(s)
-                    s.connect((target_ip, target_port))
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     s.settimeout(self._timeout_s)
+                    _tune_socket(s)
+                    s.connect(uds_path)
                     conn = s
-                    break
-                except OSError as exc:
-                    s.close()
-                    last_err = exc
-                    time.sleep(0.005)
-            if conn is None:
-                raise RuntimeError(
-                    f"Failed to connect CPU channel to rank {dst_rank} "
-                    f"({target_ip}:{target_port}): {last_err}"
-                )
+                except OSError:
+                    conn = None
 
-        hs = _HANDSHAKE_STRUCT.pack(_HANDSHAKE_MAGIC, self.rank, channel_id, role)
-        _send_chunks_blocking(conn, [hs])
-        with self._lock:
-            self._outgoing_conns[key] = conn
-        return conn
+            if conn is None:
+                peer_ip = str(peer["ip"])
+                target_ip = (
+                    ("::1" if ":" in peer_ip else "127.0.0.1") if same_host else peer_ip
+                )
+                target_port = int(peer["port"])
+                infos = socket.getaddrinfo(
+                    target_ip, target_port, type=socket.SOCK_STREAM
+                )
+                deadline = time.monotonic() + self._timeout_s
+                last_err: OSError | None = None
+                while time.monotonic() < deadline and not self._closed:
+                    for family, socktype, proto, _, sockaddr in infos:
+                        s = socket.socket(family, socktype, proto)
+                        try:
+                            s.settimeout(
+                                min(
+                                    self._timeout_s,
+                                    max(0.5, deadline - time.monotonic()),
+                                )
+                            )
+                            _tune_socket(s)
+                            s.connect(sockaddr)
+                            s.settimeout(self._timeout_s)
+                            conn = s
+                            break
+                        except OSError as exc:
+                            s.close()
+                            last_err = exc
+                    if conn is not None:
+                        break
+                    time.sleep(0.005)
+                if conn is None:
+                    raise RuntimeError(
+                        f"Failed to connect CPU channel to rank {dst_rank} "
+                        f"({target_ip}:{target_port}): {last_err}"
+                    )
+
+            hs = _HANDSHAKE_STRUCT.pack(_HANDSHAKE_MAGIC, self.rank, channel_id, role)
+            try:
+                _send_chunks_blocking(conn, [hs])
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    conn.close()
+                raise
+            with self._lock:
+                if self._closed:
+                    with contextlib.suppress(OSError):
+                        conn.close()
+                    raise RuntimeError("CPUTensorGroup is closed.")
+                self._outgoing_conns[key] = conn
+            return conn
 
     def _get_incoming_socket(
         self,
@@ -579,6 +705,17 @@ class CPUTensorGroup:
                 self._incoming_cond.wait(timeout=min(remaining, 1.0))
             return self._incoming_conns[key]
 
+    def _evict_incoming_socket(
+        self, key: tuple[int, int, int], sock: socket.socket
+    ) -> None:
+        with self._lock:
+            if self._incoming_conns.get(key) is sock:
+                self._incoming_conns.pop(key, None)
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            sock.close()
+
     def _send_to_peer(
         self,
         tensor: torch.Tensor,
@@ -586,6 +723,7 @@ class CPUTensorGroup:
         dst_rank: int,
         channel_id: int,
         role: int,
+        sync_ack: bool = False,
     ) -> None:
         sock = self._get_outgoing_socket(dst_rank, channel_id, role)
         owner, mv = _tensor_raw_view(tensor)
@@ -596,13 +734,14 @@ class CPUTensorGroup:
             and nbytes >= self._shm_threshold_bytes
             and nbytes <= self._shm_pool_bytes // 2
         ):
-            shm_pool = self._get_or_create_shm_pool()
+            shm_pool: SHMBufferPool | None = None
             ref: SHMTensorRef | None = None
             try:
+                shm_pool = self._get_or_create_shm_pool()
                 ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
-            except MemoryError:
+            except (MemoryError, OSError):
                 ref = None
-            if ref is not None:
+            if ref is not None and shm_pool is not None:
                 try:
                     pool_name_b = ref.pool_name.encode("utf-8")
                     hdr = _PACKET_HDR.pack(
@@ -617,11 +756,15 @@ class CPUTensorGroup:
                 del owner
                 return
 
-        hdr = _PACKET_HDR.pack(_MODE_INLINE, 0, 0, nbytes, 0)
+        mode = _MODE_INLINE_ACK if sync_ack else _MODE_INLINE
+        hdr = _PACKET_HDR.pack(mode, 0, 0, nbytes, 0)
         if nbytes == 0:
             _send_chunks_blocking(sock, [hdr])
         else:
             _send_chunks_blocking(sock, [hdr, mv])
+        if sync_ack:
+            ack = bytearray(1)
+            _recv_exact_into_blocking(sock, memoryview(ack))
         del owner
 
     def _recv_from_peer(
@@ -632,13 +775,22 @@ class CPUTensorGroup:
         channel_id: int,
         role: int,
     ) -> None:
+        key = (src_rank, channel_id, role)
         sock = self._get_incoming_socket(src_rank, channel_id, role)
         hdr_buf = bytearray(_PACKET_HDR.size)
         _recv_exact_into_blocking(sock, memoryview(hdr_buf))
         mode, _, pool_name_len, nbytes, shm_offset = _PACKET_HDR.unpack_from(hdr_buf, 0)
 
+        if mode not in (_MODE_INLINE, _MODE_SHM, _MODE_INLINE_ACK):
+            self._evict_incoming_socket(key, sock)
+            raise RuntimeError(
+                f"Unknown CPU tensor wire mode {mode!r} on group {self.group_name} "
+                f"from rank {src_rank}."
+            )
+
         expected_nbytes = tensor.numel() * tensor.element_size()
         if nbytes != expected_nbytes:
+            self._evict_incoming_socket(key, sock)
             raise RuntimeError(
                 f"CPU tensor size mismatch on group {self.group_name}: "
                 f"expected {expected_nbytes} bytes, got {nbytes} from rank {src_rank}."
@@ -650,11 +802,13 @@ class CPUTensorGroup:
                         sock, memoryview(bytearray(pool_name_len))
                     )
                 _send_chunks_blocking(sock, [b"\x01"])
+            elif mode == _MODE_INLINE_ACK:
+                _send_chunks_blocking(sock, [b"\x01"])
             return
 
         contig_target = tensor.is_contiguous()
         if contig_target:
-            dst_owner = tensor.reshape(-1).view(torch.uint8)
+            dst_owner = tensor.detach().reshape(-1).view(torch.uint8)
         else:
             dst_owner = torch.empty(nbytes, dtype=torch.uint8)
         dst_mv = memoryview(dst_owner.numpy()).cast("B")
@@ -674,12 +828,18 @@ class CPUTensorGroup:
             src_view = pool.get_tensor(ref, copy=False)
             dst_owner.copy_(src_view)
             del src_view
+            if not contig_target:
+                with torch.no_grad():
+                    tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
             _send_chunks_blocking(sock, [b"\x01"])
-        else:
-            _recv_exact_into_blocking(sock, dst_mv)
+            return
 
+        _recv_exact_into_blocking(sock, dst_mv)
         if not contig_target:
-            tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
+            with torch.no_grad():
+                tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
+        if mode == _MODE_INLINE_ACK:
+            _send_chunks_blocking(sock, [b"\x01"])
 
     def _execute_broadcast(
         self,
@@ -688,6 +848,7 @@ class CPUTensorGroup:
         src: int,
         channel_id: int,
         role: int,
+        sync_ack: bool = False,
     ) -> None:
         """Execute a binomial-tree broadcast from ``src`` (1-hop when world_size==2)."""
         if self.world_size <= 1:
@@ -695,7 +856,11 @@ class CPUTensorGroup:
         if self.world_size == 2:
             if self.rank == src:
                 self._send_to_peer(
-                    tensor, dst_rank=1 - src, channel_id=channel_id, role=role
+                    tensor,
+                    dst_rank=1 - src,
+                    channel_id=channel_id,
+                    role=role,
+                    sync_ack=sync_ack,
                 )
             else:
                 self._recv_from_peer(
@@ -711,7 +876,11 @@ class CPUTensorGroup:
                 if dst_rel < self.world_size:
                     dst_rank = (src + dst_rel) % self.world_size
                     self._send_to_peer(
-                        tensor, dst_rank=dst_rank, channel_id=channel_id, role=role
+                        tensor,
+                        dst_rank=dst_rank,
+                        channel_id=channel_id,
+                        role=role,
+                        sync_ack=sync_ack,
                     )
             elif rel_rank < step * 2:
                 src_rel = rel_rank - step
@@ -730,17 +899,24 @@ class CPUTensorGroup:
             self._incoming_cond.notify_all()
             out_conns = list(self._outgoing_conns.values())
             in_conns = list(self._incoming_conns.values())
+            listen_socks = list(self._listen_socks)
             self._outgoing_conns.clear()
             self._incoming_conns.clear()
+            self._listen_socks.clear()
 
-        for ch in (*self.send_channels, *self.recv_channels, *self.collective_channels):
-            ch.close()
-        for sock in (*out_conns, *in_conns, *self._listen_socks):
+        # Shut down and close sockets first so blocked accept/worker threads wake immediately.
+        for sock in (*out_conns, *in_conns, *listen_socks):
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 sock.close()
-        self._listen_socks.clear()
+
+        for ch in (*self.send_channels, *self.recv_channels, *self.collective_channels):
+            ch.close()
+        for t in self._accept_threads:
+            if t.is_alive():
+                t.join(timeout=1.0)
+        self._accept_threads.clear()
 
         with self._shm_lock:
             for pool in self._attached_shm_pools.values():
@@ -752,7 +928,9 @@ class CPUTensorGroup:
                     self._shm_pool_box[0].close()
                 self._shm_pool_box[0] = None
 
-        if self._uds_path:
+        if self._uds_path_box[0]:
             with contextlib.suppress(OSError):
-                os.unlink(self._uds_path)
-            self._uds_path = None
+                os.unlink(self._uds_path_box[0])
+            self._uds_path_box[0] = None
+
+        self._store = None

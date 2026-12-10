@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import os
 import socket
 import struct
@@ -35,7 +36,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 
 from ..cluster.config import TensorBufferPoolConfig
@@ -61,19 +61,31 @@ _MAX_IOV_BATCH = 64
 StreamHandler = Callable[[Any], Awaitable[Any]]
 
 
-class _PooledBuffer(np.ndarray):
-    """Weakref-capable NumPy view returned to :class:`TensorBufferPool` on free."""
-
-
 def get_host_id() -> str:
-    """Return a stable host identifier shared by processes on the same machine."""
-    for candidate in ("/etc/machine-id", "/proc/sys/kernel/random/boot_id"):
+    """Return an identifier shared only by processes in the same host IPC/net namespace.
+
+    Prefers ``/proc/sys/kernel/random/boot_id`` (unique per physical boot even
+    when container images share a baked ``/etc/machine-id``) and qualifies it
+    with the process's IPC and network namespace IDs when available so isolated
+    containers on the same host do not falsely negotiate UDS or POSIX SHM.
+    """
+    base_id = ""
+    for candidate in ("/proc/sys/kernel/random/boot_id", "/etc/machine-id"):
         p = Path(candidate)
         if p.is_file():
             text = p.read_text(encoding="utf-8", errors="replace").strip()
             if text:
-                return text
-    return socket.gethostname()
+                base_id = text
+                break
+    if not base_id:
+        base_id = socket.gethostname()
+    parts = [base_id]
+    for ns_name in ("ipc", "net"):
+        try:
+            parts.append(f"{ns_name}={os.readlink(f'/proc/self/ns/{ns_name}')}")
+        except OSError:
+            pass
+    return "|".join(parts)
 
 
 def _pack_shm_acks(acks: list[tuple[int, int]]) -> bytes:
@@ -117,7 +129,7 @@ def _tune_socket(sock: socket.socket) -> None:
 def _alloc_recv_buffer(
     nbytes: int,
     pool: TensorBufferPool,
-) -> tuple[bytearray | _PooledBuffer | torch.Tensor, memoryview]:
+) -> tuple[bytearray | memoryview | torch.Tensor, memoryview]:
     """Allocate a writable receive buffer backed by ``pool`` for large frames."""
     if nbytes == 0:
         empty = bytearray()
@@ -127,9 +139,14 @@ def _alloc_recv_buffer(
         return buf, memoryview(buf)
     lease = pool.try_acquire(nbytes)
     if lease is not None:
-        arr = lease.tensor[:nbytes].numpy().view(_PooledBuffer)
-        weakref.finalize(arr, lease.release)
-        return arr, memoryview(arr).cast("B")
+        # Wrap the lease storage in a non-ndarray ctypes array so both
+        # torch.frombuffer and np.frombuffer retain the memoryview/ctypes owner
+        # (NumPy unwraps ndarray subclasses to arr.base, which would free early).
+        raw = lease.tensor[:nbytes].numpy()
+        owner = (ctypes.c_ubyte * nbytes).from_buffer(raw)
+        weakref.finalize(owner, lease.release)
+        mv = memoryview(owner).cast("B")
+        return mv, mv
     tensor = torch.empty(nbytes, dtype=torch.uint8)
     return tensor, memoryview(tensor.numpy()).cast("B")
 
@@ -172,13 +189,13 @@ def _send_chunks_blocking(
 
 
 def _slice_body(
-    buf: bytearray | _PooledBuffer | torch.Tensor,
+    buf: bytearray | memoryview | torch.Tensor,
     mv: memoryview,
     pos: int,
-) -> bytearray | memoryview | _PooledBuffer | torch.Tensor:
+) -> bytearray | memoryview | torch.Tensor:
     if pos == 0:
         return buf
-    if isinstance(buf, (torch.Tensor, np.ndarray)):
+    if isinstance(buf, torch.Tensor):
         return buf[pos:]
     return mv[pos:]
 
@@ -242,6 +259,7 @@ class BinaryStreamServer:
         self._accept_task: asyncio.Task[None] | None = None
         self._bound_port: int | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._conn_lock = threading.Lock()
         self._active_conns: set[socket.socket] = set()
         self._reader_threads: set[threading.Thread] = set()
         self._active_tasks: set[asyncio.Task[None]] = set()
@@ -293,17 +311,25 @@ class BinaryStreamServer:
             type=socket.SOCK_STREAM,
             flags=socket.AI_PASSIVE,
         )
-        family, socktype, proto, _, sockaddr = infos[0]
-        sock = socket.socket(family, socktype, proto)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            _tune_socket(sock)
-            sock.bind(sockaddr)
-            sock.listen(128)
-            sock.setblocking(False)
-        except BaseException:
-            sock.close()
-            raise
+        sock: socket.socket | None = None
+        last_err: OSError | None = None
+        for family, socktype, proto, _, sockaddr in infos:
+            candidate = socket.socket(family, socktype, proto)
+            try:
+                candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                _tune_socket(candidate)
+                candidate.bind(sockaddr)
+                candidate.listen(128)
+                candidate.setblocking(False)
+                sock = candidate
+                break
+            except OSError as exc:
+                candidate.close()
+                last_err = exc
+        if sock is None:
+            raise OSError(
+                f"Failed to bind BinaryStreamServer on {self._tcp_host}:{self._tcp_port}: {last_err}"
+            )
         self._listen_sock = sock
         self._bound_port = int(sock.getsockname()[1])
         self._accept_task = asyncio.create_task(self._accept_loop())
@@ -319,14 +345,15 @@ class BinaryStreamServer:
                 break
             conn.setblocking(True)
             _tune_socket(conn)
-            self._active_conns.add(conn)
             thread = threading.Thread(
                 target=self._client_reader_thread,
                 args=(conn, loop),
                 name="rlinf-stream-srv",
                 daemon=True,
             )
-            self._reader_threads.add(thread)
+            with self._conn_lock:
+                self._active_conns.add(conn)
+                self._reader_threads.add(thread)
             thread.start()
 
     async def stop(self) -> None:
@@ -344,11 +371,11 @@ class BinaryStreamServer:
                 await self._accept_task
             self._accept_task = None
 
-        for conn in list(self._active_conns):
+        with self._conn_lock:
+            conns = list(self._active_conns)
+        for conn in conns:
             with contextlib.suppress(OSError):
                 conn.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                conn.close()
 
         for task in list(self._active_tasks):
             task.cancel()
@@ -356,10 +383,13 @@ class BinaryStreamServer:
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
         self._active_tasks.clear()
 
-        for thread in list(self._reader_threads):
+        with self._conn_lock:
+            threads = list(self._reader_threads)
+        for thread in threads:
             thread.join(timeout=2.0)
-        self._reader_threads.clear()
-        self._active_conns.clear()
+        with self._conn_lock:
+            self._reader_threads.clear()
+            self._active_conns.clear()
 
         self._bound_port = None
         if self._uds_path is not None and self._uds_path.exists():
@@ -373,8 +403,11 @@ class BinaryStreamServer:
     ) -> None:
         write_lock = threading.Lock()
         shm_lock = threading.Lock()
+        conn_closed = False
+        sock_closed = False
         outstanding_shm: dict[tuple[int, int], SHMTensorRef] = {}
         attached_client_shm: dict[str, SHMBufferPool] = {}
+        allow_shm = self._uds_path is not None
         hdr_buf = bytearray(_STREAM_HDR.size)
         hdr_mv = memoryview(hdr_buf)
 
@@ -390,9 +423,13 @@ class BinaryStreamServer:
 
         def _send_error_blocking(req_id: int, message: str) -> None:
             err_bytes = message.encode("utf-8", errors="replace")
+            if len(err_bytes) > _MAX_STREAM_FRAME_BYTES:
+                err_bytes = err_bytes[:_MAX_STREAM_FRAME_BYTES]
             hdr = _STREAM_HDR.pack(len(err_bytes), req_id, _FLAG_ERROR, 0)
             with contextlib.suppress(OSError, ConnectionError):
                 with write_lock:
+                    if sock_closed:
+                        return
                     _send_chunks_blocking(conn, [hdr, err_bytes])
 
         async def _dispatch_request(
@@ -413,11 +450,31 @@ class BinaryStreamServer:
                 shm_pool=self._shm_pool,
                 shm_threshold_bytes=self._shm_threshold_bytes,
             ) as frame:
-                if frame.shm_refs:
+                if frame.total_bytes > _MAX_STREAM_FRAME_BYTES:
+                    if frame.shm_refs and self._shm_pool is not None:
+                        for ref in frame.shm_refs:
+                            with contextlib.suppress(KeyError, RuntimeError):
+                                self._shm_pool.release(ref)
+                    _send_error_blocking(
+                        req_id,
+                        f"Reply frame exceeds max size ({frame.total_bytes} > {_MAX_STREAM_FRAME_BYTES}).",
+                    )
+                    return
+
+                registered_keys: list[tuple[int, int]] = []
+                if frame.shm_refs and self._shm_pool is not None:
                     with shm_lock:
+                        if conn_closed:
+                            for ref in frame.shm_refs:
+                                with contextlib.suppress(KeyError, RuntimeError):
+                                    self._shm_pool.release(ref)
+                            return
                         for ref in frame.shm_refs:
                             if ref.nbytes > 0:
-                                outstanding_shm[(ref.offset, ref.nbytes)] = ref
+                                key = (ref.offset, ref.nbytes)
+                                outstanding_shm[key] = ref
+                                registered_keys.append(key)
+
                 hdr = _STREAM_HDR.pack(frame.total_bytes, req_id, 0, 0)
                 out_chunks: list[bytes | memoryview] = (
                     [hdr, frame.body]
@@ -427,6 +484,10 @@ class BinaryStreamServer:
 
                 def _do_send() -> None:
                     with write_lock:
+                        if sock_closed:
+                            raise ConnectionError(
+                                "BinaryStreamServer connection closed."
+                            )
                         _send_chunks_blocking(conn, out_chunks)
 
                 try:
@@ -435,7 +496,12 @@ class BinaryStreamServer:
                     else:
                         await asyncio.to_thread(_do_send)
                 except (OSError, ConnectionError):
-                    pass
+                    if registered_keys:
+                        _release_acks(registered_keys)
+                except BaseException:
+                    if registered_keys:
+                        _release_acks(registered_keys)
+                    raise
 
         def _schedule(req_id: int, handler: StreamHandler, payload: Any) -> None:
             if self._stopping or loop.is_closed():
@@ -475,7 +541,11 @@ class BinaryStreamServer:
                 if pos + path_len > body_len:
                     _send_error_blocking(req_id, "Corrupt stream request path length.")
                     continue
-                path = bytes(view[pos : pos + path_len]).decode("utf-8")
+                try:
+                    path = bytes(view[pos : pos + path_len]).decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    _send_error_blocking(req_id, f"Invalid UTF-8 route path: {exc}")
+                    continue
                 pos += path_len
 
                 handler = self._routes.get(path)
@@ -488,7 +558,8 @@ class BinaryStreamServer:
                 try:
                     payload = self._codec.decode(
                         _slice_body(raw_buf, view, pos),
-                        shm_pools=attached_client_shm,
+                        allow_shm=allow_shm,
+                        shm_pools=attached_client_shm if allow_shm else None,
                         shm_copy=True,
                     )
                 except Exception as exc:
@@ -503,8 +574,9 @@ class BinaryStreamServer:
                     loop.call_soon_threadsafe(_schedule, req_id, handler, payload)
                 payload = None
         finally:
-            if self._shm_pool is not None:
-                with shm_lock:
+            with shm_lock:
+                conn_closed = True
+                if self._shm_pool is not None:
                     for ref in list(outstanding_shm.values()):
                         with contextlib.suppress(KeyError, RuntimeError):
                             self._shm_pool.release(ref)
@@ -513,10 +585,16 @@ class BinaryStreamServer:
                 with contextlib.suppress(Exception):
                     pool.close()
             attached_client_shm.clear()
-            self._active_conns.discard(conn)
+            with self._conn_lock:
+                self._active_conns.discard(conn)
             with contextlib.suppress(OSError):
-                conn.close()
-            self._reader_threads.discard(threading.current_thread())
+                conn.shutdown(socket.SHUT_RDWR)
+            with write_lock:
+                sock_closed = True
+                with contextlib.suppress(OSError):
+                    conn.close()
+            with self._conn_lock:
+                self._reader_threads.discard(threading.current_thread())
 
 
 class BinaryStreamClient:
@@ -606,20 +684,32 @@ class BinaryStreamClient:
                 infos = await loop.getaddrinfo(
                     self._tcp_host, self._tcp_port, type=socket.SOCK_STREAM
                 )
-                family, socktype, proto, _, sockaddr = infos[0]
-                sock = socket.socket(family, socktype, proto)
-                sock.setblocking(False)
-                _tune_socket(sock)
-                try:
-                    await asyncio.wait_for(
-                        loop.sock_connect(sock, sockaddr),
-                        timeout=timeout_s,
+                sock = None
+                last_err: BaseException | None = None
+                for family, socktype, proto, _, sockaddr in infos:
+                    candidate = socket.socket(family, socktype, proto)
+                    candidate.setblocking(False)
+                    _tune_socket(candidate)
+                    try:
+                        await asyncio.wait_for(
+                            loop.sock_connect(candidate, sockaddr),
+                            timeout=timeout_s,
+                        )
+                        sock = candidate
+                        break
+                    except BaseException as exc:
+                        candidate.close()
+                        last_err = exc
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                if sock is None:
+                    raise OSError(
+                        f"Failed to connect BinaryStreamClient to "
+                        f"{self._tcp_host}:{self._tcp_port}: {last_err}"
                     )
-                except BaseException:
-                    sock.close()
-                    raise
             sock.setblocking(True)
-            self._sock = sock
+            with self._state_lock:
+                self._sock = sock
             self._reader_thread = threading.Thread(
                 target=self._reader_loop,
                 args=(sock, loop),
@@ -657,6 +747,8 @@ class BinaryStreamClient:
     ) -> None:
         hdr_buf = bytearray(_STREAM_HDR.size)
         hdr_mv = memoryview(hdr_buf)
+        allow_shm = self.is_uds
+        exit_err: Exception | None = None
         try:
             while not self._closed:
                 _recv_exact_into_blocking(sock, hdr_mv)
@@ -669,16 +761,38 @@ class BinaryStreamClient:
                 with self._state_lock:
                     fut = self._pending.pop(req_id, None)
                 if fut is None or fut.done():
+                    if allow_shm and not (flags & _FLAG_ERROR) and body_len > 0:
+                        discarded_refs: list[SHMTensorRef] = []
+                        with contextlib.suppress(Exception):
+                            self._codec.decode(
+                                raw_buf,
+                                allow_shm=True,
+                                shm_pools=self._shm_pools,
+                                shm_copy=False,
+                                shm_refs_out=discarded_refs,
+                            )
+                        if discarded_refs:
+                            with self._state_lock:
+                                for ref in discarded_refs:
+                                    if ref.nbytes > 0:
+                                        self._pending_shm_acks.append(
+                                            (ref.offset, ref.nbytes)
+                                        )
+                    raw_buf = None
+                    view = None
                     continue
                 if flags & _FLAG_ERROR:
                     msg = bytes(view).decode("utf-8", errors="replace")
                     self._resolve_future(loop, fut, exc=RuntimeError(msg))
+                    raw_buf = None
+                    view = None
                     continue
                 try:
                     decoded_refs: list[SHMTensorRef] = []
                     value = self._codec.decode(
                         raw_buf,
-                        shm_pools=self._shm_pools,
+                        allow_shm=allow_shm,
+                        shm_pools=self._shm_pools if allow_shm else None,
                         shm_copy=self._shm_copy,
                         shm_refs_out=decoded_refs,
                     )
@@ -698,10 +812,18 @@ class BinaryStreamClient:
                     value = None
                     fut = None
         except Exception as exc:
-            err = ConnectionError(f"BinaryStreamClient connection closed: {exc}")
+            exit_err = exc
+        finally:
+            err = ConnectionError(
+                f"BinaryStreamClient connection closed: {exit_err or 'EOF'}"
+            )
             with self._state_lock:
+                if self._sock is sock:
+                    self._sock = None
                 pending = list(self._pending.values())
                 self._pending.clear()
+            with contextlib.suppress(OSError):
+                sock.close()
             for fut in pending:
                 self._resolve_future(loop, fut, exc=err)
 
@@ -722,17 +844,24 @@ class BinaryStreamClient:
         Returns:
             Decoded response payload from the server.
         """
+        path_bytes = path.encode("utf-8")
+        if len(path_bytes) > 0xFFFF:
+            raise ValueError(
+                f"Binary stream route path too long ({len(path_bytes)} > 65535 bytes)."
+            )
         await self.connect()
-        assert self._sock is not None
-        sock = self._sock
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         with self._state_lock:
+            sock = self._sock
+            if sock is None or sock.fileno() < 0 or self._closed:
+                raise ConnectionError("BinaryStreamClient connection is closed.")
             req_id = self._next_req_id
             self._next_req_id = (self._next_req_id + 1) & 0xFFFFFFFF or 1
             self._pending[req_id] = fut
 
-        path_bytes = path.encode("utf-8")
+        acks: list[tuple[int, int]] = []
+        send_started = False
         try:
             with self._codec.encode_frame(
                 payload,
@@ -745,6 +874,14 @@ class BinaryStreamClient:
                 ack_bytes = _pack_shm_acks(acks)
                 flags = _FLAG_SHM_ACKS if ack_bytes else 0
                 total_body = len(ack_bytes) + len(path_bytes) + frame.total_bytes
+                if total_body > _MAX_STREAM_FRAME_BYTES:
+                    if acks:
+                        with self._state_lock:
+                            self._pending_shm_acks = acks + self._pending_shm_acks
+                        acks = []
+                    raise ValueError(
+                        f"Request frame exceeds max size ({total_body} > {_MAX_STREAM_FRAME_BYTES})."
+                    )
                 hdr = _STREAM_HDR.pack(total_body, req_id, flags, len(path_bytes))
                 out_chunks: list[bytes | memoryview] = [hdr]
                 if ack_bytes:
@@ -756,7 +893,9 @@ class BinaryStreamClient:
                     out_chunks.extend(frame.chunks)
 
                 def _do_send() -> None:
+                    nonlocal send_started
                     with self._write_lock:
+                        send_started = True
                         _send_chunks_blocking(sock, out_chunks)
 
                 if total_body <= _INLINE_SEND_THRESHOLD_BYTES:
@@ -769,32 +908,37 @@ class BinaryStreamClient:
         except BaseException:
             with self._state_lock:
                 self._pending.pop(req_id, None)
+                if acks and not send_started:
+                    self._pending_shm_acks = acks + self._pending_shm_acks
             raise
 
     async def aclose(self) -> None:
         """Flush pending SHM acknowledgements and close the stream idempotently."""
-        self._closed = True
         with self._state_lock:
+            self._closed = True
             acks = self._pending_shm_acks
             self._pending_shm_acks = []
-        if self._sock is not None and self._sock.fileno() >= 0 and acks:
+            sock = self._sock
+            self._sock = None
+        if sock is not None and sock.fileno() >= 0 and acks:
             with contextlib.suppress(Exception):
                 ack_bytes = _pack_shm_acks(acks)
                 hdr = _STREAM_HDR.pack(len(ack_bytes), 0, _FLAG_SHM_ACKS, 0)
                 with self._write_lock:
-                    _send_chunks_blocking(self._sock, [hdr, ack_bytes])
+                    _send_chunks_blocking(sock, [hdr, ack_bytes])
 
-        if self._sock is not None:
-            sock = self._sock
-            self._sock = None
+        if sock is not None:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
 
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=2.0)
             self._reader_thread = None
+
+        if sock is not None:
+            with self._write_lock:
+                with contextlib.suppress(OSError):
+                    sock.close()
 
         for pool in self._shm_pools.values():
             with contextlib.suppress(Exception):

@@ -300,9 +300,12 @@ class HTTPTransportServer:
             body = await request.json()
             backend = str(body.get("backend", "ccl"))
             device = body.get("device")
-            bind_host = (
-                "127.0.0.1" if self._host in ("0.0.0.0", "::", "") else self._host
-            )
+            if self._host in ("0.0.0.0", "::", ""):
+                bind_host = "0.0.0.0" if self._host != "::" else "::"
+                advertised_host = request.url.host or "127.0.0.1"
+            else:
+                bind_host = self._host
+                advertised_host = self._host
             store_port = allocate_direct_store_port(bind_host)
             channel_id = f"dc-{uuid.uuid4().hex[:10]}"
 
@@ -316,8 +319,13 @@ class HTTPTransportServer:
                         device=device,
                     )
                     self._direct_channels[channel_id] = ch
-                except Exception:
-                    pass
+                except Exception as exc:
+                    from rlinf.utils.logging import get_logger
+
+                    get_logger().warning(
+                        f"Failed to open direct transport channel {channel_id} "
+                        f"({backend} on {bind_host}:{store_port}): {exc}"
+                    )
 
             task = asyncio.create_task(_open_server())
             self._direct_tasks.add(task)
@@ -325,12 +333,23 @@ class HTTPTransportServer:
             return {
                 "channel_id": channel_id,
                 "backend": backend,
-                "store_host": bind_host,
+                "store_host": advertised_host,
                 "store_port": store_port,
             }
 
+        async def _direct_close(request: web.Request) -> dict[str, Any]:
+            channel_id = request.match_info["channel_id"]
+            ch = self._direct_channels.pop(channel_id, None)
+            if ch is not None:
+                with contextlib.suppress(Exception):
+                    ch.close()
+            return {"closed": ch is not None, "channel_id": channel_id}
+
         self.add_json_route("GET", _TRANSPORT_INFO_PATH, _transport_info)
         self.add_json_route("POST", _DIRECT_INIT_PATH, _direct_init)
+        self.add_json_route(
+            "DELETE", f"{_DIRECT_INIT_PATH}/{{channel_id}}", _direct_close
+        )
         self.add_ws_route(_WS_STREAM_PATH, _ws_rpc)
 
     @property
@@ -897,44 +916,47 @@ class HTTPTransportClient:
         await self._ensure_data_plane()
 
         # Fast paths: same-host UDS+SHM or cross-host persistent TCP stream.
-        if (
-            self._active_transport in ("shm", "tcp-stream")
-            and self._stream_client is not None
-        ):
+        sc = self._stream_client
+        if self._active_transport in ("shm", "tcp-stream") and sc is not None:
             try:
-                return await self._stream_client.call(
+                return await sc.call(
                     path, payload, timeout_s=timeout_s or self._timeout_s
                 )
             except ConnectionError:
-                await self._stream_client.aclose()
-                self._stream_client = None
+                if self._stream_client is sc:
+                    self._stream_client = None
+                await sc.aclose()
                 if self._requested_transport != "auto":
                     raise
                 self._active_transport = "http-frame"
 
         # Fast path: same-port WebSocket binary stream.
+        ws_wrapped = self._ws_rpc_wrapped
+        ws_lock = self._ws_rpc_lock
         if (
             self._active_transport == "ws-stream"
-            and self._ws_rpc_wrapped is not None
-            and self._ws_rpc_lock is not None
+            and ws_wrapped is not None
+            and ws_lock is not None
         ):
             try:
-                async with self._ws_rpc_lock:
+                async with ws_lock:
                     req_id = self._ws_next_id
                     self._ws_next_id += 1
-                    await self._ws_rpc_wrapped.send_frame(
+                    await ws_wrapped.send_frame(
                         {"id": req_id, "path": path, "payload": payload}
                     )
-                    reply = await self._ws_rpc_wrapped.recv_frame()
+                    reply = await ws_wrapped.recv_frame()
                 if "error" in reply:
                     raise TransportError(500, str(reply["error"]))
                 return reply["result"]
             except (EOFError, ConnectionError, RuntimeError):
-                if self._ws_rpc is not None and not self._ws_rpc.closed:
+                ws_raw = self._ws_rpc
+                if self._ws_rpc_wrapped is ws_wrapped:
+                    self._ws_rpc = None
+                    self._ws_rpc_wrapped = None
+                if ws_raw is not None and not ws_raw.closed:
                     with contextlib.suppress(Exception):
-                        await self._ws_rpc.close()
-                self._ws_rpc = None
-                self._ws_rpc_wrapped = None
+                        await ws_raw.close()
                 if self._requested_transport != "auto":
                     raise
                 self._active_transport = "http-frame"

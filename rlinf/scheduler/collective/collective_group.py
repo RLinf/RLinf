@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
 _PKL_MAGIC = b"PKL1"
 _RLF_MAGIC = b"RLF1"
-_COLLECTIVE_WIRE_CODEC = BinaryFrameCodec(compression="none")
+_COLLECTIVE_WIRE_CODEC = BinaryFrameCodec(compression="none", strict_types=True)
 _COLLECTIVE_WIRE_CODEC.register_dataclass(TensorCompressionWireMetadata)
 _COLLECTIVE_WIRE_CODEC.register_dataclass(TensorPlaceholder)
 
@@ -1298,12 +1298,21 @@ class CollectiveGroup:
             return self._recv(tensor, device=device, comm_id=comm_id)
 
     def _send(
-        self, tensor: torch.Tensor, device: str, comm_id: int, async_op: bool = False
+        self,
+        tensor: torch.Tensor,
+        device: str,
+        comm_id: int,
+        async_op: bool = False,
+        sync_ack: bool = False,
     ):
         """Wrap the actual send operation to hide internal API changes."""
         channel_id = comm_id % CollectiveGroup.POOL_SIZE
         return self._mc_group.send(
-            tensor=tensor, device=device, channel_id=channel_id, async_op=async_op
+            tensor=tensor,
+            device=device,
+            channel_id=channel_id,
+            async_op=async_op,
+            sync_ack=sync_ack,
         )
 
     def _recv(
@@ -2028,6 +2037,7 @@ class CollectiveGroup:
             torch.tensor(0, dtype=torch.long, device="cpu"),
             device=CollectiveGroup.CPU,
             comm_id=comm_id,
+            sync_ack=True,
         )
         Worker.torch_platform.ipc_collect()
 
@@ -2108,6 +2118,7 @@ class CollectiveGroup:
                     torch.tensor(0, dtype=torch.long, device="cpu"),
                     CollectiveGroup.CPU,
                     comm_id=comm_id,
+                    sync_ack=True,
                 )
                 Worker.torch_platform.ipc_collect()
             else:
@@ -2192,6 +2203,7 @@ class CollectiveGroup:
             torch.tensor(0, dtype=torch.long, device="cpu"),
             device=CollectiveGroup.CPU,
             comm_id=comm_id,
+            sync_ack=True,
         )
         Worker.torch_platform.ipc_collect()
 

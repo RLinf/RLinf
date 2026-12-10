@@ -181,29 +181,66 @@ def get_direct_backend(name: str) -> type[DirectTensorBackend]:
 
 
 def _pick_ephemeral_port(host: str) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((host, 0))
+    infos = socket.getaddrinfo(
+        host, 0, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+    )
+    family, socktype, proto, _, sockaddr = infos[0]
+    with socket.socket(family, socktype, proto) as sock:
+        sock.bind(sockaddr)
         return int(sock.getsockname()[1])
 
 
-def _accelerator_available() -> bool:
+def _current_device_type() -> str | None:
+    """Return the active accelerator torch device type, or ``None`` on CPU-only hosts."""
     accel = getattr(torch, "accelerator", None)
     if accel is not None and callable(getattr(accel, "is_available", None)):
         try:
-            return bool(accel.is_available())
+            if accel.is_available():
+                return str(accel.current_accelerator().type)
         except Exception:
-            return False
-    return False
+            pass
+    try:
+        accel_type = AcceleratorUtil.get_accelerator_type()
+        if accel_type != AcceleratorType.NO_ACCEL:
+            platform = AcceleratorUtil.get_torch_platform(accel_type)
+            if platform is not None and callable(
+                getattr(platform, "is_available", None)
+            ):
+                if platform.is_available():
+                    return AcceleratorUtil.get_device_type(accel_type)
+    except Exception:
+        pass
+    return None
+
+
+def _accelerator_available() -> bool:
+    return _current_device_type() is not None
+
+
+def _torch_platform_for(device_type: str) -> Any | None:
+    mod = getattr(torch, device_type, None)
+    if mod is not None:
+        return mod
+    try:
+        accel_type = AcceleratorUtil.get_accelerator_type()
+        if accel_type != AcceleratorType.NO_ACCEL:
+            return AcceleratorUtil.get_torch_platform(accel_type)
+    except Exception:
+        pass
+    return None
 
 
 def _set_current_device(device: torch.device) -> None:
-    if device.type == "cpu":
+    if device.type == "cpu" or device.index is None:
         return
     accel = getattr(torch, "accelerator", None)
     if accel is not None and callable(getattr(accel, "set_device_index", None)):
-        accel.set_device_index(device.index or 0)
-        return
-    mod = getattr(torch, device.type, None)
+        try:
+            accel.set_device_index(device.index)
+            return
+        except Exception:
+            pass
+    mod = _torch_platform_for(device.type)
     if mod is not None and callable(getattr(mod, "set_device", None)):
         mod.set_device(device)
 
@@ -213,9 +250,12 @@ def _sync_current_stream(device: torch.device) -> None:
         return
     accel = getattr(torch, "accelerator", None)
     if accel is not None and callable(getattr(accel, "current_stream", None)):
-        accel.current_stream(device).synchronize()
-        return
-    mod = getattr(torch, device.type, None)
+        try:
+            accel.current_stream(device).synchronize()
+            return
+        except Exception:
+            pass
+    mod = _torch_platform_for(device.type)
     if mod is not None:
         if callable(getattr(mod, "current_stream", None)):
             mod.current_stream(device).synchronize()
@@ -226,17 +266,11 @@ def _sync_current_stream(device: torch.device) -> None:
 def ipc_collect(device: torch.device | str | None = None) -> None:
     """Trigger accelerator IPC handle reclamation when supported by the runtime."""
     dev_type = (
-        torch.device(device).type
-        if device is not None
-        else (
-            torch.accelerator.current_accelerator().type
-            if _accelerator_available()
-            else None
-        )
+        torch.device(device).type if device is not None else _current_device_type()
     )
     if not dev_type or dev_type == "cpu":
         return
-    mod = getattr(torch, dev_type, None)
+    mod = _torch_platform_for(dev_type)
     collect_fn = getattr(mod, "ipc_collect", None) if mod is not None else None
     if callable(collect_fn):
         collect_fn()
@@ -417,15 +451,21 @@ class TorchDistDirectChannel(DirectTensorChannel):
         if self._closed:
             raise RuntimeError("TorchDistDirectChannel is closed.")
         _set_current_device(self._device)
+        opts = dist.BroadcastOptions()
+        opts.rootRank = self._rank
+        opts.rootTensor = 0
+        staged: list[torch.Tensor] = []
         works = []
-        for idx, tensor in enumerate(tensors):
+        for tensor in tensors:
             t = tensor.detach()
             if t.device != self._device:
                 t = t.to(self._device, non_blocking=True)
             t = t.contiguous()
-            works.append(self._pg.send([t], self._peer_rank, idx))
+            staged.append(t)
+            works.append(self._pg.broadcast([t], opts))
         for work in works:
             work.wait()
+        staged.clear()
 
     def recv_tensors(
         self, specs: Sequence[tuple[torch.dtype, tuple[int, ...]]]
@@ -434,12 +474,15 @@ class TorchDistDirectChannel(DirectTensorChannel):
         if self._closed:
             raise RuntimeError("TorchDistDirectChannel is closed.")
         _set_current_device(self._device)
+        opts = dist.BroadcastOptions()
+        opts.rootRank = self._peer_rank
+        opts.rootTensor = 0
         outputs: list[torch.Tensor] = []
         works = []
-        for idx, (dtype, shape) in enumerate(specs):
+        for dtype, shape in specs:
             buf = torch.empty(shape, dtype=dtype, device=self._device)
             outputs.append(buf)
-            works.append(self._pg.recv([buf], self._peer_rank, idx))
+            works.append(self._pg.broadcast([buf], opts))
         for work in works:
             work.wait()
         return outputs
@@ -520,6 +563,11 @@ class IPCDirectChannel(DirectTensorChannel):
         hdr_buf = bytearray(_IPC_FRAME_HDR.size)
         _recv_exact_into_blocking(self._sock, memoryview(hdr_buf))
         (payload_len,) = _IPC_FRAME_HDR.unpack_from(hdr_buf, 0)
+        max_ipc_payload_bytes = 16 * 1024 * 1024
+        if payload_len > max_ipc_payload_bytes:
+            raise ValueError(
+                f"IPC handle frame size {payload_len} exceeds limit {max_ipc_payload_bytes}."
+            )
         body = bytearray(payload_len)
         _recv_exact_into_blocking(self._sock, memoryview(body))
         handles = msgpack.unpackb(body, raw=False)
@@ -527,6 +575,17 @@ class IPCDirectChannel(DirectTensorChannel):
             raise ValueError(
                 f"IPC tensor count mismatch: expected {len(specs)}, got {len(handles)}."
             )
+        for idx, (handle, (expected_dtype, expected_shape)) in enumerate(
+            zip(handles, specs)
+        ):
+            actual_dtype = wire_name_to_dtype(str(handle["dtype"]))
+            actual_shape = tuple(int(d) for d in handle["size"])
+            if actual_dtype != expected_dtype or actual_shape != tuple(expected_shape):
+                raise ValueError(
+                    f"IPC tensor {idx} spec mismatch: expected "
+                    f"({expected_dtype}, {tuple(expected_shape)}), "
+                    f"got ({actual_dtype}, {actual_shape})."
+                )
         outputs = [unpack_ipc_tensor(h, self._device) for h in handles]
         _send_chunks_blocking(self._sock, [b"\x01"])
         ipc_collect(self._device)
@@ -639,6 +698,14 @@ class NCCLDirectBackend(CCLDirectBackend):
     def probe(cls) -> DirectBackendInfo:
         """Report whether NCCL/RCCL direct GPU transport is available."""
         info = super().probe()
+        _accel_type, ccl_backend = _detect_host_ccl()
+        if ccl_backend != "nccl":
+            return DirectBackendInfo(
+                name="nccl",
+                available=False,
+                supports_gpu=True,
+                reason=f"host CCL backend is {ccl_backend!r}, not 'nccl'",
+            )
         return DirectBackendInfo(
             name="nccl",
             available=info.available,
@@ -654,9 +721,8 @@ class IPCDirectBackend(DirectTensorBackend):
     @classmethod
     def probe(cls) -> DirectBackendInfo:
         """Report whether CUDA/ROCm accelerator IPC is available on this host."""
-        has_accel = _accelerator_available()
-        dev_type = torch.accelerator.current_accelerator().type if has_accel else None
-        available = bool(has_accel and dev_type == "cuda")
+        dev_type = _current_device_type()
+        available = dev_type == "cuda"
         reason = (
             None
             if available
@@ -681,11 +747,7 @@ class IPCDirectBackend(DirectTensorBackend):
     ) -> IPCDirectChannel:
         """Connect a 2-peer control socket and return an :class:`IPCDirectChannel`."""
         if device is None:
-            dev_type = (
-                torch.accelerator.current_accelerator().type
-                if _accelerator_available()
-                else "cuda"
-            )
+            dev_type = _current_device_type() or "cuda"
             dev = torch.device(f"{dev_type}:0")
         else:
             dev = torch.device(device)
