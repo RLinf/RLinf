@@ -173,7 +173,7 @@ algorithm
    * - ``algorithm.loss_type``
      - 策略损失类型（如 ``ppo``）。
    * - ``algorithm.loss_agg_func``
-     - token 损失的聚合方式（如 ``token-mean``）。
+     - token 损失的聚合方式：``token-mean`` 按整个 minibatch 的全局有效 token 总数等权平均（静态批与动态批口径一致），``seq-mean-token-mean`` 按每条序列等权平均。
    * - ``algorithm.kl_beta``
      - 加入到奖励中的 KL 权重。
    * - ``algorithm.kl_penalty_type``
@@ -195,7 +195,7 @@ algorithm
    * - ``algorithm.early_stop_imp_ratio``
      - 当重要性比超出阈值时提前终止本次更新。
    * - ``algorithm.use_valid_token_scale``
-     - 按全局有效 token 数归一化微批 Loss（推理与 Agent 任务的 Megatron 与 FSDP 均支持；``runner.task_type: "embodied"`` 不支持）。启用时需配合 ``algorithm.loss_agg_func: "token-mean"`` 且 ``algorithm.loss_scales`` 为空；``critic.use_critic_model: true`` 也不能与非空 ``algorithm.loss_scales`` 同时使用。
+     - 在流式 pipeline 模式下按固定 token 预算缩放微批 Loss，并在多智能体 ``pack_traj`` 下重置折叠倍率（非流式且无行级缩放的 ``token-mean`` 已默认按全局有效 token 数归一化）。推理与 Agent 任务的 Megatron 与 FSDP 均支持，``runner.task_type: "embodied"`` 不支持；启用时需配合 ``algorithm.loss_agg_func: "token-mean"`` 且 ``algorithm.loss_scales`` 为空（开启 ``critic.use_critic_model: true`` 同样要求该列表为空）。
    * - ``algorithm.sampling_params.do_sample``
      - False 时使用贪心解码。
    * - ``algorithm.sampling_params.temperature``

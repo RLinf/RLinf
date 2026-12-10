@@ -300,7 +300,7 @@ LLM actor、Agent actor 与 Megatron critic 支持 ``token-mean``、\ ``seq-mean
 
        return _agg
 
-开启 ``runner.enable_dynamic_batch_size: True`` 后，4 种内置聚合器会自动适配变长微批的归一化；用 ``@register_loss_agg`` 注册的自定义聚合器按原样调用，不做自动重缩放。自定义聚合器若要配合动态批使用，需自行保证不同微批划分下的缩放一致性；``algorithm.use_valid_token_scale: True`` 仅适用于内置 ``token-mean``。
+4 种内置聚合器在静态批与动态批下保持一致的优化目标（``token-mean`` 按跨微批与 DP rank 的全局有效 token 总数归一化，``seq-mean-*`` 按序列等权归一化）；用 ``@register_loss_agg`` 注册的自定义聚合器按原样调用，不做自动重缩放。自定义聚合器若要配合动态批使用，需自行保证不同微批划分下的缩放一致性；``algorithm.use_valid_token_scale: True`` 仅适用于内置 ``token-mean``。
 
 在本地 CPU 上直接验证 Loss 与聚合函数（无需启动 Ray）：
 

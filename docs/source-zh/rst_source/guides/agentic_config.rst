@@ -28,9 +28,9 @@ runner
 
 .. dropdown:: 动态批下的 Loss 归一化口径与配置约束
 
-   动态批会把不同条数、不同有效长度的序列打进同一个微批，直接对各微批求平均会放大短微批或长序列的权重。4 种内置 ``algorithm.loss_agg_func`` 会在动态批下自动补齐归一化：
+   动态批会把不同条数、不同有效长度的序列打进同一个微批，直接对各微批求平均会放大短微批或长序列的权重。4 种内置 ``algorithm.loss_agg_func`` 在静态批与动态批下保持同一优化目标：
 
-   - **单轮训练与 critic**：``token-mean`` 按整个 minibatch（跨微批与 DP rank）的有效 token 总数等权平均，与 ``algorithm.use_valid_token_scale: True`` 一致；``seq-mean-*`` 按序列等权，与单序列静态批一致。单轮训练若想在动态批下保持按序列等权，设置 ``algorithm.loss_agg_func: "seq-mean-token-mean"``。
+   - **单轮训练与 critic**：``token-mean`` 在静态批与动态批下均按整个 minibatch（跨微批与 DP rank）的有效 token 总数等权平均；``seq-mean-*`` 按序列等权平均。若需要按序列等权的标准 GRPO 口径，设置 ``algorithm.loss_agg_func: "seq-mean-token-mean"``。
    - **多智能体逐行归一化**：配置了非空 ``algorithm.loss_scales``，或保留默认 ``actor.pack_traj: True`` 且未启用 critic 时，保持逐行归一化（与静态 ``micro_batch_size: 1`` 一致），避免按 agent、按轮次及折叠轮次的权重在合批后失真。
    - **多智能体均匀 token 加权**：若希望开启轨迹折叠后与未折叠配置保持一致的均匀动作 token 权重，将 ``algorithm.loss_scales`` 置空并开启 ``algorithm.use_valid_token_scale: True``，系统会自动重置折叠倍率。
    - **互斥配置校验**：开启 ``algorithm.use_valid_token_scale: True`` 必须配合 ``algorithm.loss_agg_func: "token-mean"``、非具身 ``runner.task_type`` 以及空 ``algorithm.loss_scales``；开启 ``critic.use_critic_model: True`` 同样要求该列表为空。

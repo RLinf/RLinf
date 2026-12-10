@@ -456,8 +456,8 @@ class MegatronWorker(MegatronModelManager, Worker):
         """Return the response-token mask used to count valid minibatch tokens."""
         return batch["response_mask"][:, -self.response_len :]
 
-    def _preserve_row_mean_under_dynamic_batch(self) -> bool:
-        """Whether ``token-mean`` dynamic batches normalize per sequence."""
+    def _preserve_row_mean(self) -> bool:
+        """Whether ``token-mean`` batches normalize per sequence."""
         return False
 
     def _build_microbatch_loss_context(
@@ -484,7 +484,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                 else None
             ),
             get_response_mask=self._get_response_loss_mask,
-            preserve_row_mean=self._preserve_row_mean_under_dynamic_batch(),
+            preserve_row_mean=self._preserve_row_mean(),
             torch_platform=self.torch_platform,
         )
 

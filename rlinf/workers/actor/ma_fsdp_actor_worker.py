@@ -111,7 +111,7 @@ class MAFSDPActor(FSDPActor):
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
         return False
 
-    def _preserve_row_mean_under_dynamic_batch(self) -> bool:
+    def _preserve_row_mean(self) -> bool:
         """Keep per-row normalization when row-level or pack-traj scaling is active.
 
         ``pack_traj_batch`` injects per-turn ``masked_count_all / masked_counts[i]``

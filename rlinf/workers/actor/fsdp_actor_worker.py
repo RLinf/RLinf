@@ -703,8 +703,8 @@ class FSDPActor(FSDPModelManager, Worker):
         """Return the response-token mask used by FSDP losses and metrics."""
         return m_batch["response_mask"][:, -self.response_len :]
 
-    def _preserve_row_mean_under_dynamic_batch(self) -> bool:
-        """Whether ``token-mean`` dynamic batches normalize per sequence."""
+    def _preserve_row_mean(self) -> bool:
+        """Whether ``token-mean`` batches normalize per sequence."""
         return False
 
     def _build_microbatch_loss_context(
@@ -724,7 +724,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 self.response_len * self.micro_batch_size if batch is None else None
             ),
             get_response_mask=self.get_response_loss_mask,
-            preserve_row_mean=self._preserve_row_mean_under_dynamic_batch(),
+            preserve_row_mean=self._preserve_row_mean(),
             torch_platform=self.torch_platform,
         )
 

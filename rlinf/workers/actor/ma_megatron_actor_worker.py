@@ -118,7 +118,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         """Whether a critic model supplies PPO targets for this actor."""
         return bool((self.cfg.get("critic") or {}).get("use_critic_model", False))
 
-    def _preserve_row_mean_under_dynamic_batch(self) -> bool:
+    def _preserve_row_mean(self) -> bool:
         """Keep per-row normalization when row-level or pack-traj scaling is active.
 
         ``pack_traj_batch`` injects per-turn ``masked_count_all / masked_counts[i]``

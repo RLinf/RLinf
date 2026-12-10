@@ -662,9 +662,10 @@ class MicrobatchLossContext:
       ``num_microbatches / num_rows`` (matches ``mbs=1``).
     - ``"token_mean"``: rescale loss and loss metrics by
       ``mask.bool().sum() / global_valid_tokens * dp_world_size * num_microbatches``
-      so token-mean objectives stay unbiased across variable microbatches and
-      DP ranks (used by ``use_valid_token_scale=True`` and unscaled dynamic
-      ``token-mean``).
+      so ``token-mean`` objectives stay unbiased and invariant across static
+      micro-batches, dynamic packing, and DP ranks (used for full-minibatch
+      ``token-mean`` when ``preserve_row_mean=False``, and whenever
+      ``use_valid_token_scale=True``).
     - ``"passthrough"``: keep aggregator and loss scale unchanged.
     """
 
@@ -769,19 +770,24 @@ def build_microbatch_loss_context(
             dp_world_size=dp_world_size,
             weight_token_metrics=weight_token_metrics,
         )
+    if (
+        num_rows > 0
+        and (num_microbatches > 1 or dp_world_size > 1)
+        and loss_agg_func is masked_mean
+        and not preserve_row_mean
+    ):
+        return MicrobatchLossContext(
+            agg_func=loss_agg_func,
+            mode="token_mean",
+            num_microbatches=num_microbatches,
+            num_rows=num_rows,
+            global_valid_tokens=_resolve_global_valid_tokens(
+                global_valid_tokens, "Token-mean normalization"
+            ),
+            dp_world_size=dp_world_size,
+            weight_token_metrics=weight_token_metrics,
+        )
     if enable_dynamic_batch_size and num_rows > 0:
-        if loss_agg_func is masked_mean and not preserve_row_mean:
-            return MicrobatchLossContext(
-                agg_func=loss_agg_func,
-                mode="token_mean",
-                num_microbatches=num_microbatches,
-                num_rows=num_rows,
-                global_valid_tokens=_resolve_global_valid_tokens(
-                    global_valid_tokens, "Dynamic token-mean normalization"
-                ),
-                dp_world_size=dp_world_size,
-                weight_token_metrics=weight_token_metrics,
-            )
         packed_agg_func = get_packed_row_sum_agg_func(loss_agg_func)
         if packed_agg_func is not None:
             return MicrobatchLossContext(

@@ -14,9 +14,11 @@
 
 """Tests for FSDP meshes, wrapping, precision policies, and optimizer dtypes."""
 
+import copy
 import logging
 import os
 import socket
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 
 import pytest
@@ -5971,58 +5973,76 @@ def test_fsdp_streamed_adamw_rejects_conflicting_configs():
         )
 
 
-def _make_ma_fsdp_actor(
-    dynamic: bool,
+_FSDP_CORE_METRIC_KEYS = (
+    "actor/final_loss",
+    "actor/policy_loss",
+    "actor/policy_loss_abs",
+    "actor/kl_loss",
+    "actor/entropy_loss",
+    "actor/ratio",
+    "actor/ratio_abs",
+    "actor/approx_kl",
+    "actor/clip_fraction",
+)
+
+
+@contextmanager
+def _cpu_gloo_pg(tmp_path, name: str, monkeypatch=None):
+    if monkeypatch is not None:
+        monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+        monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / name}", rank=0, world_size=1
+    )
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
+def _assert_fsdp_parity(
+    actual_m, expected_m, actual_g, expected_g, keys, *, scale: float = 1.0
+):
+    for key in keys:
+        torch.testing.assert_close(
+            actual_m[key], expected_m[key] * scale, atol=1e-5, rtol=1e-5
+        )
+    for g_act, g_exp in zip(actual_g, expected_g, strict=True):
+        torch.testing.assert_close(g_act, g_exp * scale, atol=1e-5, rtol=1e-5)
+
+
+def _finalize_fsdp_actor(
+    actor,
     state_dict: dict,
     *,
-    aggregation: str = "token-mean",
-    use_valid_token_scale: bool = False,
-    loss_scales: list[str] | None = None,
-    pack_traj: bool = True,
-    calculate_entropy: bool = True,
-    kl_beta: float = 0.1,
-    max_tokens_per_mbs: int = 18,
-    wrap_ddp: bool = False,
+    aggregation: str,
+    calculate_entropy: bool,
+    kl_beta: float,
+    wrap_ddp: bool,
+    algo_cfg_for_agg: dict,
+    default_norm_constant: int | None = None,
 ):
     from torch.nn.parallel import DistributedDataParallel
 
-    from rlinf.algorithms.registry import get_loss_scales
     from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
     from rlinf.utils.utils import get_loss_agg_func
 
-    actor = _multi_turn_actor(dynamic)
-    actor._timer_metrics = {}
-    actor._accelerator_type = None
+    actor._timer_metrics, actor._accelerator_type = {}, None
     actor.model.load_state_dict(state_dict)
     if wrap_ddp:
         actor.model = DistributedDataParallel(actor.model)
     actor.task_type = "reasoning"
-    actor.micro_batch_size = 1
-    actor.max_tokens_per_mbs = max_tokens_per_mbs
     actor.calculate_entropy = actor.calculate_entropy_loss = calculate_entropy
-    actor.kl_beta = kl_beta
-    actor.kl_penalty_type = "low_var_kl"
+    actor.kl_beta, actor.kl_penalty_type = kl_beta, "low_var_kl"
     actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
     actor._strategy = FSDPStrategy(
         OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": wrap_ddp}}),
         1,
     )
-    actor.cfg.actor.pack_traj = pack_traj
-    actor.pack_traj = pack_traj
-    actor.loss_scale_fns = get_loss_scales(list(loss_scales or ()))
-    actor.cfg.algorithm.update(
-        {
-            "ratio_clip_eps": 0.2,
-            "loss_type": "actor",
-            "loss_agg_func": aggregation,
-            "entropy_bonus": 0.03 if calculate_entropy else 0.0,
-            "use_valid_token_scale": use_valid_token_scale,
-            "loss_scales": list(loss_scales or ()),
-        }
-    )
     actor.loss_agg_func = get_loss_agg_func(
         aggregation,
-        algorithm_cfg={"loss_agg_norm_constant": 16.0},
+        algorithm_cfg=algo_cfg_for_agg,
+        default_norm_constant=default_norm_constant,
     )
     actor.optimizer = torch.optim.SGD(actor.model.parameters(), lr=0.0)
     actor.lr_sched_sync_with_optim = False
@@ -6036,95 +6056,85 @@ def _make_ma_fsdp_actor(
     return actor, captured_grads
 
 
-@pytest.mark.parametrize(
-    "aggregation",
-    [
-        "token-mean",
-        "seq-mean-token-mean",
-        "seq-mean-token-sum",
-        "seq-mean-token-sum-norm",
-    ],
-)
-def test_ma_fsdp_dynamic_batch_training_step_matches_mbs1(
-    tmp_path, monkeypatch, aggregation
+def _make_ma_fsdp_actor(
+    dynamic: bool,
+    state_dict: dict,
+    *,
+    aggregation: str = "token-mean",
+    use_valid_token_scale: bool = False,
+    loss_scales: list[str] | None = None,
+    pack_traj: bool = True,
+    calculate_entropy: bool = True,
+    kl_beta: float = 0.1,
+    max_tokens_per_mbs: int = 18,
+    wrap_ddp: bool = False,
 ):
-    import copy
+    from rlinf.algorithms.registry import get_loss_scales
 
+    actor = _multi_turn_actor(dynamic)
+    actor.micro_batch_size, actor.max_tokens_per_mbs = 1, max_tokens_per_mbs
+    actor.cfg.actor.pack_traj = actor.pack_traj = pack_traj
+    scales = list(loss_scales or ())
+    actor.loss_scale_fns = get_loss_scales(scales)
+    actor.cfg.algorithm.update(
+        {
+            "ratio_clip_eps": 0.2,
+            "loss_type": "actor",
+            "loss_agg_func": aggregation,
+            "entropy_bonus": 0.03 if calculate_entropy else 0.0,
+            "use_valid_token_scale": use_valid_token_scale,
+            "loss_scales": scales,
+        }
+    )
+    return _finalize_fsdp_actor(
+        actor,
+        state_dict,
+        aggregation=aggregation,
+        calculate_entropy=calculate_entropy,
+        kl_beta=kl_beta,
+        wrap_ddp=wrap_ddp,
+        algo_cfg_for_agg={"loss_agg_norm_constant": 16.0},
+    )
+
+
+def _seed_ma_fsdp_batch(
+    raw: dict,
+    base_actor,
+    *,
+    adv_vals: list[float],
+    row_shifts: list[float],
+    ref_shifts: list[float] | None = None,
+    apply_scales: bool = False,
+    strip_extra: bool = True,
+    rollout_gap: bool = False,
+):
     from rlinf.algorithms.loss_scales import agent_scale, group_scale, turn_scale
-    from rlinf.scheduler import Worker
 
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
-
-    # Reuse _multi_turn_batch() (lengths 1, 5, 9, 14; 1 dummy + 3 real rows) so
-    # max_tokens_per_mbs=18 packs them into 2 uneven microbatches ([14], [1, 5, 9]).
-    raw = _multi_turn_batch()
-    raw["extra:idx_to_sub_traj"] = torch.tensor([0, 0, 0, 1])
-    raw["advantages"] = [
-        m.float() * val for m, val in zip(raw["response_mask"], [0.0, 0.8, -0.5, -0.5])
-    ]
+    raw["advantages"] = [m.float() * v for m, v in zip(raw["response_mask"], adv_vals)]
     raw["loss_scales"] = [m.float() for m in raw["response_mask"]]
-    ctx = {
-        "folding_scale": [],
-        "enable_scale_of_group": False,
-        "actor_global_batch_size": 2,
-        "data_parallel_world_size": 1,
-    }
-    for fn in (group_scale, agent_scale, turn_scale):
-        raw = fn(ctx, raw)
-    for k in list(raw.keys()):
-        if k == "idx_to_traj" or k.startswith("extra:"):
+    if apply_scales:
+        raw["extra:idx_to_sub_traj"] = torch.tensor([0, 0, 0, 1])
+        ctx = {
+            "folding_scale": [],
+            "enable_scale_of_group": False,
+            "actor_global_batch_size": 2,
+            "data_parallel_world_size": 1,
+        }
+        for fn in (group_scale, agent_scale, turn_scale):
+            raw = fn(ctx, raw)
+    if strip_extra:
+        for k in [k for k in raw if k == "idx_to_traj" or k.startswith("extra:")]:
             raw.pop(k)
-
-    base_actor = _multi_turn_actor(False)
-    base_state = copy.deepcopy(base_actor.model.state_dict())
     with torch.no_grad():
         old = base_actor.forward_batch(raw)
-    # Row-varying shifts: row 1 (2 tokens, adv>0) exceeds ratio_clip_eps=0.2;
-    # rows 2 (5 tokens) and 3 (9 tokens) stay unclipped with distinct ratios/KLs.
-    row_shifts = [0.0, -0.35, 0.04, -0.12]
-    ref_shifts = [0.0, 0.12, 0.06, 0.15]
     raw["recomputed_logprobs"] = [r + s for r, s in zip(old, row_shifts)]
-    raw["rollout_logprobs"] = [r + s for r, s in zip(old, row_shifts)]
-    raw["ref_logprobs"] = [r - s for r, s in zip(old, ref_shifts)]
-
-    loss_scales = ["group_level", "agent_level", "turn_level"]
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'pg'}", rank=0, world_size=1
-    )
-    try:
-        ref_actor, ref_grads = _make_ma_fsdp_actor(
-            False, base_state, aggregation=aggregation, loss_scales=loss_scales
-        )
-        dyn_actor, dyn_grads = _make_ma_fsdp_actor(
-            True, base_state, aggregation=aggregation, loss_scales=loss_scales
-        )
-
-        ref_metrics = ref_actor.training_step(copy.deepcopy(raw))
-        dyn_metrics = dyn_actor.training_step(copy.deepcopy(raw))
-
-        assert ref_actor.gradient_accumulation == 4
-        assert dyn_actor.gradient_accumulation == 2
-        assert dyn_metrics["actor/clip_fraction"] == pytest.approx(2.0 / 16.0, abs=1e-5)
-
-        for key in (
-            "actor/final_loss",
-            "actor/policy_loss",
-            "actor/policy_loss_abs",
-            "actor/kl_loss",
-            "actor/entropy_loss",
-            "actor/ratio",
-            "actor/ratio_abs",
-            "actor/approx_kl",
-            "actor/clip_fraction",
-        ):
-            torch.testing.assert_close(
-                dyn_metrics[key], ref_metrics[key], atol=1e-5, rtol=1e-5
-            )
-        for g_dyn, g_ref in zip(dyn_grads, ref_grads, strict=True):
-            torch.testing.assert_close(g_dyn, g_ref, atol=1e-5, rtol=1e-5)
-    finally:
-        dist.destroy_process_group()
+    raw["rollout_logprobs"] = [
+        r + s + (0.10 + 0.05 * i if rollout_gap else 0.0)
+        for i, (r, s) in enumerate(zip(old, row_shifts))
+    ]
+    if ref_shifts is not None:
+        raw["ref_logprobs"] = [r - s for r, s in zip(old, ref_shifts)]
+    return raw
 
 
 def _build_folded_ma_fsdp_batch(base_actor):
@@ -6144,175 +6154,123 @@ def _build_folded_ma_fsdp_batch(base_actor):
         is_end=[False, True, True],
         rewards=[1.0, 1.0, 0.0],
     ).to_actor_batch()
-    folded["advantages"] = [
-        m.float() * v for m, v in zip(folded["response_mask"], [1.0, 1.0, -0.8])
-    ]
-    folded["loss_scales"] = [m.float() for m in folded["response_mask"]]
-    with torch.no_grad():
-        old_f = base_actor.forward_batch(folded)
-    shifts = [-0.35, 0.05, 0.08]
-    folded["recomputed_logprobs"] = [r + s for r, s in zip(old_f, shifts)]
-    folded["rollout_logprobs"] = [r + s for r, s in zip(old_f, shifts)]
-    return folded
+    return _seed_ma_fsdp_batch(
+        folded,
+        base_actor,
+        adv_vals=[1.0, 1.0, -0.8],
+        row_shifts=[-0.35, 0.05, 0.08],
+        strip_extra=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "aggregation",
+    [
+        "token-mean",
+        "seq-mean-token-mean",
+        "seq-mean-token-sum",
+        "seq-mean-token-sum-norm",
+    ],
+)
+def test_ma_fsdp_dynamic_batch_training_step_matches_mbs1(
+    tmp_path, monkeypatch, aggregation
+):
+    base_actor = _multi_turn_actor(False)
+    base_state = copy.deepcopy(base_actor.model.state_dict())
+    # _multi_turn_batch() (lengths 1, 5, 9, 14) packs into 2 uneven MBs.
+    raw = _seed_ma_fsdp_batch(
+        _multi_turn_batch(),
+        base_actor,
+        adv_vals=[0.0, 0.8, -0.5, -0.5],
+        row_shifts=[0.0, -0.35, 0.04, -0.12],
+        ref_shifts=[0.0, 0.12, 0.06, 0.15],
+        apply_scales=True,
+    )
+    scales = ["group_level", "agent_level", "turn_level"]
+    with _cpu_gloo_pg(tmp_path, "ma_dyn_pg", monkeypatch):
+        ref_actor, ref_grads = _make_ma_fsdp_actor(
+            False, base_state, aggregation=aggregation, loss_scales=scales
+        )
+        dyn_actor, dyn_grads = _make_ma_fsdp_actor(
+            True, base_state, aggregation=aggregation, loss_scales=scales
+        )
+        ref_m = ref_actor.training_step(copy.deepcopy(raw))
+        dyn_m = dyn_actor.training_step(copy.deepcopy(raw))
+        assert ref_actor.gradient_accumulation == 4
+        assert dyn_actor.gradient_accumulation == 2
+        assert dyn_m["actor/clip_fraction"] == pytest.approx(2.0 / 16.0, abs=1e-5)
+        _assert_fsdp_parity(dyn_m, ref_m, dyn_grads, ref_grads, _FSDP_CORE_METRIC_KEYS)
 
 
 def test_ma_fsdp_use_valid_token_scale_dynamic_batch(tmp_path, monkeypatch):
-    import copy
-
-    from rlinf.scheduler import Worker
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
-
-    raw = _multi_turn_batch()
-    raw["advantages"] = [
-        m.float() * val for m, val in zip(raw["response_mask"], [0.0, 1.0, -0.5, -1.0])
-    ]
-    raw["loss_scales"] = [m.float() for m in raw["response_mask"]]
-    for k in list(raw.keys()):
-        if k == "idx_to_traj" or k.startswith("extra:"):
-            raw.pop(k)
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
     base_actor = _multi_turn_actor(False)
     base_state = copy.deepcopy(base_actor.model.state_dict())
-    with torch.no_grad():
-        old = base_actor.forward_batch(raw)
-    row_shifts = [0.0, -0.35, 0.04, -0.12]
-    ref_shifts = [0.0, 0.12, 0.06, 0.15]
-    raw["recomputed_logprobs"] = [r + s for r, s in zip(old, row_shifts)]
-    raw["rollout_logprobs"] = [r + s for r, s in zip(old, row_shifts)]
-    raw["ref_logprobs"] = [r - s for r, s in zip(old, ref_shifts)]
-
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'ma_vts_pg'}", rank=0, world_size=1
+    raw = _seed_ma_fsdp_batch(
+        _multi_turn_batch(),
+        base_actor,
+        adv_vals=[0.0, 1.0, -0.5, -1.0],
+        row_shifts=[0.0, -0.35, 0.04, -0.12],
+        ref_shifts=[0.0, 0.12, 0.06, 0.15],
     )
-    try:
-        ref_actor, ref_grads = _make_ma_fsdp_actor(
-            False, base_state, use_valid_token_scale=True
-        )
-        dyn_vts_actor, dyn_vts_grads = _make_ma_fsdp_actor(
-            True, base_state, use_valid_token_scale=True
-        )
-        # Without loss_scales and without pack_traj, token-mean uses exact token-mean.
-        dyn_tok_actor, dyn_tok_grads = _make_ma_fsdp_actor(
-            True,
-            base_state,
-            use_valid_token_scale=False,
-            loss_scales=[],
-            pack_traj=False,
-        )
-        row_actor, _ = _make_ma_fsdp_actor(
-            True,
-            base_state,
-            use_valid_token_scale=False,
-            loss_scales=["group_level"],
-        )
 
-        ref_metrics = ref_actor.training_step(copy.deepcopy(raw))
-        dyn_vts_metrics = dyn_vts_actor.training_step(copy.deepcopy(raw))
-        dyn_tok_metrics = dyn_tok_actor.training_step(copy.deepcopy(raw))
-        row_metrics = row_actor.training_step(copy.deepcopy(raw))
+    with _cpu_gloo_pg(tmp_path, "ma_vts_pg", monkeypatch):
 
-        assert ref_actor.gradient_accumulation == 4
-        assert dyn_vts_actor.gradient_accumulation == 2
-        assert dyn_tok_actor.gradient_accumulation == 2
-        assert dyn_vts_metrics["actor/clip_fraction"] == pytest.approx(
-            2.0 / 16.0, abs=1e-5
+        def _run(dynamic: bool, batch_data: dict, **kw):
+            actor, grads = _make_ma_fsdp_actor(dynamic, base_state, **kw)
+            return (
+                actor.training_step(copy.deepcopy(batch_data)),
+                grads,
+                actor.gradient_accumulation,
+            )
+
+        ref_m, ref_grads, ref_ga = _run(False, raw, use_valid_token_scale=True)
+        dyn_vts_m, dyn_vts_g, vts_ga = _run(True, raw, use_valid_token_scale=True)
+        # Without loss_scales and pack_traj, token-mean uses exact token-mean.
+        dyn_tok_m, dyn_tok_g, tok_ga = _run(True, raw, loss_scales=[], pack_traj=False)
+        row_m, _, _ = _run(True, raw, loss_scales=["group_level"])
+
+        assert ref_ga == 4 and vts_ga == tok_ga == 2
+        assert dyn_vts_m["actor/clip_fraction"] == pytest.approx(2.0 / 16.0, abs=1e-5)
+        for dyn_m, dyn_g in ((dyn_vts_m, dyn_vts_g), (dyn_tok_m, dyn_tok_g)):
+            _assert_fsdp_parity(dyn_m, ref_m, dyn_g, ref_grads, _FSDP_CORE_METRIC_KEYS)
+        assert abs(dyn_vts_m["actor/final_loss"] - row_m["actor/final_loss"]) > 1e-2
+
+        # With pack_traj=True and empty loss_scales, pack_traj_batch weights cancel
+        # only under packed_row_sum (matching mbs=1).
+        packed = DynamicRolloutResult.pack_traj_batch(
+            {"folding_scale": [], "enable_scale_of_group": False},
+            _build_folded_ma_fsdp_batch(base_actor),
         )
-        for dyn_metrics, dyn_grads in (
-            (dyn_vts_metrics, dyn_vts_grads),
-            (dyn_tok_metrics, dyn_tok_grads),
-        ):
-            for key in (
-                "actor/final_loss",
-                "actor/policy_loss",
-                "actor/policy_loss_abs",
-                "actor/kl_loss",
-                "actor/entropy_loss",
-                "actor/ratio",
-                "actor/ratio_abs",
-                "actor/approx_kl",
-                "actor/clip_fraction",
-            ):
-                torch.testing.assert_close(
-                    dyn_metrics[key], ref_metrics[key], atol=1e-5, rtol=1e-5
-                )
-            for g_dyn, g_ref in zip(dyn_grads, ref_grads, strict=True):
-                torch.testing.assert_close(g_dyn, g_ref, atol=1e-5, rtol=1e-5)
-        assert (
-            abs(dyn_vts_metrics["actor/final_loss"] - row_metrics["actor/final_loss"])
-            > 1e-2
-        )
-
-        # With default pack_traj=True and empty loss_scales, pack_traj_batch injects
-        # per-turn masked_count_all / masked_counts[i] weights that cancel only under
-        # packed_row_sum (matching mbs=1); dynamic batching must keep parity with mbs=1.
-        from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-
-        folded = _build_folded_ma_fsdp_batch(base_actor)
-        scale_ctx = {"folding_scale": [], "enable_scale_of_group": False}
-        packed = DynamicRolloutResult.pack_traj_batch(scale_ctx, folded)
-        for k in list(packed.keys()):
-            if k == "idx_to_traj" or k.startswith("extra:"):
-                packed.pop(k)
+        for k in [k for k in packed if k == "idx_to_traj" or k.startswith("extra:")]:
+            packed.pop(k)
         assert len(packed["input_ids"]) == 2
-        ref_pack, ref_pack_g = _make_ma_fsdp_actor(
-            False,
-            base_state,
-            use_valid_token_scale=False,
-            loss_scales=[],
-            pack_traj=True,
-            calculate_entropy=False,
-            kl_beta=0.0,
-        )
-        dyn_pack, dyn_pack_g = _make_ma_fsdp_actor(
-            True,
-            base_state,
-            use_valid_token_scale=False,
-            loss_scales=[],
-            pack_traj=True,
-            calculate_entropy=False,
-            kl_beta=0.0,
-        )
-        ref_pack_m = ref_pack.training_step(copy.deepcopy(packed))
-        dyn_pack_m = dyn_pack.training_step(copy.deepcopy(packed))
-        assert dyn_pack.gradient_accumulation == 1
-        torch.testing.assert_close(
-            dyn_pack_m["actor/final_loss"],
-            ref_pack_m["actor/final_loss"],
-            atol=1e-5,
-            rtol=1e-5,
-        )
-        for g_d, g_r in zip(dyn_pack_g, ref_pack_g, strict=True):
-            torch.testing.assert_close(g_d, g_r, atol=1e-5, rtol=1e-5)
-    finally:
-        dist.destroy_process_group()
+        kw = {
+            "loss_scales": [],
+            "pack_traj": True,
+            "calculate_entropy": False,
+            "kl_beta": 0.0,
+        }
+        ref_pm, ref_pg, _ = _run(False, packed, **kw)
+        dyn_pm, dyn_pg, p_ga = _run(True, packed, **kw)
+        assert p_ga == 1
+        _assert_fsdp_parity(dyn_pm, ref_pm, dyn_pg, ref_pg, ("actor/final_loss",))
 
 
 def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkeypatch):
-    import copy
-    from contextlib import nullcontext
     from types import SimpleNamespace
-
-    from rlinf.algorithms.registry import get_loss_scales
-    from rlinf.scheduler import Worker
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
 
     base_actor = _multi_turn_actor(False)
     base_state = copy.deepcopy(base_actor.model.state_dict())
     folded = _build_folded_ma_fsdp_batch(base_actor)
 
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'ma_rt_pg'}", rank=0, world_size=1
-    )
-    try:
+    with _cpu_gloo_pg(tmp_path, "ma_rt_pg", monkeypatch):
 
         def _run(pack_traj: bool, loss_scales: list[str]):
             actor, grads = _make_ma_fsdp_actor(
-                dynamic=True,
-                state_dict=base_state,
+                True,
+                base_state,
                 use_valid_token_scale=True,
                 loss_scales=loss_scales,
                 pack_traj=pack_traj,
@@ -6329,62 +6287,42 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
                     "shuffle_rollout": False,
                 }
             )
-            actor.pack_traj = pack_traj
-            actor.loss_scale_fns = get_loss_scales(loss_scales)
             actor.lr_scheduler = SimpleNamespace(step=lambda: None)
-            actor.worker_timer = lambda *args, **kwargs: nullcontext()
-            actor._load_weight_and_optimizer = lambda: None
-            actor._compute_rollout_metrics = lambda b: None
-            actor.get_rollout_metrics_group = lambda b: None
+            actor.worker_timer = lambda *a, **kw: nullcontext()
+
+            def _noop(*a, **kw):
+                return None
+
+            actor._load_weight_and_optimizer = _noop
+            actor._compute_rollout_metrics = _noop
+            actor.get_rollout_metrics_group = _noop
             actor.get_step_batch = lambda ch: (copy.deepcopy(folded), [])
             seen_scales = []
-            orig_training_step = actor.training_step
+            orig_step = actor.training_step
 
-            def _capture_step(batch):
+            def _capture(batch):
                 seen_scales.extend(row.clone() for row in batch["loss_scales"])
-                return orig_training_step(batch)
+                return orig_step(batch)
 
-            actor.training_step = _capture_step
+            actor.training_step = _capture
             _, metrics_list = actor.run_training(input_channel=None)
             return metrics_list[0], grads, seen_scales
 
-        unpacked_m, unpacked_g, _ = _run(pack_traj=False, loss_scales=[])
-        packed_m, packed_g, packed_scales = _run(pack_traj=True, loss_scales=[])
+        unpacked_m, unpacked_g, _ = _run(False, [])
+        packed_m, packed_g, packed_scales = _run(True, [])
 
         # Post-pack reset makes pack_traj=True match pack_traj=False under VTS.
-        assert len(packed_scales) == 2
-        for scale_row, mask_row in zip(
-            packed_scales,
-            [
-                torch.tensor([0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1], dtype=torch.float32),
-                torch.tensor([0, 0, 1, 1], dtype=torch.float32),
-            ],
-            strict=True,
-        ):
+        expected_masks = [
+            torch.tensor([0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1], dtype=torch.float32),
+            torch.tensor([0, 0, 1, 1], dtype=torch.float32),
+        ]
+        for scale_row, mask_row in zip(packed_scales, expected_masks, strict=True):
             torch.testing.assert_close(scale_row, mask_row)
-        torch.testing.assert_close(
-            packed_m["actor/final_loss"],
-            unpacked_m["actor/final_loss"],
-            atol=1e-5,
-            rtol=1e-5,
-        )
-        for g_p, g_u in zip(packed_g, unpacked_g, strict=True):
-            torch.testing.assert_close(g_p, g_u, atol=1e-5, rtol=1e-5)
-
-        # Combining use_valid_token_scale=True with non-empty loss_scales fails fast.
-        with pytest.raises(ValueError, match="loss_scales"):
-            _run(pack_traj=True, loss_scales=["group_level"])
-        invalid_actor, _ = _make_ma_fsdp_actor(
-            dynamic=True,
-            state_dict=base_state,
-            use_valid_token_scale=True,
-            loss_scales=["group_level"],
-            pack_traj=False,
+        _assert_fsdp_parity(
+            packed_m, unpacked_m, packed_g, unpacked_g, ("actor/final_loss",)
         )
         with pytest.raises(ValueError, match="loss_scales"):
-            invalid_actor._build_microbatch_loss_context(folded, num_microbatches=1)
-    finally:
-        dist.destroy_process_group()
+            _run(True, ["group_level"])
 
 
 def _make_single_turn_fsdp_actor(
@@ -6401,36 +6339,17 @@ def _make_single_turn_fsdp_actor(
     log_logprob_diagnostics: bool = False,
     wrap_ddp: bool = False,
 ):
-    from contextlib import nullcontext
     from types import SimpleNamespace
 
-    from torch.nn.parallel import DistributedDataParallel
-
-    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
-    from rlinf.utils.utils import get_loss_agg_func
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
     actor = object.__new__(FSDPActor)
-    actor._timer_metrics = {}
-    actor._accelerator_type = None
     actor.torch_platform = torch.cpu
-    actor.enable_dynamic_batch_size = dynamic
-    actor.variable_seq_lengths = False
-    actor.max_tokens_per_mbs = max_tokens_per_mbs
-    actor.micro_batch_size = mbs
+    actor.enable_dynamic_batch_size, actor.variable_seq_lengths = dynamic, False
+    actor.max_tokens_per_mbs, actor.micro_batch_size = max_tokens_per_mbs, mbs
     actor.response_len = 6
-    actor.task_type = "reasoning"
     actor.tokenizer = SimpleNamespace(eos_token_id=0)
-    actor.amp_context = nullcontext()
-    actor.entropy_op_type = "torch"
-    actor.calculate_entropy = actor.calculate_entropy_loss = calculate_entropy
-    actor.kl_beta = kl_beta
-    actor.kl_penalty_type = "low_var_kl"
-    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
-    actor._strategy = FSDPStrategy(
-        OmegaConf.create({"fsdp_config": {"enable_gradient_accumulation": wrap_ddp}}),
-        1,
-    )
+    actor.amp_context, actor.entropy_op_type = nullcontext(), "torch"
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {
@@ -6447,27 +6366,19 @@ def _make_single_turn_fsdp_actor(
             "runner": {"seq_length": 12},
         }
     )
-    actor.loss_agg_func = get_loss_agg_func(
-        aggregation,
-        algorithm_cfg=actor.cfg.algorithm,
-        default_norm_constant=actor.response_len,
-    )
     torch.manual_seed(42)
     actor.model = _CausalLanguageModel()
-    actor.model.load_state_dict(state_dict)
     actor.model.train()
-    if wrap_ddp:
-        actor.model = DistributedDataParallel(actor.model)
-    actor.optimizer = torch.optim.SGD(actor.model.parameters(), lr=0.0)
-    actor.lr_sched_sync_with_optim = False
-    captured_grads = []
-
-    def _capture_step():
-        captured_grads.extend(p.grad.detach().clone() for p in actor.model.parameters())
-        return 0.0, [0.0]
-
-    actor.optimizer_step = _capture_step
-    return actor, captured_grads
+    return _finalize_fsdp_actor(
+        actor,
+        state_dict,
+        aggregation=aggregation,
+        calculate_entropy=calculate_entropy,
+        kl_beta=kl_beta,
+        wrap_ddp=wrap_ddp,
+        algo_cfg_for_agg=actor.cfg.algorithm,
+        default_norm_constant=actor.response_len,
+    )
 
 
 def _build_single_turn_fsdp_batch(
@@ -6483,20 +6394,18 @@ def _build_single_turn_fsdp_batch(
     attention_mask = torch.zeros((n, 12), dtype=torch.bool)
     response_mask = torch.zeros((n, 12), dtype=torch.bool)
     for i, (alen, rlen) in enumerate(zip(attn_lens, resp_lens)):
-        plen = alen - rlen
-        start = 6 - plen
+        start = 6 - (alen - rlen)
         input_ids[i, start : 6 + rlen] = (torch.arange(alen) + i) % 29 + 1
         attention_mask[i, start : 6 + rlen] = True
         response_mask[i, 6 : 6 + rlen] = True
     position_ids = torch.cumsum(attention_mask.long(), dim=-1) - 1
     position_ids.masked_fill_(~attention_mask, 0)
-    advantages = response_mask[:, -6:].float() * torch.tensor(adv_vals)[:, None]
     batch = {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
         "position_ids": position_ids,
         "response_mask": response_mask,
-        "advantages": advantages,
+        "advantages": response_mask[:, -6:].float() * torch.tensor(adv_vals)[:, None],
         "prompt_lengths": torch.tensor([a - r for a, r in zip(attn_lens, resp_lens)]),
         "response_lengths": torch.tensor(resp_lens),
     }
@@ -6506,14 +6415,31 @@ def _build_single_turn_fsdp_batch(
     with torch.no_grad():
         old_lp = seed_actor.forward_batch(batch, False)
     shift_col = torch.tensor(row_shifts, dtype=old_lp.dtype)[:, None]
-    ref_col = torch.tensor(ref_shifts, dtype=old_lp.dtype)[:, None]
-    rollout_gap = torch.tensor([0.10 + 0.05 * i for i in range(n)], dtype=old_lp.dtype)[
-        :, None
-    ]
-    batch["recomputed_logprobs"] = old_lp + shift_col
-    batch["rollout_logprobs"] = old_lp + shift_col + rollout_gap
-    batch["ref_logprobs"] = old_lp - ref_col
+    gap = torch.tensor([0.10 + 0.05 * i for i in range(n)], dtype=old_lp.dtype)[:, None]
+    batch.update(
+        {
+            "recomputed_logprobs": old_lp + shift_col,
+            "rollout_logprobs": old_lp + shift_col + gap,
+            "ref_logprobs": old_lp
+            - torch.tensor(ref_shifts, dtype=old_lp.dtype)[:, None],
+        }
+    )
     return batch
+
+
+def _default_st_fsdp_case():
+    torch.manual_seed(42)
+    base_state = copy.deepcopy(_CausalLanguageModel().state_dict())
+    # Uneven response lengths (1, 1, 2, 6): rows 0, 1 clip (2/10 = 0.2).
+    batch = _build_single_turn_fsdp_batch(
+        [4, 7, 8, 12],
+        [1, 1, 2, 6],
+        [1.0, -0.8, 0.4, -1.0],
+        [-0.35, 0.35, 0.05, -0.10],
+        [0.12, 0.06, 0.10, 0.08],
+        base_state,
+    )
+    return base_state, batch
 
 
 @pytest.mark.parametrize(
@@ -6528,167 +6454,78 @@ def _build_single_turn_fsdp_batch(
 def test_fsdp_actor_dynamic_batch_normalization(
     tmp_path, monkeypatch, aggregation, micro_batch_size, use_valid_token_scale
 ):
-    import copy
-
-    from rlinf.scheduler import Worker
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
-
-    torch.manual_seed(42)
-    base_state = copy.deepcopy(_CausalLanguageModel().state_dict())
-    # 4 single-turn sequences with uneven response lengths (1, 1, 2, 6):
-    # rows 0 and 1 clip (2/10 = 0.2), rows 2 and 3 stay unclipped.
-    batch = _build_single_turn_fsdp_batch(
-        attn_lens=[4, 7, 8, 12],
-        resp_lens=[1, 1, 2, 6],
-        adv_vals=[1.0, -0.8, 0.4, -1.0],
-        row_shifts=[-0.35, 0.35, 0.05, -0.10],
-        ref_shifts=[0.12, 0.06, 0.10, 0.08],
-        base_state=base_state,
-    )
-
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'pg'}", rank=0, world_size=1
-    )
-    try:
-        # Reference: mbs=1 for seq-mean-*; full minibatch (mbs=4) for token-mean
-        # regardless of micro_batch_size (no mbs=1 objective cliff).
-        ref_mbs = 1 if aggregation != "token-mean" else 4
+    base_state, batch = _default_st_fsdp_case()
+    with _cpu_gloo_pg(tmp_path, "st_dyn_pg", monkeypatch):
+        # Static mbs=1 matches dynamic batching across all aggregators (orthogonal).
         ref_actor, ref_grads = _make_single_turn_fsdp_actor(
-            False, ref_mbs, aggregation, use_valid_token_scale, base_state
+            False, 1, aggregation, use_valid_token_scale, base_state
         )
         dyn_actor, dyn_grads = _make_single_turn_fsdp_actor(
             True, micro_batch_size, aggregation, use_valid_token_scale, base_state
         )
-
-        ref_metrics = ref_actor.training_step(copy.deepcopy(batch))
-        dyn_metrics = dyn_actor.training_step(copy.deepcopy(batch))
-
+        ref_m = ref_actor.training_step(copy.deepcopy(batch))
+        dyn_m = dyn_actor.training_step(copy.deepcopy(batch))
         assert dyn_actor.gradient_accumulation < 4
-        assert dyn_metrics["actor/clip_fraction"] == pytest.approx(0.2, abs=1e-5)
-        assert ref_metrics["actor/rollout_train_kl"] > 0.0
-        for key in (
-            "actor/final_loss",
-            "actor/policy_loss",
-            "actor/policy_loss_abs",
-            "actor/entropy_loss",
-            "actor/kl_loss",
-            "actor/ratio",
-            "actor/ratio_abs",
-            "actor/approx_kl",
-            "actor/clip_fraction",
-            "actor/rollout_train_kl",
+        assert dyn_m["actor/clip_fraction"] == pytest.approx(0.2, abs=1e-5)
+        assert ref_m["actor/rollout_train_kl"] > 0.0
+        st_keys = (*_FSDP_CORE_METRIC_KEYS, "actor/rollout_train_kl")
+        _assert_fsdp_parity(dyn_m, ref_m, dyn_grads, ref_grads, st_keys)
+        if (
+            aggregation == "token-mean"
+            and micro_batch_size == 1
+            and not use_valid_token_scale
         ):
-            torch.testing.assert_close(
-                dyn_metrics[key], ref_metrics[key], atol=1e-5, rtol=1e-5
+            full_actor, full_grads = _make_single_turn_fsdp_actor(
+                False, 4, aggregation, False, base_state
             )
-        for g_dyn, g_ref in zip(dyn_grads, ref_grads, strict=True):
-            torch.testing.assert_close(g_dyn, g_ref, atol=1e-5, rtol=1e-5)
-    finally:
-        dist.destroy_process_group()
+            full_m = full_actor.training_step(copy.deepcopy(batch))
+            _assert_fsdp_parity(ref_m, full_m, ref_grads, full_grads, st_keys)
 
 
 def test_fsdp_actor_pipeline_iterator_loss_ctx(tmp_path, monkeypatch):
-    import copy
+    base_state, batch = _default_st_fsdp_case()
+    micros = [{k: v[i : i + 1].clone() for k, v in batch.items()} for i in range(4)]
 
-    from rlinf.scheduler import Worker
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
-
-    torch.manual_seed(42)
-    base_state = copy.deepcopy(_CausalLanguageModel().state_dict())
-    batch = _build_single_turn_fsdp_batch(
-        attn_lens=[4, 7, 8, 12],
-        resp_lens=[1, 1, 2, 6],
-        adv_vals=[1.0, -0.8, 0.4, -1.0],
-        row_shifts=[-0.35, 0.35, 0.05, -0.10],
-        ref_shifts=[0.12, 0.06, 0.10, 0.08],
-        base_state=base_state,
-    )
-    micro_batches = [
-        {k: v[i : i + 1].clone() for k, v in batch.items()} for i in range(4)
-    ]
-
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'pipe_pg'}", rank=0, world_size=1
-    )
-    try:
-        # 1) use_valid_token_scale=False: pipeline iterator matches static dict path,
-        #    including exact token-weighted clip_fraction (2/10 = 0.2).
+    # VTS=False pipeline uses passthrough (matching mbs=1 seq-mean-token-mean);
+    # VTS=True DP budget is verified in the cross-DP test.
+    with _cpu_gloo_pg(tmp_path, "pipe_pg", monkeypatch):
         dict_actor, dict_grads = _make_single_turn_fsdp_actor(
-            False, 1, "token-mean", False, base_state
+            False, 1, "seq-mean-token-mean", False, base_state
         )
         pipe_actor, pipe_grads = _make_single_turn_fsdp_actor(
             False, 1, "token-mean", False, base_state
         )
-        pipe_actor.total_batch_size_per_dp = 4
-        pipe_actor.n_mini_batches = 1
-
+        pipe_actor.total_batch_size_per_dp, pipe_actor.n_mini_batches = 4, 1
         dict_m = dict_actor.training_step(copy.deepcopy(batch))
-        pipe_m = pipe_actor.training_step(iter(copy.deepcopy(micro_batches)))
+        pipe_m = pipe_actor.training_step(iter(copy.deepcopy(micros)))
         assert pipe_m["actor/clip_fraction"] == pytest.approx(0.2, abs=1e-5)
-        for key in (
-            "actor/final_loss",
-            "actor/policy_loss",
-            "actor/entropy_loss",
-            "actor/kl_loss",
-            "actor/ratio",
-            "actor/approx_kl",
-            "actor/clip_fraction",
-            "actor/rollout_train_kl",
-        ):
-            torch.testing.assert_close(pipe_m[key], dict_m[key], atol=1e-5, rtol=1e-5)
-        for g_pipe, g_dict in zip(pipe_grads, dict_grads, strict=True):
-            torch.testing.assert_close(g_pipe, g_dict, atol=1e-5, rtol=1e-5)
-
-        # 2) use_valid_token_scale=True: pipeline scales by mask.sum() / (response_len * mbs),
-        #    matching full-batch token-mean scaled by (total_valid_tokens / (4 * response_len)).
-        vts_pipe, vts_pipe_grads = _make_single_turn_fsdp_actor(
-            False, 1, "token-mean", True, base_state
+        _assert_fsdp_parity(
+            pipe_m,
+            dict_m,
+            pipe_grads,
+            dict_grads,
+            (*_FSDP_CORE_METRIC_KEYS, "actor/rollout_train_kl"),
         )
-        vts_pipe.total_batch_size_per_dp = 4
-        vts_pipe.n_mini_batches = 1
-        full_actor, full_grads = _make_single_turn_fsdp_actor(
-            False, 4, "token-mean", False, base_state
-        )
-        vts_pipe_m = vts_pipe.training_step(iter(copy.deepcopy(micro_batches)))
-        full_m = full_actor.training_step(copy.deepcopy(batch))
-        budget_ratio = 10.0 / (4.0 * vts_pipe.response_len)
-        for key in (
-            "actor/final_loss",
-            "actor/policy_loss",
-            "actor/entropy_loss",
-            "actor/kl_loss",
-        ):
-            torch.testing.assert_close(
-                vts_pipe_m[key], full_m[key] * budget_ratio, atol=1e-5, rtol=1e-5
-            )
-        for key in ("actor/clip_fraction", "actor/rollout_train_kl"):
-            torch.testing.assert_close(
-                vts_pipe_m[key], full_m[key], atol=1e-5, rtol=1e-5
-            )
-        for g_pipe, g_full in zip(vts_pipe_grads, full_grads, strict=True):
-            torch.testing.assert_close(
-                g_pipe, g_full * budget_ratio, atol=1e-5, rtol=1e-5
-            )
-    finally:
-        dist.destroy_process_group()
 
 
-def _check_fsdp_cross_dp_dynamic_batch_parity(
-    rank: int, init_file: str, ref_path: str, use_valid_token_scale: bool
-):
-    from rlinf.scheduler import Worker
-
+def _check_fsdp_cross_dp_dynamic_batch_parity(rank: int, init_file: str, ref_path: str):
     payload = torch.load(ref_path, weights_only=False)
     base_state = payload["base_state"]
-    full_batch = payload["full_batch"]
-    ref_metrics = payload["ref_metrics"]
-    ref_grads = payload["ref_grads"]
+    ref_m, ref_g = payload["ref_metrics"], payload["ref_grads"]
     shard = slice(0, 4) if rank == 0 else slice(4, 8)
-    local_batch = {k: v[shard].clone() for k, v in full_batch.items()}
+    local_batch = {k: v[shard].clone() for k, v in payload["full_batch"].items()}
+    ma_local = {
+        k: ([t.clone() for t in v[shard]] if isinstance(v, list) else v[shard].clone())
+        for k, v in payload["ma_full_batch"].items()
+    }
+    st_keys = (*_FSDP_CORE_METRIC_KEYS, "actor/rollout_train_kl")
+    ma_keys = (
+        "actor/final_loss",
+        "actor/policy_loss",
+        "actor/kl_loss",
+        "actor/clip_fraction",
+        "actor/rollout_train_kl",
+    )
 
     with pytest.MonkeyPatch.context() as mp_ctx:
         mp_ctx.setattr(Worker, "torch_device_type", "cpu")
@@ -6701,133 +6538,27 @@ def _check_fsdp_cross_dp_dynamic_batch_parity(
             timeout=timedelta(seconds=60),
         )
         try:
-            # Wrap in real DDP with enable_gradient_accumulation=True so gradients
-            # sync through before_micro_batch -> model.no_sync() and DDP hooks.
-            actor, dp_grads = _make_single_turn_fsdp_actor(
-                dynamic=True,
-                mbs=2,
-                aggregation="token-mean",
-                valid_token_scale=use_valid_token_scale,
-                state_dict=base_state,
-                max_tokens_per_mbs=15,
-                wrap_ddp=True,
-            )
-            metrics = actor.training_step(local_batch)
-            # split_dynamic_batch_size syncs max microbatch count (3) across DP ranks.
-            assert actor.gradient_accumulation == 3
-
-            assert metrics["actor/clip_fraction"] == pytest.approx(2.0 / 14.0, abs=1e-5)
-            assert ref_metrics["actor/rollout_train_kl"] > 0.0
-            for key in (
-                "actor/final_loss",
-                "actor/policy_loss",
-                "actor/policy_loss_abs",
-                "actor/entropy_loss",
-                "actor/kl_loss",
-                "actor/ratio",
-                "actor/ratio_abs",
-                "actor/approx_kl",
-                "actor/clip_fraction",
-                "actor/rollout_train_kl",
-            ):
-                torch.testing.assert_close(
-                    metrics[key], ref_metrics[key], atol=1e-5, rtol=1e-5
-                )
-            for g_dp, g_ref in zip(dp_grads, ref_grads, strict=True):
-                torch.testing.assert_close(g_dp, g_ref, atol=1e-5, rtol=1e-5)
-
-            # Gloo token-count all_reduce must stay on CPU without querying torch_platform.
-            actor.torch_platform = None
-            ctx = actor._build_microbatch_loss_context(local_batch, num_microbatches=3)
-            assert ctx.global_valid_tokens.device.type == "cpu"
-            assert ctx.global_valid_tokens.item() == pytest.approx(14.0)
-
-            if use_valid_token_scale:
-                # Pipeline mode at DP=2 includes dp_world_size in the token budget
-                # (6 * 4 * 1 * 2 = 48.0), keeping loss and gradients DP-invariant.
-                pipe_actor, pipe_grads = _make_single_turn_fsdp_actor(
-                    dynamic=False,
-                    mbs=1,
-                    aggregation="token-mean",
-                    valid_token_scale=True,
-                    state_dict=base_state,
+            # 1) FSDPActor DP=2 under real DDP for VTS=False and True (3 vs 2 -> 3 MBs).
+            for use_vts in (False, True):
+                actor, dp_grads = _make_single_turn_fsdp_actor(
+                    True,
+                    2,
+                    "token-mean",
+                    use_vts,
+                    base_state,
+                    max_tokens_per_mbs=15,
                     wrap_ddp=True,
                 )
-                pipe_actor.total_batch_size_per_dp = 4
-                pipe_actor.n_mini_batches = 1
-                pipe_ctx = pipe_actor._build_microbatch_loss_context(
-                    None, num_microbatches=4
-                )
-                assert pipe_ctx.global_valid_tokens == pytest.approx(48.0)
-                micros = [
-                    {k: v[i : i + 1].clone() for k, v in local_batch.items()}
-                    for i in range(4)
-                ]
-                pipe_m = pipe_actor.training_step(iter(micros))
-                budget_ratio = 14.0 / 48.0
-                for key in (
-                    "actor/final_loss",
-                    "actor/policy_loss",
-                    "actor/entropy_loss",
-                    "actor/kl_loss",
-                ):
-                    torch.testing.assert_close(
-                        pipe_m[key],
-                        ref_metrics[key] * budget_ratio,
-                        atol=1e-5,
-                        rtol=1e-5,
-                    )
-                for key in ("actor/clip_fraction", "actor/rollout_train_kl"):
-                    torch.testing.assert_close(
-                        pipe_m[key],
-                        ref_metrics[key],
-                        atol=1e-5,
-                        rtol=1e-5,
-                    )
-                for g_p, g_ref in zip(pipe_grads, ref_grads, strict=True):
-                    torch.testing.assert_close(
-                        g_p, g_ref * budget_ratio, atol=1e-5, rtol=1e-5
-                    )
+                m = actor.training_step({k: v.clone() for k, v in local_batch.items()})
+                assert actor.gradient_accumulation == 3
+                assert m["actor/clip_fraction"] == pytest.approx(2.0 / 14.0, abs=1e-5)
+                _assert_fsdp_parity(m, ref_m, dp_grads, ref_g, st_keys)
 
-                # Isolated all-masked last microbatch on rank 1 stays finite under
-                # real DDP + enable_gradient_accumulation=True and matches global KL.
-                iso_local = {k: v.clone() for k, v in local_batch.items()}
-                if rank == 1:
-                    iso_local["response_mask"][2:] = False
-                iso_actor, iso_grads = _make_single_turn_fsdp_actor(
-                    dynamic=False,
-                    mbs=2,
-                    aggregation="token-mean",
-                    valid_token_scale=True,
-                    state_dict=base_state,
-                    wrap_ddp=True,
-                )
-                iso_m = iso_actor.training_step(iso_local)
-                for g in iso_grads:
-                    assert torch.isfinite(g).all()
-                assert iso_m["actor/rollout_train_kl"] > 0.0
-                torch.testing.assert_close(
-                    iso_m["actor/rollout_train_kl"],
-                    payload["iso_dp_rollout_train_kl"],
-                    atol=1e-5,
-                    rtol=1e-5,
-                )
-
-            # Verify MAFSDPActor DP=2 dynamic-batch parity with uneven local microbatch
-            # counts (rank 0 needs 3, rank 1 needs 2 -> synced to 3 across DP=2).
-            ma_full = payload["ma_full_batch"]
-            ma_local = {
-                k: (
-                    [t.clone() for t in v[shard]]
-                    if isinstance(v, list)
-                    else v[shard].clone()
-                )
-                for k, v in ma_full.items()
-            }
+            # 2) MAFSDPActor DP=2 ragged dynamic-batch parity (3 vs 2 -> 3 MBs).
             ma_actor, ma_grads = _make_ma_fsdp_actor(
-                dynamic=True,
-                state_dict=base_state,
-                use_valid_token_scale=use_valid_token_scale,
+                True,
+                base_state,
+                use_valid_token_scale=True,
                 loss_scales=[],
                 pack_traj=False,
                 calculate_entropy=False,
@@ -6835,39 +6566,74 @@ def _check_fsdp_cross_dp_dynamic_batch_parity(
                 max_tokens_per_mbs=15,
                 wrap_ddp=True,
             )
-            ma_metrics = ma_actor.training_step(ma_local)
+            ma_m = ma_actor.training_step(ma_local)
             assert ma_actor.gradient_accumulation == 3
-            for key in (
-                "actor/final_loss",
-                "actor/policy_loss",
-                "actor/kl_loss",
-                "actor/clip_fraction",
-                "actor/rollout_train_kl",
-            ):
+            _assert_fsdp_parity(
+                ma_m,
+                payload["ma_ref_metrics"],
+                ma_grads,
+                payload["ma_ref_grads"],
+                ma_keys,
+            )
+
+            # 3) Gloo token-count all_reduce stays on CPU without torch_platform.
+            actor.torch_platform = None
+            ctx = actor._build_microbatch_loss_context(local_batch, num_microbatches=3)
+            assert ctx.global_valid_tokens.device.type == "cpu"
+            assert ctx.global_valid_tokens.item() == pytest.approx(14.0)
+
+            # 4) Pipeline mode at DP=2 includes dp_world_size in token budget (48.0).
+            pipe_actor, pipe_grads = _make_single_turn_fsdp_actor(
+                False, 1, "token-mean", True, base_state, wrap_ddp=True
+            )
+            pipe_actor.total_batch_size_per_dp, pipe_actor.n_mini_batches = 4, 1
+            pipe_ctx = pipe_actor._build_microbatch_loss_context(None, 4)
+            assert pipe_ctx.global_valid_tokens == pytest.approx(48.0)
+            micros = [
+                {k: v[i : i + 1].clone() for k, v in local_batch.items()}
+                for i in range(4)
+            ]
+            pipe_m = pipe_actor.training_step(iter(micros))
+            _assert_fsdp_parity(
+                pipe_m,
+                ref_m,
+                pipe_grads,
+                ref_g,
+                (
+                    "actor/final_loss",
+                    "actor/policy_loss",
+                    "actor/entropy_loss",
+                    "actor/kl_loss",
+                ),
+                scale=14.0 / 48.0,
+            )
+            for key in ("actor/clip_fraction", "actor/rollout_train_kl"):
                 torch.testing.assert_close(
-                    ma_metrics[key],
-                    payload["ma_ref_metrics"][key],
-                    atol=1e-5,
-                    rtol=1e-5,
+                    pipe_m[key], ref_m[key], atol=1e-5, rtol=1e-5
                 )
-            for g_dp, g_ref in zip(ma_grads, payload["ma_ref_grads"], strict=True):
-                torch.testing.assert_close(g_dp, g_ref, atol=1e-5, rtol=1e-5)
+
+            # 5) Isolated all-masked last MB on rank 1 stays finite under DDP.
+            iso_local = {k: v.clone() for k, v in local_batch.items()}
+            if rank == 1:
+                iso_local["response_mask"][2:] = False
+            iso_actor, iso_grads = _make_single_turn_fsdp_actor(
+                False, 2, "token-mean", True, base_state, wrap_ddp=True
+            )
+            iso_m = iso_actor.training_step(iso_local)
+            assert all(torch.isfinite(g).all() for g in iso_grads)
+            torch.testing.assert_close(
+                iso_m["actor/rollout_train_kl"],
+                payload["iso_dp_rollout_train_kl"],
+                atol=1e-5,
+                rtol=1e-5,
+            )
         finally:
             dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("use_valid_token_scale", [False, True])
-def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(
-    tmp_path, monkeypatch, use_valid_token_scale
-):
-    import copy
-
+def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-    from rlinf.scheduler import Worker
     from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
 
     torch.manual_seed(42)
     base_state = copy.deepcopy(_CausalLanguageModel().state_dict())
@@ -6876,65 +6642,44 @@ def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(
     adv_vals = [1.0, -0.8, 0.4, -1.0, -0.6, 0.5, -0.4, 0.7]
     row_shifts = [-0.35, 0.35, 0.05, -0.10, 0.05, -0.05, 0.08, -0.08]
     ref_shifts = [0.12, 0.06, 0.10, 0.08, 0.05, 0.09, 0.04, 0.11]
-    # Rank 0 (rows 0..3): 10 valid tokens (2 clipped); Rank 1 (rows 4..7): 4 valid
-    # tokens (0 clipped). Cross-DP global_valid_tokens=14 and clip_fraction=2/14.
     full_batch = _build_single_turn_fsdp_batch(
-        attn_lens=attn_lens,
-        resp_lens=resp_lens,
-        adv_vals=adv_vals,
-        row_shifts=row_shifts,
-        ref_shifts=ref_shifts,
-        base_state=base_state,
+        attn_lens, resp_lens, adv_vals, row_shifts, ref_shifts, base_state
     )
     iso_dp_mask = full_batch["response_mask"][:, -6:].clone()
     iso_dp_mask[6:] = False
     iso_dp_rollout_train_kl = compute_rollout_train_kl(full_batch, iso_dp_mask).item()
 
-    ma_full_batch = DynamicRolloutResult(
-        num_sequence=8,
-        group_size=2,
-        idx_to_traj=list(range(8)),
-        input_ids=[
-            ((torch.arange(a) + i) % 29 + 1).tolist() for i, a in enumerate(attn_lens)
-        ],
-        prompt_lengths=[a - r for a, r in zip(attn_lens, resp_lens)],
-        response_lengths=resp_lens,
-        is_end=[True] * 8,
-        rewards=[1.0] * 8,
-    ).to_actor_batch()
-    for k in list(ma_full_batch.keys()):
-        if k == "idx_to_traj" or k.startswith("extra:"):
-            ma_full_batch.pop(k)
-    ma_full_batch["advantages"] = [
-        m.float() * v for m, v in zip(ma_full_batch["response_mask"], adv_vals)
-    ]
-    ma_full_batch["loss_scales"] = [m.float() for m in ma_full_batch["response_mask"]]
     ma_seed = _multi_turn_actor(False)
     ma_seed.model.load_state_dict(base_state)
-    with torch.no_grad():
-        ma_old = ma_seed.forward_batch(ma_full_batch)
-    ma_full_batch["recomputed_logprobs"] = [r + s for r, s in zip(ma_old, row_shifts)]
-    ma_full_batch["rollout_logprobs"] = [
-        r + s + (0.10 + 0.05 * i) for i, (r, s) in enumerate(zip(ma_old, row_shifts))
+    ma_ids = [
+        ((torch.arange(a) + i) % 29 + 1).tolist() for i, a in enumerate(attn_lens)
     ]
-    ma_full_batch["ref_logprobs"] = [r - s for r, s in zip(ma_old, ref_shifts)]
-
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'dp_ref_pg'}", rank=0, world_size=1
+    ma_full_batch = _seed_ma_fsdp_batch(
+        DynamicRolloutResult(
+            num_sequence=8,
+            group_size=2,
+            idx_to_traj=list(range(8)),
+            input_ids=ma_ids,
+            prompt_lengths=[a - r for a, r in zip(attn_lens, resp_lens)],
+            response_lengths=resp_lens,
+            is_end=[True] * 8,
+            rewards=[1.0] * 8,
+        ).to_actor_batch(),
+        ma_seed,
+        adv_vals=adv_vals,
+        row_shifts=row_shifts,
+        ref_shifts=ref_shifts,
+        rollout_gap=True,
     )
-    try:
+
+    with _cpu_gloo_pg(tmp_path, "dp_ref_pg", monkeypatch):
         ref_actor, ref_grads = _make_single_turn_fsdp_actor(
-            dynamic=False,
-            mbs=8,
-            aggregation="token-mean",
-            valid_token_scale=False,
-            state_dict=base_state,
+            False, 8, "token-mean", False, base_state
         )
         ref_metrics = ref_actor.training_step(copy.deepcopy(full_batch))
-
         ma_ref_actor, ma_ref_grads = _make_ma_fsdp_actor(
-            dynamic=False,
-            state_dict=base_state,
+            False,
+            base_state,
             use_valid_token_scale=True,
             loss_scales=[],
             pack_traj=False,
@@ -6942,8 +6687,6 @@ def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(
             kl_beta=0.05,
         )
         ma_ref_metrics = ma_ref_actor.training_step(copy.deepcopy(ma_full_batch))
-    finally:
-        dist.destroy_process_group()
 
     ref_path = str(tmp_path / "fsdp_dp_ref.pt")
     torch.save(
@@ -6961,97 +6704,54 @@ def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(
     )
     torch.multiprocessing.spawn(
         _check_fsdp_cross_dp_dynamic_batch_parity,
-        args=(str(tmp_path / "fsdp_dp2"), ref_path, use_valid_token_scale),
+        args=(str(tmp_path / "fsdp_dp2"), ref_path),
         nprocs=2,
         join=True,
     )
 
 
 def test_fsdp_actor_all_masked_microbatch_and_minibatch(tmp_path, monkeypatch):
-    import copy
-
-    from rlinf.scheduler import Worker
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
-
-    torch.manual_seed(42)
-    base_state = copy.deepcopy(_CausalLanguageModel().state_dict())
-    batch = _build_single_turn_fsdp_batch(
-        attn_lens=[4, 7, 5, 6],
-        resp_lens=[1, 2, 1, 1],
-        adv_vals=[1.0, -0.8, 0.5, -0.5],
-        row_shifts=[-0.35, 0.05, 0.0, 0.0],
-        ref_shifts=[0.12, 0.06, 0.10, 0.08],
-        base_state=base_state,
+    base_state, batch = _default_st_fsdp_case()
+    isolated = {k: v.clone() for k, v in batch.items()}
+    isolated["response_mask"][2:] = False
+    all_masked = {k: v.clone() for k, v in batch.items()}
+    all_masked["response_mask"][:] = False
+    diag_keys = (
+        "actor/final_loss",
+        "actor/policy_loss",
+        "actor/entropy_loss",
+        "actor/kl_loss",
+        "actor/clip_fraction",
+        "actor/approx_kl",
+        "actor/rollout_train_kl",
+        "actor/logprob_delta_mean",
+        "actor/logprob_delta_abs",
+        "actor/logprob_new_mean",
+        "actor/logprob_old_mean",
     )
-    # Zero out rows 2..3 so MB1 is an isolated all-masked microbatch.
-    isolated_batch = {k: v.clone() for k, v in batch.items()}
-    isolated_batch["response_mask"][2:] = False
-    valid_only_batch = {k: v[:2].clone() for k, v in batch.items()}
-    all_masked_batch = {k: v.clone() for k, v in batch.items()}
-    all_masked_batch["response_mask"][:] = False
 
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'empty_fsdp_pg'}", rank=0, world_size=1
-    )
-    try:
-        # 1) Isolated all-masked microbatch (MB1) matches valid-only MB0 under DDP,
-        #    preserving rollout_train_kl and all 4 logprob_* mean diagnostics.
-        iso_actor, iso_grads = _make_single_turn_fsdp_actor(
-            dynamic=False,
-            mbs=2,
-            aggregation="token-mean",
-            valid_token_scale=True,
-            state_dict=base_state,
+    def _run(b):
+        actor, grads = _make_single_turn_fsdp_actor(
+            False,
+            2,
+            "token-mean",
+            True,
+            base_state,
             log_logprob_diagnostics=True,
             wrap_ddp=True,
         )
-        ref_actor, ref_grads = _make_single_turn_fsdp_actor(
-            dynamic=False,
-            mbs=2,
-            aggregation="token-mean",
-            valid_token_scale=True,
-            state_dict=base_state,
-            log_logprob_diagnostics=True,
-            wrap_ddp=True,
-        )
-        iso_m = iso_actor.training_step(isolated_batch)
-        ref_m = ref_actor.training_step(valid_only_batch)
+        return actor.training_step(b), grads
+
+    with _cpu_gloo_pg(tmp_path, "empty_fsdp_pg", monkeypatch):
+        iso_m, iso_g = _run(isolated)
+        ref_m, ref_g = _run({k: v[:2].clone() for k, v in batch.items()})
         assert iso_m["actor/logprob_finite_fraction"] == pytest.approx(1.0)
         assert ref_m["actor/rollout_train_kl"] > 0.0
-        for key in (
-            "actor/final_loss",
-            "actor/policy_loss",
-            "actor/entropy_loss",
-            "actor/kl_loss",
-            "actor/clip_fraction",
-            "actor/approx_kl",
-            "actor/rollout_train_kl",
-            "actor/logprob_delta_mean",
-            "actor/logprob_delta_abs",
-            "actor/logprob_new_mean",
-            "actor/logprob_old_mean",
-        ):
-            torch.testing.assert_close(iso_m[key], ref_m[key], atol=1e-5, rtol=1e-5)
-        for g_iso, g_ref in zip(iso_grads, ref_grads, strict=True):
-            torch.testing.assert_close(g_iso, g_ref, atol=1e-5, rtol=1e-5)
+        _assert_fsdp_parity(iso_m, ref_m, iso_g, ref_g, diag_keys)
 
-        # 2) All-zero-token minibatch keeps actor/logprob_finite_fraction == 1.0 under DDP.
-        empty_actor, empty_grads = _make_single_turn_fsdp_actor(
-            dynamic=False,
-            mbs=2,
-            aggregation="token-mean",
-            valid_token_scale=True,
-            state_dict=base_state,
-            log_logprob_diagnostics=True,
-            wrap_ddp=True,
-        )
-        empty_m = empty_actor.training_step(all_masked_batch)
+        empty_m, empty_g = _run(all_masked)
         assert empty_m["actor/logprob_finite_fraction"] == pytest.approx(1.0)
         assert empty_m["actor/final_loss"] == pytest.approx(0.0)
         assert empty_m["actor/rollout_train_kl"] == pytest.approx(0.0)
-        for g in empty_grads:
+        for g in empty_g:
             assert torch.isfinite(g).all() and g.abs().max().item() == 0.0
-    finally:
-        dist.destroy_process_group()

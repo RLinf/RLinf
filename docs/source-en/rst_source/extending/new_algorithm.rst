@@ -300,7 +300,7 @@ Register a custom aggregator ``(values, mask) -> torch.Tensor`` with ``@register
 
        return _agg
 
-With ``runner.enable_dynamic_batch_size: True``, RLinf automatically adjusts micro-batch normalization for the four built-in aggregators, while custom aggregators registered with ``@register_loss_agg`` run as-is without automatic rescaling. Make custom aggregators invariant to micro-batch packing if you use them with dynamic batching; ``algorithm.use_valid_token_scale: True`` requires built-in ``token-mean``.
+RLinf keeps the four built-in aggregators invariant across static and dynamic batching (``token-mean`` normalizes over global valid tokens across micro-batches and DP ranks; ``seq-mean-*`` normalizes per sequence), while custom aggregators registered with ``@register_loss_agg`` run as-is without automatic rescaling. Make custom aggregators invariant to micro-batch packing if you use them with dynamic batching; ``algorithm.use_valid_token_scale: True`` requires built-in ``token-mean``.
 
 Verify a loss and aggregator locally on CPU without launching Ray:
 
