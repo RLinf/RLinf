@@ -4690,12 +4690,12 @@ class TestGlooShutdownCleansUp:
         mc_group._send_gloo_process_groups[0] = mock_gloo_pg
         mc_group._recv_gloo_process_groups[0] = mock_gloo_pg
 
-        # Also mock an NCCL PG to verify it takes the force-unregister path.
-        from torch.distributed import ProcessGroupNCCL
-
-        mock_nccl_pg = mock.MagicMock(spec=ProcessGroupNCCL)
-        mc_group._send_accel_ccl_process_groups[0] = mock_nccl_pg
-        mc_group._recv_accel_ccl_process_groups[0] = mock_nccl_pg
+        # Also place an accelerator CCL PG in the accel slots to verify it takes
+        # the force-unregister path on all accelerator platforms (including those
+        # without ProcessGroupNCCL such as Ascend and MUSA).
+        mock_accel_pg = mock.MagicMock()
+        mc_group._send_accel_ccl_process_groups[0] = mock_accel_pg
+        mc_group._recv_accel_ccl_process_groups[0] = mock_accel_pg
 
         with (
             mock.patch(
@@ -4717,13 +4717,13 @@ class TestGlooShutdownCleansUp:
             "when peer_dead=True"
         )
 
-        # NCCL PGs must go through _force_unregister_process_group.
-        nccl_force_unregistered = any(
-            call.args == (mock_nccl_pg,)
+        # Accelerator CCL PGs must go through _force_unregister_process_group.
+        accel_force_unregistered = any(
+            call.args == (mock_accel_pg,)
             for call in mock_force_unregister.call_args_list
         )
-        assert nccl_force_unregistered, (
-            "NCCL PGs must be force-unregistered when peer_dead=True"
+        assert accel_force_unregistered, (
+            "Accelerator CCL PGs must be force-unregistered when peer_dead=True"
         )
 
     def test_shutdown_peer_alive_destroys_all_pgs(self):

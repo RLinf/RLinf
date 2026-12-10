@@ -356,28 +356,45 @@ class MultiChannelProcessGroup:
 
         Args:
             peer_dead: When True the peer is known to be unreachable.
-                ``dist.destroy_process_group`` is skipped for NCCL backends
-                (it can hang when the peer is dead) and the process groups
-                are force-removed instead.  For GLOO backends the full
+                ``dist.destroy_process_group`` is skipped for accelerator CCL
+                backends (it can hang when the peer is dead) and the process
+                groups are force-removed instead.  For GLOO backends the full
                 ``destroy_process_group`` is always called because GLOO
                 shutdown is local and does not require peer participation.
         """
-        process_groups = set()
-        process_group_lists = [
+        accel_ccl_groups: list[dist.ProcessGroup] = []
+        gloo_groups: list[dist.ProcessGroup] = []
+        seen_accel_ids: set[int] = set()
+        seen_gloo_ids: set[int] = set()
+
+        for process_group_list in (
             self._send_accel_ccl_process_groups,
             self._recv_accel_ccl_process_groups,
-            self._send_gloo_process_groups,
-            self._recv_gloo_process_groups,
             self._collective_accel_ccl_process_groups,
-            self._collective_gloo_process_groups,
-        ]
-        for process_group_list in process_group_lists:
+        ):
             for i, process_group in enumerate(process_group_list):
                 if process_group is not None:
-                    process_groups.add(process_group)
+                    if id(process_group) not in seen_accel_ids:
+                        seen_accel_ids.add(id(process_group))
+                        accel_ccl_groups.append(process_group)
                     process_group_list[i] = None
 
-        for process_group in process_groups:
+        for process_group_list in (
+            self._send_gloo_process_groups,
+            self._recv_gloo_process_groups,
+            self._collective_gloo_process_groups,
+        ):
+            for i, process_group in enumerate(process_group_list):
+                if process_group is not None:
+                    if (
+                        id(process_group) not in seen_gloo_ids
+                        and id(process_group) not in seen_accel_ids
+                    ):
+                        seen_gloo_ids.add(id(process_group))
+                        gloo_groups.append(process_group)
+                    process_group_list[i] = None
+
+        for process_group in gloo_groups:
             try:
                 if peer_dead and MultiChannelProcessGroup._is_nccl_pg(process_group):
                     MultiChannelProcessGroup._force_unregister_process_group(
@@ -389,6 +406,22 @@ class MultiChannelProcessGroup:
                 # If destroy_process_group fails (e.g. the PG is in a bad
                 # state), fall back to force-unregister so the registry is
                 # at least cleaned up and a replacement PG can be created.
+                try:
+                    MultiChannelProcessGroup._force_unregister_process_group(
+                        process_group
+                    )
+                except Exception:
+                    pass
+
+        for process_group in accel_ccl_groups:
+            try:
+                if peer_dead:
+                    MultiChannelProcessGroup._force_unregister_process_group(
+                        process_group
+                    )
+                else:
+                    dist.destroy_process_group(process_group)
+            except Exception:
                 try:
                     MultiChannelProcessGroup._force_unregister_process_group(
                         process_group

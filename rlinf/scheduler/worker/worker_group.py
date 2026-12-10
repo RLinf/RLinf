@@ -95,6 +95,8 @@ class HttpServerInfo(NamedTuple):
 class WorkerGroup(Generic[WorkerClsType]):
     """The class that enables a worker to become a group of workers that can be executed collectively."""
 
+    SHUTDOWN_RPC_TIMEOUT_S: float = 10.0
+
     @dataclass
     class WorkerRank:
         """A class that represents the ray actor and its rank in the worker group."""
@@ -795,7 +797,15 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         if not force and hasattr(worker_info.worker, "_shutdown"):
             try:
-                ray.get(worker_info.worker._shutdown.remote())
+                ray.get(
+                    worker_info.worker._shutdown.remote(),
+                    timeout=self.SHUTDOWN_RPC_TIMEOUT_S,
+                )
+            except ray.exceptions.GetTimeoutError:
+                Worker.logger.warning(
+                    f"Timed out waiting for worker {actor_name} graceful shutdown "
+                    f"after {self.SHUTDOWN_RPC_TIMEOUT_S}s; proceeding with ray.kill()."
+                )
             except Exception:
                 pass
 

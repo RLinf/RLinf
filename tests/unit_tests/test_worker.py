@@ -423,6 +423,38 @@ class TestWorkerGroup:
         alive_mock.assert_called_with("shutdown_wait_group:1")
         unregister_mock.assert_called_once_with(1, unique_id="test_uid")
 
+    def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
+        worker_group = object.__new__(WorkerGroup)
+        worker_group._worker_group_name = "shutdown_timeout_group"
+        worker = mock.Mock()
+        worker._shutdown.remote.return_value = "shutdown-hanging"
+        worker_info = types.SimpleNamespace(rank=0, worker=worker)
+
+        mock_wm = mock.Mock()
+        mock_wm.get_worker_info.return_value = types.SimpleNamespace(
+            unique_id="timeout_uid"
+        )
+
+        with (
+            mock.patch(
+                "ray.get", side_effect=ray.exceptions.GetTimeoutError("timed out")
+            ) as get_mock,
+            mock.patch("ray.kill") as kill_mock,
+            mock.patch.object(Worker, "check_worker_alive", return_value=False),
+            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+            mock.patch(
+                "rlinf.scheduler.manager.WorkerManager.get_proxy",
+                return_value=mock_wm,
+            ),
+        ):
+            worker_group._shutdown_worker(worker_info)
+
+        get_mock.assert_called_once_with(
+            "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
+        )
+        kill_mock.assert_called_once_with(worker)
+        unregister_mock.assert_called_once_with(0, unique_id="timeout_uid")
+
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):
         """Verify point-to-point communication survives scale transitions."""
         sender_group = MessageSenderWorker.create_group().launch(
