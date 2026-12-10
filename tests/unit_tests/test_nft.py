@@ -377,9 +377,62 @@ def test_nft_objective_rejects_unsupported_settings(settings, message):
         )
 
 
-@pytest.mark.parametrize("match_actor_precision", [True, False, None])
+@pytest.mark.parametrize(
+    ("case_name", "rollout_match", "fsdp_overrides", "expect_applied"),
+    [
+        ("openpi_fsdp_rollout_true", True, {}, True),
+        ("openpi_fsdp_rollout_false", False, {}, True),
+        ("openpi_fsdp_no_rollout_section", None, {}, True),
+        (
+            "root_cast_enabled_skipped",
+            False,
+            {
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                    "cast_forward_inputs": True,
+                    "cast_root_forward_inputs": True,
+                },
+                "wrappers": {},
+                "mixed_precision_policies": {},
+                "mixed_precision_rules": {},
+            },
+            False,
+        ),
+        (
+            "amp_autocast_enabled_skipped",
+            False,
+            {"amp_autocast": {"enabled": True}},
+            False,
+        ),
+        (
+            "fsdp2_skipped",
+            False,
+            {"strategy": "fsdp2"},
+            False,
+        ),
+        (
+            "no_mixed_precision_skipped",
+            False,
+            {
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                    "buffer_dtype": None,
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {},
+                "mixed_precision_policies": {},
+                "mixed_precision_rules": {},
+            },
+            False,
+        ),
+    ],
+)
 def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
-    monkeypatch, match_actor_precision
+    monkeypatch, case_name, rollout_match, fsdp_overrides, expect_applied
 ):
     import torch.nn as nn
 
@@ -410,34 +463,37 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
 
     monkeypatch.setattr(mp_mod, "apply_mixed_precision", spy_apply_mixed_precision)
 
+    fsdp_cfg = {
+        "strategy": "fsdp",
+        "use_orig_params": True,
+        "amp_autocast": {"enabled": False},
+        "mixed_precision": {
+            "param_dtype": "bf16",
+            "reduce_dtype": "fp32",
+            "buffer_dtype": "fp32",
+            "cast_forward_inputs": False,
+            "cast_root_forward_inputs": False,
+        },
+        "wrappers": {"head": {"module_names": ["head"]}},
+        "mixed_precision_policies": {
+            "fp32": {
+                "param_dtype": "fp32",
+                "reduce_dtype": "fp32",
+                "buffer_dtype": "fp32",
+            }
+        },
+        "mixed_precision_rules": {"head": "fp32"},
+    }
+    fsdp_cfg.update(fsdp_overrides)
     cfg_dict = {
         "actor": {
             "micro_batch_size": 2,
             "model": {"model_type": "openpi", "is_lora": False},
-            "fsdp_config": {
-                "strategy": "fsdp",
-                "use_orig_params": True,
-                "mixed_precision": {
-                    "param_dtype": "bf16",
-                    "reduce_dtype": "fp32",
-                    "buffer_dtype": "fp32",
-                    "cast_forward_inputs": False,
-                    "cast_root_forward_inputs": False,
-                },
-                "wrappers": {"head": {"module_names": ["head"]}},
-                "mixed_precision_policies": {
-                    "fp32": {
-                        "param_dtype": "fp32",
-                        "reduce_dtype": "fp32",
-                        "buffer_dtype": "fp32",
-                    }
-                },
-                "mixed_precision_rules": {"head": "fp32"},
-            },
+            "fsdp_config": fsdp_cfg,
         },
     }
-    if match_actor_precision is not None:
-        cfg_dict["rollout"] = {"match_actor_precision": match_actor_precision}
+    if rollout_match is not None:
+        cfg_dict["rollout"] = {"match_actor_precision": rollout_match}
 
     source_model = TinyNFTModel()
     worker = EmbodiedNFTFSDPPolicy.__new__(EmbodiedNFTFSDPPolicy)
@@ -456,20 +512,18 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
     t = torch.full((2,), 0.5, dtype=torch.float32)
     v_old = worker._recompute_v_old({}, xcur, t)
 
-    assert v_old.shape == (2, 4)
-    assert v_old.dtype == torch.float32
+    assert v_old.shape == (2, 4), case_name
+    assert v_old.dtype == torch.float32, case_name
     cached_ref_model = worker._cached_ref_model
     assert cached_ref_model is not None
-    if match_actor_precision is True:
+    if expect_applied:
         assert len(seen_requires_grad) == 1
         assert all(seen_requires_grad[0])
     else:
         assert seen_requires_grad == []
     assert all(not p.requires_grad for p in cached_ref_model.parameters())
     assert not cached_ref_model.training
-    expected_backbone_dtype = (
-        torch.bfloat16 if match_actor_precision is True else torch.float32
-    )
+    expected_backbone_dtype = torch.bfloat16 if expect_applied else torch.float32
     assert cached_ref_model.backbone.weight.dtype == expected_backbone_dtype
     assert cached_ref_model.head.weight.dtype == torch.float32
 
@@ -478,4 +532,4 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
     assert v_old_second.shape == (2, 4)
     assert v_old_second.dtype == torch.float32
     assert worker._cached_ref_model is cached_ref_model
-    assert len(seen_requires_grad) == (1 if match_actor_precision is True else 0)
+    assert len(seen_requires_grad) == (1 if expect_applied else 0)

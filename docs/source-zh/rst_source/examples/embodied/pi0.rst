@@ -454,21 +454,42 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
    - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
 
-   **对齐 rollout 与 actor 的 FSDP 混合精度**
+   **最小测试配置与 OOM 排查**
 
-   actor 以 FP32 主权重搭配 ``hybrid_engines/openpi_fsdp`` 训练 OpenPI 时，可开启 ``rollout.match_actor_precision: true``，使 rollout 与 actor 的混合精度数值保持一致。权重同步前，rollout 会按 actor 各 FSDP1 模块的参数、buffer 与输入精度配置未分片的 Hugging Face 模型。
+   ``libero_spatial_ppo_openpi_quickstart.yaml`` 下调了 ``env.train.rollout_epoch``\ （8 → 2）、``env.train.total_num_envs``\ （64 → 32）、``actor.micro_batch_size``\ （128 → 64）、``actor.global_batch_size``\ （2048 → 256）和 ``actor.optim.lr``\ （5e-6 → 1e-6），并开启 actor 与 rollout 的 offload。在 4 张 H100 上，同等墙钟时间内的收敛效果与标准配置接近：
 
-   前提条件：
+   .. image:: https://github.com/user-attachments/assets/80d098f6-5286-4ff4-89be-547f43a4dc86
+      :alt: 最小测试案例对比
+      :width: 95%
+      :align: center
 
-   - 保持 rollout 与 actor 模型精度一致（如下例中的 ``fp32``）。
-   - 保持 ``actor.fsdp_config.amp_autocast.enabled``、``actor.fsdp_config.mixed_precision.cast_forward_inputs`` 和 ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` 为 ``false``\ （``hybrid_engines/openpi_fsdp`` 已默认关闭）。
-   - 使用 bucket 权重同步时，保持 ``weight_syncer.bucket.bucket_dtype`` 为 ``null`` 或 ``fp32``。
+   如果仍出现 OOM：
 
-   以下片段是 OpenPI RL 配置的局部覆盖示例。在 ``defaults`` 列表中，将 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 放在 ``base/embodied_rl`` 之后（或替换 ``hybrid_engines/fsdp@actor.fsdp_config``），并位于 ``_self_``\ （若存在）之前：
+   - **rollout 阶段 OOM**：将渲染后端从 ``egl`` 换为 ``osmesa``，把 ``env.train.total_num_envs`` 减半（32 → 16）并将 ``env.train.rollout_epoch`` 翻倍（2 → 4），确认开启 ``actor.enable_offload: True``。
+   - **actor 阶段 OOM**：调小 ``actor.micro_batch_size``\ （64 → 32），保证 ``actor.global_batch_size`` 为 ``micro_batch_size`` × GPU 数量的整数倍，并开启 ``rollout.enable_offload: True``。
+
+   **独立子任务评测脚本**
+
+   需要输出与官方 ``openpi`` 一致的子任务成功率，或评测 MetaWorld（暂不支持 ``env.eval.auto_reset=True``）时，可使用 `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__ 中的独立脚本。
+
+.. _openpi-rollout-precision:
+
+.. dropdown:: 对齐 rollout 与 actor 的 FSDP 混合精度（可选）
+
+   以 FP32 主权重搭配 ``hybrid_engines/openpi_fsdp`` 的 BF16 混合精度训练 OpenPI，可在保持优化器更新稳定的同时降低计算开销（详见 :doc:`../../extending/new_model_fsdp`）。若不对齐，未分片的 Hugging Face rollout 模型会停留在全 FP32，前向时容易触发 BF16/FP32 类型不匹配，或与 actor 产生数值漂移。开启 ``rollout.match_actor_precision: true`` 后，rollout 会在权重同步前镜像 actor 各 FSDP1 wrapper 的参数、buffer 和输入精度（权重同步机制见 :doc:`../../extending/weight_syncer`）。
+
+   前置条件：
+
+   - rollout 与 actor 使用相同的模型存储精度（下例为 ``fp32``）。
+   - 关闭 ``actor.fsdp_config.amp_autocast.enabled``、``cast_forward_inputs`` 与 ``cast_root_forward_inputs``\ （``hybrid_engines/openpi_fsdp`` 默认均已设为 ``false``）。
+   - 使用 bucket 权重同步时，将 ``weight_syncer.bucket.bucket_dtype`` 设为 ``null`` 或 ``fp32``。
+
+   在 OpenPI RL 配置的 ``defaults`` 列表中，将 ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` 放在 ``base/embodied_rl`` 之后（或替换 ``hybrid_engines/fsdp@actor.fsdp_config``），若配置含 ``_self_`` 则位于其之前：
 
    .. code-block:: yaml
 
       defaults:
+        # ...
         - hybrid_engines/openpi_fsdp@actor.fsdp_config
         - _self_
 
@@ -488,33 +509,18 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             param_dtype: bf16
             reduce_dtype: fp32
             buffer_dtype: fp32
-          # 若两项均移除（如 π₀.₅ GRPO），一并删去空的 wrappers 与 mixed_precision_rules 块
           wrappers:
-            state_projection:        # 仅 π₀ 使用；π₀.₅ 需同时移除 wrappers 与 mixed_precision_rules 中的 state_projection
+            state_projection:        # 仅 π₀ 使用
               module_names: [state_proj]
-            value_head:              # 仅 PPO 使用；add_value_head 为 false 时需同时移除 wrappers 与 mixed_precision_rules 中的 value_head
+            value_head:              # 仅 PPO 使用
               module_names: [value_head]
           mixed_precision_rules:
-            state_projection: fp32   # π₀.₅ 需同时移除 wrappers.state_projection 与对应的规则项
-            value_head: fp32         # add_value_head 为 false 时需同时移除 wrappers.value_head 与对应的规则项
+            state_projection: fp32   # 仅 π₀ 使用
+            value_head: fp32         # 仅 PPO 使用
 
-   **最小测试配置与 OOM 排查**
+   ``actor.model.openpi.embed_dtype: bf16`` 让骨干网络激活以 BF16 计算、主权重仍以 FP32 存储；``hybrid_engines/openpi_fsdp`` 已提供 ``fp32`` 策略及基础 wrapper 规则（projection、norm 和视觉 embedding）。
 
-   ``libero_spatial_ppo_openpi_quickstart.yaml`` 下调了 ``env.train.rollout_epoch``\ （8 → 2）、``env.train.total_num_envs``\ （64 → 32）、``actor.micro_batch_size``\ （128 → 64）、``actor.global_batch_size``\ （2048 → 256）和 ``actor.optim.lr``\ （5e-6 → 1e-6），并开启 actor 与 rollout 的 offload。在 4 张 H100 上，同等墙钟时间内的收敛效果与标准配置接近：
-
-   .. image:: https://github.com/user-attachments/assets/80d098f6-5286-4ff4-89be-547f43a4dc86
-      :alt: 最小测试案例对比
-      :width: 95%
-      :align: center
-
-   如果仍出现 OOM：
-
-   - **rollout 阶段 OOM**：将渲染后端从 ``egl`` 换为 ``osmesa``，把 ``env.train.total_num_envs`` 减半（32 → 16）并将 ``env.train.rollout_epoch`` 翻倍（2 → 4），确认开启 ``actor.enable_offload: True``。
-   - **actor 阶段 OOM**：调小 ``actor.micro_batch_size``\ （64 → 32），保证 ``actor.global_batch_size`` 为 ``micro_batch_size`` × GPU 数量的整数倍，并开启 ``rollout.enable_offload: True``。
-
-   **独立子任务评测脚本**
-
-   需要输出与官方 ``openpi`` 一致的子任务成功率，或评测 MetaWorld（暂不支持 ``env.eval.auto_reset=True``）时，可使用 `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__ 中的独立脚本。
+   π₀.₅ 需同时移除 ``wrappers`` 和 ``mixed_precision_rules`` 中的 ``state_projection``；关闭 ``add_value_head``\ （如 GRPO）时需同时移除两处 ``value_head``，两项都移除时一并删去空的映射块。
 
 可视化与结果
 ----------------------------------------

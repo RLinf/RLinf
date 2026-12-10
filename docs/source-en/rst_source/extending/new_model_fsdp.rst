@@ -378,3 +378,12 @@ Use ``FP32MasterAdamW`` with FSDP1 and ``no_shard`` to update parameters from re
          keep_low_precision_grads: true
 
 Set ``keep_low_precision_grads`` in ``mixed_precision_policies`` to retain gradients for specific wrappers. The optimizer preserves parameter groups and optimizer settings, converts gradients to FP32 during updates, and keeps FP32 optimizer states. BF16/FP16 original parameters also have an FP32 master copy. Use the default ``keep_low_precision_grads: false`` with native AdamW.
+
+Mirroring Policies onto Rollout
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``apply_mixed_precision(model, actor_cfg)`` in ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` mirrors an FSDP1 actor's wrapper parameter dtypes, buffer dtypes, and input-cast pre-hooks onto an unsharded model before weight synchronization.
+
+Because rollout workers call policy task methods rather than ``model.forward``, root input casting cannot be intercepted there; keep global ``cast_forward_inputs`` and ``cast_root_forward_inputs`` disabled whenever a root ``param_dtype`` is configured.
+
+To enable ``rollout.match_actor_precision`` for another FSDP1 model, add its ``SupportedModel`` entry to ``_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS`` in ``rlinf/config.py`` and ensure rollout storage precision and bucket weight sync preserve FP32 weights (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>`).

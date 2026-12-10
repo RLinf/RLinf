@@ -39,9 +39,9 @@ from rlinf.hybrid_engines.fsdp.mixed_precision import (
     get_mixed_precision_wrap_policy,
 )
 from rlinf.hybrid_engines.fsdp.utils import (
+    apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
     create_device_mesh,
-    shard_fsdp2,
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster
@@ -331,7 +331,7 @@ class _Policy(torch.nn.Module):
 
 
 def _shard(policy: torch.nn.Module) -> torch.nn.Module:
-    return shard_fsdp2(
+    return apply_fsdp2_to_model(
         policy,
         {},
         create_device_mesh(1),
@@ -1203,7 +1203,7 @@ def test_fp32_trainable_weights_beside_frozen_bf16_keep_small_updates(
     torch.manual_seed(0)
     policy = _MixedPolicy()
     before = policy.block.head.weight.detach().clone()
-    policy = shard_fsdp2(
+    policy = apply_fsdp2_to_model(
         policy,
         {},
         create_device_mesh(1),
@@ -2721,7 +2721,7 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
         torch.manual_seed(0)
         base = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 4))
         base._no_split_modules = ["Linear"]
-        model = shard_fsdp2(
+        model = apply_fsdp2_to_model(
             base,
             {},
             init_device_mesh("cpu", (world_size,)),
@@ -3620,47 +3620,6 @@ def test_validate_rollout_match_actor_precision_config(monkeypatch):
     for cfg, model_type, only_eval, pattern in invalid_cases:
         with pytest.raises(ValueError, match=pattern):
             _validate_rollout_precision_cfg(cfg, model_type, only_eval=only_eval)
-
-
-def test_plan_fsdp2_and_build_mixed_precision():
-    from rlinf.hybrid_engines.fsdp.utils import build_fsdp2_mixed_precision, plan_fsdp2
-
-    assert (
-        build_fsdp2_mixed_precision(
-            {"mixed_precision": {"cast_forward_inputs": False}}
-        ).cast_forward_inputs
-        is False
-    )
-    assert (
-        build_fsdp2_mixed_precision(
-            {"mixed_precision": {"cast_forward_inputs": True}}
-        ).cast_forward_inputs
-        is True
-    )
-    for bad_flag in (None, 0, 1, "false"):
-        with pytest.raises(
-            ValueError,
-            match="MixedPrecisionPolicy.cast_forward_inputs must be a boolean",
-        ):
-            build_fsdp2_mixed_precision(
-                {"mixed_precision": {"cast_forward_inputs": bad_flag}}
-            )
-
-    # Verify plan_fsdp2 does not mutate language_model._no_split_modules and skips root.
-    class VLMStub(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.language_model = nn.Module()
-            self.language_model._no_split_modules = ["VLMStub", "Linear"]
-            self.visual = nn.Module()
-            self.visual._no_split_modules = ["Conv2d"]
-            self.fc = nn.Linear(2, 2)
-
-    stub = VLMStub()
-    stub_plan = plan_fsdp2(stub, {})
-    assert stub.language_model._no_split_modules == ["VLMStub", "Linear"]
-    assert stub not in stub_plan.submodules
-    assert stub.fc in stub_plan.submodules
 
 
 def test_validate_cfg_and_offline_rollout_match_actor_precision(monkeypatch):
@@ -5126,7 +5085,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
     )
     from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
-    from rlinf.hybrid_engines.fsdp.utils import shard_fsdp2
+    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
     from rlinf.utils.utils import warmup_optimizer_state
 
     assert Replicate is not None
@@ -5158,7 +5117,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             return base
 
         def build_model_and_opt():
-            model = shard_fsdp2(
+            model = apply_fsdp2_to_model(
                 make_base_model(),
                 {},
                 mesh,

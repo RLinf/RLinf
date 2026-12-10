@@ -457,21 +457,42 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
 
-   **Align rollout and actor FSDP mixed precision**
+   **Minimum test case and OOM tuning**
 
-   Enable ``rollout.match_actor_precision: true`` when training OpenPI with FP32 master weights under ``hybrid_engines/openpi_fsdp`` so rollout matches the actor's mixed-precision numerics. Before weight sync, rollout applies each actor FSDP1 wrapper's parameter, buffer, and input dtypes to the unsharded Hugging Face model.
+   ``libero_spatial_ppo_openpi_quickstart.yaml`` reduces ``env.train.rollout_epoch`` (8 → 2), ``env.train.total_num_envs`` (64 → 32), ``actor.micro_batch_size`` (128 → 64), ``actor.global_batch_size`` (2048 → 256), and ``actor.optim.lr`` (5e-6 → 1e-6), and enables offload on actor and rollout. On 4 H100 GPUs it matches the standard config at the same wall-clock time:
+
+   .. image:: https://github.com/user-attachments/assets/80d098f6-5286-4ff4-89be-547f43a4dc86
+      :alt: Minimum test case comparison
+      :width: 95%
+      :align: center
+
+   If OOM persists:
+
+   - **Rollout OOM**: Switch rendering from ``egl`` to ``osmesa``, halve ``env.train.total_num_envs`` (32 → 16) while doubling ``env.train.rollout_epoch`` (2 → 4), and set ``actor.enable_offload: True``.
+   - **Actor OOM**: Lower ``actor.micro_batch_size`` (64 → 32) while keeping ``actor.global_batch_size`` divisible by ``micro_batch_size`` × GPU count, and set ``rollout.enable_offload: True``.
+
+   **Alternative evaluation script**
+
+   For per-subtask LIBERO success rates matching upstream OpenPI, or for MetaWorld (which does not support ``env.eval.auto_reset=True``), use the standalone script in `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__.
+
+.. _openpi-rollout-precision:
+
+.. dropdown:: Align rollout and actor FSDP mixed precision (optional)
+
+   Training OpenPI with FP32 master weights and BF16 compute under ``hybrid_engines/openpi_fsdp`` keeps optimizer updates stable while lowering compute cost (see :doc:`../../extending/new_model_fsdp`). Without alignment, the unsharded Hugging Face rollout model stays in uniform FP32 and either hits a BF16/FP32 dtype mismatch during forward or drifts numerically from the actor. Enable ``rollout.match_actor_precision: true`` so rollout mirrors each actor FSDP1 wrapper's parameter, buffer, and input dtypes before weight sync (see :doc:`../../extending/weight_syncer`).
 
    Prerequisites:
 
-   - Match rollout and actor model precision (``fp32`` below).
-   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``actor.fsdp_config.mixed_precision.cast_forward_inputs``, and ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` set to ``false`` (already disabled in ``hybrid_engines/openpi_fsdp``).
+   - Match rollout and actor model storage precision (``fp32`` below).
+   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``cast_forward_inputs``, and ``cast_root_forward_inputs`` disabled (already ``false`` in ``hybrid_engines/openpi_fsdp``).
    - For bucket weight sync, keep ``weight_syncer.bucket.bucket_dtype`` set to ``null`` or ``fp32``.
 
-   The snippet below is a partial overlay for an OpenPI RL config. Add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` to the ``defaults`` list after ``base/embodied_rl`` (or replace ``hybrid_engines/fsdp@actor.fsdp_config``), before ``_self_`` (when present):
+   Add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` to ``defaults`` after ``base/embodied_rl`` (or replace ``hybrid_engines/fsdp@actor.fsdp_config``), before ``_self_`` when present:
 
    .. code-block:: yaml
 
       defaults:
+        # ...
         - hybrid_engines/openpi_fsdp@actor.fsdp_config
         - _self_
 
@@ -491,33 +512,18 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             param_dtype: bf16
             reduce_dtype: fp32
             buffer_dtype: fp32
-          # Omit empty wrappers / mixed_precision_rules blocks if you remove both entries (e.g., π₀.₅ GRPO).
           wrappers:
-            state_projection:        # π₀ only; remove together with mixed_precision_rules.state_projection for π₀.₅
+            state_projection:        # π₀ only
               module_names: [state_proj]
-            value_head:              # PPO only; remove together with mixed_precision_rules.value_head when add_value_head is false
+            value_head:              # PPO only
               module_names: [value_head]
           mixed_precision_rules:
-            state_projection: fp32   # Remove together with wrappers.state_projection for π₀.₅
-            value_head: fp32         # Remove together with wrappers.value_head when add_value_head is false
+            state_projection: fp32   # π₀ only
+            value_head: fp32         # PPO only
 
-   **Minimum test case and OOM tuning**
+   ``actor.model.openpi.embed_dtype: bf16`` keeps backbone activations in BF16 while master weights stay in FP32. ``hybrid_engines/openpi_fsdp`` already defines the ``fp32`` policy and base wrapper rules (projections, norms, and vision embeddings).
 
-   ``libero_spatial_ppo_openpi_quickstart.yaml`` reduces ``env.train.rollout_epoch`` (8 → 2), ``env.train.total_num_envs`` (64 → 32), ``actor.micro_batch_size`` (128 → 64), ``actor.global_batch_size`` (2048 → 256), and ``actor.optim.lr`` (5e-6 → 1e-6), and enables offload on actor and rollout. On 4 H100 GPUs it matches the standard config at the same wall-clock time:
-
-   .. image:: https://github.com/user-attachments/assets/80d098f6-5286-4ff4-89be-547f43a4dc86
-      :alt: Minimum test case comparison
-      :width: 95%
-      :align: center
-
-   If OOM persists:
-
-   - **Rollout OOM**: Switch rendering from ``egl`` to ``osmesa``, halve ``env.train.total_num_envs`` (32 → 16) while doubling ``env.train.rollout_epoch`` (2 → 4), and set ``actor.enable_offload: True``.
-   - **Actor OOM**: Lower ``actor.micro_batch_size`` (64 → 32) while keeping ``actor.global_batch_size`` divisible by ``micro_batch_size`` × GPU count, and set ``rollout.enable_offload: True``.
-
-   **Alternative evaluation script**
-
-   For per-subtask LIBERO success rates matching upstream OpenPI, or for MetaWorld (which does not support ``env.eval.auto_reset=True``), use the standalone script in `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__.
+   For π₀.₅, remove both ``state_projection`` entries; when ``add_value_head`` is disabled (such as GRPO), remove both ``value_head`` entries. Omit empty ``wrappers`` and ``mixed_precision_rules`` blocks if neither applies.
 
 Visualization and Results
 -------------------------

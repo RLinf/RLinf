@@ -26,11 +26,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import dataclasses
 import functools
 import math
 import warnings
-from collections.abc import Mapping
 from enum import Enum
 from typing import ContextManager, Iterable, Optional, Union
 
@@ -45,7 +43,7 @@ from torch.distributed.fsdp.wrap import (
 from torch.optim import Optimizer
 from transformers.trainer_pt_utils import get_module_class_from_name
 
-from rlinf.config import SupportedModel, torch_dtype_from_precision
+from rlinf.config import SupportedModel
 from rlinf.data.schema.actor_batch import TokenRows
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
@@ -477,38 +475,28 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         return functools.partial(_or_policy, policies=policies)
 
 
-@dataclasses.dataclass(frozen=True)
-class FSDP2Plan:
-    """Resolved FSDP2 sharding plan."""
+def apply_fsdp2_to_model(
+    module,
+    config: dict,
+    device_mesh: DeviceMesh,
+    mp_policy: MixedPrecisionPolicy,
+    offload_policy: CPUOffloadPolicy,
+    reshard_after_forward: bool,
+):
+    """
+    FSDP2 version of module sharding application, corresponding to FSDP1's auto_wrap_policy logic
 
-    submodules: tuple[torch.nn.Module, ...]
-    mp_policy: MixedPrecisionPolicy
-    ignored_params: frozenset[torch.nn.Parameter]
+    Args:
+        module: The model to be sharded
+        config: Configuration dictionary
+        device_mesh: The device mesh to use for sharding
+        mp_policy: Mixed precision policy
+        offload_policy: CPU offload policy
+        reshard_after_forward: Whether to reshard after forward pass
 
-
-def build_fsdp2_mixed_precision(config: Mapping | None) -> MixedPrecisionPolicy:
-    """Build FSDP2 ``MixedPrecisionPolicy`` from an ``fsdp_config`` mapping."""
-    mp_cfg = (config or {}).get("mixed_precision") or {}
-    cast_forward_inputs = mp_cfg.get("cast_forward_inputs", True)
-    if not isinstance(cast_forward_inputs, bool):
-        raise ValueError(
-            "MixedPrecisionPolicy.cast_forward_inputs must be a boolean, "
-            f"got {cast_forward_inputs!r}."
-        )
-    return MixedPrecisionPolicy(
-        param_dtype=torch_dtype_from_precision(mp_cfg.get("param_dtype", None)),
-        reduce_dtype=torch_dtype_from_precision(mp_cfg.get("reduce_dtype", None)),
-        output_dtype=torch_dtype_from_precision(mp_cfg.get("output_dtype", None)),
-        cast_forward_inputs=cast_forward_inputs,
-    )
-
-
-def plan_fsdp2(
-    module: torch.nn.Module,
-    config: Mapping | None = None,
-    mp_policy: MixedPrecisionPolicy | None = None,
-) -> FSDP2Plan:
-    """Resolve inside-out FSDP2 shard targets, mixed-precision policy, and ignored params."""
+    Returns:
+        The sharded model
+    """
     if config is None:
         config = {}
     wrap_policy_config = config.get("wrap_policy", {}) or {}
@@ -531,12 +519,12 @@ def plan_fsdp2(
         )
     else:
         if hasattr(module, "language_model"):
-            default_transformer_cls_names_to_wrap = list(
-                getattr(module.language_model, "_no_split_modules", None) or []
+            default_transformer_cls_names_to_wrap = getattr(
+                module.language_model, "_no_split_modules", None
             )
             if hasattr(module, "visual"):
                 default_transformer_cls_names_to_wrap.extend(
-                    getattr(module.visual, "_no_split_modules", None) or []
+                    getattr(module.visual, "_no_split_modules", [])
                 )
         else:
             default_transformer_cls_names_to_wrap = getattr(
@@ -565,10 +553,9 @@ def plan_fsdp2(
         module, "_fsdp_wrap_embeddings", True
     )
 
-    modules_to_shard: list[torch.nn.Module] = []
-    for _, submodule in module.named_modules():
-        if submodule is module:
-            continue
+    modules_to_shard = []
+
+    for name, submodule in module.named_modules():
         if (
             submodule.__class__.__name__ in transformer_cls_names
             or (custom_module_classes and isinstance(submodule, custom_module_classes))
@@ -578,13 +565,27 @@ def plan_fsdp2(
             )
             or (isinstance(submodule, torch.nn.Embedding) and wrap_embeddings)
         ):
-            modules_to_shard.append(submodule)
+            modules_to_shard.append((name, submodule, "transformer_or_embedding"))
 
-    resolved_mp = (
-        mp_policy if mp_policy is not None else build_fsdp2_mixed_precision(config)
-    )
+    # named_modules() returns submodules outermost-first, but fully_shard should
+    # be applied inside-out. Reversing ensures child modules are wrapped first,
+    # so the parent only shards the remaining (non-wrapped) parameters.
+    for name, submodule, module_type in reversed(modules_to_shard):
+        fully_shard(
+            submodule,
+            mesh=device_mesh,
+            mp_policy=mp_policy,
+            offload_policy=offload_policy,
+            reshard_after_forward=reshard_after_forward,
+        )
 
-    ignored_params: set[torch.nn.Parameter] = set()
+    root_kwargs = {
+        "mesh": device_mesh,
+        "mp_policy": mp_policy,
+        "offload_policy": offload_policy,
+        "reshard_after_forward": False,
+    }
+
     if _fsdp2_fully_shard_supports_ignored_params():
         ignored_module_classes = config.get(
             "ignored_module_classes"
@@ -592,6 +593,7 @@ def plan_fsdp2(
         ignored_params = _collect_ignored_params_for_fsdp2(
             module, ignored_module_classes
         )
+        root_kwargs["ignored_params"] = ignored_params
     elif (
         "ignored_module_classes" in config
         or "ignored_module_classes" in wrap_policy_config
@@ -603,43 +605,6 @@ def plan_fsdp2(
             UserWarning,
             stacklevel=2,
         )
-
-    # named_modules() yields outermost-first; reverse so child units shard first.
-    return FSDP2Plan(
-        submodules=tuple(reversed(modules_to_shard)),
-        mp_policy=resolved_mp,
-        ignored_params=frozenset(ignored_params),
-    )
-
-
-def shard_fsdp2(
-    module,
-    config: dict,
-    device_mesh: DeviceMesh,
-    mp_policy: MixedPrecisionPolicy,
-    offload_policy: CPUOffloadPolicy,
-    reshard_after_forward: bool,
-):
-    """Apply FSDP2 ``fully_shard`` inside-out according to :func:`plan_fsdp2`."""
-    plan = plan_fsdp2(module, config, mp_policy=mp_policy)
-
-    for submodule in plan.submodules:
-        fully_shard(
-            submodule,
-            mesh=device_mesh,
-            mp_policy=plan.mp_policy,
-            offload_policy=offload_policy,
-            reshard_after_forward=reshard_after_forward,
-        )
-
-    root_kwargs = {
-        "mesh": device_mesh,
-        "mp_policy": plan.mp_policy,
-        "offload_policy": offload_policy,
-        "reshard_after_forward": False,
-    }
-    if _fsdp2_fully_shard_supports_ignored_params():
-        root_kwargs["ignored_params"] = set(plan.ignored_params)
 
     return fully_shard(module, **root_kwargs)
 

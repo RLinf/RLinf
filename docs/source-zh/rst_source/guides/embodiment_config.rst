@@ -256,7 +256,7 @@ rollout
        ``ceil(env_world_size // rollout_world_size)``；更小的值减少等待时间，更大的值
        提升推理批利用率。详见 :doc:`env_decoupled_mode`。
    * - ``rollout.match_actor_precision``
-     - 权重同步前，将 OpenPI actor 在 ``actor.fsdp_config`` 下的 FSDP1 混合精度配置应用到未分片的 Hugging Face rollout 模型（默认 ``False``）。开启前需保持 rollout 与 actor 模型精度一致，关闭 FSDP1 AMP autocast 与前向输入类型转换，并在使用 bucket 权重同步时将 bucket 精度设为 ``null`` 或 ``fp32``。具体前置配置项与 OpenPI FSDP1 覆盖示例见 :doc:`../examples/embodied/pi0` 中 **进阶配置（可选）** 下的 **对齐 rollout 与 actor 的 FSDP 混合精度**。
+     - 将 OpenPI actor 的 FSDP1 混合精度策略镜像到未分片的 Hugging Face rollout 模型，使 rollout 与 actor 训练的计算精度保持一致（默认 ``False``）。前置条件与 OpenPI 配置示例见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`。
    * - ``rollout.model.model_path``
      - rollout 使用的模型检查点路径（可与 Actor 相同）。
    * - ``rollout.model.precision``

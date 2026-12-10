@@ -378,3 +378,12 @@ OpenPI 设置 ``actor.model.precision: fp32``，让原始参数使用 FP32；设
          keep_low_precision_grads: true
 
 在 ``mixed_precision_policies`` 中设置 ``keep_low_precision_grads``，可以为指定 wrapper 保留梯度。优化器沿用参数分组和优化器配置，在更新时将梯度转为 FP32，并保持 FP32 优化器状态。原始 BF16/FP16 参数还会有一份 FP32 master weights。使用原生 AdamW 时，保持默认的 ``keep_low_precision_grads: false``。
+
+将策略镜像到 Rollout
+~~~~~~~~~~~~~~~~~~~~
+
+``rlinf/hybrid_engines/fsdp/mixed_precision.py`` 中的 ``apply_mixed_precision(model, actor_cfg)`` 会在权重同步前，将 FSDP1 actor 各 wrapper 的参数 dtype、buffer dtype 和输入转换 pre-hook 镜像到未分片的 rollout 模型。
+
+由于 rollout 直接调用策略的任务方法而非 ``model.forward``，根模块前向输入转换无法被拦截；因此设置全局 ``param_dtype`` 时，需关闭全局 ``cast_forward_inputs`` 与 ``cast_root_forward_inputs``。
+
+为其他 FSDP1 模型接入 ``rollout.match_actor_precision`` 时，在 ``rlinf/config.py`` 的 ``_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS`` 中加入对应的 ``SupportedModel`` 枚举值，并确保 rollout 存储精度与 bucket 权重同步不压缩 FP32 权重（配置示例见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`）。

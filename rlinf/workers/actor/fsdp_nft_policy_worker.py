@@ -35,8 +35,30 @@ from rlinf.utils.nested_dict_process import (
     split_dict_to_chunk,
 )
 from rlinf.utils.pinned_offload import pinned_offload_context
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
+    """Return whether the unsharded NFT ref model should mirror FSDP1 mixed precision."""
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    if str(fsdp_cfg.get("strategy", "fsdp")).strip().lower() != "fsdp":
+        return False
+    if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
+        return False
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
+    root_buffer_dtype = torch_dtype_from_precision(mp_cfg.get("buffer_dtype", None))
+    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
+    if not has_rules and root_param_dtype is None and root_buffer_dtype is None:
+        return False
+    if root_param_dtype is not None and (
+        mp_cfg.get("cast_root_forward_inputs", True) is not False
+        or mp_cfg.get("cast_forward_inputs", True) is not False
+    ):
+        return False
+    return True
 
 
 class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
@@ -377,9 +399,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 # Compiling the reference model adds repeated compilation and cache overhead.
                 if hasattr(ref_config, "compile_transformer_forward"):
                     ref_config.compile_transformer_forward = False
-                if OmegaConf.select(
-                    self.cfg, "rollout.match_actor_precision", default=False
-                ):
+                if _should_apply_ref_mixed_precision(self.cfg.actor):
                     from rlinf.hybrid_engines.fsdp.mixed_precision import (
                         apply_mixed_precision,
                     )
