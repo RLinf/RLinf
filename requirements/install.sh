@@ -107,6 +107,12 @@ PLATFORM_VENV_HOOK=""
 # whose metadata seed_vendor_torch_metadata copies into the venv. Set by
 # configure_<platform>.
 PLATFORM_VENDOR_DISTS=()
+# Whether target=agentic takes torch, Transformer Engine and the rollout engine
+# from the image instead of installing them. Set by configure_<platform>.
+PLATFORM_AGENTIC_FROM_IMAGE=0
+# site-packages of the image's own venv, linked into --venv. Set by
+# configure_<platform>.
+PLATFORM_IMAGE_SITE=""
 # ERE matching lines to drop from embodied/envs/common.txt, for platforms where
 # some of those wheels are unusable. Set by configure_<platform>.
 PLATFORM_COMMON_REQ_EXCLUDE_RE=""
@@ -182,7 +188,9 @@ Common options:
     --platform <name>      Hardware platform: nvidia (default, fully tested), amd (experimental,
                            ROCm), ascend (experimental, NPU), musa (experimental, Moore
                            Threads), kunlun (experimental, Kunlunxin), biren (experimental,
-                           SUPA), or metax (experimental, MetaX MACA). Sets UV_TORCH_BACKEND
+                           SUPA), or metax (experimental, MetaX MACA). agentic on amd runs
+                           inside a ROCm Megatron image (e.g. rocm/primus) and reuses its
+                           torch, Transformer Engine and rollout engine. Sets UV_TORCH_BACKEND
                            where applicable (auto / rocm<version> / cpu); export
                            UV_TORCH_BACKEND yourself to bypass (e.g.
                            UV_TORCH_BACKEND=cu124). Ascend uses CPU torch from PyPI and adds
@@ -761,6 +769,10 @@ configure_nvidia() {
 }
 
 configure_amd() {
+    if [ "$TARGET" = "agentic" ]; then
+        configure_amd_agentic
+        return 0
+    fi
     if [ -z "$ROCM_VERSION" ]; then
         ROCM_VERSION=$(detect_rocm_version) || {
             echo "[install.sh] Could not auto-detect ROCm version; pass --rocm explicitly." >&2
@@ -834,6 +846,63 @@ configure_amd() {
     if [ -z "${UV_TORCH_BACKEND:-}" ]; then
         export UV_TORCH_BACKEND="rocm${ROCM_VERSION}"
     fi
+}
+
+# Transformer Engine has no ROCm wheel on PyPI, so the agentic Megatron stack
+# runs inside a ROCm Megatron image (e.g. rocm/primus) and reuses its torch and
+# TE the way the vendor platforms reuse theirs.
+configure_amd_agentic() {
+    # Metadata only: importing transformer_engine before torch aborts on ROCm.
+    if ! python - <<'EOF' 2>/dev/null
+import importlib.metadata as metadata
+import sys
+
+versions = {(d.metadata["Name"] or "").lower().replace("_", "-"): d.version for d in metadata.distributions()}
+rocm_torch = "+rocm" in versions.get("torch", "")
+rocm_te_torch = "transformer-engine-rocm-torch" in versions
+sys.exit(0 if rocm_torch and rocm_te_torch else 1)
+EOF
+    then
+        echo "[install.sh] agentic on AMD reuses the ROCm torch and Transformer Engine (transformer_engine_rocm_torch) of a ROCm Megatron image such as rocm/primus; $(command -v python) lacks them." >&2
+        exit 1
+    fi
+    local image_python_mm
+    image_python_mm=$(python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
+    if [ "$USER_SET_PYTHON" -eq 1 ] && [[ "$PYTHON_VERSION" != "$image_python_mm" && "$PYTHON_VERSION" != "$image_python_mm".* ]]; then
+        echo "[install.sh] amd: --python ${PYTHON_VERSION} does not match the image's Python ${image_python_mm}, whose torch and Transformer Engine the venv reuses." >&2
+        exit 1
+    fi
+    configure_vendor_torch_platform "amd" "run inside a ROCm Megatron image such as rocm/primus."
+    # With a backend set, `uv pip install` swaps the image's torch for that
+    # backend's build (torch+cpu) whenever a package depends on torch.
+    unset UV_TORCH_BACKEND
+    # The image's torch is built against numpy 2.
+    PLATFORM_EXTRA_OVERRIDES=()
+    PLATFORM_EXTRA_CONSTRAINTS=()
+    # torch requires the image's ROCm SDK wheels (rocm[libraries], rocm-bootstrap);
+    # left unseeded, uv swaps torch for a PyPI build it can resolve.
+    PLATFORM_VENDOR_DISTS=(
+        torch torchvision torchaudio triton apex
+        rocm rocm-sdk-core rocm-sdk-libraries rocm-bootstrap
+        transformer_engine transformer_engine_rocm_torch transformer_engine_rocm7
+    )
+    # Where torch itself lives: run from an activated RLinf venv, purelib is
+    # that venv, which only links the image.
+    PLATFORM_IMAGE_SITE=$(python -c "import importlib.util, os; print(os.path.dirname(importlib.util.find_spec('torch').submodule_search_locations[0]))")
+    PLATFORM_VENV_HOOK=link_image_site_packages
+    PLATFORM_AGENTIC_FROM_IMAGE=1
+}
+
+# --system-site-packages exposes the base interpreter only; ROCm images install
+# their stack into a venv of their own (rocm/primus: /opt/venv), so link it.
+link_image_site_packages() {
+    local venv_site
+    venv_site=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+    if [ "$venv_site" != "$PLATFORM_IMAGE_SITE" ]; then
+        echo "$PLATFORM_IMAGE_SITE" > "$venv_site/_rlinf_image_site.pth"
+        echo "[install.sh] amd: linked the image's site-packages ${PLATFORM_IMAGE_SITE} into $VENV_DIR."
+    fi
+    seed_vendor_torch_metadata
 }
 
 configure_ascend() {
@@ -1254,6 +1323,8 @@ install_nvidia_extras() {
 }
 
 install_amd_extras() {
+    # The image's Triton stack is reused as is.
+    [ "$PLATFORM_AGENTIC_FROM_IMAGE" -eq 1 ] && return 0
     # Some downstream packages (vllm and friends) import `triton` directly even
     # when running on ROCm. pytorch-triton-rocm provides the ROCm runtime but
     # is not importable as `triton`, so install the `triton` shim package at
@@ -4978,16 +5049,25 @@ install_agentic() {
         echo "[install.sh] ${engine} ${engine_ver} runs on torch 2.11: using TE 2.17, mcore 0.18, megatron-bridge."
     fi
 
-    local engine_req
-    engine_req=$(agentic_requirements_file "$engine" "$engine_ver")
+    local engine_req=""
+    if [ "$PLATFORM_AGENTIC_FROM_IMAGE" -ne 1 ]; then
+        engine_req=$(agentic_requirements_file "$engine" "$engine_ver")
+    fi
 
     uv sync --extra agentic --active "${PLATFORM_UV_SYNC_ARGS[@]}" $NO_INSTALL_RLINF_CMD
-    if [ "$engine" = "sglang" ]; then
+    if [ "$PLATFORM_AGENTIC_FROM_IMAGE" -eq 1 ]; then
+        if python -c "import ${engine}" 2>/dev/null; then
+            echo "[install.sh] Reusing the image's ${engine}."
+        else
+            echo "[install.sh] WARNING: the image has no ${engine}; this venv holds the Megatron training stack only." >&2
+        fi
+    elif [ "$engine" = "sglang" ]; then
         install_sglang "$engine_ver"
+        echo "[install.sh] Installed engine: $(basename "$engine_req")"
     else
         install_engine_requirements "$engine_req"
+        echo "[install.sh] Installed engine: $(basename "$engine_req")"
     fi
-    echo "[install.sh] Installed engine: $(basename "$engine_req")"
     uv pip check || echo "[install.sh] WARNING: dependency conflicts reported above"
     if [ "$NO_ROOT" -eq 0 ]; then
         bash $SCRIPT_DIR/sys_deps.sh "$PLATFORM"
@@ -5007,7 +5087,9 @@ install_agentic() {
     # If TEST_BUILD is 1, skip the heavy transformer-engine build (megatron.txt
     # pins TE 2.1.0; the torch 2.11 stack builds TE 2.17 instead).
     if [ "$TEST_BUILD" -ne 1 ]; then
-        if [ "$torch211_stack" -eq 1 ]; then
+        if [ "$PLATFORM_AGENTIC_FROM_IMAGE" -eq 1 ]; then
+            echo "[install.sh] Reusing the image's Transformer Engine."
+        elif [ "$torch211_stack" -eq 1 ]; then
             if [ -f /etc/profile.d/cuda.sh ]; then
                 source /etc/profile.d/cuda.sh
             fi
@@ -5025,8 +5107,14 @@ install_agentic() {
         else
             echo "[install.sh] WARNING: skipping megatron-bridge, which needs Python 3.12 (venv has $(python -V 2>&1))." >&2
         fi
-        select_flash_attn_variant
-        setup_nccl_env
+        if [ "$PLATFORM_AGENTIC_FROM_IMAGE" -eq 1 ]; then
+            # The engine requirements carry transformers elsewhere; this is
+            # megatron-bridge 0.5.0's pin.
+            [ -n "$TRANSFORMERS_VERSION" ] || TRANSFORMERS_VERSION="5.8.1"
+        else
+            select_flash_attn_variant
+            setup_nccl_env
+        fi
     fi
 
     # --transformers / --xgrammar (and the version derived from --sglang) win
