@@ -23,6 +23,7 @@ import torch.distributed as dist
 from torch.torch_version import TorchVersion
 
 from ..hardware import AcceleratorType, AcceleratorUtil
+from ..transport.cpu_group import CPUTensorChannel, CPUTensorGroup
 from .async_work import AsyncCollWork, AsyncWork
 from .collective_group import (
     CollectiveGroup,
@@ -140,9 +141,10 @@ class MultiChannelProcessGroup:
         self._collective_accel_ccl_process_groups: list[dist.ProcessGroup] = [
             None for _ in range(num_channels)
         ]
-        self._collective_gloo_process_groups: list[dist.ProcessGroup] = [
-            None for _ in range(num_channels)
-        ]
+        self._collective_gloo_process_groups: list[
+            dist.ProcessGroup | CPUTensorChannel
+        ] = [None for _ in range(num_channels)]
+        self._cpu_group: Optional[CPUTensorGroup] = None
 
     @property
     def is_initialized(self) -> bool:
@@ -173,11 +175,21 @@ class MultiChannelProcessGroup:
         timeout = Cluster.get_collective_timeout()
         self._logger.debug(f"Setting timeout to {timeout} for group {group_name}")
 
+        local_ip = "127.0.0.1"
+        if (
+            self._group_info is not None
+            and hasattr(self._group_info, "workers")
+            and 0 <= rank < len(self._group_info.workers)
+        ):
+            worker_ip = getattr(self._group_info.workers[rank], "node_ip", None)
+            if worker_ip:
+                local_ip = str(worker_ip)
+
         if not self._no_accel_ccl:
             pg_options = AcceleratorUtil.get_accel_pg_options(self._accel_type, options)
             if pg_options is not None:
                 pg_options._timeout = timeout
-            # Create accelerator CCL groups and split GLOO groups from them
+            # Create accelerator CCL groups and reuse their store for the CPU transport group.
             base_group = MultiChannelProcessGroup._create_process_group(
                 backend=self._accel_ccl_backend,  # Only NCCL group supports splitting
                 init_method=init_method,
@@ -217,24 +229,6 @@ class MultiChannelProcessGroup:
                     )
                 )
 
-                self._send_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._split_process_group(
-                        base_group=base_group,
-                        backend="gloo",
-                        group_name=group_name + f"gloo_send_{i}",
-                        timeout=timeout,
-                    )
-                )
-
-                self._recv_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._split_process_group(
-                        base_group=base_group,
-                        backend="gloo",
-                        group_name=group_name + f"gloo_recv_{i}",
-                        timeout=timeout,
-                    )
-                )
-
                 self._collective_accel_ccl_process_groups[i] = (
                     MultiChannelProcessGroup._split_process_group(
                         base_group=base_group,
@@ -246,74 +240,41 @@ class MultiChannelProcessGroup:
                     )
                 )
 
-                self._collective_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._split_process_group(
-                        base_group=base_group,
-                        backend="gloo",
-                        group_name=group_name + f"gloo_collective_{i}",
-                        timeout=timeout,
-                    )
-                )
-        else:
-            # Create only GLOO groups when accelerator CCL is not available
-            # GLOO does not support splitting, only reuse its store
-            base_group = MultiChannelProcessGroup._create_process_group(
-                backend="gloo",
-                init_method=init_method,
-                world_size=world_size,
-                rank=rank,
-                group_name=group_name + "gloo_send_0",
-                timeout=timeout,
-            )
             base_store = torch.distributed.distributed_c10d._get_process_group_store(
                 base_group
             )
+            self._cpu_group = CPUTensorGroup(
+                store=base_store,
+                rank=rank,
+                world_size=world_size,
+                num_channels=self._num_channels,
+                group_name=group_name,
+                timeout=timeout,
+                local_ip=local_ip,
+                logger=self._logger,
+            )
+        else:
+            self._cpu_group = CPUTensorGroup.from_init_method(
+                init_method=init_method,
+                rank=rank,
+                world_size=world_size,
+                num_channels=self._num_channels,
+                group_name=group_name,
+                timeout=timeout,
+                local_ip=local_ip,
+                logger=self._logger,
+            )
 
-            for i in range(self._num_channels):
-                self._send_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._create_process_group(
-                        backend="gloo",
-                        world_size=world_size,
-                        rank=rank,
-                        store=base_store,
-                        group_name=group_name + f"gloo_send_{i}",
-                        timeout=timeout,
-                    )
-                    if i > 0
-                    else base_group
-                )
-
-                self._recv_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._create_process_group(
-                        backend="gloo",
-                        world_size=world_size,
-                        rank=rank,
-                        store=base_store,
-                        group_name=group_name + f"gloo_recv_{i}",
-                        timeout=timeout,
-                    )
-                )
-
-                self._collective_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._create_process_group(
-                        backend="gloo",
-                        world_size=world_size,
-                        rank=rank,
-                        store=base_store,
-                        group_name=group_name + f"gloo_collective_{i}",
-                        timeout=timeout,
-                    )
-                )
+        self._send_gloo_process_groups = self._cpu_group.send_channels
+        self._recv_gloo_process_groups = self._cpu_group.recv_channels
+        self._collective_gloo_process_groups = self._cpu_group.collective_channels
 
         if self._cur_rank == 1:
-            # Swap send and recv process groups if the current rank is the last rank
+            # Swap accelerator send/recv groups for rank 1; CPUTensorGroup
+            # already pairs rank 0/1 send and recv channels internally.
             self._send_accel_ccl_process_groups, self._recv_accel_ccl_process_groups = (
                 self._recv_accel_ccl_process_groups,
                 self._send_accel_ccl_process_groups,
-            )
-            self._send_gloo_process_groups, self._recv_gloo_process_groups = (
-                self._recv_gloo_process_groups,
-                self._send_gloo_process_groups,
             )
 
         self._is_initialized = True
@@ -484,13 +445,24 @@ class MultiChannelProcessGroup:
         self,
         tensor: torch.Tensor,
         src: int,
-        group: dist.ProcessGroup = None,
+        group: dist.ProcessGroup | CPUTensorChannel = None,
         async_op: bool = False,
     ):
-        """Broadcast a tensor in the given process group.
+        """Broadcast a tensor in the given process group or CPU transport channel.
 
         This is modified version of dist.broadcast to avoid checking default group both in the broadcast and in the _exception_logger annotator's get_msg_dict function.
         """
+        if isinstance(group, CPUTensorChannel):
+            try:
+                return group.broadcast(tensor, src=src, async_op=async_op)
+            except Exception as error:
+                msg = (
+                    f"Broadcast failed on ProcessGroup {group.group_name} "
+                    f"rank {self._cur_rank} with error: {error}. "
+                    f"Args - tensor: {tensor}, src: {src}, group: {group}, async_op: {async_op}."
+                )
+                self._logger.error(msg)
+                raise
         try:
             from torch.distributed.distributed_c10d import (
                 BroadcastOptions,
