@@ -486,20 +486,23 @@ def compute_reinpp_advantages(
         rewards = centered.view_as(rewards)  # [1, B]
 
     # build the reward matrix
+    mask_bool = loss_mask.bool()
     r_matrix = torch.zeros_like(loss_mask).float()  # [L, B]
     seq_length = loss_mask.size(0)
-    mask_flipped = loss_mask.long().fliplr()
+    mask_flipped = mask_bool.long().flip(dims=[0])
     eos_positions = mask_flipped.argmax(
         dim=0, keepdim=True
     )  # position of last True in original mask
     eos_indices = seq_length - 1 - eos_positions  # [1, B]
+    has_valid = mask_bool.any(dim=0, keepdim=True)
+    valid_rewards = torch.where(has_valid, rewards.to(r_matrix.dtype), 0.0)
 
-    r_matrix = r_matrix.scatter_(dim=0, index=eos_indices, src=rewards)  # [L, B]
+    r_matrix = r_matrix.scatter_(dim=0, index=eos_indices, src=valid_rewards)  # [L, B]
 
     # add kl penalty
     if kl_beta > 0:
         kld = kl_penalty(logprob, ref_logprob, kl_penalty=kl_penalty_type)  # [L, B]
-        r_matrix -= kl_beta * kld
+        r_matrix -= kl_beta * torch.where(mask_bool, kld, 0.0)
 
     # compute return
     ret_matrix = torch.cumsum(r_matrix.flip(dims=[0]), dim=0).flip(dims=[0])
