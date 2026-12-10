@@ -1,7 +1,7 @@
 name: ROCm Nightly
 
 # Non-blocking ROCm coverage against main, every night. New runners burn in here before they join the rocm
-# pool (the MI325 runners, label rocm-mi325, start with the five ROCm jobs of the PR pipeline), and new ROCm
+# pool (the MI325 runners, labels rocm-mi325-a / rocm-mi325-b, start with the five ROCm jobs of the PR pipeline), and new ROCm
 # jobs (Megatron, SGLang, agent / reasoning) land here before they gate PRs.
 on:
   schedule:
@@ -16,9 +16,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Each MI325 runner must prove itself, so the two slots split the jobs every night (unit-tests-rocm on one,
+  # the other four on the other) and swap the next night: both run nightly, each runs every job within two nights.
+  assign-slots:
+    runs-on: ubuntu-latest
+    outputs:
+      unit: ${{ steps.pick.outputs.unit }}
+      models: ${{ steps.pick.outputs.models }}
+    steps:
+      - id: pick
+        run: |
+          if (( $(date -u +%s) / 86400 % 2 )); then
+              echo "unit=rocm-mi325-a" >> "$GITHUB_OUTPUT"
+              echo "models=rocm-mi325-b" >> "$GITHUB_OUTPUT"
+          else
+              echo "unit=rocm-mi325-b" >> "$GITHUB_OUTPUT"
+              echo "models=rocm-mi325-a" >> "$GITHUB_OUTPUT"
+          fi
+
   # Steps below are kept identical to unit-tests.yml and embodied-e2e-tests.yml.
   unit-tests-rocm:
-    runs-on: rocm-mi325
+    needs: assign-slots
+    runs-on: ${{ needs.assign-slots.outputs.unit }}
     continue-on-error: true
     steps:
       - name: Checkout code
@@ -69,7 +88,8 @@ jobs:
           rm -rf .venv
 
   unit-tests-openvla-rocm:
-    runs-on: rocm-mi325
+    needs: assign-slots
+    runs-on: ${{ needs.assign-slots.outputs.models }}
     continue-on-error: true
     steps:
       - name: Checkout code
@@ -100,7 +120,8 @@ jobs:
           rm -rf .venv
 
   unit-tests-openvlaoft-rocm:
-    runs-on: rocm-mi325
+    needs: assign-slots
+    runs-on: ${{ needs.assign-slots.outputs.models }}
     continue-on-error: true
     steps:
       - name: Checkout code
@@ -131,7 +152,8 @@ jobs:
           rm -rf .venv
 
   embodied-openpi-libero-rocm-test:
-    runs-on: rocm-mi325
+    needs: assign-slots
+    runs-on: ${{ needs.assign-slots.outputs.models }}
     continue-on-error: true
     steps:
       - name: Checkout code
@@ -163,7 +185,8 @@ jobs:
           rm -rf .venv ../results
 
   embodied-gr00t-libero-rocm-test:
-    runs-on: rocm-mi325
+    needs: assign-slots
+    runs-on: ${{ needs.assign-slots.outputs.models }}
     continue-on-error: true
     steps:
       - name: Checkout code
