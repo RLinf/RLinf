@@ -14,6 +14,7 @@ wan_vae_path: /mnt/public/rhy/dataset/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
 tokenizer_path: /mnt/public/rhy/dataset/Cosmos3-Edge
 
 action_dim: 7
+logprob_action_dim: 10
 num_action_chunks: 5
 num_frames: 17
 image_size: 256
@@ -37,9 +38,5 @@ lr_multipliers:
 cosmos3:
   task: rl
   noise_level: 0.5
-  # Frame-weighted 1st/99th percentiles of raw action[3:6] from 273465
-  # LeRobot LIBERO spatial/object/goal/10 frames, in axis-angle radians.
-  rotation_q01: [-0.11464286, -0.16392857, -0.22392857]
-  rotation_q99: [0.13178572, 0.19285715, 0.33535713]
   detach_critic_input: true
   value_hidden_dims: [512, 256, 128]
