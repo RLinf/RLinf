@@ -67,7 +67,7 @@ Which Guide Should I Read?
 
 .. tip::
 
-   **No fork needed:** To register a custom model, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>` and :doc:`Advantage & Policy Loss <new_algorithm>`).
+   **No fork needed:** To register a custom model, VLA SFT dataloader, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`, :doc:`Embodied SFT Model (FSDP) <new_model_sft>`, and :doc:`Advantage & Policy Loss <new_algorithm>`).
 
 Choose an Extension Area
 ------------------------

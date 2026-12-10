@@ -22,7 +22,10 @@ from rlinf.data.datasets.common.epoch import forward_set_epoch
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
-from rlinf.workers.sft.registry import get_vla_sft_dataloader_registration
+from rlinf.workers.sft.registry import (
+    get_vla_sft_dataloader_registration,
+    list_vla_sft_dataloaders,
+)
 
 
 class FSDPVlaSftWorker(FSDPSftWorker):
@@ -41,6 +44,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         if registration is None:
             raise KeyError(
                 f"Unsupported model type {model_type!r} for VLA SFT dataloader. "
+                f"Registered types: {list_vla_sft_dataloaders()}. "
                 "Register a builder with rlinf.workers.sft.register_vla_sft_dataloader()."
             )
         return registration.build_dataloader(

@@ -14,6 +14,8 @@
 
 """Dynamic dataloader and config validation registry for VLA SFT."""
 
+import os
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Union
 
@@ -21,7 +23,7 @@ from omegaconf import DictConfig
 
 from rlinf.config import SupportedModel
 
-VlaSftDataloaderBuilder = Callable[[DictConfig, int, int, Any, bool], Any]
+VlaSftDataloaderBuilder = Callable[[DictConfig, int, int, Any, bool], tuple[Any, Any]]
 VlaSftMaxStepsFn = Callable[[Any, int], int]
 VlaSftCfgValidator = Callable[[DictConfig], None]
 
@@ -37,12 +39,25 @@ class VlaSftDataloaderRegistration:
 
 
 _VLA_SFT_DATALOADER_REGISTRY: dict[str, VlaSftDataloaderRegistration] = {}
+_EXT_MODULE_LOCK = threading.RLock()
+_EXT_MODULE_STATE = threading.local()
 
 
-def _load_extension_module() -> None:
-    from rlinf.scheduler.cluster import load_user_extension_module
+def _load_ext_module_if_configured() -> None:
+    if not os.environ.get("RLINF_EXT_MODULE"):
+        return
+    if getattr(_EXT_MODULE_STATE, "loading", False):
+        return
+    with _EXT_MODULE_LOCK:
+        if getattr(_EXT_MODULE_STATE, "loading", False):
+            return
+        from rlinf.scheduler.cluster import load_user_extension_module
 
-    load_user_extension_module()
+        _EXT_MODULE_STATE.loading = True
+        try:
+            load_user_extension_module()
+        finally:
+            _EXT_MODULE_STATE.loading = False
 
 
 def _normalize_model_type(model_type: Union[str, SupportedModel]) -> str:
@@ -110,8 +125,8 @@ def get_vla_sft_dataloader_registration(
 ) -> Optional[VlaSftDataloaderRegistration]:
     """Return the registered VLA SFT hooks for ``model_type``, or ``None``.
 
-    Loads ``RLINF_EXT_MODULE`` automatically when ``model_type`` is not yet
-    present in the registry.
+    Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured so
+    both new models and ``force=True`` overrides of built-ins take effect.
     """
     if model_type is None:
         return None
@@ -124,11 +139,14 @@ def get_vla_sft_dataloader_registration(
     else:
         return None
 
-    registration = _VLA_SFT_DATALOADER_REGISTRY.get(key)
-    if registration is None:
-        _load_extension_module()
-        registration = _VLA_SFT_DATALOADER_REGISTRY.get(key)
-    return registration
+    _load_ext_module_if_configured()
+    return _VLA_SFT_DATALOADER_REGISTRY.get(key)
+
+
+def list_vla_sft_dataloaders() -> list[str]:
+    """Return sorted registered VLA SFT model types."""
+    _load_ext_module_if_configured()
+    return sorted(_VLA_SFT_DATALOADER_REGISTRY)
 
 
 def _build_openpi_dataloader(
@@ -294,5 +312,6 @@ __all__ = [
     "VlaSftDataloaderRegistration",
     "VlaSftMaxStepsFn",
     "get_vla_sft_dataloader_registration",
+    "list_vla_sft_dataloaders",
     "register_vla_sft_dataloader",
 ]

@@ -18,6 +18,7 @@ from rlinf.workers.sft.registry import (
     VlaSftDataloaderRegistration,
     VlaSftMaxStepsFn,
     get_vla_sft_dataloader_registration,
+    list_vla_sft_dataloaders,
     register_vla_sft_dataloader,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "VlaSftDataloaderRegistration",
     "VlaSftMaxStepsFn",
     "get_vla_sft_dataloader_registration",
+    "list_vla_sft_dataloaders",
     "register_vla_sft_dataloader",
 ]

@@ -41,7 +41,7 @@
      - ``register_model`` 与 ``BasePolicy``
      - :doc:`具身 RL 模型（FSDP） <new_model_fsdp>`
    * - 接入新的 SFT 监督微调模型与数据集
-     - ``register_model`` + ``register_vla_sft_dataloader`` / ``FSDPSftWorker``
+     - ``register_model`` 与 ``register_vla_sft_dataloader`` / ``FSDPSftWorker``
      - :doc:`具身 SFT 模型（FSDP） <new_model_sft>`
    * - 为具身模型接入 SGLang Rollout 加速
      - SGLang 具身适配注册表
@@ -67,7 +67,7 @@
 
 .. tip::
 
-   **无需 fork 主仓库：** 可以在自己的外部仓库里注册自定义模型、Advantage、Policy Loss、基于规则的 Reward 或工具调用解析器——只需暴露 ``register()`` 函数并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``\ （完整示例见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 中的 :ref:`out-of-tree-extensions` 与 :doc:`Advantage 与 Policy Loss <new_algorithm>`\ ）。
+   **无需 fork 主仓库：** 可以在自己的外部仓库里注册自定义模型、VLA SFT dataloader、Advantage、Policy Loss、基于规则的 Reward 或工具调用解析器——只需暴露 ``register()`` 函数并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``\ （完整示例见 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 中的 :ref:`out-of-tree-extensions`\ 、:doc:`具身 SFT 模型（FSDP） <new_model_sft>` 与 :doc:`Advantage 与 Policy Loss <new_algorithm>`\ ）。
 
 按组件类别进入
 --------------

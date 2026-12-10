@@ -3,7 +3,7 @@
 
 将 PyTorch 或 Hugging Face Transformers 模型与数据集接入 RLinf 的 FSDP 监督微调（SFT）流水线。接入完成后，``SFTRunner`` 统一负责训练、评估和断点续训。
 
-整个接入分为四个检查点：先注册模型构建函数并确认 ``get_model`` 能正确加载；再继承 ``FSDPSftWorker``，配合具体数据集实现三个抽象方法；随后编写 Hydra 配置并对接启动脚本；最后在本地 CPU 上验证数据批处理、反向传播和评估逻辑，确认无误后再上 GPU 运行。
+整个接入分为四个检查点：先注册模型构建函数并确认 ``get_model`` 能正确加载；再根据场景通过 ``register_vla_sft_dataloader`` 复用 ``FSDPVlaSftWorker``，或继承 ``FSDPSftWorker`` 自定义训练与评估流程；随后编写 Hydra 配置并对接启动脚本；最后在本地 CPU 上验证批处理、反向传播和评估逻辑，确认无误后再上 GPU 运行。
 
 接入速览
 --------
@@ -15,11 +15,11 @@
    * - 项目
      - 说明
    * - 新增或修改的文件
-     - ``rlinf/workers/sft/<name>_sft_worker.py``\ （或外部模块）以及 ``examples/sft/config/<name>.yaml``
+     - 外部 ``RLINF_EXT_MODULE`` 模块（或 ``rlinf/workers/sft/registry.py`` / 自定义 ``FSDPSftWorker`` 子类）以及 ``examples/sft/config/<name>.yaml``
    * - 扩展点
-     - ``register_model`` 与 ``FSDPSftWorker``\ （外部包注册见 :ref:`out-of-tree-extensions`\ ）
+     - ``register_model`` 配合 ``register_vla_sft_dataloader``\ （VLA SFT）或 ``FSDPSftWorker``\ （自定义 SFT，见 :ref:`out-of-tree-extensions`\ ）
    * - 必选方法
-     - ``build_dataloader``、``get_train_model_output`` 与 ``get_eval_model_output``
+     - ``build_dataloader``\ （VLA SFT 注册表）或 ``build_dataloader``、``get_train_model_output`` 与 ``get_eval_model_output``\ （自定义 worker）
    * - 启动命令
      - ``bash examples/sft/run_vla_sft.sh <config_name>``\ （VLM 任务使用 ``bash examples/sft/run_vlm_sft.sh <config_name>``\ ）
 
@@ -183,9 +183,34 @@
 - ``get_train_model_output(self, batch)``：将张量移动到 ``self.device``，在 ``self.amp_context`` 下前向计算，返回带梯度的标量 ``loss`` 张量和仅含标量数值的 ``step_metrics`` 字典。
 - ``get_eval_model_output(self, batch)``：在 ``torch.no_grad()`` 下推理，返回当前 ``batch`` 中预测正确的样本数（整数）。如果任务不做在线评估（与 ``FSDPVlaSftWorker`` 一致），直接抛出 ``NotImplementedError`` 并将 ``runner.val_check_interval`` 设为 ``-1``。
 
-如果模型属于 VLA SFT 体系，无需继承或修改 ``FSDPVlaSftWorker``，直接通过 ``register_vla_sft_dataloader`` 注册 dataloader 构造函数（以及可选的每轮步数计算与配置校验钩子），即可复用现有启动脚本：
+为 VLA 模型复用 ``FSDPVlaSftWorker``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+如果策略模型支持 ``ForwardType.SFT`` 前向并返回标量 loss（或含 ``"loss"`` 键的字典），直接用 ``register_vla_sft_dataloader`` 注册数据构建函数即可复用 ``FSDPVlaSftWorker`` 与现有 VLA 启动脚本。
+
+由于共享 VLA worker 不做在线评估，配置中需将 ``runner.val_check_interval`` 设为 ``-1`` 且不配置验证集路径；注册 VLA 模型时保持 ``category="embodied"`` 默认值即可。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - 参数
+     - 作用
+   * - ``build_dataloader(cfg, world_size, rank, data_paths, eval_dataset)``
+     - 必选，返回 ``(data_loader, data_config)``。
+   * - ``max_steps_per_epoch(data_loader, gradient_accumulation)``
+     - 可选，dataloader 无法直接调用 ``len()`` 时返回每轮优化器步数。
+   * - ``validate_cfg(cfg)``
+     - 可选，由 ``validate_sft_cfg`` 自动调用的自定义配置校验函数。
+   * - ``force``
+     - 传入 ``force=True`` 可完整替换已有注册项（含内置模型）。
 
 .. tab-set::
+
+   .. tab-item:: 主仓库内注册（In-Tree）
+      :sync: ext-in-tree
+
+      在 ``rlinf/workers/sft/registry.py`` 的 ``_register_builtin_vla_sft_dataloaders`` 中注册内置数据构建函数，``FSDPVlaSftWorker`` 与 ``validate_sft_cfg`` 会自动识别。
 
    .. tab-item:: 外部仓库注册（Out-of-Tree）
       :sync: ext-out-of-tree
@@ -194,23 +219,40 @@
 
       .. code-block:: python
 
+         import torch
+         from torch.utils.data import DataLoader
+         from torch.utils.data.distributed import DistributedSampler
+
          from rlinf.models import register_model
          from rlinf.workers.sft import register_vla_sft_dataloader
 
 
          def build_my_sft_dataloader(cfg, world_size, rank, data_paths, eval_dataset):
-             ...
+             dataset = TinySFTDataset(data_paths)
+             sampler = (
+                 DistributedSampler(
+                     dataset,
+                     num_replicas=world_size,
+                     rank=rank,
+                     shuffle=not eval_dataset,
+                     drop_last=not eval_dataset,
+                 )
+                 if torch.distributed.is_available() and torch.distributed.is_initialized()
+                 else None
+             )
+             loader = DataLoader(
+                 dataset,
+                 batch_size=cfg.actor.micro_batch_size,
+                 sampler=sampler,
+                 shuffle=(sampler is None and not eval_dataset),
+                 drop_last=not eval_dataset,
+             )
              return loader, {"num_samples": len(dataset)}
 
 
          def register():
-             register_model("my_new_model", build_my_model)
+             register_model("my_new_model", build_my_model, category="embodied")
              register_vla_sft_dataloader("my_new_model", build_my_sft_dataloader)
-
-   .. tab-item:: 主仓库内注册（In-Tree）
-      :sync: ext-in-tree
-
-      在 ``rlinf/workers/sft/registry.py`` 的 ``_register_builtin_vla_sft_dataloaders`` 中注册内置构造器，``FSDPVlaSftWorker`` 与 ``validate_sft_cfg`` 会自动识别。
 
 如果模型属于 VLM 体系，可在 ``FSDPVlmSftWorker`` 中增加分支；需要独立 worker 时，仿照 ``examples/sft/train_vla_sft.py`` 在入口脚本中拉起自定义子类。
 
