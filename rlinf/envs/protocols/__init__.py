@@ -14,9 +14,8 @@
 
 """Protocol adapters for OpenEnv, EnvHub, and external MCP environments."""
 
-from .openenv import OpenEnvAdapter, parse_openenv_yaml
+from .openenv import OpenEnvAdapter
 
 __all__ = [
     "OpenEnvAdapter",
-    "parse_openenv_yaml",
 ]

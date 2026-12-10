@@ -21,22 +21,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import yaml
 
 EnvMode = Literal["vector", "session"]
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
-
-def validate_safe_name(value: str, *, field_name: str) -> str:
-    """Validate an identifier used in filesystem paths (no traversal or slashes)."""
-    if not value or not _SAFE_NAME_RE.match(value) or ".." in value:
-        raise ValueError(
-            f"Invalid {field_name} {value!r}; expected safe identifier matching "
-            f"{_SAFE_NAME_RE.pattern!r} without '..'."
-        )
-    return value
 
 
 @dataclass(frozen=True)
@@ -124,6 +113,10 @@ class EnvManifest:
         verify_import: Optional Python module imported during install verify.
     """
 
+    _SAFE_NAME_RE: ClassVar[re.Pattern[str]] = re.compile(
+        r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    )
+
     name: str
     mode: EnvMode = "session"
     runtime: str = "venv"
@@ -138,8 +131,18 @@ class EnvManifest:
     python: str | None = None
     verify_import: str | None = None
 
+    @classmethod
+    def validate_safe_name(cls, value: str, *, field_name: str) -> str:
+        """Validate an identifier used in filesystem paths (no traversal or slashes)."""
+        if not value or not cls._SAFE_NAME_RE.match(value) or ".." in value:
+            raise ValueError(
+                f"Invalid {field_name} {value!r}; expected safe identifier matching "
+                f"{cls._SAFE_NAME_RE.pattern!r} without '..'."
+            )
+        return value
+
     def __post_init__(self) -> None:
-        validate_safe_name(self.name, field_name="EnvManifest.name")
+        self.validate_safe_name(self.name, field_name="EnvManifest.name")
         if self.mode not in ("vector", "session"):
             raise ValueError(
                 f"Expected EnvManifest.mode in ('vector', 'session'), got {self.mode!r}."

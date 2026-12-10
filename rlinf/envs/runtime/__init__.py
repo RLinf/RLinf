@@ -26,14 +26,7 @@ from .base import (
     RuntimeInstance,
 )
 from .envd_client import EnvdClient
-from .registry import (
-    get_runtime_driver,
-    list_runtimes,
-    probe_all_runtimes,
-    register_runtime,
-    resolve_runtime_driver,
-    unregister_runtime,
-)
+from .registry import RuntimeRegistry
 
 __all__ = [
     "ArtifactRef",
@@ -46,10 +39,5 @@ __all__ = [
     "RuntimeCapabilities",
     "RuntimeDriver",
     "RuntimeInstance",
-    "get_runtime_driver",
-    "list_runtimes",
-    "probe_all_runtimes",
-    "register_runtime",
-    "resolve_runtime_driver",
-    "unregister_runtime",
+    "RuntimeRegistry",
 ]

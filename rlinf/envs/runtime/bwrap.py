@@ -30,49 +30,8 @@ from .base import (
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
-    build_minimal_sandbox_env,
-    resolve_safe_workspace_path,
 )
-from .registry import register_runtime
-
-
-def build_bwrap_command(
-    *,
-    bwrap_bin: str,
-    workdir: Path,
-    command: str | Sequence[str],
-    network: bool,
-    cwd_in_sandbox: str = "/workspace",
-) -> list[str]:
-    """Assemble an isolated ``bwrap`` argv mounting ``workdir`` at ``/workspace``."""
-    inner = (
-        ["/bin/sh", "-c", command]
-        if isinstance(command, str)
-        else [str(arg) for arg in command]
-    )
-    argv = [
-        bwrap_bin,
-        "--unshare-all",
-        "--die-with-parent",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--bind",
-        str(workdir),
-        "/workspace",
-        "--chdir",
-        cwd_in_sandbox,
-    ]
-    if network:
-        argv.insert(2, "--share-net")
-    argv.extend(["--", *inner])
-    return argv
+from .registry import RuntimeRegistry
 
 
 class BwrapRuntimeInstance(LocalWorkspaceInstance):
@@ -108,14 +67,14 @@ class BwrapRuntimeInstance(LocalWorkspaceInstance):
     ) -> ExecResult:
         self._require_alive()
         if cwd is not None:
-            safe = resolve_safe_workspace_path(self.workdir, cwd)
+            safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
             rel = safe.relative_to(self.workdir.resolve())
             cwd_in_sandbox = (
                 f"/workspace/{rel.as_posix()}" if str(rel) != "." else "/workspace"
             )
         else:
             cwd_in_sandbox = "/workspace"
-        argv = build_bwrap_command(
+        argv = BwrapRuntime.build_command(
             bwrap_bin=self._bwrap_bin,
             workdir=self.workdir,
             command=command,
@@ -130,11 +89,50 @@ class BwrapRuntimeInstance(LocalWorkspaceInstance):
         )
 
 
-@register_runtime("bwrap")
+@RuntimeRegistry.register("bwrap")
 class BwrapRuntime(RuntimeDriver, CoWWorkspaceMixin):
     """L1 Linux user/mount/network namespace sandbox using ``bubblewrap``."""
 
     name = "bwrap"
+
+    @staticmethod
+    def build_command(
+        *,
+        bwrap_bin: str,
+        workdir: Path,
+        command: str | Sequence[str],
+        network: bool,
+        cwd_in_sandbox: str = "/workspace",
+    ) -> list[str]:
+        """Assemble an isolated ``bwrap`` argv mounting ``workdir`` at ``/workspace``."""
+        inner = (
+            ["/bin/sh", "-c", command]
+            if isinstance(command, str)
+            else [str(arg) for arg in command]
+        )
+        argv = [
+            bwrap_bin,
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--bind",
+            str(workdir),
+            "/workspace",
+            "--chdir",
+            cwd_in_sandbox,
+        ]
+        if network:
+            argv.insert(2, "--share-net")
+        argv.extend(["--", *inner])
+        return argv
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
@@ -196,7 +194,7 @@ class BwrapRuntime(RuntimeDriver, CoWWorkspaceMixin):
             explicit_workdir=lease.workdir,
         )
         network = manifest.network if lease.network is None else lease.network
-        merged_env = build_minimal_sandbox_env(
+        merged_env = self.build_minimal_sandbox_env(
             home_dir="/workspace",
             manifest_env=manifest.env_vars,
             lease_env=lease.env_vars,

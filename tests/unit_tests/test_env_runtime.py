@@ -27,26 +27,17 @@ import yaml
 from aiohttp import web
 
 from rlinf.envs import (
+    EnvInstaller,
     EnvManifest,
     EnvPool,
+    EnvRegistry,
+    EnvServeConfig,
     EnvServer,
     ResourceSpec,
+    RuntimeRegistry,
     StepResult,
-    get_env_manifest,
-    list_envs,
-    load_env_serve_config,
-    register_env,
-    register_runtime,
-    unregister_env,
 )
-from rlinf.envs.installer import (
-    execute_env_install,
-    probe_host,
-    render_env_doctor,
-    resolve_env_install_plan,
-    verify_installed_env,
-)
-from rlinf.envs.protocols import OpenEnvAdapter, parse_openenv_yaml
+from rlinf.envs.protocols import OpenEnvAdapter
 from rlinf.envs.runtime import (
     CoWWorkspaceMixin,
     EnvdClient,
@@ -54,14 +45,9 @@ from rlinf.envs.runtime import (
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
-    get_runtime_driver,
-    list_runtimes,
-    probe_all_runtimes,
-    resolve_runtime_driver,
-    unregister_runtime,
 )
-from rlinf.envs.runtime.bwrap import build_bwrap_command
-from rlinf.envs.runtime.nono import build_nono_command
+from rlinf.envs.runtime.bwrap import BwrapRuntime
+from rlinf.envs.runtime.nono import NonoRuntime
 from rlinf.scheduler.transport import HTTPTransportServer
 
 
@@ -95,54 +81,54 @@ def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch
         json.dumps({"envs": {"yaml_custom_env": {"manifest": loaded.to_dict()}}}),
         encoding="utf-8",
     )
-    resolved = get_env_manifest("yaml_custom_env", env_dir=env_dir)
+    resolved = EnvRegistry.get("yaml_custom_env", env_dir=env_dir)
     assert resolved.image == "python:3.11-slim"
-    assert "yaml_custom_env" in list_envs(env_dir=env_dir)
+    assert "yaml_custom_env" in EnvRegistry.list_envs(env_dir=env_dir)
 
     # 3. Decorator registration + duplicate guard
     try:
 
-        @register_env("decorator_test_env", mode="vector", runtime="venv")
+        @EnvRegistry.register("decorator_test_env", mode="vector", runtime="venv")
         class _DummySim:
             pass
 
-        m = get_env_manifest("decorator_test_env")
+        m = EnvRegistry.get("decorator_test_env")
         assert m.resolve_loader() is _DummySim
         with pytest.raises(ValueError, match="already registered"):
-            register_env(m)
-        register_env(m, force=True)
+            EnvRegistry.register(m)
+        EnvRegistry.register(m, force=True)
     finally:
-        unregister_env("decorator_test_env")
+        EnvRegistry.unregister("decorator_test_env")
 
     # 4. Out-of-tree RLINF_EXT_MODULE auto-discovery
     ext_mod_file = tmp_path / "my_ext_env_plugin.py"
     ext_mod_file.write_text(
         "from rlinf.envs.manifest import EnvManifest\n"
-        "from rlinf.envs.registry import register_env\n"
+        "from rlinf.envs.registry import EnvRegistry\n"
         "def register():\n"
-        "    register_env(EnvManifest(name='ext_module_env', mode='session', runtime='venv'), force=True)\n",
+        "    EnvRegistry.register(EnvManifest(name='ext_module_env', mode='session', runtime='venv'), force=True)\n",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setenv("RLINF_EXT_MODULE", "my_ext_env_plugin")
     try:
-        ext_m = get_env_manifest("ext_module_env")
+        ext_m = EnvRegistry.get("ext_module_env")
         assert ext_m.name == "ext_module_env"
         assert ext_m.runtime == "venv"
     finally:
-        unregister_env("ext_module_env")
+        EnvRegistry.unregister("ext_module_env")
 
     # 5. Built-in and legacy embodied fallback
-    assert get_env_manifest("maniskill").mode == "vector"
-    assert get_env_manifest("python_sandbox").runtime == "nono"
+    assert EnvRegistry.get("maniskill").mode == "vector"
+    assert EnvRegistry.get("python_sandbox").runtime == "nono"
 
 
 def test_runtime_registry_probe_and_fallback_resolution():
-    runtimes = list_runtimes()
+    runtimes = RuntimeRegistry.list_runtimes()
     for name in ("venv", "nono", "bwrap", "container"):
         assert name in runtimes
 
-    caps = probe_all_runtimes()
+    caps = RuntimeRegistry.probe_all()
     assert caps["venv"].available is True
     assert caps["venv"].supports_vectorized is True
 
@@ -159,24 +145,24 @@ def test_runtime_registry_probe_and_fallback_resolution():
         async def destroy(self, instance) -> None:
             return None
 
-    register_runtime("test_missing_rt", force=True)(_UnavailableDriver)
+    RuntimeRegistry.register("test_missing_rt", force=True)(_UnavailableDriver)
     try:
         manifest = EnvManifest(
             name="fallback_env",
             runtime="test_missing_rt",
             fallback_runtimes=("venv",),
         )
-        chosen = resolve_runtime_driver(manifest)
+        chosen = RuntimeRegistry.resolve(manifest)
         assert chosen.name == "venv"
 
         with pytest.raises(RuntimeError, match="simulated missing kernel feat"):
-            resolve_runtime_driver(manifest, override="test_missing_rt")
+            RuntimeRegistry.resolve(manifest, override="test_missing_rt")
     finally:
-        unregister_runtime("test_missing_rt")
+        RuntimeRegistry.unregister("test_missing_rt")
 
 
 def test_nono_and_bwrap_command_builders(tmp_path):
-    nono_denied = build_nono_command(
+    nono_denied = NonoRuntime.build_command(
         nono_bin="/usr/bin/nono",
         workdir=tmp_path,
         command="pytest -q",
@@ -185,7 +171,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--net-deny" in nono_denied
     assert nono_denied[:4] == ["/usr/bin/nono", "run", "--allow", str(tmp_path)]
 
-    nono_net = build_nono_command(
+    nono_net = NonoRuntime.build_command(
         nono_bin="/usr/bin/nono",
         workdir=tmp_path,
         command=["python3", "-c", "print(1)"],
@@ -194,7 +180,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--net-deny" not in nono_net
     assert nono_net[-3:] == ["python3", "-c", "print(1)"]
 
-    bwrap_denied = build_bwrap_command(
+    bwrap_denied = BwrapRuntime.build_command(
         bwrap_bin="/usr/bin/bwrap",
         workdir=tmp_path,
         command="echo hi",
@@ -203,7 +189,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
     assert "--unshare-all" in bwrap_denied
     assert "--share-net" not in bwrap_denied
 
-    bwrap_net = build_bwrap_command(
+    bwrap_net = BwrapRuntime.build_command(
         bwrap_bin="/usr/bin/bwrap",
         workdir=tmp_path,
         command="echo hi",
@@ -214,7 +200,7 @@ def test_nono_and_bwrap_command_builders(tmp_path):
 
 def test_venv_runtime_exec_files_timeout_and_cow_fork(tmp_path):
     async def _run():
-        driver = get_runtime_driver("venv")()
+        driver = RuntimeRegistry.get("venv")()
         manifest = EnvManifest(
             name="unit_venv_env",
             mode="session",
@@ -445,7 +431,7 @@ class _FakeVectorSim:
 
 
 def test_unified_env_pool_vector_and_session_modes(tmp_path):
-    register_env(
+    EnvRegistry.register(
         "unit_vec_sim", loader=_FakeVectorSim, mode="vector", runtime="venv", force=True
     )
     try:
@@ -467,7 +453,7 @@ def test_unified_env_pool_vector_and_session_modes(tmp_path):
             sync_pool.resume()
             assert pool._vec_env.offloaded is False
     finally:
-        unregister_env("unit_vec_sim")
+        EnvRegistry.unregister("unit_vec_sim")
 
     # 2. Session sandbox pool: warm standby, acquire, CoW fork, recycle, AND batched step
     async def _run_session():
@@ -537,7 +523,7 @@ def test_unified_env_pool_vector_and_session_modes(tmp_path):
 
 
 def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
-    register_env(
+    EnvRegistry.register(
         "unit_served_vec",
         loader=_FakeVectorSim,
         mode="vector",
@@ -571,7 +557,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
         encoding="utf-8",
     )
 
-    cfg = load_env_serve_config(train_yaml)
+    cfg = EnvServeConfig.from_yaml(train_yaml)
     assert cfg.env_name == "unit_served_vec"
     assert cfg.num_envs == 4
     assert cfg.host == "127.0.0.1"
@@ -734,7 +720,7 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
     try:
         asyncio.run(_run())
     finally:
-        unregister_env("unit_served_vec")
+        EnvRegistry.unregister("unit_served_vec")
 
 
 def test_openenv_adapter_and_manifest_parsing(tmp_path):
@@ -749,7 +735,7 @@ def test_openenv_adapter_and_manifest_parsing(tmp_path):
         ),
         encoding="utf-8",
     )
-    manifest = parse_openenv_yaml(openenv_yaml)
+    manifest = OpenEnvAdapter.parse_yaml(openenv_yaml)
     assert manifest.name == "echo_openenv"
     assert manifest.runtime == "container"
     assert manifest.image == "ghcr.io/openenv/echo:latest"
@@ -819,7 +805,7 @@ def test_openenv_adapter_and_manifest_parsing(tmp_path):
 
 
 def test_four_stage_installer_and_doctor(tmp_path):
-    facts = probe_host()
+    facts = EnvInstaller.probe_host()
     assert facts.runtimes["venv"].available is True
 
     env_src = tmp_path / "custom_box"
@@ -837,26 +823,25 @@ def test_four_stage_installer_and_doctor(tmp_path):
     )
 
     install_dir = tmp_path / "rlinf-root"
-    plan = resolve_env_install_plan(env_src, env_dir=install_dir)
+    installer = EnvInstaller(env_dir=install_dir)
+    plan = installer.resolve_plan(env_src)
     assert plan.runtime_name == "venv"
     assert plan.slot_dir == install_dir / "envs" / "installed_custom_box"
 
     # Dry-run makes zero filesystem modifications.
-    execute_env_install(plan, dry_run=True)
+    installer.execute(plan, dry_run=True)
     assert not (install_dir / "registry.json").exists()
 
     # Real install writes registry.json and passes live Stage 4 verification.
-    record = execute_env_install(plan, dry_run=False)
+    record = installer.execute(plan, dry_run=False)
     assert record.name == "installed_custom_box"
     assert (install_dir / "registry.json").is_file()
 
-    report = asyncio.run(
-        verify_installed_env("installed_custom_box", env_dir=install_dir)
-    )
+    report = asyncio.run(installer.verify("installed_custom_box"))
     assert report.passed is True
     assert report.runtime == "venv"
 
-    doctor_text = render_env_doctor("installed_custom_box", env_dir=install_dir)
+    doctor_text = installer.render_doctor("installed_custom_box")
     assert "installed_custom_box" in doctor_text
     assert "ready via runtime=venv" in doctor_text
 
@@ -922,11 +907,9 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
         LeaseSpec(lease_id="a/../../b")
 
     # Minimal sandbox env excludes host credentials.
-    from rlinf.envs.runtime.base import build_minimal_sandbox_env
-
     monkeypatch.setenv("HF_TOKEN", "secret-token")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
-    sanitized = build_minimal_sandbox_env(
+    sanitized = RuntimeDriver.build_minimal_sandbox_env(
         home_dir="/workspace",
         manifest_env={"SAFE": "1"},
         lease_env={},
@@ -951,7 +934,7 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
-    flat_cfg = load_env_serve_config(flat_yaml)
+    flat_cfg = EnvServeConfig.from_yaml(flat_yaml)
     assert "dir" not in flat_cfg.env_cfg
     assert "scratch_dir" not in flat_cfg.env_cfg
     assert flat_cfg.env_cfg == {"custom_opt": 7}
@@ -962,7 +945,7 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
         repo_root / "examples" / "embodiment" / "config" / "maniskill_ppo_mlp.yaml"
     )
     if maniskill_yaml.is_file():
-        ms_cfg = load_env_serve_config(
+        ms_cfg = EnvServeConfig.from_yaml(
             maniskill_yaml,
             mode="train",
             overrides=["env.train.total_num_envs=16"],
@@ -1001,7 +984,7 @@ def test_env_server_resident_reattach_plain_http_json_and_transport_parity(tmp_p
     """Exercise resident EnvServer across UDS+SHM, TCP-stream re-attach, and plain urllib JSON."""
     import urllib.request
 
-    register_env(
+    EnvRegistry.register(
         "unit_resident_vec",
         loader=_FakeVectorSim,
         mode="vector",
@@ -1083,7 +1066,7 @@ def test_env_server_resident_reattach_plain_http_json_and_transport_parity(tmp_p
     try:
         asyncio.run(_run())
     finally:
-        unregister_env("unit_resident_vec")
+        EnvRegistry.unregister("unit_resident_vec")
 
 
 def test_env_server_concurrent_sessions_isolation(tmp_path):
@@ -1172,7 +1155,7 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
     assert envd_bin.is_file()
 
     async def _run():
-        register_env(
+        EnvRegistry.register(
             "unit_live_docker_shell",
             mode="session",
             runtime="container",
@@ -1224,7 +1207,7 @@ def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
     try:
         asyncio.run(_run())
     finally:
-        unregister_env("unit_live_docker_shell")
+        EnvRegistry.unregister("unit_live_docker_shell")
     after = set(
         subprocess.run(
             [docker_bin, "ps", "-aq"], capture_output=True, text=True, timeout=10

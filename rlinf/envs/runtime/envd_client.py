@@ -19,22 +19,22 @@ from __future__ import annotations
 import asyncio
 import struct
 from pathlib import Path
+from typing import ClassVar
 
 from .base import ExecResult
-
-_OP_HEALTH = 0x01
-_OP_EXEC = 0x02
-_OP_FS_PUT = 0x03
-_OP_FS_GET = 0x04
-_OP_RESET = 0x05
-_OP_SHUTDOWN = 0x06
-_OP_TUNNEL = 0x07
-
-_STATUS_OK = 0x00
 
 
 class EnvdClient:
     """Binary UDS client speaking the ``rlinf-envd`` protocol."""
+
+    OP_HEALTH: ClassVar[int] = 0x01
+    OP_EXEC: ClassVar[int] = 0x02
+    OP_FS_PUT: ClassVar[int] = 0x03
+    OP_FS_GET: ClassVar[int] = 0x04
+    OP_RESET: ClassVar[int] = 0x05
+    OP_SHUTDOWN: ClassVar[int] = 0x06
+    OP_TUNNEL: ClassVar[int] = 0x07
+    STATUS_OK: ClassVar[int] = 0x00
 
     def __init__(
         self, uds_path: str | Path, *, default_timeout_s: float = 60.0
@@ -66,11 +66,11 @@ class EnvdClient:
 
         return await asyncio.wait_for(_io(), timeout=effective_timeout)
 
-    @staticmethod
-    def _check_status(resp: bytes) -> memoryview:
+    @classmethod
+    def _check_status(cls, resp: bytes) -> memoryview:
         if not resp:
             raise RuntimeError("Empty response from rlinf-envd.")
-        if resp[0] == _STATUS_OK:
+        if resp[0] == cls.STATUS_OK:
             return memoryview(resp)[1:]
         if len(resp) < 5:
             raise RuntimeError("Malformed error response from rlinf-envd.")
@@ -91,7 +91,7 @@ class EnvdClient:
     async def health(self) -> bool:
         """Return ``True`` if ``rlinf-envd`` responds with OK."""
         try:
-            resp = await self._roundtrip(_OP_HEALTH, timeout_s=2.0)
+            resp = await self._roundtrip(self.OP_HEALTH, timeout_s=2.0)
             self._check_status(resp)
             return True
         except (OSError, EOFError, asyncio.TimeoutError):
@@ -113,7 +113,7 @@ class EnvdClient:
         payload = (
             struct.pack("<III", timeout_ms, len(cwd_b), len(cmd_b)) + cwd_b + cmd_b
         )
-        resp = await self._roundtrip(_OP_EXEC, payload, timeout_s=timeout_s + 5.0)
+        resp = await self._roundtrip(self.OP_EXEC, payload, timeout_s=timeout_s + 5.0)
         body = self._check_status(resp)
         if len(body) < 13:
             raise RuntimeError(
@@ -142,14 +142,14 @@ class EnvdClient:
         """Write raw bytes to ``path`` inside the sandbox workspace."""
         path_b = path.encode("utf-8")
         payload = struct.pack("<II", len(path_b), len(content)) + path_b + content
-        resp = await self._roundtrip(_OP_FS_PUT, payload)
+        resp = await self._roundtrip(self.OP_FS_PUT, payload)
         self._check_status(resp)
 
     async def get_file(self, path: str) -> bytes:
         """Read raw bytes from ``path`` inside the sandbox workspace."""
         path_b = path.encode("utf-8")
         payload = struct.pack("<I", len(path_b)) + path_b
-        resp = await self._roundtrip(_OP_FS_GET, payload)
+        resp = await self._roundtrip(self.OP_FS_GET, payload)
         body = self._check_status(resp)
         if len(body) < 4:
             raise RuntimeError("Truncated fs_get response from rlinf-envd.")
@@ -170,7 +170,7 @@ class EnvdClient:
         payload = (
             struct.pack("<HII", port, timeout_ms, len(request_bytes)) + request_bytes
         )
-        resp = await self._roundtrip(_OP_TUNNEL, payload, timeout_s=timeout_s + 2.0)
+        resp = await self._roundtrip(self.OP_TUNNEL, payload, timeout_s=timeout_s + 2.0)
         body = self._check_status(resp)
         if len(body) < 4:
             raise RuntimeError("Truncated tunnel response from rlinf-envd.")
@@ -179,10 +179,10 @@ class EnvdClient:
 
     async def reset(self) -> None:
         """Clear transient workspace files and reap stray children inside the guest."""
-        resp = await self._roundtrip(_OP_RESET)
+        resp = await self._roundtrip(self.OP_RESET)
         self._check_status(resp)
 
     async def shutdown(self) -> None:
         """Ask ``rlinf-envd`` to exit cleanly."""
-        resp = await self._roundtrip(_OP_SHUTDOWN, timeout_s=5.0)
+        resp = await self._roundtrip(self.OP_SHUTDOWN, timeout_s=5.0)
         self._check_status(resp)

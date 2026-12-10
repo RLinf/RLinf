@@ -30,7 +30,7 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from rlinf.utils.logging import get_logger
 
@@ -38,244 +38,241 @@ from .manifest import EnvManifest, EnvMode, ResourceSpec
 
 logger = get_logger()
 
-ENV_ENTRY_POINT_GROUP = "rlinf.envs"
 
-_MANIFEST_REGISTRY: dict[str, EnvManifest] = {}
-_ENTRY_POINTS_LOADED = False
-_LOADED_EXT_MODULES: set[str] = set()
+class EnvRegistry:
+    """Process-local registry resolving built-in, plugin, and installed envs."""
 
-_BUILTIN_MANIFESTS: dict[str, EnvManifest] = {
-    "python_sandbox": EnvManifest(
-        name="python_sandbox",
-        mode="session",
-        runtime="nono",
-        fallback_runtimes=("bwrap", "container", "venv"),
-        command=("python3",),
-        network=False,
-    ),
-    "swe_bench": EnvManifest(
-        name="swe_bench",
-        mode="session",
-        runtime="container",
-        fallback_runtimes=("bwrap",),
-        network=False,
-        resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
-    ),
-    "osworld": EnvManifest(
-        name="osworld",
-        mode="session",
-        runtime="crosvm",
-        fallback_runtimes=("qemu", "container"),
-        network=False,
-        resources=ResourceSpec(cpu=2.0, memory_mb=4096, kvm=True, disk_mb=8192),
-    ),
-}
+    ENTRY_POINT_GROUP: ClassVar[str] = "rlinf.envs"
 
+    _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
+    _ENTRY_POINTS_LOADED: ClassVar[bool] = False
+    _LOADED_EXT_MODULES: ClassVar[set[str]] = set()
+    _BUILTINS: ClassVar[dict[str, EnvManifest]] = {
+        "python_sandbox": EnvManifest(
+            name="python_sandbox",
+            mode="session",
+            runtime="nono",
+            fallback_runtimes=("bwrap", "container", "venv"),
+            command=("python3",),
+            network=False,
+        ),
+        "swe_bench": EnvManifest(
+            name="swe_bench",
+            mode="session",
+            runtime="container",
+            fallback_runtimes=("bwrap",),
+            network=False,
+            resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
+        ),
+        "osworld": EnvManifest(
+            name="osworld",
+            mode="session",
+            runtime="crosvm",
+            fallback_runtimes=("qemu", "container"),
+            network=False,
+            resources=ResourceSpec(cpu=2.0, memory_mb=4096, kvm=True, disk_mb=8192),
+        ),
+    }
 
-def register_env(
-    manifest_or_name: EnvManifest | str,
-    *,
-    mode: EnvMode = "session",
-    runtime: str = "venv",
-    fallback_runtimes: tuple[str, ...] = (),
-    loader: str | Callable[..., Any] | None = None,
-    image: str | None = None,
-    command: tuple[str, ...] = (),
-    deps: tuple[str, ...] = (),
-    env_vars: dict[str, str] | None = None,
-    network: bool = False,
-    resources: ResourceSpec | None = None,
-    force: bool = False,
-) -> Any:
-    """Register an environment manifest directly or as a class/factory decorator.
+    @classmethod
+    def register(
+        cls,
+        manifest_or_name: EnvManifest | str,
+        *,
+        mode: EnvMode = "session",
+        runtime: str = "venv",
+        fallback_runtimes: tuple[str, ...] = (),
+        loader: str | Callable[..., Any] | None = None,
+        image: str | None = None,
+        command: tuple[str, ...] = (),
+        deps: tuple[str, ...] = (),
+        env_vars: dict[str, str] | None = None,
+        network: bool = False,
+        resources: ResourceSpec | None = None,
+        force: bool = False,
+    ) -> Any:
+        """Register an environment manifest directly or as a class/factory decorator.
 
-    Args:
-        manifest_or_name: Either a complete :class:`EnvManifest` or an env name
-            string. When given a name without ``loader`` and ``image``, returns
-            a decorator binding the decorated class/factory as ``loader``.
-        mode: Native interaction style (``"vector"`` or ``"session"``).
-        runtime: Preferred runtime driver name.
-        fallback_runtimes: Fallback runtime names.
-        loader: Class, factory callable, or ``"module:attr"`` path.
-        image: Optional container or VM image URI.
-        command: Optional default command inside a sandbox.
-        deps: Python dependency specifiers for isolated venv installs.
-        env_vars: Environment variables injected at launch.
-        network: Whether outbound network is allowed.
-        resources: Per-instance resource quotas.
-        force: Whether to overwrite an existing registration with the same name.
+        Args:
+            manifest_or_name: Complete :class:`EnvManifest` or an env name string.
+                When given a name without ``loader``, ``image``, or ``command``,
+                returns a decorator binding the decorated callable as ``loader``.
+            mode: Native interaction style (``"vector"`` or ``"session"``).
+            runtime: Preferred runtime driver name.
+            fallback_runtimes: Fallback runtime names.
+            loader: Class, factory callable, or ``"module:attr"`` path.
+            image: Optional container or VM image URI.
+            command: Optional default command inside a sandbox.
+            deps: Python dependency specifiers for isolated venv installs.
+            env_vars: Environment variables injected at launch.
+            network: Whether outbound network is allowed.
+            resources: Per-instance resource quotas.
+            force: Whether to overwrite an existing registration with the same name.
 
-    Returns:
-        The registered :class:`EnvManifest`, or a decorator when used as
-        ``@register_env("my_env", ...)``.
-    """
-    if isinstance(manifest_or_name, EnvManifest):
-        _store_manifest(manifest_or_name, force=force)
-        return manifest_or_name
+        Returns:
+            The registered :class:`EnvManifest`, or a decorator when used as
+            ``@EnvRegistry.register("my_env", ...)``.
+        """
+        if isinstance(manifest_or_name, EnvManifest):
+            cls._store(manifest_or_name, force=force)
+            return manifest_or_name
 
-    name = manifest_or_name
-    if loader is not None or image is not None or command:
-        manifest = EnvManifest(
-            name=name,
-            mode=mode,
-            runtime=runtime,
-            fallback_runtimes=fallback_runtimes,
-            loader=loader,
-            image=image,
-            command=command,
-            deps=deps,
-            env_vars=dict(env_vars) if env_vars else {},
-            network=network,
-            resources=resources or ResourceSpec(),
-        )
-        _store_manifest(manifest, force=force)
-        return manifest
+        name = manifest_or_name
+        if loader is not None or image is not None or command:
+            manifest = EnvManifest(
+                name=name,
+                mode=mode,
+                runtime=runtime,
+                fallback_runtimes=fallback_runtimes,
+                loader=loader,
+                image=image,
+                command=command,
+                deps=deps,
+                env_vars=dict(env_vars) if env_vars else {},
+                network=network,
+                resources=resources or ResourceSpec(),
+            )
+            cls._store(manifest, force=force)
+            return manifest
 
-    def _decorator(target: Callable[..., Any]) -> Callable[..., Any]:
-        manifest = EnvManifest(
-            name=name,
-            mode=mode,
-            runtime=runtime,
-            fallback_runtimes=fallback_runtimes,
-            loader=target,
-            image=image,
-            command=command,
-            deps=deps,
-            env_vars=dict(env_vars) if env_vars else {},
-            network=network,
-            resources=resources or ResourceSpec(),
-        )
-        _store_manifest(manifest, force=force)
-        return target
+        def _decorator(target: Callable[..., Any]) -> Callable[..., Any]:
+            manifest = EnvManifest(
+                name=name,
+                mode=mode,
+                runtime=runtime,
+                fallback_runtimes=fallback_runtimes,
+                loader=target,
+                image=image,
+                command=command,
+                deps=deps,
+                env_vars=dict(env_vars) if env_vars else {},
+                network=network,
+                resources=resources or ResourceSpec(),
+            )
+            cls._store(manifest, force=force)
+            return target
 
-    return _decorator
+        return _decorator
 
+    @classmethod
+    def _store(cls, manifest: EnvManifest, *, force: bool) -> None:
+        if manifest.name in cls._MANIFESTS and not force:
+            raise ValueError(
+                f"Environment {manifest.name!r} is already registered; pass "
+                "force=True to override."
+            )
+        cls._MANIFESTS[manifest.name] = manifest
 
-def _store_manifest(manifest: EnvManifest, *, force: bool) -> None:
-    if manifest.name in _MANIFEST_REGISTRY and not force:
-        raise ValueError(
-            f"Environment {manifest.name!r} is already registered; pass "
-            "force=True to override."
-        )
-    _MANIFEST_REGISTRY[manifest.name] = manifest
+    @classmethod
+    def unregister(cls, name: str) -> None:
+        """Remove a registered environment manifest if present."""
+        cls._MANIFESTS.pop(name, None)
 
+    @classmethod
+    def load_external(cls) -> None:
+        """Load external environment plugins from entry points and ``RLINF_EXT_MODULE``."""
+        if not cls._ENTRY_POINTS_LOADED:
+            cls._ENTRY_POINTS_LOADED = True
+            for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
+                try:
+                    loaded = ep.load()
+                    if isinstance(loaded, EnvManifest):
+                        cls.register(loaded, force=True)
+                    elif callable(loaded):
+                        maybe_manifest = loaded()
+                        if isinstance(maybe_manifest, EnvManifest):
+                            cls.register(maybe_manifest, force=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed loading rlinf.envs entry point %r: %s", ep.name, exc
+                    )
 
-def unregister_env(name: str) -> None:
-    """Remove a registered environment manifest if present."""
-    _MANIFEST_REGISTRY.pop(name, None)
+        ext_mod_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
+        if ext_mod_spec:
+            for mod_name in (m.strip() for m in ext_mod_spec.split(",") if m.strip()):
+                if mod_name in cls._LOADED_EXT_MODULES:
+                    continue
+                mod = importlib.import_module(mod_name)
+                register_fn = getattr(mod, "register", None)
+                if callable(register_fn):
+                    register_fn()
+                cls._LOADED_EXT_MODULES.add(mod_name)
 
-
-def load_external_envs() -> None:
-    """Load external environment plugins from entry points and ``RLINF_EXT_MODULE``."""
-    global _ENTRY_POINTS_LOADED
-    if not _ENTRY_POINTS_LOADED:
-        _ENTRY_POINTS_LOADED = True
-        for ep in importlib.metadata.entry_points(group=ENV_ENTRY_POINT_GROUP):
-            try:
-                loaded = ep.load()
-                if isinstance(loaded, EnvManifest):
-                    register_env(loaded, force=True)
-                elif callable(loaded):
-                    maybe_manifest = loaded()
-                    if isinstance(maybe_manifest, EnvManifest):
-                        register_env(maybe_manifest, force=True)
-            except Exception as exc:
-                logger.warning(
-                    "Failed loading rlinf.envs entry point %r: %s", ep.name, exc
-                )
-
-    ext_mod_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
-    if ext_mod_spec:
-        for mod_name in (m.strip() for m in ext_mod_spec.split(",") if m.strip()):
-            if mod_name in _LOADED_EXT_MODULES:
-                continue
-            mod = importlib.import_module(mod_name)
-            register_fn = getattr(mod, "register", None)
-            if callable(register_fn):
-                register_fn()
-            _LOADED_EXT_MODULES.add(mod_name)
-
-
-def _load_dir_manifest(name: str, env_dir: str | Path | None) -> EnvManifest | None:
-    if env_dir is None:
-        return None
-    registry_file = Path(env_dir) / "registry.json"
-    if not registry_file.is_file():
-        return None
-    data = json.loads(registry_file.read_text(encoding="utf-8"))
-    env_entry = (data.get("envs") or {}).get(name)
-    if not env_entry or "manifest" not in env_entry:
-        return None
-    return EnvManifest.from_dict(env_entry["manifest"])
-
-
-def _legacy_embodied_manifest(name: str) -> EnvManifest | None:
-    from . import SupportedEnvType
-
-    try:
-        SupportedEnvType(name)
-    except ValueError:
-        return None
-    return EnvManifest(
-        name=name,
-        mode="vector",
-        runtime="venv",
-    )
-
-
-def get_env_manifest(
-    name: str,
-    *,
-    env_dir: str | Path | None = None,
-) -> EnvManifest:
-    """Resolve an environment manifest by name across all registration sources.
-
-    Lookup order:
-    1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
-    2. Installed declarative manifests in ``<env_dir>/registry.json``.
-    3. Built-in sandbox manifests and legacy embodied ``SupportedEnvType`` entries.
-
-    Args:
-        name: Registered or built-in environment name.
-        env_dir: Optional ``--dir`` installation directory to check.
-
-    Returns:
-        Resolved :class:`EnvManifest`.
-
-    Raises:
-        KeyError: If no environment matches ``name``.
-    """
-    load_external_envs()
-    if name in _MANIFEST_REGISTRY:
-        return _MANIFEST_REGISTRY[name]
-
-    from_dir = _load_dir_manifest(name, env_dir)
-    if from_dir is not None:
-        return from_dir
-
-    if name in _BUILTIN_MANIFESTS:
-        return _BUILTIN_MANIFESTS[name]
-
-    legacy = _legacy_embodied_manifest(name)
-    if legacy is not None:
-        return legacy
-
-    available = list_envs(env_dir=env_dir)
-    raise KeyError(
-        f"Unknown environment {name!r}; available environments: {available}."
-    )
-
-
-def list_envs(*, env_dir: str | Path | None = None) -> list[str]:
-    """Return sorted names of all discoverable environments."""
-    load_external_envs()
-    names = set(_MANIFEST_REGISTRY) | set(_BUILTIN_MANIFESTS)
-    if env_dir is not None:
+    @staticmethod
+    def _load_dir_manifest(name: str, env_dir: str | Path | None) -> EnvManifest | None:
+        if env_dir is None:
+            return None
         registry_file = Path(env_dir) / "registry.json"
-        if registry_file.is_file():
-            data = json.loads(registry_file.read_text(encoding="utf-8"))
-            names.update((data.get("envs") or {}).keys())
-    from . import SupportedEnvType
+        if not registry_file.is_file():
+            return None
+        data = json.loads(registry_file.read_text(encoding="utf-8"))
+        env_entry = (data.get("envs") or {}).get(name)
+        if not env_entry or "manifest" not in env_entry:
+            return None
+        return EnvManifest.from_dict(env_entry["manifest"])
 
-    names.update(member.value for member in SupportedEnvType)
-    return sorted(names)
+    @staticmethod
+    def _legacy_embodied_manifest(name: str) -> EnvManifest | None:
+        from . import SupportedEnvType
+
+        try:
+            SupportedEnvType(name)
+        except ValueError:
+            return None
+        return EnvManifest(
+            name=name,
+            mode="vector",
+            runtime="venv",
+        )
+
+    @classmethod
+    def get(
+        cls,
+        name: str,
+        *,
+        env_dir: str | Path | None = None,
+    ) -> EnvManifest:
+        """Resolve an environment manifest by name across all registration sources.
+
+        Lookup order:
+        1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
+        2. Installed declarative manifests in ``<env_dir>/registry.json``.
+        3. Built-in sandbox manifests and legacy embodied ``SupportedEnvType`` entries.
+
+        Raises:
+            KeyError: If no environment matches ``name``.
+        """
+        cls.load_external()
+        if name in cls._MANIFESTS:
+            return cls._MANIFESTS[name]
+
+        from_dir = cls._load_dir_manifest(name, env_dir)
+        if from_dir is not None:
+            return from_dir
+
+        if name in cls._BUILTINS:
+            return cls._BUILTINS[name]
+
+        legacy = cls._legacy_embodied_manifest(name)
+        if legacy is not None:
+            return legacy
+
+        available = cls.list_envs(env_dir=env_dir)
+        raise KeyError(
+            f"Unknown environment {name!r}; available environments: {available}."
+        )
+
+    @classmethod
+    def list_envs(cls, *, env_dir: str | Path | None = None) -> list[str]:
+        """Return sorted names of all discoverable environments."""
+        cls.load_external()
+        names = set(cls._MANIFESTS) | set(cls._BUILTINS)
+        if env_dir is not None:
+            registry_file = Path(env_dir) / "registry.json"
+            if registry_file.is_file():
+                data = json.loads(registry_file.read_text(encoding="utf-8"))
+                names.update((data.get("envs") or {}).keys())
+        from . import SupportedEnvType
+
+        names.update(member.value for member in SupportedEnvType)
+        return sorted(names)

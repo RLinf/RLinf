@@ -31,9 +31,8 @@ from .base import (
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
-    resolve_safe_workspace_path,
 )
-from .registry import register_runtime
+from .registry import RuntimeRegistry
 
 
 class VenvRuntimeInstance(LocalWorkspaceInstance):
@@ -72,7 +71,7 @@ class VenvRuntimeInstance(LocalWorkspaceInstance):
             else [str(arg) for arg in command]
         )
         run_cwd = (
-            resolve_safe_workspace_path(self.workdir, cwd)
+            CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
             if cwd is not None
             else self.workdir
         )
@@ -84,7 +83,7 @@ class VenvRuntimeInstance(LocalWorkspaceInstance):
         )
 
 
-@register_runtime("venv")
+@RuntimeRegistry.register("venv")
 class VenvRuntime(RuntimeDriver, CoWWorkspaceMixin):
     """L0 isolated venv runtime for embodied simulators and trusted Python envs."""
 

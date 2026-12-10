@@ -229,22 +229,19 @@ def get_env_cls(env_type: str, env_cfg=None):
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EnvInstaller": (".installer", "EnvInstaller"),
     "EnvManifest": (".manifest", "EnvManifest"),
-    "ResourceSpec": (".manifest", "ResourceSpec"),
     "EnvPool": (".pool", "EnvPool"),
-    "SyncEnvPool": (".pool", "SyncEnvPool"),
-    "get_env_manifest": (".registry", "get_env_manifest"),
-    "list_envs": (".registry", "list_envs"),
-    "register_env": (".registry", "register_env"),
-    "unregister_env": (".registry", "unregister_env"),
-    "register_runtime": (".runtime", "register_runtime"),
+    "EnvRegistry": (".registry", "EnvRegistry"),
     "EnvServeConfig": (".serve", "EnvServeConfig"),
     "EnvServer": (".serve", "EnvServer"),
-    "load_env_serve_config": (".serve", "load_env_serve_config"),
     "EnvSession": (".session", "EnvSession"),
     "EnvState": (".session", "EnvState"),
     "EvalResult": (".session", "EvalResult"),
+    "ResourceSpec": (".manifest", "ResourceSpec"),
+    "RuntimeRegistry": (".runtime", "RuntimeRegistry"),
     "StepResult": (".session", "StepResult"),
+    "SyncEnvPool": (".pool", "SyncEnvPool"),
     "ToolResult": (".session", "ToolResult"),
     "ToolSchema": (".session", "ToolSchema"),
 }

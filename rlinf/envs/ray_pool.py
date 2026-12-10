@@ -28,7 +28,7 @@ import torch
 from rlinf.scheduler import Cluster, NodePlacementStrategy, PlacementStrategy, Worker
 from rlinf.utils.logging import get_logger
 
-from .runtime import ExecResult, probe_all_runtimes
+from .runtime import ExecResult, RuntimeRegistry
 from .session import EnvSession, StepResult
 
 logger = get_logger()
@@ -88,7 +88,7 @@ class EnvPoolWorker(Worker):
                 "isolation": c.isolation,
                 "reason": c.reason,
             }
-            for name, c in probe_all_runtimes().items()
+            for name, c in RuntimeRegistry.probe_all().items()
         }
         return {
             "rank": self._rank,
@@ -223,45 +223,52 @@ class EnvPoolWorker(Worker):
             await self._pool.close()
 
 
-def _merge_shard_outputs(outputs: list[Any]) -> Any:
-    if len(outputs) == 1:
-        return outputs[0]
-    first = outputs[0]
-    if isinstance(first, torch.Tensor):
-        return torch.cat(outputs, dim=0)
-    if isinstance(first, dict):
-        return {k: _merge_shard_outputs([o[k] for o in outputs]) for k in first}
-    if isinstance(first, list):
-        merged: list[Any] = []
-        for part in outputs:
-            merged.extend(part)
-        return merged
-    return outputs
-
-
-def _slice_shard_actions(
-    actions: Any, world_size: int, shard_sizes: list[int]
-) -> list[Any]:
-    if world_size == 1:
-        return [actions]
-    if isinstance(actions, torch.Tensor):
-        return list(torch.split(actions, shard_sizes, dim=0))
-    if isinstance(actions, dict):
-        per_key = {
-            k: _slice_shard_actions(v, world_size, shard_sizes)
-            for k, v in actions.items()
-        }
-        return [{k: per_key[k][r] for k in actions} for r in range(world_size)]
-    slices: list[Any] = []
-    pos = 0
-    for size in shard_sizes:
-        slices.append(actions[pos : pos + size])
-        pos += size
-    return slices
-
-
 class DistributedEnvPoolBackend:
     """Manage a multi-worker :class:`EnvPoolWorker` group on ``Cluster``."""
+
+    @staticmethod
+    def _merge_shard_outputs(outputs: list[Any]) -> Any:
+        if len(outputs) == 1:
+            return outputs[0]
+        first = outputs[0]
+        if isinstance(first, torch.Tensor):
+            return torch.cat(outputs, dim=0)
+        if isinstance(first, dict):
+            return {
+                k: DistributedEnvPoolBackend._merge_shard_outputs(
+                    [o[k] for o in outputs]
+                )
+                for k in first
+            }
+        if isinstance(first, list):
+            merged: list[Any] = []
+            for part in outputs:
+                merged.extend(part)
+            return merged
+        return outputs
+
+    @staticmethod
+    def _slice_shard_actions(
+        actions: Any, world_size: int, shard_sizes: list[int]
+    ) -> list[Any]:
+        if world_size == 1:
+            return [actions]
+        if isinstance(actions, torch.Tensor):
+            return list(torch.split(actions, shard_sizes, dim=0))
+        if isinstance(actions, dict):
+            per_key = {
+                k: DistributedEnvPoolBackend._slice_shard_actions(
+                    v, world_size, shard_sizes
+                )
+                for k, v in actions.items()
+            }
+            return [{k: per_key[k][r] for k in actions} for r in range(world_size)]
+        slices: list[Any] = []
+        pos = 0
+        for size in shard_sizes:
+            slices.append(actions[pos : pos + size])
+            pos += size
+        return slices
 
     def __init__(
         self,
@@ -492,7 +499,9 @@ class DistributedEnvPoolBackend:
         assert self._group is not None
         active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
         task_slices = (
-            _slice_shard_actions(list(tasks), len(self._active_ranks), active_sizes)
+            self._slice_shard_actions(
+                list(tasks), len(self._active_ranks), active_sizes
+            )
             if tasks is not None
             else [None] * len(self._active_ranks)
         )
@@ -505,14 +514,14 @@ class DistributedEnvPoolBackend:
             works.append(self._group.execute_on(rank).batch_reset(r_seed, rank_tasks))
             offset += size
         outputs = [(await w.async_wait())[0] for w in works]
-        return _merge_shard_outputs(outputs)
+        return self._merge_shard_outputs(outputs)
 
     async def step(self, actions: Any) -> Any:
         """Slice ``actions`` across worker shards, step in parallel, and merge."""
         await self.start()
         assert self._group is not None
         active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
-        action_slices = _slice_shard_actions(
+        action_slices = self._slice_shard_actions(
             actions, len(self._active_ranks), active_sizes
         )
         works = [
@@ -520,14 +529,14 @@ class DistributedEnvPoolBackend:
             for rank, rank_actions in zip(self._active_ranks, action_slices)
         ]
         outputs = [(await w.async_wait())[0] for w in works]
-        return _merge_shard_outputs(outputs)
+        return self._merge_shard_outputs(outputs)
 
     async def chunk_step(self, chunk_actions: Any) -> Any:
         """Slice ``chunk_actions`` across worker shards, step in parallel, and merge."""
         await self.start()
         assert self._group is not None
         active_sizes = [self._shard_sizes[r] for r in self._active_ranks]
-        action_slices = _slice_shard_actions(
+        action_slices = self._slice_shard_actions(
             chunk_actions, len(self._active_ranks), active_sizes
         )
         works = [
@@ -538,7 +547,7 @@ class DistributedEnvPoolBackend:
         if len(outputs) == 1:
             return outputs[0]
         return tuple(
-            _merge_shard_outputs([o[idx] for o in outputs])
+            self._merge_shard_outputs([o[idx] for o in outputs])
             for idx in range(len(outputs[0]))
         )
 

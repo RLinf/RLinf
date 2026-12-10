@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 from ..manifest import EnvManifest
 from .base import (
@@ -33,34 +34,9 @@ from .base import (
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
-    clear_directory_contents,
-    resolve_safe_workspace_path,
 )
 from .envd_client import EnvdClient
-from .registry import register_runtime
-
-_DEFAULT_CONTAINER_IMAGE = "python:3.11-slim"
-
-
-def _detect_container_cli() -> tuple[str | None, str | None]:
-    reasons: list[str] = []
-    for candidate in ("docker", "podman"):
-        cli = shutil.which(candidate)
-        if cli is None:
-            continue
-        proc = subprocess.run(
-            [cli, "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            return cli, None
-        reason = (proc.stderr or proc.stdout).strip()
-        reasons.append(f"{candidate} daemon unreachable: {reason}")
-    if reasons:
-        return None, "; ".join(reasons)
-    return None, "Neither `docker` nor `podman` found in PATH"
+from .registry import RuntimeRegistry
 
 
 class ContainerRuntimeInstance(RuntimeInstance):
@@ -97,7 +73,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
         env: dict[str, str] | None = None,
     ) -> ExecResult:
         if cwd is not None:
-            safe = resolve_safe_workspace_path(self.workdir, cwd)
+            safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
             rel = safe.relative_to(self.workdir.resolve())
             cwd_in_container = (
                 f"/workspace/{rel.as_posix()}" if str(rel) != "." else "/workspace"
@@ -156,7 +132,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
-        target = resolve_safe_workspace_path(self.workdir, rel_path)
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
             rel = target.relative_to(self.workdir.resolve()).as_posix()
             await self._envd.put_file(f"/workspace/{rel}", content)
@@ -165,7 +141,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
         target.write_bytes(content)
 
     async def get_file(self, rel_path: str) -> bytes:
-        target = resolve_safe_workspace_path(self.workdir, rel_path)
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         if self._envd is not None:
             rel = target.relative_to(self.workdir.resolve()).as_posix()
             return await self._envd.get_file(f"/workspace/{rel}")
@@ -190,7 +166,7 @@ class ContainerRuntimeInstance(RuntimeInstance):
         if self._envd is not None:
             await self._envd.reset()
         else:
-            clear_directory_contents(self.workdir)
+            CoWWorkspaceMixin.clear_directory(self.workdir)
 
     async def pause(self) -> None:
         proc = await asyncio.create_subprocess_exec(
@@ -223,15 +199,37 @@ class ContainerRuntimeInstance(RuntimeInstance):
             )
 
 
-@register_runtime("container")
+@RuntimeRegistry.register("container")
 class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
     """L2 container runtime mounting ``rlinf-envd`` read-only outside ``/workspace``."""
 
     name = "container"
+    DEFAULT_IMAGE: ClassVar[str] = "python:3.11-slim"
+
+    @staticmethod
+    def _detect_cli() -> tuple[str | None, str | None]:
+        reasons: list[str] = []
+        for candidate in ("docker", "podman"):
+            cli = shutil.which(candidate)
+            if cli is None:
+                continue
+            proc = subprocess.run(
+                [cli, "info", "--format", "{{.ServerVersion}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return cli, None
+            reason = (proc.stderr or proc.stdout).strip()
+            reasons.append(f"{candidate} daemon unreachable: {reason}")
+        if reasons:
+            return None, "; ".join(reasons)
+        return None, "Neither `docker` nor `podman` found in PATH"
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
-        cli, reason = _detect_container_cli()
+        cli, reason = cls._detect_cli()
         return RuntimeCapabilities(
             isolation="container",
             supports_snapshot=False,
@@ -245,7 +243,7 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
 
     def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
         del env_dir
-        image = manifest.image or _DEFAULT_CONTAINER_IMAGE
+        image = manifest.image or self.DEFAULT_IMAGE
         return ArtifactRef(image=image)
 
     async def spawn(
@@ -253,11 +251,11 @@ class ContainerRuntime(RuntimeDriver, CoWWorkspaceMixin):
         manifest: EnvManifest,
         lease: LeaseSpec,
     ) -> ContainerRuntimeInstance:
-        cli, reason = _detect_container_cli()
+        cli, reason = self._detect_cli()
         if cli is None:
             raise RuntimeError(f"Container runtime unavailable: {reason}")
 
-        image = manifest.image or _DEFAULT_CONTAINER_IMAGE
+        image = manifest.image or self.DEFAULT_IMAGE
         workdir = self.create_workspace(
             lease_id=lease.lease_id,
             base_workdir=lease.base_workdir,

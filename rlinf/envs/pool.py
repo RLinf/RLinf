@@ -35,13 +35,13 @@ from rlinf.scheduler.transport import (
 from rlinf.utils.logging import get_logger
 
 from .manifest import EnvManifest
-from .registry import get_env_manifest
+from .registry import EnvRegistry
 from .runtime import (
     ExecResult,
     LeaseSpec,
     RuntimeDriver,
     RuntimeInstance,
-    resolve_runtime_driver,
+    RuntimeRegistry,
 )
 from .session import EnvSession, StepResult
 
@@ -240,7 +240,7 @@ class EnvPool:
                 self._started = True
                 return
 
-            manifest = get_env_manifest(self.name, env_dir=self.dir)
+            manifest = EnvRegistry.get(self.name, env_dir=self.dir)
             self._manifest = manifest
             if manifest.mode == "vector":
                 if manifest.loader is not None:
@@ -254,7 +254,7 @@ class EnvPool:
                     self._started = True
                     return
 
-            driver_cls = resolve_runtime_driver(
+            driver_cls = RuntimeRegistry.resolve(
                 manifest, override=self.runtime_override
             )
             self._driver = driver_cls()
@@ -566,7 +566,7 @@ class EnvPool:
                     "seed": seed,
                 },
             )
-            return _dict_to_step_result(data)
+            return self._dict_to_step_result(data)
 
         async def _step(sess: EnvSession, action: Any) -> StepResult:
             del sess
@@ -578,7 +578,7 @@ class EnvPool:
                     "action": action,
                 },
             )
-            return _dict_to_step_result(data)
+            return self._dict_to_step_result(data)
 
         async def _exec(
             sess: EnvSession,
@@ -689,7 +689,7 @@ class EnvPool:
                     "tasks": list(tasks) if tasks is not None else None,
                 },
             )
-            return _wire_to_batch_result(raw)
+            return self._wire_to_batch_result(raw)
         if self._ray_backend is not None:
             return await self._ray_backend.reset(seed=seed, tasks=tasks)
         if self._vec_env is not None:
@@ -725,7 +725,7 @@ class EnvPool:
                     "actions": actions,
                 },
             )
-            return _wire_to_batch_result(raw)
+            return self._wire_to_batch_result(raw)
         if self._ray_backend is not None:
             return await self._ray_backend.step(actions)
         if self._vec_env is not None:
@@ -937,6 +937,28 @@ class EnvPool:
         """Return a blocking synchronous view over this :class:`EnvPool`."""
         return SyncEnvPool(self)
 
+    @staticmethod
+    def _dict_to_step_result(data: Any) -> StepResult:
+        if isinstance(data, StepResult):
+            return data
+        if isinstance(data, dict) and "observation" in data:
+            return StepResult(
+                observation=data["observation"],
+                reward=float(data.get("reward", 0.0)),
+                done=bool(data.get("done", False)),
+                truncated=bool(data.get("truncated", False)),
+                info=dict(data.get("info") or {}),
+            )
+        return StepResult(observation=data)
+
+    @classmethod
+    def _wire_to_batch_result(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("__rlinf_step_result__"):
+            return cls._dict_to_step_result(data)
+        if isinstance(data, list):
+            return [cls._wire_to_batch_result(item) for item in data]
+        return data
+
 
 class SyncEnvPool:
     """Synchronous facade over :class:`EnvPool` for sync embodied/eval loops.
@@ -1045,28 +1067,6 @@ class SyncEnvPool:
     def __exit__(self, exc_type, exc, tb) -> None:
         del exc_type, exc, tb
         self.close()
-
-
-def _dict_to_step_result(data: Any) -> StepResult:
-    if isinstance(data, StepResult):
-        return data
-    if isinstance(data, dict) and "observation" in data:
-        return StepResult(
-            observation=data["observation"],
-            reward=float(data.get("reward", 0.0)),
-            done=bool(data.get("done", False)),
-            truncated=bool(data.get("truncated", False)),
-            info=dict(data.get("info") or {}),
-        )
-    return StepResult(observation=data)
-
-
-def _wire_to_batch_result(data: Any) -> Any:
-    if isinstance(data, dict) and data.get("__rlinf_step_result__"):
-        return _dict_to_step_result(data)
-    if isinstance(data, list):
-        return [_wire_to_batch_result(item) for item in data]
-    return data
 
 
 __all__ = ["EnvPool", "SyncEnvPool"]

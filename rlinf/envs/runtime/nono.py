@@ -30,50 +30,8 @@ from .base import (
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
-    build_minimal_sandbox_env,
-    resolve_safe_workspace_path,
 )
-from .registry import register_runtime
-
-
-def _kernel_supports_nono() -> tuple[bool, str | None]:
-    sys_name = platform.system()
-    if sys_name == "Darwin":
-        return True, None
-    if sys_name != "Linux":
-        return False, f"Unsupported OS {sys_name!r} for nono"
-    release = platform.release().split("-", 1)[0]
-    parts = release.split(".")
-    try:
-        major, minor = int(parts[0]), int(parts[1])
-    except (IndexError, ValueError):
-        return False, f"Could not parse Linux kernel version {platform.release()!r}"
-    if (major, minor) < (5, 13):
-        return (
-            False,
-            f"Landlock requires Linux >= 5.13, host kernel is {platform.release()}",
-        )
-    return True, None
-
-
-def build_nono_command(
-    *,
-    nono_bin: str,
-    workdir: Path,
-    command: str | Sequence[str],
-    network: bool,
-) -> list[str]:
-    """Assemble a deny-by-default ``nono run`` argv restricted to ``workdir``."""
-    inner = (
-        ["/bin/sh", "-c", command]
-        if isinstance(command, str)
-        else [str(arg) for arg in command]
-    )
-    argv = [nono_bin, "run", "--allow", str(workdir)]
-    if not network:
-        argv.append("--net-deny")
-    argv.extend(["--", *inner])
-    return argv
+from .registry import RuntimeRegistry
 
 
 class NonoRuntimeInstance(LocalWorkspaceInstance):
@@ -109,11 +67,11 @@ class NonoRuntimeInstance(LocalWorkspaceInstance):
     ) -> ExecResult:
         self._require_alive()
         run_cwd = (
-            resolve_safe_workspace_path(self.workdir, cwd)
+            CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
             if cwd is not None
             else self.workdir
         )
-        argv = build_nono_command(
+        argv = NonoRuntime.build_command(
             nono_bin=self._nono_bin,
             workdir=self.workdir,
             command=command,
@@ -127,16 +85,56 @@ class NonoRuntimeInstance(LocalWorkspaceInstance):
         )
 
 
-@register_runtime("nono")
+@RuntimeRegistry.register("nono")
 class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
     """L1 zero-daemon capability sandbox using ``nono`` (Landlock / Seatbelt)."""
 
     name = "nono"
 
+    @staticmethod
+    def _kernel_supports_nono() -> tuple[bool, str | None]:
+        sys_name = platform.system()
+        if sys_name == "Darwin":
+            return True, None
+        if sys_name != "Linux":
+            return False, f"Unsupported OS {sys_name!r} for nono"
+        release = platform.release().split("-", 1)[0]
+        parts = release.split(".")
+        try:
+            major, minor = int(parts[0]), int(parts[1])
+        except (IndexError, ValueError):
+            return False, f"Could not parse Linux kernel version {platform.release()!r}"
+        if (major, minor) < (5, 13):
+            return (
+                False,
+                f"Landlock requires Linux >= 5.13, host kernel is {platform.release()}",
+            )
+        return True, None
+
+    @staticmethod
+    def build_command(
+        *,
+        nono_bin: str,
+        workdir: Path,
+        command: str | Sequence[str],
+        network: bool,
+    ) -> list[str]:
+        """Assemble a deny-by-default ``nono run`` argv restricted to ``workdir``."""
+        inner = (
+            ["/bin/sh", "-c", command]
+            if isinstance(command, str)
+            else [str(arg) for arg in command]
+        )
+        argv = [nono_bin, "run", "--allow", str(workdir)]
+        if not network:
+            argv.append("--net-deny")
+        argv.extend(["--", *inner])
+        return argv
+
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
         nono_bin = shutil.which("nono")
-        kernel_ok, kernel_reason = _kernel_supports_nono()
+        kernel_ok, kernel_reason = cls._kernel_supports_nono()
         reasons: list[str] = []
         if nono_bin is None:
             reasons.append("`nono` binary not found in PATH")
@@ -169,7 +167,7 @@ class NonoRuntime(RuntimeDriver, CoWWorkspaceMixin):
             explicit_workdir=lease.workdir,
         )
         network = manifest.network if lease.network is None else lease.network
-        merged_env = build_minimal_sandbox_env(
+        merged_env = self.build_minimal_sandbox_env(
             home_dir=str(workdir),
             manifest_env=manifest.env_vars,
             lease_env=lease.env_vars,

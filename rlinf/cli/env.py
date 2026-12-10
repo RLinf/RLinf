@@ -267,15 +267,11 @@ def _dispatch_env(
     err_stream: TextIO,
 ) -> int:
     if args.env_command == "install":
-        from rlinf.envs.installer import (
-            execute_env_install,
-            resolve_env_install_plan,
-            verify_installed_env_sync,
-        )
+        from rlinf.envs.installer import EnvInstaller
 
-        plan = resolve_env_install_plan(
+        installer = EnvInstaller(env_dir=args.env_dir)
+        plan = installer.resolve_plan(
             args.target,
-            env_dir=args.env_dir,
             runtime=args.runtime,
             use_mirror=args.use_mirror,
         )
@@ -286,7 +282,7 @@ def _dispatch_env(
             stream.write(f"  - {step}\n")
         stream.flush()
 
-        record = execute_env_install(plan, dry_run=args.dry_run)
+        record = installer.execute(plan, dry_run=args.dry_run)
         if args.dry_run:
             stream.write("Dry run complete; no files modified.\n")
             stream.flush()
@@ -294,9 +290,7 @@ def _dispatch_env(
 
         stream.write(f"Installed {record.name} -> {record.slot_dir}\n")
         if not args.no_verify:
-            report = verify_installed_env_sync(
-                record.name, env_dir=args.env_dir, runtime=record.runtime
-            )
+            report = installer.verify_sync(record.name, runtime=record.runtime)
             status = "PASS" if report.passed else "FAIL"
             stream.write(
                 f"Verify [{status}] ({report.runtime}, {report.duration_s:.2f}s): {report.detail}\n"
@@ -307,16 +301,16 @@ def _dispatch_env(
         return 0
 
     if args.env_command == "doctor":
-        from rlinf.envs.installer import render_env_doctor
+        from rlinf.envs.installer import EnvInstaller
 
-        stream.write(render_env_doctor(args.name, env_dir=args.env_dir) + "\n")
+        stream.write(EnvInstaller(env_dir=args.env_dir).render_doctor(args.name) + "\n")
         stream.flush()
         return 0
 
     if args.env_command == "list":
-        from rlinf.envs.registry import list_envs
+        from rlinf.envs.registry import EnvRegistry
 
-        names = list_envs(env_dir=args.env_dir)
+        names = EnvRegistry.list_envs(env_dir=args.env_dir)
         if args.as_json:
             stream.write(json.dumps({"envs": names}, indent=2) + "\n")
         else:

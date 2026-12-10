@@ -28,26 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
-from ..manifest import EnvManifest, ResourceSpec, validate_safe_name
+from ..manifest import EnvManifest, ResourceSpec
 
 IsolationLevel = Literal["none", "os", "container", "vm", "remote"]
-
-_SANDBOX_BASE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TERM")
-
-
-def build_minimal_sandbox_env(
-    *,
-    home_dir: str,
-    manifest_env: dict[str, str],
-    lease_env: dict[str, str],
-) -> dict[str, str]:
-    """Construct a sanitized environment without leaking host credentials."""
-    env = {k: os.environ[k] for k in _SANDBOX_BASE_ENV_KEYS if k in os.environ}
-    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
-    env["HOME"] = home_dir
-    env.update(manifest_env)
-    env.update(lease_env)
-    return env
 
 
 @dataclass(frozen=True)
@@ -90,7 +73,7 @@ class LeaseSpec:
     envd_binary: Path | None = None
 
     def __post_init__(self) -> None:
-        validate_safe_name(self.lease_id, field_name="LeaseSpec.lease_id")
+        EnvManifest.validate_safe_name(self.lease_id, field_name="LeaseSpec.lease_id")
 
 
 @dataclass(frozen=True)
@@ -160,35 +143,35 @@ class RuntimeInstance(ABC):
         )
 
 
-def resolve_safe_workspace_path(workdir: Path, rel_path: str) -> Path:
-    """Resolve ``rel_path`` inside ``workdir`` and reject path traversal.
-
-    Raises:
-        ValueError: If ``rel_path`` is absolute or escapes ``workdir``.
-    """
-    candidate = Path(rel_path)
-    if candidate.is_absolute():
-        raise ValueError(f"Expected relative workspace path, got {rel_path!r}.")
-    root = workdir.resolve()
-    resolved = (root / candidate).resolve()
-    if resolved != root and root not in resolved.parents:
-        raise ValueError(f"Path {rel_path!r} escapes workspace root {str(root)!r}.")
-    return resolved
-
-
-def clear_directory_contents(directory: Path) -> None:
-    """Remove every child entry inside ``directory`` while preserving the dir itself."""
-    if not directory.is_dir():
-        return
-    for entry in directory.iterdir():
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-
-
 class CoWWorkspaceMixin:
     """Reusable copy-on-write workspace helpers (``cp --reflink=auto`` fallback)."""
+
+    @staticmethod
+    def resolve_safe_path(workdir: Path, rel_path: str) -> Path:
+        """Resolve ``rel_path`` inside ``workdir`` and reject path traversal.
+
+        Raises:
+            ValueError: If ``rel_path`` is absolute or escapes ``workdir``.
+        """
+        candidate = Path(rel_path)
+        if candidate.is_absolute():
+            raise ValueError(f"Expected relative workspace path, got {rel_path!r}.")
+        root = workdir.resolve()
+        resolved = (root / candidate).resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ValueError(f"Path {rel_path!r} escapes workspace root {str(root)!r}.")
+        return resolved
+
+    @staticmethod
+    def clear_directory(directory: Path) -> None:
+        """Remove every child entry inside ``directory`` while preserving the dir."""
+        if not directory.is_dir():
+            return
+        for entry in directory.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
 
     @staticmethod
     def create_workspace(
@@ -199,7 +182,7 @@ class CoWWorkspaceMixin:
         explicit_workdir: Path | None = None,
     ) -> Path:
         """Create an isolated workspace directory, cloning ``base_workdir`` if set."""
-        validate_safe_name(lease_id, field_name="lease_id")
+        EnvManifest.validate_safe_name(lease_id, field_name="lease_id")
         if explicit_workdir is not None:
             workdir = Path(explicit_workdir)
             workdir.mkdir(parents=True, exist_ok=True)
@@ -357,13 +340,13 @@ class LocalWorkspaceInstance(RuntimeInstance, ProcessGroupMixin):
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
         self._require_alive()
-        target = resolve_safe_workspace_path(self.workdir, rel_path)
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
 
     async def get_file(self, rel_path: str) -> bytes:
         self._require_alive()
-        target = resolve_safe_workspace_path(self.workdir, rel_path)
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
         return target.read_bytes()
 
     async def health(self) -> bool:
@@ -371,13 +354,35 @@ class LocalWorkspaceInstance(RuntimeInstance, ProcessGroupMixin):
 
     async def reset(self) -> None:
         self._require_alive()
-        clear_directory_contents(self.workdir)
+        CoWWorkspaceMixin.clear_directory(self.workdir)
 
 
 class RuntimeDriver(ABC):
     """Four-primitive SPI implemented by every pluggable isolation runtime."""
 
     name: ClassVar[str]
+    SANDBOX_BASE_ENV_KEYS: ClassVar[tuple[str, ...]] = (
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+    )
+
+    @classmethod
+    def build_minimal_sandbox_env(
+        cls,
+        *,
+        home_dir: str,
+        manifest_env: dict[str, str],
+        lease_env: dict[str, str],
+    ) -> dict[str, str]:
+        """Construct a sanitized environment without leaking host credentials."""
+        env = {k: os.environ[k] for k in cls.SANDBOX_BASE_ENV_KEYS if k in os.environ}
+        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env["HOME"] = home_dir
+        env.update(manifest_env)
+        env.update(lease_env)
+        return env
 
     @classmethod
     @abstractmethod

@@ -28,37 +28,6 @@ from ..manifest import EnvManifest
 from ..session import EnvSession, EnvState, StepResult, ToolResult, ToolSchema
 
 
-def parse_openenv_yaml(
-    path: str | Path, *, name_override: str | None = None
-) -> EnvManifest:
-    """Convert an ``openenv.yaml`` manifest into an RLinf :class:`EnvManifest`.
-
-    Args:
-        path: Path to an ``openenv.yaml`` file.
-        name_override: Optional environment name overriding the manifest name.
-
-    Returns:
-        Normalized :class:`EnvManifest` targeting the ``container`` runtime.
-    """
-    resolved = Path(path).resolve()
-    raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(
-            f"Expected YAML mapping in openenv.yaml at {path}, got {type(raw).__name__}."
-        )
-    name = name_override or str(raw.get("name") or resolved.parent.name)
-    image = raw.get("image") or raw.get("docker_image")
-    env_vars = {str(k): str(v) for k, v in (raw.get("env") or {}).items()}
-    return EnvManifest(
-        name=name,
-        mode="session",
-        runtime="container",
-        fallback_runtimes=("venv",),
-        image=str(image) if image else None,
-        env_vars=env_vars,
-    )
-
-
 class OpenEnvAdapter:
     """Connect an OpenEnv HTTP/MCP server directly to RLinf's :class:`EnvSession`."""
 
@@ -72,6 +41,47 @@ class OpenEnvAdapter:
         self._base_url = base_url.rstrip("/")
         self._env_name = env_name
         self._client = HTTPTransportClient(self._base_url, timeout_s=timeout_s)
+
+    @staticmethod
+    def parse_yaml(
+        path: str | Path, *, name_override: str | None = None
+    ) -> EnvManifest:
+        """Convert an ``openenv.yaml`` manifest into an RLinf :class:`EnvManifest`.
+
+        Args:
+            path: Path to an ``openenv.yaml`` file.
+            name_override: Optional environment name overriding the manifest name.
+
+        Returns:
+            Normalized :class:`EnvManifest` targeting the ``container`` runtime.
+        """
+        resolved = Path(path).resolve()
+        raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"Expected YAML mapping in openenv.yaml at {path}, got {type(raw).__name__}."
+            )
+        name = name_override or str(raw.get("name") or resolved.parent.name)
+        image = raw.get("image") or raw.get("docker_image")
+        env_vars = {str(k): str(v) for k, v in (raw.get("env") or {}).items()}
+        return EnvManifest(
+            name=name,
+            mode="session",
+            runtime="container",
+            fallback_runtimes=("venv",),
+            image=str(image) if image else None,
+            env_vars=env_vars,
+        )
+
+    @staticmethod
+    def _parse_step_result(data: dict[str, Any]) -> StepResult:
+        return StepResult(
+            observation=data.get("observation", data),
+            reward=float(data.get("reward", 0.0) or 0.0),
+            done=bool(data.get("done", False)),
+            truncated=bool(data.get("truncated", False)),
+            info=dict(data.get("info") or {}),
+        )
 
     async def open_session(self) -> EnvSession:
         """Return an :class:`EnvSession` backed by this OpenEnv server."""
@@ -89,13 +99,13 @@ class OpenEnvAdapter:
             if seed is not None:
                 payload["seed"] = seed
             data = await self._client.post_json("/reset", payload)
-            return _parse_openenv_step_result(data)
+            return self._parse_step_result(data)
 
         async def _step(sess: EnvSession, action: Any) -> StepResult:
             del sess
             body = action if isinstance(action, dict) else {"action": action}
             data = await self._client.post_json("/step", body)
-            return _parse_openenv_step_result(data)
+            return self._parse_step_result(data)
 
         async def _state(sess: EnvSession) -> EnvState:
             del sess
@@ -170,13 +180,3 @@ class OpenEnvAdapter:
     async def aclose(self) -> None:
         """Close the underlying HTTP transport client."""
         await self._client.aclose()
-
-
-def _parse_openenv_step_result(data: dict[str, Any]) -> StepResult:
-    return StepResult(
-        observation=data.get("observation", data),
-        reward=float(data.get("reward", 0.0) or 0.0),
-        done=bool(data.get("done", False)),
-        truncated=bool(data.get("truncated", False)),
-        info=dict(data.get("info") or {}),
-    )
