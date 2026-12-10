@@ -19,7 +19,6 @@ from typing import Any, Optional
 from ..discovery import (
     RobotConfig,
 )
-from ..discovery.autoconfig import resolve_robot_ip
 from ..parts.arms.base import Arm, CartesianCompliance
 from ..parts.cameras import Camera
 from ..parts.end_effectors import EndEffector
@@ -273,6 +272,33 @@ class FrankaConfig(RobotConfig):
 
         if self.camera_serials:
             self.camera_serials = list(self.camera_serials)
+
+
+def resolve_robot_ip(
+    node_rank: int, *, robot_type: Optional[str] = None
+) -> Optional[str]:
+    """Resolve a robot IP from hardware enumerated on a cluster node."""
+    from rlinf.scheduler import Cluster
+
+    try:
+        node_info = Cluster().get_node_info(node_rank)
+    except Exception:
+        return None
+    addresses = set()
+    for resource in node_info.hardware_resources:
+        if robot_type is not None and resource.type != robot_type:
+            continue
+        for info in resource.infos:
+            robot_ip = getattr(getattr(info, "config", None), "robot_ip", None)
+            if robot_ip:
+                if robot_type is None:
+                    return robot_ip
+                addresses.add(robot_ip)
+    if len(addresses) > 1:
+        raise ValueError(
+            f"Multiple {robot_type} addresses on node {node_rank}; set robot_ip explicitly."
+        )
+    return next(iter(addresses), None)
 
 
 FrankaRobot.register_type(FrankaConfig)

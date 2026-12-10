@@ -19,10 +19,10 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..discovery import RobotConfig
-from ..discovery.autoconfig import resolve_robot_ip
 from ..parts.cameras import Camera
 from ..parts.end_effectors import EndEffector
 from ..robot import Robot
+from .franka import resolve_robot_ip
 
 
 class UR5eRobot(Robot):
