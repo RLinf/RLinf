@@ -154,9 +154,7 @@ class EnvRegistry:
                 cls._LOADED_EXT_MODULES.add(mod_name)
 
     @staticmethod
-    def _load_dir_manifest(
-        name: str, env_dir: str | Path | None
-    ) -> EnvManifest | None:
+    def _load_dir_manifest(name: str, env_dir: str | Path | None) -> EnvManifest | None:
         if env_dir is None:
             return None
         registry_file = Path(env_dir) / "registry.json"

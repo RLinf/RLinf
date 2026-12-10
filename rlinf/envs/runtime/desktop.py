@@ -30,22 +30,19 @@ import shutil
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from ..manifest import EnvManifest
 from .base import (
     ArtifactRef,
+    CoWWorkspaceMixin,
     ExecResult,
     LeaseSpec,
     RuntimeCapabilities,
-    resolve_safe_workspace_path,
 )
-from .container import ContainerRuntime, ContainerRuntimeInstance, _detect_container_cli
+from .container import ContainerRuntime, ContainerRuntimeInstance
 from .envd_client import EnvdClient
-from .registry import register_runtime
-
-_DEFAULT_LITE_DESKTOP_IMAGE = "rlinf/lite-desktop:latest"
-_DEFAULT_REDROID_IMAGE = "redroid/redroid:13.0.0-latest"
+from .registry import RuntimeRegistry
 
 
 class LiteDesktopInstance(ContainerRuntimeInstance):
@@ -103,15 +100,16 @@ class LiteDesktopInstance(ContainerRuntimeInstance):
         return await self.exec(cmd)
 
 
-@register_runtime("lite_desktop")
+@RuntimeRegistry.register("lite_desktop")
 class LiteDesktopRuntime(ContainerRuntime):
     """L2 zero-KVM headless desktop runtime (OSWorld / browser container fallback)."""
 
     name = "lite_desktop"
+    DEFAULT_IMAGE: ClassVar[str] = "rlinf/lite-desktop:latest"
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
-        cli, reason = _detect_container_cli()
+        cli, reason = cls._detect_cli()
         return RuntimeCapabilities(
             isolation="container",
             supports_snapshot=False,
@@ -125,7 +123,7 @@ class LiteDesktopRuntime(ContainerRuntime):
 
     def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
         del env_dir
-        return ArtifactRef(image=manifest.image or _DEFAULT_LITE_DESKTOP_IMAGE)
+        return ArtifactRef(image=manifest.image or self.DEFAULT_IMAGE)
 
     @staticmethod
     def build_run_command(
@@ -210,10 +208,10 @@ class LiteDesktopRuntime(ContainerRuntime):
     async def spawn(
         self, manifest: EnvManifest, lease: LeaseSpec
     ) -> LiteDesktopInstance:
-        cli, reason = _detect_container_cli()
+        cli, reason = self._detect_cli()
         if cli is None:
             raise RuntimeError(f"lite_desktop runtime unavailable: {reason}")
-        image = manifest.image or _DEFAULT_LITE_DESKTOP_IMAGE
+        image = manifest.image or self.DEFAULT_IMAGE
         workdir = self.create_workspace(
             lease_id=lease.lease_id,
             base_workdir=lease.base_workdir,
@@ -294,16 +292,6 @@ class LiteDesktopRuntime(ContainerRuntime):
         )
 
 
-def _has_android_binder() -> tuple[bool, str | None]:
-    for candidate in ("/dev/binderfs", "/dev/binder"):
-        if Path(candidate).exists():
-            return True, None
-    return (
-        False,
-        "Android binder kernel module (/dev/binder or /dev/binderfs) not found",
-    )
-
-
 class RedroidInstance(ContainerRuntimeInstance):
     """Android-in-Docker container instance (AndroidWorld zero-KVM fallback)."""
 
@@ -322,7 +310,7 @@ class RedroidInstance(ContainerRuntimeInstance):
         env: dict[str, str] | None = None,
     ) -> list[str]:
         if cwd is not None:
-            safe = resolve_safe_workspace_path(self.workdir, cwd)
+            safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
             rel = safe.relative_to(self.workdir.resolve())
             cwd_in_container = (
                 f"{self._ANDROID_WORKSPACE}/{rel.as_posix()}"
@@ -393,16 +381,27 @@ class RedroidInstance(ContainerRuntimeInstance):
         return await self.exec(["input", "text", escaped])
 
 
-@register_runtime("redroid")
+@RuntimeRegistry.register("redroid")
 class RedroidRuntime(ContainerRuntime):
     """L2 containerized Android runtime using Redroid images."""
 
     name = "redroid"
+    DEFAULT_IMAGE: ClassVar[str] = "redroid/redroid:13.0.0-latest"
+
+    @staticmethod
+    def _has_android_binder() -> tuple[bool, str | None]:
+        for candidate in ("/dev/binderfs", "/dev/binder"):
+            if Path(candidate).exists():
+                return True, None
+        return (
+            False,
+            "Android binder kernel module (/dev/binder or /dev/binderfs) not found",
+        )
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
-        cli, cli_reason = _detect_container_cli()
-        binder_ok, binder_reason = _has_android_binder()
+        cli, cli_reason = cls._detect_cli()
+        binder_ok, binder_reason = cls._has_android_binder()
         available = cli is not None and binder_ok
         reason = cli_reason if cli is None else binder_reason
         return RuntimeCapabilities(
@@ -418,7 +417,7 @@ class RedroidRuntime(ContainerRuntime):
 
     def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
         del env_dir
-        return ArtifactRef(image=manifest.image or _DEFAULT_REDROID_IMAGE)
+        return ArtifactRef(image=manifest.image or self.DEFAULT_IMAGE)
 
     @staticmethod
     def build_run_command(
@@ -457,13 +456,13 @@ class RedroidRuntime(ContainerRuntime):
         return argv
 
     async def spawn(self, manifest: EnvManifest, lease: LeaseSpec) -> RedroidInstance:
-        cli, cli_reason = _detect_container_cli()
+        cli, cli_reason = self._detect_cli()
         if cli is None:
             raise RuntimeError(f"redroid runtime unavailable: {cli_reason}")
-        binder_ok, binder_reason = _has_android_binder()
+        binder_ok, binder_reason = self._has_android_binder()
         if not binder_ok:
             raise RuntimeError(f"redroid runtime unavailable: {binder_reason}")
-        image = manifest.image or _DEFAULT_REDROID_IMAGE
+        image = manifest.image or self.DEFAULT_IMAGE
         workdir = self.create_workspace(
             lease_id=lease.lease_id,
             base_workdir=lease.base_workdir,

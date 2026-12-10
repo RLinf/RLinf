@@ -1323,9 +1323,9 @@ def test_vm_runtimes_snapshots_cow_disks_qmp_and_firecracker_uds(tmp_path):
         QemuRuntime,
         SnapshotRef,
         SnapshotStore,
+        VMRuntimeBase,
         VMRuntimeInstance,
         VsockCIDAllocator,
-        create_cow_disk,
     )
 
     # 1. CID allocator uniqueness & reuse
@@ -1340,7 +1340,7 @@ def test_vm_runtimes_snapshots_cow_disks_qmp_and_firecracker_uds(tmp_path):
     # 2. CoW disk creation & SnapshotStore persistence
     base_img = tmp_path / "base.img"
     base_img.write_bytes(b"golden-disk-bytes" * 64)
-    overlay = create_cow_disk(base_img, tmp_path / "overlay.img")
+    overlay = VMRuntimeBase.create_cow_disk(base_img, tmp_path / "overlay.img")
     assert overlay.read_bytes() == base_img.read_bytes()
 
     store = SnapshotStore(tmp_path / "rlinf")
@@ -1566,7 +1566,7 @@ def test_rl_optimizations_prefetch_elastic_cancel_fault_and_microbatch(tmp_path)
                 [{"lane": i} for i in range(self.num_envs)],
             )
 
-    register_env(
+    EnvRegistry.register(
         "unit_coalesce_vec",
         loader=_CountingVecEnv,
         mode="vector",
@@ -1597,7 +1597,7 @@ def test_rl_optimizations_prefetch_elastic_cancel_fault_and_microbatch(tmp_path)
     try:
         asyncio.run(_run_coalesce())
     finally:
-        unregister_env("unit_coalesce_vec")
+        EnvRegistry.unregister("unit_coalesce_vec")
 
     # 3. Heterogeneous MultiEnvPool + single EnvServer from multi-env YAML
     multi_yaml = tmp_path / "multi.yaml"
@@ -1669,28 +1669,25 @@ def test_envhub_adapter_l4_remote_cloud_k8s_adb_and_embodied_catalog(
     tmp_path, monkeypatch
 ):
     """Exercise EnvHub loader, live L4 Remote/Cloud runtimes, K8s/ADB builders, and full catalog."""
-    from rlinf.envs import EnvHubAdapter, SupportedEnvType
-    from rlinf.envs.manifests import BUILTIN_EMBODIED_MANIFESTS
-    from rlinf.envs.protocols import parse_envhub_pyproject, parse_envhub_uri
+    from rlinf.envs import BuiltinManifestCatalog, EnvHubAdapter, SupportedEnvType
     from rlinf.envs.runtime.remote import (
         ADBFarmRuntime,
         CloudSandboxRuntime,
         K8sSandboxRuntime,
         RemoteRuntime,
-        parse_adb_devices,
     )
 
     # 1. Every SupportedEnvType has a declarative built-in embodied manifest.
     for member in SupportedEnvType:
-        assert member.value in BUILTIN_EMBODIED_MANIFESTS, (
+        assert member.value in BuiltinManifestCatalog.EMBODIED, (
             f"Missing built-in manifest for SupportedEnvType.{member.name}"
         )
-        m = get_env_manifest(member.value)
+        m = EnvRegistry.get(member.value)
         assert m.mode == "vector"
         assert m.runtime == "venv"
 
     # 2. LeRobot EnvHub adapter: parse URI, pyproject.toml, load make_env(), run in EnvPool.
-    assert parse_envhub_uri("envhub://lerobot/pusht_env@v1.0") == (
+    assert EnvHubAdapter.parse_uri("envhub://lerobot/pusht_env@v1.0") == (
         "lerobot/pusht_env",
         "v1.0",
     )
@@ -1716,13 +1713,15 @@ def test_envhub_adapter_l4_remote_cloud_k8s_adb_and_embodied_catalog(
         "    return _HubVec(n_envs=n_envs, **kwargs)\n",
         encoding="utf-8",
     )
-    parsed_hub = parse_envhub_pyproject(hub_dir)
+    parsed_hub = EnvHubAdapter.parse_pyproject(hub_dir)
     assert parsed_hub.name == "demo-pusht"
     assert parsed_hub.deps == ("numpy>=1.24",)
     assert parsed_hub.verify_import == "json"
 
     adapter = EnvHubAdapter(hub_dir)
-    register_env(adapter.to_manifest(name_override="unit_envhub_pusht"), force=True)
+    EnvRegistry.register(
+        adapter.to_manifest(name_override="unit_envhub_pusht"), force=True
+    )
     try:
 
         async def _run_hub():
@@ -1737,12 +1736,11 @@ def test_envhub_adapter_l4_remote_cloud_k8s_adb_and_embodied_catalog(
 
         asyncio.run(_run_hub())
     finally:
-        unregister_env("unit_envhub_pusht")
+        EnvRegistry.unregister("unit_envhub_pusht")
 
     # Also verify installer resolves envhub:// URI in dry-run with shared --cache-dir.
-    plan = resolve_env_install_plan(
+    plan = EnvInstaller(env_dir=tmp_path / "rlinf").resolve_plan(
         "envhub://lerobot/pusht_env",
-        env_dir=tmp_path / "rlinf",
         cache_dir=tmp_path / "shared-cache",
         dry_run=True,
     )
@@ -1859,7 +1857,7 @@ def test_envhub_adapter_l4_remote_cloud_k8s_adb_and_embodied_catalog(
     assert pod_spec["spec"]["automountServiceAccountToken"] is False
 
     adb_out = "List of devices attached\nemulator-5554\tdevice\nR58M123\toffline\n10.0.0.2:5555\tdevice\n"
-    assert parse_adb_devices(adb_out) == ["emulator-5554", "10.0.0.2:5555"]
+    assert ADBFarmRuntime.parse_devices(adb_out) == ["emulator-5554", "10.0.0.2:5555"]
     assert ADBFarmRuntime.name == "adb"
 
 
@@ -1930,7 +1928,7 @@ def test_lite_desktop_live_docker_and_redroid_command_builder(tmp_path):
     )
 
     async def _run():
-        register_env(
+        EnvRegistry.register(
             "unit_live_lite_desktop",
             mode="session",
             runtime="lite_desktop",
@@ -1952,7 +1950,7 @@ def test_lite_desktop_live_docker_and_redroid_command_builder(tmp_path):
                     res = await sess.step({"cmd": "echo $DISPLAY"})
                     assert res.observation["stdout"].strip() == ":99"
         finally:
-            unregister_env("unit_live_lite_desktop")
+            EnvRegistry.unregister("unit_live_lite_desktop")
 
     asyncio.run(_run())
     after = set(
@@ -2022,7 +2020,7 @@ def test_desktop_session_adapter_evaluate_over_env_server(tmp_path):
                 details={"actual": actual, "expected": expected},
             )
 
-    register_env(
+    EnvRegistry.register(
         "unit_osworld_desktop",
         loader=_DesktopTaskAdapter,
         mode="session",
@@ -2072,7 +2070,7 @@ def test_desktop_session_adapter_evaluate_over_env_server(tmp_path):
     try:
         asyncio.run(_run())
     finally:
-        unregister_env("unit_osworld_desktop")
+        EnvRegistry.unregister("unit_osworld_desktop")
 
 
 def test_review_regressions_vm_envd_remote_security_and_redroid(tmp_path, monkeypatch):
@@ -2085,14 +2083,14 @@ def test_review_regressions_vm_envd_remote_security_and_redroid(tmp_path, monkey
         CloudSandboxInstance,
         CloudSandboxRuntime,
         K8sSandboxInstance,
+        K8sSandboxRuntime,
         RemoteRuntime,
-        _sanitize_k8s_name,
     )
     from rlinf.envs.runtime.vm import (
         FirecrackerRuntime,
         SnapshotStore,
+        UDSHttpClient,
         VMRuntimeInstance,
-        _uds_http_json,
     )
 
     # 1. Redroid exec targets Android /system/bin/sh and /data/rlinf_workspace.
@@ -2113,7 +2111,9 @@ def test_review_regressions_vm_envd_remote_security_and_redroid(tmp_path, monkey
         instance_id="k1", pod_name="p1", namespace="ns", kubectl_bin="/bin/true"
     )
     adb_inst = ADBDeviceInstance(instance_id="a1", serial="emu-1", adb_bin="/bin/true")
-    assert _sanitize_k8s_name("RLINF_Bad.Name:123!!") == "rlinf-bad-name-123"
+    assert (
+        K8sSandboxRuntime.sanitize_name("RLINF_Bad.Name:123!!") == "rlinf-bad-name-123"
+    )
 
     async def _check_guards():
         with pytest.raises(ValueError, match="Invalid environment variable"):
@@ -2222,7 +2222,7 @@ def test_review_regressions_vm_envd_remote_security_and_redroid(tmp_path, monkey
         ka_srv = await asyncio.start_unix_server(_ka_handler, path=str(ka_sock))
         try:
             status, resp = await asyncio.wait_for(
-                _uds_http_json(ka_sock, "GET", "/version"), timeout=0.3
+                UDSHttpClient(ka_sock).request_json("GET", "/version"), timeout=0.3
             )
             assert status == 200
             assert json.loads(resp) == {"ok": True}
@@ -2416,7 +2416,7 @@ def test_review_regressions_pool_server_batcher_and_envhub(tmp_path):
                 [{"lane": i} for i in range(self.num_envs)],
             )
 
-    register_env(
+    EnvRegistry.register(
         "unit_np_vec",
         loader=_NumpyVecEnv,
         mode="vector",
@@ -2448,7 +2448,7 @@ def test_review_regressions_pool_server_batcher_and_envhub(tmp_path):
     try:
         asyncio.run(_check_np_batcher())
     finally:
-        unregister_env("unit_np_vec")
+        EnvRegistry.unregister("unit_np_vec")
 
     # 3. Remote EnvPool fork inherits group_id + cancel_group cleans local tracking + scale_warm raises
     async def _check_remote_group_and_server_edge_cases():
@@ -2528,9 +2528,8 @@ def test_review_regressions_pool_server_batcher_and_envhub(tmp_path):
     asyncio.run(_check_remote_group_and_server_edge_cases())
 
     # 4. Tagged openenv:// URI sanitization + EnvHub @dataclass & lazy sibling import + auto-load
-    oe_plan = resolve_env_install_plan(
+    oe_plan = EnvInstaller(env_dir=tmp_path / "rlinf-oe").resolve_plan(
         "openenv://ghcr.io/org/env:v1.0",
-        env_dir=tmp_path / "rlinf-oe",
         runtime="venv",
         dry_run=True,
     )
@@ -2562,8 +2561,9 @@ def test_review_regressions_pool_server_batcher_and_envhub(tmp_path):
         encoding="utf-8",
     )
     inst_dir = tmp_path / "rlinf-hub"
-    hub_plan = resolve_env_install_plan(hub_dir, env_dir=inst_dir)
-    execute_env_install(hub_plan, dry_run=False)
+    hub_installer = EnvInstaller(env_dir=inst_dir)
+    hub_plan = hub_installer.resolve_plan(hub_dir)
+    hub_installer.execute(hub_plan, dry_run=False)
 
     async def _check_installed_hub_autoload():
         async with EnvPool("hub-dc-env", num_envs=2, dir=inst_dir) as hpool:

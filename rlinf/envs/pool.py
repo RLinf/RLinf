@@ -52,28 +52,21 @@ from .session import EnvSession, EvalResult, StepResult
 logger = get_logger()
 
 
-def _task_affinity_key(task: dict[str, Any] | None) -> str | None:
-    if not task:
-        return None
-    for field in ("affinity_key", "snapshot_id", "image", "repo"):
-        val = task.get(field)
-        if val:
-            return f"{field}:{val}"
-    return None
-
-
-def _extract_lane_slice(batch_val: Any, lane_idx: int) -> Any:
-    if isinstance(batch_val, (torch.Tensor, np.ndarray)) and batch_val.ndim > 0:
-        return batch_val[lane_idx]
-    if isinstance(batch_val, dict):
-        return {k: _extract_lane_slice(v, lane_idx) for k, v in batch_val.items()}
-    if isinstance(batch_val, list) and lane_idx < len(batch_val):
-        return batch_val[lane_idx]
-    return batch_val
-
-
 class _VectorMicroBatcher:
     """Coalesce concurrent per-lane async ``step()`` calls into one vec-env step."""
+
+    @staticmethod
+    def extract_lane_slice(batch_val: Any, lane_idx: int) -> Any:
+        if isinstance(batch_val, (torch.Tensor, np.ndarray)) and batch_val.ndim > 0:
+            return batch_val[lane_idx]
+        if isinstance(batch_val, dict):
+            return {
+                k: _VectorMicroBatcher.extract_lane_slice(v, lane_idx)
+                for k, v in batch_val.items()
+            }
+        if isinstance(batch_val, list) and lane_idx < len(batch_val):
+            return batch_val[lane_idx]
+        return batch_val
 
     def __init__(
         self,
@@ -174,26 +167,26 @@ class _VectorMicroBatcher:
             elif isinstance(raw, tuple) and len(raw) == 5:
                 obs, reward, term, trunc, info = raw
                 res = StepResult(
-                    observation=_extract_lane_slice(obs, lane_id),
-                    reward=float(_extract_lane_slice(reward, lane_id)),
-                    done=bool(_extract_lane_slice(term, lane_id)),
-                    truncated=bool(_extract_lane_slice(trunc, lane_id)),
-                    info=_extract_lane_slice(info, lane_id)
+                    observation=self.extract_lane_slice(obs, lane_id),
+                    reward=float(self.extract_lane_slice(reward, lane_id)),
+                    done=bool(self.extract_lane_slice(term, lane_id)),
+                    truncated=bool(self.extract_lane_slice(trunc, lane_id)),
+                    info=self.extract_lane_slice(info, lane_id)
                     if isinstance(info, (dict, list))
                     else {},
                 )
             elif isinstance(raw, tuple) and len(raw) == 4:
                 obs, reward, done, info = raw
                 res = StepResult(
-                    observation=_extract_lane_slice(obs, lane_id),
-                    reward=float(_extract_lane_slice(reward, lane_id)),
-                    done=bool(_extract_lane_slice(done, lane_id)),
-                    info=_extract_lane_slice(info, lane_id)
+                    observation=self.extract_lane_slice(obs, lane_id),
+                    reward=float(self.extract_lane_slice(reward, lane_id)),
+                    done=bool(self.extract_lane_slice(done, lane_id)),
+                    info=self.extract_lane_slice(info, lane_id)
                     if isinstance(info, (dict, list))
                     else {},
                 )
             else:
-                res = StepResult(observation=_extract_lane_slice(raw, lane_id))
+                res = StepResult(observation=self.extract_lane_slice(raw, lane_id))
             fut.set_result(res)
 
 
@@ -587,7 +580,7 @@ class EnvPool:
             )
             to_spawn: list[tuple[str | None, dict[str, Any]]] = []
             for task in tasks:
-                key = _task_affinity_key(task)
+                key = self._task_affinity_key(task)
                 if len(to_spawn) < budget:
                     to_spawn.append((key, dict(task)))
                 else:
@@ -735,7 +728,7 @@ class EnvPool:
         inst: RuntimeInstance | None = None
         try:
             if base_workdir is None:
-                affinity_key = _task_affinity_key(task)
+                affinity_key = self._task_affinity_key(task)
                 if affinity_key is not None and affinity_key in self._task_warm:
                     q = self._task_warm[affinity_key]
                     if q:
@@ -942,7 +935,9 @@ class EnvPool:
         ) -> StepResult:
             del sess, t
             obs = self._vec_env.reset(seed=seed)
-            return StepResult(observation=_extract_lane_slice(obs, lane_id))
+            return StepResult(
+                observation=_VectorMicroBatcher.extract_lane_slice(obs, lane_id)
+            )
 
         async def _step(sess: EnvSession, action: Any) -> StepResult:
             del sess
@@ -1451,6 +1446,16 @@ class EnvPool:
     def sync(self) -> SyncEnvPool:
         """Return a blocking synchronous view over this :class:`EnvPool`."""
         return SyncEnvPool(self)
+
+    @staticmethod
+    def _task_affinity_key(task: dict[str, Any] | None) -> str | None:
+        if not task:
+            return None
+        for field in ("affinity_key", "snapshot_id", "image", "repo"):
+            val = task.get(field)
+            if val:
+                return f"{field}:{val}"
+        return None
 
     @staticmethod
     def _dict_to_step_result(data: Any) -> StepResult:

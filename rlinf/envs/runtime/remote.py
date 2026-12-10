@@ -43,43 +43,7 @@ from .base import (
     RuntimeDriver,
     RuntimeInstance,
 )
-from .registry import register_runtime
-
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-
-def _validate_rel_path(rel_path: str, *, context: str) -> str:
-    p = Path(rel_path)
-    if p.is_absolute() or ".." in p.parts:
-        raise ValueError(f"Path {rel_path!r} escapes {context}.")
-    return rel_path
-
-
-def _format_env_exports(env: dict[str, str] | None) -> str:
-    if not env:
-        return ""
-    parts: list[str] = []
-    for k, v in env.items():
-        if not _ENV_KEY_RE.match(k):
-            raise ValueError(f"Invalid environment variable name {k!r}.")
-        parts.append(f"export {k}={shlex.quote(str(v))};")
-    return " ".join(parts) + " "
-
-
-def _sanitize_k8s_name(raw: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
-    cleaned = cleaned[:63].rstrip("-")
-    return cleaned or "rlinf-sandbox"
-
-
-def _same_origin(url_a: str | None, url_b: str | None) -> bool:
-    if not url_a or not url_b:
-        return False
-    pa, pb = urlparse(url_a), urlparse(url_b)
-    return bool(
-        pa.scheme and pa.netloc and (pa.scheme, pa.netloc) == (pb.scheme, pb.netloc)
-    )
-
+from .registry import RuntimeRegistry
 
 # ---------------------------------------------------------------------------
 # 1. Generic L4 Remote HTTP Sandbox Driver (RLinf EnvServer / OpenEnv / custom)
@@ -173,11 +137,20 @@ class RemoteRuntimeInstance(RuntimeInstance):
         )
 
 
-@register_runtime("remote")
+@RuntimeRegistry.register("remote")
 class RemoteRuntime(RuntimeDriver):
     """L4 remote HTTP sandbox driver connecting to external EnvServer/sandbox endpoints."""
 
     name = "remote"
+
+    @staticmethod
+    def _same_origin(url_a: str | None, url_b: str | None) -> bool:
+        if not url_a or not url_b:
+            return False
+        pa, pb = urlparse(url_a), urlparse(url_b)
+        return bool(
+            pa.scheme and pa.netloc and (pa.scheme, pa.netloc) == (pb.scheme, pb.netloc)
+        )
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
@@ -228,9 +201,9 @@ class RemoteRuntime(RuntimeDriver):
             token = os.environ.get("RLINF_REMOTE_ENV_TOKEN")
         elif source == "manifest":
             token = manifest.env_vars.get("RLINF_REMOTE_ENV_TOKEN")
-            if not token and _same_origin(endpoint, host_env_url):
+            if not token and self._same_origin(endpoint, host_env_url):
                 token = os.environ.get("RLINF_REMOTE_ENV_TOKEN")
-        elif _same_origin(endpoint, host_env_url):
+        elif self._same_origin(endpoint, host_env_url):
             token = os.environ.get("RLINF_REMOTE_ENV_TOKEN")
         headers = {"Authorization": f"Bearer {token}"} if token else None
         client = HTTPTransportClient(endpoint, headers=headers)
@@ -349,9 +322,10 @@ class K8sSandboxInstance(RuntimeInstance):
         cmd_str = (
             command if isinstance(command, str) else shlex.join(str(c) for c in command)
         )
-        prefix = _format_env_exports(env)
+        exports = RuntimeDriver.format_shell_env_exports(env)
+        prefix = f"{exports}; " if exports else ""
         if cwd:
-            _validate_rel_path(cwd, context="/workspace")
+            self.validate_rel_path(cwd, context="/workspace")
             target_cwd = f"/workspace/{cwd}"
         else:
             target_cwd = "/workspace"
@@ -362,7 +336,7 @@ class K8sSandboxInstance(RuntimeInstance):
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
-        _validate_rel_path(rel_path, context="/workspace")
+        self.validate_rel_path(rel_path, context="/workspace")
         full_dst = f"/workspace/{rel_path}"
         parent_dir = str(Path(full_dst).parent)
         res = await self._run_kubectl(
@@ -381,7 +355,7 @@ class K8sSandboxInstance(RuntimeInstance):
             raise RuntimeError(f"k8s put_file failed: {res.stderr.strip()}")
 
     async def get_file(self, rel_path: str) -> bytes:
-        _validate_rel_path(rel_path, context="/workspace")
+        self.validate_rel_path(rel_path, context="/workspace")
         dst = shlex.quote(f"/workspace/{rel_path}")
         res = await self.exec(f"base64 -w0 {dst} 2>/dev/null || base64 {dst}")
         if res.exit_code != 0:
@@ -403,11 +377,18 @@ class K8sSandboxInstance(RuntimeInstance):
         )
 
 
-@register_runtime("k8s")
+@RuntimeRegistry.register("k8s")
 class K8sSandboxRuntime(RuntimeDriver):
     """L4 Kubernetes Agent Sandbox / Pod provider."""
 
     name = "k8s"
+
+    @staticmethod
+    def sanitize_name(raw: str) -> str:
+        """Convert an arbitrary identifier into a valid DNS-1123 Kubernetes pod name."""
+        cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+        cleaned = cleaned[:63].rstrip("-")
+        return cleaned or "rlinf-sandbox"
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
@@ -501,7 +482,7 @@ class K8sSandboxRuntime(RuntimeDriver):
             raise RuntimeError("`kubectl` is required for k8s runtime.")
         namespace = manifest.env_vars.get("RLINF_K8S_NAMESPACE", "default")
         runtime_class = manifest.env_vars.get("RLINF_K8S_RUNTIME_CLASS")
-        pod_name = _sanitize_k8s_name(f"rlinf-{lease.lease_id}")
+        pod_name = self.sanitize_name(f"rlinf-{lease.lease_id}")
         pod_spec = self.build_pod_manifest(
             pod_name=pod_name,
             namespace=namespace,
@@ -627,7 +608,7 @@ class CloudSandboxInstance(RuntimeInstance):
             command if isinstance(command, str) else shlex.join(str(c) for c in command)
         )
         if cwd:
-            _validate_rel_path(cwd, context="/workspace")
+            self.validate_rel_path(cwd, context="/workspace")
             target_cwd = f"/workspace/{cwd}"
         else:
             target_cwd = "/workspace"
@@ -650,7 +631,7 @@ class CloudSandboxInstance(RuntimeInstance):
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
-        _validate_rel_path(rel_path, context="/workspace")
+        self.validate_rel_path(rel_path, context="/workspace")
         await self._client.post_json(
             f"/sandboxes/{self.sandbox_id}/files",
             {
@@ -660,7 +641,7 @@ class CloudSandboxInstance(RuntimeInstance):
         )
 
     async def get_file(self, rel_path: str) -> bytes:
-        _validate_rel_path(rel_path, context="/workspace")
+        self.validate_rel_path(rel_path, context="/workspace")
         encoded_path = quote(f"/workspace/{rel_path}", safe="/")
         data = await self._client.get_json(
             f"/sandboxes/{self.sandbox_id}/files?path={encoded_path}"
@@ -682,7 +663,7 @@ class CloudSandboxInstance(RuntimeInstance):
         )
 
 
-@register_runtime("cloud")
+@RuntimeRegistry.register("cloud")
 class CloudSandboxRuntime(RuntimeDriver):
     """L4 cloud sandbox provider supporting E2B and Modal HTTP/API gateways."""
 
@@ -739,7 +720,7 @@ class CloudSandboxRuntime(RuntimeDriver):
             provider = "custom"
             base_url = manifest_url.rstrip("/")
             token = manifest.env_vars.get("RLINF_CLOUD_SANDBOX_TOKEN")
-            if not token and _same_origin(base_url, host_custom_url):
+            if not token and RemoteRuntime._same_origin(base_url, host_custom_url):
                 token = os.environ.get("RLINF_CLOUD_SANDBOX_TOKEN")
             if token:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -793,19 +774,6 @@ class CloudSandboxRuntime(RuntimeDriver):
 # ---------------------------------------------------------------------------
 # 4. Physical / Emulator Android Device Farm Provider (adb)
 # ---------------------------------------------------------------------------
-
-
-def parse_adb_devices(output: str) -> list[str]:
-    """Extract online device serials from ``adb devices`` stdout."""
-    serials: list[str] = []
-    for line in output.splitlines():
-        line = line.strip()
-        if not line or line.startswith("List of devices"):
-            continue
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            serials.append(parts[0])
-    return serials
 
 
 class ADBDeviceInstance(RuntimeInstance):
@@ -880,11 +848,12 @@ class ADBDeviceInstance(RuntimeInstance):
             command if isinstance(command, str) else shlex.join(str(c) for c in command)
         )
         if cwd:
-            _validate_rel_path(cwd, context="ADB workspace")
+            self.validate_rel_path(cwd, context="ADB workspace")
             target_cwd = f"{self._workspace_remote}/{cwd}"
         else:
             target_cwd = self._workspace_remote
-        prefix = _format_env_exports(env)
+        exports = RuntimeDriver.format_shell_env_exports(env)
+        prefix = f"{exports}; " if exports else ""
         return await self._run_adb(
             [
                 "shell",
@@ -894,8 +863,7 @@ class ADBDeviceInstance(RuntimeInstance):
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
-        if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts:
-            raise ValueError(f"Path {rel_path!r} escapes ADB workspace.")
+        self.validate_rel_path(rel_path, context="ADB workspace")
         with tempfile.NamedTemporaryFile(delete=False) as tf:
             tf.write(content)
             tmp_path = Path(tf.name)
@@ -911,8 +879,7 @@ class ADBDeviceInstance(RuntimeInstance):
             tmp_path.unlink(missing_ok=True)
 
     async def get_file(self, rel_path: str) -> bytes:
-        if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts:
-            raise ValueError(f"Path {rel_path!r} escapes ADB workspace.")
+        self.validate_rel_path(rel_path, context="ADB workspace")
         with tempfile.NamedTemporaryFile(delete=False) as tf:
             tmp_path = Path(tf.name)
         try:
@@ -968,13 +935,26 @@ class ADBDeviceInstance(RuntimeInstance):
         )
 
 
-@register_runtime("adb")
+@RuntimeRegistry.register("adb")
 class ADBFarmRuntime(RuntimeDriver):
     """L4 physical / emulator Android device farm with exclusive serial leasing."""
 
     name = "adb"
     _leased_serials: set[str] = set()
     _serial_lock: threading.Lock = threading.Lock()
+
+    @staticmethod
+    def parse_devices(output: str) -> list[str]:
+        """Extract online device serials from ``adb devices`` stdout."""
+        serials: list[str] = []
+        for line in output.splitlines():
+            line = line.strip()
+            if not line or line.startswith("List of devices"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "device":
+                serials.append(parts[0])
+        return serials
 
     @classmethod
     def _discover_serials(cls) -> tuple[str | None, list[str], str | None]:
@@ -993,7 +973,7 @@ class ADBFarmRuntime(RuntimeDriver):
             return adb_bin, [], "`adb devices` timed out"
         if proc.returncode != 0:
             return adb_bin, [], proc.stderr.strip() or "adb devices failed"
-        serials = parse_adb_devices(proc.stdout)
+        serials = cls.parse_devices(proc.stdout)
         if not serials:
             return adb_bin, [], "No online Android devices reported by `adb devices`"
         return adb_bin, serials, None

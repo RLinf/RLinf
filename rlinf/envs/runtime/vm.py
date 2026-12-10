@@ -29,7 +29,6 @@ import contextlib
 import json
 import os
 import platform
-import re
 import shlex
 import shutil
 import subprocess
@@ -39,46 +38,34 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
-from ..manifest import EnvManifest, validate_safe_name
+from ..manifest import EnvManifest
 from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
     ExecResult,
     LeaseSpec,
+    ProcessGroupMixin,
     RuntimeCapabilities,
     RuntimeDriver,
     RuntimeInstance,
 )
 from .envd_client import EnvdClient
-from .registry import register_runtime
-
-_DEFAULT_ENVD_VSOCK_PORT = 52026
-_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_MAX_UDS_HTTP_BODY_BYTES = 16 * 1024 * 1024
-
-
-def _format_shell_env_exports(env: dict[str, str]) -> str:
-    parts: list[str] = []
-    for k, v in env.items():
-        if not _SAFE_ENV_KEY_RE.match(k):
-            raise ValueError(f"Invalid environment variable name: {k!r}.")
-        parts.append(f"export {k}={shlex.quote(str(v))}")
-    return "; ".join(parts)
-
-
-async def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:
-    if proc is None or proc.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        proc.kill()
-    with contextlib.suppress(ProcessLookupError):
-        await proc.wait()
+from .registry import RuntimeRegistry
 
 
 class VsockCIDAllocator:
     """Thread-safe allocator assigning unique guest ``AF_VSOCK`` CIDs."""
+
+    _DEFAULT: ClassVar[VsockCIDAllocator | None] = None
+
+    @classmethod
+    def default(cls) -> VsockCIDAllocator:
+        """Return the process-wide default CID allocator."""
+        if cls._DEFAULT is None:
+            cls._DEFAULT = cls()
+        return cls._DEFAULT
 
     def __init__(self, start_cid: int = 10, max_cid: int = 65000) -> None:
         self._lock = threading.Lock()
@@ -103,9 +90,6 @@ class VsockCIDAllocator:
         """Return ``cid`` to the free pool (idempotent)."""
         with self._lock:
             self._in_use.discard(cid)
-
-
-_GLOBAL_CID_ALLOCATOR = VsockCIDAllocator()
 
 
 @dataclass(frozen=True)
@@ -161,8 +145,8 @@ class SnapshotStore:
 
     def snapshot_dir(self, env_name: str, snapshot_id: str) -> Path:
         """Return the directory storing ``(env_name, snapshot_id)``."""
-        validate_safe_name(env_name, field_name="env_name")
-        validate_safe_name(snapshot_id, field_name="snapshot_id")
+        EnvManifest.validate_safe_name(env_name, field_name="env_name")
+        EnvManifest.validate_safe_name(snapshot_id, field_name="snapshot_id")
         return self.snapshots_dir / env_name / snapshot_id
 
     def save(self, ref: SnapshotRef) -> SnapshotRef:
@@ -195,7 +179,10 @@ class SnapshotStore:
             return []
         out: list[SnapshotRef] = []
         env_dirs = (
-            [self.snapshots_dir / validate_safe_name(env_name, field_name="env_name")]
+            [
+                self.snapshots_dir
+                / EnvManifest.validate_safe_name(env_name, field_name="env_name")
+            ]
             if env_name is not None
             else sorted(p for p in self.snapshots_dir.iterdir() if p.is_dir())
         )
@@ -222,184 +209,201 @@ class SnapshotStore:
         return True
 
 
-def create_cow_disk(base_disk: Path, dst_disk: Path) -> Path:
-    """Create a CoW overlay disk backed by ``base_disk``.
+class QMPClient:
+    """Async QEMU Machine Protocol (QMP) client over a Unix domain socket."""
 
-    Uses ``qemu-img create -f qcow2 -b`` for ``.qcow2`` images when available,
-    falling back to ``cp --reflink=auto`` (and finally regular copy) for raw/ext4
-    images.
-    """
-    src = Path(base_disk).resolve()
-    dst = Path(dst_disk)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if src.suffix.lower() == ".qcow2":
-        qemu_img = shutil.which("qemu-img")
-        if qemu_img is not None:
+    def __init__(self, qmp_sock: Path) -> None:
+        self.qmp_sock = qmp_sock
+
+    async def execute(
+        self,
+        command: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Send a single QMP command and return its response dictionary."""
+
+        async def _io() -> dict[str, Any]:
+            reader, writer = await asyncio.open_unix_connection(str(self.qmp_sock))
+            try:
+                await reader.readline()  # QMP greeting
+                writer.write(b'{"execute":"qmp_capabilities"}\n')
+                await writer.drain()
+                await reader.readline()
+                cmd: dict[str, Any] = {"execute": command}
+                if arguments:
+                    cmd["arguments"] = arguments
+                writer.write((json.dumps(cmd) + "\n").encode("utf-8"))
+                await writer.drain()
+                while True:
+                    raw = await reader.readline()
+                    if not raw:
+                        raise EOFError("QEMU QMP closed before returning response.")
+                    msg = json.loads(raw.decode("utf-8"))
+                    if "return" in msg or "error" in msg:
+                        if "error" in msg:
+                            raise RuntimeError(
+                                f"QEMU QMP {command!r} error: {msg['error']}"
+                            )
+                        return msg
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        return await asyncio.wait_for(_io(), timeout=timeout_s)
+
+
+class UDSHttpClient:
+    """Minimal HTTP/1.1 JSON client over a Unix domain socket (Firecracker API)."""
+
+    MAX_BODY_BYTES: ClassVar[int] = 16 * 1024 * 1024
+
+    def __init__(self, uds_path: Path) -> None:
+        self.uds_path = uds_path
+
+    async def request_json(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        timeout_s: float = 10.0,
+    ) -> tuple[int, str]:
+        """Send a JSON HTTP/1.1 request over :attr:`uds_path`."""
+
+        async def _io() -> tuple[int, str]:
+            reader, writer = await asyncio.open_unix_connection(str(self.uds_path))
+            try:
+                payload = json.dumps(body).encode("utf-8") if body is not None else b""
+                headers = [
+                    f"{method} {path} HTTP/1.1",
+                    "Host: localhost",
+                    "Accept: application/json",
+                    "Connection: close",
+                ]
+                if body is not None:
+                    headers.append("Content-Type: application/json")
+                    headers.append(f"Content-Length: {len(payload)}")
+                req = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + payload
+                writer.write(req)
+                await writer.drain()
+
+                head = await reader.readuntil(b"\r\n\r\n")
+                header_lines = head.decode("ascii", errors="replace").split("\r\n")
+                status_parts = header_lines[0].split()
+                status = (
+                    int(status_parts[1])
+                    if len(status_parts) >= 2 and status_parts[1].isdigit()
+                    else 500
+                )
+                content_length: int | None = None
+                for line in header_lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        if k.strip().lower() == "content-length":
+                            val = v.strip()
+                            if val.isdigit():
+                                content_length = int(val)
+                if status in (204, 304) or content_length == 0:
+                    resp_body = b""
+                elif content_length is not None:
+                    if content_length > self.MAX_BODY_BYTES:
+                        raise ValueError(
+                            f"UDS HTTP response body {content_length} exceeds limit {self.MAX_BODY_BYTES}."
+                        )
+                    resp_body = await reader.readexactly(content_length)
+                else:
+                    resp_body = await reader.read(self.MAX_BODY_BYTES)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            return status, resp_body.decode("utf-8", errors="replace")
+
+        return await asyncio.wait_for(_io(), timeout=timeout_s)
+
+
+class VMRuntimeBase(RuntimeDriver, CoWWorkspaceMixin):
+    """Shared base for L3 KVM virtual-machine runtime drivers."""
+
+    DEFAULT_ENVD_VSOCK_PORT: ClassVar[int] = 52026
+
+    @staticmethod
+    def create_cow_disk(base_disk: Path, dst_disk: Path) -> Path:
+        """Create a CoW overlay disk backed by ``base_disk``.
+
+        Uses ``qemu-img create -f qcow2 -b`` for ``.qcow2`` images when available,
+        falling back to ``cp --reflink=auto`` (and finally regular copy) for raw/ext4
+        images.
+        """
+        src = Path(base_disk).resolve()
+        dst = Path(dst_disk)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.suffix.lower() == ".qcow2":
+            qemu_img = shutil.which("qemu-img")
+            if qemu_img is not None:
+                proc = subprocess.run(
+                    [
+                        qemu_img,
+                        "create",
+                        "-f",
+                        "qcow2",
+                        "-b",
+                        str(src),
+                        "-F",
+                        "qcow2",
+                        str(dst),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return dst
+        cp_bin = shutil.which("cp")
+        if cp_bin is not None:
             proc = subprocess.run(
-                [
-                    qemu_img,
-                    "create",
-                    "-f",
-                    "qcow2",
-                    "-b",
-                    str(src),
-                    "-F",
-                    "qcow2",
-                    str(dst),
-                ],
+                [cp_bin, "--reflink=auto", str(src), str(dst)],
                 capture_output=True,
-                text=True,
                 check=False,
             )
             if proc.returncode == 0:
                 return dst
-    cp_bin = shutil.which("cp")
-    if cp_bin is not None:
-        proc = subprocess.run(
-            [cp_bin, "--reflink=auto", str(src), str(dst)],
-            capture_output=True,
-            check=False,
+        shutil.copy2(src, dst)
+        return dst
+
+    @staticmethod
+    def has_kvm_rw() -> tuple[bool, str | None]:
+        """Check whether ``/dev/kvm`` exists and is readable/writable."""
+        kvm = Path("/dev/kvm")
+        if not kvm.exists():
+            return False, "/dev/kvm not found (hardware virtualization unavailable)"
+        if not os.access(kvm, os.R_OK | os.W_OK):
+            return False, "/dev/kvm exists but lacks read/write permission"
+        return True, None
+
+    @staticmethod
+    def find_vmm_binary(name: str, env_dir: Path | None = None) -> str | None:
+        """Locate a VMM executable under ``<env_dir>/runtimes/bin`` or ``PATH``."""
+        if env_dir is not None:
+            local = env_dir / "runtimes" / "bin" / name
+            if local.is_file() and os.access(local, os.X_OK):
+                return str(local)
+        return shutil.which(name)
+
+    @staticmethod
+    def resolve_vm_images(
+        manifest: EnvManifest, lease: LeaseSpec
+    ) -> tuple[Path | None, Path | None]:
+        """Resolve ``(kernel_path, disk_path)`` from manifest/lease metadata."""
+        task = lease.task or {}
+        kernel_raw = task.get("kernel") or manifest.env_vars.get("RLINF_VM_KERNEL")
+        disk_raw = (
+            task.get("disk") or manifest.image or manifest.env_vars.get("RLINF_VM_DISK")
         )
-        if proc.returncode == 0:
-            return dst
-    shutil.copy2(src, dst)
-    return dst
-
-
-def _has_kvm_rw() -> tuple[bool, str | None]:
-    kvm = Path("/dev/kvm")
-    if not kvm.exists():
-        return False, "/dev/kvm not found (hardware virtualization unavailable)"
-    if not os.access(kvm, os.R_OK | os.W_OK):
-        return False, "/dev/kvm exists but lacks read/write permission"
-    return True, None
-
-
-def _find_vmm_binary(name: str, env_dir: Path | None = None) -> str | None:
-    if env_dir is not None:
-        local = env_dir / "runtimes" / "bin" / name
-        if local.is_file() and os.access(local, os.X_OK):
-            return str(local)
-    return shutil.which(name)
-
-
-def _resolve_vm_images(
-    manifest: EnvManifest, lease: LeaseSpec
-) -> tuple[Path | None, Path | None]:
-    """Resolve ``(kernel_path, disk_path)`` from manifest/lease metadata."""
-    task = lease.task or {}
-    kernel_raw = task.get("kernel") or manifest.env_vars.get("RLINF_VM_KERNEL")
-    disk_raw = (
-        task.get("disk") or manifest.image or manifest.env_vars.get("RLINF_VM_DISK")
-    )
-    kernel = Path(str(kernel_raw)) if kernel_raw else None
-    disk = Path(str(disk_raw)) if disk_raw else None
-    return kernel, disk
-
-
-async def _qmp_exchange(
-    qmp_sock: Path,
-    execute: str,
-    arguments: dict[str, Any] | None = None,
-    *,
-    timeout_s: float = 10.0,
-) -> dict[str, Any]:
-    """Send a single QMP command over a QEMU Monitor Unix socket."""
-
-    async def _io() -> dict[str, Any]:
-        reader, writer = await asyncio.open_unix_connection(str(qmp_sock))
-        try:
-            await reader.readline()  # QMP greeting
-            writer.write(b'{"execute":"qmp_capabilities"}\n')
-            await writer.drain()
-            await reader.readline()
-            cmd: dict[str, Any] = {"execute": execute}
-            if arguments:
-                cmd["arguments"] = arguments
-            writer.write((json.dumps(cmd) + "\n").encode("utf-8"))
-            await writer.drain()
-            while True:
-                raw = await reader.readline()
-                if not raw:
-                    raise EOFError("QEMU QMP closed before returning response.")
-                msg = json.loads(raw.decode("utf-8"))
-                if "return" in msg or "error" in msg:
-                    if "error" in msg:
-                        raise RuntimeError(
-                            f"QEMU QMP {execute!r} error: {msg['error']}"
-                        )
-                    return msg
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    return await asyncio.wait_for(_io(), timeout=timeout_s)
-
-
-async def _uds_http_json(
-    uds_path: Path,
-    method: str,
-    path: str,
-    body: dict[str, Any] | None = None,
-    *,
-    timeout_s: float = 10.0,
-) -> tuple[int, str]:
-    """Send a minimal HTTP/1.1 JSON request over a Firecracker API Unix socket.
-
-    Parses ``Content-Length`` and ``204 No Content`` explicitly so keep-alive
-    servers (such as Firecracker's ``micro_http``) return immediately instead
-    of blocking until EOF.
-    """
-
-    async def _io() -> tuple[int, str]:
-        reader, writer = await asyncio.open_unix_connection(str(uds_path))
-        try:
-            payload = json.dumps(body).encode("utf-8") if body is not None else b""
-            headers = [
-                f"{method} {path} HTTP/1.1",
-                "Host: localhost",
-                "Accept: application/json",
-                "Connection: close",
-            ]
-            if body is not None:
-                headers.append("Content-Type: application/json")
-                headers.append(f"Content-Length: {len(payload)}")
-            req = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + payload
-            writer.write(req)
-            await writer.drain()
-
-            head = await reader.readuntil(b"\r\n\r\n")
-            header_lines = head.decode("ascii", errors="replace").split("\r\n")
-            status_parts = header_lines[0].split()
-            status = (
-                int(status_parts[1])
-                if len(status_parts) >= 2 and status_parts[1].isdigit()
-                else 500
-            )
-            content_length: int | None = None
-            for line in header_lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    if k.strip().lower() == "content-length":
-                        val = v.strip()
-                        if val.isdigit():
-                            content_length = int(val)
-            if status in (204, 304) or content_length == 0:
-                resp_body = b""
-            elif content_length is not None:
-                if content_length > _MAX_UDS_HTTP_BODY_BYTES:
-                    raise ValueError(
-                        f"UDS HTTP response body {content_length} exceeds limit {_MAX_UDS_HTTP_BODY_BYTES}."
-                    )
-                resp_body = await reader.readexactly(content_length)
-            else:
-                resp_body = await reader.read(_MAX_UDS_HTTP_BODY_BYTES)
-        finally:
-            writer.close()
-            await writer.wait_closed()
-        return status, resp_body.decode("utf-8", errors="replace")
-
-    return await asyncio.wait_for(_io(), timeout=timeout_s)
+        kernel = Path(str(kernel_raw)) if kernel_raw else None
+        disk = Path(str(disk_raw)) if disk_raw else None
+        return kernel, disk
 
 
 class VMRuntimeInstance(RuntimeInstance):
@@ -445,7 +449,7 @@ class VMRuntimeInstance(RuntimeInstance):
             command if isinstance(command, str) else shlex.join(str(c) for c in command)
         )
         if env:
-            cmd_str = f"{_format_shell_env_exports(env)}; {cmd_str}"
+            cmd_str = f"{RuntimeDriver.format_shell_env_exports(env)}; {cmd_str}"
         return await self.envd.exec(cmd_str, timeout_s=timeout_s, cwd=cwd or "")
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
@@ -483,10 +487,10 @@ class VMRuntimeInstance(RuntimeInstance):
                     f"crosvm suspend failed: {err.decode('utf-8', errors='replace').strip()}"
                 )
         elif self.runtime_name == "qemu":
-            await _qmp_exchange(self.control_sock, "stop")
+            await QMPClient(self.control_sock).execute("stop")
         elif self.runtime_name == "firecracker":
-            status, body = await _uds_http_json(
-                self.control_sock, "PATCH", "/vm", {"state": "Paused"}
+            status, body = await UDSHttpClient(self.control_sock).request_json(
+                "PATCH", "/vm", {"state": "Paused"}
             )
             if status >= 400:
                 raise RuntimeError(f"Firecracker pause failed ({status}): {body}")
@@ -509,10 +513,10 @@ class VMRuntimeInstance(RuntimeInstance):
                     f"crosvm resume failed: {err.decode('utf-8', errors='replace').strip()}"
                 )
         elif self.runtime_name == "qemu":
-            await _qmp_exchange(self.control_sock, "cont")
+            await QMPClient(self.control_sock).execute("cont")
         elif self.runtime_name == "firecracker":
-            status, body = await _uds_http_json(
-                self.control_sock, "PATCH", "/vm", {"state": "Resumed"}
+            status, body = await UDSHttpClient(self.control_sock).request_json(
+                "PATCH", "/vm", {"state": "Resumed"}
             )
             if status >= 400:
                 raise RuntimeError(f"Firecracker resume failed ({status}): {body}")
@@ -554,8 +558,8 @@ class VMRuntimeInstance(RuntimeInstance):
                 state_path = snap_dir / "crosvm.snap"
                 mem_path = None
             elif self.runtime_name == "qemu":
-                await _qmp_exchange(
-                    self.control_sock,
+                qmp = QMPClient(self.control_sock)
+                await qmp.execute(
                     "migrate",
                     {"uri": f"exec:cat > {shlex.quote(str(state_path))}"},
                 )
@@ -563,7 +567,7 @@ class VMRuntimeInstance(RuntimeInstance):
                 # before cloning overlay_disk or resuming the guest.
                 deadline = asyncio.get_running_loop().time() + 120.0
                 while True:
-                    status_msg = await _qmp_exchange(self.control_sock, "query-migrate")
+                    status_msg = await qmp.execute("query-migrate")
                     mig_status = (status_msg.get("return") or {}).get("status", "")
                     if mig_status == "completed":
                         break
@@ -578,8 +582,7 @@ class VMRuntimeInstance(RuntimeInstance):
                     await asyncio.sleep(0.05)
                 mem_path = None
             elif self.runtime_name == "firecracker":
-                status, body = await _uds_http_json(
-                    self.control_sock,
+                status, body = await UDSHttpClient(self.control_sock).request_json(
                     "PUT",
                     "/snapshot/create",
                     {
@@ -599,7 +602,9 @@ class VMRuntimeInstance(RuntimeInstance):
 
             if self.overlay_disk is not None and self.overlay_disk.is_file():
                 disk_snap = snap_dir / f"disk{self.overlay_disk.suffix or '.img'}"
-                await asyncio.to_thread(create_cow_disk, self.overlay_disk, disk_snap)
+                await asyncio.to_thread(
+                    VMRuntimeBase.create_cow_disk, self.overlay_disk, disk_snap
+                )
         finally:
             if not was_paused:
                 await self.resume()
@@ -618,16 +623,16 @@ class VMRuntimeInstance(RuntimeInstance):
         )
 
 
-@register_runtime("crosvm")
-class CrosvmRuntime(RuntimeDriver, CoWWorkspaceMixin):
+@RuntimeRegistry.register("crosvm")
+class CrosvmRuntime(VMRuntimeBase):
     """L3 KVM microVM driver backed by ``crosvm`` with snapshot/restore support."""
 
     name = "crosvm"
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
-        kvm_ok, kvm_reason = _has_kvm_rw()
-        bin_path = _find_vmm_binary("crosvm")
+        kvm_ok, kvm_reason = cls.has_kvm_rw()
+        bin_path = cls.find_vmm_binary("crosvm")
         available = kvm_ok and bin_path is not None
         reason = None
         if not kvm_ok:
@@ -689,14 +694,14 @@ class CrosvmRuntime(RuntimeDriver, CoWWorkspaceMixin):
         )
 
     async def spawn(self, manifest: EnvManifest, lease: LeaseSpec) -> VMRuntimeInstance:
-        kvm_ok, kvm_reason = _has_kvm_rw()
+        kvm_ok, kvm_reason = self.has_kvm_rw()
         if not kvm_ok:
             raise RuntimeError(f"crosvm unavailable: {kvm_reason}")
-        crosvm_bin = _find_vmm_binary("crosvm", lease.env_dir)
+        crosvm_bin = self.find_vmm_binary("crosvm", lease.env_dir)
         if crosvm_bin is None:
             raise RuntimeError("crosvm binary not found.")
 
-        kernel, base_disk = _resolve_vm_images(manifest, lease)
+        kernel, base_disk = self.resolve_vm_images(manifest, lease)
         if base_disk is None or not base_disk.is_file():
             raise FileNotFoundError(
                 f"crosvm requires a VM disk image (manifest.image or task['disk']); got {base_disk}."
@@ -710,10 +715,10 @@ class CrosvmRuntime(RuntimeDriver, CoWWorkspaceMixin):
         cid: int | None = None
         proc: asyncio.subprocess.Process | None = None
         try:
-            cid = _GLOBAL_CID_ALLOCATOR.allocate()
+            cid = VsockCIDAllocator.default().allocate()
             control_sock = workdir / "crosvm.sock"
             overlay_disk = await asyncio.to_thread(
-                create_cow_disk,
+                self.create_cow_disk,
                 base_disk,
                 workdir / f"overlay{base_disk.suffix or '.img'}",
             )
@@ -736,7 +741,7 @@ class CrosvmRuntime(RuntimeDriver, CoWWorkspaceMixin):
                     stdout=log_fp,
                     stderr=log_fp,
                 )
-            envd = EnvdClient(vsock_cid=cid, vsock_port=_DEFAULT_ENVD_VSOCK_PORT)
+            envd = EnvdClient(vsock_cid=cid, vsock_port=self.DEFAULT_ENVD_VSOCK_PORT)
             ready = await envd.wait_ready(timeout_s=30.0)
             if not ready:
                 raise RuntimeError(
@@ -745,9 +750,9 @@ class CrosvmRuntime(RuntimeDriver, CoWWorkspaceMixin):
             if restore_snap is not None:
                 await envd.wakeup()
         except BaseException:
-            await _terminate_proc(proc)
+            await ProcessGroupMixin.terminate_process(proc)
             if cid is not None:
-                _GLOBAL_CID_ALLOCATOR.release(cid)
+                VsockCIDAllocator.default().release(cid)
             if lease.workdir is None:
                 self.remove_workspace(workdir)
             raise
@@ -775,13 +780,13 @@ class CrosvmRuntime(RuntimeDriver, CoWWorkspaceMixin):
                 except asyncio.TimeoutError:
                     instance.process.kill()
                     await instance.process.wait()
-            _GLOBAL_CID_ALLOCATOR.release(instance.cid)
+            VsockCIDAllocator.default().release(instance.cid)
             if instance._owns_workdir:
                 self.remove_workspace(instance.workdir)
 
 
-@register_runtime("qemu")
-class QemuRuntime(RuntimeDriver, CoWWorkspaceMixin):
+@RuntimeRegistry.register("qemu")
+class QemuRuntime(VMRuntimeBase):
     """L3 VM driver backed by QEMU with QMP control, qcow2 overlays, and vsock."""
 
     name = "qemu"
@@ -797,7 +802,7 @@ class QemuRuntime(RuntimeDriver, CoWWorkspaceMixin):
     def probe(cls) -> RuntimeCapabilities:
         bin_name = cls._qemu_binary_name()
         bin_path = shutil.which(bin_name)
-        kvm_ok, kvm_reason = _has_kvm_rw()
+        kvm_ok, kvm_reason = cls.has_kvm_rw()
         available = bin_path is not None and kvm_ok
         reason = None
         if bin_path is None:
@@ -860,10 +865,10 @@ class QemuRuntime(RuntimeDriver, CoWWorkspaceMixin):
         qemu_bin = shutil.which(self._qemu_binary_name())
         if qemu_bin is None:
             raise RuntimeError(f"`{self._qemu_binary_name()}` not found in PATH.")
-        kvm_ok, kvm_reason = _has_kvm_rw()
+        kvm_ok, kvm_reason = self.has_kvm_rw()
         if lease.resources.kvm and not kvm_ok:
             raise RuntimeError(f"QEMU requires KVM: {kvm_reason}")
-        _, base_disk = _resolve_vm_images(manifest, lease)
+        _, base_disk = self.resolve_vm_images(manifest, lease)
         if base_disk is None or not base_disk.is_file():
             raise FileNotFoundError(
                 f"QEMU requires a VM disk image (manifest.image or task['disk']); got {base_disk}."
@@ -877,10 +882,10 @@ class QemuRuntime(RuntimeDriver, CoWWorkspaceMixin):
         cid: int | None = None
         proc: asyncio.subprocess.Process | None = None
         try:
-            cid = _GLOBAL_CID_ALLOCATOR.allocate()
+            cid = VsockCIDAllocator.default().allocate()
             qmp_sock = workdir / "qmp.sock"
             overlay_disk = await asyncio.to_thread(
-                create_cow_disk,
+                self.create_cow_disk,
                 base_disk,
                 workdir / f"overlay{base_disk.suffix or '.qcow2'}",
             )
@@ -903,7 +908,7 @@ class QemuRuntime(RuntimeDriver, CoWWorkspaceMixin):
                     stdout=log_fp,
                     stderr=log_fp,
                 )
-            envd = EnvdClient(vsock_cid=cid, vsock_port=_DEFAULT_ENVD_VSOCK_PORT)
+            envd = EnvdClient(vsock_cid=cid, vsock_port=self.DEFAULT_ENVD_VSOCK_PORT)
             ready = await envd.wait_ready(timeout_s=45.0)
             if not ready:
                 raise RuntimeError(
@@ -912,9 +917,9 @@ class QemuRuntime(RuntimeDriver, CoWWorkspaceMixin):
             if incoming_state is not None:
                 await envd.wakeup()
         except BaseException:
-            await _terminate_proc(proc)
+            await ProcessGroupMixin.terminate_process(proc)
             if cid is not None:
-                _GLOBAL_CID_ALLOCATOR.release(cid)
+                VsockCIDAllocator.default().release(cid)
             if lease.workdir is None:
                 self.remove_workspace(workdir)
             raise
@@ -934,25 +939,25 @@ class QemuRuntime(RuntimeDriver, CoWWorkspaceMixin):
     async def destroy(self, instance: RuntimeInstance) -> None:
         if isinstance(instance, VMRuntimeInstance):
             with contextlib.suppress(Exception):
-                await _qmp_exchange(instance.control_sock, "quit", timeout_s=2.0)
+                await QMPClient(instance.control_sock).execute("quit", timeout_s=2.0)
             if instance.process is not None and instance.process.returncode is None:
                 instance.process.kill()
                 await instance.process.wait()
-            _GLOBAL_CID_ALLOCATOR.release(instance.cid)
+            VsockCIDAllocator.default().release(instance.cid)
             if instance._owns_workdir:
                 self.remove_workspace(instance.workdir)
 
 
-@register_runtime("firecracker")
-class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
+@RuntimeRegistry.register("firecracker")
+class FirecrackerRuntime(VMRuntimeBase):
     """L3 KVM microVM driver backed by Firecracker REST-over-UDS API & snapshots."""
 
     name = "firecracker"
 
     @classmethod
     def probe(cls) -> RuntimeCapabilities:
-        kvm_ok, kvm_reason = _has_kvm_rw()
-        bin_path = _find_vmm_binary("firecracker")
+        kvm_ok, kvm_reason = cls.has_kvm_rw()
+        bin_path = cls.find_vmm_binary("firecracker")
         available = kvm_ok and bin_path is not None
         reason = None
         if not kvm_ok:
@@ -1064,14 +1069,14 @@ class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
         return reqs
 
     async def spawn(self, manifest: EnvManifest, lease: LeaseSpec) -> VMRuntimeInstance:
-        kvm_ok, kvm_reason = _has_kvm_rw()
+        kvm_ok, kvm_reason = self.has_kvm_rw()
         if not kvm_ok:
             raise RuntimeError(f"firecracker unavailable: {kvm_reason}")
-        fc_bin = _find_vmm_binary("firecracker", lease.env_dir)
+        fc_bin = self.find_vmm_binary("firecracker", lease.env_dir)
         if fc_bin is None:
             raise RuntimeError("firecracker binary not found.")
 
-        kernel, base_disk = _resolve_vm_images(manifest, lease)
+        kernel, base_disk = self.resolve_vm_images(manifest, lease)
         workdir = self.create_workspace(
             lease_id=lease.lease_id,
             base_workdir=lease.base_workdir,
@@ -1082,7 +1087,7 @@ class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
         proc: asyncio.subprocess.Process | None = None
         overlay_disk: Path | None = None
         try:
-            cid = _GLOBAL_CID_ALLOCATOR.allocate()
+            cid = VsockCIDAllocator.default().allocate()
             api_sock = workdir / "fc.api.sock"
             vsock_uds = workdir / "fc.vsock.sock"
             with open(workdir / "vmm.log", "ab") as log_fp:
@@ -1107,7 +1112,7 @@ class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
             if snap_state and snap_mem:
                 if base_disk is not None and base_disk.is_file():
                     overlay_disk = await asyncio.to_thread(
-                        create_cow_disk,
+                        self.create_cow_disk,
                         base_disk,
                         workdir / f"rootfs{base_disk.suffix or '.ext4'}",
                     )
@@ -1125,7 +1130,7 @@ class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
                         "Firecracker cold boot requires both kernel and rootfs disk."
                     )
                 overlay_disk = await asyncio.to_thread(
-                    create_cow_disk,
+                    self.create_cow_disk,
                     base_disk,
                     workdir / f"rootfs{base_disk.suffix or '.ext4'}",
                 )
@@ -1137,14 +1142,17 @@ class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
                     vsock_uds=vsock_uds,
                     cid=cid,
                 )
+            api_client = UDSHttpClient(api_sock)
             for method, path, body in reqs:
-                status, resp = await _uds_http_json(api_sock, method, path, body)
+                status, resp = await api_client.request_json(method, path, body)
                 if status >= 400:
                     raise RuntimeError(
                         f"Firecracker {method} {path} failed ({status}): {resp}"
                     )
 
-            envd = EnvdClient(uds_path=vsock_uds, vsock_port=_DEFAULT_ENVD_VSOCK_PORT)
+            envd = EnvdClient(
+                uds_path=vsock_uds, vsock_port=self.DEFAULT_ENVD_VSOCK_PORT
+            )
             ready = await envd.wait_ready(timeout_s=20.0)
             if not ready:
                 raise RuntimeError(
@@ -1153,9 +1161,9 @@ class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
             if snap_state and snap_mem:
                 await envd.wakeup()
         except BaseException:
-            await _terminate_proc(proc)
+            await ProcessGroupMixin.terminate_process(proc)
             if cid is not None:
-                _GLOBAL_CID_ALLOCATOR.release(cid)
+                VsockCIDAllocator.default().release(cid)
             if lease.workdir is None:
                 self.remove_workspace(workdir)
             raise
@@ -1184,6 +1192,6 @@ class FirecrackerRuntime(RuntimeDriver, CoWWorkspaceMixin):
                 except asyncio.TimeoutError:
                     instance.process.kill()
                     await instance.process.wait()
-            _GLOBAL_CID_ALLOCATOR.release(instance.cid)
+            VsockCIDAllocator.default().release(instance.cid)
             if instance._owns_workdir:
                 self.remove_workspace(instance.workdir)
