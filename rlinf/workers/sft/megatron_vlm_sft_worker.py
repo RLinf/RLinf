@@ -24,7 +24,6 @@ try:
     from megatron.core import parallel_state, tensor_parallel
     from megatron.core.num_microbatches_calculator import get_num_microbatches
     from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
-    from megatron.training.utils import average_losses_across_data_parallel_group
 
 except (ImportError, ModuleNotFoundError) as e:
     raise ImportError("Megatron core was not found.") from e
@@ -439,8 +438,6 @@ class MegatronVlmSftWorker(MegatronSftWorker):
                 denom = loss_mask.sum().clamp_min(1.0)
                 loss = torch.sum(per_token_loss * loss_mask) / denom
                 metrics_data = {"lm_loss": loss.detach()}
-                for k, v in metrics_data.items():
-                    metrics_data[k] = average_losses_across_data_parallel_group([v])
                 return loss, metrics_data
 
             return output, loss_func

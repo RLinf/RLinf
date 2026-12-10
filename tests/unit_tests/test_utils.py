@@ -4635,3 +4635,90 @@ def test_megatron_actor_init_resolves_optional_clip_ratio_c(monkeypatch):
 
     with pytest.raises(ValueError, match="clip_ratio_c"):
         MegatronActor(_make_cfg(clip_ratio_c=1.0), placement=None)
+
+
+def test_reduce_megatron_metrics_batches_dp_all_reduce(monkeypatch):
+    from rlinf.utils.metric_utils import (
+        CRITIC_EXPLAINED_VARIANCE_COUNT_KEY,
+        CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY,
+        CRITIC_EXPLAINED_VARIANCE_ERRORS_SUM_KEY,
+        CRITIC_EXPLAINED_VARIANCE_KEY,
+        CRITIC_EXPLAINED_VARIANCE_RETURNS_SQ_SUM_KEY,
+        CRITIC_EXPLAINED_VARIANCE_RETURNS_SUM_KEY,
+    )
+    from rlinf.workers.megatron_worker import reduce_megatron_metrics
+
+    all_reduce_calls = []
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduce_calls.append((tuple(tensor.shape), op, group))
+        # Simulate a 2-rank DP group where rank 1 has identical local metrics.
+        tensor.mul_(2.0)
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    forward_outputs = [
+        {
+            "actor/policy_loss": torch.tensor(1.0),
+            "actor/clip_fraction": torch.tensor(0.2),
+            CRITIC_EXPLAINED_VARIANCE_COUNT_KEY: torch.tensor(2.0),
+            CRITIC_EXPLAINED_VARIANCE_RETURNS_SUM_KEY: torch.tensor(3.0),
+            CRITIC_EXPLAINED_VARIANCE_RETURNS_SQ_SUM_KEY: torch.tensor(5.0),
+            CRITIC_EXPLAINED_VARIANCE_ERRORS_SUM_KEY: torch.tensor(0.0),
+            CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY: torch.tensor(0.0),
+        },
+        {
+            "actor/policy_loss": torch.tensor(3.0),
+            "actor/clip_fraction": torch.tensor(0.4),
+            CRITIC_EXPLAINED_VARIANCE_COUNT_KEY: torch.tensor(2.0),
+            CRITIC_EXPLAINED_VARIANCE_RETURNS_SUM_KEY: torch.tensor(5.0),
+            CRITIC_EXPLAINED_VARIANCE_RETURNS_SQ_SUM_KEY: torch.tensor(13.0),
+            CRITIC_EXPLAINED_VARIANCE_ERRORS_SUM_KEY: torch.tensor(0.0),
+            CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY: torch.tensor(0.0),
+        },
+    ]
+
+    reduced = reduce_megatron_metrics(forward_outputs, dp_group="fake_dp")
+    assert len(all_reduce_calls) == 1, (
+        f"Expected 1 batched all_reduce, got {len(all_reduce_calls)}"
+    )
+    assert all_reduce_calls[0][0] == (7,)
+    assert reduced["actor/policy_loss"] == pytest.approx(2.0)
+    assert reduced["actor/clip_fraction"] == pytest.approx(0.3)
+    assert reduced[CRITIC_EXPLAINED_VARIANCE_KEY] == pytest.approx(1.0)
+
+
+def test_pinned_buffer_slab_allocator_reuses_and_packs(monkeypatch):
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronModelManager,
+    )
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker.torch_platform, "is_available", lambda: False)
+
+    manager = MegatronModelManager.__new__(MegatronModelManager)
+    manager._pinned_slabs = []
+    manager._pinned_slab_offset = 0
+    manager._PINNED_SLAB_BYTES = 1024
+
+    t1 = torch.arange(16, dtype=torch.float32)
+    t2 = torch.arange(32, dtype=torch.bfloat16)
+    b1 = manager._get_pinned_buffer(t1)
+    b2 = manager._get_pinned_buffer(t2)
+
+    assert len(manager._pinned_slabs) == 1
+    assert b1.shape == t1.shape and b1.dtype == t1.dtype
+    assert b2.shape == t2.shape and b2.dtype == t2.dtype
+    assert b1.data_ptr() != b2.data_ptr()
+    # Reuse cached buffer without advancing the slab offset.
+    offset_after_alloc = manager._pinned_slab_offset
+    assert manager._get_pinned_buffer(t1) is b1
+    assert manager._pinned_slab_offset == offset_after_alloc
+
+    # Independent writes do not alias each other inside the shared slab.
+    b1.copy_(t1)
+    b2.copy_(t2)
+    torch.testing.assert_close(b1, t1)
+    torch.testing.assert_close(b2, t2)

@@ -12,16 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
-
 import torch
 from megatron.core import parallel_state
 from megatron.training.training import unwrap_model
-from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 
 from rlinf.algorithms.losses import compute_ppo_critic_loss
-from rlinf.utils.metric_utils import CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.megatron_worker import MegatronWorker
 
@@ -57,7 +53,7 @@ class MegatronCritic(MegatronWorker):
 
             response_len = self.response_len
             responses = input_ids[:, -response_len:]
-            label = copy.deepcopy(position_ids)
+            label = position_ids.clone()
             label[:, -response_len - 1 : -1] = responses
 
             output = self.custom_forward(
@@ -113,21 +109,8 @@ class MegatronCritic(MegatronWorker):
                 * parallel_state.get_data_parallel_world_size()
                 * self.num_microbatches
             )
-            loss *= loss_scale.item()
+            loss = loss * loss_scale.detach()
         metrics_data["critic/final_value_loss"] = loss.detach()
-
-        for k, v in metrics_data.items():
-            if v is None:
-                continue
-            if k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
-                v = v.detach().clone()
-                torch.distributed.all_reduce(
-                    v,
-                    op=torch.distributed.ReduceOp.SUM,
-                    group=parallel_state.get_data_parallel_group(),
-                )
-                metrics_data[k] = v
-            else:
-                metrics_data[k] = average_losses_across_data_parallel_group([v])
+        metrics_data = {k: v.detach() for k, v in metrics_data.items() if v is not None}
 
         return loss, metrics_data

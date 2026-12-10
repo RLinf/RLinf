@@ -274,6 +274,9 @@ class MegatronModelManager:
     Megatron Model Manager for RL training
     """
 
+    _PINNED_SLAB_BYTES = 256 * 1024 * 1024
+    _PINNED_ALIGN_BYTES = 256
+
     def __init__(self, cfg: DictConfig):
         if not HAVE_MEGATRON_CORE:
             raise ImportError(
@@ -293,6 +296,8 @@ class MegatronModelManager:
         self.mcore_gpt = cfg.mcore_gpt
         self.spec_name = cfg.spec_name
         self.distributed_adam_offload_manager = None
+        self._pinned_slabs: list[torch.Tensor] = []
+        self._pinned_slab_offset: int = 0
         self._logger = get_logger()
 
         if torch.distributed.get_rank() == 0:
@@ -1080,26 +1085,55 @@ class MegatronModelManager:
             A pinned CPU tensor with the same size, dtype, and layout as the input.
         """
 
-        needed_size = tensor.untyped_storage().size()
+        needed_bytes = tensor.numel() * tensor.element_size()
 
-        # check if there is a reusable buffer
-        if hasattr(tensor, "cpu_data"):
-            existing = getattr(tensor, "cpu_data")
+        # Reuse cached pinned buffer if shape and dtype still match.
+        existing = getattr(tensor, "cpu_data", None)
+        if (
+            existing is not None
+            and existing.shape == tensor.shape
+            and existing.dtype == tensor.dtype
+        ):
+            return existing
+
+        pin_memory = Worker.torch_platform.is_available()
+        # Slice small/medium buffers from 256 MiB pinned slabs to avoid thousands
+        # of individual cudaHostAlloc calls on MoE expert parameter/state tensors.
+        if 0 < needed_bytes <= self._PINNED_SLAB_BYTES:
+            aligned_bytes = (
+                (needed_bytes + self._PINNED_ALIGN_BYTES - 1)
+                // self._PINNED_ALIGN_BYTES
+                * self._PINNED_ALIGN_BYTES
+            )
             if (
-                existing is not None
-                and existing.untyped_storage().size() >= needed_size
+                not self._pinned_slabs
+                or self._pinned_slab_offset + aligned_bytes > self._PINNED_SLAB_BYTES
             ):
-                return existing
+                self._pinned_slabs.append(
+                    torch.empty(
+                        self._PINNED_SLAB_BYTES,
+                        dtype=torch.uint8,
+                        pin_memory=pin_memory,
+                        device="cpu",
+                    )
+                )
+                self._pinned_slab_offset = 0
+            start = self._pinned_slab_offset
+            self._pinned_slab_offset = start + aligned_bytes
+            new_buffer = (
+                self._pinned_slabs[-1][start : start + needed_bytes]
+                .view(tensor.dtype)
+                .view(tensor.shape)
+            )
+        else:
+            new_buffer = torch.empty(
+                tensor.shape,
+                dtype=tensor.dtype,
+                pin_memory=pin_memory,
+                device="cpu",
+            )
 
-        # create new buffer (slightly larger to reuse)
-        new_buffer = torch.empty(
-            tensor.shape,
-            dtype=tensor.dtype,
-            pin_memory=True,
-            device="cpu",
-        )
-
-        setattr(tensor, "cpu_data", new_buffer)
+        tensor.cpu_data = new_buffer
         return new_buffer
 
     def offload_model_weights_and_grad(self, offload_grad=True, offload_weight=True):
@@ -1211,7 +1245,6 @@ class MegatronModelManager:
                     if load_grad and self.is_grad_offloaded:
                         if param.grad is not None:
                             param.grad = param.grad.to(device_id, non_blocking=True)
-        clear_memory()
 
         self.is_weight_offloaded = False
         if load_grad:
@@ -1232,9 +1265,23 @@ class MegatronModelManager:
             return [opt]
 
         def offload_tensor_to_cpu(tensor):
-            if tensor is None:
+            if (
+                tensor is None
+                or tensor.device.type == "cpu"
+                or tensor.untyped_storage().size() == 0
+            ):
                 return
-            tensor.data = tensor.data.to("cpu", non_blocking=True)
+            cpu_data = self._get_pinned_buffer(tensor)
+            cpu_data.copy_(tensor.data, non_blocking=True)
+            tensor_bytes = tensor.numel() * tensor.element_size()
+            if (
+                tensor.storage_offset() == 0
+                and tensor.untyped_storage().size() == tensor_bytes
+            ):
+                tensor._offloaded_storage_size = tensor_bytes
+                tensor.untyped_storage().resize_(0)
+            else:
+                tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
 
         def offload_group_to_cpu(group):
             if group is None:
@@ -1273,7 +1320,17 @@ class MegatronModelManager:
             if tensor is None:
                 return
             device_id = Worker.torch_platform.current_device()
-            tensor.data = tensor.data.to(device_id, non_blocking=True)
+            cpu_data = getattr(tensor, "cpu_data", None)
+            if cpu_data is not None:
+                storage_size = getattr(tensor, "_offloaded_storage_size", None)
+                if storage_size is not None:
+                    if tensor.untyped_storage().size() == 0:
+                        tensor.untyped_storage().resize_(storage_size)
+                        tensor.data.copy_(cpu_data, non_blocking=True)
+                else:
+                    tensor.data = cpu_data.to(device_id, non_blocking=True)
+            elif tensor.device.type == "cpu":
+                tensor.data = tensor.data.to(device_id, non_blocking=True)
 
         def load_group_to_gpu(group):
             if group is None:
@@ -1332,10 +1389,15 @@ class MegatronModelManager:
                     if k not in v:
                         continue
                     t = v[k]
-                    if torch.is_tensor(t) and t.is_cuda:
+                    if (
+                        torch.is_tensor(t)
+                        and t.device.type != "cpu"
+                        and t.untyped_storage().size() > 0
+                    ):
                         cpu_data = self._get_pinned_buffer(t)
                         cpu_data.copy_(t.data, non_blocking=True)
-                        t.storage().resize_(0)
+                        t._offloaded_storage_size = t.untyped_storage().size()
+                        t.untyped_storage().resize_(0)
         clear_memory()
 
         self.is_optimizer_offloaded = True
@@ -1358,12 +1420,17 @@ class MegatronModelManager:
                     if k not in v:
                         continue
                     t = v[k]
-                    has_cd = hasattr(t, "cpu_data")
-                    if has_cd:
-                        t.data = t.cpu_data.to(dev, non_blocking=True)
-                    elif not t.is_cuda:
-                        t.data = t.to(dev)
-        clear_memory()
+                    cpu_data = getattr(t, "cpu_data", None)
+                    if cpu_data is not None:
+                        storage_size = getattr(t, "_offloaded_storage_size", None)
+                        if storage_size is not None:
+                            if t.untyped_storage().size() == 0:
+                                t.untyped_storage().resize_(storage_size)
+                                t.data.copy_(cpu_data, non_blocking=True)
+                        else:
+                            t.data = cpu_data.to(dev, non_blocking=True)
+                    elif torch.is_tensor(t) and t.device.type == "cpu":
+                        t.data = t.to(dev, non_blocking=True)
         self.is_optimizer_offloaded = False
 
     def init_profiler(self):
