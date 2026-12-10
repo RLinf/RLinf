@@ -31,6 +31,7 @@ from rlinf.scheduler.transport import (
     SHMBufferPool,
     StagingRingBuffer,
     TransportError,
+    probe_direct_backends,
 )
 
 
@@ -152,7 +153,7 @@ def test_http_transport_json_frame_ws_and_proxy_bypass(monkeypatch):
 
         async def _step_frame(payload, request: web.Request):
             del request
-            obs = payload["action"] * 2.0
+            obs = torch.as_tensor(payload["action"], dtype=torch.float32) * 2.0
             return {
                 "obs": obs.to(torch.bfloat16),
                 "reward": float(obs.sum().item()),
@@ -205,6 +206,15 @@ def test_http_transport_json_frame_ws_and_proxy_bypass(monkeypatch):
                         reply = await ws.recv_frame()
                         assert reply["seq"] == seq
                         assert torch.equal(reply["img"], img + 1)
+
+                # External standard HTTP JSON client calling the same frame route
+                # without knowing about RLF1 binary frames.
+                json_reply = await client.post_json(
+                    "/step", {"step": 10, "action": torch.ones((2, 2)).tolist()}
+                )
+                assert json_reply["step"] == 11
+                assert json_reply["obs"] == [[2.0, 2.0], [2.0, 2.0]]
+                assert json_reply["reward"] == pytest.approx(8.0)
 
     asyncio.run(_run())
 
@@ -456,3 +466,300 @@ def test_encode_frame_coalesces_small_streams_large_and_batches_d2h():
         assert codec._d2h_ring is not None
         assert codec._d2h_ring.active_leases == 0
         assert ring.active_leases == 0
+
+
+def test_transport_auto_negotiation_shm_tcp_ws_http_and_json_fallback():
+    async def _run():
+        codec = BinaryFrameCodec()
+
+        async def _echo_frame(payload, request):
+            del request
+            x = torch.as_tensor(payload["x"], dtype=torch.float32)
+            return {
+                "y": (x * 3.0).to(torch.bfloat16),
+                "big": torch.full((64, 64, 3), 9, dtype=torch.uint8),
+                "tag": payload["tag"],
+            }
+
+        # 1. Full server: auto picks same-host UDS+SHM, explicit modes pick each tier.
+        srv = HTTPTransportServer(
+            host="127.0.0.1",
+            port=0,
+            codec=codec,
+            shm_pool_bytes=4 * 1024 * 1024,
+            shm_threshold_bytes=1024,
+        )
+        srv.add_frame_route("/op", _echo_frame)
+        async with srv:
+            # Auto -> same-host UDS + SHM zero-copy with piggybacked slot release
+            async with HTTPTransportClient(srv.url, codec=codec) as cli_auto:
+                for step in range(4):
+                    x = torch.full((32, 8), float(step + 1), dtype=torch.float32)
+                    res = await cli_auto.post_frame("/op", {"x": x, "tag": step})
+                    assert cli_auto.active_transport == "shm"
+                    assert res["tag"] == step
+                    assert res["y"].dtype == torch.bfloat16
+                    assert torch.equal(res["y"], (x * 3.0).to(torch.bfloat16))
+                    assert res["big"].shape == (64, 64, 3)
+            # After client closes, server must reclaim all SHM slots.
+            await asyncio.sleep(0.05)
+            assert srv._shm_pool is not None
+            assert len(srv._shm_pool._allocated) == 0
+
+            # Explicit persistent TCP_NODELAY stream tier
+            async with HTTPTransportClient(
+                srv.url, codec=codec, transport="tcp-stream"
+            ) as cli_tcp:
+                x = torch.ones((16, 4), dtype=torch.float32)
+                res = await cli_tcp.post_frame("/op", {"x": x, "tag": "tcp"})
+                assert cli_tcp.active_transport == "tcp-stream"
+                assert res["tag"] == "tcp"
+                assert torch.equal(
+                    res["y"], torch.full((16, 4), 3.0, dtype=torch.bfloat16)
+                )
+
+            # Explicit same-port WebSocket binary stream tier
+            async with HTTPTransportClient(
+                srv.url, codec=codec, transport="ws-stream"
+            ) as cli_ws:
+                x = torch.ones((8, 4), dtype=torch.float32)
+                res = await cli_ws.post_frame("/op", {"x": x, "tag": "ws"})
+                assert cli_ws.active_transport == "ws-stream"
+                assert res["tag"] == "ws"
+                assert torch.equal(
+                    res["y"], torch.full((8, 4), 3.0, dtype=torch.bfloat16)
+                )
+
+            # Explicit standard HTTP binary frame tier
+            async with HTTPTransportClient(
+                srv.url, codec=codec, transport="http-frame"
+            ) as cli_http:
+                x = torch.ones((8, 4), dtype=torch.float32)
+                res = await cli_http.post_frame("/op", {"x": x, "tag": "http"})
+                assert cli_http.active_transport == "http-frame"
+                assert torch.equal(
+                    res["y"], torch.full((8, 4), 3.0, dtype=torch.bfloat16)
+                )
+
+        # 2. Cross-host / no-UDS server: auto picks tcp-stream.
+        srv_cross = HTTPTransportServer(
+            host="127.0.0.1", port=0, codec=codec, enable_uds_shm=False
+        )
+        srv_cross.add_frame_route("/op", _echo_frame)
+        async with srv_cross:
+            async with HTTPTransportClient(srv_cross.url, codec=codec) as cli:
+                res = await cli.post_frame(
+                    "/op", {"x": torch.ones((4, 4)), "tag": "cross"}
+                )
+                assert cli.active_transport == "tcp-stream"
+                assert res["tag"] == "cross"
+
+        # 3. L7-proxy server (no UDS, no raw TCP port): auto picks ws-stream.
+        srv_proxy = HTTPTransportServer(
+            host="127.0.0.1",
+            port=0,
+            codec=codec,
+            enable_uds_shm=False,
+            enable_tcp_stream=False,
+        )
+        srv_proxy.add_frame_route("/op", _echo_frame)
+        async with srv_proxy:
+            async with HTTPTransportClient(srv_proxy.url, codec=codec) as cli:
+                res = await cli.post_frame(
+                    "/op", {"x": torch.ones((4, 4)), "tag": "proxy"}
+                )
+                assert cli.active_transport == "ws-stream"
+                assert res["tag"] == "proxy"
+
+        # 4. Non-RLinf JSON-only server returning 415 to RLF1: auto falls back to http-json.
+        ext_app = web.Application()
+
+        async def _json_only(request: web.Request) -> web.StreamResponse:
+            if request.content_type != "application/json":
+                return web.Response(status=415, text="JSON only")
+            data = await request.json()
+            return web.json_response({"echo": data["tag"], "sum": sum(data["x"])})
+
+        ext_app.router.add_post("/op", _json_only)
+        runner = web.AppRunner(ext_app)
+        await runner.setup()
+        try:
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = int(site._server.sockets[0].getsockname()[1])
+            async with HTTPTransportClient(
+                f"http://127.0.0.1:{port}", codec=codec
+            ) as cli:
+                res = await cli.post_frame(
+                    "/op", {"x": torch.tensor([1.0, 2.0, 3.0]), "tag": "ext"}
+                )
+                assert cli.active_transport == "http-json"
+                assert res == {"echo": "ext", "sum": 6.0}
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_direct_tensor_channel_gloo_and_codec_offload():
+    backends = probe_direct_backends()
+    assert "gloo" in backends and "nccl" in backends
+    if not backends["gloo"].available:
+        pytest.skip("torch.distributed ProcessGroupGloo unavailable")
+
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        store_port = int(s.getsockname()[1])
+
+    # Run rank 1 (client) in a separate process using stateless ProcessGroupGloo
+    # + BinaryFrameCodec direct tensor offload (verifying zero global PG init).
+    child_code = "\n".join(
+        [
+            "import json, os, torch",
+            "from rlinf.scheduler.transport import (",
+            "    BinaryFrameCodec, deserialize_tensor_specs, get_direct_backend,",
+            ")",
+            "cfg = json.loads(os.environ['RLINF_DIRECT_TEST_CFG'])",
+            "ch = get_direct_backend('gloo').create_channel(",
+            "    role='client', store_host='127.0.0.1', store_port=cfg['port']",
+            ")",
+            "try:",
+            "    specs = deserialize_tensor_specs(cfg['specs'])",
+            "    tensors = ch.recv_tensors(specs)",
+            "    codec = BinaryFrameCodec()",
+            "    decoded = codec.decode(bytes.fromhex(cfg['frame_hex']), direct_tensors=tensors)",
+            "    assert decoded['meta'] == 'direct_ok'",
+            "    assert torch.equal(decoded['big'], torch.arange(256, dtype=torch.float32).reshape(16, 16))",
+            "    assert torch.equal(decoded['small'], torch.tensor([1, 2, 3], dtype=torch.int64))",
+            "    print('DIRECT_GLOO_OK')",
+            "finally:",
+            "    ch.close()",
+        ]
+    )
+
+    codec = BinaryFrameCodec()
+    payload = {
+        "meta": "direct_ok",
+        "big": torch.arange(256, dtype=torch.float32).reshape(16, 16),
+        "small": torch.tensor([1, 2, 3], dtype=torch.int64),
+    }
+    from rlinf.scheduler.transport import get_direct_backend, serialize_tensor_specs
+
+    with codec.encode_frame(
+        payload,
+        direct_threshold_bytes=512,
+        direct_device_type="cpu",
+    ) as frame:
+        assert len(frame.direct_tensors) == 1
+        specs = serialize_tensor_specs(frame.direct_tensors)
+        frame_hex = bytes(
+            frame.body if frame.is_contiguous else b"".join(frame.chunks)
+        ).hex()
+        env = dict(os.environ)
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+        env["RLINF_DIRECT_TEST_CFG"] = json.dumps(
+            {"port": store_port, "specs": specs, "frame_hex": frame_hex}
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+        server_ch = get_direct_backend("gloo").create_channel(
+            role="server", store_host="127.0.0.1", store_port=store_port
+        )
+        try:
+            server_ch.send_tensors(frame.direct_tensors)
+        finally:
+            server_ch.close()
+        out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 0, f"Child failed:\n{err}"
+        assert "DIRECT_GLOO_OK" in out
+
+
+def test_direct_tensor_channel_nccl_gpu_to_gpu():
+    backends = probe_direct_backends()
+    accel = getattr(torch, "accelerator", None)
+    if not backends["nccl"].available or accel is None or accel.device_count() < 2:
+        pytest.skip("Requires NCCL and >= 2 accelerators")
+
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        store_port = int(s.getsockname()[1])
+
+    rank_code = "\n".join(
+        [
+            "import json, os, torch",
+            "from rlinf.scheduler.transport import (",
+            "    BinaryFrameCodec, deserialize_tensor_specs, get_direct_backend, serialize_tensor_specs,",
+            ")",
+            "cfg = json.loads(os.environ['RLINF_NCCL_TEST_CFG'])",
+            "role = cfg['role']",
+            "dev = torch.device(cfg['device'])",
+            "ch = get_direct_backend('nccl').create_channel(",
+            "    role=role, store_host='127.0.0.1', store_port=cfg['port'], device=dev",
+            ")",
+            "try:",
+            "    codec = BinaryFrameCodec()",
+            "    if role == 'server':",
+            "        img = torch.arange(64 * 64 * 3, dtype=torch.uint8, device=dev).reshape(1, 64, 64, 3)",
+            "        bf16 = torch.full((32, 32), 2.5, dtype=torch.bfloat16, device=dev)",
+            "        with codec.encode_frame({'img': img, 'bf16': bf16, 'step': 9}, direct_threshold_bytes=1024, direct_device_type=dev.type) as frame:",
+            "            assert len(frame.direct_tensors) == 2",
+            "            ch.send_tensors(frame.direct_tensors)",
+            "        print('NCCL_SERVER_OK')",
+            "    else:",
+            "        specs = [(torch.uint8, (1, 64, 64, 3)), (torch.bfloat16, (32, 32))]",
+            "        tensors = ch.recv_tensors(specs)",
+            "        assert tensors[0].device == dev and tensors[1].device == dev",
+            "        expected_img = torch.arange(64 * 64 * 3, dtype=torch.uint8, device=dev).reshape(1, 64, 64, 3)",
+            "        expected_bf16 = torch.full((32, 32), 2.5, dtype=torch.bfloat16, device=dev)",
+            "        assert torch.equal(tensors[0], expected_img)",
+            "        assert torch.equal(tensors[1], expected_bf16)",
+            "        print('NCCL_CLIENT_OK')",
+            "finally:",
+            "    ch.close()",
+        ]
+    )
+
+    env_base = dict(os.environ)
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    env_base["PYTHONPATH"] = f"{repo_root}:{env_base.get('PYTHONPATH', '')}".rstrip(":")
+
+    env_s = dict(env_base)
+    env_s["RLINF_NCCL_TEST_CFG"] = json.dumps(
+        {"role": "server", "port": store_port, "device": "cuda:0"}
+    )
+    env_c = dict(env_base)
+    env_c["RLINF_NCCL_TEST_CFG"] = json.dumps(
+        {"role": "client", "port": store_port, "device": "cuda:1"}
+    )
+
+    p_s = subprocess.Popen(
+        [sys.executable, "-c", rank_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env_s,
+    )
+    p_c = subprocess.Popen(
+        [sys.executable, "-c", rank_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env_c,
+    )
+    out_s, err_s = p_s.communicate(timeout=30)
+    out_c, err_c = p_c.communicate(timeout=30)
+    assert p_s.returncode == 0, f"NCCL server failed:\n{err_s}"
+    assert p_c.returncode == 0, f"NCCL client failed:\n{err_c}"
+    assert "NCCL_SERVER_OK" in out_s
+    assert "NCCL_CLIENT_OK" in out_c

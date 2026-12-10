@@ -29,20 +29,40 @@ from .codec import (
     tensor_to_byte_view,
     wire_name_to_dtype,
 )
+from .direct import (
+    DirectBackendInfo,
+    DirectTensorBackend,
+    DirectTensorChannel,
+    TorchDistDirectChannel,
+    allocate_direct_store_port,
+    deserialize_tensor_specs,
+    get_direct_backend,
+    open_direct_channel_async,
+    probe_direct_backends,
+    register_direct_backend,
+    serialize_tensor_specs,
+)
 from .http import (
     BinaryWebSocket,
     HTTPTransportClient,
     HTTPTransportServer,
     TransportError,
+    TransportMode,
 )
 from .ring import RingBufferLease, StagingRingBuffer
 from .shm import SHMBufferPool, SHMTensorRef
+from .stream import BinaryStreamClient, BinaryStreamServer, get_host_id
 
 __all__ = [
     "BINARY_FRAME_CONTENT_TYPE",
     "BinaryFrameCodec",
+    "BinaryStreamClient",
+    "BinaryStreamServer",
     "BinaryWebSocket",
     "CompressionCodec",
+    "DirectBackendInfo",
+    "DirectTensorBackend",
+    "DirectTensorChannel",
     "EncodedFrame",
     "HTTPTransportClient",
     "HTTPTransportServer",
@@ -50,8 +70,18 @@ __all__ = [
     "SHMBufferPool",
     "SHMTensorRef",
     "StagingRingBuffer",
+    "TorchDistDirectChannel",
     "TransportError",
+    "TransportMode",
+    "allocate_direct_store_port",
+    "deserialize_tensor_specs",
     "dtype_to_wire_name",
+    "get_direct_backend",
+    "get_host_id",
+    "open_direct_channel_async",
+    "probe_direct_backends",
+    "register_direct_backend",
+    "serialize_tensor_specs",
     "tensor_from_buffer",
     "tensor_to_byte_view",
     "wire_name_to_dtype",

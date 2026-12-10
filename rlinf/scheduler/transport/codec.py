@@ -207,6 +207,8 @@ class EncodedFrame:
         total_bytes: int,
         leases: list[RingBufferLease],
         owners: list[Any],
+        shm_refs: list[Any] | None = None,
+        direct_tensors: list[torch.Tensor] | None = None,
     ) -> None:
         """Create an encoded frame wrapper.
 
@@ -216,12 +218,18 @@ class EncodedFrame:
             total_bytes: Total serialized frame byte length.
             leases: Ring buffer leases to release after transmission.
             owners: Backing Python/tensor owners kept alive until release.
+            shm_refs: Optional :class:`SHMTensorRef` list offloaded into SHM.
+            direct_tensors: Optional device tensors scheduled for direct P2P.
         """
         self.body = body
         self.chunks = chunks
         self.total_bytes = total_bytes
         self._leases = leases
         self._owners = owners
+        self.shm_refs: list[Any] = list(shm_refs) if shm_refs else []
+        self.direct_tensors: list[torch.Tensor] = (
+            list(direct_tensors) if direct_tensors else []
+        )
         self._released = False
 
     @property
@@ -301,14 +309,21 @@ class BinaryFrameCodec:
         self._d2h_ring: StagingRingBuffer | None = None
 
     def _stage_device_tensors(
-        self, payload: Any
+        self,
+        payload: Any,
+        *,
+        skip_ids: set[int] | None = None,
     ) -> tuple[dict[int, tuple[Any, memoryview]], list[Any]]:
         """Batch-copy all non-CPU tensors in ``payload`` with one stream sync."""
         device_tensors: dict[int, torch.Tensor] = {}
 
         def _collect(obj: Any) -> None:
             if isinstance(obj, torch.Tensor):
-                if obj.device.type != "cpu" and obj.numel() > 0:
+                if (
+                    obj.device.type != "cpu"
+                    and obj.numel() > 0
+                    and (skip_ids is None or id(obj) not in skip_ids)
+                ):
                     device_tensors.setdefault(id(obj), obj)
             elif isinstance(obj, dict):
                 for v in obj.values():
@@ -357,24 +372,66 @@ class BinaryFrameCodec:
         return staged, extra_owners
 
     def encode_chunks(
-        self, payload: Any
+        self,
+        payload: Any,
+        *,
+        shm_pool: Any | None = None,
+        shm_threshold_bytes: int = 4096,
+        shm_refs_out: list[Any] | None = None,
+        direct_tensors_out: list[torch.Tensor] | None = None,
+        direct_threshold_bytes: int = 64 * 1024,
+        direct_device_type: str | None = None,
     ) -> tuple[list[bytes | memoryview], int, list[Any]]:
         """Encode ``payload`` into gather-write chunks without concatenating tensors.
 
         Unsupported object types fail with ``TypeError``; pickle fallback is
-        intentionally disabled.
+        intentionally disabled. Optionally offloads qualifying tensors into
+        ``shm_pool`` (same-host zero-copy POSIX SHM) or ``direct_tensors_out``
+        (GPU-to-GPU direct P2P channels).
 
         Args:
             payload: Nested Python object containing primitives, dicts, lists,
                 tuples, ``torch.Tensor``, and ``numpy.ndarray``.
+            shm_pool: Optional :class:`SHMBufferPool` for zero-copy same-host
+                tensor offload.
+            shm_threshold_bytes: Minimum tensor byte size to offload into SHM.
+            shm_refs_out: Optional list populated with allocated SHM refs.
+            direct_tensors_out: Optional list populated with device tensors
+                bypassing D2H for direct GPU-to-GPU P2P transfer.
+            direct_threshold_bytes: Minimum tensor byte size for direct P2P.
+            direct_device_type: Required tensor device type (e.g. ``"cuda"`` or
+                ``"cpu"``) for direct P2P offload.
 
         Returns:
             Tuple of ``(chunks, total_bytes, owners)`` where ``owners`` must
             remain alive until all ``memoryview`` chunks have been transmitted.
         """
+        direct_ids: set[int] | None = None
+        if direct_tensors_out is not None and direct_device_type is not None:
+            direct_ids = set()
+
+            def _scan_direct(obj: Any) -> None:
+                if isinstance(obj, torch.Tensor):
+                    if (
+                        obj.device.type == direct_device_type
+                        and obj.numel() * obj.element_size() >= direct_threshold_bytes
+                    ):
+                        direct_ids.add(id(obj))
+                elif isinstance(obj, dict):
+                    for v in obj.values():
+                        _scan_direct(v)
+                elif isinstance(obj, (list, tuple)):
+                    for v in obj:
+                        _scan_direct(v)
+
+            _scan_direct(payload)
+
         data_chunks: list[bytes | memoryview] = []
-        staged_d2h, d2h_owners = self._stage_device_tensors(payload)
+        staged_d2h, d2h_owners = self._stage_device_tensors(
+            payload, skip_ids=direct_ids
+        )
         owners: list[Any] = list(d2h_owners)
+        allocated_shm_refs: list[Any] = []
         cursor = 0
 
         def _append_blob(
@@ -405,12 +462,39 @@ class BinaryFrameCodec:
                 return obj.item()
             if isinstance(obj, torch.Tensor):
                 dtype_name = dtype_to_wire_name(obj.dtype)
+                if direct_ids is not None and id(obj) in direct_ids:
+                    assert direct_tensors_out is not None
+                    idx = len(direct_tensors_out)
+                    direct_tensors_out.append(obj.detach().contiguous())
+                    return {
+                        _MARKER_KEY: "direct",
+                        "idx": idx,
+                        "dtype": dtype_name,
+                        "shape": list(obj.shape),
+                    }
                 staged_hit = staged_d2h.get(id(obj))
                 if staged_hit is not None:
                     owner, mv = staged_hit
                 else:
                     owner, mv = tensor_to_byte_view(obj)
                 raw_nbytes = len(mv)
+                if shm_pool is not None and raw_nbytes >= shm_threshold_bytes:
+                    try:
+                        ref = shm_pool.put_view(
+                            mv, dtype_name=dtype_name, shape=tuple(obj.shape)
+                        )
+                        allocated_shm_refs.append(ref)
+                        return {
+                            _MARKER_KEY: "shm",
+                            "pool": ref.pool_name,
+                            "dtype": dtype_name,
+                            "shape": list(obj.shape),
+                            "offset": ref.offset,
+                            "nbytes": ref.nbytes,
+                        }
+                    except MemoryError:
+                        # Fall back seamlessly to inline bytes when SHM is full.
+                        pass
                 offset, stored_nbytes, codec_name = _append_blob(mv, owner)
                 return {
                     _MARKER_KEY: "tensor",
@@ -469,7 +553,15 @@ class BinaryFrameCodec:
             for item in d2h_owners:
                 if isinstance(item, RingBufferLease):
                     item.release()
+            if shm_pool is not None:
+                for ref in allocated_shm_refs:
+                    try:
+                        shm_pool.release(ref)
+                    except Exception:
+                        pass
             raise
+        if shm_refs_out is not None:
+            shm_refs_out.extend(allocated_shm_refs)
         prefix = _PREFIX_STRUCT.pack(_FRAME_MAGIC, len(header_bytes))
         chunks: list[bytes | memoryview] = [prefix, header_bytes, *data_chunks]
         total_bytes = len(prefix) + len(header_bytes) + cursor
@@ -481,6 +573,10 @@ class BinaryFrameCodec:
         *,
         ring: StagingRingBuffer | None = None,
         coalesce_threshold: int = 256 * 1024,
+        shm_pool: Any | None = None,
+        shm_threshold_bytes: int = 4096,
+        direct_threshold_bytes: int = 64 * 1024,
+        direct_device_type: str | None = None,
     ) -> EncodedFrame:
         """Encode ``payload`` into a ring-coalesced small frame or gather chunks.
 
@@ -494,11 +590,29 @@ class BinaryFrameCodec:
             ring: Optional reusable :class:`StagingRingBuffer` for small frames.
             coalesce_threshold: Maximum frame byte size to coalesce into one
                 contiguous view.
+            shm_pool: Optional :class:`SHMBufferPool` for same-host tensor offload.
+            shm_threshold_bytes: Minimum tensor byte size to offload into SHM.
+            direct_threshold_bytes: Minimum tensor byte size for direct P2P offload.
+            direct_device_type: When set (e.g. ``"cuda"``), matching tensors above
+                ``direct_threshold_bytes`` are returned in ``frame.direct_tensors``
+                without D2H copy.
 
         Returns:
             :class:`EncodedFrame` context manager owning any borrowed ring leases.
         """
-        chunks, total_bytes, owners = self.encode_chunks(payload)
+        shm_refs: list[Any] = []
+        direct_tensors: list[torch.Tensor] | None = (
+            [] if direct_device_type is not None else None
+        )
+        chunks, total_bytes, owners = self.encode_chunks(
+            payload,
+            shm_pool=shm_pool,
+            shm_threshold_bytes=shm_threshold_bytes,
+            shm_refs_out=shm_refs,
+            direct_tensors_out=direct_tensors,
+            direct_threshold_bytes=direct_threshold_bytes,
+            direct_device_type=direct_device_type,
+        )
         owner_leases = [o for o in owners if isinstance(o, RingBufferLease)]
         if total_bytes <= coalesce_threshold:
             wire_lease = ring.try_acquire(total_bytes) if ring is not None else None
@@ -516,6 +630,8 @@ class BinaryFrameCodec:
                         total_bytes=total_bytes,
                         leases=[wire_lease],
                         owners=[],
+                        shm_refs=shm_refs,
+                        direct_tensors=direct_tensors,
                     )
                 buf = bytearray(total_bytes)
                 pos = 0
@@ -530,10 +646,18 @@ class BinaryFrameCodec:
                     total_bytes=total_bytes,
                     leases=[],
                     owners=[buf],
+                    shm_refs=shm_refs,
+                    direct_tensors=direct_tensors,
                 )
             except BaseException:
                 if wire_lease is not None:
                     wire_lease.release()
+                if shm_pool is not None:
+                    for ref in shm_refs:
+                        try:
+                            shm_pool.release(ref)
+                        except Exception:
+                            pass
                 raise
             finally:
                 for lease in owner_leases:
@@ -545,6 +669,8 @@ class BinaryFrameCodec:
             total_bytes=total_bytes,
             leases=owner_leases,
             owners=owners,
+            shm_refs=shm_refs,
+            direct_tensors=direct_tensors,
         )
 
     def encode(self, payload: Any) -> bytearray:
@@ -571,12 +697,28 @@ class BinaryFrameCodec:
                     item.release()
             owners.clear()
 
-    def decode(self, buffer: bytearray | memoryview | bytes) -> Any:
+    def decode(
+        self,
+        buffer: bytearray | memoryview | bytes,
+        *,
+        shm_pools: dict[str, Any] | None = None,
+        shm_copy: bool = True,
+        shm_refs_out: list[Any] | None = None,
+        direct_tensors: list[torch.Tensor] | None = None,
+    ) -> Any:
         """Decode a binary frame back into Python objects, tensors, and arrays.
 
         Args:
             buffer: Complete encoded binary frame. Passing a writable
                 ``bytearray`` enables zero-copy tensor reconstruction.
+            shm_pools: Optional cache mapping pool name to attached
+                :class:`SHMBufferPool` for resolving same-host SHM tensor refs.
+            shm_copy: Whether to clone tensors reconstructed from SHM so slots
+                can be immediately reclaimed safely.
+            shm_refs_out: Optional list populated with decoded
+                :class:`SHMTensorRef` entries for piggybacked slot release.
+            direct_tensors: Optional list of tensors already received via a
+                direct GPU-to-GPU P2P channel.
 
         Returns:
             Decoded Python object with reconstructed ``torch.Tensor`` and
@@ -681,6 +823,43 @@ class BinaryFrameCodec:
                         count=count,
                         offset=target_offset,
                     ).reshape(valid_shape)
+                if kind == "shm":
+                    from .shm import SHMBufferPool, SHMTensorRef
+
+                    pool_name = str(obj["pool"])
+                    ref = SHMTensorRef(
+                        pool_name=pool_name,
+                        offset=int(obj["offset"]),
+                        nbytes=int(obj["nbytes"]),
+                        dtype=str(obj["dtype"]),
+                        shape=tuple(int(d) for d in obj["shape"]),
+                    )
+                    if shm_pools is not None:
+                        pool = shm_pools.get(pool_name)
+                        if pool is None:
+                            pool = SHMBufferPool.attach(pool_name)
+                            shm_pools[pool_name] = pool
+                        tensor = pool.get_tensor(ref, copy=shm_copy)
+                    else:
+                        pool = SHMBufferPool.attach(pool_name)
+                        try:
+                            tensor = pool.get_tensor(ref, copy=True)
+                        finally:
+                            pool.close()
+                    if shm_refs_out is not None:
+                        shm_refs_out.append(ref)
+                    return tensor
+                if kind == "direct":
+                    if direct_tensors is None:
+                        raise ValueError(
+                            "Frame references direct P2P tensors but none were provided."
+                        )
+                    idx = int(obj["idx"])
+                    if idx < 0 or idx >= len(direct_tensors):
+                        raise ValueError(
+                            f"Direct tensor index {idx} out of range (len={len(direct_tensors)})."
+                        )
+                    return direct_tensors[idx]
                 if kind == "tuple":
                     return tuple(_reconstruct(v) for v in obj["v"])
                 if kind is not None:

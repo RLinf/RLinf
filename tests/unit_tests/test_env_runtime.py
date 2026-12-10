@@ -674,6 +674,50 @@ def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
                 assert sandbox_pool.warm_count == 2
                 remote_pool._active_sessions.clear()
 
+                # Plain external HTTP/JSON client (no RLF1/SHM knowledge) works on
+                # the exact same EnvServer routes (/acquire, /put_file, /get_file, /step, /release).
+                import base64
+
+                from rlinf.scheduler.transport import HTTPTransportClient
+
+                async with HTTPTransportClient(endpoint) as raw_http:
+                    lease_resp = await raw_http.post_json(
+                        "/acquire", {"name": "python_sandbox", "client_id": "ext-curl"}
+                    )
+                    lid = lease_resp["lease_id"]
+                    try:
+                        await raw_http.post_json(
+                            "/put_file",
+                            {
+                                "client_id": "ext-curl",
+                                "lease_id": lid,
+                                "rel_path": "note.txt",
+                                "content": "plain-http-json",
+                            },
+                        )
+                        got = await raw_http.post_json(
+                            "/get_file",
+                            {
+                                "client_id": "ext-curl",
+                                "lease_id": lid,
+                                "rel_path": "note.txt",
+                            },
+                        )
+                        assert base64.b64decode(got["content"]) == b"plain-http-json"
+                        step_json = await raw_http.post_json(
+                            "/step",
+                            {
+                                "client_id": "ext-curl",
+                                "lease_id": lid,
+                                "action": {"cmd": "cat note.txt"},
+                            },
+                        )
+                        assert "__rlinf_step_result__" not in step_json
+                        assert step_json["observation"]["stdout"] == "plain-http-json"
+                        assert step_json["reward"] == 1.0
+                    finally:
+                        await raw_http.post_json("/release", {"lease_id": lid})
+
                 # Remote batched reset/step reconstructs StepResult objects consistently.
                 batch_reset = await remote_pool.reset()
                 assert len(batch_reset) == 4

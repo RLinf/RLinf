@@ -30,6 +30,7 @@ from rlinf.scheduler.transport import (
     BinaryFrameCodec,
     CompressionCodec,
     HTTPTransportClient,
+    TransportMode,
 )
 from rlinf.utils.logging import get_logger
 
@@ -76,6 +77,7 @@ class EnvPool:
         warm_size: int = 0,
         envd_binary: str | Path | None = None,
         compression: CompressionCodec = "none",
+        transport: TransportMode = "auto",
         heartbeat_interval_s: float = 30.0,
     ) -> None:
         if num_envs <= 0:
@@ -97,6 +99,7 @@ class EnvPool:
         self.warm_size = min(warm_size, num_envs)
         self._envd_binary = self._resolve_envd_binary(envd_binary)
         self._codec = BinaryFrameCodec(compression=compression)
+        self._transport: TransportMode = transport
         self._heartbeat_interval_s = heartbeat_interval_s
 
         self._client_id = f"client-{uuid.uuid4().hex[:12]}"
@@ -210,7 +213,7 @@ class EnvPool:
 
             if self.endpoint is not None:
                 self._http_client = HTTPTransportClient(
-                    self.endpoint, codec=self._codec
+                    self.endpoint, codec=self._codec, transport=self._transport
                 )
                 if self._heartbeat_interval_s > 0:
                     self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import os
 import time
@@ -26,10 +27,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import torch
 import yaml
 from aiohttp import web
 
 from rlinf.scheduler.transport import (
+    BINARY_FRAME_CONTENT_TYPE,
     BinaryFrameCodec,
     BinaryWebSocket,
     CompressionCodec,
@@ -246,18 +249,28 @@ def _resolve_embodied_init_defaults(
         init_params["control_mode"] = "pd_ee_body_target_delta_pose_real_root_frame"
 
 
-def _step_result_to_wire(res: Any) -> Any:
+def _is_numeric_nested_list(obj: Any) -> bool:
+    if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        return True
+    if isinstance(obj, list) and obj:
+        return _is_numeric_nested_list(obj[0])
+    return False
+
+
+def _step_result_to_wire(res: Any, *, tag: bool = True) -> Any:
     if isinstance(res, StepResult):
-        return {
-            _STEP_RESULT_WIRE_TAG: True,
+        out: dict[str, Any] = {
             "observation": res.observation,
             "reward": res.reward,
             "done": res.done,
             "truncated": res.truncated,
             "info": res.info,
         }
+        if tag:
+            out[_STEP_RESULT_WIRE_TAG] = True
+        return out
     if isinstance(res, list):
-        return [_step_result_to_wire(item) for item in res]
+        return [_step_result_to_wire(item, tag=tag) for item in res]
     return res
 
 
@@ -402,6 +415,7 @@ class EnvServer:
                 "num_envs": self.pool.num_envs,
                 "warm": self.pool.warm_count,
                 "active": len(self._leases),
+                "transport": self._http.transport_capabilities(),
             }
 
         async def _acquire(request: web.Request) -> Any:
@@ -499,39 +513,46 @@ class EnvServer:
             return {"leases": out}
 
         async def _reset_frame(payload: dict[str, Any], request: web.Request) -> Any:
-            del request
+            tag = request.content_type == BINARY_FRAME_CONTENT_TYPE
             self._touch_client(payload.get("client_id"))
             if payload.get("batch"):
                 res = await self.pool.reset(
                     seed=payload.get("seed"), tasks=payload.get("tasks")
                 )
-                return _step_result_to_wire(res)
+                return _step_result_to_wire(res, tag=tag)
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
                 raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
             res = await sess.reset(task=payload.get("task"), seed=payload.get("seed"))
-            return _step_result_to_wire(res)
+            return _step_result_to_wire(res, tag=tag)
 
         async def _step_frame(payload: dict[str, Any], request: web.Request) -> Any:
-            del request
+            tag = request.content_type == BINARY_FRAME_CONTENT_TYPE
             self._touch_client(payload.get("client_id"))
             if payload.get("batch"):
-                res = await self.pool.step(payload["actions"])
-                return _step_result_to_wire(res)
+                actions = payload["actions"]
+                if not tag and _is_numeric_nested_list(actions):
+                    actions = torch.as_tensor(actions, dtype=torch.float32)
+                res = await self.pool.step(actions)
+                return _step_result_to_wire(res, tag=tag)
             lease_id = str(payload["lease_id"])
             sess = self._leases.get(lease_id)
             if sess is None:
                 raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
             res = await sess.step(payload["action"])
-            return _step_result_to_wire(res)
+            return _step_result_to_wire(res, tag=tag)
 
         async def _chunk_step_frame(
             payload: dict[str, Any], request: web.Request
         ) -> Any:
-            del request
             self._touch_client(payload.get("client_id"))
-            return await self.pool.chunk_step(payload["actions"])
+            actions = payload["actions"]
+            if request.content_type != BINARY_FRAME_CONTENT_TYPE and isinstance(
+                actions, list
+            ):
+                actions = torch.as_tensor(actions, dtype=torch.float32)
+            return await self.pool.chunk_step(actions)
 
         async def _update_reset_state_ids(request: web.Request) -> dict[str, Any]:
             body = await request.json()
@@ -554,7 +575,16 @@ class EnvServer:
             sess = self._leases.get(lease_id)
             if sess is None:
                 raise web.HTTPNotFound(text=f"Unknown lease {lease_id!r}")
-            await sess.put_file(str(payload["rel_path"]), bytes(payload["content"]))
+            if "content_b64" in payload:
+                raw_content = base64.b64decode(str(payload["content_b64"]))
+            else:
+                content = payload["content"]
+                raw_content = (
+                    content.encode("utf-8")
+                    if isinstance(content, str)
+                    else bytes(content)
+                )
+            await sess.put_file(str(payload["rel_path"]), raw_content)
             return {"ok": True}
 
         async def _get_file_frame(

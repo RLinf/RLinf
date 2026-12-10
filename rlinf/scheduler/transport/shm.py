@@ -22,6 +22,7 @@ mapped buffer via :func:`tensor_from_buffer`.
 
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass
 from multiprocessing import resource_tracker, shared_memory
@@ -125,6 +126,7 @@ class SHMBufferPool:
         self._unlinked = False
         self._free_blocks: list[tuple[int, int]] = [(0, shm.size)] if is_owner else []
         self._allocated: dict[int, int] = {}
+        self._lock = threading.Lock()
         if is_owner:
             _LOCAL_OWNED_SEGMENTS.add(self._name)
 
@@ -205,11 +207,19 @@ class SHMBufferPool:
             f"free block of {aligned_size} bytes."
         )
 
-    def put_tensor(self, tensor: torch.Tensor) -> SHMTensorRef:
-        """Copy ``tensor`` into an aligned shared-memory slot and return its ref.
+    def put_view(
+        self,
+        mv: memoryview,
+        *,
+        dtype_name: str,
+        shape: tuple[int, ...] | list[int],
+    ) -> SHMTensorRef:
+        """Copy raw tensor bytes from ``mv`` into an aligned shared-memory slot.
 
         Args:
-            tensor: Tensor to store (moved to CPU contiguous bytes if needed).
+            mv: Contiguous raw byte view of the tensor data.
+            dtype_name: Wire dtype name from :func:`dtype_to_wire_name`.
+            shape: Tensor shape.
 
         Returns:
             :class:`SHMTensorRef` describing the stored tensor.
@@ -222,29 +232,43 @@ class SHMBufferPool:
                 f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
             )
         shm = self._require_open()
-        dtype_name = dtype_to_wire_name(tensor.dtype)
-        owner, mv = tensor_to_byte_view(tensor)
         nbytes = len(mv)
+        shape_tuple = tuple(int(d) for d in shape)
         if nbytes == 0:
-            del owner
             return SHMTensorRef(
                 pool_name=self._name,
                 offset=0,
                 nbytes=0,
                 dtype=dtype_name,
-                shape=tuple(tensor.shape),
+                shape=shape_tuple,
             )
         aligned_size = _align_up(nbytes)
-        offset = self._alloc(aligned_size)
+        with self._lock:
+            offset = self._alloc(aligned_size)
         shm.buf[offset : offset + nbytes] = mv
-        del owner
         return SHMTensorRef(
             pool_name=self._name,
             offset=offset,
             nbytes=nbytes,
             dtype=dtype_name,
-            shape=tuple(tensor.shape),
+            shape=shape_tuple,
         )
+
+    def put_tensor(self, tensor: torch.Tensor) -> SHMTensorRef:
+        """Copy ``tensor`` into an aligned shared-memory slot and return its ref.
+
+        Args:
+            tensor: Tensor to store (moved to CPU contiguous bytes if needed).
+
+        Returns:
+            :class:`SHMTensorRef` describing the stored tensor.
+        """
+        dtype_name = dtype_to_wire_name(tensor.dtype)
+        owner, mv = tensor_to_byte_view(tensor)
+        try:
+            return self.put_view(mv, dtype_name=dtype_name, shape=tuple(tensor.shape))
+        finally:
+            del owner
 
     def get_tensor(self, ref: SHMTensorRef, *, copy: bool = False) -> torch.Tensor:
         """Reconstruct a tensor from ``ref`` directly over the shared segment.
@@ -303,22 +327,23 @@ class SHMBufferPool:
             )
         if ref.nbytes == 0:
             return
-        aligned_size = self._allocated.pop(ref.offset, None)
-        if aligned_size is None:
-            raise KeyError(
-                f"Offset {ref.offset} is not an active allocation in "
-                f"SHMBufferPool {self._name!r}."
-            )
-        self._free_blocks.append((ref.offset, aligned_size))
-        self._free_blocks.sort(key=lambda blk: blk[0])
-        merged: list[tuple[int, int]] = []
-        for start, length in self._free_blocks:
-            if merged and merged[-1][0] + merged[-1][1] == start:
-                prev_start, prev_len = merged[-1]
-                merged[-1] = (prev_start, prev_len + length)
-            else:
-                merged.append((start, length))
-        self._free_blocks = merged
+        with self._lock:
+            aligned_size = self._allocated.pop(ref.offset, None)
+            if aligned_size is None:
+                raise KeyError(
+                    f"Offset {ref.offset} is not an active allocation in "
+                    f"SHMBufferPool {self._name!r}."
+                )
+            self._free_blocks.append((ref.offset, aligned_size))
+            self._free_blocks.sort(key=lambda blk: blk[0])
+            merged: list[tuple[int, int]] = []
+            for start, length in self._free_blocks:
+                if merged and merged[-1][0] + merged[-1][1] == start:
+                    prev_start, prev_len = merged[-1]
+                    merged[-1] = (prev_start, prev_len + length)
+                else:
+                    merged.append((start, length))
+            self._free_blocks = merged
 
     def close(self) -> None:
         """Close the mapping and unlink the segment if owned (idempotent)."""

@@ -22,15 +22,69 @@ binary streaming.
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import contextlib
+import json
+import os
+import tempfile
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 import aiohttp
+import numpy as np
+import torch
 from aiohttp import web
 
 from .codec import BINARY_FRAME_CONTENT_TYPE, BinaryFrameCodec
+from .direct import (
+    DirectTensorChannel,
+    allocate_direct_store_port,
+    open_direct_channel_async,
+    probe_direct_backends,
+)
 from .ring import StagingRingBuffer
+from .shm import SHMBufferPool
+from .stream import BinaryStreamClient, BinaryStreamServer, get_host_id
+
+TransportMode = Literal[
+    "auto", "shm", "tcp-stream", "ws-stream", "http-frame", "http-json"
+]
+_TRANSPORT_INFO_PATH = "/__rlinf_transport__"
+_WS_STREAM_PATH = "/__rlinf_stream__"
+_DIRECT_INIT_PATH = "/__rlinf_transport__/direct_init"
+
+
+@dataclass(frozen=True)
+class _BinaryStreamRequest:
+    """Minimal request view passed to frame handlers dispatched over binary streams."""
+
+    content_type: str = BINARY_FRAME_CONTENT_TYPE
+
+
+def _to_json_compatible(obj: Any) -> Any:
+    """Convert tensors, arrays, and raw bytes into plain JSON-serializable values."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().tolist()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(obj)).decode("ascii")
+    if isinstance(obj, dict):
+        return {str(k): _to_json_compatible(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_json_compatible(v) for v in obj]
+    return obj
+
 
 JsonHandler = Callable[[web.Request], Awaitable[Any]]
 FrameHandler = Callable[[Any, web.Request], Awaitable[Any]]
@@ -138,6 +192,10 @@ class HTTPTransportServer:
         client_max_size: int = 256 * 1024 * 1024,
         staging_ring_bytes: int = 4 * 1024 * 1024,
         coalesce_threshold_bytes: int = 256 * 1024,
+        enable_uds_shm: bool = True,
+        enable_tcp_stream: bool = True,
+        shm_pool_bytes: int = 64 * 1024 * 1024,
+        shm_threshold_bytes: int = 4096,
     ) -> None:
         """Initialize the transport server without binding a socket yet.
 
@@ -151,16 +209,129 @@ class HTTPTransportServer:
             coalesce_threshold_bytes: Frames up to this size are packed into
                 one contiguous ring slice for single-write low latency; larger
                 frames stream via zero-copy gather-write.
+            enable_uds_shm: Start a companion same-host UDS + POSIX SHM binary
+                stream server for automatic zero-copy same-host upgrades.
+            enable_tcp_stream: Start a companion persistent ``TCP_NODELAY``
+                binary stream server for automatic cross-host upgrades.
+            shm_pool_bytes: Capacity of the companion POSIX SHM tensor pool.
+            shm_threshold_bytes: Minimum tensor byte size offloaded into SHM.
         """
         self._host = host
         self._port = port
         self._codec = codec or BinaryFrameCodec()
         self._send_ring = StagingRingBuffer(staging_ring_bytes)
         self._coalesce_threshold_bytes = coalesce_threshold_bytes
+        self._enable_uds_shm = enable_uds_shm
+        self._enable_tcp_stream = enable_tcp_stream
+        self._shm_pool_bytes = shm_pool_bytes
+        self._shm_threshold_bytes = shm_threshold_bytes
+        self._host_id = get_host_id()
+        self._frame_routes: dict[str, Callable[[Any], Awaitable[Any]]] = {}
+        self._uds_server: BinaryStreamServer | None = None
+        self._tcp_stream_server: BinaryStreamServer | None = None
+        self._shm_pool: SHMBufferPool | None = None
+        self._direct_channels: dict[str, DirectTensorChannel] = {}
+        self._direct_tasks: set[asyncio.Task[Any]] = set()
         self._app = web.Application(client_max_size=client_max_size)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._bound_port: int | None = None
+        self._register_builtin_transport_routes()
+
+    def transport_capabilities(self) -> dict[str, Any]:
+        """Return advertised fast data-plane capabilities for peer negotiation."""
+        direct_info = {
+            name: {
+                "available": info.available,
+                "supports_gpu": info.supports_gpu,
+                "reason": info.reason,
+            }
+            for name, info in probe_direct_backends().items()
+        }
+        return {
+            "protocol": "RLF1",
+            "host_id": self._host_id,
+            "uds_path": (
+                str(self._uds_server.uds_path)
+                if self._uds_server is not None
+                and self._uds_server.uds_path is not None
+                else None
+            ),
+            "shm_pool_name": self._shm_pool.name
+            if self._shm_pool is not None
+            else None,
+            "tcp_port": (
+                self._tcp_stream_server.port
+                if self._tcp_stream_server is not None
+                else None
+            ),
+            "ws_stream_path": _WS_STREAM_PATH,
+            "direct_init_path": _DIRECT_INIT_PATH,
+            "direct_backends": direct_info,
+        }
+
+    def _register_builtin_transport_routes(self) -> None:
+        async def _transport_info(request: web.Request) -> dict[str, Any]:
+            del request
+            return self.transport_capabilities()
+
+        async def _ws_rpc(ws: BinaryWebSocket, request: web.Request) -> None:
+            del request
+            while True:
+                try:
+                    msg = await ws.recv_frame()
+                except EOFError:
+                    break
+                req_id = msg.get("id")
+                path = str(msg.get("path", ""))
+                handler = self._frame_routes.get(path)
+                if handler is None:
+                    await ws.send_frame(
+                        {"id": req_id, "error": f"Unknown route {path!r}."}
+                    )
+                    continue
+                try:
+                    result = await handler(msg.get("payload"))
+                    await ws.send_frame({"id": req_id, "result": result})
+                except Exception as exc:
+                    await ws.send_frame({"id": req_id, "error": str(exc)})
+
+        async def _direct_init(request: web.Request) -> dict[str, Any]:
+            body = await request.json()
+            backend = str(body.get("backend", "gloo"))
+            device = body.get("device")
+            bind_host = (
+                "127.0.0.1" if self._host in ("0.0.0.0", "::", "") else self._host
+            )
+            store_port = allocate_direct_store_port(bind_host)
+            channel_id = f"dc-{uuid.uuid4().hex[:10]}"
+
+            async def _open_server() -> None:
+                try:
+                    ch = await open_direct_channel_async(
+                        backend=backend,
+                        role="server",
+                        store_host=bind_host,
+                        store_port=store_port,
+                        device=device,
+                    )
+                    self._direct_channels[channel_id] = ch
+                except Exception:
+                    pass
+
+            task = asyncio.create_task(_open_server())
+            self._direct_tasks.add(task)
+            task.add_done_callback(self._direct_tasks.discard)
+            return {
+                "channel_id": channel_id,
+                "backend": backend,
+                "store_host": bind_host,
+                "store_port": store_port,
+            }
+
+        self.add_json_route("GET", _TRANSPORT_INFO_PATH, _transport_info)
+        self.add_json_route("POST", _DIRECT_INIT_PATH, _direct_init)
+        self.add_ws_route(_WS_STREAM_PATH, _ws_rpc)
 
     @property
     def host(self) -> str:
@@ -207,39 +378,65 @@ class HTTPTransportServer:
         self._app.router.add_route(method, path, _wrapped)
 
     def add_frame_route(self, path: str, handler: FrameHandler) -> None:
-        """Register a zero-pickle binary-frame POST route.
+        """Register a dual-protocol binary-frame and JSON POST route.
+
+        Requests carrying ``Content-Type: application/x-rlinf-frame`` use the
+        zero-pickle :class:`BinaryFrameCodec` path; standard HTTP clients
+        sending ``application/json`` transparently receive JSON responses
+        (with tensors converted to nested lists and raw bytes to base64).
 
         Args:
             path: Route path starting with ``"/"``.
             handler: Coroutine receiving ``(decoded_payload, request)`` and
-                returning a response payload encoded with :class:`BinaryFrameCodec`.
+                returning a response payload.
         """
 
         async def _wrapped(request: web.Request) -> web.StreamResponse:
-            raw_body = bytearray(await request.read())
-            payload = self._codec.decode(raw_body)
-            result = await handler(payload, request)
-            with self._codec.encode_frame(
-                result,
-                ring=self._send_ring,
-                coalesce_threshold=self._coalesce_threshold_bytes,
-            ) as frame:
-                response = web.StreamResponse(
-                    status=200,
-                    headers={
-                        "Content-Type": BINARY_FRAME_CONTENT_TYPE,
-                        "Content-Length": str(frame.total_bytes),
-                    },
-                )
-                await response.prepare(request)
-                if frame.is_contiguous:
-                    await response.write(frame.body)
-                else:
-                    for chunk in frame.chunks:
-                        await response.write(chunk)
-                await response.write_eof()
-                return response
+            if request.content_type == BINARY_FRAME_CONTENT_TYPE:
+                raw_body = bytearray(await request.read())
+                payload = self._codec.decode(raw_body)
+                result = await handler(payload, request)
+                with self._codec.encode_frame(
+                    result,
+                    ring=self._send_ring,
+                    coalesce_threshold=self._coalesce_threshold_bytes,
+                ) as frame:
+                    response = web.StreamResponse(
+                        status=200,
+                        headers={
+                            "Content-Type": BINARY_FRAME_CONTENT_TYPE,
+                            "Content-Length": str(frame.total_bytes),
+                        },
+                    )
+                    await response.prepare(request)
+                    if frame.is_contiguous:
+                        await response.write(frame.body)
+                    else:
+                        for chunk in frame.chunks:
+                            await response.write(chunk)
+                    await response.write_eof()
+                    return response
 
+            if request.content_type in ("application/json", ""):
+                raw_text = await request.text()
+                payload = json.loads(raw_text) if raw_text.strip() else {}
+                result = await handler(payload, request)
+                if isinstance(result, web.StreamResponse):
+                    return result
+                return web.json_response(_to_json_compatible(result))
+
+            return web.Response(
+                status=415,
+                text=(
+                    f"Unsupported Content-Type {request.content_type!r}; expected "
+                    f"{BINARY_FRAME_CONTENT_TYPE!r} or 'application/json'."
+                ),
+            )
+
+        async def _stream_dispatch(payload: Any) -> Any:
+            return await handler(payload, _BinaryStreamRequest())
+
+        self._frame_routes[path] = _stream_dispatch
         self._app.router.add_post(path, _wrapped)
 
     def add_ws_route(
@@ -271,25 +468,90 @@ class HTTPTransportServer:
         self._app.router.add_get(path, _wrapped)
 
     async def start(self) -> None:
-        """Bind the listening socket and start serving requests."""
+        """Bind the listening HTTP socket and companion fast binary streams."""
         if self._runner is not None:
             return
         runner = web.AppRunner(self._app)
         await runner.setup()
+        shm_pool: SHMBufferPool | None = None
+        uds_server: BinaryStreamServer | None = None
+        tcp_stream_server: BinaryStreamServer | None = None
         try:
             site = web.TCPSite(runner, self._host, self._port)
             await site.start()
             sockets = site._server.sockets
             bound_port = int(sockets[0].getsockname()[1])
+
+            if self._enable_uds_shm:
+                shm_pool = SHMBufferPool.create(size_bytes=self._shm_pool_bytes)
+                uds_path = (
+                    Path(tempfile.gettempdir())
+                    / f"rlinf-tp-{os.getpid()}-{bound_port}-{uuid.uuid4().hex[:6]}.sock"
+                )
+                uds_server = BinaryStreamServer(
+                    self._frame_routes,
+                    codec=self._codec,
+                    uds_path=uds_path,
+                    shm_pool=shm_pool,
+                    shm_threshold_bytes=self._shm_threshold_bytes,
+                    staging_ring_bytes=self._send_ring.capacity_bytes,
+                    coalesce_threshold_bytes=self._coalesce_threshold_bytes,
+                )
+                await uds_server.start()
+
+            if self._enable_tcp_stream:
+                tcp_stream_server = BinaryStreamServer(
+                    self._frame_routes,
+                    codec=self._codec,
+                    tcp_host=self._host,
+                    tcp_port=0,
+                    staging_ring_bytes=self._send_ring.capacity_bytes,
+                    coalesce_threshold_bytes=self._coalesce_threshold_bytes,
+                )
+                await tcp_stream_server.start()
         except BaseException:
+            if tcp_stream_server is not None:
+                with contextlib.suppress(Exception):
+                    await tcp_stream_server.stop()
+            if uds_server is not None:
+                with contextlib.suppress(Exception):
+                    await uds_server.stop()
+            if shm_pool is not None:
+                with contextlib.suppress(Exception):
+                    shm_pool.close()
             await runner.cleanup()
             raise
         self._runner = runner
         self._site = site
         self._bound_port = bound_port
+        self._shm_pool = shm_pool
+        self._uds_server = uds_server
+        self._tcp_stream_server = tcp_stream_server
 
     async def stop(self) -> None:
-        """Stop serving and release sockets idempotently."""
+        """Stop serving HTTP and companion fast data planes idempotently."""
+        for task in list(self._direct_tasks):
+            task.cancel()
+        if self._direct_tasks:
+            await asyncio.gather(*self._direct_tasks, return_exceptions=True)
+        self._direct_tasks.clear()
+        for ch in list(self._direct_channels.values()):
+            with contextlib.suppress(Exception):
+                ch.close()
+        self._direct_channels.clear()
+
+        if self._tcp_stream_server is not None:
+            srv = self._tcp_stream_server
+            self._tcp_stream_server = None
+            await srv.stop()
+        if self._uds_server is not None:
+            srv = self._uds_server
+            self._uds_server = None
+            await srv.stop()
+        if self._shm_pool is not None:
+            pool = self._shm_pool
+            self._shm_pool = None
+            pool.close()
         if self._runner is None:
             return
         runner = self._runner
@@ -328,6 +590,7 @@ class HTTPTransportClient:
         headers: dict[str, str] | None = None,
         staging_ring_bytes: int = 4 * 1024 * 1024,
         coalesce_threshold_bytes: int = 256 * 1024,
+        transport: TransportMode = "auto",
     ) -> None:
         """Initialize the transport client for a base HTTP URL.
 
@@ -343,17 +606,172 @@ class HTTPTransportClient:
                 coalescing small frames with zero per-frame allocations.
             coalesce_threshold_bytes: Maximum frame size packed into one
                 contiguous ring slice before switching to gather-write streaming.
+            transport: Data-plane selection policy (``"auto"`` negotiates
+                same-host UDS+SHM, cross-host persistent TCP stream, WebSocket
+                binary stream, HTTP binary frames, or standard HTTP JSON).
         """
         self._base_url = base_url.rstrip("/")
         self._codec = codec or BinaryFrameCodec()
         self._send_ring = StagingRingBuffer(staging_ring_bytes)
         self._coalesce_threshold_bytes = coalesce_threshold_bytes
+        self._requested_transport: TransportMode = transport
+        self._active_transport: str = (
+            transport if transport in ("http-frame", "http-json") else "unnegotiated"
+        )
+        self._negotiated = transport in ("http-frame", "http-json")
+        self._negotiate_lock: asyncio.Lock | None = None
+        self._stream_client: BinaryStreamClient | None = None
+        self._ws_rpc: aiohttp.ClientWebSocketResponse | None = None
+        self._ws_rpc_wrapped: BinaryWebSocket | None = None
+        self._ws_rpc_lock: asyncio.Lock | None = None
+        self._ws_next_id = 1
         self._timeout_s = timeout_s
         self._max_connections = max_connections
         self._keepalive_timeout_s = keepalive_timeout_s
         self._trust_env = trust_env
         self._headers = dict(headers) if headers else {}
         self._session: aiohttp.ClientSession | None = None
+
+    @property
+    def active_transport(self) -> str:
+        """Return the currently active frame transport tier."""
+        return self._active_transport
+
+    async def _ensure_data_plane(self) -> None:
+        if self._negotiated:
+            return
+        if self._negotiate_lock is None:
+            self._negotiate_lock = asyncio.Lock()
+        async with self._negotiate_lock:
+            if self._negotiated:
+                return
+            mode = self._requested_transport
+            try:
+                caps = await self.get_json(_TRANSPORT_INFO_PATH, timeout_s=2.0)
+            except Exception:
+                if mode == "auto":
+                    self._active_transport = "http-frame"
+                    self._negotiated = True
+                    return
+                raise
+
+            # Tier 1: Same-host UDS + POSIX SHM zero-copy data plane.
+            if mode in ("auto", "shm"):
+                uds_path = caps.get("uds_path")
+                if (
+                    uds_path
+                    and caps.get("host_id") == get_host_id()
+                    and Path(str(uds_path)).exists()
+                ):
+                    client = BinaryStreamClient(
+                        codec=self._codec,
+                        uds_path=str(uds_path),
+                        staging_ring_bytes=self._send_ring.capacity_bytes,
+                        coalesce_threshold_bytes=self._coalesce_threshold_bytes,
+                    )
+                    try:
+                        await client.connect(timeout_s=2.0)
+                        self._stream_client = client
+                        self._active_transport = "shm"
+                        self._negotiated = True
+                        return
+                    except Exception:
+                        await client.aclose()
+                        if mode == "shm":
+                            raise
+                elif mode == "shm":
+                    raise RuntimeError(
+                        f"Requested transport='shm', but peer {self._base_url} has no reachable same-host UDS/SHM."
+                    )
+
+            # Tier 2: Persistent TCP_NODELAY binary stream (cross-host fast path).
+            if mode in ("auto", "tcp-stream"):
+                tcp_port = caps.get("tcp_port")
+                parsed = urlparse(self._base_url)
+                peer_host = parsed.hostname
+                if tcp_port and peer_host:
+                    client = BinaryStreamClient(
+                        codec=self._codec,
+                        tcp_host=peer_host,
+                        tcp_port=int(tcp_port),
+                        staging_ring_bytes=self._send_ring.capacity_bytes,
+                        coalesce_threshold_bytes=self._coalesce_threshold_bytes,
+                    )
+                    try:
+                        await client.connect(timeout_s=2.0)
+                        self._stream_client = client
+                        self._active_transport = "tcp-stream"
+                        self._negotiated = True
+                        return
+                    except Exception:
+                        await client.aclose()
+                        if mode == "tcp-stream":
+                            raise
+                elif mode == "tcp-stream":
+                    raise RuntimeError(
+                        f"Requested transport='tcp-stream', but peer {self._base_url} did not advertise a TCP stream port."
+                    )
+
+            # Tier 3: Same-port WebSocket Binary stream (L7-proxy friendly).
+            if mode in ("auto", "ws-stream"):
+                ws_path = caps.get("ws_stream_path")
+                if ws_path:
+                    try:
+                        session = self._get_session()
+                        ws = await session.ws_connect(
+                            self._resolve_url(str(ws_path)),
+                            max_msg_size=256 * 1024 * 1024,
+                        )
+                        self._ws_rpc = ws
+                        self._ws_rpc_wrapped = BinaryWebSocket(
+                            ws, self._codec, send_ring=self._send_ring
+                        )
+                        self._ws_rpc_lock = asyncio.Lock()
+                        self._active_transport = "ws-stream"
+                        self._negotiated = True
+                        return
+                    except Exception:
+                        if mode == "ws-stream":
+                            raise
+                elif mode == "ws-stream":
+                    raise RuntimeError(
+                        f"Requested transport='ws-stream', but peer {self._base_url} did not advertise a WebSocket stream."
+                    )
+
+            self._active_transport = "http-frame"
+            self._negotiated = True
+
+    async def open_direct_channel(
+        self,
+        *,
+        backend: str = "nccl",
+        device: torch.device | str | None = None,
+        timeout_s: float = 30.0,
+    ) -> tuple[str, DirectTensorChannel]:
+        """Negotiate and open a direct GPU-to-GPU or Gloo tensor channel.
+
+        Args:
+            backend: Registered direct backend (e.g. ``"nccl"`` or ``"gloo"``).
+            device: Local torch device to bind to the channel.
+            timeout_s: Handshake timeout in seconds.
+
+        Returns:
+            Tuple of ``(channel_id, DirectTensorChannel)``.
+        """
+        info = await self.post_json(
+            _DIRECT_INIT_PATH,
+            {"backend": backend, "device": str(device) if device is not None else None},
+            timeout_s=timeout_s,
+        )
+        ch = await open_direct_channel_async(
+            backend=str(info["backend"]),
+            role="client",
+            store_host=str(info["store_host"]),
+            store_port=int(info["store_port"]),
+            device=device,
+            timeout_s=timeout_s,
+        )
+        return str(info["channel_id"]), ch
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -468,6 +886,56 @@ class HTTPTransportClient:
         Raises:
             TransportError: If the peer returns HTTP status >= 400.
         """
+        await self._ensure_data_plane()
+
+        # Fast paths: same-host UDS+SHM or cross-host persistent TCP stream.
+        if (
+            self._active_transport in ("shm", "tcp-stream")
+            and self._stream_client is not None
+        ):
+            try:
+                return await self._stream_client.call(
+                    path, payload, timeout_s=timeout_s or self._timeout_s
+                )
+            except ConnectionError:
+                await self._stream_client.aclose()
+                self._stream_client = None
+                if self._requested_transport != "auto":
+                    raise
+                self._active_transport = "http-frame"
+
+        # Fast path: same-port WebSocket binary stream.
+        if (
+            self._active_transport == "ws-stream"
+            and self._ws_rpc_wrapped is not None
+            and self._ws_rpc_lock is not None
+        ):
+            try:
+                async with self._ws_rpc_lock:
+                    req_id = self._ws_next_id
+                    self._ws_next_id += 1
+                    await self._ws_rpc_wrapped.send_frame(
+                        {"id": req_id, "path": path, "payload": payload}
+                    )
+                    reply = await self._ws_rpc_wrapped.recv_frame()
+                if "error" in reply:
+                    raise TransportError(500, str(reply["error"]))
+                return reply["result"]
+            except (EOFError, ConnectionError, RuntimeError):
+                if self._ws_rpc is not None and not self._ws_rpc.closed:
+                    with contextlib.suppress(Exception):
+                        await self._ws_rpc.close()
+                self._ws_rpc = None
+                self._ws_rpc_wrapped = None
+                if self._requested_transport != "auto":
+                    raise
+                self._active_transport = "http-frame"
+
+        if self._active_transport == "http-json":
+            return await self.post_json(
+                path, _to_json_compatible(payload), timeout_s=timeout_s
+            )
+
         session = self._get_session()
         timeout = (
             aiohttp.ClientTimeout(total=timeout_s) if timeout_s is not None else None
@@ -497,6 +965,11 @@ class HTTPTransportClient:
                 headers=headers,
                 timeout=timeout,
             ) as resp:
+                if resp.status == 415 and self._requested_transport == "auto":
+                    self._active_transport = "http-json"
+                    return await self.post_json(
+                        path, _to_json_compatible(payload), timeout_s=timeout_s
+                    )
                 if resp.status >= 400:
                     body = await resp.text()
                     raise TransportError(
@@ -504,6 +977,8 @@ class HTTPTransportClient:
                         f"POST {path} failed with HTTP {resp.status}: {body[:200]}",
                         body=body,
                     )
+                if resp.content_type == "application/json":
+                    return await resp.json()
                 raw = bytearray(await resp.read())
                 return self._codec.decode(raw)
 
@@ -530,7 +1005,16 @@ class HTTPTransportClient:
             yield BinaryWebSocket(ws, self._codec, send_ring=self._send_ring)
 
     async def aclose(self) -> None:
-        """Close the pooled HTTP session idempotently."""
+        """Close fast binary streams and the pooled HTTP session idempotently."""
+        if self._stream_client is not None:
+            sc = self._stream_client
+            self._stream_client = None
+            await sc.aclose()
+        if self._ws_rpc is not None and not self._ws_rpc.closed:
+            with contextlib.suppress(Exception):
+                await self._ws_rpc.close()
+        self._ws_rpc = None
+        self._ws_rpc_wrapped = None
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
