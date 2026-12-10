@@ -49,9 +49,11 @@ class KeyboardStartEndWrapper(KeyboardSession):
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
         obs, reward, terminated, truncated, info = self.env.step(action)
 
-        # The pedal owns episode boundaries; start and abort do not reset the env.
+        # The pedal owns episode boundaries and success; start and abort do not
+        # reset the env.
         terminated = False
         truncated = False
+        info["success"] = False
 
         record_reset = False
         segment_advance = False

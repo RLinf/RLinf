@@ -234,6 +234,7 @@ class PartWorkerHost:
                 cluster=Cluster(),
                 placement_strategy=NodePlacementStrategy(node_ranks=[self.node_rank]),
                 name=self.worker_name,
+                max_concurrency=self.part_cls.HOSTED_MAX_CONCURRENCY,
             )
         )
 

@@ -106,10 +106,15 @@ class TianjiEnvConfig:
     """Minimum reset trajectory duration in seconds."""
 
     reset_joint_speed: float = float(np.deg2rad(30.0))
-    """Maximum joint speed during reset, in radians per second."""
+    """Maximum joint speed during reset, in radians per second; the arm caps
+    it at the URDF velocity limit."""
 
     reset_on_init: bool = True
-    """Whether construction moves the arms to their reset pose."""
+    """Whether construction moves the arms to their reset pose.
+
+    Every ``reset()`` still moves them there, including the first one a
+    rollout runs.
+    """
 
     joint_limit_low: np.ndarray = field(default_factory=lambda: _URDF_LOW.copy())
     """Lower joint bounds for both arms, in radians. Defaults to the URDF."""
@@ -195,6 +200,8 @@ class TianjiEnv(gym.Env):
         self._joints = np.zeros(_NUM_JOINTS)
         self.robot: Optional[TianjiRobot] = None
         self._cameras: list[BaseCamera] = []
+        #: Set once hardware setup succeeds; dummy envs never show frames.
+        self.camera_player: Optional[VideoPlayer] = None
 
         self._init_action_obs_spaces()
 
@@ -233,7 +240,9 @@ class TianjiEnv(gym.Env):
             arm_settings=hardware.arm_settings,
             arm_cameras=wrist,
             cameras={info.name: info for info in self._camera_infos("head")},
-            camera_node_rank=controller_node_rank,
+            # Cameras are plugged into the env worker's node, wherever the
+            # arm controllers run.
+            camera_node_rank=self.node_rank,
             env_idx=self.env_idx,
             worker_rank=self.env_worker_rank,
         )
@@ -334,20 +343,25 @@ class TianjiEnv(gym.Env):
             raise ValueError(f"Expected a finite action, got {action.tolist()}.")
         action = np.clip(action, self.action_space.low, self.action_space.high)
 
-        if not self.config.is_dummy:
-            self._control_parts.send_action(
-                {
-                    f"{side}_arm": {"joint_position": target}
-                    for side, target in self.split_action(action).items()
-                }
-            )
-
-        self._num_steps += 1
-        # Pace before reading back, so the observation reflects the commanded
-        # motion rather than the pose the arms were leaving.
-        elapsed = time.monotonic() - start_time
-        time.sleep(max(0.0, (1.0 / self.config.step_frequency) - elapsed))
-        observation = self._get_observation()
+        try:
+            if not self.config.is_dummy:
+                self._control_parts.send_action(
+                    {
+                        f"{side}_arm": {"joint_position": target}
+                        for side, target in self.split_action(action).items()
+                    }
+                )
+            self._num_steps += 1
+            # Pace before reading back, so the observation reflects the
+            # commanded motion rather than the pose the arms were leaving.
+            elapsed = time.monotonic() - start_time
+            time.sleep(max(0.0, (1.0 / self.config.step_frequency) - elapsed))
+            observation = self._get_observation()
+        except BaseException:
+            # The caller never sees this step, so its goals must not run on.
+            if not self.config.is_dummy:
+                self._stop_arms()
+            raise
         reward, terminated, info = self._score(observation)
         truncated = self._num_steps >= self.config.max_num_steps
         return observation, reward, terminated, truncated, info
@@ -395,8 +409,38 @@ class TianjiEnv(gym.Env):
                 )
                 for index, side in enumerate(TIANJI_ARM_SIDES)
             ]
+            failed = False
+            interrupted: Optional[BaseException] = None
+            pending = set(futures)
+            while pending:
+                try:
+                    done, pending = concurrent.futures.wait(
+                        pending,
+                        timeout=0.1 if failed else None,
+                        return_when=concurrent.futures.FIRST_EXCEPTION,
+                    )
+                except BaseException as error:
+                    # An interrupt here, such as Ctrl-C, stops both arms too.
+                    interrupted = interrupted or error
+                    done = set()
+                    failed = True
+                failed = failed or any(f.exception() is not None for f in done)
+                if failed:
+                    # Repeated until both return: the other arm may send its
+                    # goal after an earlier stop.
+                    self._stop_arms()
+            if interrupted is not None:
+                raise interrupted
             for future in futures:
                 future.result()
+
+    def _stop_arms(self) -> None:
+        """Stop both arms after a command failed on either, so neither moves alone."""
+        for side, arm in self._arms.items():
+            try:
+                arm.stop()
+            except Exception:
+                self._logger.exception("Failed to stop the Tianji %s arm.", side)
 
     # Observation.
 
@@ -436,6 +480,7 @@ class TianjiEnv(gym.Env):
         """
         declared = self.observation_space["frames"]
         frames: dict[str, np.ndarray] = {}
+        display: dict[str, np.ndarray] = {}
         for camera in self._cameras:
             name = camera.name
             size = declared[name].shape[:2][::-1]
@@ -451,17 +496,21 @@ class TianjiEnv(gym.Env):
                     f"{_CAMERA_REOPEN_ATTEMPTS} attempts, each followed by a "
                     "reopen."
                 ) from exc
-            frames[name] = self._crop_frame(raw_frame, size)
-        if hasattr(self, "camera_player"):
-            self.camera_player.put_frame(frames)
+            # Camera backends deliver BGR, as the player shows it; policies
+            # and datasets expect RGB.
+            display[name] = self._crop_frame(raw_frame, size)
+            frames[name] = np.ascontiguousarray(display[name][..., ::-1])
+        if self.camera_player is not None:
+            self.camera_player.put_frame(display)
         return frames
 
     def close(self) -> None:
         """Release the cameras and disconnect the robot; safe after a failed init."""
         self._cameras = []
         try:
-            if hasattr(self, "camera_player"):
-                self.camera_player.stop()
+            if self.camera_player is not None:
+                player, self.camera_player = self.camera_player, None
+                player.stop()
         finally:
             if self.robot is not None:
                 robot, self.robot = self.robot, None

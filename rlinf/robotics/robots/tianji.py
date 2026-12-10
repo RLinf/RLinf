@@ -49,6 +49,7 @@ class TianjiRobot(Robot):
         backend: Optional[str] = None,
         arm_settings: Optional[Mapping[str, Mapping[str, Any]]] = None,
         arm_cameras: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        camera_node_rank: Optional[int] = None,
         worker_rank: int = 0,
         env_idx: int = 0,
     ) -> dict[str, Any]:
@@ -57,6 +58,8 @@ class TianjiRobot(Robot):
         Args:
             arm_settings: Per-side constructor settings for the arm backend,
                 e.g. ``{"left": {"trajectory_action": "..."}}``.
+            camera_node_rank: Node the wrist cameras are plugged into, which
+                need not be the node running the arm controllers.
         """
         from ..parts.arms import Arm
 
@@ -77,7 +80,9 @@ class TianjiRobot(Robot):
                 )
             }
             parts.update(
-                Camera.declare((arm_cameras or {}).get(side), node_rank=node_rank)
+                Camera.declare(
+                    (arm_cameras or {}).get(side), node_rank=camera_node_rank
+                )
             )
             groups[side] = PartGroup(**parts)
         return groups
@@ -97,7 +102,10 @@ class TianjiRobot(Robot):
         env_idx: int = 0,
         worker_rank: int = 0,
     ) -> "TianjiRobot":
-        """Compose a Marvin from its arm groups and head cameras."""
+        """Compose a Marvin from its arm groups and head cameras.
+
+        ``node_rank`` places the arms; ``camera_node_rank`` places every camera.
+        """
         return cls(
             **cls.build_arms(
                 robot_ip=robot_ip,
@@ -106,11 +114,32 @@ class TianjiRobot(Robot):
                 backend=backend,
                 arm_settings=arm_settings,
                 arm_cameras=arm_cameras,
+                camera_node_rank=camera_node_rank,
                 worker_rank=worker_rank,
                 env_idx=env_idx,
             ),
             **Camera.declare(cameras, node_rank=camera_node_rank),
         )
+
+    def disconnect(self) -> None:
+        """Latch shutdown on both arms, then tear down as usual.
+
+        Parts disconnect one after another, and each waits for its own
+        cancellation to be confirmed. Latching both first means a slow
+        teardown on one arm never delays stopping the other, or lets it
+        accept a goal in the meantime.
+        """
+        arms = [
+            self.child(side).child("arm")
+            for side in TIANJI_ARM_SIDES
+            if side in self.children
+        ]
+        try:
+            for arm in arms:
+                if arm.is_connected:
+                    arm.begin_disconnect()
+        finally:
+            super().disconnect()
 
 
 @dataclass
@@ -146,8 +175,8 @@ class TianjiConfig(RobotConfig):
     """Head camera backend. ``None`` uses :attr:`camera_type`."""
 
     controller_node_rank: Optional[int] = None
-    """Node rank where the arm parts run.
-    ``None`` co-locates them with the env worker."""
+    """Node rank where the arm parts run. ``None`` co-locates them with the
+    env worker. Cameras always stay on the env worker's node."""
 
     def __post_init__(self) -> None:
         """Validate and normalise the configuration."""
