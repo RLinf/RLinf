@@ -552,7 +552,7 @@ def get_model(cfg: DictConfig):
         and model_cfg.is_lora
         and model_cfg.get("lora_target_scope") == "cosmos3_moe_gen"
     ):
-        from rlinf.models.embodiment.cosmos3.tasks.rl import prepare_moe_gen_lora
+        from rlinf.models.embodiment.cosmos3.modules.lora import prepare_moe_gen_lora
 
         prepare_moe_gen_lora(model, model_cfg.lora_rank)
         return model
