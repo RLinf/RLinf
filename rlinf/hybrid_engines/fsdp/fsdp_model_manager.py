@@ -25,15 +25,6 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from transformers import AutoConfig, AutoModelForCausalLM
 
-# AutoModelForVision2Seq was renamed to AutoModelForImageTextToText in transformers >= 5.0
-try:
-    from transformers import AutoModelForVision2Seq
-except ImportError:
-    try:
-        from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
-    except ImportError:
-        AutoModelForVision2Seq = None
-
 from rlinf.config import SupportedModel, torch_dtype_from_precision
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
@@ -54,6 +45,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     get_lr_scheduler,
     gradient_reduction_group,
 )
+from rlinf.models import resolve_hf_auto_model_class
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
@@ -195,9 +187,10 @@ class FSDPModelManager:
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         device = torch.device(f"{Worker.torch_device_type}:{local_rank}")
 
+        trust_remote_code = bool(cfg.model.get("trust_remote_code", True))
         model_config = AutoConfig.from_pretrained(
             cfg.model.model_path,
-            trust_remote_code=True,
+            trust_remote_code=trust_remote_code,
             attn_implementation=resolve_attn_implementation(),
         )
 
@@ -217,19 +210,16 @@ class FSDPModelManager:
                 load_in_8bit=True,
             )
         else:
-            if (
-                AutoModelForVision2Seq is not None
-                and type(model_config) in AutoModelForVision2Seq._model_mapping.keys()
-            ):
-                auto_model_class = AutoModelForVision2Seq
-            else:
-                auto_model_class = AutoModelForCausalLM
-
+            auto_model_class = resolve_hf_auto_model_class(
+                model_config,
+                model_path=cfg.model.model_path,
+                trust_remote_code=trust_remote_code,
+            )
             model = auto_model_class.from_pretrained(
                 cfg.model.model_path,
                 torch_dtype=self.torch_dtype,
                 config=model_config,
-                trust_remote_code=True,
+                trust_remote_code=trust_remote_code,
             )
 
         if torch.distributed.is_initialized():

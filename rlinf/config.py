@@ -141,7 +141,6 @@ SupportedModel.WAN22_TI2V_5B = SupportedModel.register("wan22_ti2v_5b", force=Tr
 SupportedModel.QWEN2_5_VL_SFT = SupportedModel.register("qwen2.5_vl", force=True)
 SupportedModel.QWEN3_VL_SFT = SupportedModel.register("qwen3_vl", force=True)
 SupportedModel.QWEN3_VL_MOE_SFT = SupportedModel.register("qwen3_vl_moe", force=True)
-SupportedModel.QWEN3_5_SFT = SupportedModel.register("qwen3_5", force=True)
 SupportedModel.QWEN3_8 = SupportedModel.register("qwen3_8", force=True)
 SupportedModel.GR00T_N1D6 = SupportedModel.register("gr00t_n1d6", force=True)
 SupportedModel.DEEPSEEK_V3 = SupportedModel.register("deepseek_v3", force=True)
@@ -537,7 +536,7 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
     model_type = cfg.model.get("model_type")
     text_config = (
         hf_config.text_config
-        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_8")
+        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5")
         else hf_config
     )
 
@@ -834,6 +833,18 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        cfg.fsdp_config.activation_cpu_offload = bool(
+            cfg.fsdp_config.get("activation_cpu_offload", False)
+        )
+        if (
+            cfg.fsdp_config.activation_cpu_offload
+            and cfg.fsdp_config.strategy != "fsdp2"
+        ):
+            raise ValueError(
+                "fsdp_config.activation_cpu_offload=True requires "
+                "fsdp_config.strategy='fsdp2' (FSDP1 FlatParameter views would be "
+                f"offloaded as activations); got strategy={cfg.fsdp_config.strategy!r}."
+            )
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,
@@ -2740,6 +2751,15 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
         else:
             # set the val_check_interval to -1 if there is no eval data or is not set
             cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
+
+        eval_mode = cfg.actor.get("eval_mode", None)
+        if eval_mode is not None:
+            normalized_eval_mode = str(eval_mode).lower()
+            if normalized_eval_mode not in ("loss", "generate"):
+                raise ValueError(
+                    f"Unsupported actor.eval_mode={eval_mode!r}; "
+                    "expected 'loss' or 'generate'."
+                )
 
         model_type = cfg.actor.model.get("model_type", None)
         if SupportedModel(model_type) == SupportedModel.OPENPI:

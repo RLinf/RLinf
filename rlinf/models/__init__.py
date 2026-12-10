@@ -656,3 +656,42 @@ def get_model(cfg: DictConfig):
 def tag_vlm_subtree(model, is_vlm: bool):
     for n, m in model.named_modules():
         setattr(m, "_to_lora", is_vlm)
+
+
+def resolve_hf_auto_model_class(
+    hf_config,
+    *,
+    model_path: Optional[str] = None,
+    trust_remote_code: bool = True,
+):
+    """Resolve the HuggingFace AutoModel (or dynamic remote-code) class for ``hf_config``."""
+    import transformers
+
+    auto_image_text = getattr(transformers, "AutoModelForImageTextToText", None)
+    auto_vision2seq = getattr(transformers, "AutoModelForVision2Seq", None)
+    auto_causal_lm = transformers.AutoModelForCausalLM
+    auto_model = getattr(transformers, "AutoModel", None)
+
+    auto_map = getattr(hf_config, "auto_map", None) or {}
+    if trust_remote_code and auto_map:
+        for key, candidate in (
+            ("AutoModelForImageTextToText", auto_image_text),
+            ("AutoModelForVision2Seq", auto_vision2seq),
+            ("AutoModelForCausalLM", auto_causal_lm),
+            ("AutoModel", auto_model),
+        ):
+            if candidate is not None and key in auto_map:
+                return candidate
+        if "AutoModelForVision2Seq" in auto_map and model_path is not None:
+            from transformers.dynamic_module_utils import (
+                get_class_from_dynamic_module,
+            )
+
+            return get_class_from_dynamic_module(
+                auto_map["AutoModelForVision2Seq"], model_path
+            )
+
+    for candidate in (auto_image_text, auto_vision2seq):
+        if candidate is not None and type(hf_config) in candidate._model_mapping.keys():
+            return candidate
+    return auto_causal_lm

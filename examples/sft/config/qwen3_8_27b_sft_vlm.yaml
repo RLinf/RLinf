@@ -30,16 +30,14 @@ runner:
 
 data:
   type: vlm
-  # Supports "multimodal_sft" (OpenAI messages / ShareGPT conversations / QA
-  # in JSON, JSONL, or Parquet) and "robo2vlmsft" (Robo2VLM multiple-choice QA).
+  # Supports OpenAI messages, ShareGPT conversations, and QA in JSON/JSONL/Parquet.
   dataset_name: "multimodal_sft"
-  apply_chat_template: True
   use_chat_template: True
   # Set train_data_paths to null for eval-only mode
   train_data_paths: "/path/to/multimodal_sft/train.jsonl"
   val_data_paths: null
   # Optional root directory for resolving relative image paths in JSON/JSONL
-  image_root: null
+  data_root: null
   messages_key: "messages"
   conversations_key: "conversations"
   prompt_key: "prompt"
@@ -51,7 +49,6 @@ data:
   enable_thinking: True
   reasoning_effort: "low"
   max_prompt_length: 8192
-  max_seq_length: 8192
   lazy_loading: true
   num_workers: 8
 
@@ -67,14 +64,12 @@ actor:
   # "generate" runs greedy decoding + exact-match accuracy (for QA benchmarks).
   eval_mode: "loss"
   eval_max_new_tokens: 256
-  seed: 42
 
   model:
     model_type: "qwen3_8"
     precision: "bf16"
     model_path: "/path/to/Qwen3.8-27B" # https://huggingface.co/Qwen/Qwen3.8-27B
     trust_remote_code: True
-    is_lora: False
 
   optim:
     lr: 1.0e-5
@@ -86,18 +81,15 @@ actor:
     lr_scheduler: "cosine"
     total_training_steps: ${runner.max_steps}
     lr_warmup_steps: 50
+    # Host-resident FP32 master weights and moments avoid BF16 optimizer underflow.
+    streamed_adamw: True
 
   fsdp_config:
     strategy: "fsdp2"
     sharding_strategy: "full_shard"
     gradient_checkpointing: True
     gradient_checkpointing_use_reentrant: False
-    # Reduce-scatter each layer's gradient on every micro-batch to avoid holding
-    # unsharded 27B gradients across layers.
-    enable_gradient_accumulation: False
     activation_cpu_offload: False
-    use_liger_kernel: False
     mixed_precision:
       param_dtype: bf16
       reduce_dtype: fp32
-      buffer_dtype: fp32

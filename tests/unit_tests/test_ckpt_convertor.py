@@ -1110,10 +1110,9 @@ def test_qwen35_ffn_validation_uses_its_target_tp(dp_attention, ffn_size):
         Qwen35Convertor(cfg)
 
 
-def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
-    from types import SimpleNamespace
-
+def test_load_model_for_conversion_and_hf_auto_model_resolution(monkeypatch):
     import transformers
+    import transformers.dynamic_module_utils as dyn_mod
     from omegaconf import OmegaConf
 
     from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
@@ -1124,7 +1123,7 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
 
     def _make_fake_auto(kind: str):
         class _FakeAuto:
-            _model_mapping = {}
+            _model_mapping: dict = {}
 
             @classmethod
             def from_config(cls, config, **kwargs):
@@ -1133,30 +1132,21 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
 
         return _FakeAuto
 
+    fake_image_text = _make_fake_auto("image_text")
+    fake_vision2seq = _make_fake_auto("vision2seq")
+    fake_causal = _make_fake_auto("causal")
+    fake_auto = _make_fake_auto("auto")
+
     monkeypatch.setattr(
-        transformers,
-        "AutoModelForImageTextToText",
-        _make_fake_auto("image_text"),
-        raising=False,
+        transformers, "AutoModelForImageTextToText", fake_image_text, raising=False
     )
     monkeypatch.setattr(
-        transformers,
-        "AutoModelForVision2Seq",
-        _make_fake_auto("vision2seq"),
-        raising=False,
+        transformers, "AutoModelForVision2Seq", fake_vision2seq, raising=False
     )
     monkeypatch.setattr(
-        transformers,
-        "AutoModelForCausalLM",
-        _make_fake_auto("causal"),
-        raising=False,
+        transformers, "AutoModelForCausalLM", fake_causal, raising=False
     )
-    monkeypatch.setattr(
-        transformers,
-        "AutoModel",
-        _make_fake_auto("auto"),
-        raising=False,
-    )
+    monkeypatch.setattr(transformers, "AutoModel", fake_auto, raising=False)
 
     model_cfg = OmegaConf.create(
         {
@@ -1167,25 +1157,14 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
         }
     )
 
-    cases = [
-        (
-            {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"},
-            "image_text",
-        ),
-        (
-            {"AutoModelForVision2Seq": "modeling_custom.CustomVision2Seq"},
-            "vision2seq",
-        ),
-        (
-            {"AutoModel": "modeling_custom.CustomAuto"},
-            "auto",
-        ),
-        (
-            {},
-            "causal",
-        ),
-    ]
-    for auto_map, expected_kind in cases:
+    # 1. auto_map dispatches to exact AutoModel class and forwards dtype / trust_remote_code.
+    for auto_map, expected_kind in (
+        ({"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}, "image_text"),
+        ({"AutoModelForVision2Seq": "modeling_custom.CustomVision2Seq"}, "vision2seq"),
+        ({"AutoModelForCausalLM": "modeling_custom.CustomCausal"}, "causal"),
+        ({"AutoModel": "modeling_custom.CustomAuto"}, "auto"),
+        ({}, "causal"),
+    ):
         called.clear()
 
         class _RemoteConfig:
@@ -1200,3 +1179,86 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
         model = _load_model_for_conversion(model_cfg)
         assert called == [expected_kind]
         assert model.kind == expected_kind
+        assert model.kwargs["torch_dtype"] == torch.bfloat16
+        assert model.kwargs["trust_remote_code"] is True
+
+    # 2. Built-in VLM _model_mapping selects AutoModelForImageTextToText when auto_map is empty.
+    class _BuiltinVlmConfig:
+        auto_map = None
+
+    fake_image_text._model_mapping[_BuiltinVlmConfig] = object
+    called.clear()
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _BuiltinVlmConfig()),
+    )
+    builtin_model = _load_model_for_conversion(model_cfg)
+    assert called == ["image_text"]
+    assert builtin_model.kind == "image_text"
+
+    # 3. trust_remote_code=False ignores auto_map and falls back to AutoModelForCausalLM.
+    class _IgnoredRemoteConfig:
+        auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
+
+    called.clear()
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _IgnoredRemoteConfig()),
+    )
+    no_remote_cfg = OmegaConf.create({**model_cfg, "trust_remote_code": False})
+    no_remote_model = _load_model_for_conversion(no_remote_cfg)
+    assert called == ["causal"]
+    assert no_remote_model.kwargs["trust_remote_code"] is False
+
+    # 4. transformers >= 5 (AutoModelForVision2Seq removed): dynamic module resolution fallback.
+    class _DynVision2Seq(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.weight = torch.nn.Parameter(torch.ones(2, 2, dtype=torch.float32))
+
+    class _LegacyV2SConfig:
+        auto_map = {"AutoModelForVision2Seq": "modeling_custom.CustomVision2Seq"}
+
+    monkeypatch.setattr(transformers, "AutoModelForVision2Seq", None, raising=False)
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _LegacyV2SConfig()),
+    )
+    monkeypatch.setattr(
+        dyn_mod,
+        "get_class_from_dynamic_module",
+        lambda class_ref, model_path: _DynVision2Seq,
+    )
+    dyn_model = _load_model_for_conversion(model_cfg)
+    assert isinstance(dyn_model, _DynVision2Seq)
+    assert dyn_model.weight.dtype == torch.bfloat16
+
+    # 5. HF fallback rejects is_lora=True cleanly instead of crashing on merge_and_unload.
+    lora_cfg = OmegaConf.create({**model_cfg, "is_lora": True})
+    with pytest.raises(ValueError, match="is_lora=True"):
+        _load_model_for_conversion(lora_cfg)
+
+
+def test_save_state_dict_sharded_safetensors_handles_tied_weights(tmp_path):
+    from safetensors.torch import load_file
+
+    from rlinf.utils.ckpt_convertor.fsdp_convertor.utils import (
+        save_state_dict_sharded_safetensors,
+    )
+
+    shared = torch.randn(8, 4, dtype=torch.float32)
+    state_dict = {
+        "model.embed_tokens.weight": shared,
+        "lm_head.weight": shared,
+        "model.norm.weight": torch.ones(4, dtype=torch.float32),
+    }
+    save_state_dict_sharded_safetensors(state_dict, str(tmp_path), dtype=None)
+    shard_files = sorted(tmp_path.glob("*.safetensors"))
+    assert len(shard_files) == 1
+    loaded = load_file(str(shard_files[0]))
+    assert torch.equal(loaded["model.embed_tokens.weight"], shared)
+    assert torch.equal(loaded["lm_head.weight"], shared)

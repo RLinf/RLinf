@@ -58,7 +58,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.config import SupportedModel
-from rlinf.models import get_model
+from rlinf.models import get_model, resolve_hf_auto_model_class
 from rlinf.scheduler.cluster import load_user_extension_module
 
 from .utils import (
@@ -344,48 +344,36 @@ def _load_model_for_conversion(model_cfg: DictConfig):
     if model is not None:
         return model
 
-    import transformers
-    from transformers import AutoConfig, AutoModelForCausalLM
+    if model_cfg.get("is_lora", False):
+        raise ValueError(
+            "HF AutoModel fallback in convert_pt_to_hf does not support "
+            f"is_lora=True checkpoints (model_type={model_cfg.get('model_type')!r}, "
+            f"model_path={model_cfg.get('model_path')!r}); register a model builder "
+            "or convert a full-weight checkpoint."
+        )
 
-    auto_image_text = getattr(transformers, "AutoModelForImageTextToText", None)
-    auto_vision2seq = getattr(transformers, "AutoModelForVision2Seq", None)
-    auto_causal_lm = getattr(transformers, "AutoModelForCausalLM", AutoModelForCausalLM)
-    auto_model = getattr(transformers, "AutoModel", None)
+    from transformers import AutoConfig
 
     trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
     hf_config = AutoConfig.from_pretrained(
         model_cfg.model_path, trust_remote_code=trust_remote_code
     )
-    auto_map = getattr(hf_config, "auto_map", None) or {}
-    auto_model_cls = None
-    if trust_remote_code and auto_map:
-        for key, candidate in (
-            ("AutoModelForImageTextToText", auto_image_text),
-            ("AutoModelForVision2Seq", auto_vision2seq),
-            ("AutoModelForCausalLM", auto_causal_lm),
-            ("AutoModel", auto_model),
-        ):
-            if candidate is not None and key in auto_map:
-                auto_model_cls = candidate
-                break
-
-    if auto_model_cls is None:
-        for candidate in (auto_image_text, auto_vision2seq):
-            if (
-                candidate is not None
-                and type(hf_config) in candidate._model_mapping.keys()
-            ):
-                auto_model_cls = candidate
-                break
-        else:
-            auto_model_cls = auto_causal_lm
-
-    dtype = resolve_save_torch_dtype(model_cfg.get("precision", None))
-    return auto_model_cls.from_config(
+    auto_model_cls = resolve_hf_auto_model_class(
         hf_config,
-        torch_dtype=dtype,
+        model_path=model_cfg.model_path,
         trust_remote_code=trust_remote_code,
     )
+    dtype = resolve_save_torch_dtype(model_cfg.get("precision", None))
+    if hasattr(auto_model_cls, "from_config"):
+        return auto_model_cls.from_config(
+            hf_config,
+            torch_dtype=dtype,
+            trust_remote_code=trust_remote_code,
+        )
+    model = auto_model_cls(hf_config)
+    if dtype is not None:
+        model = model.to(dtype=dtype)
+    return model
 
 
 @hydra.main(

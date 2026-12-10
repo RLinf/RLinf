@@ -41,59 +41,44 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         SupportedModel.QWEN2_5_VL_SFT,
         SupportedModel.QWEN3_VL_SFT,
         SupportedModel.QWEN3_VL_MOE_SFT,
-        SupportedModel.QWEN3_5_SFT,
+        SupportedModel.QWEN3_5,
         SupportedModel.QWEN3_8,
     )
 
     def __init__(self, cfg: DictConfig):
-        super().__init__(cfg)
-        model_type = SupportedModel(self.cfg.actor.model.model_type)
-        is_qwen3_8 = model_type in (
-            SupportedModel.QWEN3_5_SFT,
-            SupportedModel.QWEN3_8,
-        )
-        self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", is_qwen3_8))
-        self._eval_mode = str(self.cfg.actor.get("eval_mode", "generate")).lower()
+        self._eval_mode = str(cfg.actor.get("eval_mode", "generate")).lower()
         if self._eval_mode not in ("loss", "generate"):
             raise ValueError(
                 f"Unsupported actor.eval_mode={self._eval_mode!r}; "
                 "expected 'loss' or 'generate'."
             )
-        self._eval_max_new_tokens = int(self.cfg.actor.get("eval_max_new_tokens", 128))
-
-        fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
+        fsdp_cfg = cfg.actor.get("fsdp_config", {})
         self._activation_cpu_offload = bool(
             fsdp_cfg.get("activation_cpu_offload", False)
         )
-        self._activation_cpu_offload_pin_memory = bool(
-            fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
-        )
-        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
-        self._activation_cpu_offload_gpu_limit_bytes = (
-            int(gpu_limit_gb * (1024**3)) if gpu_limit_gb > 0 else 0
-        )
-        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
-        self._activation_cpu_offload_pinned_pool_bytes = (
-            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
-            if pinned_pool_gb is not None
-            else None
-        )
-        self._activation_offload_pool: Any = None
+        fsdp_strategy = str(fsdp_cfg.get("strategy", "fsdp"))
+        if self._activation_cpu_offload and fsdp_strategy != "fsdp2":
+            raise ValueError(
+                "actor.fsdp_config.activation_cpu_offload=True requires "
+                f"strategy='fsdp2', got {fsdp_strategy!r}."
+            )
+        self._use_fp32_head = bool(cfg.actor.get("use_fp32_head", False))
+        self._eval_max_new_tokens = int(cfg.actor.get("eval_max_new_tokens", 128))
+        self._activation_offload_pool: PinnedActivationPool | None = None
+        super().__init__(cfg)
+
+    def _clear_activation_offload_pool(self) -> None:
+        if self._activation_offload_pool is not None:
+            self._activation_offload_pool.clear()
 
     def _activation_offload_context(self):
         if not (self._activation_cpu_offload and torch.is_grad_enabled()):
             return nullcontext()
-        pinned_pool = getattr(self, "_activation_offload_pool", None)
-        if self._activation_cpu_offload_pin_memory and pinned_pool is None:
-            pinned_pool = PinnedActivationPool(
-                max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
-            )
-            self._activation_offload_pool = pinned_pool
+        if self._activation_offload_pool is None:
+            self._activation_offload_pool = PinnedActivationPool()
         return activation_cpu_offload_context(
             enabled=True,
-            pin_memory=self._activation_cpu_offload_pin_memory,
-            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
-            pinned_pool=pinned_pool,
+            pinned_pool=self._activation_offload_pool,
         )
 
     def _prepare_multi_modal_inputs(
@@ -122,7 +107,12 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         with open(os.path.join(save_path, "data_state.json"), "w") as f:
             json.dump(state, f)
 
+    def offload_param_and_grad(self, offload_grad: bool = False) -> None:
+        self._clear_activation_offload_pool()
+        super().offload_param_and_grad(offload_grad=offload_grad)
+
     def save_checkpoint(self, save_path: str, step: int = 0):
+        self._clear_activation_offload_pool()
         super().save_checkpoint(save_path, step)
         if self._rank == 0:
             self._save_data_state(save_path)
@@ -242,20 +232,28 @@ class FSDPVlmSftWorker(FSDPSftWorker):
             return super().run_eval()
 
         assert self.eval_data_loader is not None, "eval_data_loader is not set"
+        self._clear_activation_offload_pool()
         eval_data_iter = iter(self.eval_data_loader)
         with self.worker_timer():
             self.model.eval()
-            total_loss = 0.0
-            num_batches = 0
+            total_loss_sum = 0.0
+            total_valid_tokens = 0
             with torch.no_grad():
                 for batch in eval_data_iter:
-                    loss, _ = self.get_train_model_output(batch)
-                    total_loss += float(loss.detach().item())
-                    num_batches += 1
-            metrics = {
-                "eval_loss": total_loss / max(1, num_batches),
+                    loss, valid_tokens = self._forward_train_loss(batch)
+                    if valid_tokens > 0:
+                        total_loss_sum += float(loss.detach().item()) * valid_tokens
+                        total_valid_tokens += valid_tokens
+            reduced = all_reduce_dict(
+                {
+                    "loss_sum": total_loss_sum,
+                    "valid_tokens": float(total_valid_tokens),
+                },
+                op=torch.distributed.ReduceOp.SUM,
+            )
+            return {
+                "eval_loss": reduced["loss_sum"] / max(1.0, reduced["valid_tokens"]),
             }
-            return all_reduce_dict(metrics, op=torch.distributed.ReduceOp.AVG)
 
     def get_eval_model_output(self, batch: dict[str, Any]):
         # handle the input batch
@@ -306,10 +304,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         # eval model return the correct number of answers
         return correct
 
-    def get_train_model_output(
-        self, batch: dict[str, Any]
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
-        # handle the input batch
+    def _forward_train_loss(self, batch: dict[str, Any]) -> tuple[torch.Tensor, int]:
         input_ids = batch["prompt"].to(self.device)
         attention_mask = batch["attention_mask"].to(self.device, dtype=torch.long)
         multi_modal_inputs = self._prepare_multi_modal_inputs(
@@ -320,6 +315,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         labels = input_ids.detach().clone().masked_fill(~attention_mask.bool(), -100)
         # label_mask masks prompt/non-assistant tokens so loss is computed only on targets
         labels = labels.masked_fill(label_mask, -100)
+        valid_tokens = int((labels[:, 1:] != -100).sum().item())
 
         lm_head = (
             resolve_chunked_fp32_lm_head(self.model) if self._use_fp32_head else None
@@ -343,4 +339,10 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                     **multi_modal_inputs,
                 )
                 loss = outputs.loss
+        return loss, valid_tokens
+
+    def get_train_model_output(
+        self, batch: dict[str, Any]
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        loss, _ = self._forward_train_loss(batch)
         return loss, {"loss": loss.detach().item()}
