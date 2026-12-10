@@ -266,10 +266,10 @@ EXPO 让冻结的 π₀.₅ 提出候选动作，再从原动作和微调后的�
 ManiSkill 末端预插入（1 mm）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2a9dbf4f09f869b56608acbb7e7e47f928d84800/pic/expo_preinsert_eval_first_50k.png
-   :alt: 从冻结的 SFT 模型到 EXPO 前 5 万次 critic 更新的评测成功率
+.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/2c14949a6d7390811c733de63f9524edfb4053f6/pic/expo_preinsert_eval_first_100k_five_seeds.png
+   :alt: 冻结的 SFT 模型及 EXPO 每 2 万次 critic 更新后的评测成功率
    :width: 100%
 
-   环境种子为 2026，每个点在 10 个环境中各评测 5 个回合。起点为冻结的 SFT 模型，50 个回合中成功 30 次（60%）。此后每 1 万次 critic 更新取一个点，到 5 万次时 EXPO 成功 37 次（74%）。
+   各点均使用相同的 5 个环境种子，每个种子评测 10 个回合。冻结的 SFT 模型在 50 个回合中成功 20 次（40%）。EXPO 的成功率在 4 万次 critic 更新时达到 60%，8 万次时回落到 44%，10 万次时为 78%（39/50），比 SFT 高 38 个百分点。
 
-独立评测对两个模型使用相同的 5 个环境种子，每个种子跑 10 个回合。冻结的 π₀.₅ SFT 模型在 50 个回合中成功 20 次（40%）。经过 80 万次 critic 更新的 EXPO 成功 36 次（72%），提高了 32 个百分点。
+在同一组种子上评测 80 万次更新的 checkpoint，两次成功率分别为 72%（36/50）和 78%（39/50）。
