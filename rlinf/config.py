@@ -733,6 +733,28 @@ def validate_muon_config(
             )
 
 
+def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
+    """Validate and normalize ``fsdp_config.gradient_checkpointing_ratio``.
+
+    ``None`` defaults to ``1.0`` (full checkpointing). Non-null values must be
+    finite numbers in ``(0.0, 1.0]``.
+    """
+    if raw_ratio is None:
+        return 1.0
+    if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)):
+        raise ValueError(
+            "fsdp_config.gradient_checkpointing_ratio must be a float in "
+            f"(0.0, 1.0], got {raw_ratio!r}."
+        )
+    ratio = float(raw_ratio)
+    if not math.isfinite(ratio) or not (0.0 < ratio <= 1.0):
+        raise ValueError(
+            "fsdp_config.gradient_checkpointing_ratio must be in (0.0, 1.0], "
+            f"got {raw_ratio!r}."
+        )
+    return ratio
+
+
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
@@ -839,6 +861,18 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        ckpt_ratio = validate_gradient_checkpointing_ratio(
+            cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
+        )
+        if ckpt_ratio < 1.0 and not bool(
+            cfg.fsdp_config.get("gradient_checkpointing", False)
+        ):
+            logging.warning(
+                "fsdp_config.gradient_checkpointing_ratio=%s has no effect when "
+                "fsdp_config.gradient_checkpointing is False.",
+                ckpt_ratio,
+            )
+        cfg.fsdp_config.gradient_checkpointing_ratio = ckpt_ratio
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,
