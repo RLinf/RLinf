@@ -114,6 +114,13 @@
      - ✓
      - —
      - :doc:`UR5e 指南 <embodied/ur5e>`
+   * - 天机 Marvin M6
+     - ✓
+     - —
+     - —
+     - —
+     - 仅环境（需自定义配置）
+     - :doc:`天机 Marvin M6 指南 <embodied/tianji>`
    * - XSquare Turtle2
      - ✓
      - —
@@ -210,6 +217,12 @@
       :link-type: doc
 
       在 Robbyant R2 轮式人形机器人上运行硬件检查、全身 PICO VR 遥操作与关节到达 RL。
+
+   .. grid-item-card:: 天机 Marvin M6
+      :link: embodied/tianji
+      :link-type: doc
+
+      通过 ROS 2 ``ros2_control`` 接入两条 7 自由度机械臂，运行硬件检查，并配置双臂关节到达任务。
 
    .. grid-item-card:: XSquare Turtle2
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/xsquare_turtle2_arm_small.jpg

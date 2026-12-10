@@ -157,6 +157,13 @@ jobs:
           export RLINF_ROBOT_MOCKS=1
           rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
 
+      - name: Tianji Reach SAC mock-robot test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/tianji_mock_sac_mlp_reach.yaml
+
       - name: Clean up
         if: always()
         run: |
