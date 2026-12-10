@@ -268,8 +268,8 @@ ManiSkill 末端预插入（1 mm）
 
 独立评测对两个模型使用相同的 5 个环境种子，每个种子跑 10 个回合。冻结的 π₀.₅ SFT 模型在 50 个回合中成功 20 次（40%）。经过 80 万次 critic 更新的 EXPO 成功 36 次（72%），提高了 32 个百分点。
 
-.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/9255e43287cf1a3fc99e3dbf4a8aca99fc676d20/pic/expo_preinsert_success.png
-   :alt: ManiSkill 末端预插入任务中，EXPO 训练和定期评测的成功率随 critic 更新次数的变化
+.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/dc33b850142b197f8aa064fbdcac87fd53a203e6/pic/expo_preinsert_eval_50k.png
+   :alt: EXPO 每 5 万次 critic 更新的评测成功率，以及训练前的 SFT 和 80 万次更新后 EXPO 的五种子评测结果
    :width: 100%
 
-   左图显示训练成功率，平滑曲线取最近 20 个记录点的均值。右图是定期评测结果，环境种子为 2026，每次评测 50 个回合。第 69 万和第 74 万次 critic 更新后，评测成功率均达到峰值 84%，最后一次评测为 80%。
+   菱形标出训练前的 SFT 和训练结束后的 EXPO 在 5 个环境种子上的独立评测结果。折线每隔 5 万次 critic 更新取一个点，每次用环境种子 2026 评测 50 个回合，5 万次时成功率为 74%，80 万次时为 80%。完整日志每 1 万次更新记录一次评测，第 69 万和第 74 万次更新时均达到峰值 84%。

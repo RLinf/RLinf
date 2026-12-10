@@ -268,8 +268,8 @@ ManiSkill EEF preinsert (1 mm)
 
 An independent evaluation used the same five environment seeds for both policies, with 10 episodes per seed. After 800,000 critic updates, EXPO succeeded in 36/50 episodes (72%), up 32 percentage points from 20/50 (40%) for the frozen π₀.₅ SFT policy.
 
-.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/9255e43287cf1a3fc99e3dbf4a8aca99fc676d20/pic/expo_preinsert_success.png
-   :alt: EXPO training and periodic evaluation success rates over 800,000 critic updates on ManiSkill EEF preinsert
+.. figure:: https://raw.githubusercontent.com/lancel-nv/RLinf/dc33b850142b197f8aa064fbdcac87fd53a203e6/pic/expo_preinsert_eval_50k.png
+   :alt: EXPO evaluation success every 50,000 critic updates, with five-seed results for SFT at zero and EXPO at 800,000 updates
    :width: 100%
 
-   The left panel shows training success and its trailing 20-point mean. Periodic evaluations on the right used environment seed 2026 and 50 episodes per point. The success rate peaked at 84% after 690,000 and 740,000 critic updates and ended at 80%.
+   Diamonds mark the independent five-seed evaluations. The line shows one 50-episode evaluation with environment seed 2026 every 50,000 critic updates, from 74% at 50,000 to 80% at 800,000. In the full log, recorded every 10,000 updates, success peaked at 84% at 690,000 and 740,000.
