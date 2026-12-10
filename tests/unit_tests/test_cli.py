@@ -2737,3 +2737,130 @@ def test_hydra_quoting_for_special_chars_in_log_dir_and_robocasa365_eval(
     rc_eval = CATALOG.resolve("robocasa365_opendrawer_ppo_openpi", RecipeMode.EVAL)
     rc_plan = PLANNER.build_plan(rc_eval, base_env={}, python_executable=sys.executable)
     assert rc_plan.env.get("NUMBA_DISABLE_JIT") == "1"
+
+
+def test_cli_install_dir_flag_and_env_subcommands(tmp_path, monkeypatch):
+    monkeypatch.setenv("_RLINF_ENV_DELEGATED", "1")
+    root = RecipeCatalog.find_repo_root()
+
+    # 1. rlinf install --dir maps training venv to <dir>/venv
+    out = io.StringIO()
+    err = io.StringIO()
+    install_root = tmp_path / "rlinf-root"
+    rc = main(
+        ["install", "embodied", "--dir", str(install_root), "--dry-run"],
+        repo_root=root,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 0, err.getvalue()
+    assert f"--venv {install_root / 'venv'}" in out.getvalue()
+
+    # Passing both --dir and --venv must fail cleanly
+    err_both = io.StringIO()
+    rc_both = main(
+        [
+            "install",
+            "embodied",
+            "--dir",
+            str(install_root),
+            "--venv",
+            ".venv",
+            "--dry-run",
+        ],
+        repo_root=root,
+        stream=io.StringIO(),
+        err_stream=err_both,
+    )
+    assert rc_both == 2
+    assert "Cannot pass both '--dir' and '--venv'" in err_both.getvalue()
+
+    # 2. rlinf env install / list / doctor under the same --dir
+    env_src = tmp_path / "cli_box"
+    env_src.mkdir()
+    (env_src / "manifest.yaml").write_text(
+        "name: cli_unit_box\nmode: session\nruntime: venv\n",
+        encoding="utf-8",
+    )
+
+    out_inst = io.StringIO()
+    err_inst = io.StringIO()
+    rc_inst = main(
+        ["env", "install", str(env_src), "--dir", str(install_root)],
+        repo_root=root,
+        stream=out_inst,
+        err_stream=err_inst,
+    )
+    assert rc_inst == 0, err_inst.getvalue()
+    assert "Installed cli_unit_box" in out_inst.getvalue()
+    assert "Verify [PASS]" in out_inst.getvalue()
+
+    out_list = io.StringIO()
+    rc_list = main(
+        ["env", "list", "--dir", str(install_root), "--json"],
+        repo_root=root,
+        stream=out_list,
+        err_stream=io.StringIO(),
+    )
+    assert rc_list == 0
+    assert "cli_unit_box" in json.loads(out_list.getvalue())["envs"]
+
+    out_doc = io.StringIO()
+    rc_doc = main(
+        ["env", "doctor", "cli_unit_box", "--dir", str(install_root)],
+        repo_root=root,
+        stream=out_doc,
+        err_stream=io.StringIO(),
+    )
+    assert rc_doc == 0
+    assert "ready via runtime=venv" in out_doc.getvalue()
+
+    # Unknown env produces a clean CLI error (exit 2), not a raw traceback.
+    err_unknown = io.StringIO()
+    rc_unknown = main(
+        ["env", "install", "nonexistent_env_xyz", "--dir", str(install_root)],
+        repo_root=root,
+        stream=io.StringIO(),
+        err_stream=err_unknown,
+    )
+    assert rc_unknown == 2
+    assert "error:" in err_unknown.getvalue()
+
+
+def test_cli_env_delegation_accepts_path_venv_and_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("_RLINF_ENV_DELEGATED", raising=False)
+    root = RecipeCatalog.find_repo_root()
+
+    fake_dir = tmp_path / "custom-dir"
+    fake_dir.mkdir()
+    (fake_dir / "venv").symlink_to(Path(sys.prefix))
+
+    out_dir = io.StringIO()
+    err_dir = io.StringIO()
+    rc_dir = main(
+        ["env", "list", "--dir", str(fake_dir), "--json"],
+        repo_root=root,
+        stream=out_dir,
+        err_stream=err_dir,
+    )
+    assert rc_dir == 0, err_dir.getvalue()
+    assert "envs" in json.loads(out_dir.getvalue())
+
+    out_venv = io.StringIO()
+    err_venv = io.StringIO()
+    rc_venv = main(
+        [
+            "env",
+            "list",
+            "--dir",
+            str(fake_dir),
+            "--venv",
+            str(fake_dir / "venv"),
+            "--json",
+        ],
+        repo_root=root,
+        stream=out_venv,
+        err_stream=err_venv,
+    )
+    assert rc_venv == 0, err_venv.getvalue()
+    assert "envs" in json.loads(out_venv.getvalue())

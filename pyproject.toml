@@ -63,10 +63,9 @@ dependencies = [
     # Codecs for `env.obs_compression` (Env -> Rollout observation transfer)
     "lz4",
     "zstandard",
-    # Direct dependencies for the shared HTTP rollout client
+    # Direct dependencies for HTTP/WS transport and rollout clients
     "aiohttp",
     "requests",
-    # MessagePack wire format for the HTTP rollout workers
     "msgpack>=1.0,<2",
 
     # Logging

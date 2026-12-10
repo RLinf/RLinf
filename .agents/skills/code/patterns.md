@@ -27,6 +27,7 @@ Flag:
 - A new flag or config key whose only job is to switch one feature's path on.
 - A copy of an existing function or class with a few lines changed for the new case, instead of a parameter or hook on the original.
 - Two code paths that do the same thing for two backends.
+- A backwards-compatibility dual path (`if new_cfg: new_abstraction() else: legacy_path()`) that keeps an old code path alive beside its replacement instead of migrating existing callers onto the single new interface.
 
 Ask for a method on the component that owns the behavior, a registry entry, a field on the existing spec or config, or a subclass hook. When a special case is truly unavoidable, it has one owner and one name, and a comment says why.
 
@@ -77,7 +78,7 @@ Expect validation at the boundaries, once: user config in `rlinf/config.py` (`bu
 Flag:
 
 - `hasattr`, `getattr(x, "y", None)`, or `isinstance` ladders for attributes and types the caller always provides.
-- Replacing direct member access (`obj.attr`) with `getattr`/`hasattr` or adding fallback guards in product code so incomplete mocks or stubs in tests pass; fix the test to construct the real object or satisfy its contract instead.
+- Replacing direct member access (`obj.attr`) with `getattr`/`hasattr`, or adding fallback branches, adapter shims, or relaxed signatures in product code so incomplete mocks, stubs, or legacy tests keep passing; update the test to construct the real object or satisfy the current contract instead.
 - `if x is None` for values that cannot be `None`, and defaults that hide a missing or wrong config.
 - `try: ... except Exception:` that logs and continues in a wrong state, and bare `except` or `except: pass`.
 - Retries, sleeps, or fallbacks for failures the PR never demonstrates.

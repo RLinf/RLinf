@@ -30,6 +30,7 @@ from ray.cloudpickle import Pickler as CloudPickler
 from torch.multiprocessing.reductions import reduce_tensor
 
 from ..cluster.utils import (
+    TensorPlaceholder,
     pack_dataclass_tensors,
     unpack_dataclass_tensors,
 )
@@ -39,6 +40,8 @@ from ..manager import (
     NetEmulationManager,
     WorkerInfo,
 )
+from ..transport.codec import BinaryFrameCodec
+from ..transport.direct import IPCDirectChannel
 from ..worker import Worker, WorkerAddress
 from .async_work import AsyncFuncWork, AsyncWork, PeerCommunicationError
 from .tensor_buffer_pool import BufferLease
@@ -46,6 +49,52 @@ from .tensor_compression import TensorCompressionWireMetadata
 
 if TYPE_CHECKING:
     from .collective import Collective
+
+_PKL_MAGIC = b"PKL1"
+_RLF_MAGIC = b"RLF1"
+_COLLECTIVE_WIRE_CODEC = BinaryFrameCodec(compression="none", strict_types=True)
+_COLLECTIVE_WIRE_CODEC.register_dataclass(TensorCompressionWireMetadata)
+_COLLECTIVE_WIRE_CODEC.register_dataclass(TensorPlaceholder)
+
+
+def _pack_collective_ipc_handle(tensor: torch.Tensor) -> Any:
+    """Prefer zero-pickle IPC handle dicts; fall back to ``reduce_tensor`` for non-CUDA."""
+    try:
+        return IPCDirectChannel.pack_tensor(tensor)
+    except TypeError:
+        return reduce_tensor(tensor)
+
+
+def _unpack_collective_ipc_handle(
+    handle: Any,
+    target_device: torch.device | int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Restore an IPC handle created by :func:`_pack_collective_ipc_handle`."""
+    if (
+        isinstance(handle, dict)
+        and "storage_handle" in handle
+        or (isinstance(handle, dict) and handle.get("empty") is True)
+    ):
+        dev = (
+            torch.device(f"{Worker.torch_device_type}:{target_device}")
+            if isinstance(target_device, int)
+            else target_device
+        )
+        return IPCDirectChannel.unpack_tensor(handle, dev, out=out)
+    remote_tensor_func, remote_tensor_args = handle
+    remote_tensor = remote_tensor_func(*remote_tensor_args)
+    try:
+        if out is not None:
+            out.copy_(remote_tensor)
+            Worker.torch_platform.current_stream().synchronize()
+            return out
+        cloned = remote_tensor.clone().detach().to(target_device)
+        Worker.torch_platform.current_stream().synchronize()
+        return cloned
+    finally:
+        del remote_tensor
 
 
 @dataclass
@@ -1249,12 +1298,21 @@ class CollectiveGroup:
             return self._recv(tensor, device=device, comm_id=comm_id)
 
     def _send(
-        self, tensor: torch.Tensor, device: str, comm_id: int, async_op: bool = False
+        self,
+        tensor: torch.Tensor,
+        device: str,
+        comm_id: int,
+        async_op: bool = False,
+        sync_ack: bool = False,
     ):
         """Wrap the actual send operation to hide internal API changes."""
         channel_id = comm_id % CollectiveGroup.POOL_SIZE
         return self._mc_group.send(
-            tensor=tensor, device=device, channel_id=channel_id, async_op=async_op
+            tensor=tensor,
+            device=device,
+            channel_id=channel_id,
+            async_op=async_op,
+            sync_ack=sync_ack,
         )
 
     def _recv(
@@ -1940,37 +1998,50 @@ class CollectiveGroup:
         return broadcast_tensors
 
     def _object_to_tensor(self, obj: Any, device: str):
-        """Convert an object to tensor.
+        """Convert an object to a byte tensor, preferring zero-pickle RLF1 encoding.
 
-        This is modified version of dist.distributed_c10d._object_to_tensor that removes the group argument.
+        Structured metadata, primitive containers, tensors, arrays, and registered
+        dataclasses are serialized via :class:`BinaryFrameCodec` without pickle.
+        Arbitrary user Python objects fall back to ``pickle`` / ``cloudpickle``.
         """
-        f = io.BytesIO()
+        raw: bytearray | bytes
         try:
-            Pickler(f).dump(obj)
-        except Exception:
-            CloudPickler(f).dump(obj)
-        byte_storage = torch.ByteStorage._from_buffer(f.getvalue())  # type: ignore[attr-defined]
-        # Do not replace `torch.ByteTensor` or `torch.LongTensor` with torch.tensor and specifying dtype.
-        # Otherwise, it will casue 100X slowdown.
-        # See: https://github.com/pytorch/pytorch/issues/65696
-        byte_tensor = torch.ByteTensor(byte_storage).to(device)
+            raw = _COLLECTIVE_WIRE_CODEC.encode(obj)
+        except (TypeError, ValueError, OverflowError):
+            f = io.BytesIO()
+            f.write(_PKL_MAGIC)
+            try:
+                Pickler(f).dump(obj)
+            except Exception:
+                f.seek(len(_PKL_MAGIC))
+                f.truncate()
+                CloudPickler(f).dump(obj)
+            raw = bytearray(f.getvalue())
+        byte_tensor = torch.frombuffer(raw, dtype=torch.uint8)
+        if device != "cpu":
+            byte_tensor = byte_tensor.to(device)
         local_size = torch.LongTensor([byte_tensor.numel()]).to(device)
         return byte_tensor, local_size
 
     def _tensor_to_object(self, tensor: torch.Tensor, tensor_size: torch.Tensor):
-        """Convert a tensor back to the object.
-
-        This is modified version of dist.distributed_c10d._tensor_to_object that removes the group argument.
-        """
-        tensor = tensor.cpu()
-        buf = tensor.numpy().tobytes()[:tensor_size]
+        """Convert a byte tensor back to the original Python object."""
+        tensor_cpu = tensor.cpu().contiguous().reshape(-1)
+        size = int(tensor_size.item())
+        if size >= 4:
+            mv = memoryview(tensor_cpu.numpy()).cast("B")[:size]
+            magic = bytes(mv[:4])
+            if magic == _RLF_MAGIC:
+                return _COLLECTIVE_WIRE_CODEC.decode(mv)
+            if magic == _PKL_MAGIC:
+                return Unpickler(io.BytesIO(mv[4:])).load()
+        buf = tensor_cpu.numpy().tobytes()[:size]
         return Unpickler(io.BytesIO(buf)).load()
 
     def _send_single_tensor_via_ipc(
         self, tensor: torch.Tensor, comm_id: int, async_op: bool = False
     ):
         """For handling same device send/recv in send_tensor."""
-        handle = reduce_tensor(tensor)
+        handle = _pack_collective_ipc_handle(tensor)
         self._logger.debug(
             f"Sending tensor via IPC from worker {self._cur_worker_address.get_name()}"
         )
@@ -1991,6 +2062,7 @@ class CollectiveGroup:
             torch.tensor(0, dtype=torch.long, device="cpu"),
             device=CollectiveGroup.CPU,
             comm_id=comm_id,
+            sync_ack=True,
         )
         Worker.torch_platform.ipc_collect()
 
@@ -2015,11 +2087,7 @@ class CollectiveGroup:
             )
             self._recv(handle_tensor, CollectiveGroup.CPU, comm_id)
             handle = self._tensor_to_object(handle_tensor, handle_tensor_size)
-            remote_tensor_func, remote_tensor_args = handle
-            remote_tensor = remote_tensor_func(*remote_tensor_args)
-            tensor.copy_(remote_tensor)
-            Worker.torch_platform.current_stream().synchronize()
-            del remote_tensor
+            _unpack_collective_ipc_handle(handle, tensor.device, out=tensor)
             zero_tensor = torch.tensor(0, dtype=torch.long, device="cpu")
             self._recv(zero_tensor, CollectiveGroup.CPU, comm_id)
             Worker.torch_platform.ipc_collect()
@@ -2065,7 +2133,7 @@ class CollectiveGroup:
             )
             if peer_device == tensor_device:
                 # The peer worker is on the same device, so we need to use CUDA IPC to send the tensors
-                handle = reduce_tensor(tensor)
+                handle = _pack_collective_ipc_handle(tensor)
                 self._send_object(
                     handle,
                     comm_id=comm_id,
@@ -2075,6 +2143,7 @@ class CollectiveGroup:
                     torch.tensor(0, dtype=torch.long, device="cpu"),
                     CollectiveGroup.CPU,
                     comm_id=comm_id,
+                    sync_ack=True,
                 )
                 Worker.torch_platform.ipc_collect()
             else:
@@ -2114,11 +2183,7 @@ class CollectiveGroup:
             if peer_device == tensor_device:
                 # The peer worker is on the same device, so we need to use CUDA IPC to send the tensors
                 handle = self._recv_object(comm_id)
-                remote_tensor_func, remote_tensor_args = handle
-                remote_tensor = remote_tensor_func(*remote_tensor_args)
-                tensor.copy_(remote_tensor)
-                Worker.torch_platform.current_stream().synchronize()
-                del remote_tensor
+                _unpack_collective_ipc_handle(handle, tensor.device, out=tensor)
                 zero_tensor = torch.tensor(0, dtype=torch.long, device="cpu")
                 self._recv(zero_tensor, CollectiveGroup.CPU, comm_id)
                 Worker.torch_platform.ipc_collect()
@@ -2138,7 +2203,7 @@ class CollectiveGroup:
         async_op: bool = False,
     ) -> Optional[AsyncWork]:
         """Handle same device send/recv in _send_tensor_list."""
-        tensor_handles = [reduce_tensor(tensor) for tensor in tensors]
+        tensor_handles = [_pack_collective_ipc_handle(tensor) for tensor in tensors]
         self._logger.debug(
             f"Sending {len(tensor_handles)} tensors via IPC from worker {self._cur_worker_address.get_name()}"
         )
@@ -2163,6 +2228,7 @@ class CollectiveGroup:
             torch.tensor(0, dtype=torch.long, device="cpu"),
             device=CollectiveGroup.CPU,
             comm_id=comm_id,
+            sync_ack=True,
         )
         Worker.torch_platform.ipc_collect()
 
@@ -2188,18 +2254,10 @@ class CollectiveGroup:
             comm_id=comm_id,
         )
         tensor_handles = self._tensor_to_object(handles_tensor, handles_tensor_size)
-
-        remote_tensors = [
-            rebuild_func(*rebuild_args)
-            for (rebuild_func, rebuild_args) in tensor_handles
-        ]
+        cur_dev = Worker.torch_platform.current_device()
         tensors = [
-            tensor.clone().detach().to(Worker.torch_platform.current_device())
-            for tensor in remote_tensors
+            _unpack_collective_ipc_handle(handle, cur_dev) for handle in tensor_handles
         ]
-
-        Worker.torch_platform.current_stream().synchronize()
-        remote_tensors.clear()
         zero_tensor = torch.tensor(0, dtype=torch.long, device="cpu")
         self._recv(zero_tensor, CollectiveGroup.CPU, comm_id)
         Worker.torch_platform.ipc_collect()

@@ -29,6 +29,7 @@ from typing import Any, Sequence, TextIO
 
 from .catalog import RecipeCatalog, RecipeFamily, RecipeMode, RecipeSpec
 from .doctor import EnvironmentDoctor
+from .env import EnvCLI
 from .installer import EnvironmentInstaller
 from .launcher import LaunchPlanner, VenvResolver
 from .shell import ShellHookManager
@@ -153,6 +154,11 @@ class RLinfCLI:
             "--venv", help="Virtual environment directory (default: .venv)."
         )
         install_parser.add_argument(
+            "--dir",
+            dest="install_dir",
+            help="Unified RLinf root directory (places training venv at <dir>/venv).",
+        )
+        install_parser.add_argument(
             "--platform",
             help="Hardware platform (nvidia, amd, ascend, musa, kunlun, biren, metax).",
         )
@@ -226,6 +232,8 @@ class RLinfCLI:
             action="store_true",
             help="Skip installing the rlinf shell hook into your shell rc file.",
         )
+
+        EnvCLI.register_subparser(subparsers)
 
         use_parser = subparsers.add_parser(
             "use",
@@ -632,12 +640,22 @@ class RLinfCLI:
             self._out.flush()
             return 0
 
+        if args.install_dir is not None and args.venv is not None:
+            raise ValueError(
+                "Cannot pass both '--dir' and '--venv' to 'rlinf install'."
+            )
+        resolved_venv = (
+            str(Path(args.install_dir) / "venv")
+            if args.install_dir is not None
+            else args.venv
+        )
+
         plan = installer.build_plan(
             target=args.target,
             model=args.model,
             env=args.env,
             engine=args.engine,
-            venv=args.venv,
+            venv=resolved_venv,
             platform=args.platform,
             python_version=args.python_version,
             torch_version=args.torch_version,
@@ -866,6 +884,13 @@ class RLinfCLI:
 
         handlers = {
             "install": self._handle_install,
+            "env": lambda a, _extra: EnvCLI.handle(
+                a,
+                raw_env_args=raw_args[1:],
+                repo_root=self._repo_root,
+                stream=self._out,
+                err_stream=self._err,
+            ),
             "use": self._handle_use,
             "shell-init": self._handle_shell_init,
             "list": self._handle_list,

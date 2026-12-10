@@ -25,6 +25,10 @@
      - 多轮 Agent 任务的控制面、数据面分离设计。
    * - :doc:`集合通信 <../collective>`
      - 集合通信操作与异步工作句柄。
+   * - :doc:`HTTP 高性能传输 <../http_transport>`
+     - 零 pickle HTTP 传输层与自动 SHM、TCP、IPC、CCL 升级机制。
+   * - :doc:`环境运行时 <../env_runtime>`
+     - 统一环境池、隔离驱动与常驻预热服务架构。
 
 .. toctree::
    :hidden:
@@ -37,3 +41,5 @@
    Trajectory Collector <../trajectory_collector>
    Session Server 架构 <../session_server_architecture>
    集合通信 <../collective>
+   HTTP 高性能传输 <../http_transport>
+   环境运行时 <../env_runtime>

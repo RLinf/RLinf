@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import fcntl
 import logging
 import os
+import socket
+import struct
 import threading
 from datetime import timedelta
 from typing import Optional
@@ -23,6 +26,7 @@ import torch.distributed as dist
 from torch.torch_version import TorchVersion
 
 from ..hardware import AcceleratorType, AcceleratorUtil
+from ..transport.cpu_group import CPUTensorChannel, CPUTensorGroup
 from .async_work import AsyncCollWork, AsyncWork
 from .collective_group import (
     CollectiveGroup,
@@ -55,6 +59,51 @@ def _empty_pinned(
     if buffer.is_pinned():
         return buffer
     return torch.empty(shape, dtype=dtype).pin_memory(device_type)
+
+
+def _get_interface_ipv4(ifname: str) -> Optional[str]:
+    """Return the IPv4 address bound to network interface ``ifname``, or ``None``."""
+    if not ifname or not hasattr(fcntl, "ioctl"):
+        return None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = fcntl.ioctl(
+            sock.fileno(),
+            0x8915,  # SIOCGIFADDR
+            struct.pack("256s", ifname[:15].encode("utf-8")),
+        )
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _resolve_local_ip(group_info: Optional[CollectiveGroupInfo], rank: int) -> str:
+    """Resolve the local IP address for CPU transport listeners.
+
+    Honors ``GLOO_SOCKET_IFNAME`` and ``RLINF_COMM_NET_DEVICES`` when set,
+    then falls back to the worker's advertised ``node_ip`` and finally loopback.
+    """
+    for env_var in ("GLOO_SOCKET_IFNAME", "RLINF_COMM_NET_DEVICES"):
+        raw = os.environ.get(env_var, "").strip()
+        if not raw:
+            continue
+        for candidate in (part.strip() for part in raw.split(",")):
+            if not candidate or candidate.startswith("^"):
+                continue
+            ip = _get_interface_ipv4(candidate)
+            if ip:
+                return ip
+    if (
+        group_info is not None
+        and hasattr(group_info, "workers")
+        and 0 <= rank < len(group_info.workers)
+    ):
+        worker_ip = getattr(group_info.workers[rank], "node_ip", None)
+        if worker_ip:
+            return str(worker_ip)
+    return "127.0.0.1"
 
 
 class MultiChannelProcessGroup:
@@ -140,9 +189,10 @@ class MultiChannelProcessGroup:
         self._collective_accel_ccl_process_groups: list[dist.ProcessGroup] = [
             None for _ in range(num_channels)
         ]
-        self._collective_gloo_process_groups: list[dist.ProcessGroup] = [
-            None for _ in range(num_channels)
-        ]
+        self._collective_gloo_process_groups: list[
+            dist.ProcessGroup | CPUTensorChannel
+        ] = [None for _ in range(num_channels)]
+        self._cpu_group: Optional[CPUTensorGroup] = None
 
     @property
     def is_initialized(self) -> bool:
@@ -175,6 +225,7 @@ class MultiChannelProcessGroup:
         timeout = Cluster.get_collective_timeout()
         self._logger.debug(f"Setting timeout to {timeout} for group {group_name}")
 
+        local_ip = _resolve_local_ip(self._group_info, rank)
         base_group_name = (
             group_name + f"{self._accel_ccl_backend}_send_0"
             if not self._no_accel_ccl
@@ -187,12 +238,11 @@ class MultiChannelProcessGroup:
         else:
             base_store = None
             base_init_method = init_method
-
         if not self._no_accel_ccl:
             pg_options = AcceleratorUtil.get_accel_pg_options(self._accel_type, options)
             if pg_options is not None:
                 pg_options._timeout = timeout
-            # Create accelerator CCL groups and split GLOO groups from them
+            # Create accelerator CCL groups and reuse their store for the CPU transport group.
             base_group = MultiChannelProcessGroup._create_process_group(
                 backend=self._accel_ccl_backend,  # Only NCCL group supports splitting
                 init_method=base_init_method,
@@ -233,24 +283,6 @@ class MultiChannelProcessGroup:
                     )
                 )
 
-                self._send_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._split_process_group(
-                        base_group=base_group,
-                        backend="gloo",
-                        group_name=group_name + f"gloo_send_{i}",
-                        timeout=timeout,
-                    )
-                )
-
-                self._recv_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._split_process_group(
-                        base_group=base_group,
-                        backend="gloo",
-                        group_name=group_name + f"gloo_recv_{i}",
-                        timeout=timeout,
-                    )
-                )
-
                 self._collective_accel_ccl_process_groups[i] = (
                     MultiChannelProcessGroup._split_process_group(
                         base_group=base_group,
@@ -262,81 +294,73 @@ class MultiChannelProcessGroup:
                     )
                 )
 
-                self._collective_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._split_process_group(
-                        base_group=base_group,
-                        backend="gloo",
-                        group_name=group_name + f"gloo_collective_{i}",
-                        timeout=timeout,
-                    )
+            c10d_store = (
+                base_store
+                if base_store is not None
+                else torch.distributed.distributed_c10d._get_process_group_store(
+                    base_group
                 )
-        else:
-            # Create only GLOO groups when accelerator CCL is not available
-            # GLOO does not support splitting, only reuse its store
-            base_group = MultiChannelProcessGroup._create_process_group(
-                backend="gloo",
-                init_method=base_init_method,
-                world_size=world_size,
+            )
+            self._cpu_group = CPUTensorGroup(
+                store=c10d_store,
                 rank=rank,
-                store=base_store,
-                group_name=base_group_name,
+                world_size=world_size,
+                num_channels=self._num_channels,
+                group_name=group_name,
                 timeout=timeout,
+                local_ip=local_ip,
+                logger=self._logger,
             )
-            base_store = torch.distributed.distributed_c10d._get_process_group_store(
-                base_group
-            )
-
-            for i in range(self._num_channels):
-                self._send_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._create_process_group(
-                        backend="gloo",
-                        world_size=world_size,
-                        rank=rank,
-                        store=base_store,
-                        group_name=group_name + f"gloo_send_{i}",
-                        timeout=timeout,
-                    )
-                    if i > 0
-                    else base_group
+        else:
+            if base_store is not None:
+                self._cpu_group = CPUTensorGroup(
+                    store=base_store,
+                    rank=rank,
+                    world_size=world_size,
+                    num_channels=self._num_channels,
+                    group_name=group_name,
+                    timeout=timeout,
+                    local_ip=local_ip,
+                    logger=self._logger,
+                )
+            else:
+                self._cpu_group = CPUTensorGroup.from_init_method(
+                    init_method=init_method,
+                    rank=rank,
+                    world_size=world_size,
+                    num_channels=self._num_channels,
+                    group_name=group_name,
+                    timeout=timeout,
+                    local_ip=local_ip,
+                    logger=self._logger,
                 )
 
-                self._recv_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._create_process_group(
-                        backend="gloo",
-                        world_size=world_size,
-                        rank=rank,
-                        store=base_store,
-                        group_name=group_name + f"gloo_recv_{i}",
-                        timeout=timeout,
-                    )
-                )
-
-                self._collective_gloo_process_groups[i] = (
-                    MultiChannelProcessGroup._create_process_group(
-                        backend="gloo",
-                        world_size=world_size,
-                        rank=rank,
-                        store=base_store,
-                        group_name=group_name + f"gloo_collective_{i}",
-                        timeout=timeout,
-                    )
-                )
+        self._send_gloo_process_groups = self._cpu_group.send_channels
+        self._recv_gloo_process_groups = self._cpu_group.recv_channels
+        self._collective_gloo_process_groups = self._cpu_group.collective_channels
 
         if self._cur_rank == 1:
-            # Swap send and recv process groups if the current rank is the last rank
+            # Swap accelerator send/recv groups for rank 1; CPUTensorGroup
+            # already pairs rank 0/1 send and recv channels internally.
             self._send_accel_ccl_process_groups, self._recv_accel_ccl_process_groups = (
                 self._recv_accel_ccl_process_groups,
                 self._send_accel_ccl_process_groups,
             )
-            self._send_gloo_process_groups, self._recv_gloo_process_groups = (
-                self._recv_gloo_process_groups,
-                self._send_gloo_process_groups,
-            )
 
         self._is_initialized = True
 
+    def close(self) -> None:
+        """Close the backing CPU transport group idempotently."""
+        if self._cpu_group is not None:
+            self._cpu_group.close()
+
     def send(
-        self, tensor: torch.Tensor, device: str, channel_id: int, async_op: bool = False
+        self,
+        tensor: torch.Tensor,
+        device: str,
+        channel_id: int,
+        async_op: bool = False,
+        sync_ack: bool = False,
     ) -> Optional[AsyncWork]:
         """Send a tensor via a channel.
 
@@ -345,6 +369,7 @@ class MultiChannelProcessGroup:
             device (str): The device type, either CollectiveGroup.CUDA or CollectiveGroup.GLOO.
             channel_id (int): The channel ID to use for sending the tensor.
             async_op (bool): Whether to perform the operation asynchronously.
+            sync_ack (bool): Wait for receiver completion ack on CPU channels.
 
         """
         if not self._is_initialized:
@@ -368,6 +393,7 @@ class MultiChannelProcessGroup:
             src=self._cur_rank,
             group=group,
             async_op=async_op,
+            sync_ack=sync_ack,
         )
         if work:
             return AsyncCollWork(work)
@@ -501,13 +527,27 @@ class MultiChannelProcessGroup:
         self,
         tensor: torch.Tensor,
         src: int,
-        group: dist.ProcessGroup = None,
+        group: dist.ProcessGroup | CPUTensorChannel = None,
         async_op: bool = False,
+        sync_ack: bool = False,
     ):
-        """Broadcast a tensor in the given process group.
+        """Broadcast a tensor in the given process group or CPU transport channel.
 
         This is modified version of dist.broadcast to avoid checking default group both in the broadcast and in the _exception_logger annotator's get_msg_dict function.
         """
+        if isinstance(group, CPUTensorChannel):
+            try:
+                return group.broadcast(
+                    tensor, src=src, async_op=async_op, sync_ack=sync_ack
+                )
+            except Exception as error:
+                msg = (
+                    f"Broadcast failed on ProcessGroup {group.group_name} "
+                    f"rank {self._cur_rank} with error: {error}. "
+                    f"Args - tensor: {tensor}, src: {src}, group: {group}, async_op: {async_op}."
+                )
+                self._logger.error(msg)
+                raise
         try:
             from torch.distributed.distributed_c10d import (
                 BroadcastOptions,

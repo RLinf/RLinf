@@ -26,6 +26,10 @@ workers exchange work.
      - Control-plane and data-plane separation for multi-turn agent runs.
    * - :doc:`Collective Communication <../collective>`
      - Collective operations and asynchronous work handles.
+   * - :doc:`HTTP Transport <../http_transport>`
+     - Zero-pickle HTTP transport with automatic SHM, TCP, IPC, and CCL upgrades.
+   * - :doc:`Env Runtime <../env_runtime>`
+     - Unified environment pool, isolation drivers, and pre-warmed HTTP serving.
 
 .. toctree::
    :hidden:
@@ -38,3 +42,5 @@ workers exchange work.
    Trajectory Collector <../trajectory_collector>
    Session Server Architecture <../session_server_architecture>
    Collective Communication <../collective>
+   HTTP Transport <../http_transport>
+   Env Runtime <../env_runtime>

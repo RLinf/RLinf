@@ -177,7 +177,8 @@ class AsyncFuncWork(AsyncWork):
             return
         self._exec_time = time.perf_counter() - start
         if (
-            Worker.current_worker.has_accelerator
+            Worker.current_worker is not None
+            and Worker.current_worker.has_accelerator
             and Worker.torch_platform.is_initialized()
         ):
             self._cuda_event = Worker.torch_platform.Event()

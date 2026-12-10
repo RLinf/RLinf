@@ -2523,27 +2523,11 @@ def validate_embodied_cfg(cfg):
                         env_cfg.use_fixed_reset_state_ids
                     )
 
-        def get_robot_control_mode(robot: str):
-            if robot == "panda-qpos":
-                return "pd_joint_delta_pos"
-            elif robot == "panda-ee-dpos":
-                return "pd_ee_delta_pos"
-            elif robot == "panda-ee-target-dpos":  # for GSEnv
-                return "pd_ee_target_delta_pose"
-            elif "google_robot_static" in robot:
-                return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
-            elif "widowx" in robot:
-                return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
-            elif "panda" in robot:
-                return "pd_ee_body_target_delta_pose_real_root_frame"
-            else:
-                raise NotImplementedError(f"Robot {robot} not supported")
-
         env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
         for env_path, env_cfg in env_cfgs.items():
             env_type = SupportedEnvType(env_cfg.env_type)
             if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = get_robot_control_mode(
+                env_cfg.init_params.control_mode = resolve_robot_control_mode(
                     model_cfg.policy_setup
                 )
             elif env_type == SupportedEnvType.BEHAVIOR:
@@ -2564,6 +2548,53 @@ def validate_embodied_cfg(cfg):
     validate_online_lerobot_env_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
+
+
+def resolve_robot_control_mode(robot: str) -> str:
+    """Derive ManiSkill ``control_mode`` from a model ``policy_setup`` string."""
+    if robot == "panda-qpos":
+        return "pd_joint_delta_pos"
+    elif robot == "panda-ee-dpos":
+        return "pd_ee_delta_pos"
+    elif robot == "panda-ee-target-dpos":  # for GSEnv
+        return "pd_ee_target_delta_pose"
+    elif "google_robot_static" in robot:
+        return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
+    elif "widowx" in robot:
+        return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
+    elif "panda" in robot:
+        return "pd_ee_body_target_delta_pose_real_root_frame"
+    else:
+        raise NotImplementedError(f"Robot {robot} not supported")
+
+
+def resolve_embodied_env_defaults(
+    env_type: str,
+    env_cfg: dict[str, Any],
+    full_cfg: dict[str, Any],
+) -> None:
+    """Fill derived embodied env defaults from a full training YAML dict."""
+    try:
+        resolved_type = SupportedEnvType(env_type)
+    except ValueError:
+        return
+    if resolved_type != SupportedEnvType.MANISKILL:
+        return
+    init_params = env_cfg.get("init_params")
+    if not isinstance(init_params, dict):
+        return
+    if init_params.get("control_mode") not in (None, "None", ""):
+        return
+    policy_setup = None
+    for section in ("actor", "rollout"):
+        model_block = (full_cfg.get(section) or {}).get("model")
+        if isinstance(model_block, dict) and model_block.get("policy_setup"):
+            policy_setup = str(model_block["policy_setup"])
+            break
+    if not policy_setup:
+        init_params["control_mode"] = None
+        return
+    init_params["control_mode"] = resolve_robot_control_mode(policy_setup)
 
 
 def validate_openpi_art_cfg(cfg: DictConfig) -> None:

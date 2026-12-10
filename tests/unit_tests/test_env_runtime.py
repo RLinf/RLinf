@@ -1,0 +1,1358 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+import torch
+import yaml
+from aiohttp import web
+
+from rlinf.envs import (
+    EnvInstaller,
+    EnvManifest,
+    EnvPool,
+    EnvRegistry,
+    EnvServeConfig,
+    EnvServer,
+    ResourceSpec,
+    RuntimeRegistry,
+    StepResult,
+    SyncEnvPool,
+)
+from rlinf.envs.protocols import OpenEnvAdapter
+from rlinf.envs.runtime import (
+    CoWWorkspaceMixin,
+    EnvdClient,
+    LeaseSpec,
+    RuntimeCapabilities,
+    RuntimeDriver,
+    RuntimeInstance,
+)
+from rlinf.envs.runtime.bwrap import BwrapRuntime
+from rlinf.envs.runtime.nono import NonoRuntime
+from rlinf.scheduler.transport import HTTPTransportServer
+
+
+def test_env_manifest_yaml_and_external_registration_paths(tmp_path, monkeypatch):
+    # 1. YAML manifest round-trip
+    yaml_path = tmp_path / "manifest.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "yaml_custom_env",
+                "mode": "session",
+                "runtime": "container",
+                "fallback_runtimes": ["venv"],
+                "image": "python:3.11-slim",
+                "env_vars": {"FOO": "bar"},
+                "resources": {"cpu": 2.0, "memory_mb": 2048},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = EnvManifest.from_yaml(yaml_path)
+    assert loaded.name == "yaml_custom_env"
+    assert loaded.runtime == "container"
+    assert loaded.fallback_runtimes == ("venv",)
+    assert loaded.resources == ResourceSpec(cpu=2.0, memory_mb=2048)
+
+    # 2. Declarative <dir>/registry.json registration (zero Python glue)
+    env_dir = tmp_path / "rlinf-dir"
+    env_dir.mkdir()
+    (env_dir / "registry.json").write_text(
+        json.dumps({"envs": {"yaml_custom_env": {"manifest": loaded.to_dict()}}}),
+        encoding="utf-8",
+    )
+    resolved = EnvRegistry.get("yaml_custom_env", env_dir=env_dir)
+    assert resolved.image == "python:3.11-slim"
+    assert "yaml_custom_env" in EnvRegistry.list_envs(env_dir=env_dir)
+
+    # 3. Decorator registration + duplicate guard
+    try:
+
+        @EnvRegistry.register("decorator_test_env", mode="vector", runtime="venv")
+        class _DummySim:
+            pass
+
+        m = EnvRegistry.get("decorator_test_env")
+        assert m.resolve_loader() is _DummySim
+        with pytest.raises(ValueError, match="already registered"):
+            EnvRegistry.register(m)
+        EnvRegistry.register(m, force=True)
+    finally:
+        EnvRegistry.unregister("decorator_test_env")
+
+    # 4. Out-of-tree RLINF_EXT_MODULE auto-discovery
+    ext_mod_file = tmp_path / "my_ext_env_plugin.py"
+    ext_mod_file.write_text(
+        "from rlinf.envs.manifest import EnvManifest\n"
+        "from rlinf.envs.registry import EnvRegistry\n"
+        "def register():\n"
+        "    EnvRegistry.register(EnvManifest(name='ext_module_env', mode='session', runtime='venv'), force=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("RLINF_EXT_MODULE", "my_ext_env_plugin")
+    try:
+        ext_m = EnvRegistry.get("ext_module_env")
+        assert ext_m.name == "ext_module_env"
+        assert ext_m.runtime == "venv"
+    finally:
+        EnvRegistry.unregister("ext_module_env")
+
+    # 5. Built-in and legacy embodied fallback
+    assert EnvRegistry.get("maniskill").mode == "vector"
+    assert EnvRegistry.get("python_sandbox").runtime == "nono"
+
+
+def test_runtime_registry_probe_and_fallback_resolution():
+    runtimes = RuntimeRegistry.list_runtimes()
+    for name in ("venv", "nono", "bwrap", "container"):
+        assert name in runtimes
+
+    caps = RuntimeRegistry.probe_all()
+    assert caps["venv"].available is True
+    assert caps["venv"].supports_vectorized is True
+
+    class _UnavailableDriver(RuntimeDriver):
+        @classmethod
+        def probe(cls) -> RuntimeCapabilities:
+            return RuntimeCapabilities(
+                isolation="os", available=False, reason="simulated missing kernel feat"
+            )
+
+        async def spawn(self, manifest, lease) -> RuntimeInstance:
+            raise NotImplementedError
+
+        async def destroy(self, instance) -> None:
+            return None
+
+    RuntimeRegistry.register("test_missing_rt", force=True)(_UnavailableDriver)
+    try:
+        manifest = EnvManifest(
+            name="fallback_env",
+            runtime="test_missing_rt",
+            fallback_runtimes=("venv",),
+        )
+        chosen = RuntimeRegistry.resolve(manifest)
+        assert chosen.name == "venv"
+
+        with pytest.raises(RuntimeError, match="simulated missing kernel feat"):
+            RuntimeRegistry.resolve(manifest, override="test_missing_rt")
+    finally:
+        RuntimeRegistry.unregister("test_missing_rt")
+
+
+def test_nono_and_bwrap_command_builders(tmp_path):
+    nono_denied = NonoRuntime.build_command(
+        nono_bin="/usr/bin/nono",
+        workdir=tmp_path,
+        command="pytest -q",
+        network=False,
+    )
+    assert "--net-deny" in nono_denied
+    assert nono_denied[:4] == ["/usr/bin/nono", "run", "--allow", str(tmp_path)]
+
+    nono_net = NonoRuntime.build_command(
+        nono_bin="/usr/bin/nono",
+        workdir=tmp_path,
+        command=["python3", "-c", "print(1)"],
+        network=True,
+    )
+    assert "--net-deny" not in nono_net
+    assert nono_net[-3:] == ["python3", "-c", "print(1)"]
+
+    bwrap_denied = BwrapRuntime.build_command(
+        bwrap_bin="/usr/bin/bwrap",
+        workdir=tmp_path,
+        command="echo hi",
+        network=False,
+    )
+    assert "--unshare-all" in bwrap_denied
+    assert "--share-net" not in bwrap_denied
+
+    bwrap_net = BwrapRuntime.build_command(
+        bwrap_bin="/usr/bin/bwrap",
+        workdir=tmp_path,
+        command="echo hi",
+        network=True,
+    )
+    assert "--share-net" in bwrap_net
+
+
+def test_venv_runtime_exec_files_timeout_and_cow_fork(tmp_path):
+    async def _run():
+        driver = RuntimeRegistry.get("venv")()
+        manifest = EnvManifest(
+            name="unit_venv_env",
+            mode="session",
+            runtime="venv",
+            env_vars={"RLINF_TEST_VAR": "hello_env"},
+        )
+        lease = LeaseSpec(lease_id="l1", scratch_root=tmp_path)
+        inst = await driver.spawn(manifest, lease)
+        try:
+            assert await inst.health() is True
+
+            # File I/O and path traversal guard
+            await inst.put_file("sub/data.bin", b"\x00\x01payload")
+            assert await inst.get_file("sub/data.bin") == b"\x00\x01payload"
+            with pytest.raises(ValueError, match="escapes workspace"):
+                await inst.put_file("../escape.txt", b"no")
+
+            # Command execution with injected env vars
+            res = await inst.exec(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; print(os.environ['RLINF_TEST_VAR'])",
+                ]
+            )
+            assert res.exit_code == 0
+            assert res.stdout.strip() == "hello_env"
+            assert res.timed_out is False
+
+            # Timeout kills entire process group cleanly
+            timed = await inst.exec("sleep 10", timeout_s=0.15)
+            assert timed.timed_out is True
+            assert timed.exit_code != 0
+
+            # CoW workspace fork isolates mutations
+            fork_dir = CoWWorkspaceMixin.fork_workspace(
+                inst.workdir, new_lease_id="l1-fork", scratch_root=tmp_path
+            )
+            assert (fork_dir / "sub" / "data.bin").read_bytes() == b"\x00\x01payload"
+            (fork_dir / "sub" / "data.bin").write_bytes(b"mutated")
+            assert await inst.get_file("sub/data.bin") == b"\x00\x01payload"
+            CoWWorkspaceMixin.remove_workspace(fork_dir)
+            assert not fork_dir.exists()
+        finally:
+            await driver.destroy(inst)
+            assert not inst.workdir.exists()
+            # Destroy must be idempotent
+            await driver.destroy(inst)
+
+    asyncio.run(_run())
+
+
+def test_rust_envd_daemon_over_uds(tmp_path):
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        pytest.skip("cargo not available on this host")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cargo_toml = repo_root / "rlinf" / "envs" / "runtime" / "envd" / "Cargo.toml"
+    target_dir = tmp_path / "cargo-target"
+    subprocess.run(
+        [
+            cargo,
+            "build",
+            "--release",
+            "--manifest-path",
+            str(cargo_toml),
+            "--target-dir",
+            str(target_dir),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    envd_bin = target_dir / "release" / "rlinf-envd"
+    assert envd_bin.is_file()
+
+    uds_path = tmp_path / "envd.sock"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    proc = subprocess.Popen(
+        [str(envd_bin), "--uds", str(uds_path), "--workspace", str(workspace)]
+    )
+
+    async def _run():
+        client = EnvdClient(uds_path)
+        assert await client.wait_ready(timeout_s=5.0) is True
+        assert await client.health() is True
+
+        target_file = str(workspace / "nested" / "blob.bin")
+        raw = bytes(range(256))
+        await client.put_file(target_file, raw)
+        assert await client.get_file(target_file) == raw
+
+        # Path outside workspace (including symlinks and dangling symlinks) must be denied.
+        with pytest.raises(RuntimeError, match="escapes workspace|forbidden"):
+            await client.get_file("/etc/passwd")
+        with pytest.raises(RuntimeError, match="escapes workspace|forbidden"):
+            await client.put_file(str(workspace / "../outside.txt"), b"no")
+
+        ext_dir = tmp_path / "external_dir"
+        ext_dir.mkdir()
+        ext_keep = ext_dir / "keep.txt"
+        ext_keep.write_text("keep", encoding="utf-8")
+        os.symlink(ext_dir, workspace / "ext_link")
+        os.symlink(tmp_path / "dangling_target.txt", workspace / "dangling_link")
+        with pytest.raises(RuntimeError, match="escapes workspace|forbidden"):
+            await client.get_file(str(workspace / "ext_link" / "keep.txt"))
+        with pytest.raises(
+            RuntimeError, match="unresolvable symlink|escapes workspace"
+        ):
+            await client.put_file(str(workspace / "dangling_link"), b"nope")
+
+        # Concurrent exec calls must never lose exit codes to zombie reaping races.
+        concurrent_res = await asyncio.gather(
+            *(client.exec(f"echo job-{i}", cwd=str(workspace)) for i in range(6))
+        )
+        for i, res in enumerate(concurrent_res):
+            assert res.exit_code == 0
+            assert res.stdout.strip() == f"job-{i}"
+
+        ok = await client.exec("echo out_msg; echo err_msg >&2", cwd=str(workspace))
+        assert ok.exit_code == 0
+        assert ok.stdout.strip() == "out_msg"
+        assert ok.stderr.strip() == "err_msg"
+        assert ok.timed_out is False
+
+        # Background grandchild holding stdout pipe must not hang past timeout_s.
+        bg = await client.exec(
+            "sleep 60 & echo bg_ok", timeout_s=0.2, cwd=str(workspace)
+        )
+        assert bg.exit_code == 0
+        assert "bg_ok" in bg.stdout
+        assert bg.duration_s < 2.0
+
+        # Background grandchild holding stdout pipe must be killed cleanly on timeout.
+        timed = await client.exec("sleep 10 & wait", timeout_s=0.15, cwd=str(workspace))
+        assert timed.timed_out is True
+        assert timed.exit_code == -9
+        assert timed.duration_s < 2.0
+
+        # OP_TUNNEL forwards TCP/HTTP traffic to a localhost server.
+        tunnel_server = HTTPTransportServer(host="127.0.0.1", port=0)
+
+        async def _ping(request: web.Request):
+            del request
+            return {"tunneled": True}
+
+        tunnel_server.add_json_route("GET", "/ping", _ping)
+        async with tunnel_server:
+            req = b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            raw_resp = await client.tunnel(tunnel_server.port, req, timeout_s=5.0)
+            assert b'"tunneled": true' in raw_resp
+
+        # OP_RESET clears workspace and unlinks symlinks without deleting external targets.
+        await client.reset()
+        assert workspace.is_dir()
+        assert list(workspace.iterdir()) == []
+        assert ext_keep.read_text(encoding="utf-8") == "keep"
+        await client.shutdown()
+
+    try:
+        asyncio.run(_run())
+        proc.wait(timeout=5.0)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if uds_path.exists():
+            os.unlink(uds_path)
+
+
+class _FakeVectorSim:
+    """In-memory batched tensor simulator exercising EnvPool's vector fast path."""
+
+    def __init__(self, num_envs: int, obs_dim: int = 4) -> None:
+        self.num_envs = num_envs
+        self.obs_dim = obs_dim
+        self.state = torch.zeros((num_envs, obs_dim), dtype=torch.bfloat16)
+        self.offloaded = False
+
+    def reset(self, *, seed: int | None = None):
+        del seed
+        self.state = torch.ones((self.num_envs, self.obs_dim), dtype=torch.bfloat16)
+        return {
+            "rgb": torch.zeros((self.num_envs, 4, 4, 3), dtype=torch.uint8),
+            "state": self.state,
+        }
+
+    def step(self, actions: torch.Tensor):
+        self.state = self.state + actions.to(torch.bfloat16)
+        rewards = self.state.float().sum(dim=-1)
+        dones = torch.zeros(self.num_envs, dtype=torch.bool)
+        return {"obs": self.state, "reward": rewards, "done": dones}
+
+    def chunk_step(self, chunk_actions: torch.Tensor):
+        obs_list = []
+        rewards = []
+        terms = []
+        truncs = []
+        infos = []
+        for idx in range(chunk_actions.shape[1]):
+            out = self.step(chunk_actions[:, idx])
+            obs_list.append({"states": out["obs"]})
+            rewards.append(out["reward"])
+            terms.append(out["done"])
+            truncs.append(out["done"])
+            infos.append({"step": idx})
+        return (
+            obs_list,
+            torch.stack(rewards, dim=1),
+            torch.stack(terms, dim=1),
+            torch.stack(truncs, dim=1),
+            infos,
+        )
+
+    def update_reset_state_ids(self) -> None:
+        self.reset_state_updates = getattr(self, "reset_state_updates", 0) + 1
+
+    def offload(self) -> None:
+        self.offloaded = True
+
+    def onload(self) -> None:
+        self.offloaded = False
+
+    def close(self) -> None:
+        pass
+
+
+def test_unified_env_pool_vector_and_session_modes(tmp_path):
+    EnvRegistry.register(
+        "unit_vec_sim", loader=_FakeVectorSim, mode="vector", runtime="venv", force=True
+    )
+    try:
+        # 1. Vector fast path via SyncEnvPool (.sync()) + pause/resume offload
+        pool = EnvPool("unit_vec_sim", num_envs=4, dir=tmp_path, env_cfg={"obs_dim": 3})
+        with pool.sync() as sync_pool:
+            init_obs = sync_pool.reset(seed=42)
+            assert init_obs["state"].dtype == torch.bfloat16
+            assert init_obs["state"].shape == (4, 3)
+
+            act = torch.full((4, 3), 2.0, dtype=torch.float32)
+            out = sync_pool.step(act)
+            assert torch.equal(
+                out["obs"], torch.full((4, 3), 3.0, dtype=torch.bfloat16)
+            )
+
+            sync_pool.pause()
+            assert pool._vec_env.offloaded is True
+            sync_pool.resume()
+            assert pool._vec_env.offloaded is False
+    finally:
+        EnvRegistry.unregister("unit_vec_sim")
+
+    # 2. Session sandbox pool: warm standby, acquire, CoW fork, recycle, AND batched step
+    async def _run_session():
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            runtime="venv",
+            dir=tmp_path,
+            scratch_dir=tmp_path / "scratch",
+            warm_size=2,
+        ) as sandbox_pool:
+            assert sandbox_pool.warm_count == 2
+
+            async with await sandbox_pool.acquire(task={"id": "t1"}) as env:
+                assert sandbox_pool.warm_count == 1
+                await env.put_file("seed.txt", b"base")
+                step_res = await env.step({"cmd": "cat seed.txt"})
+                assert step_res.observation["stdout"] == "base"
+                assert step_res.reward == 1.0
+
+                # 1-to-2 CoW fork preserves base file and isolates writes
+                branches = await env.fork(n=2)
+                assert len(branches) == 2
+                try:
+                    await branches[0].put_file("seed.txt", b"branch0")
+                    b0 = await branches[0].get_file("seed.txt")
+                    b1 = await branches[1].get_file("seed.txt")
+                    assert b0 == b"branch0"
+                    assert b1 == b"base"
+                finally:
+                    for b in branches:
+                        await b.close()
+
+            # Returned to warm standby pool on close with workspace wiped clean (no cross-episode leak)
+            assert sandbox_pool.warm_count == 2
+            async with await sandbox_pool.acquire(task={"id": "t2"}) as recycled:
+                with pytest.raises(FileNotFoundError):
+                    await recycled.get_file("seed.txt")
+
+            # Concurrent start() is idempotent and concurrent fork() never deadlocks.
+            await asyncio.gather(sandbox_pool.start(), sandbox_pool.start())
+            s1 = await sandbox_pool.acquire()
+            s2 = await sandbox_pool.acquire()
+            try:
+                fork_outcomes = await asyncio.gather(
+                    s1.fork(2), s2.fork(2), return_exceptions=True
+                )
+                succeeded = [r for r in fork_outcomes if isinstance(r, list)]
+                failed = [r for r in fork_outcomes if isinstance(r, RuntimeError)]
+                assert len(succeeded) == 1
+                assert len(failed) == 1
+                for child in succeeded[0]:
+                    await child.close()
+            finally:
+                await s1.close()
+                await s2.close()
+
+            # Same EnvPool also supports batched pool.step(actions)
+            batch_res = await sandbox_pool.step(
+                [{"cmd": f"echo lane-{i}"} for i in range(4)]
+            )
+            assert [r.observation["stdout"].strip() for r in batch_res] == [
+                f"lane-{i}" for i in range(4)
+            ]
+
+    asyncio.run(_run_session())
+
+
+def test_standalone_env_server_single_yaml_zero_pickle_and_reap(tmp_path):
+    EnvRegistry.register(
+        "unit_served_vec",
+        loader=_FakeVectorSim,
+        mode="vector",
+        runtime="venv",
+        force=True,
+    )
+
+    # Full training YAML with actor/rollout/algorithm that EnvServer must ignore.
+    train_yaml = tmp_path / "train.yaml"
+    train_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "actor": {"model": {"model_path": "/nonexistent/weight/path"}},
+                "rollout": {"backend": "sglang"},
+                "algorithm": {"adv_type": "grpo"},
+                "cluster": {
+                    "num_nodes": 2,
+                    "component_placement": {"env": "env_nodes", "actor": "0-7"},
+                },
+                "env": {
+                    "dir": str(tmp_path / "rlinf"),
+                    "endpoint": "http://127.0.0.1:19876",
+                    "train": {
+                        "name": "unit_served_vec",
+                        "num_envs": 4,
+                        "obs_dim": 5,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = EnvServeConfig.from_yaml(train_yaml)
+    assert cfg.env_name == "unit_served_vec"
+    assert cfg.num_envs == 4
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 19876
+    assert cfg.cluster_slice["env_placement"] == "env_nodes"
+
+    async def _run():
+        # 1. Served vector env over zero-pickle HTTP binary frames
+        server = EnvServer.from_yaml(
+            train_yaml, host="127.0.0.1", port=0, compression="lz4"
+        )
+        async with server:
+            async with EnvPool(
+                "unit_served_vec", num_envs=4, endpoint=server.url, compression="lz4"
+            ) as client_pool:
+                obs = await client_pool.reset()
+                assert obs["state"].dtype == torch.bfloat16
+                assert obs["state"].shape == (4, 5)
+
+                out = await client_pool.step(torch.ones((4, 5), dtype=torch.float32))
+                assert torch.equal(
+                    out["obs"], torch.full((4, 5), 2.0, dtype=torch.bfloat16)
+                )
+
+                # Embodied chunk_step / update_reset_state_ids / set_is_start over zero-pickle HTTP
+                (
+                    obs_list,
+                    c_rew,
+                    c_term,
+                    c_trunc,
+                    infos_list,
+                ) = await client_pool.chunk_step(
+                    torch.ones((4, 2, 5), dtype=torch.float32)
+                )
+                assert len(obs_list) == 2
+                assert c_rew.shape == (4, 2)
+                assert c_term.shape == (4, 2)
+                assert c_trunc.shape == (4, 2)
+                assert len(infos_list) == 2
+                await client_pool.update_reset_state_ids()
+                await client_pool.set_is_start(True)
+                assert getattr(server.pool._vec_env, "reset_state_updates", 0) == 1
+
+                # SyncEnvPool must work safely even when invoked from inside an
+                # already-running asyncio event loop (e.g. inside a Ray Worker).
+                # Here we exercise SyncEnvPool from a thread with its own running
+                # event loop (so it does not block the in-process server's loop).
+                def _run_sync_inside_running_loop() -> None:
+                    async def _nested() -> None:
+                        with EnvPool(
+                            "unit_served_vec", num_envs=4, endpoint=server.url
+                        ).sync() as nested_sync:
+                            nested_sync.is_start = True
+                            n_obs_list, n_rew, _, _, _ = nested_sync.chunk_step(
+                                torch.ones((4, 1, 5), dtype=torch.float32)
+                            )
+                            assert len(n_obs_list) == 1
+                            assert n_rew.shape == (4, 1)
+                            nested_sync.update_reset_state_ids()
+
+                    asyncio.run(_nested())
+
+                await asyncio.to_thread(_run_sync_inside_running_loop)
+
+        # 2. Served session pool with remote exec/put_file/get_file/fork and automatic background reaping
+        sandbox_pool = EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            runtime="venv",
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=2,
+        )
+        sandbox_server = EnvServer(
+            sandbox_pool,
+            host="0.0.0.0",
+            port=0,
+            lease_ttl_s=0.12,
+            reap_interval_s=0.04,
+        )
+        async with sandbox_server:
+            endpoint = f"http://127.0.0.1:{sandbox_server.port}"
+            async with EnvPool(
+                "python_sandbox",
+                num_envs=4,
+                endpoint=endpoint,
+                heartbeat_interval_s=0.0,
+            ) as remote_pool:
+                # Wildcard 0.0.0.0 bind must not redirect client away from its endpoint.
+                sess = await remote_pool.acquire(task={"repo": "demo"})
+                await sess.put_file("hello.bin", b"\x00remote\xff")
+                assert await sess.get_file("hello.bin") == b"\x00remote\xff"
+                exec_res = await sess.exec("echo remote_exec")
+                assert exec_res.stdout.strip() == "remote_exec"
+
+                res = await sess.step({"cmd": "echo remote_ok"})
+                assert res.observation["stdout"].strip() == "remote_ok"
+
+                # Simulate client crash without calling sess.close(): background reaper reclaims automatically.
+                await asyncio.sleep(0.25)
+                assert sandbox_pool.warm_count == 2
+                remote_pool._active_sessions.clear()
+
+                # Plain external HTTP/JSON client (no RLF1/SHM knowledge) works on
+                # the exact same EnvServer routes (/acquire, /put_file, /get_file, /step, /release).
+                import base64
+
+                from rlinf.scheduler.transport import HTTPTransportClient
+
+                async with HTTPTransportClient(endpoint) as raw_http:
+                    lease_resp = await raw_http.post_json(
+                        "/acquire", {"name": "python_sandbox", "client_id": "ext-curl"}
+                    )
+                    lid = lease_resp["lease_id"]
+                    try:
+                        await raw_http.post_json(
+                            "/put_file",
+                            {
+                                "client_id": "ext-curl",
+                                "lease_id": lid,
+                                "rel_path": "note.txt",
+                                "content": "plain-http-json",
+                            },
+                        )
+                        got = await raw_http.post_json(
+                            "/get_file",
+                            {
+                                "client_id": "ext-curl",
+                                "lease_id": lid,
+                                "rel_path": "note.txt",
+                            },
+                        )
+                        assert base64.b64decode(got["content"]) == b"plain-http-json"
+                        step_json = await raw_http.post_json(
+                            "/step",
+                            {
+                                "client_id": "ext-curl",
+                                "lease_id": lid,
+                                "action": {"cmd": "cat note.txt"},
+                            },
+                        )
+                        assert "__rlinf_step_result__" not in step_json
+                        assert step_json["observation"]["stdout"] == "plain-http-json"
+                        assert step_json["reward"] == 1.0
+                    finally:
+                        await raw_http.post_json("/release", {"lease_id": lid})
+
+                # Remote batched reset/step reconstructs StepResult objects consistently.
+                batch_reset = await remote_pool.reset()
+                assert len(batch_reset) == 4
+                assert all(isinstance(r, StepResult) for r in batch_reset)
+                batch_step = await remote_pool.step(
+                    [{"cmd": f"echo rlane-{i}"} for i in range(4)]
+                )
+                assert all(isinstance(r, StepResult) for r in batch_step)
+                assert [r.observation["stdout"].strip() for r in batch_step] == [
+                    f"rlane-{i}" for i in range(4)
+                ]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        EnvRegistry.unregister("unit_served_vec")
+
+
+def test_openenv_adapter_and_manifest_parsing(tmp_path):
+    openenv_yaml = tmp_path / "openenv.yaml"
+    openenv_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "name": "echo_openenv",
+                "image": "ghcr.io/openenv/echo:latest",
+                "env": {"MODE": "test"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = OpenEnvAdapter.parse_yaml(openenv_yaml)
+    assert manifest.name == "echo_openenv"
+    assert manifest.runtime == "container"
+    assert manifest.image == "ghcr.io/openenv/echo:latest"
+    assert manifest.env_vars == {"MODE": "test"}
+
+    async def _run():
+        mock_openenv = HTTPTransportServer(host="127.0.0.1", port=0)
+        steps = {"count": 0}
+
+        async def _reset(request: web.Request):
+            del request
+            steps["count"] = 0
+            return {"observation": "ready", "reward": 0.0, "done": False}
+
+        async def _step(request: web.Request):
+            body = await request.json()
+            steps["count"] += 1
+            return {"observation": f"echo:{body['msg']}", "reward": 1.0, "done": True}
+
+        async def _state(request: web.Request):
+            del request
+            return {"episode_id": "ep-1", "step_count": steps["count"]}
+
+        async def _mcp(request: web.Request):
+            body = await request.json()
+            if body["method"] == "tools/list":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"tools": [{"name": "ping", "description": "pong"}]},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": {"pong": body["params"]["arguments"]}},
+            }
+
+        mock_openenv.add_json_route("POST", "/reset", _reset)
+        mock_openenv.add_json_route("POST", "/step", _step)
+        mock_openenv.add_json_route("GET", "/state", _state)
+        mock_openenv.add_json_route("POST", "/mcp", _mcp)
+
+        async with mock_openenv:
+            adapter = OpenEnvAdapter(mock_openenv.url, env_name="echo_openenv")
+            try:
+                async with await adapter.open_session() as sess:
+                    r0 = await sess.reset()
+                    assert r0.observation == "ready"
+                    r1 = await sess.step({"msg": "hi"})
+                    assert r1.observation == "echo:hi"
+                    assert r1.reward == 1.0
+                    assert r1.done is True
+
+                    tools = await sess.list_tools()
+                    assert [t.name for t in tools] == ["ping"]
+                    tr = await sess.call_tool("ping", {"x": 1})
+                    assert tr.content == {"pong": {"x": 1}}
+
+                    # sess.state() queries remote GET /state directly.
+                    st = await sess.state()
+                    assert st.session_id == "ep-1"
+                    assert st.step_count == 1
+            finally:
+                await adapter.aclose()
+
+    asyncio.run(_run())
+
+
+def test_four_stage_installer_and_doctor(tmp_path):
+    facts = EnvInstaller.probe_host()
+    assert facts.runtimes["venv"].available is True
+
+    env_src = tmp_path / "custom_box"
+    env_src.mkdir()
+    (env_src / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "installed_custom_box",
+                "mode": "session",
+                "runtime": "venv",
+                "env_vars": {"BOX_MODE": "unit"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    install_dir = tmp_path / "rlinf-root"
+    installer = EnvInstaller(env_dir=install_dir)
+    plan = installer.resolve_plan(env_src)
+    assert plan.runtime_name == "venv"
+    assert plan.slot_dir == install_dir / "envs" / "installed_custom_box"
+
+    # Dry-run makes zero filesystem modifications.
+    installer.execute(plan, dry_run=True)
+    assert not (install_dir / "registry.json").exists()
+
+    # Real install writes registry.json and passes live Stage 4 verification.
+    record = installer.execute(plan, dry_run=False)
+    assert record.name == "installed_custom_box"
+    assert (install_dir / "registry.json").is_file()
+
+    report = asyncio.run(installer.verify("installed_custom_box"))
+    assert report.passed is True
+    assert report.runtime == "venv"
+
+    doctor_text = installer.render_doctor("installed_custom_box")
+    assert "installed_custom_box" in doctor_text
+    assert "ready via runtime=venv" in doctor_text
+
+
+@pytest.mark.placement
+def test_distributed_cluster_env_pool_worker_group(tmp_path):
+    from rlinf.scheduler import Cluster, NodePlacementStrategy
+
+    cluster = Cluster(num_nodes=1)
+
+    async def _run():
+        # Non-divisible num_envs=5 across 2 worker ranks tests exact [3, 2] sharding.
+        async with EnvPool(
+            "python_sandbox",
+            num_envs=5,
+            runtime="venv",
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            cluster=cluster,
+            placement=NodePlacementStrategy([0, 0]),
+            warm_size=2,
+        ) as pool:
+            assert await pool.warm(0) == 0
+            await pool.prefetch([{"repo": "demo-a"}, {"repo": "demo-b"}])
+            async with await pool.acquire(task={"repo": "demo-a"}) as env:
+                await env.put_file("k.txt", b"cluster_val")
+                assert await env.get_file("k.txt") == b"cluster_val"
+                ex = await env.exec("cat k.txt")
+                assert ex.stdout.strip() == "cluster_val"
+
+                res = await env.step({"cmd": "echo distributed_ok"})
+                assert res.observation["stdout"].strip() == "distributed_ok"
+                assert res.reward == 1.0
+
+                forks = await env.fork(n=1)
+                try:
+                    fres = await forks[0].step({"cmd": "echo fork_ok"})
+                    assert fres.observation["stdout"].strip() == "fork_ok"
+                finally:
+                    await forks[0].close()
+
+            assert pool.active_count == 0
+
+            # Sharded batch reset + step on distributed Cluster pool (5 lanes over 2 ranks)
+            reset_out = await pool.reset(seed=10)
+            assert len(reset_out) == 5
+            batch = await pool.step([{"cmd": f"echo b{i}"} for i in range(5)])
+            assert [r.observation["stdout"].strip() for r in batch] == [
+                f"b{i}" for i in range(5)
+            ]
+
+            await pool.pause()
+            await pool.resume()
+
+    asyncio.run(_run())
+
+
+def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
+    # Path traversal rejected at manifest and lease boundaries.
+    with pytest.raises(ValueError, match="Invalid EnvManifest.name"):
+        EnvManifest(name="../escape")
+    with pytest.raises(ValueError, match="Invalid LeaseSpec.lease_id"):
+        LeaseSpec(lease_id="a/../../b")
+
+    # Minimal sandbox env excludes host credentials.
+    monkeypatch.setenv("HF_TOKEN", "secret-token")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    sanitized = RuntimeDriver.build_minimal_sandbox_env(
+        home_dir="/workspace",
+        manifest_env={"SAFE": "1"},
+        lease_env={},
+    )
+    assert "HF_TOKEN" not in sanitized
+    assert "OPENAI_API_KEY" not in sanitized
+    assert sanitized["SAFE"] == "1"
+
+    # Flat env: YAML strips dir/scratch_dir from env_cfg.
+    flat_yaml = tmp_path / "flat.yaml"
+    flat_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "env": {
+                    "name": "python_sandbox",
+                    "dir": str(tmp_path / "rlinf"),
+                    "scratch_dir": str(tmp_path / "scratch"),
+                    "num_envs": 2,
+                    "custom_opt": 7,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    flat_cfg = EnvServeConfig.from_yaml(flat_yaml)
+    assert "dir" not in flat_cfg.env_cfg
+    assert "scratch_dir" not in flat_cfg.env_cfg
+    assert flat_cfg.env_cfg == {"custom_opt": 7}
+
+    # Hydra training YAML composition resolves defaults and derives ManiSkill control_mode.
+    repo_root = Path(__file__).resolve().parents[2]
+    maniskill_yaml = (
+        repo_root / "examples" / "embodiment" / "config" / "maniskill_ppo_mlp.yaml"
+    )
+    if maniskill_yaml.is_file():
+        ms_cfg = EnvServeConfig.from_yaml(
+            maniskill_yaml,
+            mode="train",
+            overrides=["env.train.total_num_envs=16"],
+        )
+        assert ms_cfg.env_name == "maniskill"
+        assert ms_cfg.num_envs == 16
+        assert ms_cfg.env_cfg["init_params"]["control_mode"] == "pd_joint_delta_pos"
+
+    # SyncEnvSession executes multiple sequential calls on a persistent event loop.
+    async def _make_session():
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=1,
+            runtime="venv",
+            dir=tmp_path,
+            scratch_dir=tmp_path / "s",
+        )
+        await pool.start()
+        return pool, await pool.acquire()
+
+    loop = asyncio.new_event_loop()
+    pool, sess = loop.run_until_complete(_make_session())
+    try:
+        with sess.sync(loop=loop) as sync_sess:
+            sync_sess.put_file("a.txt", b"hello")
+            assert sync_sess.get_file("a.txt") == b"hello"
+            res = sync_sess.step({"cmd": "cat a.txt"})
+            assert res.observation["stdout"] == "hello"
+            assert sync_sess.state().step_count == 1
+    finally:
+        loop.run_until_complete(pool.close())
+        loop.close()
+
+
+def test_env_server_resident_reattach_plain_http_json_and_transport_parity(tmp_path):
+    """Exercise resident EnvServer across UDS+SHM, TCP-stream re-attach, and plain urllib JSON."""
+    import urllib.request
+
+    EnvRegistry.register(
+        "unit_resident_vec",
+        loader=_FakeVectorSim,
+        mode="vector",
+        runtime="venv",
+        force=True,
+    )
+
+    async def _run():
+        pool = EnvPool("unit_resident_vec", num_envs=4, env_cfg={"obs_dim": 6})
+        server = EnvServer(pool, host="127.0.0.1", port=0)
+        async with server:
+            # 1. Client A attaches over auto-negotiated UDS+SHM, runs steps, then disconnects.
+            async with EnvPool(
+                "unit_resident_vec", num_envs=4, endpoint=server.url
+            ) as cli_a:
+                obs_a = await cli_a.reset()
+                assert obs_a["state"].shape == (4, 6)
+                out_a = await cli_a.step(torch.ones((4, 6), dtype=torch.float32))
+                assert torch.equal(
+                    out_a["obs"], torch.full((4, 6), 2.0, dtype=torch.bfloat16)
+                )
+
+            deadline = time.monotonic() + 5.0
+            if server._http._shm_pool is not None:
+                while (
+                    len(server._http._shm_pool._allocated) > 0
+                    and time.monotonic() < deadline
+                ):
+                    await asyncio.sleep(0.02)
+                assert len(server._http._shm_pool._allocated) == 0
+
+            # 2. Client B re-attaches to the SAME warm resident server via explicit TCP stream.
+            from rlinf.scheduler.transport import HTTPTransportClient
+
+            async with HTTPTransportClient(
+                server.url, transport="tcp-stream"
+            ) as tcp_cli:
+                obs_b = await tcp_cli.post_frame("/reset", {"batch": True})
+                assert tcp_cli.active_transport == "tcp-stream"
+                assert torch.equal(obs_b["state"], obs_a["state"])
+                out_b = await tcp_cli.post_frame(
+                    "/step",
+                    {"batch": True, "actions": torch.ones((4, 6), dtype=torch.float32)},
+                )
+                assert torch.equal(out_b["obs"], out_a["obs"])
+
+            # 3. External non-RLinf client using stdlib urllib with plain application/json.
+            def _plain_http_json_calls() -> tuple[dict, dict, dict]:
+                with urllib.request.urlopen(f"{server.url}/health", timeout=5) as r:
+                    health = json.loads(r.read().decode("utf-8"))
+                req_reset = urllib.request.Request(
+                    f"{server.url}/reset",
+                    data=json.dumps({"batch": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_reset, timeout=5) as r:
+                    reset_resp = json.loads(r.read().decode("utf-8"))
+                req_step = urllib.request.Request(
+                    f"{server.url}/step",
+                    data=json.dumps(
+                        {"batch": True, "actions": [[1.0] * 6 for _ in range(4)]}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_step, timeout=5) as r:
+                    step_resp = json.loads(r.read().decode("utf-8"))
+                return health, reset_resp, step_resp
+
+            health, reset_json, step_json = await asyncio.to_thread(
+                _plain_http_json_calls
+            )
+            assert health["status"] == "ok"
+            assert len(reset_json["state"]) == 4
+            assert len(step_json["obs"]) == 4
+            assert step_json["obs"][0][0] == pytest.approx(2.0)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        EnvRegistry.unregister("unit_resident_vec")
+
+
+def test_env_server_concurrent_sessions_isolation(tmp_path):
+    """Verify multiple concurrent remote EnvSession leases stay isolated over EnvServer."""
+
+    async def _run():
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            runtime="venv",
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=2,
+        )
+        server = EnvServer(pool, host="127.0.0.1", port=0)
+        async with server:
+            async with EnvPool(
+                "python_sandbox", num_envs=4, endpoint=server.url
+            ) as remote:
+
+                async def _worker(idx: int) -> str:
+                    async with await remote.acquire(task={"worker": idx}) as sess:
+                        await sess.put_file("id.txt", f"worker-{idx}".encode())
+                        res = await sess.step({"cmd": "cat id.txt"})
+                        assert res.observation["stdout"].strip() == f"worker-{idx}"
+                        # Verify other workers' files do not bleed into this lease.
+                        check = await sess.step({"cmd": "ls -1"})
+                        assert check.observation["stdout"].strip() == "id.txt"
+                        return res.observation["stdout"].strip()
+
+                outs = await asyncio.gather(*[_worker(i) for i in range(3)])
+                assert outs == ["worker-0", "worker-1", "worker-2"]
+
+    asyncio.run(_run())
+
+
+def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
+    """Run real Docker + read-only rlinf-envd + CoW fork when Docker and a cached image exist."""
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        pytest.skip("docker binary not available")
+    info_proc = subprocess.run(
+        [docker_bin, "info"], capture_output=True, text=True, timeout=10
+    )
+    if info_proc.returncode != 0:
+        pytest.skip("docker daemon not accessible")
+
+    imgs_proc = subprocess.run(
+        [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    candidates = [
+        line.strip()
+        for line in imgs_proc.stdout.splitlines()
+        if line.strip() and "<none>" not in line
+    ]
+    image = next(
+        (img for img in candidates if "ubuntu" in img or "cuda" in img),
+        None,
+    )
+    if image is None:
+        pytest.skip("No locally cached ubuntu/cuda Docker image available")
+
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        pytest.skip("cargo not available to build rlinf-envd")
+    repo_root = Path(__file__).resolve().parents[2]
+    cargo_toml = repo_root / "rlinf" / "envs" / "runtime" / "envd" / "Cargo.toml"
+    target_dir = tmp_path / "cargo-target"
+    subprocess.run(
+        [
+            cargo,
+            "build",
+            "--manifest-path",
+            str(cargo_toml),
+            "--target-dir",
+            str(target_dir),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    envd_bin = target_dir / "debug" / "rlinf-envd"
+    assert envd_bin.is_file()
+
+    async def _run():
+        EnvRegistry.register(
+            "unit_live_docker_shell",
+            mode="session",
+            runtime="container",
+            image=image,
+            network="none",
+            force=True,
+        )
+        pool = EnvPool(
+            "unit_live_docker_shell",
+            num_envs=3,
+            runtime="container",
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            envd_binary=envd_bin,
+        )
+        async with pool:
+            async with await pool.acquire() as sess:
+                assert sess.instance._envd is not None
+                await sess.put_file("base.txt", b"parent-data")
+                res = await sess.step({"cmd": "cat base.txt"})
+                assert res.observation["exit_code"] == 0
+                assert res.observation["stdout"] == "parent-data"
+
+                # CoW fork into 2 child containers and verify workspace isolation.
+                children = await sess.fork(2)
+                try:
+                    await children[0].put_file("child.txt", b"c0")
+                    await children[1].put_file("child.txt", b"c1")
+                    r0 = await children[0].step(
+                        {"cmd": "cat base.txt && cat child.txt"}
+                    )
+                    r1 = await children[1].step(
+                        {"cmd": "cat base.txt && cat child.txt"}
+                    )
+                    assert r0.observation["stdout"] == "parent-datac0"
+                    assert r1.observation["stdout"] == "parent-datac1"
+                    # Parent must not see child.txt.
+                    rp = await sess.step({"cmd": "test ! -f child.txt && echo clean"})
+                    assert rp.observation["stdout"].strip() == "clean"
+                finally:
+                    for c in children:
+                        await c.close()
+
+    before = set(
+        subprocess.run(
+            [docker_bin, "ps", "-aq"], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()
+    )
+    try:
+        asyncio.run(_run())
+    finally:
+        EnvRegistry.unregister("unit_live_docker_shell")
+    after = set(
+        subprocess.run(
+            [docker_bin, "ps", "-aq"], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()
+    )
+    assert after - before == set(), f"Leaked Docker containers: {after - before}"
+
+
+def test_sync_env_pool_local_vector_affinity_and_attr_passthrough():
+    """Local vector SyncEnvPool runs on the calling thread and forwards env hooks."""
+    import threading
+
+    from omegaconf import OmegaConf
+
+    from rlinf.envs.layout import EnvAssignment
+    from rlinf.envs.utils import get_env_attr
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    caller_tid = threading.get_ident()
+    observed_tids: list[int] = []
+
+    class _LocalVectorSim:
+        def __init__(self, num_envs: int, **_kwargs):
+            self.num_envs = num_envs
+            self.seed = 42
+            self.is_start = False
+            self.closed = False
+            self.reset_state_updates = 0
+            observed_tids.append(threading.get_ident())
+
+        def reset(self):
+            observed_tids.append(threading.get_ident())
+            return {"state": torch.zeros((self.num_envs, 2))}, {}
+
+        def chunk_step(self, actions):
+            observed_tids.append(threading.get_ident())
+            return (
+                {"state": actions[:, 0]},
+                torch.ones((self.num_envs, 1)),
+                torch.zeros((self.num_envs, 1), dtype=torch.bool),
+                torch.zeros((self.num_envs, 1), dtype=torch.bool),
+                [{}],
+            )
+
+        def update_reset_state_ids(self):
+            self.reset_state_updates += 1
+
+        def set_eval_budget_steps(self, steps: int):
+            self.budget = steps
+
+        def close(self):
+            self.closed = True
+
+    class _OffloadableVectorSim(_LocalVectorSim):
+        def __init__(self, num_envs: int, **_kwargs):
+            super().__init__(num_envs, **_kwargs)
+            self.offloaded = False
+
+        def offload(self):
+            self.offloaded = True
+
+        def onload(self):
+            self.offloaded = False
+
+    EnvRegistry.register(
+        "unit_local_vec_no_offload",
+        mode="vector",
+        runtime="venv",
+        loader=_LocalVectorSim,
+        force=True,
+    )
+    EnvRegistry.register(
+        "unit_local_vec_with_offload",
+        mode="vector",
+        runtime="venv",
+        loader=_OffloadableVectorSim,
+        force=True,
+    )
+    try:
+        worker = object.__new__(EnvWorker)
+        worker.cfg = OmegaConf.create({"env": {}})
+        worker.stage_num = 1
+        worker._worker_info = None
+
+        env_cfg = OmegaConf.create(
+            {
+                "env_type": "unit_local_vec_no_offload",
+                "video_cfg": {"save_video": False},
+            }
+        )
+        assignment = EnvAssignment(
+            name="unit_local_vec_no_offload",
+            cfg=env_cfg,
+            rank=0,
+            world_size=1,
+        )
+        envs = worker._setup_env_and_wrappers(
+            assignment, num_envs_per_stage=3, insert_delay=False
+        )
+        assert len(envs) == 1
+        sync_env = envs[0]
+        assert isinstance(sync_env, SyncEnvPool)
+        assert sync_env._direct_local is True
+        assert sync_env._loop is None
+
+        sync_env.is_start = True
+        assert sync_env.env.is_start is True
+        obs, _ = sync_env.reset()
+        assert obs["state"].shape == (3, 2)
+        next_obs, _, _, _, _ = sync_env.chunk_step(torch.ones((3, 1, 2)))
+        assert float(next_obs["state"][0, 0]) == pytest.approx(1.0)
+        sync_env.update_reset_state_ids()
+        assert sync_env.env.reset_state_updates == 1
+        assert observed_tids == [caller_tid, caller_tid, caller_tid]
+        assert get_env_attr(sync_env, "seed") == 42
+        assert callable(get_env_attr(sync_env, "set_eval_budget_steps"))
+        # Must NOT advertise offload when the local simulator lacks it.
+        assert get_env_attr(sync_env, "offload") is None
+        inner_ref = sync_env.env
+        sync_env.close()
+        assert inner_ref.closed is True
+
+        # Offloadable simulator exposes offload/onload through get_env_attr.
+        offload_cfg = OmegaConf.create(
+            {
+                "env_type": "unit_local_vec_with_offload",
+                "video_cfg": {"save_video": False},
+            }
+        )
+        offload_assignment = EnvAssignment(
+            name="unit_local_vec_with_offload",
+            cfg=offload_cfg,
+            rank=0,
+            world_size=1,
+        )
+        offload_env = worker._setup_env_and_wrappers(
+            offload_assignment, num_envs_per_stage=2, insert_delay=False
+        )[0]
+        assert callable(get_env_attr(offload_env, "offload"))
+        get_env_attr(offload_env, "offload")()
+        assert offload_env.env.offloaded is True
+        get_env_attr(offload_env, "onload")()
+        assert offload_env.env.offloaded is False
+        offload_env.close()
+    finally:
+        EnvRegistry.unregister("unit_local_vec_no_offload")
+        EnvRegistry.unregister("unit_local_vec_with_offload")

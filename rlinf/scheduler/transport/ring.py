@@ -1,0 +1,217 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reusable circular staging ring buffer for low-latency tensor transport.
+
+Eliminates per-frame heap allocations and fragmented small-chunk writes while
+preserving immediate send latency (no artificial batching timers) and optional
+page-locked pinned host memory for non-blocking accelerator-to-host DMA copies.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import deque
+from dataclasses import dataclass
+
+import torch
+
+
+@dataclass
+class _RingSlot:
+    start: int
+    end: int
+    active: bool = True
+
+
+class RingBufferLease:
+    """Borrowed contiguous slice inside a :class:`StagingRingBuffer`.
+
+    The backing region remains reserved until :meth:`release` is called (or the
+    context manager exits), preventing concurrent writers from overwriting
+    in-flight frame bytes.
+    """
+
+    def __init__(
+        self,
+        ring: StagingRingBuffer | None,
+        slot: _RingSlot | None,
+        tensor: torch.Tensor,
+        view: memoryview,
+    ) -> None:
+        """Create a lease wrapping a contiguous byte slice.
+
+        Args:
+            ring: Owning ring buffer, or ``None`` for a zero-length lease.
+            slot: Internal reservation slot tracked by ``ring``.
+            tensor: Contiguous 1D ``torch.uint8`` tensor over the slice.
+            view: Zero-copy byte ``memoryview`` over the same storage.
+        """
+        self._ring = ring
+        self._slot = slot
+        self.tensor = tensor
+        self.view = view
+        self._released = False
+
+    @property
+    def nbytes(self) -> int:
+        """Return the byte length of this leased slice."""
+        return len(self.view)
+
+    def release(self) -> None:
+        """Release this slice back to the ring buffer idempotently."""
+        if self._released:
+            return
+        self._released = True
+        if self._ring is not None and self._slot is not None:
+            self._ring._release_slot(self._slot)
+
+    def __enter__(self) -> RingBufferLease:
+        """Return self when entering a context manager."""
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        """Release the slice when leaving a context manager."""
+        del exc_type, exc, tb
+        self.release()
+
+    def __del__(self) -> None:
+        """Release the slice if garbage-collected without explicit release."""
+        self.release()
+
+
+class StagingRingBuffer:
+    """Thread-safe circular staging buffer for zero-alloc frame coalescing and DMA.
+
+    Supports concurrent overlapping in-flight leases with out-of-order release.
+    When the ring is saturated or a request exceeds capacity, :meth:`try_acquire`
+    returns ``None`` immediately rather than blocking so small-message latency
+    stays bounded and callers can fall back to one-off allocation or streaming.
+    """
+
+    def __init__(
+        self,
+        capacity_bytes: int = 4 * 1024 * 1024,
+        *,
+        pinned: bool = False,
+    ) -> None:
+        """Allocate a reusable contiguous staging ring buffer.
+
+        Args:
+            capacity_bytes: Total ring capacity in bytes.
+            pinned: Request page-locked pinned host memory when an accelerator
+                is available for non-blocking D2H copies.
+
+        Raises:
+            ValueError: If ``capacity_bytes`` is not positive.
+        """
+        if capacity_bytes <= 0:
+            raise ValueError(f"Expected capacity_bytes > 0, got {capacity_bytes}.")
+        self.capacity_bytes = capacity_bytes
+        use_pinned = pinned and self._accelerator_available()
+        if use_pinned:
+            try:
+                self._storage = torch.empty(
+                    capacity_bytes, dtype=torch.uint8, pin_memory=True
+                )
+            except Exception:
+                self._storage = torch.empty(capacity_bytes, dtype=torch.uint8)
+                use_pinned = False
+        else:
+            self._storage = torch.empty(capacity_bytes, dtype=torch.uint8)
+        self.is_pinned = use_pinned
+        self._mv = memoryview(self._storage.numpy()).cast("B")
+        self._lock = threading.Lock()
+        self._head = 0
+        self._slots: deque[_RingSlot] = deque()
+
+    @staticmethod
+    def _accelerator_available() -> bool:
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None and callable(getattr(accel, "is_available", None)):
+            try:
+                return bool(accel.is_available())
+            except Exception:
+                return False
+        return False
+
+    @property
+    def active_leases(self) -> int:
+        """Return the number of currently unreleased leases."""
+        with self._lock:
+            return sum(1 for s in self._slots if s.active)
+
+    def try_acquire(self, size: int) -> RingBufferLease | None:
+        """Reserve a contiguous slice of ``size`` bytes without blocking.
+
+        Args:
+            size: Required contiguous byte length.
+
+        Returns:
+            A :class:`RingBufferLease` if contiguous space is available, or
+            ``None`` if ``size`` exceeds capacity or the ring is currently full.
+
+        Raises:
+            ValueError: If ``size`` is negative.
+        """
+        if size < 0:
+            raise ValueError(f"Expected size >= 0, got {size}.")
+        if size == 0:
+            empty = torch.empty(0, dtype=torch.uint8)
+            return RingBufferLease(None, None, empty, memoryview(b""))
+        if size > self.capacity_bytes:
+            return None
+
+        with self._lock:
+            if not self._slots:
+                start = 0
+                end = size
+                self._head = end
+            else:
+                tail = self._slots[0].start
+                if self._head >= tail:
+                    if self._head + size <= self.capacity_bytes:
+                        start = self._head
+                        end = start + size
+                        self._head = end
+                    elif size <= tail:
+                        start = 0
+                        end = size
+                        self._head = end
+                    else:
+                        return None
+                else:
+                    if self._head + size <= tail:
+                        start = self._head
+                        end = start + size
+                        self._head = end
+                    else:
+                        return None
+            slot = _RingSlot(start=start, end=end, active=True)
+            self._slots.append(slot)
+
+        return RingBufferLease(
+            self,
+            slot,
+            self._storage[start:end],
+            self._mv[start:end],
+        )
+
+    def _release_slot(self, slot: _RingSlot) -> None:
+        with self._lock:
+            slot.active = False
+            while self._slots and not self._slots[0].active:
+                self._slots.popleft()
+            if not self._slots:
+                self._head = 0

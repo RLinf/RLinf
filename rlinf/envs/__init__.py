@@ -226,3 +226,41 @@ def get_env_cls(env_type: str, env_cfg=None):
         return G1MimicEnv
     else:
         raise NotImplementedError(f"Environment type {env_type} not implemented")
+
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "EnvInstaller": (".installer", "EnvInstaller"),
+    "EnvManifest": (".manifest", "EnvManifest"),
+    "EnvPool": (".pool", "EnvPool"),
+    "EnvRegistry": (".registry", "EnvRegistry"),
+    "EnvServeConfig": (".serve", "EnvServeConfig"),
+    "EnvServer": (".serve", "EnvServer"),
+    "EnvSession": (".session", "EnvSession"),
+    "EnvState": (".session", "EnvState"),
+    "EvalResult": (".session", "EvalResult"),
+    "ResourceSpec": (".manifest", "ResourceSpec"),
+    "RuntimeRegistry": (".runtime", "RuntimeRegistry"),
+    "StepResult": (".session", "StepResult"),
+    "SyncEnvPool": (".pool", "SyncEnvPool"),
+    "ToolResult": (".session", "ToolResult"),
+    "ToolSchema": (".session", "ToolSchema"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module_name, attr_name = target
+    value = getattr(import_module(module_name, __name__), attr_name)
+    globals()[name] = value
+    return value
+
+
+__all__ = [
+    "SupportedEnvType",
+    "get_env_cls",
+    *_LAZY_EXPORTS.keys(),
+]
