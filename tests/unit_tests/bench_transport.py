@@ -30,9 +30,11 @@ Transport layers benchmarked:
 * ``ws-stream``: RLinf same-port multiplexed WebSocket binary ``RLF1`` stream.
 * ``tcp-stream``: RLinf cross-host persistent ``TCP_NODELAY`` binary stream.
 * ``uds-shm``: RLinf same-host auto-negotiated UDS + POSIX ``SHMBufferPool``.
-* ``direct-gloo``: Stateless ``ProcessGroupGloo`` direct P2P tensor channel.
-* ``direct-nccl``: Stateless ``ProcessGroupNCCL`` GPU-to-GPU direct channel
-  (zero D2H / zero H2D; requires >= 2 accelerators).
+* ``gloo-baseline``: Standalone ``ProcessGroupGloo`` CPU tensor baseline.
+* ``cpu-group``: RLinf zero-Gloo ``CPUTensorGroup`` (UDS+SHM / zero-copy TCP).
+* ``direct-ipc``: Zero-pickle same-host accelerator IPC channel.
+* ``direct-ccl``: Stateless multi-vendor CCL GPU-to-GPU direct channel
+  (zero D2H / zero H2D; requires >= 2 accelerators or 2 hosts).
 
 Examples
 --------
@@ -140,12 +142,23 @@ def _accelerator_count() -> int:
     return 0
 
 
+def _current_accel_type() -> str | None:
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and callable(getattr(accel, "is_available", None)):
+        try:
+            if accel.is_available():
+                return str(accel.current_accelerator().type)
+        except Exception:
+            pass
+    return None
+
+
 def _resolve_device(device_arg: str, index: int = 0) -> torch.device:
     if device_arg == "cpu":
         return torch.device("cpu")
     if device_arg == "auto":
-        if _accelerator_available():
-            dev_type = torch.accelerator.current_accelerator().type
+        dev_type = _current_accel_type()
+        if dev_type is not None:
             return torch.device(f"{dev_type}:{index}")
         return torch.device("cpu")
     return torch.device(
@@ -560,14 +573,18 @@ try:
                 send_fn(req_action)
                 recv_fn(specs)
             if dev.type != "cpu":
-                torch.accelerator.synchronize(dev)
+                accel = getattr(torch, "accelerator", None)
+                if accel is not None and callable(getattr(accel, "synchronize", None)):
+                    accel.synchronize(dev)
             ts = []
             for _ in range(eff_iters):
                 t0 = time.perf_counter()
                 send_fn(req_action)
                 recv = recv_fn(specs)
                 if dev.type != "cpu":
-                    torch.accelerator.synchronize(dev)
+                    accel = getattr(torch, "accelerator", None)
+                    if accel is not None and callable(getattr(accel, "synchronize", None)):
+                        accel.synchronize(dev)
                 ts.append((time.perf_counter() - t0) * 1000.0)
             assert len(recv) == n_t
             out_rows.append({"size": sz, "ts": ts})
@@ -576,11 +593,7 @@ try:
 finally:
     close_fn()
 """
-    dev_type = (
-        torch.accelerator.current_accelerator().type
-        if backend in ("ccl", "ipc")
-        else "cpu"
-    )
+    dev_type = (_current_accel_type() or "cuda") if backend in ("ccl", "ipc") else "cpu"
     server_dev = f"{dev_type}:0" if backend in ("ccl", "ipc") else "cpu"
     client_dev = (
         f"{dev_type}:1"

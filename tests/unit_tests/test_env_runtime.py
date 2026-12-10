@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -994,3 +995,239 @@ def test_security_guards_flat_yaml_and_sync_session(tmp_path, monkeypatch):
     finally:
         loop.run_until_complete(pool.close())
         loop.close()
+
+
+def test_env_server_resident_reattach_plain_http_json_and_transport_parity(tmp_path):
+    """Exercise resident EnvServer across UDS+SHM, TCP-stream re-attach, and plain urllib JSON."""
+    import urllib.request
+
+    register_env(
+        "unit_resident_vec",
+        loader=_FakeVectorSim,
+        mode="vector",
+        runtime="venv",
+        force=True,
+    )
+
+    async def _run():
+        pool = EnvPool("unit_resident_vec", num_envs=4, env_cfg={"obs_dim": 6})
+        server = EnvServer(pool, host="127.0.0.1", port=0)
+        async with server:
+            # 1. Client A attaches over auto-negotiated UDS+SHM, runs steps, then disconnects.
+            async with EnvPool(
+                "unit_resident_vec", num_envs=4, endpoint=server.url
+            ) as cli_a:
+                obs_a = await cli_a.reset()
+                assert obs_a["state"].shape == (4, 6)
+                out_a = await cli_a.step(torch.ones((4, 6), dtype=torch.float32))
+                assert torch.equal(
+                    out_a["obs"], torch.full((4, 6), 2.0, dtype=torch.bfloat16)
+                )
+
+            deadline = time.monotonic() + 5.0
+            if server._http._shm_pool is not None:
+                while (
+                    len(server._http._shm_pool._allocated) > 0
+                    and time.monotonic() < deadline
+                ):
+                    await asyncio.sleep(0.02)
+                assert len(server._http._shm_pool._allocated) == 0
+
+            # 2. Client B re-attaches to the SAME warm resident server via explicit TCP stream.
+            from rlinf.scheduler.transport import HTTPTransportClient
+
+            async with HTTPTransportClient(
+                server.url, transport="tcp-stream"
+            ) as tcp_cli:
+                obs_b = await tcp_cli.post_frame("/reset", {"batch": True})
+                assert tcp_cli.active_transport == "tcp-stream"
+                assert torch.equal(obs_b["state"], obs_a["state"])
+                out_b = await tcp_cli.post_frame(
+                    "/step",
+                    {"batch": True, "actions": torch.ones((4, 6), dtype=torch.float32)},
+                )
+                assert torch.equal(out_b["obs"], out_a["obs"])
+
+            # 3. External non-RLinf client using stdlib urllib with plain application/json.
+            def _plain_http_json_calls() -> tuple[dict, dict, dict]:
+                with urllib.request.urlopen(f"{server.url}/health", timeout=5) as r:
+                    health = json.loads(r.read().decode("utf-8"))
+                req_reset = urllib.request.Request(
+                    f"{server.url}/reset",
+                    data=json.dumps({"batch": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_reset, timeout=5) as r:
+                    reset_resp = json.loads(r.read().decode("utf-8"))
+                req_step = urllib.request.Request(
+                    f"{server.url}/step",
+                    data=json.dumps(
+                        {"batch": True, "actions": [[1.0] * 6 for _ in range(4)]}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_step, timeout=5) as r:
+                    step_resp = json.loads(r.read().decode("utf-8"))
+                return health, reset_resp, step_resp
+
+            health, reset_json, step_json = await asyncio.to_thread(
+                _plain_http_json_calls
+            )
+            assert health["status"] == "ok"
+            assert len(reset_json["state"]) == 4
+            assert len(step_json["obs"]) == 4
+            assert step_json["obs"][0][0] == pytest.approx(2.0)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        unregister_env("unit_resident_vec")
+
+
+def test_env_server_concurrent_sessions_isolation(tmp_path):
+    """Verify multiple concurrent remote EnvSession leases stay isolated over EnvServer."""
+
+    async def _run():
+        pool = EnvPool(
+            "python_sandbox",
+            num_envs=4,
+            runtime="venv",
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            warm_size=2,
+        )
+        server = EnvServer(pool, host="127.0.0.1", port=0)
+        async with server:
+            async with EnvPool(
+                "python_sandbox", num_envs=4, endpoint=server.url
+            ) as remote:
+
+                async def _worker(idx: int) -> str:
+                    async with await remote.acquire(task={"worker": idx}) as sess:
+                        await sess.put_file("id.txt", f"worker-{idx}".encode())
+                        res = await sess.step({"cmd": "cat id.txt"})
+                        assert res.observation["stdout"].strip() == f"worker-{idx}"
+                        # Verify other workers' files do not bleed into this lease.
+                        check = await sess.step({"cmd": "ls -1"})
+                        assert check.observation["stdout"].strip() == "id.txt"
+                        return res.observation["stdout"].strip()
+
+                outs = await asyncio.gather(*[_worker(i) for i in range(3)])
+                assert outs == ["worker-0", "worker-1", "worker-2"]
+
+    asyncio.run(_run())
+
+
+def test_container_driver_live_docker_envd_cow_fork_and_zero_leak(tmp_path):
+    """Run real Docker + read-only rlinf-envd + CoW fork when Docker and a cached image exist."""
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        pytest.skip("docker binary not available")
+    info_proc = subprocess.run(
+        [docker_bin, "info"], capture_output=True, text=True, timeout=10
+    )
+    if info_proc.returncode != 0:
+        pytest.skip("docker daemon not accessible")
+
+    imgs_proc = subprocess.run(
+        [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    candidates = [
+        line.strip()
+        for line in imgs_proc.stdout.splitlines()
+        if line.strip() and "<none>" not in line
+    ]
+    image = next(
+        (img for img in candidates if "ubuntu" in img or "cuda" in img),
+        None,
+    )
+    if image is None:
+        pytest.skip("No locally cached ubuntu/cuda Docker image available")
+
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        pytest.skip("cargo not available to build rlinf-envd")
+    repo_root = Path(__file__).resolve().parents[2]
+    cargo_toml = repo_root / "rlinf" / "envs" / "runtime" / "envd" / "Cargo.toml"
+    target_dir = tmp_path / "cargo-target"
+    subprocess.run(
+        [
+            cargo,
+            "build",
+            "--manifest-path",
+            str(cargo_toml),
+            "--target-dir",
+            str(target_dir),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    envd_bin = target_dir / "debug" / "rlinf-envd"
+    assert envd_bin.is_file()
+
+    async def _run():
+        register_env(
+            "unit_live_docker_shell",
+            mode="session",
+            runtime="container",
+            image=image,
+            network="none",
+            force=True,
+        )
+        pool = EnvPool(
+            "unit_live_docker_shell",
+            num_envs=3,
+            runtime="container",
+            dir=tmp_path / "rlinf",
+            scratch_dir=tmp_path / "scratch",
+            envd_binary=envd_bin,
+        )
+        async with pool:
+            async with await pool.acquire() as sess:
+                assert sess.instance._envd is not None
+                await sess.put_file("base.txt", b"parent-data")
+                res = await sess.step({"cmd": "cat base.txt"})
+                assert res.observation["exit_code"] == 0
+                assert res.observation["stdout"] == "parent-data"
+
+                # CoW fork into 2 child containers and verify workspace isolation.
+                children = await sess.fork(2)
+                try:
+                    await children[0].put_file("child.txt", b"c0")
+                    await children[1].put_file("child.txt", b"c1")
+                    r0 = await children[0].step(
+                        {"cmd": "cat base.txt && cat child.txt"}
+                    )
+                    r1 = await children[1].step(
+                        {"cmd": "cat base.txt && cat child.txt"}
+                    )
+                    assert r0.observation["stdout"] == "parent-datac0"
+                    assert r1.observation["stdout"] == "parent-datac1"
+                    # Parent must not see child.txt.
+                    rp = await sess.step({"cmd": "test ! -f child.txt && echo clean"})
+                    assert rp.observation["stdout"].strip() == "clean"
+                finally:
+                    for c in children:
+                        await c.close()
+
+    before = set(
+        subprocess.run(
+            [docker_bin, "ps", "-aq"], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()
+    )
+    try:
+        asyncio.run(_run())
+    finally:
+        unregister_env("unit_live_docker_shell")
+    after = set(
+        subprocess.run(
+            [docker_bin, "ps", "-aq"], capture_output=True, text=True, timeout=10
+        ).stdout.splitlines()
+    )
+    assert after - before == set(), f"Leaked Docker containers: {after - before}"
