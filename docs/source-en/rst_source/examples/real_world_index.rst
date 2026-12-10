@@ -105,7 +105,7 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - ✓
      - ✓
-     - —
+     - HG-DAgger
      - :doc:`SO-101 Guide <embodied/so101>`
    * - XSquare Turtle2
      - ✓
@@ -226,4 +226,4 @@ Desktop manipulators and mobile bases built on LeRobot-compatible servo hardware
       :link: embodied/so101
       :link-type: doc
 
-      Set up and calibrate an SO-101 arm, collect leader demonstrations, run OpenPI SFT, and evaluate locally.
+      Calibrate an SO-101, collect demonstrations, and run OpenPI SFT, local evaluation, or online HG-DAgger with leader takeover.

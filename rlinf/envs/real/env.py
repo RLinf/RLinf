@@ -208,6 +208,22 @@ class RealWorldEnv(gym.Env):
             holds.append(hold)
         return np.stack(holds, axis=0)
 
+    def smooth_intervention_active(self) -> bool | None:
+        """Return whether a nested teleop wrapper still owns control."""
+        states = []
+        for env in self.env.envs:
+            try:
+                get_state = env.get_wrapper_attr("smooth_intervention_active")
+            except AttributeError:
+                continue
+            if callable(get_state):
+                state = get_state()
+            else:
+                state = get_state
+            if state is not None:
+                states.append(bool(state))
+        return any(states) if states else None
+
     @property
     def action_space(self) -> gym.Space:
         return self.env.action_space
@@ -434,6 +450,8 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_actions = []
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
+        terminal_obs = None
+        terminal_info = None
         self._notify_action_chunk_begin()
         for i in range(chunk_size):
             actions = chunk_actions[:, i]
@@ -452,6 +470,27 @@ class RealWorldEnv(gym.Env):
             raw_chunk_terminations.append(terminations)
             raw_chunk_truncations.append(truncations)
 
+            if self.auto_reset and (terminations | truncations).any():
+                # One robot per worker: complete the chunk shape without another device step.
+                terminal_obs = extracted_obs
+                terminal_info = copy.deepcopy(infos)
+                remaining = chunk_size - i - 1
+                obs_list.extend(copy.deepcopy(extracted_obs) for _ in range(remaining))
+                infos_list.extend({} for _ in range(remaining))
+                for slots in (
+                    chunk_rewards,
+                    raw_chunk_terminations,
+                    raw_chunk_truncations,
+                    raw_chunk_intervene_actions,
+                    raw_chunk_intervene_flag,
+                    raw_chunk_rlt_switch_flags,
+                ):
+                    if slots:
+                        slots.extend(
+                            torch.zeros_like(slots[-1]) for _ in range(remaining)
+                        )
+                break
+
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(
             raw_chunk_terminations, dim=1
@@ -460,8 +499,14 @@ class RealWorldEnv(gym.Env):
             raw_chunk_truncations, dim=1
         )  # [num_envs, chunk_steps]
 
-        past_terminations = raw_chunk_terminations.any(dim=1)
-        past_truncations = raw_chunk_truncations.any(dim=1)
+        raw_dones = torch.logical_or(raw_chunk_terminations, raw_chunk_truncations)
+        valid_action_mask = (raw_dones.long().cumsum(dim=1) - raw_dones.long()) == 0
+        past_terminations = torch.logical_and(
+            raw_chunk_terminations, valid_action_mask
+        ).any(dim=1)
+        past_truncations = torch.logical_and(
+            raw_chunk_truncations, valid_action_mask
+        ).any(dim=1)
         past_dones = torch.logical_or(past_terminations, past_truncations)
 
         infos_last = infos_list[-1] if infos_list else {}
@@ -478,9 +523,15 @@ class RealWorldEnv(gym.Env):
             infos_list[-1] = infos_last
 
         if past_dones.any() and self.auto_reset:
+            # RealWorldEnv owns one environment per worker. Preserve its first
+            # terminal result while retaining chunk-shaped intervention data.
+            for key in ("intervene_action", "intervene_flag", "rlt_switch_flags"):
+                if key in infos_last:
+                    terminal_info[key] = infos_last[key]
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
-                past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
+                past_dones.cpu().numpy(), terminal_obs, terminal_info
             )
+            infos_list[-1]["valid_action_mask"] = valid_action_mask
 
         if self.auto_reset or self.ignore_terminations:
             chunk_terminations = torch.zeros_like(raw_chunk_terminations)

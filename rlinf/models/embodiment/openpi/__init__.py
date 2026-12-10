@@ -234,6 +234,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         model = Pi0DAgger(
             pi0_config,
             **runtime,
+            train_expert_only=bool(model_cfg.get("train_expert_only", False)),
             config_name=config_name,
             state_indices=OmegaConf.select(model_cfg, "state_indices", default=None),
         )
@@ -320,6 +321,14 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
 def _freeze_after_load(model, task: str) -> None:
     """Freeze after weights load so ``requires_grad`` is the post-load truth."""
+    if task == "dagger" and model.train_expert_only:
+        frozen = model.freeze_vlm()
+        logger.info(
+            "openpi[dagger]: train_expert_only=True; froze %d parameter "
+            "tensors (SigLIP + gemma expert-0) after weight load",
+            frozen,
+        )
+        return
     if task == "rl" and getattr(model, "rl_cfg", None) is not None:
         if model.rl_cfg.train_expert_only:
             frozen = model.freeze_vlm()

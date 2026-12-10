@@ -313,7 +313,7 @@ Franka HG-DAgger
          关键配置行为：
 
          - ``online_lerobot.enabled: True`` 开启在线 LeRobot 数据链路，过滤后的 episode 直接进入 actor 的滚动数据集，不再使用 trajectory replay buffer。
-         - ``smooth_intervene: True`` 会在 PICO ``grip`` 接管持续到 action chunk 末尾时跳过下一次 policy 推理，松开 ``grip`` 或 episode 结束后恢复正常推理（仅支持 PICO，且每个 env worker pipeline stage 仅运行一个环境）。``env.eval.teleop: none`` 让评测保持纯 policy 执行。
+         - ``smooth_intervene: True`` 会在 PICO ``grip`` 接管持续到 action chunk 末尾时跳过下一次 policy 推理，松开 ``grip`` 或 episode 结束后恢复正常推理（每个 env worker pipeline stage 运行一个环境）。``env.eval.teleop: none`` 让评测保持纯 policy 执行。
          - ``only_success: True`` 丢弃失败 episode；``only_save_expert: True`` 在磁盘归档完整成功 episode，同时仅采样非 padding 帧全为 ``intervene_flag=True`` 的 chunk 起点（``num_action_chunks: 1`` 时退化为逐帧过滤）。
          - ``finalize_interval: 1`` 每完成一个成功 episode 立即写入一个 LeRobot shard；``rolling_lerobot_window_size: 50000`` 将在线采样限制在最近 50,000 个有效专家 chunk 起点，旧 shard 仍保留在磁盘。
          - 真机配置省略 beta 混合字段，因为人工接管由 PICO wrapper 控制，不配置 ``rollout.expert_model``。

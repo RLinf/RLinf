@@ -944,6 +944,23 @@ def test_legacy_dataset_keeps_task_in_frame():
     assert dataset.saved_episodes == 1
 
 
+def test_writer_propagates_dataset_finalize_failure():
+    class Dataset:
+        episode_buffer = {"frame": [1]}
+        hf_dataset = object()
+
+        def finalize(self):
+            raise OSError("cannot flush metadata")
+
+    dataset = Dataset()
+    writer = _make_writer(dataset)
+    with pytest.raises(OSError, match="cannot flush metadata"):
+        writer.finalize()
+    assert writer.dataset is None
+    assert dataset.episode_buffer is None
+    assert dataset.hf_dataset is None
+
+
 def test_current_dataset_gets_task_as_argument():
     dataset = _CurrentDataset()
     _make_writer(dataset).add_episode(_episode())
@@ -2936,6 +2953,44 @@ def test_online_lerobot_accumulator_preserves_auto_reset_observation():
     assert second[0]["state"].item() == 100.0
 
 
+def test_online_lerobot_accumulator_uses_terminal_info_at_chunk_end():
+    """A terminal action at the end of an auto-reset chunk closes the take."""
+    accumulator = LeRobotEpisodeAccumulator(
+        num_envs=1,
+        only_success=True,
+        num_action_chunks=2,
+        action_dim=1,
+    )
+    accumulator.append_chunk_episode_data(
+        policy_output=None,
+        chunk_actions=torch.tensor([[[1.0], [2.0]]]),
+        initial_observation={"states": torch.tensor([[0.0]])},
+        obs_list=[
+            {"states": torch.tensor([[1.0]])},
+            {"states": torch.tensor([[99.0]])},
+        ],
+        terminations=torch.tensor([[False, True]]),
+        truncations=torch.tensor([[False, False]]),
+        infos_list=[
+            {"pre_record": False},
+            {
+                "final_observation": {"states": torch.tensor([[2.0]])},
+                "final_info": {
+                    "pre_record": True,
+                    "success": torch.tensor([True]),
+                },
+            },
+        ],
+        valid_action_mask=torch.tensor([[True, True]]),
+    )
+
+    [episode] = accumulator.drain_episodes()
+    assert len(episode) == 1
+    assert episode[0]["state"].item() == 0.0
+    assert bool(episode[0]["is_success"])
+    assert bool(episode[0]["done"])
+
+
 def test_online_lerobot_accumulator_filters_unsuccessful_episodes():
     accumulator = LeRobotEpisodeAccumulator(
         num_envs=1,
@@ -3082,6 +3137,71 @@ def test_online_lerobot_accumulator_applies_recording_controls():
     assert episode[0]["segment_id"].item() == 1
 
 
+@pytest.mark.parametrize("only_success", [False, True])
+def test_online_lerobot_finishes_recorded_frames_on_an_idle_terminal(only_success):
+    """An idle terminal closes retained frames without creating an idle episode."""
+    accumulator = LeRobotEpisodeAccumulator(
+        num_envs=1, num_action_chunks=1, action_dim=1, only_success=only_success
+    )
+    for pre_record, done in ((False, False), (True, True), (True, True)):
+        accumulator.append_chunk_episode_data(
+            policy_output=None,
+            chunk_actions=torch.tensor([[[1.0]]]),
+            initial_observation={"states": torch.tensor([[0.0]])},
+            obs_list=[{"states": torch.tensor([[1.0]])}],
+            terminations=torch.tensor([[done]]),
+            truncations=torch.tensor([[False]]),
+            infos_list=[{"pre_record": pre_record, "success": done}],
+        )
+    [episode] = accumulator.drain_episodes()
+    assert len(episode) == 1
+    assert bool(episode[-1]["done"])
+    assert bool(episode[-1]["is_success"])
+
+
+def test_dagger_sync_receive_waits_for_delayed_and_empty_shards(monkeypatch):
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+
+    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+    actor.enable_online_lerobot = True
+    monkeypatch.setattr(
+        "rlinf.workers.actor.fsdp_dagger_policy_worker.clear_memory", lambda sync: None
+    )
+    actor._rollout_geometry = RolloutGeometry(
+        layout=EnvLayout(_config().env.train, 1, "env.train"),
+        stage_num=2,
+        num_action_chunks=1,
+        actor_world_size=1,
+    )
+    actor.dataset = SimpleNamespace(is_ready=lambda: False)
+    received = []
+    actor._append_lerobot_episode = received.append
+    episode = [{"state": [1.0]}]
+
+    async def run():
+        queue = asyncio.Queue()
+
+        def get(*, async_op):
+            assert async_op
+            return SimpleNamespace(async_wait=queue.get)
+
+        channel = SimpleNamespace(get=get, get_nowait=queue.get_nowait)
+        receive = inspect.unwrap(EmbodiedDAGGERFSDPPolicy.recv_rollout_trajectories)
+        task = asyncio.create_task(receive(actor, channel))
+        await asyncio.sleep(0)
+        assert not task.done()
+        queue.put_nowait([])
+        await asyncio.sleep(0)
+        assert not task.done()
+        queue.put_nowait([episode])
+        queue.put_nowait([])  # First shard of the next round.
+        await asyncio.wait_for(task, timeout=2)
+        assert queue.qsize() == 1
+        assert received == [episode]
+
+    asyncio.run(run())
+
+
 def test_lerobot_frame_owns_observation_and_image_conversion():
     frame = LeRobotFrame.from_step(
         observation={
@@ -3107,6 +3227,77 @@ def test_lerobot_frame_owns_observation_and_image_conversion():
     assert {"wrist_image-0", "wrist_image-1"} <= output.keys()
     assert output["task"] == "pick"
     assert output["segment_id"].item() == 3
+
+
+@pytest.mark.parametrize(
+    ("executed", "expected"),
+    [(None, [1.0, 2.0]), (np.array([[3.0, 4.0, 5.0]]), [3.0, 4.0])],
+)
+def test_lerobot_frame_records_executed_action(executed, expected):
+    frame = LeRobotFrame.from_step(
+        observation={"state": np.zeros(2)},
+        action=np.array([1.0, 2.0]),
+        info={"executed_action": executed},
+        segment_id=0,
+        action_dim=2,
+    )
+    np.testing.assert_array_equal(frame.action, expected)
+    assert not frame.intervene_flag
+
+
+@pytest.mark.parametrize("pre_record", [False, True])
+def test_collect_episode_exports_only_executed_steps(tmp_path, pre_record):
+    actions = np.arange(10, 51, 10).reshape(1, 5, 1).repeat(2, axis=0)
+    mask = np.array([[True, True, False, False, False], [True] * 5])
+    dones = np.zeros_like(mask)
+    dones[:, -1] = True
+    infos = [{} for _ in range(5)]
+    infos[-1] = {
+        "valid_action_mask": mask,
+        "final_observation": np.array([[20], [50]]),
+        "final_info": {
+            "pre_record": [pre_record, False],
+            "success": [True, True],
+            "intervene_action": actions.copy(),
+            "intervene_flag": mask.copy(),
+        },
+    }
+    obs = [actions[:, i] for i in range(4)] + [np.array([[101], [102]])]
+    env = SimpleNamespace(
+        reset=lambda **kwargs: (np.zeros((2, 1)), {}),
+        chunk_step=lambda _: (
+            obs,
+            np.ones_like(mask),
+            dones,
+            np.zeros_like(mask),
+            infos,
+        ),
+    )
+    collector = CollectEpisode(env, str(tmp_path), num_envs=2, only_success=True)
+    collector.reset()
+    for success in (True, False, True):
+        infos[-1]["final_info"]["success"] = [success, success]
+        collector.chunk_step(actions)
+    collector.close()
+
+    for env_idx, expected_actions in enumerate(
+        ([10] if pre_record else [10, 20], [10, 20, 30, 40, 50])
+    ):
+        files = sorted(tmp_path.rglob(f"*_env_{env_idx}_*.pkl"))
+        assert len(files) == 2
+        for episode_id, file in enumerate(files):
+            with file.open("rb") as f:
+                episode = pickle.load(f)
+            assert np.asarray(episode["actions"]).ravel().tolist() == expected_actions
+            assert episode["observations"][0].item() == (
+                101 + env_idx if episode_id else 0
+            )
+            if not (env_idx == 0 and pre_record):
+                assert episode["terminated"][-1]
+                assert (
+                    episode["infos"][-1]["intervene_action"].item()
+                    == expected_actions[-1]
+                )
 
 
 def test_offline_lerobot_export_reuses_canonical_frame_conversion():
@@ -3429,6 +3620,167 @@ def test_streaming_keeps_aborted_and_unfinished_takes_but_not_discards(tmp_path)
             success = np.asarray(table["is_success"][0].as_py()).reshape(-1)[0]
             takes.append((table.num_rows, bool(success)))
     assert takes == [(2, False), (2, True), (2, False)]
+
+
+def test_lerobot_v2_resumes_with_null_episode_length(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (meta / "info.json").write_text("{}")
+    (meta / "episodes.jsonl").write_text(
+        json.dumps({"episode_index": 0, "length": None})
+    )
+    data = tmp_path / "data" / "chunk-000"
+    data.mkdir(parents=True)
+    pq.write_table(pa.table({"state": [[1.0]]}), data / "episode_000000.parquet")
+
+    assert RollingLeRobotDataset.archived_shard_info(tmp_path) == {
+        "num_episodes": 1,
+        "num_frames": 1,
+    }
+    _, [episode] = RollingLeRobotDataset._load_archived_shard_episodes(tmp_path)
+    assert [frame["state"].item() for frame in episode] == [1.0]
+
+
+def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
+    """Resume packed episodes by their data file and keep task instructions."""
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+
+    shard = tmp_path / "rank_0" / "id_4"
+    meta_dir = shard / "meta" / "episodes" / "chunk-000"
+    meta_dir.mkdir(parents=True)
+    data_dir = shard / "data" / "chunk-001"
+    data_dir.mkdir(parents=True)
+    (shard / "meta" / "info.json").write_text(
+        json.dumps(
+            {
+                "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+                "features": {},
+            }
+        )
+    )
+    pd.DataFrame({"task_index": [0, 1]}, index=["pick", "place"]).to_parquet(
+        shard / "meta" / "tasks.parquet"
+    )
+    metadata = {
+        "episode_index": [0, 1],
+        "length": [2, 1],
+        "data/chunk_index": [1, 1],
+        "data/file_index": [3, 3],
+    }
+    meta_file = meta_dir / "file-000.parquet"
+    pq.write_table(pa.table(metadata), meta_file)
+    file = data_dir / "file-003.parquet"
+    rows = pa.table(
+        {
+            "episode_index": [0, 0, 1],
+            "task_index": [0, 0, 1],
+            "state": [[1.0], [2.0], [3.0]],
+        }
+    )
+    pq.write_table(rows, file)
+    assert RollingLeRobotDataset.archived_shard_info(shard) == {
+        "num_episodes": 2,
+        "num_frames": 3,
+    }
+    _, episodes = RollingLeRobotDataset._load_archived_shard_episodes(shard)
+    assert [[frame["task"] for frame in episode] for episode in episodes] == [
+        ["pick", "pick"],
+        ["place"],
+    ]
+    assert [[frame["state"].item() for frame in episode] for episode in episodes] == [
+        [1.0, 2.0],
+        [3.0],
+    ]
+    pq.write_table(rows.slice(0, 2), file)
+    assert RollingLeRobotDataset.archived_shard_info(shard) is None
+    pq.write_table(pa.table({**metadata, "length": [0, 2]}), meta_file)
+    assert RollingLeRobotDataset.archived_shard_info(shard) is None
+
+
+def test_lerobot_archive_error_stops_training(tmp_path):
+    """A failed write retains pending episodes and reaches the training caller."""
+    import logging
+    import threading
+
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
+
+    pytest.importorskip("lerobot")
+    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "dagger": {
+                    "online_lerobot": {
+                        "data_path": str(tmp_path),
+                        "finalize_interval": 1,
+                    }
+                }
+            }
+        }
+    )
+    actor._rank = 0
+    actor._logger = logging.getLogger(__name__)
+    actor.device = "cpu"
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._lerobot_loader = None
+    actor._lerobot_archive_error = actor._lerobot_resume_error = None
+    actor._last_lerobot_episode_time = actor._pending_archive_path = None
+    actor._pending_archive_episodes = []
+    actor._pending_archive_lock = threading.RLock()
+    actor._next_lerobot_archive_id = 0
+    actor.dataset = RollingLeRobotDataset(
+        root_dir=tmp_path, chunk_size=1, in_memory_mode=True
+    )
+    assert actor._lerobot_io_stats() == {
+        "recv/last_episode_age_s": -1,
+        "archive/errors": 0,
+    }
+
+    # Occupy the destination with a regular file so the writer cannot create the shard.
+    (tmp_path / "rank_0").write_text("not a directory")
+    episode = [
+        {
+            "state": np.zeros(1, dtype=np.float32),
+            "actions": np.zeros(1, dtype=np.float32),
+            "task": "pick",
+        }
+    ]
+    with pytest.raises(OSError) as caught:
+        actor._append_lerobot_episode(episode)
+    assert actor._pending_archive_episodes == [episode]
+    assert actor._lerobot_io_stats()["recv/last_episode_age_s"] >= 0
+    assert actor._lerobot_io_stats()["archive/errors"] == 1
+    actor.enable_online_lerobot = True
+    actor.is_weight_offloaded = False
+    actor.is_optimizer_offloaded = False
+    checkpoint_calls = []
+    actor._strategy = SimpleNamespace(
+        save_checkpoint=lambda **kwargs: checkpoint_calls.append(kwargs)
+    )
+    torch.distributed.init_process_group(
+        "gloo", init_method=(tmp_path / "group").as_uri(), world_size=1, rank=0
+    )
+    try:
+        with pytest.raises(RuntimeError, match="archive or resume failed") as err:
+            actor._skip_lerobot_training()
+        assert err.value.__cause__ is caught.value
+        with pytest.raises(RuntimeError, match="archive or resume failed") as ckpt_err:
+            actor.save_checkpoint(str(tmp_path / "ckpt"), step=1)
+        assert ckpt_err.value.__cause__ is caught.value
+        assert not checkpoint_calls
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
@@ -4303,6 +4655,28 @@ def test_smooth_intervention_builds_external_input_without_policy_history():
     )
 
 
+def test_smooth_intervention_uses_env_control_state_when_available():
+    """Let an environment define when its own controller still owns control."""
+    controller = SmoothInterveneController(1, 1, 2, 3, enabled=True)
+    env = SimpleNamespace(smooth_intervention_active=lambda: True)
+
+    active = controller.on_chunk_done(
+        0,
+        torch.zeros((1, 2), dtype=torch.bool),
+        torch.zeros(1, dtype=torch.bool),
+        env=env,
+    )
+    terminal = controller.on_chunk_done(
+        0,
+        torch.zeros((1, 2), dtype=torch.bool),
+        torch.ones(1, dtype=torch.bool),
+        env=env,
+    )
+
+    assert active
+    assert not terminal
+
+
 def test_smooth_intervention_requires_online_lerobot_dagger():
     cfg = OmegaConf.create(
         {
@@ -4329,6 +4703,41 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
             enable_train=True,
             train_num_envs_per_stage=1,
         )
+
+
+@pytest.mark.parametrize("wrapper", ["hg_dagger", "start_end"])
+def test_smooth_intervention_requires_hg_dagger_for_so101_leader(wrapper):
+    from rlinf.robotics.parts.teleop import SO101Leader
+
+    del SO101Leader
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"num_action_chunks": 2, "action_dim": 6}},
+            "algorithm": {
+                "loss_type": "embodied_dagger",
+                "dagger": {"online_lerobot": {"enabled": True}},
+            },
+            "env": {
+                "train": {
+                    "smooth_intervene": True,
+                    "env_type": "real",
+                    "teleop": [{"so101_leader": {"port": "/dev/unused"}}],
+                    "so101_episode_wrapper": wrapper,
+                }
+            },
+        }
+    )
+
+    def controller():
+        return SmoothInterveneController.from_cfg(
+            cfg, stage_num=1, enable_train=True, train_num_envs_per_stage=1
+        )
+
+    if wrapper == "hg_dagger":
+        assert controller().enabled
+    else:
+        with pytest.raises(ValueError, match="SO-101 leader requires"):
+            controller()
 
 
 def test_env_runs_its_own_actions_after_intervention_continues():
