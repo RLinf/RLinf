@@ -4252,3 +4252,386 @@ def test_safe_normalize_handles_single_valid_element():
     expected_std = multi_values[multi_mask].std()
     expected = (multi_values - 3.0) / (expected_std + 1e-5)
     torch.testing.assert_close(normalized_multi, expected)
+
+
+def test_resolve_clip_ratio_c_and_validate_ppo_clip_cfg(monkeypatch):
+    import rlinf.config as cfg_mod
+    from rlinf.algorithms.utils import resolve_clip_ratio_c
+
+    assert resolve_clip_ratio_c(None) is None
+    assert resolve_clip_ratio_c(3) == 3.0
+    assert resolve_clip_ratio_c(3.5) == 3.5
+
+    for bad in (1.0, 0.5, -1.0, float("inf"), float("nan"), True, False, "3.0"):
+        with pytest.raises(ValueError, match="clip_ratio_c"):
+            resolve_clip_ratio_c(bad)
+
+    cfg_mod._validate_ppo_clip_cfg(OmegaConf.create({}))
+    cfg_mod._validate_ppo_clip_cfg(OmegaConf.create({"clip_ratio_c": None}))
+    cfg_mod._validate_ppo_clip_cfg(
+        OmegaConf.create(
+            {
+                "clip_ratio_c": 3.0,
+                "clip_log_ratio_min": -20.0,
+                "clip_log_ratio_max": 20.0,
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="clip_ratio_c"):
+        cfg_mod._validate_ppo_clip_cfg(OmegaConf.create({"clip_ratio_c": 1.0}))
+    for key in ("clip_log_ratio_min", "clip_log_ratio_max"):
+        for bad in (float("inf"), float("nan"), True, "10"):
+            with pytest.raises(ValueError, match=key):
+                cfg_mod._validate_ppo_clip_cfg(OmegaConf.create({key: bad}))
+    with pytest.raises(
+        ValueError, match="clip_log_ratio_min <= algorithm.clip_log_ratio_max"
+    ):
+        cfg_mod._validate_ppo_clip_cfg(
+            OmegaConf.create({"clip_log_ratio_min": 5.0, "clip_log_ratio_max": -5.0})
+        )
+
+    # Wiring checks: embodied, reasoning, and coding_online_rl validators each
+    # reject invalid PPO clipping configs before launch.
+    for bad_alg, match in (
+        ({"clip_ratio_c": 1.0}, "clip_ratio_c"),
+        (
+            {"clip_log_ratio_min": 5.0, "clip_log_ratio_max": -5.0},
+            "clip_log_ratio_min <= algorithm.clip_log_ratio_max",
+        ),
+    ):
+        embodied_cfg = OmegaConf.create(
+            {
+                "runner": {"only_eval": False},
+                "rollout": {"model": {}},
+                "actor": {"model": {"model_type": "mlp_policy"}},
+                "algorithm": bad_alg,
+            }
+        )
+        with pytest.raises(ValueError, match=match):
+            cfg_mod.validate_embodied_cfg(embodied_cfg)
+
+    monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
+
+    def _make_reasoning_clip_cfg(**alg_overrides):
+        return OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning", "seq_length": 64},
+                "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+                "rollout": {"return_logprobs": True},
+                "actor": {"training_backend": "megatron"},
+                "algorithm": {
+                    "adv_type": "grpo",
+                    "loss_type": "actor",
+                    "group_size": 2,
+                    "recompute_logprobs": False,
+                    **alg_overrides,
+                },
+            }
+        )
+
+    cfg_mod.validate_reasoning_cfg(
+        _make_reasoning_clip_cfg(
+            clip_ratio_c=3.0, clip_log_ratio_min=-20.0, clip_log_ratio_max=20.0
+        )
+    )
+    with pytest.raises(ValueError, match="clip_ratio_c"):
+        cfg_mod.validate_reasoning_cfg(_make_reasoning_clip_cfg(clip_ratio_c=1.0))
+    with pytest.raises(
+        ValueError, match="clip_log_ratio_min <= algorithm.clip_log_ratio_max"
+    ):
+        cfg_mod.validate_reasoning_cfg(
+            _make_reasoning_clip_cfg(clip_log_ratio_min=5.0, clip_log_ratio_max=-5.0)
+        )
+
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        cfg_mod,
+        "ModelParallelComponentPlacement",
+        lambda *_: SimpleNamespace(placement_mode=cfg_mod.PlacementMode.DISAGGREGATED),
+    )
+    coding_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "coding_online_rl", "seq_length": 64},
+            "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+            "rollout": {
+                "model": {"model_type": "qwen2.5"},
+                "return_logprobs": False,
+            },
+            "actor": {"training_backend": "megatron"},
+            "algorithm": {
+                "loss_type": "actor",
+                "group_size": 2,
+                "recompute_logprobs": True,
+                "clip_ratio_c": 1.0,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="clip_ratio_c"):
+        cfg_mod.validate_coding_online_rl_cfg(coding_cfg)
+
+
+def test_build_policy_loss_kwargs_unifies_clip_ratio_c_and_extra_kwargs():
+    from rlinf.algorithms.utils import build_policy_loss_kwargs
+
+    assert (
+        inspect.signature(build_policy_loss_kwargs).parameters["clip_ratio_c"].default
+        is None
+    )
+
+    t = torch.zeros((2, 2), dtype=torch.float32)
+    mask = torch.ones((2, 2), dtype=torch.bool)
+
+    omitted = build_policy_loss_kwargs(
+        task_type="embodied",
+        algorithm_cfg=OmegaConf.create(
+            {"loss_type": "actor_critic", "clip_ratio_low": 0.2, "clip_ratio_high": 0.2}
+        ),
+        logprobs=t,
+        old_logprobs=t,
+        advantages=t,
+        loss_mask=mask,
+        fast_path_zero_loss_mask=False,
+        critic_warmup=True,
+        value_clip=0.2,
+    )
+    assert omitted["clip_ratio_c"] is None
+    assert "loss_agg_func" not in omitted
+    assert omitted["fast_path_zero_loss_mask"] is False
+    assert omitted["critic_warmup"] is True
+    assert omitted["value_clip"] == 0.2
+
+    enabled = build_policy_loss_kwargs(
+        task_type="embodied",
+        algorithm_cfg=OmegaConf.create(
+            {
+                "loss_type": "actor",
+                "clip_ratio_low": 0.2,
+                "clip_ratio_high": 0.2,
+                "clip_ratio_c": 3.0,
+                "clip_log_ratio_min": -20.0,
+                "clip_log_ratio_max": 20.0,
+            }
+        ),
+        logprobs=t,
+        old_logprobs=t,
+        advantages=t,
+        loss_mask=mask,
+    )
+    assert enabled["clip_ratio_c"] == 3.0
+    assert enabled["clip_log_ratio_min"] == -20.0
+    assert enabled["clip_log_ratio_max"] == 20.0
+
+    # clip_ratio_c=None falls back to algorithm_cfg; explicit float overrides.
+    from_cfg = build_policy_loss_kwargs(
+        task_type="reasoning",
+        algorithm_cfg=OmegaConf.create(
+            {"loss_type": "actor", "ratio_clip_eps": 0.2, "clip_ratio_c": 3.0}
+        ),
+        loss_agg_func=masked_mean,
+        logprobs=t,
+        old_logprobs=t,
+        advantages=t,
+        loss_mask=mask,
+        clip_ratio_c=None,
+    )
+    assert from_cfg["clip_ratio_c"] == 3.0
+    assert from_cfg["loss_agg_func"] is masked_mean
+
+    overridden = build_policy_loss_kwargs(
+        task_type="reasoning",
+        algorithm_cfg=OmegaConf.create(
+            {"loss_type": "actor", "ratio_clip_eps": 0.2, "clip_ratio_c": None}
+        ),
+        loss_agg_func=masked_mean,
+        logprobs=t,
+        old_logprobs=t,
+        advantages=t,
+        loss_mask=mask,
+        clip_ratio_c=2.5,
+    )
+    assert overridden["clip_ratio_c"] == 2.5
+
+    # ratio_clip_eps fallback and non-PPO loss types without clip keys work cleanly.
+    eps_only = build_policy_loss_kwargs(
+        task_type="embodied",
+        algorithm_cfg=OmegaConf.create({"loss_type": "actor", "ratio_clip_eps": 0.15}),
+        logprobs=t,
+        old_logprobs=t,
+        advantages=t,
+        loss_mask=mask,
+    )
+    assert eps_only["clip_ratio_low"] == 0.15
+    assert eps_only["clip_ratio_high"] == 0.15
+    assert eps_only["clip_ratio_c"] is None
+
+    opd_kwargs = build_policy_loss_kwargs(
+        task_type="embodied",
+        algorithm_cfg=OmegaConf.create({"loss_type": "opd"}),
+        logprobs=t,
+        old_logprobs=t,
+        advantages=t,
+        loss_mask=mask,
+    )
+    assert opd_kwargs["clip_ratio_low"] is None
+    assert opd_kwargs["clip_ratio_high"] is None
+    assert opd_kwargs["clip_ratio_c"] is None
+
+    with pytest.raises(ValueError, match="clip_ratio_c"):
+        build_policy_loss_kwargs(
+            task_type="reasoning",
+            algorithm_cfg=OmegaConf.create(
+                {"loss_type": "actor", "ratio_clip_eps": 0.2, "clip_ratio_c": 1.0}
+            ),
+            logprobs=t,
+            old_logprobs=t,
+            advantages=t,
+            loss_mask=mask,
+        )
+
+
+def test_ppo_actor_losses_emit_dual_clip_fraction_and_validate_clip_ratio_c():
+    from rlinf.algorithms.losses import (
+        compute_decoupled_ppo_actor_loss,
+        compute_ppo_actor_loss,
+    )
+
+    # First entry has ratio=4.0 with negative advantage (hits dual-clip at c=3.0);
+    # second entry has ratio=1.0 with positive advantage (no dual-clip).
+    old_logprobs = torch.zeros((1, 2), dtype=torch.float32)
+    logprobs = torch.tensor([[math.log(4.0), 0.0]], dtype=torch.float32)
+    advantages = torch.tensor([[-2.0, 1.0]], dtype=torch.float32)
+    mask = torch.ones((1, 2), dtype=torch.bool)
+
+    for loss_fn in (compute_ppo_actor_loss, compute_decoupled_ppo_actor_loss):
+        loss_off, metrics_off = loss_fn(
+            logprobs=logprobs,
+            old_logprobs=old_logprobs,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            advantages=advantages,
+            loss_mask=mask,
+            clip_ratio_c=None,
+        )
+        loss_on, metrics_on = loss_fn(
+            logprobs=logprobs,
+            old_logprobs=old_logprobs,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            advantages=advantages,
+            loss_mask=mask,
+            clip_ratio_c=3.0,
+        )
+        assert metrics_off["actor/dual_clip_fraction"].item() == pytest.approx(0.0)
+        assert metrics_on["actor/dual_clip_fraction"].item() == pytest.approx(0.5)
+        assert loss_on.item() < loss_off.item()
+
+        for bad in (1.0, float("inf"), float("nan")):
+            with pytest.raises(ValueError, match="clip_ratio_c"):
+                loss_fn(
+                    logprobs=logprobs,
+                    old_logprobs=old_logprobs,
+                    clip_ratio_low=0.2,
+                    clip_ratio_high=0.2,
+                    advantages=advantages,
+                    loss_mask=mask,
+                    clip_ratio_c=bad,
+                )
+
+    # Zero-mask fast path still validates clip_ratio_c before returning early.
+    zero_mask = torch.zeros((1, 2), dtype=torch.bool)
+    _, zero_metrics = compute_ppo_actor_loss(
+        logprobs=logprobs,
+        old_logprobs=old_logprobs,
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        advantages=advantages,
+        loss_mask=zero_mask,
+        clip_ratio_c=3.0,
+        fast_path_zero_loss_mask=True,
+    )
+    assert zero_metrics["actor/dual_clip_fraction"].item() == pytest.approx(0.0)
+
+    with pytest.raises(ValueError, match="clip_ratio_c"):
+        compute_ppo_actor_loss(
+            logprobs=logprobs,
+            old_logprobs=old_logprobs,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            advantages=advantages,
+            loss_mask=zero_mask,
+            clip_ratio_c=0.5,
+            fast_path_zero_loss_mask=True,
+        )
+
+    # Decoupled PPO honors clip_log_ratio_min / clip_log_ratio_max to prevent
+    # exp overflow and NaN gradients.
+    extreme_logprobs = torch.tensor(
+        [[100.0, 100.0]], dtype=torch.float32, requires_grad=True
+    )
+    extreme_loss, extreme_metrics = compute_decoupled_ppo_actor_loss(
+        logprobs=extreme_logprobs,
+        old_logprobs=old_logprobs,
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        advantages=torch.tensor([[1.0, -1.0]], dtype=torch.float32),
+        loss_mask=mask,
+        clip_log_ratio_min=-20.0,
+        clip_log_ratio_max=20.0,
+    )
+    assert torch.isfinite(extreme_loss)
+    assert torch.isfinite(extreme_metrics["actor/proximal_ratio"])
+    extreme_loss.backward()
+    assert extreme_logprobs.grad is not None
+    assert torch.isfinite(extreme_logprobs.grad).all()
+
+    _, clamped_metrics = compute_decoupled_ppo_actor_loss(
+        logprobs=torch.tensor([[2.0, -2.0]], dtype=torch.float32),
+        old_logprobs=old_logprobs,
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        advantages=advantages,
+        loss_mask=mask,
+        clip_log_ratio_min=-0.5,
+        clip_log_ratio_max=0.5,
+    )
+    assert clamped_metrics["actor/proximal_ratio"].item() == pytest.approx(
+        0.5 * (math.exp(0.5) + math.exp(-0.5))
+    )
+    assert clamped_metrics["actor/proximal_approx_kl"].item() == pytest.approx(0.0)
+
+
+def test_megatron_actor_init_resolves_optional_clip_ratio_c(monkeypatch):
+    pytest.importorskip("megatron.training")
+    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+    from rlinf.workers.megatron_worker import MegatronWorker
+
+    monkeypatch.setattr(
+        MegatronWorker,
+        "__init__",
+        lambda self, cfg, placement, role="actor": setattr(self, "cfg", cfg),
+    )
+
+    def _make_cfg(**alg_overrides):
+        return OmegaConf.create(
+            {
+                "algorithm": {
+                    "calculate_entropy": False,
+                    "entropy_bonus": 0.0,
+                    "ratio_clip_eps": 0.2,
+                    **alg_overrides,
+                },
+                "rollout": {"group_name": "RolloutGroup"},
+            }
+        )
+
+    actor_omitted = MegatronActor(_make_cfg(), placement=None)
+    assert actor_omitted.clip_ratio_c is None
+    assert actor_omitted.clip_ratio_low == 0.2
+    assert actor_omitted.clip_ratio_high == 0.2
+
+    actor_enabled = MegatronActor(_make_cfg(clip_ratio_c=3.0), placement=None)
+    assert actor_enabled.clip_ratio_c == 3.0
+
+    with pytest.raises(ValueError, match="clip_ratio_c"):
+        MegatronActor(_make_cfg(clip_ratio_c=1.0), placement=None)
