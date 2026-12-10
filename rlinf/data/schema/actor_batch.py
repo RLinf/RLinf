@@ -75,8 +75,11 @@ def pad_actor_batch_rows(
             value.extend([0] * missing)
         elif isinstance(value, list):
             if key in ("rollout_topk_ids", "rollout_topk_logprobs"):
+                trailing_shape = next(
+                    (row.shape[1:] for row in value if row.ndim > 1), (0,)
+                )
                 for _ in range(missing):
-                    value.append(value[0].new_zeros((0, *value[0].shape[1:])))
+                    value.append(value[0].new_zeros((0, *trailing_shape)))
             else:
                 for _ in range(missing):
                     row = value[0].new_zeros((1, *value[0].shape[1:]))

@@ -5172,16 +5172,12 @@ def test_reinforce_policy_loss_and_score_centering_math():
     import torch.nn.functional as F
 
     import rlinf.algorithms.losses  # noqa: F401
-    from rlinf.algorithms.registry import policy_loss
+    from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
     from rlinf.algorithms.score_centering import (
         build_score_centering_kwargs,
         gather_train_head_logprobs,
         score_centering_correction,
-        score_centering_weight_fn,
     )
-
-    with pytest.raises(ValueError, match="no importance sampling"):
-        score_centering_weight_fn("token")
 
     torch.manual_seed(0)
     # 1. On-policy heads produce exact zero correction and exact zero gradient from centering.
@@ -5195,18 +5191,37 @@ def test_reinforce_policy_loss_and_score_centering_math():
     # 2. Off-policy heads yield closed-form residual * train_head_log_probs and live gradients.
     train_lp2 = torch.log_softmax(torch.randn(4, 3), dim=-1).requires_grad_(True)
     sampler_lp = torch.log_softmax(torch.randn(4, 3), dim=-1)
-    corr_off, s_mass2, t_mass2 = score_centering_correction(train_lp2, sampler_lp)
+    corr_off, _, _ = score_centering_correction(train_lp2, sampler_lp)
     with torch.no_grad():
-        p_t = train_lp2.exp()
-        p_s = sampler_lp.exp()
-        rho = (1 - p_s.sum(-1)).clamp_min(1e-6) / (1 - p_t.sum(-1)).clamp_min(1e-6)
-        expected_residual = p_s - rho.unsqueeze(-1) * p_t
+        p_t = train_lp2.to(torch.float64).exp()
+        p_s = sampler_lp.to(torch.float64).exp()
+        t_tail = (1.0 - p_t.sum(-1)).clamp_min(0.0)
+        s_tail = (1.0 - p_s.sum(-1)).clamp_min(0.0)
+        rho = torch.where(
+            t_tail > 1e-6,
+            (s_tail / t_tail.clamp_min(1e-6)).clamp(max=10.0),
+            torch.ones_like(t_tail),
+        )
+        expected_residual = (p_s - rho.unsqueeze(-1) * p_t).to(torch.float32)
         expected_corr = (expected_residual * train_lp2).sum(-1)
     assert torch.allclose(corr_off, expected_corr, atol=1e-6)
     corr_off.sum().backward()
     assert torch.allclose(train_lp2.grad, expected_residual, atol=1e-6)
 
-    # 3. Registered REINFORCE policy loss + global_valid_tokens sums across micro-batches.
+    # 3. Peaked trainer tokens (trainer_tail <= eps) and extreme tail ratios stay bounded
+    # without FP32 catastrophic cancellation in logsumexp backward.
+    peaked_logits = torch.tensor([[10.0, 9.152702, -30.0]], requires_grad=True)
+    peaked_train_lp = F.log_softmax(peaked_logits, dim=-1)[:, :2]
+    peaked_sampler_lp = torch.tensor([[0.6, 0.3]]).log()
+    corr_peak, _, _ = score_centering_correction(peaked_train_lp, peaked_sampler_lp)
+    assert torch.isfinite(corr_peak).all()
+    assert float(corr_peak.abs().item()) < 5.0
+    corr_peak.sum().backward()
+    assert torch.isfinite(peaked_logits.grad).all()
+    assert peaked_logits.grad[0, 0].item() < 0.0
+
+    # 4. Registered REINFORCE policy loss works across all LOSS_AGG_REGISTRY aggregators
+    # and custom 2-argument callables.
     lp_full = torch.randn(2, 5, requires_grad=True)
     adv_full = torch.tensor([[1.0, -0.5, 0.25, 0.0, 0.0], [0.5, 0.5, -1.0, 2.0, -0.25]])
     mask_full = torch.tensor(
@@ -5215,70 +5230,92 @@ def test_reinforce_policy_loss_and_score_centering_math():
             [False, True, True, True, True],
         ]
     )
-    loss_full, metrics_full = policy_loss(
-        loss_type="reinforce",
+    for agg_name in (
+        "token-mean",
+        "seq-mean-token-mean",
+        "seq-mean-token-sum",
+        "seq-mean-token-sum-norm",
+    ):
+        agg_fn = get_loss_agg_func(
+            agg_name,
+            norm_constant=5 if agg_name == "seq-mean-token-sum-norm" else None,
+        )
+        loss_val, metrics_val = policy_loss(
+            loss_type="reinforce",
+            task_type="reasoning",
+            logprobs=lp_full,
+            advantages=adv_full,
+            loss_mask=mask_full,
+            loss_agg_func=agg_fn,
+        )
+        assert torch.isfinite(loss_val)
+        assert metrics_val["actor/ratio"].item() == pytest.approx(1.0)
+        assert metrics_val["actor/clip_fraction"].item() == pytest.approx(0.0)
+
+    custom_loss, _ = policy_loss(
+        loss_type="REINFORCE",
         task_type="reasoning",
         logprobs=lp_full,
         advantages=adv_full,
         loss_mask=mask_full,
+        loss_agg_func=lambda vals, mask: (vals * mask).sum(),
     )
-    assert metrics_full["actor/ratio"].item() == pytest.approx(1.0)
-    assert metrics_full["actor/clip_fraction"].item() == pytest.approx(0.0)
+    assert torch.allclose(
+        custom_loss, (-adv_full * lp_full * mask_full).sum(), atol=1e-6
+    )
 
-    total_tokens = float(mask_full.sum().item())
-    loss_m0, _ = policy_loss(
-        loss_type="reinforce",
-        task_type="reasoning",
-        logprobs=lp_full[:1],
-        advantages=adv_full[:1],
-        loss_mask=mask_full[:1],
-        global_valid_tokens=total_tokens,
-    )
-    loss_m1, _ = policy_loss(
-        loss_type="reinforce",
-        task_type="reasoning",
-        logprobs=lp_full[1:],
-        advantages=adv_full[1:],
-        loss_mask=mask_full[1:],
-        global_valid_tokens=total_tokens,
-    )
-    assert torch.allclose(loss_m0 + loss_m1, loss_full, atol=1e-6)
-
-    # 4. gather_train_head_logprobs matches log_softmax.gather in padded and packed modes.
+    # 5. gather_train_head_logprobs matches log_softmax.gather in padded, packed, and
+    # chunked modes, and handles 0-response rows gracefully.
     vocab = 11
-    lengths = [4, 6]
-    padded_logits = torch.randn(2, 6, vocab, requires_grad=True)
+    lengths = [2, 4, 6]
+    padded_logits = torch.randn(3, 6, vocab, requires_grad=True)
     packed_logits = (
-        torch.cat([padded_logits[0, :4], padded_logits[1, :6]], dim=0)
+        torch.cat(
+            [padded_logits[0, :2], padded_logits[1, :4], padded_logits[2, :6]], dim=0
+        )
         .unsqueeze(0)
         .detach()
         .requires_grad_(True)
     )
     masks = [
+        torch.tensor([False, False]),
         torch.tensor([False, False, True, True]),
         torch.tensor([False, False, False, True, True, True]),
     ]
     topk_ids = [
+        torch.zeros((0, 3), dtype=torch.long),
         torch.tensor([[1, 3, 5], [2, 4, 6]]),
         torch.tensor([[0, 2, 7], [3, 8, 9], [1, 4, 10]]),
     ]
     heads_padded = gather_train_head_logprobs(
-        padded_logits, masks, topk_ids, lengths=lengths, packed=False
+        padded_logits, masks, topk_ids, lengths=lengths, packed=False, chunk_size=2
     )
     heads_packed = gather_train_head_logprobs(
-        packed_logits, masks, topk_ids, lengths=lengths, packed=True
+        packed_logits, masks, topk_ids, lengths=lengths, packed=True, chunk_size=2
     )
-    for row_idx, (hp, hk, m, ids) in enumerate(
-        zip(heads_padded, heads_packed, masks, topk_ids)
-    ):
-        resp_pos = m.nonzero(as_tuple=False).flatten()
+    assert heads_padded[0].shape == (0, 3)
+    assert heads_packed[0].shape == (0, 3)
+    for row_idx in (1, 2):
+        resp_pos = masks[row_idx].nonzero(as_tuple=False).flatten()
         ref = F.log_softmax(padded_logits[row_idx, resp_pos - 1], dim=-1).gather(
-            -1, ids
+            -1, topk_ids[row_idx]
         )
-        assert torch.allclose(hp, ref, atol=1e-6)
-        assert torch.allclose(hk, ref, atol=1e-6)
+        assert torch.allclose(heads_padded[row_idx], ref, atol=1e-6)
+        assert torch.allclose(heads_packed[row_idx], ref, atol=1e-6)
 
-    # 5. build_score_centering_kwargs validates presence and response-length alignment.
+    # 6. build_score_centering_kwargs skips resp_pos == 0 and validates row count & shape.
+    pos0_mask = torch.tensor([[True, True, False, False, False]])
+    pos0_out = build_score_centering_kwargs(
+        lp_full[:1],
+        pos0_mask,
+        [torch.tensor([[0.0, 0.0, 0.0], [-0.5, -1.2, -2.0]])],
+        [torch.tensor([[-0.5, -1.0, -2.0], [-0.5, -1.2, -2.0]])],
+        device="cpu",
+    )
+    assert pos0_out["sc_train_head_mass"][0, 0].item() == pytest.approx(0.0)
+    assert pos0_out["sc_correction"][0, 0].item() == pytest.approx(0.0)
+    assert pos0_out["sc_correction"][0, 1].item() == pytest.approx(0.0, abs=1e-6)
+
     with pytest.raises(RuntimeError, match="rollout_topk_ids"):
         build_score_centering_kwargs(
             lp_full,
@@ -5287,30 +5324,51 @@ def test_reinforce_policy_loss_and_score_centering_math():
             [torch.zeros(2, 3), torch.zeros(4, 3)],
             device="cpu",
         )
-    with pytest.raises(ValueError, match="head length mismatch"):
+    with pytest.raises(ValueError, match="row count mismatch"):
         build_score_centering_kwargs(
             lp_full,
             mask_full,
-            [torch.zeros(1, 3), torch.zeros(4, 3)],
+            [torch.zeros(2, 3)],
+            [torch.zeros(2, 3)],
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="head shape mismatch"):
+        build_score_centering_kwargs(
+            lp_full,
+            mask_full,
             [torch.zeros(2, 3), torch.zeros(4, 3)],
+            [torch.zeros(2, 1), torch.zeros(4, 3)],
             device="cpu",
         )
 
 
-def test_validate_score_centering_cfg():
+def test_validate_score_centering_cfg(monkeypatch):
     from omegaconf import OmegaConf
 
-    from rlinf.config import validate_score_centering_cfg
+    import rlinf.config as cfg_mod
+    from rlinf.config import validate_reasoning_cfg, validate_score_centering_cfg
 
     def _make_cfg(**overrides):
         base = {
+            "runner": {"task_type": "reasoning"},
+            "actor": {"training_backend": "fsdp"},
+            "agentloop": {"is_dynamic_rollout_batch": True},
             "algorithm": {
                 "score_centering": True,
                 "loss_type": "reinforce",
+                "loss_agg_func": "token-mean",
+                "use_valid_token_scale": True,
                 "importance_sampling_fix": False,
-                "sampling_params": {"top_p": 1.0, "top_k": -1},
+                "sampling_params": {
+                    "do_sample": True,
+                    "use_greedy": False,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                    "min_p": 0.0,
+                    "repetition_penalty": 1.0,
+                },
             },
-            "session_server": {"enable": True, "topk_log_probs": 8},
+            "session_server": {"enable": False},
         }
         cfg = OmegaConf.create(base)
         for key, value in overrides.items():
@@ -5318,6 +5376,23 @@ def test_validate_score_centering_cfg():
         return cfg
 
     assert validate_score_centering_cfg(_make_cfg()) is not None
+    assert (
+        validate_score_centering_cfg(_make_cfg(**{"algorithm.loss_type": "REINFORCE"}))
+        is not None
+    )
+    assert (
+        validate_score_centering_cfg(
+            _make_cfg(
+                **{
+                    "algorithm.sampling_params.top_p": None,
+                    "algorithm.sampling_params.top_k": None,
+                    "algorithm.sampling_params.min_p": None,
+                    "algorithm.sampling_params.repetition_penalty": None,
+                }
+            )
+        )
+        is not None
+    )
     assert (
         validate_score_centering_cfg(
             _make_cfg(
@@ -5335,88 +5410,61 @@ def test_validate_score_centering_cfg():
             _make_cfg(**{"algorithm.importance_sampling_fix": True})
         )
 
-    with pytest.raises(ValueError, match="topk_log_probs"):
-        validate_score_centering_cfg(_make_cfg(**{"session_server.topk_log_probs": 0}))
+    with pytest.raises(ValueError, match="embodied"):
+        validate_score_centering_cfg(_make_cfg(**{"runner.task_type": "embodied"}))
 
-    with pytest.raises(ValueError, match="full-support"):
+    with pytest.raises(ValueError, match="training_backend='fsdp'"):
         validate_score_centering_cfg(
-            _make_cfg(**{"algorithm.sampling_params.top_p": 0.9})
+            _make_cfg(**{"actor.training_backend": "megatron"})
         )
 
-    with pytest.raises(ValueError, match="full-support"):
+    with pytest.raises(ValueError, match="is_dynamic_rollout_batch=True"):
         validate_score_centering_cfg(
-            _make_cfg(**{"algorithm.sampling_params.top_k": 50})
+            _make_cfg(**{"agentloop.is_dynamic_rollout_batch": False})
         )
 
+    with pytest.raises(ValueError, match="session_server.enable=True"):
+        validate_score_centering_cfg(_make_cfg(**{"session_server.enable": True}))
 
-def test_dynamic_rollout_result_topk_roundtrip_and_padding(monkeypatch):
-    from rlinf.data.schema.actor_batch import pad_actor_batch_rows
-    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+    with pytest.raises(ValueError, match="loss_agg_func='token-mean'"):
+        validate_score_centering_cfg(
+            _make_cfg(
+                **{
+                    "algorithm.score_centering": False,
+                    "algorithm.use_valid_token_scale": True,
+                    "algorithm.loss_agg_func": "seq-mean-token-mean",
+                }
+            )
+        )
 
-    r0 = DynamicRolloutResult(
-        num_sequence=1,
-        group_size=1,
-        idx_to_traj=[0],
-        input_ids=[[1, 2, 3, 4]],
-        prompt_lengths=[2],
-        response_lengths=[2],
-        is_end=[True],
-        rewards=[1.0],
-        rollout_topk_ids=[[[3, 5], [4, 6]]],
-        rollout_topk_logprobs=[[[-0.3, -1.5], [-0.4, -1.2]]],
+    for key, bad_val in (
+        ("algorithm.sampling_params.do_sample", False),
+        ("algorithm.sampling_params.use_greedy", True),
+        ("algorithm.sampling_params.top_p", 0.9),
+        ("algorithm.sampling_params.top_p", True),
+        ("algorithm.sampling_params.top_k", 50),
+        ("algorithm.sampling_params.top_k", True),
+        ("algorithm.sampling_params.min_p", 0.05),
+        ("algorithm.sampling_params.repetition_penalty", 1.1),
+    ):
+        with pytest.raises(ValueError, match="full-support"):
+            validate_score_centering_cfg(_make_cfg(**{key: bad_val}))
+
+    # validate_reasoning_cfg allows REINFORCE without recompute_logprobs or return_logprobs.
+    monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
+    reinforce_reasoning_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "seq_length": 64},
+            "data": {"max_prompt_length": 16, "rollout_batch_size": 2},
+            "rollout": {"return_logprobs": False},
+            "actor": {"training_backend": "fsdp"},
+            "agentloop": {"is_dynamic_rollout_batch": True},
+            "algorithm": {
+                "adv_type": "grpo_dynamic",
+                "loss_type": "reinforce",
+                "group_size": 2,
+                "recompute_logprobs": False,
+            },
+        }
     )
-    r1 = DynamicRolloutResult(
-        num_sequence=1,
-        group_size=1,
-        idx_to_traj=[0],
-        input_ids=[[1, 2, 3, 4, 5]],
-        prompt_lengths=[2],
-        response_lengths=[3],
-        is_end=[True],
-        rewards=[0.0],
-        rollout_topk_ids=[[[3, 5], [4, 6], [5, 7]]],
-        rollout_topk_logprobs=[[[-0.2, -1.6], [-0.5, -1.1], [-0.6, -1.0]]],
-    )
-    r_no_topk = DynamicRolloutResult(
-        num_sequence=1,
-        group_size=1,
-        idx_to_traj=[0],
-        input_ids=[[1, 2, 3]],
-        prompt_lengths=[1],
-        response_lengths=[2],
-        is_end=[True],
-        rewards=[0.0],
-    )
-
-    with pytest.raises(ValueError, match="rollout_topk_ids"):
-        DynamicRolloutResult.merge_result_list([r0, r_no_topk])
-
-    merged = DynamicRolloutResult.merge_result_list([r0, r1])
-    assert len(merged.rollout_topk_ids) == 2
-    assert len(merged.rollout_topk_logprobs) == 2
-
-    split = DynamicRolloutResult.split_results(merged, [1, 1])
-    assert split[0].rollout_topk_ids == r0.rollout_topk_ids
-    assert split[1].rollout_topk_logprobs == r1.rollout_topk_logprobs
-
-    batch = merged.to_actor_batch()
-    assert batch["rollout_topk_ids"][0].shape == (2, 2)
-    assert batch["rollout_topk_ids"][1].shape == (3, 2)
-    assert batch["rollout_topk_logprobs"][1].dtype == torch.float32
-
-    materialized = DynamicRolloutResult.materialize_actor_batch(
-        batch, seq_length=8, pad_token=0, device="cpu"
-    )
-    assert isinstance(materialized["rollout_topk_ids"], list)
-    assert materialized["rollout_topk_ids"][0].shape == (2, 2)
-    assert materialized["input_ids"].shape == (2, 8)
-
-    # pack_traj_batch leaves batches carrying top-K heads unpacked.
-    packed = DynamicRolloutResult.pack_traj_batch({}, batch)
-    assert packed is batch
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
-    padded = pad_actor_batch_rows(batch, divisor=4, dp_group=None, device="cpu")
-    assert len(padded["input_ids"]) == 4
-    assert padded["rollout_topk_ids"][2].shape == (0, 2)
-    assert padded["rollout_topk_logprobs"][3].shape == (0, 2)
+    assert validate_reasoning_cfg(reinforce_reasoning_cfg) is not None

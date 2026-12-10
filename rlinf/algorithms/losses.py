@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Callable, Optional, Union
+from typing import Callable, Optional
 
 import torch
 
@@ -704,17 +704,13 @@ def compute_reinforce_score_centering_loss(
     sc_correction: Optional[torch.Tensor] = None,
     sc_sampler_head_mass: Optional[torch.Tensor] = None,
     sc_train_head_mass: Optional[torch.Tensor] = None,
-    global_valid_tokens: Optional[Union[float, torch.Tensor]] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
-    """Token-mean REINFORCE policy loss with optional top-K score centering.
+    """REINFORCE policy loss with optional top-K score centering.
 
     Computes ``pg_losses = -advantages * logprobs + advantages * sc_correction``
-    with no PPO clipping, KL term, or entropy bonus.
-
-    When ``global_valid_tokens`` is provided (global valid token count across all
-    micro-batches and DP ranks), the loss is normalized by that denominator so
-    gradient accumulation yields an exact batch-wide token mean.
+    with no PPO clipping, KL term, or entropy bonus, aggregated via
+    ``loss_agg_func`` (defaulting to ``masked_mean``).
     """
     del kwargs
     if loss_agg_func is None:
@@ -725,15 +721,7 @@ def compute_reinforce_score_centering_loss(
     token_loss = -advantages * logprobs
     if sc_correction is not None:
         token_loss = token_loss + advantages * sc_correction
-    if global_valid_tokens is not None:
-        denom = (
-            global_valid_tokens.to(device=token_loss.device, dtype=token_loss.dtype)
-            if torch.is_tensor(global_valid_tokens)
-            else token_loss.new_tensor(float(global_valid_tokens))
-        ).clamp_min(1.0)
-        policy_loss = (token_loss * mask_bool.to(dtype=token_loss.dtype)).sum() / denom
-    else:
-        policy_loss = loss_agg_func(token_loss, mask_bool, None)
+    policy_loss = _aggregate_loss(token_loss, mask_bool, loss_agg_func, None)
     metrics = {
         "actor/policy_loss": policy_loss.detach(),
         "actor/clip_fraction": torch.zeros((), device=policy_loss.device),
