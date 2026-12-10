@@ -240,8 +240,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EnvServer": (".serve", "EnvServer"),
     "EnvSession": (".session", "EnvSession"),
     "EnvState": (".session", "EnvState"),
+    "EnvdRuntimeInjector": (".runtime.envd_inject", "EnvdRuntimeInjector"),
     "EvalResult": (".session", "EvalResult"),
+    "HostCapabilities": (".tuning", "HostCapabilities"),
+    "InitramfsBuilder": (".runtime.envd_inject", "InitramfsBuilder"),
+    "K8sSandboxConfig": (".runtime.remote", "K8sSandboxConfig"),
+    "LaunchPlan": (".tuning", "LaunchPlan"),
     "MultiEnvPool": (".pool", "MultiEnvPool"),
+    "NoCloudSeedBuilder": (".runtime.envd_inject", "NoCloudSeedBuilder"),
+    "QemuCapabilities": (".tuning", "QemuCapabilities"),
     "ResourceSpec": (".manifest", "ResourceSpec"),
     "RuntimeRegistry": (".runtime", "RuntimeRegistry"),
     "SnapshotRef": (".runtime.vm", "SnapshotRef"),
@@ -250,6 +257,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SyncEnvPool": (".pool", "SyncEnvPool"),
     "ToolResult": (".session", "ToolResult"),
     "ToolSchema": (".session", "ToolSchema"),
+    "TuningDecision": (".tuning", "TuningDecision"),
+    "TuningIssue": (".tuning", "TuningIssue"),
+    "TuningResolver": (".tuning", "TuningResolver"),
+    "TuningSpec": (".tuning", "TuningSpec"),
+    "TuningUnavailableError": (".tuning", "TuningUnavailableError"),
 }
 
 

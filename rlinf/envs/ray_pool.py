@@ -48,6 +48,7 @@ class EnvPoolWorker(Worker):
         env_cfg: dict[str, Any] | None = None,
         warm_size: int | Sequence[int] = 0,
         envd_binary: str | None = None,
+        tuning: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         from .pool import EnvPool
@@ -72,6 +73,7 @@ class EnvPoolWorker(Worker):
                 env_cfg=env_cfg,
                 warm_size=local_warm,
                 envd_binary=envd_binary,
+                tuning=tuning,
             )
             if local_num_envs > 0
             else None
@@ -287,6 +289,7 @@ class DistributedEnvPoolBackend:
         env_cfg: dict[str, Any] | None = None,
         warm_size: int = 0,
         envd_binary: Path | None = None,
+        tuning: dict[str, Any] | None = None,
         group_name: str | None = None,
     ) -> None:
         self.env_name = env_name
@@ -299,6 +302,7 @@ class DistributedEnvPoolBackend:
         self._env_cfg = dict(env_cfg) if env_cfg else {}
         self._warm_size = warm_size
         self._envd_binary = str(envd_binary) if envd_binary else None
+        self._tuning = dict(tuning) if tuning is not None else None
         self._group_name = group_name or f"EnvPool-{env_name}-{uuid.uuid4().hex[:8]}"
         self._group: Any | None = None
         self._world_size = 0
@@ -348,6 +352,7 @@ class DistributedEnvPoolBackend:
             env_cfg=self._env_cfg,
             warm_size=shard_warm_sizes,
             envd_binary=self._envd_binary,
+            tuning=self._tuning,
         ).launch(
             self._cluster,
             name=self._group_name,

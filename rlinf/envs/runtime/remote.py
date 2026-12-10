@@ -28,9 +28,12 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Literal
 from urllib.parse import quote, urlparse
+
+import aiohttp
 
 from rlinf.scheduler.transport import HTTPTransportClient
 
@@ -43,6 +46,7 @@ from .base import (
     RuntimeDriver,
     RuntimeInstance,
 )
+from .envd_client import EnvdClient
 from .registry import RuntimeRegistry
 
 # ---------------------------------------------------------------------------
@@ -377,15 +381,394 @@ class K8sSandboxInstance(RuntimeInstance):
         )
 
 
+@dataclass(frozen=True)
+class K8sSandboxConfig:
+    """Resolved Kubernetes sandbox provider configuration."""
+
+    mode: Literal["pod", "agent_sandbox"] = "pod"
+    namespace: str = "default"
+    runtime_class: str | None = None
+    router_url: str | None = None
+    template_name: str | None = None
+    warm_pool_name: str | None = None
+    api_group: str = "extensions.agents.x-k8s.io"
+    api_version: str = "v1alpha1"
+    port: int = 8888
+    protocol: Literal["auto", "envd", "agent_sandbox_http"] = "auto"
+    token: str | None = None
+    envd_image: str | None = None
+    claim_ready_timeout_s: float = 60.0
+
+    @classmethod
+    def from_manifest_and_lease(
+        cls,
+        manifest: EnvManifest,
+        lease: LeaseSpec,
+    ) -> K8sSandboxConfig:
+        """Build configuration from ``lease.task['k8s']`` and env vars."""
+        merged_env = {**manifest.env_vars, **lease.env_vars}
+        raw = lease.task.get("k8s") if isinstance(lease.task.get("k8s"), dict) else {}
+
+        mode_raw = str(
+            raw.get("mode") or merged_env.get("RLINF_K8S_MODE") or "pod"
+        ).strip()
+        if mode_raw not in ("pod", "agent_sandbox"):
+            raise ValueError(
+                f"Expected k8s.mode to be 'pod' or 'agent_sandbox', got {mode_raw!r}."
+            )
+        protocol_raw = str(
+            raw.get("protocol") or merged_env.get("RLINF_K8S_PROTOCOL") or "auto"
+        ).strip()
+        if protocol_raw not in ("auto", "envd", "agent_sandbox_http"):
+            raise ValueError(
+                "Expected k8s.protocol to be 'auto', 'envd', or 'agent_sandbox_http', "
+                f"got {protocol_raw!r}."
+            )
+
+        router_raw = raw.get("router_url") or merged_env.get("RLINF_K8S_ROUTER_URL")
+        router_url = str(router_raw).rstrip("/") if router_raw else None
+        if router_url is not None:
+            parsed = urlparse(router_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError(
+                    f"Expected HTTP/HTTPS k8s.router_url, got {router_url!r}."
+                )
+
+        raw_port = raw.get("port")
+        if raw_port is None:
+            raw_port = merged_env.get("RLINF_K8S_PORT")
+        port = 8888 if raw_port is None else int(raw_port)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Expected k8s.port in 1..65535, got {port}.")
+
+        raw_timeout = raw.get("claim_ready_timeout_s")
+        if raw_timeout is None:
+            raw_timeout = merged_env.get("RLINF_K8S_CLAIM_TIMEOUT_S")
+        timeout_s = 60.0 if raw_timeout is None else float(raw_timeout)
+        if timeout_s <= 0:
+            raise ValueError(
+                f"Expected k8s.claim_ready_timeout_s > 0, got {timeout_s}."
+            )
+
+        token_raw = raw.get("token") or merged_env.get("RLINF_K8S_TOKEN")
+        if token_raw is None:
+            token_env = raw.get("token_env") or merged_env.get("RLINF_K8S_TOKEN_ENV")
+            if token_env:
+                token_raw = os.environ.get(str(token_env))
+
+        return cls(
+            mode=mode_raw,  # type: ignore[arg-type]
+            namespace=str(
+                raw.get("namespace")
+                or merged_env.get("RLINF_K8S_NAMESPACE")
+                or "default"
+            ),
+            runtime_class=(
+                str(raw["runtime_class"])
+                if raw.get("runtime_class")
+                else merged_env.get("RLINF_K8S_RUNTIME_CLASS")
+            ),
+            router_url=router_url,
+            template_name=(
+                str(raw["template_name"])
+                if raw.get("template_name")
+                else merged_env.get("RLINF_K8S_TEMPLATE")
+            ),
+            warm_pool_name=(
+                str(raw["warm_pool_name"])
+                if raw.get("warm_pool_name")
+                else merged_env.get("RLINF_K8S_WARM_POOL")
+            ),
+            api_group=str(raw.get("api_group") or "extensions.agents.x-k8s.io"),
+            api_version=str(raw.get("api_version") or "v1alpha1"),
+            port=port,
+            protocol=protocol_raw,  # type: ignore[arg-type]
+            token=str(token_raw) if token_raw else None,
+            envd_image=(
+                str(raw["envd_image"])
+                if raw.get("envd_image")
+                else merged_env.get("RLINF_K8S_ENVD_IMAGE")
+            ),
+            claim_ready_timeout_s=timeout_s,
+        )
+
+
+class AgentSandboxInstance(RuntimeInstance):
+    """Kubernetes Agent Sandbox lease routed via ``sandbox-router`` HTTP headers.
+
+    Routes traffic through ``sandbox-router`` using ``X-Sandbox-ID``,
+    ``X-Sandbox-Namespace``, and ``X-Sandbox-Port`` headers. Speaks either
+    RLinf's binary ``rlinf-envd`` HTTP framing (``POST /envd``) or standard
+    Agent Sandbox HTTP endpoints (``/execute``, ``/upload``, ``/download``,
+    ``/health``), selected explicitly or auto-detected via ``X-RLinf-Envd``.
+    """
+
+    def __init__(
+        self,
+        *,
+        instance_id: str,
+        claim_name: str,
+        sandbox_id: str,
+        namespace: str,
+        router_url: str,
+        port: int = 8888,
+        protocol: Literal["auto", "envd", "agent_sandbox_http"] = "auto",
+        token: str | None = None,
+        kubectl_bin: str | None = None,
+        api_group: str = "extensions.agents.x-k8s.io",
+        api_version: str = "v1alpha1",
+    ) -> None:
+        super().__init__(
+            instance_id=instance_id,
+            runtime_name="k8s",
+            workdir=Path("/workspace"),
+            endpoint=router_url.rstrip("/"),
+        )
+        self.claim_name = claim_name
+        self.sandbox_id = sandbox_id
+        self.namespace = namespace
+        self.router_url = router_url.rstrip("/")
+        self.port = port
+        self._requested_protocol = protocol
+        self._resolved_protocol: Literal["envd", "agent_sandbox_http"] | None = (
+            None if protocol == "auto" else protocol
+        )
+        self._token = token
+        self._kubectl = kubectl_bin
+        self._api_group = api_group
+        self._api_version = api_version
+        self._session: aiohttp.ClientSession | None = None
+        self._envd: EnvdClient | None = None
+
+    @property
+    def active_protocol(self) -> str:
+        """Negotiated data-plane protocol (``envd``, ``agent_sandbox_http``, or ``auto``)."""
+        return self._resolved_protocol or self._requested_protocol
+
+    def routing_headers(self) -> dict[str, str]:
+        """Return ``sandbox-router`` routing headers for this sandbox lease."""
+        headers = {
+            "X-Sandbox-ID": self.sandbox_id,
+            "X-Sandbox-Namespace": self.namespace,
+            "X-Sandbox-Port": str(self.port),
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(trust_env=False)
+        return self._session
+
+    def _ensure_envd(self) -> EnvdClient:
+        if self._envd is None:
+            self._envd = EnvdClient(
+                http_url=self.router_url,
+                headers={
+                    "X-Sandbox-ID": self.sandbox_id,
+                    "X-Sandbox-Namespace": self.namespace,
+                    "X-Sandbox-Port": str(self.port),
+                },
+                token=self._token,
+            )
+        return self._envd
+
+    async def negotiate_protocol(
+        self, *, timeout_s: float = 5.0
+    ) -> Literal["envd", "agent_sandbox_http"]:
+        """Probe ``sandbox-router`` once to select ``envd`` or ``agent_sandbox_http``.
+
+        Only caches a protocol on a definitive non-5xx response so transient
+        startup 502/503 or connection errors never latch the wrong protocol.
+        """
+        if self._resolved_protocol is not None:
+            return self._resolved_protocol
+        session = self._ensure_session()
+        headers = self.routing_headers()
+        timeout = aiohttp.ClientTimeout(total=timeout_s)
+        async with session.get(
+            f"{self.router_url}/healthz", headers=headers, timeout=timeout
+        ) as resp:
+            if resp.status == 200 and resp.headers.get("X-RLinf-Envd") == "1":
+                self._resolved_protocol = "envd"
+                return "envd"
+            if resp.status == 200:
+                self._resolved_protocol = "agent_sandbox_http"
+                return "agent_sandbox_http"
+            if resp.status >= 500:
+                raise aiohttp.ClientResponseError(
+                    resp.request_info,
+                    resp.history,
+                    status=resp.status,
+                    message=f"transient sandbox-router status {resp.status}",
+                )
+        async with session.get(
+            f"{self.router_url}/health", headers=headers, timeout=timeout
+        ) as resp:
+            if resp.status == 200 and resp.headers.get("X-RLinf-Envd") == "1":
+                self._resolved_protocol = "envd"
+                return "envd"
+            if resp.status < 500:
+                self._resolved_protocol = "agent_sandbox_http"
+                return "agent_sandbox_http"
+            raise aiohttp.ClientResponseError(
+                resp.request_info,
+                resp.history,
+                status=resp.status,
+                message=f"transient sandbox-router status {resp.status}",
+            )
+
+    async def exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        proto = await self.negotiate_protocol(timeout_s=min(5.0, timeout_s))
+        cmd_str = (
+            command
+            if isinstance(command, str)
+            else " ".join(shlex.quote(str(a)) for a in command)
+        )
+        safe_cwd = (
+            self.validate_rel_path(cwd, context="Agent Sandbox cwd")
+            if cwd is not None and cwd != ""
+            else None
+        )
+        if proto == "envd":
+            return await self._ensure_envd().exec(
+                cmd_str, timeout_s=timeout_s, cwd=safe_cwd or "", env=env
+            )
+
+        payload: dict[str, Any] = {"command": cmd_str, "timeout": timeout_s}
+        if safe_cwd is not None:
+            payload["cwd"] = safe_cwd
+        if env:
+            payload["env"] = dict(env)
+        session = self._ensure_session()
+        timeout = aiohttp.ClientTimeout(total=timeout_s + 10.0)
+        async with session.post(
+            f"{self.router_url}/execute",
+            json=payload,
+            headers=self.routing_headers(),
+            timeout=timeout,
+        ) as resp:
+            if resp.status >= 400:
+                detail = await resp.text()
+                raise RuntimeError(
+                    f"Agent Sandbox /execute failed (HTTP {resp.status}): {detail.strip()}"
+                )
+            data = await resp.json()
+        return ExecResult(
+            exit_code=int(data.get("exit_code", data.get("returncode", -1))),
+            stdout=str(data.get("stdout", "")),
+            stderr=str(data.get("stderr", "")),
+            timed_out=bool(data.get("timed_out", False)),
+            duration_s=float(data.get("duration_s", 0.0)),
+        )
+
+    async def put_file(self, rel_path: str, content: bytes) -> None:
+        safe_path = self.validate_rel_path(rel_path, context="Agent Sandbox put_file")
+        proto = await self.negotiate_protocol()
+        if proto == "envd":
+            await self._ensure_envd().put_file(safe_path, content)
+            return
+        session = self._ensure_session()
+        form = aiohttp.FormData()
+        form.add_field(
+            "file",
+            content,
+            filename=Path(safe_path).name,
+            content_type="application/octet-stream",
+        )
+        async with session.post(
+            f"{self.router_url}/upload",
+            params={"path": safe_path},
+            data=form,
+            headers=self.routing_headers(),
+            timeout=aiohttp.ClientTimeout(total=60.0),
+        ) as resp:
+            if resp.status >= 400:
+                detail = await resp.text()
+                raise RuntimeError(
+                    f"Agent Sandbox /upload({safe_path!r}) failed (HTTP {resp.status}): {detail.strip()}"
+                )
+
+    async def get_file(self, rel_path: str) -> bytes:
+        safe_path = self.validate_rel_path(rel_path, context="Agent Sandbox get_file")
+        proto = await self.negotiate_protocol()
+        if proto == "envd":
+            return await self._ensure_envd().get_file(safe_path)
+        session = self._ensure_session()
+        async with session.get(
+            f"{self.router_url}/download/{quote(safe_path, safe='/')}",
+            headers=self.routing_headers(),
+            timeout=aiohttp.ClientTimeout(total=60.0),
+        ) as resp:
+            if resp.status == 404:
+                raise FileNotFoundError(f"Agent Sandbox file not found: {safe_path!r}.")
+            if resp.status >= 400:
+                detail = await resp.text()
+                raise RuntimeError(
+                    f"Agent Sandbox /download({safe_path!r}) failed (HTTP {resp.status}): {detail.strip()}"
+                )
+            return await resp.read()
+
+    async def health(self) -> bool:
+        try:
+            proto = await self.negotiate_protocol(timeout_s=5.0)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return False
+        if proto == "envd":
+            return await self._ensure_envd().health()
+        session = self._ensure_session()
+        headers = self.routing_headers()
+        timeout = aiohttp.ClientTimeout(total=5.0)
+        for path in ("/health", "/healthz"):
+            try:
+                async with session.get(
+                    f"{self.router_url}{path}", headers=headers, timeout=timeout
+                ) as resp:
+                    if resp.status == 200:
+                        return True
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                continue
+        return False
+
+    async def reset(self) -> None:
+        proto = await self.negotiate_protocol()
+        if proto == "envd":
+            await self._ensure_envd().reset()
+            return
+        await self.exec(
+            "rm -rf /workspace/* /workspace/.[!.]* /workspace/..?* 2>/dev/null || true"
+        )
+
+    async def aclose(self) -> None:
+        """Close underlying HTTP sessions and ``rlinf-envd`` client."""
+        if self._envd is not None:
+            await self._envd.aclose()
+            self._envd = None
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+
 @RuntimeRegistry.register("k8s")
 class K8sSandboxRuntime(RuntimeDriver):
-    """L4 Kubernetes Agent Sandbox / Pod provider."""
+    """L4 Kubernetes Pod and ``kubernetes-sigs/agent-sandbox`` CRD provider."""
 
     name = "k8s"
+    AGENT_SANDBOX_API_GROUP: ClassVar[str] = "extensions.agents.x-k8s.io"
+    AGENT_SANDBOX_API_VERSION: ClassVar[str] = "v1alpha1"
+    DEFAULT_ENVD_IMAGE: ClassVar[str] = "ghcr.io/rlinf/rlinf-envd:latest"
 
     @staticmethod
     def sanitize_name(raw: str) -> str:
-        """Convert an arbitrary identifier into a valid DNS-1123 Kubernetes pod name."""
+        """Convert an arbitrary identifier into a valid DNS-1123 Kubernetes resource name."""
         cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
         cleaned = cleaned[:63].rstrip("-")
         return cleaned or "rlinf-sandbox"
@@ -415,6 +798,187 @@ class K8sSandboxRuntime(RuntimeDriver):
             reason=reason,
         )
 
+    @classmethod
+    def build_sandbox_template_manifest(
+        cls,
+        *,
+        template_name: str,
+        namespace: str,
+        manifest: EnvManifest,
+        lease: LeaseSpec,
+        runtime_class: str | None = None,
+        port: int = 8888,
+        inject_envd: bool = True,
+        envd_image: str | None = None,
+        token_env_name: str | None = None,
+        api_group: str = AGENT_SANDBOX_API_GROUP,
+        api_version: str = AGENT_SANDBOX_API_VERSION,
+    ) -> dict[str, Any]:
+        """Build an ``agents.x-k8s.io/v1alpha1`` ``SandboxTemplate`` manifest.
+
+        When ``inject_envd`` is enabled, an ``initContainer`` copies the static
+        ``rlinf-envd`` binary into a shared ``emptyDir`` volume so the user's
+        task image needs zero manual modification.
+        """
+        image = manifest.image or "python:3.11-slim"
+        res = lease.resources
+        cpu_m = f"{max(100, int(res.cpu * 1000))}m"
+        mem = f"{res.memory_mb}Mi"
+        limits: dict[str, str] = {"cpu": cpu_m, "memory": mem}
+        if res.gpu > 0:
+            limits["nvidia.com/gpu"] = str(int(max(1, round(res.gpu))))
+        env_list = [
+            {"name": k, "value": v}
+            for k, v in {**manifest.env_vars, **lease.env_vars}.items()
+            if not k.startswith("RLINF_K8S_")
+        ]
+        container: dict[str, Any] = {
+            "name": "sandbox",
+            "image": image,
+            "workingDir": "/workspace",
+            "ports": [{"name": "sandbox", "containerPort": port, "protocol": "TCP"}],
+            "env": env_list,
+            "resources": {"requests": limits, "limits": limits},
+            "securityContext": {
+                "allowPrivilegeEscalation": False,
+                "capabilities": {"drop": ["ALL"]},
+            },
+        }
+        pod_spec: dict[str, Any] = {
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": False,
+            "containers": [container],
+        }
+        if runtime_class:
+            pod_spec["runtimeClassName"] = runtime_class
+
+        if inject_envd:
+            # Pass auth token via RLINF_ENVD_TOKEN env var (never CLI --token,
+            # which would be readable in /proc/1/cmdline by guest processes).
+            if token_env_name:
+                if not RuntimeDriver.SAFE_ENV_KEY_RE.match(token_env_name):
+                    raise ValueError(
+                        f"Expected valid POSIX identifier for token_env_name, got {token_env_name!r}."
+                    )
+                if token_env_name != "RLINF_ENVD_TOKEN":
+                    env_list.append(
+                        {
+                            "name": "RLINF_ENVD_TOKEN",
+                            "value": f"$({token_env_name})",
+                        }
+                    )
+            container["command"] = [
+                "/opt/rlinf/rlinf-envd",
+                "--http",
+                f"0.0.0.0:{port}",
+                "--workspace",
+                "/workspace",
+            ]
+            container["volumeMounts"] = [
+                {"name": "rlinf-envd-bin", "mountPath": "/opt/rlinf", "readOnly": True}
+            ]
+            container["readinessProbe"] = {
+                "httpGet": {"path": "/healthz", "port": port},
+                "initialDelaySeconds": 1,
+                "periodSeconds": 2,
+            }
+            pod_spec["initContainers"] = [
+                {
+                    "name": "inject-rlinf-envd",
+                    "image": envd_image or cls.DEFAULT_ENVD_IMAGE,
+                    "command": [
+                        "/bin/sh",
+                        "-c",
+                        "cp /rlinf-envd /opt/rlinf/rlinf-envd && chmod 0755 /opt/rlinf/rlinf-envd",
+                    ],
+                    "volumeMounts": [
+                        {"name": "rlinf-envd-bin", "mountPath": "/opt/rlinf"}
+                    ],
+                }
+            ]
+            pod_spec["volumes"] = [{"name": "rlinf-envd-bin", "emptyDir": {}}]
+
+        env_label = cls.sanitize_name(manifest.name)
+        return {
+            "apiVersion": f"{api_group}/{api_version}",
+            "kind": "SandboxTemplate",
+            "metadata": {
+                "name": template_name,
+                "namespace": namespace,
+                "labels": {
+                    "app.kubernetes.io/managed-by": "rlinf",
+                    "rlinf.ai/env": env_label,
+                },
+            },
+            "spec": {
+                "podTemplate": {
+                    "metadata": {
+                        "labels": {
+                            "app.kubernetes.io/managed-by": "rlinf",
+                            "rlinf.ai/env": env_label,
+                        }
+                    },
+                    "spec": pod_spec,
+                }
+            },
+        }
+
+    @classmethod
+    def build_warm_pool_manifest(
+        cls,
+        *,
+        pool_name: str,
+        template_name: str,
+        namespace: str,
+        replicas: int,
+        api_group: str = AGENT_SANDBOX_API_GROUP,
+        api_version: str = AGENT_SANDBOX_API_VERSION,
+    ) -> dict[str, Any]:
+        """Build an ``agents.x-k8s.io/v1alpha1`` ``SandboxWarmPool`` manifest."""
+        if replicas < 0:
+            raise ValueError(f"Expected warm pool replicas >= 0, got {replicas}.")
+        return {
+            "apiVersion": f"{api_group}/{api_version}",
+            "kind": "SandboxWarmPool",
+            "metadata": {
+                "name": pool_name,
+                "namespace": namespace,
+                "labels": {"app.kubernetes.io/managed-by": "rlinf"},
+            },
+            "spec": {
+                "replicas": replicas,
+                "sandboxTemplateRef": {"name": template_name},
+            },
+        }
+
+    @classmethod
+    def build_sandbox_claim_manifest(
+        cls,
+        *,
+        claim_name: str,
+        template_name: str,
+        namespace: str,
+        env_name: str,
+        api_group: str = AGENT_SANDBOX_API_GROUP,
+        api_version: str = AGENT_SANDBOX_API_VERSION,
+    ) -> dict[str, Any]:
+        """Build an ``agents.x-k8s.io/v1alpha1`` ``SandboxClaim`` manifest."""
+        return {
+            "apiVersion": f"{api_group}/{api_version}",
+            "kind": "SandboxClaim",
+            "metadata": {
+                "name": claim_name,
+                "namespace": namespace,
+                "labels": {
+                    "app.kubernetes.io/managed-by": "rlinf",
+                    "rlinf.ai/env": cls.sanitize_name(env_name),
+                },
+            },
+            "spec": {
+                "sandboxTemplateRef": {"name": template_name},
+            },
+        }
+
     @staticmethod
     def build_pod_manifest(
         *,
@@ -435,6 +999,7 @@ class K8sSandboxRuntime(RuntimeDriver):
         env_list = [
             {"name": k, "value": v}
             for k, v in {**manifest.env_vars, **lease.env_vars}.items()
+            if not k.startswith("RLINF_K8S_")
         ]
         spec: dict[str, Any] = {
             "restartPolicy": "Never",
@@ -468,20 +1033,156 @@ class K8sSandboxRuntime(RuntimeDriver):
                 "namespace": namespace,
                 "labels": {
                     "app.kubernetes.io/managed-by": "rlinf",
-                    "rlinf.ai/env": manifest.name,
+                    "rlinf.ai/env": K8sSandboxRuntime.sanitize_name(manifest.name),
                 },
             },
             "spec": spec,
         }
 
+    async def _spawn_agent_sandbox(
+        self,
+        manifest: EnvManifest,
+        lease: LeaseSpec,
+        cfg: K8sSandboxConfig,
+        kubectl: str,
+    ) -> AgentSandboxInstance:
+        if not cfg.router_url:
+            raise ValueError(
+                "k8s.mode='agent_sandbox' requires 'router_url' (or RLINF_K8S_ROUTER_URL) "
+                "pointing to the Agent Sandbox sandbox-router service."
+            )
+        template_name = cfg.template_name or self.sanitize_name(
+            f"rlinf-{manifest.name}"
+        )
+        claim_name = self.sanitize_name(f"rlinf-claim-{lease.lease_id}")
+        claim_spec = self.build_sandbox_claim_manifest(
+            claim_name=claim_name,
+            template_name=template_name,
+            namespace=cfg.namespace,
+            env_name=manifest.name,
+            api_group=cfg.api_group,
+            api_version=cfg.api_version,
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            kubectl,
+            "-n",
+            cfg.namespace,
+            "apply",
+            "-f",
+            "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        inst: AgentSandboxInstance | None = None
+        get_proc: asyncio.subprocess.Process | None = None
+        try:
+            try:
+                _, err = await proc.communicate(json.dumps(claim_spec).encode("utf-8"))
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+                raise
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed creating SandboxClaim {claim_name}: "
+                    f"{err.decode('utf-8', errors='replace').strip()}"
+                )
+
+            sandbox_id: str | None = None
+            deadline = asyncio.get_running_loop().time() + cfg.claim_ready_timeout_s
+            while asyncio.get_running_loop().time() < deadline:
+                get_proc = await asyncio.create_subprocess_exec(
+                    kubectl,
+                    "-n",
+                    cfg.namespace,
+                    "get",
+                    f"sandboxclaims.{cfg.api_group}",
+                    claim_name,
+                    "-o",
+                    "json",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out, _ = await get_proc.communicate()
+                rc = get_proc.returncode
+                get_proc = None
+                if rc == 0 and out:
+                    data = json.loads(out.decode("utf-8"))
+                    status = data.get("status") or {}
+                    sb = status.get("sandbox") or {}
+                    bound = sb.get("name") or sb.get("Name")
+                    if bound:
+                        sandbox_id = str(bound)
+                        break
+                await asyncio.sleep(0.25)
+
+            if not sandbox_id:
+                raise TimeoutError(
+                    f"SandboxClaim {claim_name!r} in namespace {cfg.namespace!r} did not "
+                    f"bind a Sandbox within {cfg.claim_ready_timeout_s}s."
+                )
+
+            inst = AgentSandboxInstance(
+                instance_id=lease.lease_id,
+                claim_name=claim_name,
+                sandbox_id=sandbox_id,
+                namespace=cfg.namespace,
+                router_url=cfg.router_url,
+                port=cfg.port,
+                protocol=cfg.protocol,
+                token=cfg.token,
+                kubectl_bin=kubectl,
+                api_group=cfg.api_group,
+                api_version=cfg.api_version,
+            )
+            while asyncio.get_running_loop().time() < deadline:
+                if await inst.health():
+                    return inst
+                await asyncio.sleep(0.25)
+            raise TimeoutError(
+                f"Agent Sandbox {sandbox_id!r} via {cfg.router_url} did not pass health "
+                f"check within {cfg.claim_ready_timeout_s}s."
+            )
+        except BaseException:
+            if get_proc is not None and get_proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    get_proc.kill()
+                with contextlib.suppress(Exception):
+                    await get_proc.wait()
+            if inst is not None:
+                with contextlib.suppress(Exception):
+                    await inst.aclose()
+            del_proc = await asyncio.create_subprocess_exec(
+                kubectl,
+                "-n",
+                cfg.namespace,
+                "delete",
+                f"sandboxclaims.{cfg.api_group}",
+                claim_name,
+                "--ignore-not-found=true",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            with contextlib.suppress(Exception):
+                await del_proc.communicate()
+            raise
+
     async def spawn(
         self, manifest: EnvManifest, lease: LeaseSpec
-    ) -> K8sSandboxInstance:
+    ) -> K8sSandboxInstance | AgentSandboxInstance:
         kubectl = shutil.which("kubectl")
         if kubectl is None:
             raise RuntimeError("`kubectl` is required for k8s runtime.")
-        namespace = manifest.env_vars.get("RLINF_K8S_NAMESPACE", "default")
-        runtime_class = manifest.env_vars.get("RLINF_K8S_RUNTIME_CLASS")
+        cfg = K8sSandboxConfig.from_manifest_and_lease(manifest, lease)
+        if cfg.mode == "agent_sandbox":
+            return await self._spawn_agent_sandbox(manifest, lease, cfg, kubectl)
+
+        namespace = cfg.namespace
+        runtime_class = cfg.runtime_class
         pod_name = self.sanitize_name(f"rlinf-{lease.lease_id}")
         pod_spec = self.build_pod_manifest(
             pod_name=pod_name,
@@ -552,6 +1253,22 @@ class K8sSandboxRuntime(RuntimeDriver):
         return inst
 
     async def destroy(self, instance: RuntimeInstance) -> None:
+        if isinstance(instance, AgentSandboxInstance):
+            await instance.aclose()
+            if instance._kubectl:
+                proc = await asyncio.create_subprocess_exec(
+                    instance._kubectl,
+                    "-n",
+                    instance.namespace,
+                    "delete",
+                    f"sandboxclaims.{instance._api_group}",
+                    instance.claim_name,
+                    "--ignore-not-found=true",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await proc.communicate()
+            return
         if isinstance(instance, K8sSandboxInstance):
             proc = await asyncio.create_subprocess_exec(
                 instance._kubectl,

@@ -40,6 +40,7 @@ from .protocols.envhub import EnvHubAdapter
 from .protocols.openenv import OpenEnvAdapter
 from .registry import EnvRegistry
 from .runtime import LeaseSpec, RuntimeCapabilities, RuntimeRegistry
+from .tuning import HostCapabilities, TuningResolver, TuningSpec, TuningUnavailableError
 
 logger = get_logger()
 
@@ -265,6 +266,47 @@ class EnvInstaller:
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         build_dir = target.parent / ".envd-build"
+
+        # Prefer a fully static musl binary when the musl target is installed
+        # so the same binary runs unmodified inside any container or VM guest.
+        musl_triple = HostCapabilities.musl_target_triple()
+        if HostCapabilities.has_musl_target():
+            musl_env = dict(os.environ)
+            existing_flags = musl_env.get("RUSTFLAGS", "").strip()
+            static_flag = "-C target-feature=+crt-static"
+            musl_env["RUSTFLAGS"] = (
+                f"{existing_flags} {static_flag}".strip()
+                if static_flag not in existing_flags
+                else existing_flags
+            )
+            musl_proc = subprocess.run(
+                [
+                    cargo,
+                    "build",
+                    "--release",
+                    "--target",
+                    musl_triple,
+                    "--manifest-path",
+                    str(crate_toml),
+                    "--target-dir",
+                    str(build_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=musl_env,
+            )
+            musl_built = build_dir / musl_triple / "release" / "rlinf-envd"
+            if musl_proc.returncode == 0 and musl_built.is_file():
+                shutil.copy2(musl_built, target)
+                return target
+            logger.warning(
+                "Static musl build of rlinf-envd (%s) failed (rc=%s), falling back to native target: %s",
+                musl_triple,
+                musl_proc.returncode,
+                musl_proc.stderr.strip()[:300],
+            )
+
         proc = subprocess.run(
             [
                 cargo,
@@ -452,15 +494,51 @@ class EnvInstaller:
         """Synchronous convenience wrapper around :meth:`verify`."""
         return asyncio.run(self.verify(name, runtime=runtime))
 
-    def render_doctor(self, name: str | None = None) -> str:
-        """Format a human-readable host and environment diagnostic report."""
+    def render_doctor(
+        self,
+        name: str | None = None,
+        *,
+        num_envs: int = 1,
+        tuning: TuningSpec | dict[str, Any] | None = None,
+    ) -> str:
+        """Format a human-readable host, tuning, and environment diagnostic report."""
         facts = self.probe_host()
+        host_caps = HostCapabilities.probe(env_dir=self.env_dir, use_cache=False)
         reg = self._store.read()
         lines = [
-            f"Host: {facts.os_name} {facts.kernel} | KVM: {'yes' if facts.has_kvm else 'no'} | uv: {'yes' if facts.uv_bin else 'no'}",
+            f"Host: {facts.os_name} {facts.kernel} ({host_caps.arch}) | "
+            f"CPUs: {host_caps.cpu_count} | RAM: {host_caps.total_memory_mb}MiB | "
+            f"NUMA: {host_caps.numa_nodes} | KVM: {'yes' if host_caps.has_kvm_rw else 'no'} | "
+            f"uv: {'yes' if facts.uv_bin else 'no'}",
             f"Env dir: {self.env_dir}",
-            "Runtimes:",
+            "Host Tuning Capabilities:",
+            f"  - KSM: {'enabled' if host_caps.ksm_enabled else ('available (disabled)' if host_caps.ksm_available else 'unavailable')}",
+            f"  - HugePages free: {host_caps.hugepages_free_mb}MiB",
+            f"  - DRM render nodes: {', '.join(host_caps.render_nodes) if host_caps.render_nodes else 'none'}",
+            f"  - vhost: net={'yes' if host_caps.has_vhost_net else 'no'}, vsock={'yes' if host_caps.has_vhost_vsock else 'no'}",
+            f"  - Helpers: pasta={'yes' if host_caps.pasta_bin else 'no'}, virtiofsd={'yes' if host_caps.virtiofsd_bin else 'no'}",
         ]
+        musl_triple = HostCapabilities.musl_target_triple(host_caps.arch)
+        if host_caps.musl_target_installed:
+            lines.append(f"  - rlinf-envd static musl ({musl_triple}): ok")
+        else:
+            lines.append(
+                f"  - rlinf-envd static musl ({musl_triple}): missing "
+                f"(hint: rustup target add {musl_triple})"
+            )
+        if host_caps.qemu.binary:
+            q = host_caps.qemu
+            lines.append(
+                f"  - QEMU ({q.binary}): slirp={'yes' if q.has_slirp else 'no'}, "
+                f"virgl={'yes' if q.has_virgl else 'no'}, "
+                f"egl-headless={'yes' if q.has_egl_headless else 'no'}, "
+                f"vsock={'yes' if q.has_vsock else 'no'}, "
+                f"microvm={'yes' if q.has_microvm else 'no'}"
+            )
+        else:
+            lines.append("  - QEMU: not found in PATH or <dir>/runtimes/bin")
+
+        lines.append("Runtimes:")
         for rt_name, caps in facts.runtimes.items():
             status = "ok" if caps.available else f"unavailable ({caps.reason})"
             lines.append(f"  - {rt_name} [{caps.isolation}]: {status}")
@@ -480,6 +558,43 @@ class EnvInstaller:
                     f"Target {name!r}: ready via runtime={chosen.name} "
                     f"(installed={'yes' if name in installed else 'no'})"
                 )
+                base_tuning = manifest.tuning or TuningSpec()
+                override_tuning = (
+                    tuning
+                    if isinstance(tuning, TuningSpec)
+                    else TuningSpec.from_dict(tuning)
+                )
+                effective_tuning = base_tuning.merge(override_tuning)
+                envd_bin = self.env_dir / "runtimes" / "bin" / "rlinf-envd"
+                has_kernel = bool(
+                    effective_tuning.boot.kernel
+                    or manifest.env_vars.get("RLINF_VM_KERNEL")
+                )
+                try:
+                    plan = TuningResolver.resolve(
+                        resources=manifest.resources,
+                        tuning=effective_tuning,
+                        runtime_name=chosen.name,
+                        mode=manifest.mode,
+                        network_enabled=manifest.network,
+                        num_envs_per_node=num_envs,
+                        host=host_caps,
+                        env_dir=self.env_dir,
+                        has_envd_binary=envd_bin.is_file(),
+                        has_kernel=has_kernel,
+                    )
+                    lines.append(
+                        f"  LaunchPlan: preset={plan.preset}, "
+                        f"memory={plan.memory.memory_mb}MiB/{plan.memory.backing} (shm={plan.memory.shm_mb}MiB), "
+                        f"disk={plan.disk.device}/{plan.disk.io_engine}/{plan.disk.shared_fs}, "
+                        f"net={plan.network.mode}/{plan.network.control_channel}, "
+                        f"gfx={plan.graphics.backend}, "
+                        f"boot={plan.boot.mode}/{plan.boot.machine}/envd={plan.boot.envd_inject}"
+                    )
+                    for dec in plan.decisions:
+                        lines.append(f"  - {dec.format_line()}")
+                except TuningUnavailableError as exc:
+                    lines.append(f"  Tuning NOT READY:\n{exc}")
             except RuntimeError as exc:
                 lines.append(f"Target {name!r}: NOT READY ({exc})")
 

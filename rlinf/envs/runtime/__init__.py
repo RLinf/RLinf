@@ -26,16 +26,29 @@ from .base import (
     RuntimeInstance,
 )
 from .envd_client import EnvdClient
+from .envd_inject import (
+    EnvdRuntimeInjector,
+    InitramfsBuilder,
+    InjectedBootArtifacts,
+    NoCloudSeedBuilder,
+)
 from .registry import RuntimeRegistry
+from .remote import AgentSandboxInstance, K8sSandboxConfig
 from .vm import SnapshotRef, SnapshotStore, VsockCIDAllocator
 
 __all__ = [
+    "AgentSandboxInstance",
     "ArtifactRef",
     "CoWWorkspaceMixin",
     "EnvdClient",
+    "EnvdRuntimeInjector",
     "ExecResult",
+    "InitramfsBuilder",
+    "InjectedBootArtifacts",
     "IsolationLevel",
+    "K8sSandboxConfig",
     "LeaseSpec",
+    "NoCloudSeedBuilder",
     "ProcessGroupMixin",
     "RuntimeCapabilities",
     "RuntimeDriver",

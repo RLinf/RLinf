@@ -21,8 +21,8 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -41,6 +41,8 @@ const OP_RESET: u8 = 0x05;
 const OP_SHUTDOWN: u8 = 0x06;
 const OP_TUNNEL: u8 = 0x07;
 const OP_WAKEUP: u8 = 0x08;
+const OP_EXEC_V2: u8 = 0x09;
+const OP_AUTH: u8 = 0x0A;
 
 const AF_VSOCK: i32 = 40;
 const SOCK_STREAM: i32 = 1;
@@ -277,33 +279,24 @@ fn resolve_confined_path(workspace_root: &Path, requested: &str) -> io::Result<P
     Ok(resolved)
 }
 
-fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
-    let mut pos = 0usize;
-    let timeout_ms = match read_u32_le(payload, &mut pos) {
-        Ok(v) => v as u64,
-        Err(e) => return encode_err(&e.to_string()),
-    };
-    let cwd_len = match read_u32_le(payload, &mut pos) {
-        Ok(v) => v as usize,
-        Err(e) => return encode_err(&e.to_string()),
-    };
-    let cmd_len = match read_u32_le(payload, &mut pos) {
-        Ok(v) => v as usize,
-        Err(e) => return encode_err(&e.to_string()),
-    };
-    let cwd_str = match read_bytes(payload, &mut pos, cwd_len)
-        .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
-    {
-        Ok(s) => s,
-        Err(e) => return encode_err(&e.to_string()),
-    };
-    let cmd_str = match read_bytes(payload, &mut pos, cmd_len)
-        .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
-    {
-        Ok(s) => s,
-        Err(e) => return encode_err(&e.to_string()),
-    };
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
+fn handle_exec_common(
+    timeout_ms: u64,
+    cwd_str: &str,
+    cmd_str: &str,
+    envs: &[(String, String)],
+    workspace_root: &Path,
+) -> Vec<u8> {
     let run_cwd = if cwd_str.is_empty() {
         workspace_root.to_path_buf()
     } else {
@@ -318,8 +311,12 @@ fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
         .arg("-c")
         .arg(cmd_str)
         .current_dir(&run_cwd)
+        .env_remove("RLINF_ENVD_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in envs {
+        command.env(k, v);
+    }
 
     // Place every command in its own session/process group so timeouts reap
     // grandchildren holding stdout/stderr pipes cleanly.
@@ -389,9 +386,6 @@ fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
     };
     drop(_exec_guard);
 
-    // Ensure surviving background grandchildren holding stdout/stderr pipes
-    // cannot hang join() past timeout_ms, while letting properly detached
-    // background daemons (with closed stdio) keep running.
     if timed_out == 1 {
         unsafe {
             kill(-child_pgid, SIGKILL);
@@ -420,6 +414,95 @@ fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
     out.extend_from_slice(&stdout_bytes);
     out.extend_from_slice(&stderr_bytes);
     out
+}
+
+fn handle_exec(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
+    let mut pos = 0usize;
+    let timeout_ms = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as u64,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let cwd_len = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as usize,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let cmd_len = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as usize,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let cwd_str = match read_bytes(payload, &mut pos, cwd_len)
+        .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+    {
+        Ok(s) => s,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let cmd_str = match read_bytes(payload, &mut pos, cmd_len)
+        .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+    {
+        Ok(s) => s,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    handle_exec_common(timeout_ms, cwd_str, cmd_str, &[], workspace_root)
+}
+
+fn handle_exec_v2(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
+    let mut pos = 0usize;
+    let timeout_ms = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as u64,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let cwd_len = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as usize,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let cmd_len = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as usize,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let env_count = match read_u32_le(payload, &mut pos) {
+        Ok(v) => v as usize,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    if env_count > 1024 {
+        return encode_err("too many environment variables");
+    }
+    let cwd_str = match read_bytes(payload, &mut pos, cwd_len)
+        .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+    {
+        Ok(s) => s,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let cmd_str = match read_bytes(payload, &mut pos, cmd_len)
+        .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+    {
+        Ok(s) => s,
+        Err(e) => return encode_err(&e.to_string()),
+    };
+    let mut envs = Vec::with_capacity(env_count);
+    for _ in 0..env_count {
+        let k_len = match read_u32_le(payload, &mut pos) {
+            Ok(v) => v as usize,
+            Err(e) => return encode_err(&e.to_string()),
+        };
+        let v_len = match read_u32_le(payload, &mut pos) {
+            Ok(v) => v as usize,
+            Err(e) => return encode_err(&e.to_string()),
+        };
+        let k = match read_bytes(payload, &mut pos, k_len)
+            .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+        {
+            Ok(s) => s.to_string(),
+            Err(e) => return encode_err(&e.to_string()),
+        };
+        let v = match read_bytes(payload, &mut pos, v_len)
+            .and_then(|b| std::str::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+        {
+            Ok(s) => s.to_string(),
+            Err(e) => return encode_err(&e.to_string()),
+        };
+        envs.push((k, v));
+    }
+    handle_exec_common(timeout_ms, cwd_str, cmd_str, &envs, workspace_root)
 }
 
 fn handle_fs_put(payload: &[u8], workspace_root: &Path) -> Vec<u8> {
@@ -600,7 +683,27 @@ fn handle_wakeup(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn handle_connection<S: Read + Write>(mut stream: S, workspace_root: PathBuf) {
+fn dispatch_opcode(opcode: u8, payload: &[u8], workspace_root: &Path) -> (Vec<u8>, bool) {
+    match opcode {
+        OP_HEALTH => (vec![STATUS_OK], false),
+        OP_EXEC => (handle_exec(payload, workspace_root), false),
+        OP_EXEC_V2 => (handle_exec_v2(payload, workspace_root), false),
+        OP_FS_PUT => (handle_fs_put(payload, workspace_root), false),
+        OP_FS_GET => (handle_fs_get(payload, workspace_root), false),
+        OP_RESET => (handle_reset(workspace_root), false),
+        OP_TUNNEL => (handle_tunnel(payload), false),
+        OP_WAKEUP => (handle_wakeup(payload), false),
+        OP_SHUTDOWN => (vec![STATUS_OK], true),
+        other => (encode_err(&format!("unknown opcode {other}")), false),
+    }
+}
+
+fn handle_connection<S: Read + Write>(
+    mut stream: S,
+    workspace_root: PathBuf,
+    required_token: Option<Arc<String>>,
+) {
+    let mut authenticated = required_token.is_none();
     let mut len_buf = [0u8; 4];
     loop {
         if stream.read_exact(&mut len_buf).is_err() {
@@ -620,25 +723,322 @@ fn handle_connection<S: Read + Write>(mut stream: S, workspace_root: PathBuf) {
         }
         let opcode = body[0];
         let payload = &body[1..];
-        let resp = match opcode {
-            OP_HEALTH => vec![STATUS_OK],
-            OP_EXEC => handle_exec(payload, &workspace_root),
-            OP_FS_PUT => handle_fs_put(payload, &workspace_root),
-            OP_FS_GET => handle_fs_get(payload, &workspace_root),
-            OP_RESET => handle_reset(&workspace_root),
-            OP_TUNNEL => handle_tunnel(payload),
-            OP_WAKEUP => handle_wakeup(payload),
-            OP_SHUTDOWN => {
-                SHUTDOWN.store(true, Ordering::SeqCst);
-                let _ = send_frame(&mut stream, &[STATUS_OK]);
+        if opcode == OP_AUTH {
+            if let Some(ref expected) = required_token {
+                if constant_time_eq(payload, expected.as_bytes()) {
+                    authenticated = true;
+                    if send_frame(&mut stream, &[STATUS_OK]).is_err() {
+                        break;
+                    }
+                } else {
+                    let _ = send_frame(&mut stream, &encode_err("unauthorized"));
+                    break;
+                }
+            } else if send_frame(&mut stream, &[STATUS_OK]).is_err() {
                 break;
             }
-            other => encode_err(&format!("unknown opcode {other}")),
-        };
-        if send_frame(&mut stream, &resp).is_err() {
+            continue;
+        }
+        if !authenticated {
+            let _ = send_frame(&mut stream, &encode_err("authentication required"));
+            break;
+        }
+        let (resp, should_shutdown) = dispatch_opcode(opcode, payload, &workspace_root);
+        let write_err = send_frame(&mut stream, &resp).is_err();
+        if should_shutdown {
+            SHUTDOWN.store(true, Ordering::SeqCst);
+            break;
+        }
+        if write_err {
             break;
         }
     }
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    close_conn: bool,
+) -> io::Result<()> {
+    let conn_hdr = if close_conn { "close" } else { "keep-alive" };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-RLinf-Envd: 1\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn handle_http_connection(
+    stream: TcpStream,
+    workspace_root: PathBuf,
+    required_token: Option<Arc<String>>,
+) {
+    const MAX_HTTP_HEADERS: usize = 128;
+    const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
+
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut req_line = String::new();
+        match reader.read_line(&mut req_line) {
+            Ok(0) | Err(_) => break,
+            Ok(n) if n > MAX_HTTP_LINE_BYTES => {
+                let _ = write_http_response(
+                    &mut writer,
+                    "431 Request Header Fields Too Large",
+                    "text/plain",
+                    b"request line too large",
+                    true,
+                );
+                break;
+            }
+            Ok(_) => {}
+        }
+        let trimmed = req_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 2 {
+            let _ = write_http_response(
+                &mut writer,
+                "400 Bad Request",
+                "text/plain",
+                b"bad request",
+                true,
+            );
+            break;
+        }
+        let method = parts[0];
+        let path = parts[1].split('?').next().unwrap_or(parts[1]);
+        let is_http_10 = parts.get(2).map(|v| *v == "HTTP/1.0").unwrap_or(false);
+
+        let mut content_length: Option<usize> = None;
+        let mut auth_header: Option<String> = None;
+        let mut close_conn = is_http_10;
+        let mut bad_headers: Option<(&str, &[u8])> = None;
+        let mut header_count: usize = 0;
+
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(n) if n > MAX_HTTP_LINE_BYTES => {
+                    bad_headers = Some((
+                        "431 Request Header Fields Too Large",
+                        b"header line too large",
+                    ));
+                    break;
+                }
+                Ok(_) => {}
+            }
+            let h = line.trim_end_matches(['\r', '\n']);
+            if h.is_empty() {
+                break;
+            }
+            header_count += 1;
+            if header_count > MAX_HTTP_HEADERS {
+                bad_headers = Some((
+                    "431 Request Header Fields Too Large",
+                    b"too many headers",
+                ));
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_trim = v.trim();
+                if k_low == "content-length" {
+                    match v_trim.parse::<usize>() {
+                        Ok(n) => {
+                            if let Some(prev) = content_length {
+                                if prev != n {
+                                    bad_headers = Some((
+                                        "400 Bad Request",
+                                        b"conflicting Content-Length",
+                                    ));
+                                }
+                            } else {
+                                content_length = Some(n);
+                            }
+                        }
+                        Err(_) => {
+                            bad_headers = Some(("400 Bad Request", b"invalid Content-Length"));
+                        }
+                    }
+                } else if k_low == "transfer-encoding" {
+                    bad_headers = Some((
+                        "501 Not Implemented",
+                        b"Transfer-Encoding not supported",
+                    ));
+                } else if k_low == "authorization" {
+                    auth_header = Some(v_trim.to_string());
+                } else if k_low == "connection" {
+                    for tok in v_trim.split(',').map(|t| t.trim()) {
+                        if tok.eq_ignore_ascii_case("close") {
+                            close_conn = true;
+                        } else if tok.eq_ignore_ascii_case("keep-alive") && is_http_10 {
+                            close_conn = false;
+                        }
+                    }
+                }
+            } else {
+                bad_headers = Some(("400 Bad Request", b"malformed header"));
+            }
+        }
+
+        if let Some((status, msg)) = bad_headers {
+            let _ = write_http_response(&mut writer, status, "text/plain", msg, true);
+            break;
+        }
+
+        let body_len = content_length.unwrap_or(0);
+        if body_len > MAX_FRAME_BYTES {
+            let _ = write_http_response(
+                &mut writer,
+                "413 Payload Too Large",
+                "text/plain",
+                b"payload too large",
+                true,
+            );
+            break;
+        }
+        let mut body = vec![0u8; body_len];
+        if body_len > 0 && reader.read_exact(&mut body).is_err() {
+            break;
+        }
+
+        if method == "GET" && (path == "/healthz" || path == "/health") {
+            if write_http_response(&mut writer, "200 OK", "text/plain", b"ok", close_conn).is_err()
+                || close_conn
+            {
+                break;
+            }
+            continue;
+        }
+
+        if let Some(ref expected) = required_token {
+            let provided = auth_header.as_deref().and_then(|h| {
+                let (scheme, cred) = h.split_once(' ')?;
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    Some(cred.trim())
+                } else {
+                    None
+                }
+            });
+            let ok = provided
+                .map(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
+                .unwrap_or(false);
+            if !ok {
+                let _ = write_http_response(
+                    &mut writer,
+                    "401 Unauthorized",
+                    "text/plain",
+                    b"unauthorized",
+                    close_conn,
+                );
+                if close_conn {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if method == "POST" && path == "/envd" {
+            if body.is_empty() {
+                let _ = write_http_response(
+                    &mut writer,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"empty envd frame",
+                    close_conn,
+                );
+                if close_conn {
+                    break;
+                }
+                continue;
+            }
+            let (resp, should_shutdown) = dispatch_opcode(body[0], &body[1..], &workspace_root);
+            let close_now = close_conn || should_shutdown;
+            let write_err = write_http_response(
+                &mut writer,
+                "200 OK",
+                "application/octet-stream",
+                &resp,
+                close_now,
+            )
+            .is_err();
+            if should_shutdown {
+                SHUTDOWN.store(true, Ordering::SeqCst);
+                break;
+            }
+            if write_err || close_now {
+                break;
+            }
+            continue;
+        }
+
+        if write_http_response(
+            &mut writer,
+            "404 Not Found",
+            "text/plain",
+            b"not found",
+            close_conn,
+        )
+        .is_err()
+            || close_conn
+        {
+            break;
+        }
+    }
+}
+
+fn serve_tcp(
+    bind_addr: &str,
+    workspace_root: PathBuf,
+    required_token: Option<Arc<String>>,
+    http_mode: bool,
+) {
+    let listener = TcpListener::bind(bind_addr).unwrap_or_else(|e| {
+        eprintln!("Failed to bind TCP {bind_addr}: {e}");
+        std::process::exit(1);
+    });
+    let _ = listener.set_nonblocking(true);
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        reap_zombies();
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let ws = workspace_root.clone();
+                let tok = required_token.clone();
+                if http_mode {
+                    thread::spawn(move || handle_http_connection(stream, ws, tok));
+                } else {
+                    thread::spawn(move || handle_connection(stream, ws, tok));
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    reap_zombies();
 }
 
 fn set_cloexec(fd: i32) {
@@ -659,7 +1059,7 @@ fn clear_nonblock(fd: i32) {
     }
 }
 
-fn serve_vsock(port: u32, workspace_root: PathBuf) {
+fn serve_vsock(port: u32, workspace_root: PathBuf, required_token: Option<Arc<String>>) {
     let mut fd = unsafe { socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0) };
     if fd < 0 {
         fd = unsafe { socket(AF_VSOCK, SOCK_STREAM, 0) };
@@ -729,7 +1129,8 @@ fn serve_vsock(port: u32, workspace_root: PathBuf) {
             clear_nonblock(client_fd);
             let stream = unsafe { File::from_raw_fd(client_fd) };
             let ws = workspace_root.clone();
-            thread::spawn(move || handle_connection(stream, ws));
+            let tok = required_token.clone();
+            thread::spawn(move || handle_connection(stream, ws, tok));
         } else {
             let err = io::Error::last_os_error();
             match err.kind() {
@@ -750,6 +1151,9 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let mut uds_path: Option<String> = None;
     let mut vsock_port: Option<u32> = None;
+    let mut tcp_addr: Option<String> = None;
+    let mut http_addr: Option<String> = None;
+    let mut token: Option<String> = env::var("RLINF_ENVD_TOKEN").ok().filter(|s| !s.is_empty());
     let mut workspace = String::from("/workspace");
     let mut i = 1;
     while i < args.len() {
@@ -765,6 +1169,16 @@ fn main() {
                 }
             }
             i += 2;
+        } else if args[i] == "--tcp" && i + 1 < args.len() {
+            tcp_addr = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--http" && i + 1 < args.len() {
+            http_addr = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--token" && i + 1 < args.len() {
+            let val = args[i + 1].clone();
+            token = if val.is_empty() { None } else { Some(val) };
+            i += 2;
         } else if args[i] == "--workspace" && i + 1 < args.len() {
             workspace = args[i + 1].clone();
             i += 2;
@@ -774,15 +1188,24 @@ fn main() {
     }
     let workspace_root = PathBuf::from(&workspace);
     let _ = fs::create_dir_all(&workspace_root);
+    let required_token = token.map(Arc::new);
 
     if let Some(port) = vsock_port {
-        serve_vsock(port, workspace_root);
+        serve_vsock(port, workspace_root, required_token);
+        return;
+    }
+    if let Some(addr) = http_addr {
+        serve_tcp(&addr, workspace_root, required_token, true);
+        return;
+    }
+    if let Some(addr) = tcp_addr {
+        serve_tcp(&addr, workspace_root, required_token, false);
         return;
     }
 
     let uds = uds_path.unwrap_or_else(|| {
         eprintln!(
-            "Usage: rlinf-envd (--uds <socket_path> | --vsock <port>) [--workspace <dir>]"
+            "Usage: rlinf-envd (--uds <socket_path> | --vsock <port> | --tcp <addr:port> | --http <addr:port>) [--token <secret>] [--workspace <dir>]"
         );
         std::process::exit(2);
     });
@@ -806,7 +1229,8 @@ fn main() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let ws = workspace_root.clone();
-                thread::spawn(move || handle_connection(stream, ws));
+                let tok = required_token.clone();
+                thread::spawn(move || handle_connection(stream, ws, tok));
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));

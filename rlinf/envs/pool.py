@@ -48,6 +48,7 @@ from .runtime import (
     RuntimeRegistry,
 )
 from .session import EnvSession, EvalResult, StepResult
+from .tuning import HostCapabilities, LaunchPlan, TuningResolver, TuningSpec
 
 logger = get_logger()
 
@@ -218,6 +219,7 @@ class EnvPool:
         env_cfg: dict[str, Any] | None = None,
         warm_size: int = 0,
         envd_binary: str | Path | None = None,
+        tuning: TuningSpec | dict[str, Any] | None = None,
         compression: CompressionCodec = "none",
         transport: TransportMode = "auto",
         heartbeat_interval_s: float = 30.0,
@@ -241,6 +243,12 @@ class EnvPool:
         self.env_cfg = dict(env_cfg) if env_cfg else {}
         self.warm_size = min(warm_size, num_envs)
         self._envd_binary = self._resolve_envd_binary(envd_binary)
+        self._tuning_override: TuningSpec | None = (
+            tuning
+            if isinstance(tuning, TuningSpec)
+            else (TuningSpec.from_dict(tuning) if tuning is not None else None)
+        )
+        self._launch_plan: LaunchPlan | None = None
         self._codec = BinaryFrameCodec(compression=compression)
         self._transport: TransportMode = transport
         self._heartbeat_interval_s = heartbeat_interval_s
@@ -293,10 +301,15 @@ class EnvPool:
         """Number of currently leased active sessions."""
         return len(self._active_sessions)
 
+    @property
+    def launch_plan(self) -> LaunchPlan | None:
+        """Resolved 6-subsystem :class:`LaunchPlan` after :meth:`start`."""
+        return self._launch_plan
+
     def pool_stats(self) -> dict[str, Any]:
         """Return runtime pool utilization, warm hit rate, and fault counters."""
         total = self._warm_hits + self._cold_misses
-        return {
+        stats: dict[str, Any] = {
             "name": self.name,
             "num_envs": self.num_envs,
             "warm_size": self.warm_size,
@@ -310,6 +323,9 @@ class EnvPool:
             "acquire_wait_ms_ema": self._acquire_wait_ms_ema,
             "paused": self._paused,
         }
+        if self._launch_plan is not None:
+            stats["launch_plan"] = self._launch_plan.summary_dict()
+        return stats
 
     async def _heartbeat_loop(self) -> None:
         while self._http_client is not None:
@@ -411,6 +427,11 @@ class EnvPool:
                     env_cfg=self.env_cfg,
                     warm_size=self.warm_size,
                     envd_binary=self._envd_binary,
+                    tuning=(
+                        self._tuning_override.to_dict()
+                        if self._tuning_override is not None
+                        else None
+                    ),
                 )
                 await backend.start()
                 self._ray_backend = backend
@@ -442,6 +463,57 @@ class EnvPool:
             driver_cls = RuntimeRegistry.resolve(
                 manifest, override=self.runtime_override
             )
+            base_tuning = manifest.tuning or TuningSpec()
+            effective_tuning = (
+                base_tuning.merge(self._tuning_override)
+                if self._tuning_override is not None
+                else base_tuning
+            )
+            host_caps = HostCapabilities.probe(env_dir=self.dir)
+            has_kernel: bool | None = (
+                True
+                if (
+                    effective_tuning.boot.kernel
+                    or manifest.env_vars.get("RLINF_VM_KERNEL")
+                )
+                else None
+            )
+            raw_shm_env = manifest.env_vars.get("RLINF_SHM_SIZE", "").strip().lower()
+            default_shm_mb: int | None = None
+            if raw_shm_env.endswith("g") and raw_shm_env[:-1].isdigit():
+                default_shm_mb = int(raw_shm_env[:-1]) * 1024
+            elif raw_shm_env.endswith("m") and raw_shm_env[:-1].isdigit():
+                default_shm_mb = int(raw_shm_env[:-1])
+            elif raw_shm_env.isdigit():
+                default_shm_mb = int(raw_shm_env)
+            plan = TuningResolver.resolve(
+                resources=manifest.resources,
+                tuning=effective_tuning,
+                runtime_name=driver_cls.name,
+                mode=manifest.mode,
+                network_enabled=manifest.network,
+                num_envs_per_node=self.num_envs,
+                host=host_caps,
+                env_dir=self.dir,
+                has_envd_binary=self._envd_binary is not None,
+                has_snapshot=None,
+                has_kernel=has_kernel,
+                default_shm_mb=default_shm_mb,
+                default_display=manifest.env_vars.get("DISPLAY", ":99"),
+                default_resolution=manifest.env_vars.get(
+                    "RLINF_DESKTOP_RESOLUTION", "1280x720x24"
+                ),
+            )
+            self._launch_plan = plan
+            if plan.decisions:
+                decision_lines = "; ".join(d.format_line() for d in plan.decisions)
+                logger.info(
+                    "EnvPool %r (%s) resolved LaunchPlan (preset=%s): %s",
+                    self.name,
+                    driver_cls.name,
+                    plan.preset,
+                    decision_lines,
+                )
             self._driver = driver_cls()
             if self.warm_size > 0:
                 try:
@@ -623,14 +695,21 @@ class EnvPool:
         base_workdir: Path | None = None,
     ) -> LeaseSpec:
         assert self._manifest is not None
+        merged_task = dict(task) if task else {}
+        if isinstance(self.env_cfg.get("k8s"), dict):
+            base_k8s = dict(self.env_cfg["k8s"])
+            if isinstance(merged_task.get("k8s"), dict):
+                base_k8s.update(merged_task["k8s"])
+            merged_task["k8s"] = base_k8s
         return LeaseSpec(
             lease_id=lease_id,
-            task=dict(task) if task else {},
+            task=merged_task,
             resources=self._manifest.resources,
             base_workdir=base_workdir,
             scratch_root=self.scratch_dir,
             env_dir=self.dir,
             envd_binary=self._envd_binary,
+            launch_plan=self._launch_plan,
         )
 
     def _register_group_session(self, sess: EnvSession) -> None:

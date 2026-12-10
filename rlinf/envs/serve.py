@@ -41,6 +41,7 @@ from rlinf.utils.logging import get_logger
 
 from .pool import EnvPool, MultiEnvPool
 from .session import EnvSession, StepResult
+from .tuning import TuningSpec
 
 logger = get_logger()
 
@@ -59,6 +60,7 @@ class EnvServeConfig:
     warm_size: int = 0
     cluster_slice: dict[str, Any] = field(default_factory=dict)
     env_cfg: dict[str, Any] = field(default_factory=dict)
+    tuning: dict[str, Any] | None = None
     sub_envs: dict[str, EnvServeConfig] = field(default_factory=dict)
 
     _SERVE_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset(
@@ -73,6 +75,7 @@ class EnvServeConfig:
             "dir",
             "scratch_dir",
             "transport_compression",
+            "tuning",
             "envs",
         }
     )
@@ -206,6 +209,21 @@ class EnvServeConfig:
                     k: v for k, v in sub_block.items() if k not in cls._SERVE_ONLY_KEYS
                 }
                 resolve_embodied_env_defaults(str(sub_name), sub_extra, raw)
+                base_tuning_raw = env_block.get("tuning")
+                mode_tuning_raw = mode_block.get("tuning")
+                sub_tuning_raw = sub_block.get("tuning")
+                merged_tuning: TuningSpec | None = None
+                for raw_t in (base_tuning_raw, mode_tuning_raw, sub_tuning_raw):
+                    if isinstance(raw_t, dict):
+                        spec_t = TuningSpec.from_dict(raw_t)
+                        merged_tuning = (
+                            spec_t
+                            if merged_tuning is None
+                            else merged_tuning.merge(spec_t)
+                        )
+                sub_tuning = (
+                    merged_tuning.to_dict() if merged_tuning is not None else None
+                )
                 sub_configs[str(alias)] = cls(
                     env_name=str(sub_name),
                     num_envs=sub_num,
@@ -221,6 +239,7 @@ class EnvServeConfig:
                     warm_size=sub_warm,
                     cluster_slice=cluster_slice,
                     env_cfg=sub_extra,
+                    tuning=sub_tuning,
                 )
                 total_num += sub_num
                 total_warm += sub_warm
@@ -250,6 +269,8 @@ class EnvServeConfig:
             k: v for k, v in mode_block.items() if k not in cls._SERVE_ONLY_KEYS
         }
         resolve_embodied_env_defaults(str(env_name), extra_cfg, raw)
+        raw_tuning = mode_block.get("tuning") or env_block.get("tuning")
+        tuning_dict = dict(raw_tuning) if isinstance(raw_tuning, dict) else None
 
         return cls(
             env_name=str(env_name),
@@ -262,6 +283,7 @@ class EnvServeConfig:
             warm_size=warm_size,
             cluster_slice=cluster_slice,
             env_cfg=extra_cfg,
+            tuning=tuning_dict,
         )
 
 
@@ -364,6 +386,7 @@ class EnvServer:
                         scratch_dir=sub.scratch_dir,
                         env_cfg=sub.env_cfg,
                         warm_size=sub.warm_size,
+                        tuning=sub.tuning,
                     )
                     for alias, sub in cfg.sub_envs.items()
                 }
@@ -379,6 +402,7 @@ class EnvServer:
                 scratch_dir=cfg.scratch_dir,
                 env_cfg=cfg.env_cfg,
                 warm_size=cfg.warm_size,
+                tuning=cfg.tuning,
             )
         return cls(
             pool,
